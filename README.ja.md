@@ -118,12 +118,13 @@ macOS arm64 / x86_64 · Linux x86_64 対応。スクリプトが `.sha256` を�
 | [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk.sha256) |
 | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/SHA256SUMS.txt) |
 
-> [!TIP]
-> **macOS 検疫なし 1 行インストール（ダブルクリックですぐ起動）：** `curl` 経由は quarantine 属性が付きません：
+> [!IMPORTANT]
+> **macOS デスクトップ版** · macOS では、まず同じリリースの `SHA256SUMS.txt` と DMG の SHA-256 を照合してください。DMG は未署名です。マウント後、内部の `.app` に対して `codesign --verify --deep --strict` を実行します。アプリと 2 つの実行ファイルは ad-hoc 署名のみで、Apple Developer ID による署名も Apple の公証もありません。この署名は開発者の身元を証明できず、Gatekeeper が起動を許可する保証もありません。
+>
+> スクリプトはマウント前に DMG を `SHA256SUMS.txt` と照合し、既存の設定を保持します。[macOS の検証手順](docs/deployment.md#macos-desktop-dmg)をご覧ください。
 > ```sh
 > curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0
 > ```
-> ブラウザから `.dmg` をダウンロードした場合（ad-hoc 署名済み・Apple 公証なし）：**macOS 15 以降**は一度起動を試みた後、**システム設定 → プライバシーとセキュリティ → このまま開く**から許可してください（macOS 11–14 は右クリック → 開く）。
 
 > [!NOTE]
 > **注記：** サイトの対話デモ、GIF、スクリーンショットはシミュレーション／モックデータを使用しており、あなたのマシンへの接続や課金 API 呼び出しは行いません。実ゲートウェイとローカルモックの検証は [ローカル検証](docs/migration.md#try-it-locally) を参照してください。
@@ -305,7 +306,7 @@ curl --fail http://127.0.0.1:8787/healthz
 
 [Magpie-Rust Desktop v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
-インストーラーは未署名のため、macOS Gatekeeper や Windows SmartScreen で警告が表示される場合があります。
+[macOS の検証手順](docs/deployment.md#macos-desktop-dmg)をご覧ください。 Windows のインストーラーは未署名で、SmartScreen が警告を表示する場合があります。
 
 ### ローカルビルド
 

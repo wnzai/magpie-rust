@@ -27,19 +27,41 @@ published version. It checks the downloaded archive against its matching
 `.sha256` file before installing to `~/.local/bin/magpie-rust`. Set
 `MAGPIE_INSTALL_DIR` to change the destination.
 
-### macOS Desktop DMG (verified curl install or browser download)
+### macOS Desktop DMG
 
-To install or upgrade `Magpie-Rust Desktop.app` on macOS arm64 via verified HTTPS download (no browser quarantine attached; existing configuration in `~/.config/magpie-rust` is preserved):
+The macOS arm64 DMG is unsigned. The `.app` inside and its two executables
+have ad-hoc signatures. They lack an Apple Developer ID signature and Apple
+notarization. An ad-hoc signature cannot prove the developer’s identity or
+guarantee that Gatekeeper will allow the app to run. Keep security checks
+enabled. If macOS blocks the app, use the [browser demo](https://wnzai.github.io/magpie-rust/#live-demo)
+or contact your administrator.
+
+For a manual install or upgrade, download the DMG and `SHA256SUMS.txt` from
+the same release. In the download directory, first run
+
+```sh
+shasum -a 256 magpie-rust-desktop-macos-arm64.dmg
+```
+
+Compare the result with the DMG entry in `SHA256SUMS.txt`. Stop if the entry
+is missing or the hashes differ. If they match, mount the DMG and verify
+the app inside. Adjust the volume path if macOS assigned a different name.
+
+```sh
+hdiutil attach -readonly magpie-rust-desktop-macos-arm64.dmg
+codesign --verify --deep --strict "/Volumes/Magpie-Rust Desktop/Magpie-Rust Desktop.app"
+```
+
+If verification succeeds, copy the app to `/Applications` and eject the
+volume. The check covers the app and its nested code.
+
+Alternatively, the desktop installer checks the DMG against `SHA256SUMS.txt`
+before mounting it and preserves `~/.config/magpie-rust`. The `codesign`
+check above is a separate manual step.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh -s -- --desktop
 ```
-
-The `.dmg` is ad-hoc signed (`codesign --verify --deep --strict` passes), **not** Apple Developer ID signed or Apple-notarized (`spctl -a -vv` reports rejected). If you downloaded the `.dmg` in a browser instead and dragged `Magpie-Rust Desktop.app` to `/Applications`:
-
-- **macOS 15 Sequoia and newer (including macOS 26):** Apple removed the right-click → Open override for quarantined unnotarized apps. Double-click `Magpie-Rust Desktop.app` once (dismiss the Gatekeeper warning), then open **System Settings → Privacy & Security**, scroll to Security, and click **Open Anyway**.
-- **macOS 11–14:** Right-click `Magpie-Rust Desktop.app` → **Open** → confirm **Open**.
-- Or install via the verified `curl ... install.sh | sh -s -- --desktop` command above (checks `SHA256SUMS.txt` before installing and does not trigger browser quarantine).
 
 ### Windows x86_64
 
@@ -143,8 +165,10 @@ and restrict direct access to the container port.
 `Release` workflow dispatch builds artifacts without publishing. Pushing a
 stable `vMAJOR.MINOR.PATCH` tag that matches `Cargo.toml` runs the release
 matrix. Each job runs mock tests, checks the release CLI, and uploads a
-versioned archive and its checksum. The macOS desktop job re-signs the `.app`
-ad-hoc, builds the DMG, mounts it, and gates on `codesign --verify --deep --strict`.
+versioned archive and its checksum. The macOS desktop job signs both
+executables and the `.app` ad-hoc, builds the unsigned DMG and mounts it.
+The release gate runs `codesign --verify --deep --strict` on the mounted
+`.app`. The workflow logs the `spctl` assessment separately.
 The publishing job waits for all targets, verifies checksums, creates the GitHub
 Release, and updates `wnzai/homebrew-tap` when `HOMEBREW_TAP_TOKEN` is set.
 

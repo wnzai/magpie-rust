@@ -54,7 +54,10 @@ Compare the file’s SHA-256 with `SHA256SUMS.txt` for v0.3.0 and later.
 The CLI installer checks the archive’s individual checksum. Hashes come
 from the same release and cannot independently authenticate its publisher.
 
-Desktop installers are unsigned. macOS Gatekeeper and Windows SmartScreen
+The macOS DMG is unsigned. The app and both executables inside have ad-hoc
+signatures without Apple Developer ID signing or notarization. See the
+[macOS verification steps](docs/deployment.md#macos-desktop-dmg).
+Windows installers are unsigned. macOS Gatekeeper and Windows SmartScreen
 may warn or block installation. Respect device policy. If you cannot verify
 the source or a checksum differs, stop and report it. You can also
 [build from source](CONTRIBUTING.md).

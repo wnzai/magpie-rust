@@ -1152,7 +1152,8 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
   <section id="download" class="block wrap reveal">
     <div class="section-head">
       <h2 data-i18n="dlTitle">Download v0.13.0</h2>
-      <p class="section-lead" data-i18n="artifacts">macOS verified install (no browser quarantine): curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0. Browser DMG (ad-hoc signed, not notarized): on macOS 15+, approve once in System Settings → Privacy &amp; Security → Open Anyway. Windows installers are unsigned (SmartScreen may warn).</p>
+      <p class="section-lead" data-i18n="artifacts">On macOS, first compare the DMG’s SHA-256 with SHA256SUMS.txt from the same release. The DMG is unsigned. After mounting it, run codesign --verify --deep --strict on the .app inside. The app and its two executables have ad-hoc signatures, with no Apple Developer ID signature or notarization. These signatures cannot prove developer identity or guarantee Gatekeeper approval.</p>
+      <p class="section-lead">Windows · <span data-i18n="osMetaWin">v0.13.0 unsigned installer (.exe and CLI .zip also on Releases) · Verify with Get-FileHash.</span></p>
     </div>
     <div class="dl-grid">
       <a class="dl" data-dl="mac" href="https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-macos-arm64.dmg">
@@ -1172,7 +1173,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
         <b>Android</b><span data-i18n="dlAndroid">LAN companion · release-signed .apk</span>
       </a>
     </div>
-    <p class="caption"><a href="https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/SHA256SUMS.txt">SHA256SUMS.txt · v0.13.0 ↗</a> · macOS Desktop verified install: <code>curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0</code></p>
+    <p class="caption"><a href="https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/SHA256SUMS.txt">SHA256SUMS.txt · v0.13.0 ↗</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/deployment.md#macos-desktop-dmg">macOS Desktop ↗</a> · <code>curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0</code></p>
   </section>
 
   <!-- AI AGENT ONE-LINER -->
@@ -1323,7 +1324,8 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
     <div class="two">
       <div>
         <p>macOS arm64 (.dmg) · Windows x64 (.msi, .exe) · Linux x64 (.AppImage, .deb)</p>
-        <p><span data-i18n="artifacts">macOS DMG is ad-hoc signed, not Apple-notarized. Use install.sh --desktop or on macOS 15+ approve once in System Settings → Privacy &amp; Security → Open Anyway. Windows installers are unsigned (SmartScreen may warn).</span></p>
+        <p><span data-i18n="artifacts">On macOS, first compare the DMG’s SHA-256 with SHA256SUMS.txt from the same release. The DMG is unsigned. After mounting it, run codesign --verify --deep --strict on the .app inside. The app and its two executables have ad-hoc signatures, with no Apple Developer ID signature or notarization. These signatures cannot prove developer identity or guarantee Gatekeeper approval.</span></p>
+        <p>Windows · <span data-i18n="osMetaWin">v0.13.0 unsigned installer (.exe and CLI .zip also on Releases) · Verify with Get-FileHash.</span></p>
         <a class="btn" href="https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0">Magpie-Rust Desktop v0.13.0 ↗</a>
       </div>
       <a href="app-wizard-light.png"><img src="app-wizard-light.png" data-alt="wizardTitle" alt="Set up Magpie-Rust"></a>

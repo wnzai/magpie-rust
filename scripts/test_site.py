@@ -222,6 +222,55 @@ class SiteRegressionTests(unittest.TestCase):
         ):
             self.assertIn(url, self.html, f"missing community/release link: {url}")
 
+    def test_macos_signing_guidance_in_every_language(self) -> None:
+        # Check the meaning of the localized warnings, including the target of
+        # the signature check. A bare mention of "ad-hoc" also matched the old DMG claim.
+        warnings = {
+            "en": ("DMG is unsigned", "developer identity", "notarization", "mounting"),
+            "zh-CN": ("DMG 未签名", "不能证明开发者身份", "公证", "挂载后"),
+            "zh-TW": ("DMG 未簽署", "無法證明開發者身分", "公證", "掛載後"),
+            "ja": ("DMG は未署名", "開発者の身元", "公証", "マウント後"),
+            "ko": ("DMG는 미서명", "개발자 신원", "공증", "마운트한 뒤"),
+            "es": ("DMG no está firmado", "identidad del desarrollador", "notarización", "Tras montarlo"),
+            "de": ("DMG ist unsigniert", "Identität des Entwicklers", "Notarisierung", "Einbinden"),
+            "fr": ("DMG est non signé", "identité du développeur", "notarisation", "Après montage"),
+        }
+        verify = "codesign --verify --deep --strict"
+        for lang in LANGS:
+            strings = self.translations[lang]
+            readme = ROOT / ("README.md" if lang == "en" else f"README.{lang}.md")
+            text = readme.read_text()
+            note = next(line for line in text.splitlines() if verify in line)
+            unsigned, identity, notarization, mounted = warnings[lang]
+            messages = {
+                "artifacts": strings["artifacts"],
+                "osMetaMac": strings["osMetaMac"],
+                readme.name: note,
+            }
+            for name, message in messages.items():
+                with self.subTest(lang=lang, surface=name):
+                    for term in (unsigned, identity, notarization, ".app", "ad-hoc", "Apple Developer ID", "Gatekeeper"):
+                        self.assertIn(term.lower(), message.lower())
+                    self.assertLess(message.index("SHA256SUMS.txt"), message.index(unsigned))
+                    self.assertLess(message.index(unsigned), message.index(".app"))
+                    if name != "osMetaMac":
+                        self.assertLess(message.index(mounted), message.index(verify))
+                    self.assertLess(message.index(".app"), message.lower().index("ad-hoc"))
+            self.assertNotRegex(text, r"(?i)quarantine|quarantäne|quarantaine|免隔[离離]|open anyway|xattr -")
+            self.assertIn("docs/deployment.md#macos-desktop-dmg", text)
+
+        defaults = re.findall(r'data-i18n="artifacts">([^<]+)', self.html)
+        self.assertEqual(defaults, [self.translations["en"]["artifacts"]] * 2)
+        self.assertNotRegex(self.html + self.js, r"(?i)quarantine|免隔[离離]|open anyway|xattr -")
+        guide = (ROOT / "docs/deployment.md").read_text()
+        self.assertIn("### macOS Desktop DMG\n", guide)
+        self.assertIn(f'{verify} "/Volumes/Magpie-Rust Desktop/Magpie-Rust Desktop.app"', guide)
+        first_run = (ROOT / "docs/first-run.md").read_text()
+        for section in first_run.split("## 中文"):
+            self.assertIn(verify, section)
+            self.assertIn("Apple Developer ID", section)
+            self.assertIn("Gatekeeper", section)
+
     def test_friend_links_downloads_and_release_gate(self) -> None:
         for friend in (
             "https://github.com/yetone/magpie",
