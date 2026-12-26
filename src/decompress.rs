@@ -8,7 +8,11 @@ use futures_util::{Stream, StreamExt, TryStreamExt};
 use std::{
     io,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, BufReader},
@@ -47,8 +51,44 @@ impl std::fmt::Display for BudgetExceeded {
 
 impl std::error::Error for BudgetExceeded {}
 
+#[derive(Debug)]
+struct DecompressedLimitExceeded;
+
+impl std::fmt::Display for DecompressedLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(EXHAUSTED)
+    }
+}
+
+impl std::error::Error for DecompressedLimitExceeded {}
+
 const LARGE: &str = "upstream_json_too_large";
 const EXHAUSTED: &str = "upstream_decompression_budget_exceeded";
+const TIMEOUT: &str = "upstream_body_timeout";
+
+/// Maximum total decompressed bytes allowed for non-2xx compressed responses.
+pub const MAX_ERROR_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum total decompressed bytes allowed for 2xx non-SSE compressed streams.
+pub const MAX_STREAM_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total decompressed bytes allowed for 2xx compressed SSE streams.
+pub const MAX_SSE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Grace threshold before applying expansion-ratio bomb protection to compressed streams.
+const RATIO_GRACE_BYTES: u64 = 1024 * 1024;
+/// Maximum decompressed-to-compressed ratio permitted once output exceeds `RATIO_GRACE_BYTES`.
+const MAX_EXPANSION_RATIO: u64 = 100;
+
+pub fn error_reason(err: &io::Error) -> &'static str {
+    if err.kind() == io::ErrorKind::TimedOut {
+        TIMEOUT
+    } else if err
+        .get_ref()
+        .is_some_and(|e| e.is::<BudgetExceeded>() || e.is::<DecompressedLimitExceeded>())
+    {
+        EXHAUSTED
+    } else {
+        "upstream_body_error"
+    }
+}
 
 pub fn prepare(
     headers: &mut HeaderMap,
@@ -158,6 +198,31 @@ async fn decoder(
     })
 }
 
+fn timed_wire_stream(
+    response: reqwest::Response,
+    idle_timeout: Duration,
+    wire_counter: Arc<AtomicU64>,
+) -> impl Stream<Item = io::Result<Bytes>> + Send {
+    async_stream::try_stream! {
+        let mut wire = response.bytes_stream().map_err(io::Error::other);
+        loop {
+            match tokio::time::timeout(idle_timeout, wire.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    wire_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    yield chunk;
+                }
+                Ok(Some(Err(err))) => {
+                    Err::<(), io::Error>(err)?;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    Err::<(), io::Error>(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT))?;
+                }
+            }
+        }
+    }
+}
+
 impl Decoding {
     pub fn is_encoded(&self) -> bool {
         !self.layers.is_empty()
@@ -166,18 +231,77 @@ impl Decoding {
     pub fn stream(
         mut self,
         response: reqwest::Response,
+        idle_timeout: Duration,
+        max_decoded_bytes: Option<usize>,
     ) -> impl Stream<Item = io::Result<Bytes>> + Send {
         async_stream::try_stream! {
-            let mut wire = response.bytes_stream().map_err(io::Error::other);
             if self.layers.is_empty() {
-                while let Some(chunk) = wire.next().await { yield chunk?; }
+                let mut wire = response.bytes_stream().map_err(io::Error::other);
+                let mut last_activity = tokio::time::Instant::now();
+                let sleep = tokio::time::sleep(idle_timeout);
+                tokio::pin!(sleep);
+                loop {
+                    let next: Option<io::Result<Bytes>> = tokio::select! {
+                        biased;
+                        item = wire.next() => item,
+                        () = &mut sleep => {
+                            let deadline = last_activity + idle_timeout;
+                            if tokio::time::Instant::now() < deadline {
+                                sleep.as_mut().reset(deadline);
+                                continue;
+                            }
+                            Some(Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT)))
+                        }
+                    };
+                    match next {
+                        Some(chunk) => {
+                            let chunk = chunk?;
+                            last_activity = tokio::time::Instant::now();
+                            yield chunk;
+                        }
+                        None => break,
+                    }
+                }
             } else {
-                let mut reader: Reader = Box::pin(StreamReader::new(wire));
+                let wire_bytes = Arc::new(AtomicU64::new(0));
+                let timed_wire = timed_wire_stream(response, idle_timeout, Arc::clone(&wire_bytes));
+                let mut reader: Reader = Box::pin(StreamReader::new(timed_wire));
                 for layer in self.layers.into_iter().rev() {
                     reader = decoder(reader, layer, &mut self._permit).await?;
                 }
                 let mut decoded = ReaderStream::with_capacity(reader, BLOCK);
-                while let Some(chunk) = decoded.next().await { yield chunk?; }
+                let mut total_decoded: u64 = 0;
+                let mut last_activity = tokio::time::Instant::now();
+                let sleep = tokio::time::sleep(idle_timeout);
+                tokio::pin!(sleep);
+                loop {
+                    let next: Option<io::Result<Bytes>> = tokio::select! {
+                        biased;
+                        item = decoded.next() => item,
+                        () = &mut sleep => {
+                            let deadline = last_activity + idle_timeout;
+                            if tokio::time::Instant::now() < deadline {
+                                sleep.as_mut().reset(deadline);
+                                continue;
+                            }
+                            Some(Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT)))
+                        }
+                    };
+                    let Some(chunk) = next else { break };
+                    let next = chunk?;
+                    last_activity = tokio::time::Instant::now();
+                    total_decoded = total_decoded.saturating_add(next.len() as u64);
+                    if max_decoded_bytes.is_some_and(|limit| total_decoded > limit as u64) {
+                        Err::<(), io::Error>(io::Error::other(DecompressedLimitExceeded))?;
+                    }
+                    let wire = wire_bytes.load(Ordering::Relaxed).max(1);
+                    if total_decoded > RATIO_GRACE_BYTES
+                        && total_decoded > wire.saturating_mul(MAX_EXPANSION_RATIO)
+                    {
+                        Err::<(), io::Error>(io::Error::other(DecompressedLimitExceeded))?;
+                    }
+                    yield next;
+                }
             }
             drop(self._permit);
         }
@@ -187,21 +311,16 @@ impl Decoding {
         self,
         response: reqwest::Response,
         limit: usize,
+        idle_timeout: Duration,
     ) -> Result<Bytes, &'static str> {
         if self.layers.is_empty() && response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(LARGE);
         }
         let mut raw = Buffer::new()?;
-        let stream = self.stream(response);
+        let stream = self.stream(response, idle_timeout, None);
         futures_util::pin_mut!(stream);
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|err| {
-                if err.get_ref().is_some_and(|e| e.is::<BudgetExceeded>()) {
-                    EXHAUSTED
-                } else {
-                    "upstream_body_error"
-                }
-            })?;
+            let chunk = chunk.map_err(|err| error_reason(&err))?;
             raw.extend(&chunk, limit)?;
         }
         raw.finish()

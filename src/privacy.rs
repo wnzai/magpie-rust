@@ -182,13 +182,19 @@ impl PrivacyVault {
         (out, count)
     }
 
+    /// Redacts sensitive strings inside an already-parsed JSON request `Value` in-place.
+    pub fn redact_request_value(&self, val: &mut Value) -> u64 {
+        let mut total = 0u64;
+        self.redact_value(val, None, &mut total);
+        total
+    }
+
     /// Redacts sensitive strings inside a JSON request body. Returns `(bytes, replacements)`.
     pub fn redact_request_json(&self, body: &Bytes) -> (Bytes, u64) {
         let Ok(mut val) = serde_json::from_slice::<Value>(body) else {
             return (body.clone(), 0);
         };
-        let mut total = 0u64;
-        self.redact_value(&mut val, None, &mut total);
+        let total = self.redact_request_value(&mut val);
         if total == 0 {
             return (body.clone(), 0);
         }

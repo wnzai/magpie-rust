@@ -712,13 +712,22 @@ fn effort_to_anthropic_thinking(
 }
 
 pub fn request(bytes: &Bytes) -> Result<(Bytes, bool), BridgeReject> {
+    let v: V = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            "invalid_messages_request",
+            "request is malformed or missing required fields",
+        )
+    })?;
+    request_from_value(v)
+}
+
+pub fn request_from_value(mut v: V) -> Result<(Bytes, bool), BridgeReject> {
     let invalid = || {
         (
             "invalid_messages_request",
             "request is malformed or missing required fields",
         )
     };
-    let mut v: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if fields(
         &v,
         "model messages system max_tokens temperature top_p top_k stream tools tool_choice stop_sequences thinking output_config metadata context_management cache_control service_tier speed",
@@ -1385,16 +1394,26 @@ pub fn stream(
 /// Translates an Anthropic Messages request to an OpenAI Responses API request.
 /// Supports text, images (base64/URL -> `input_image`), PDF documents (`input_file`),
 /// custom function tools, `web_search_20250305` -> `web_search_preview`, and `thinking` -> `reasoning`.
+#[cfg(test)]
 pub fn messages_to_responses_request(bytes: &Bytes) -> Result<(Bytes, bool), BridgeReject> {
+    let v: V = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            "invalid_messages_request",
+            "request is malformed or missing required fields",
+        )
+    })?;
+    messages_to_responses_request_from_value(&v)
+}
+
+pub fn messages_to_responses_request_from_value(v: &V) -> Result<(Bytes, bool), BridgeReject> {
     let invalid = || {
         (
             "invalid_messages_request",
             "request is malformed or missing required fields",
         )
     };
-    let v: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if fields(
-        &v,
+        v,
         "model messages system max_tokens temperature top_p top_k stream tools tool_choice stop_sequences thinking output_config metadata context_management cache_control service_tier speed",
     )
     .is_none()
@@ -2344,15 +2363,24 @@ fn push_anthropic_blocks(messages: &mut Vec<V>, role: &str, mut blocks: Vec<V>) 
 /// Translates an OpenAI Chat Completions request to an Anthropic Messages request.
 /// Returns `(translated_bytes, streaming, include_usage)`.
 pub fn chat_request(bytes: &Bytes) -> Result<(Bytes, bool, bool), BridgeReject> {
+    let v: V = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            "invalid_chat_request",
+            "request is malformed or missing required fields",
+        )
+    })?;
+    chat_request_from_value(&v)
+}
+
+pub fn chat_request_from_value(v: &V) -> Result<(Bytes, bool, bool), BridgeReject> {
     let invalid = || {
         (
             "invalid_chat_request",
             "request is malformed or missing required fields",
         )
     };
-    let v: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if fields(
-        &v,
+        v,
         "model messages max_tokens max_completion_tokens temperature top_p stream stream_options stop tools tool_choice parallel_tool_calls n reasoning_effort user metadata store prompt_cache_key response_format web_search_options",
     )
     .is_none()
@@ -3341,13 +3369,25 @@ pub fn responses_request_with_sessions(
     bytes: &Bytes,
     sessions: Option<&SessionStore>,
 ) -> Result<(Bytes, bool), ResponsesReject> {
+    let v: V = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            "invalid_responses_request",
+            "request is malformed or missing required fields",
+        )
+    })?;
+    responses_request_with_sessions_from_value(&v, sessions)
+}
+
+pub fn responses_request_with_sessions_from_value(
+    v: &V,
+    sessions: Option<&SessionStore>,
+) -> Result<(Bytes, bool), ResponsesReject> {
     let invalid = || {
         (
             "invalid_responses_request",
             "request is malformed or missing required fields",
         )
     };
-    let v: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let obj = v.as_object().ok_or_else(invalid)?;
 
     let prev_id = match obj.get("previous_response_id").filter(|x| !x.is_null()) {
@@ -3416,7 +3456,7 @@ pub fn responses_request_with_sessions(
     };
 
     const ALLOWED: &str = "model input instructions max_output_tokens temperature top_p stream tools tool_choice parallel_tool_calls store background text previous_response_id conversation reasoning include prompt_cache_key prompt_cache_retention client_metadata metadata service_tier truncation";
-    if fields(&v, ALLOWED).is_none() {
+    if fields(v, ALLOWED).is_none() {
         return Err((
             "unsupported_responses_field",
             "request contains fields that cannot be equivalently translated to Anthropic Messages",

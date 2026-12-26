@@ -594,6 +594,7 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 pub struct RegistryStore {
     path: Option<PathBuf>,
     state: Mutex<(Option<FileStamp>, Arc<Registry>)>,
+    reload_lock: Mutex<()>,
     rr_counters: Mutex<HashMap<String, u64>>,
 }
 
@@ -606,27 +607,48 @@ impl RegistryStore {
         Ok(Self {
             path,
             state: Mutex::new((stamp, Arc::new(registry))),
+            reload_lock: Mutex::new(()),
             rr_counters: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn snapshot(&self) -> Arc<Registry> {
-        let mut guard = self.state.lock().expect("registry lock poisoned");
-        if let Some(path) = &self.path {
-            let current_stamp = file_stamp(path);
-            if current_stamp != guard.0 {
-                match load_with_stamp(path) {
-                    Ok((new_stamp, reg)) => {
-                        *guard = (new_stamp, Arc::new(reg));
-                    }
-                    Err(_) if current_stamp.is_none() => {
-                        *guard = (None, Arc::new(Registry::default()));
-                    }
-                    Err(_) => {}
-                }
+        let Some(path) = &self.path else {
+            return Arc::clone(&self.state.lock().expect("registry lock poisoned").1);
+        };
+        let current_stamp = file_stamp(path);
+        {
+            let guard = self.state.lock().expect("registry lock poisoned");
+            if current_stamp == guard.0 {
+                return Arc::clone(&guard.1);
             }
         }
-        Arc::clone(&guard.1)
+        let _reload = self
+            .reload_lock
+            .lock()
+            .expect("registry reload lock poisoned");
+        let latest_stamp = file_stamp(path);
+        {
+            let guard = self.state.lock().expect("registry lock poisoned");
+            if latest_stamp == guard.0 {
+                return Arc::clone(&guard.1);
+            }
+        }
+        match load_with_stamp(path) {
+            Ok((new_stamp, reg)) => {
+                let reg = Arc::new(reg);
+                let mut guard = self.state.lock().expect("registry lock poisoned");
+                *guard = (new_stamp, Arc::clone(&reg));
+                reg
+            }
+            Err(_) if latest_stamp.is_none() => {
+                let reg = Arc::new(Registry::default());
+                let mut guard = self.state.lock().expect("registry lock poisoned");
+                *guard = (None, Arc::clone(&reg));
+                reg
+            }
+            Err(_) => Arc::clone(&self.state.lock().expect("registry lock poisoned").1),
+        }
     }
 
     /// Resolves a `group/<name>` or `<provider>/<model>` spec into ordered candidates.
@@ -881,12 +903,69 @@ where
     }
 }
 
+#[cfg(unix)]
+fn apply_no_follow(opts: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    opts.custom_flags(0x0100); // O_NOFOLLOW
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    opts.custom_flags(0x20000); // O_NOFOLLOW
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    opts.custom_flags(0x10000); // O_NOFOLLOW
+}
+
+fn reject_non_regular_lock_path(lock_path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(io::Error::other(
+            "refusing symlink or non-regular lock file",
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn verify_opened_lock_file(lock_path: &Path, file: &fs::File) -> io::Result<()> {
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(io::Error::other("refusing non-regular lock file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let path_meta = fs::symlink_metadata(lock_path)?;
+        if path_meta.file_type().is_symlink()
+            || !path_meta.is_file()
+            || path_meta.dev() != fd_meta.dev()
+            || path_meta.ino() != fd_meta.ino()
+        {
+            return Err(io::Error::other("refusing symlink or replaced lock file"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lock_path;
+    Ok(())
+}
+
 /// Best-effort shared lock on `magpie.lock` for concurrent readers.
 /// Never creates files or directories, and silently falls back to an unlocked
 /// read if `magpie.lock` does not exist or the directory is read-only.
 fn try_lock_shared_registry_dir(dir: &Path) -> Option<RegistryLockGuard> {
     let lock_path = dir.join("magpie.lock");
-    let file = OpenOptions::new().read(true).open(&lock_path).ok()?;
+    reject_non_regular_lock_path(&lock_path).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    apply_no_follow(&mut opts);
+    let file = opts.open(&lock_path).ok()?;
+    verify_opened_lock_file(&lock_path, &file).ok()?;
     fs2::FileExt::lock_shared(&file).ok()?;
     Some(RegistryLockGuard(file))
 }
@@ -950,13 +1029,21 @@ impl Drop for RegistryLockGuard {
 fn lock_registry_dir(dir: &Path, target_path: &Path) -> Result<RegistryLockGuard, String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let lock_path = dir.join("magpie.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
+    reject_non_regular_lock_path(&lock_path)
+        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        apply_no_follow(&mut opts);
+    }
+    let lock_file = opts
         .open(&lock_path)
         .map_err(|e| format!("cannot write {}: {e}", target_path.display()))?;
+    verify_opened_lock_file(&lock_path, &lock_file)
+        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2078,6 +2165,7 @@ mod tests {
         let store = RegistryStore {
             path: None,
             state: Mutex::new((None, Arc::new(reg))),
+            reload_lock: Mutex::new(()),
             rr_counters: Mutex::new(HashMap::new()),
         };
 
@@ -2219,6 +2307,7 @@ mod tests {
         let store = RegistryStore {
             path: None,
             state: Mutex::new((None, Arc::new(reg))),
+            reload_lock: Mutex::new(()),
             rr_counters: Mutex::new(HashMap::new()),
         };
 

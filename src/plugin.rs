@@ -540,6 +540,7 @@ pub(crate) fn selection<'a>(
 
 // Only the chat endpoint is supported. A missing or unsafe route fails closed,
 // even if another agent binding or a legacy default upstream is configured.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     state: &Gateway,
     reg: &registry::Registry,
@@ -547,6 +548,8 @@ pub(crate) fn prepare(
     method: &axum::http::Method,
     route: &str,
     body: &Bytes,
+    parsed_json: Option<&mut Value>,
+    raw_idx: Option<&crate::RawObjectIndex>,
     caller: Option<&share::CallerKey>,
 ) -> Option<PreparedCandidate> {
     if method != axum::http::Method::POST
@@ -575,7 +578,7 @@ pub(crate) fn prepare(
         target: Url::parse(&saved.gateway).ok()?,
         path: route.to_owned(),
         mode: None,
-        body: crate::rewrite_model(body, model, true)?,
+        body: crate::rewrite_model_from(body, parsed_json, raw_idx, model, true)?,
         headers: crate::openai_bridge_headers(&key, None)?,
         streaming: false,
         include_usage: false,

@@ -322,79 +322,217 @@ pub fn validated(
 
         loop {
             let next = upstream.next().await;
-            let eof = next.is_none();
             let chunk = match next {
                 Some(Ok(chunk)) => chunk,
                 Some(Err(err)) => {
-                    report_error("upstream_body_error");
+                    report_error(crate::decompress::error_reason(&err));
                     Err(err)?
                 }
-                None => Bytes::new(),
+                None => {
+                    if pending_cr && line_is_empty {
+                        let ev = Bytes::from(std::mem::take(&mut event));
+                        yield finish_event(
+                            ev,
+                            mode,
+                            &mut tools_seen,
+                            &mut chat,
+                            &mut messages,
+                            &mut responses,
+                            &report_error,
+                        )?;
+                    }
+                    match mode {
+                        Mode::Responses => {
+                            if !event.is_empty() || !responses.terminated {
+                                let reason = "incomplete_responses_stream";
+                                report_error(reason);
+                                Err(io::Error::other(reason))?;
+                            }
+                        }
+                        Mode::Messages => {
+                            if !event.is_empty() || !messages.terminated {
+                                let reason = "incomplete_messages_stream";
+                                report_error(reason);
+                                Err(io::Error::other(reason))?;
+                            }
+                        }
+                        Mode::ChatCompletions => {
+                            if !event.is_empty() || !chat.terminated {
+                                let reason = "incomplete_chat_stream";
+                                report_error(reason);
+                                Err(io::Error::other(reason))?;
+                            }
+                        }
+                        Mode::Default => {
+                            if !event.is_empty() {
+                                yield Chunk::from(Bytes::from(event));
+                            }
+                        }
+                    }
+                    break;
+                }
             };
+            let bytes = chunk.as_ref();
+            if bytes.is_empty() {
+                continue;
+            }
+            let mut pos = 0usize;
+            let mut slice_start = 0usize;
             // A CR at a chunk boundary is kept pending so CRLF stays in the same event.
-            for byte in chunk.iter().copied().map(Some).chain(eof.then_some(None)) {
-                if pending_cr && byte != Some(b'\n') {
+            if pending_cr {
+                pending_cr = false;
+                if bytes[0] == b'\n' {
+                    if event.len() + 1 > MAX_EVENT_BYTES {
+                        let reason = "sse_event_too_large";
+                        report_error(reason);
+                        Err(io::Error::other(reason))?;
+                    }
+                    event.push(b'\n');
+                    pos = 1;
+                    slice_start = 1;
                     if line_is_empty {
-                        yield finish_event(&mut event, mode, &mut tools_seen, &mut chat, &mut messages, &mut responses, &report_error)?;
+                        let ev = Bytes::from(std::mem::take(&mut event));
+                        yield finish_event(
+                            ev,
+                            mode,
+                            &mut tools_seen,
+                            &mut chat,
+                            &mut messages,
+                            &mut responses,
+                            &report_error,
+                        )?;
+                    }
+                    line_is_empty = true;
+                } else {
+                    if line_is_empty {
+                        let ev = Bytes::from(std::mem::take(&mut event));
+                        yield finish_event(
+                            ev,
+                            mode,
+                            &mut tools_seen,
+                            &mut chat,
+                            &mut messages,
+                            &mut responses,
+                            &report_error,
+                        )?;
                     }
                     line_is_empty = true;
                 }
-                pending_cr = byte == Some(b'\r');
-                let Some(byte) = byte else { break };
-                event.push(byte);
-                if event.len() > MAX_EVENT_BYTES {
-                    let reason = "sse_event_too_large";
-                    report_error(reason);
-                    Err(io::Error::other(reason))?;
-                }
-                match byte {
-                    b'\n' => {
-                        if line_is_empty {
-                            yield finish_event(&mut event, mode, &mut tools_seen, &mut chat, &mut messages, &mut responses, &report_error)?;
+            }
+            while pos < bytes.len() {
+                let rest = &bytes[pos..];
+                let rel = rest.iter().position(|&b| b == b'\n' || b == b'\r');
+                match rel {
+                    None => {
+                        let cur_len = if event.is_empty() {
+                            pos - slice_start
+                        } else {
+                            event.len()
+                        };
+                        if cur_len + rest.len() > MAX_EVENT_BYTES {
+                            let reason = "sse_event_too_large";
+                            report_error(reason);
+                            Err(io::Error::other(reason))?;
                         }
-                        line_is_empty = true;
+                        if !event.is_empty() {
+                            event.extend_from_slice(rest);
+                        }
+                        line_is_empty = false;
+                        pos = bytes.len();
                     }
-                    b'\r' => {}
-                    _ => line_is_empty = false,
+                    Some(offset) => {
+                        let delim = rest[offset];
+                        let seg_len = offset + 1;
+                        let cur_len = if event.is_empty() {
+                            pos - slice_start
+                        } else {
+                            event.len()
+                        };
+                        if cur_len + seg_len > MAX_EVENT_BYTES {
+                            let reason = "sse_event_too_large";
+                            report_error(reason);
+                            Err(io::Error::other(reason))?;
+                        }
+                        if !event.is_empty() {
+                            event.extend_from_slice(&rest[..seg_len]);
+                        }
+                        if offset > 0 {
+                            line_is_empty = false;
+                        }
+                        pos += seg_len;
+                        if delim == b'\n' {
+                            if line_is_empty {
+                                let ev = if event.is_empty() {
+                                    let s = chunk.slice(slice_start..pos);
+                                    slice_start = pos;
+                                    s
+                                } else {
+                                    slice_start = pos;
+                                    Bytes::from(std::mem::take(&mut event))
+                                };
+                                yield finish_event(
+                                    ev,
+                                    mode,
+                                    &mut tools_seen,
+                                    &mut chat,
+                                    &mut messages,
+                                    &mut responses,
+                                    &report_error,
+                                )?;
+                            }
+                            line_is_empty = true;
+                        } else if pos < bytes.len() {
+                            if bytes[pos] == b'\n' {
+                                let cur_len = if event.is_empty() {
+                                    pos - slice_start
+                                } else {
+                                    event.len()
+                                };
+                                if cur_len + 1 > MAX_EVENT_BYTES {
+                                    let reason = "sse_event_too_large";
+                                    report_error(reason);
+                                    Err(io::Error::other(reason))?;
+                                }
+                                if !event.is_empty() {
+                                    event.push(b'\n');
+                                }
+                                pos += 1;
+                            }
+                            if line_is_empty {
+                                let ev = if event.is_empty() {
+                                    let s = chunk.slice(slice_start..pos);
+                                    slice_start = pos;
+                                    s
+                                } else {
+                                    slice_start = pos;
+                                    Bytes::from(std::mem::take(&mut event))
+                                };
+                                yield finish_event(
+                                    ev,
+                                    mode,
+                                    &mut tools_seen,
+                                    &mut chat,
+                                    &mut messages,
+                                    &mut responses,
+                                    &report_error,
+                                )?;
+                            }
+                            line_is_empty = true;
+                        } else {
+                            pending_cr = true;
+                        }
+                    }
                 }
             }
-            if eof {
-                match mode {
-                    Mode::Responses => {
-                        if !event.is_empty() || !responses.terminated {
-                            let reason = "incomplete_responses_stream";
-                            report_error(reason);
-                            Err(io::Error::other(reason))?;
-                        }
-                    }
-                    Mode::Messages => {
-                        if !event.is_empty() || !messages.terminated {
-                            let reason = "incomplete_messages_stream";
-                            report_error(reason);
-                            Err(io::Error::other(reason))?;
-                        }
-                    }
-                    Mode::ChatCompletions => {
-                        if !event.is_empty() || !chat.terminated {
-                            let reason = "incomplete_chat_stream";
-                            report_error(reason);
-                            Err(io::Error::other(reason))?;
-                        }
-                    }
-                    Mode::Default => {
-                        if !event.is_empty() {
-                            yield Chunk::from(Bytes::from(event));
-                        }
-                    }
-                }
-                break;
+            if event.is_empty() && slice_start < bytes.len() {
+                event.extend_from_slice(&bytes[slice_start..]);
             }
         }
     }
 }
 
 fn finish_event(
-    event: &mut Vec<u8>,
+    event: Bytes,
     mode: Mode,
     tools_seen: &mut HashSet<u64>,
     chat: &mut ChatState,
@@ -402,7 +540,6 @@ fn finish_event(
     responses: &mut ResponsesState,
     report_error: &impl Fn(&'static str),
 ) -> io::Result<Chunk> {
-    let event = Bytes::from(std::mem::take(event));
     // Fast path: avoid heap allocation when an SSE event carries a single `data:` line.
     let mut data: Option<Cow<'_, [u8]>> = None;
     let mut event_name = None;
@@ -772,5 +909,61 @@ mod tests {
         let partial = Bytes::from_static(b"data: {\"id\":\"chatcmpl_1\",\"choices\":[{\"delta\":");
         let (_, err) = run_chat(vec![Ok(first), Ok(partial)]).await;
         assert_eq!(err, Some("incomplete_chat_stream"));
+    }
+
+    #[tokio::test]
+    async fn slice_scanner_handles_crlf_cr_splits_empty_chunks_and_max_event_bytes() {
+        let payload = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\r\n\r\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\r\r",
+            "data: [DONE]\n\n"
+        );
+        // Single multi-event chunk (zero-copy slice path).
+        let (out_single, err) = run_chat(vec![Ok(Bytes::from_static(payload.as_bytes()))]).await;
+        assert!(err.is_none());
+        assert_eq!(out_single.len(), 3);
+
+        // Split at every 1-byte boundary with interleaved empty chunks.
+        let mut one_byte_chunks = Vec::new();
+        for b in payload.as_bytes() {
+            one_byte_chunks.push(Ok(Bytes::copy_from_slice(&[*b])));
+            one_byte_chunks.push(Ok(Bytes::new()));
+        }
+        let (out_split, err) = run_chat(one_byte_chunks).await;
+        assert!(err.is_none());
+        assert_eq!(out_split, out_single);
+
+        // Split at every 2-byte boundary (splits inside \r\n and \r\r).
+        let two_byte_chunks: Vec<_> = payload
+            .as_bytes()
+            .chunks(2)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        let (out_two, err) = run_chat(two_byte_chunks).await;
+        assert!(err.is_none());
+        assert_eq!(out_two, out_single);
+
+        // Exact MAX_EVENT_BYTES passes; MAX_EVENT_BYTES + 1 fails with sse_event_too_large.
+        let prefix = b"data: ";
+        let suffix = b"\n\n";
+        let max_body_len = MAX_EVENT_BYTES - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(MAX_EVENT_BYTES);
+        exact.extend_from_slice(prefix);
+        exact.resize(prefix.len() + max_body_len, b'x');
+        exact.extend_from_slice(suffix);
+        assert_eq!(exact.len(), MAX_EVENT_BYTES);
+        let (_, err) = run_chat(vec![
+            Ok(Bytes::from(exact)),
+            Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+        ])
+        .await;
+        assert!(err.is_none());
+
+        let mut too_big = Vec::with_capacity(MAX_EVENT_BYTES + 1);
+        too_big.extend_from_slice(prefix);
+        too_big.resize(prefix.len() + max_body_len + 1, b'x');
+        too_big.extend_from_slice(suffix);
+        let (_, err) = run_chat(vec![Ok(Bytes::from(too_big))]).await;
+        assert_eq!(err, Some("sse_event_too_large"));
     }
 }
