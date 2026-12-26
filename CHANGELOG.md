@@ -5,7 +5,7 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-12-27
+## [0.13.0] - 2026-12-26
 
 ### Added
 
