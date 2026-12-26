@@ -11,80 +11,69 @@
 
 <h1>Magpie-Rust</h1>
 
-**La ceinture de sécurité de 6.7 MiB pour agents à clés API.**
+**Magpie-Rust est un projet indépendant en Rust, sans affiliation ni approbation de [yetone/magpie](https://github.com/yetone/magpie).**
 
-<a href="https://wnzai.github.io/magpie-rust/?lang=fr">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
-  <img src="assets/banner-light.svg" width="100%" alt="Magpie-Rust — La ceinture de sécurité de 6.7 MiB pour agents à clés API : 17× plus léger, 4.6 MiB RAM, +61 µs p50, bascule 429 et arrêt mobile" />
-</picture>
-</a>
+Utilisez des clés API, des modèles locaux ou des comptes OAuth compatibles avec Claude Code, Codex, OpenCode et Gemini CLI.
 
-### **2 h du matin : Claude Code bloque sur un `429` — ou un agent en boucle brûle votre facture d’API toute la nuit.**
-
-**Magpie-Rust est la ceinture de sécurité de `6.7 MiB` en Rust pur pour agents à clés API** (**17× plus léger**, `4.6 MiB` RAM au repos, `+61 µs` p50). Lancez `magpie-rust setup` pour connecter Claude Code, Codex, OpenCode ou Gemini CLI avec routage `429` et `usage`, anonymisation en mémoire, suivi des coûts, zéro double facturation `5xx` et arrêt mobile.
-
-[![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&color=2563EB&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&color=0B0B0E&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&color=0B0B0E&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust/releases) [![Binary](https://img.shields.io/badge/binary-6.7%20MiB-2563EB?style=flat-square&labelColor=F8FAFC)](docs/releases/v0.12.3.md) [![Idle RAM](https://img.shields.io/badge/idle%20RAM-4.6%20MiB-0B0B0E?style=flat-square&labelColor=F8FAFC)](docs/releases/v0.5.0.md#local-verification) [![p50 Overhead](https://img.shields.io/badge/p50-+61%20%C2%B5s-10B981?style=flat-square&labelColor=F8FAFC)](docs/releases/v0.5.0.md#local-verification) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=F8FAFC)](LICENSE) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?branch=main&style=flat-square&label=CI&color=2563EB&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml)
+Un groupe peut essayer un fournisseur de secours après une erreur HTTP 429. Par défaut, un POST qui reçoit une erreur 503 n’est pas renvoyé à un autre fournisseur.
 
 **[🌐 Site web](https://wnzai.github.io/magpie-rust/?lang=fr)** · **[🕹️ Démo interactive](https://wnzai.github.io/magpie-rust/?lang=fr#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-android-v0.12.6-vc40-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
-**[Essai sans installation](https://wnzai.github.io/magpie-rust/#live-demo) · [Premier lancement et alertes](docs/first-run.md)**
-
-```sh
-brew install wnzai/tap/magpie-rust
-# ou : curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.6/scripts/install.sh | sh -s -- v0.12.6
-```
-
-```sh
-magpie-rust setup          # interactive wizard (provider, agent, up, smoke test)
-magpie-rust import-magpie  # one-click migrate providers, key pools & quotaGroups
-magpie-rust privacy on     # optional in-memory secret redaction
-magpie-rust quota          # tokens, USD cost, live upstream quotaGroups & failovers
-```
-
-<a href="https://wnzai.github.io/magpie-rust/?lang=fr#live-demo">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
-  <img src="docs/screenshots/demo-light.gif" width="900" alt="Scène interactive Magpie-Rust (simulée) : agents liés à provider/model, basculement de groupe sur 429, changement de profil, barres de quota, blocage des boucles et bouton PAUSE du téléphone." />
-</picture>
-</a>
-
-<sub>Démo simulée de la scène du site (aucune connexion locale, aucun appel payant) — <a href="https://wnzai.github.io/magpie-rust/?lang=fr#live-demo">essayez-la dans votre navigateur ↗</a></sub>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/showcase-dark.svg" />
-  <img src="assets/showcase-light.svg" alt="Agents → magpie-rust sur 127.0.0.1:8787 → pool de fournisseurs avec basculement de groupe sur 429, pont OpenAI ↔ Anthropic et coupe-circuit mobile." width="960" />
-</picture>
+[Notes de version](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) · [Tickets ouverts](https://github.com/wnzai/magpie-rust/issues) · [PR ouvertes](https://github.com/wnzai/magpie-rust/pulls) · [Contribuer](CONTRIBUTING.md)
 
 </div>
 
-### Pourquoi choisir Magpie-Rust
+### Nouveautés · v0.12.6
 
-| Critère | 🦀 **Magpie-Rust (`v0.12.3`)** | 🐦 **[Magpie](https://github.com/yetone/magpie) (`v0.1.7254`)** | 😵 **Clés directes** |
-| :--- | :--- | :--- | :--- |
-| **Connexion par abonnement (ChatGPT Pro / Claude Max)** | `auth import` + Passthrough d’abonnement (le même agent garde son abonnement + ceinture + bascule `429` vers clé API) | ✅ Partage d’abonnement inter-agents | ❌ |
-| **Binaire CLI (macOS arm64)** | **`6.7 MiB`** Rust pur (**17× plus léger**) | `111.1 MiB` binaire Go | — |
-| **Installeur macOS** | **`6.1 MiB`** DMG Tauri 2 (**7,4× plus léger**) | `44.5 MiB` DMG | — |
-| **RAM au repos / charge** | **`4.6 MiB`** repos · **`5.6 MiB`** charge | Runtime Go + GUI | — |
-| **Surcoût p50** | **`+61 µs`** JSON · **`+91 µs`** SSE (Apple M5) | Saut proxy Go | `0 µs` |
-| **Commandes CLI style Magpie** | ✅ `claude`/`codex`/`opencode`/`gemini`, `group`, `save`/`use`, `quota` | ✅ Natif | ❌ Édition manuelle |
-| **Claude Code & Codex 0.179.0** | ✅ Vérifié dans [`tests/clients.rs`](tests/clients.rs) | ✅ Natif | API native seule |
-| **Bascule `429` & pont** | ✅ Saut auto + pont OpenAI ↔ Anthropic fail-closed | ✅ Intégré | ❌ Bloque sur `429` |
-| **Anti-double-facturation `5xx`** | ✅ Sûr par défaut (`Idempotency-Key` / `--failover-on-5xx`) | Rejeu standard | ❌ Selon le client |
-| **Budgets anti-boucle** | ✅ `HTTP 400` local + blocage des doublons (`X-Magpie-Task-Id`) | ❌ Absent | ❌ Facture hors contrôle |
-| **Coupe-circuit mobile** | ✅ PWA HTTPS LAN + APK signé `~80 KiB` → `HTTP 503` | ❌ Absent | ❌ Pas d’arrêt distant |
-| **Restauration exacte** | ✅ `.magpie-rust.bak` sans perte (lit aussi `.magpie-rust.bak`) | Réécriture | ❌ Sauvegarde manuelle |
-| **Anonymisation de confidentialité** | ✅ `magpie-rust privacy on` (jetons stables, JSON/SSE/pont, RAM uniquement) | ✅ Intégré | ❌ Secrets en clair |
-| **Suivi des coûts** | ✅ Grille tarifaire intégrée + `price set`, colonne USD dans `quota` | ✅ Intégré | ❌ Vérifier les factures |
-| **Routage `usage`** | ✅ `failover` / `round-robin` / `usage` (moins utilisé d’abord) | ✅ Intégré | ❌ Bascule manuelle |
-| **Partage LAN + quotas par appelant** | ✅ `magpie-rust share on` + `key add` (hachage SHA-256, limites jour/mois → `429`, `/api/status` protégé) | ✅ Intégré | ❌ Partager les vraies clés |
-| **Routage `pace`** | ✅ `routing=pace` (`quota_restant / temps_avant_reset` via `--quota-limit` & `--quota-reset`) | ✅ Intégré | ❌ Bascule manuelle |
-| **Pour qui (Who it's for)** | Utilisateurs de clés API, forfaits coding (GLM / Kimi / DeepSeek) et modèles locaux cherchant une ceinture contre les `429` et boucles | Utilisateurs mutualisant des abonnements ChatGPT Pro / Claude Max / Copilot | Clé unique, usage manuel léger |
+Avec `up --listen`, status et doctor affichent l’adresse active et signalent les ports clients différents. Les erreurs de démarrage sont visibles, les variables booléennes acceptent 1/0 et yes/no, et trois routes POST rejettent localement avec une erreur 400 les corps vides ou les objets JSON invalides.
 
-<sub>**Sources reproductibles :** tailles issues de `gh release view v0.12.3` et `gh api repos/yetone/magpie/releases/latest` (`v0.1.7254`) ; latence et RSS mesurés sur Apple M5 en mock local `v0.5.0` (`cargo run --release --locked --example overhead -- target/release/magpie-rust`).</sub>
+### Tester une requête · Passerelle réelle avec serveurs simulés
 
-> **Périmètre & passthrough :** Conçu pour les clés API, forfaits coding par clé (GLM, Kimi, DeepSeek, etc.) et modèles locaux — plus le **passthrough d’abonnement pour un même agent** (`magpie-rust claude passthrough`) avec budgets anti-boucle, coupe-circuit mobile et bascule `429` optionnelle.
->
+Dans le test, `POST /v1/messages` avec le modèle `group/safe-g` est envoyé à `p1/m1`. En cas de 429, `p2/m2` renvoie 200 et `x-magpie-provider: p2`. En cas de 503, le client reçoit 503 et le serveur de secours ne reçoit rien. Un service payant peut entraîner des frais.
+
+```sh
+cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
+```
+
+### Que peut-on migrer ?
+
+Comparez les versions publiées. Gardez Magpie si vous dépendez de son environnement de plugins, du routeur MCP ou du routage par intention.
+
+Magpie-Rust v0.12.6 · yetone/magpie v0.1.7767 · [Sources](https://github.com/yetone/magpie/blob/v0.1.7767/docs/reference.md) · [Tests](docs/migration.md)
+
+| Fonction | Couverture | Choix de migration |
+| --- | --- | --- |
+| Clés API et modèles | Équivalent | Importez les fournisseurs compatibles Anthropic Messages, OpenAI Chat et Responses, les groupes de clés, les listes de modèles et `quotaGroups`. Vérifiez les entrées ignorées. |
+| Configuration des clients | Partiel | Utilisez les quatre adaptateurs CLI ci-dessus. Gardez Magpie pour les autres intégrations comme Pi. |
+| Groupes de routage | Partiel | Recréez des groupes à un seul niveau. Remplacez `order` par `failover` et `rotate` par `round-robin`. Vérifiez `usage` et `pace`. Pas de `smart`, de groupes imbriqués ou de classement par intention. |
+| OAuth et abonnements | Partiel | Importez les identifiants de Codex, Claude ou Gemini. Vérifiez le modèle et le protocole. Gardez Magpie pour Copilot et les connexions par plugin. |
+| Plugins de fournisseur | Absent | Pas d’environnement Bun pour les plugins d’authentification OpenCode ou les paquets pi. Utilisez un service compatible ou gardez Magpie. |
+| Middleware de passerelle | Absent | Pas de hooks JavaScript `onRequest`, `onEvent` ou `onResponse`. Vérifiez vos règles de réécriture avant de migrer. |
+| Outils et extensions | Absent | Pas d’exécution d’outils de plugins, d’adaptateurs d’agents personnalisés, d’extensions d’exécution ou de pages de plugins. |
+| Plugins clients | Absent | Pas de synchronisation des plugins Claude ou des paquets Pi via Library. Gérez les extensions dans chaque client. |
+| MCP et bibliothèque | Absent | Pas de MCP Hub, de synchronisation des serveurs ou de compétences partagées. Gardez la configuration MCP du client et vérifiez les outils avant de traduire les protocoles. |
+| Partage et synchronisation | Partiel | Les clés LAN acceptent des plafonds journaliers de jetons et mensuels en USD. Gardez Magpie pour la configuration distante et la synchronisation WebDAV ou S3. |
+
+### Essayer un client
+
+Fermez Claude Code. Prévisualisez l’importation et vérifiez les avertissements. Sauvegardez le registre, importez les fournisseurs compatibles et créez un groupe avec vos modèles. Les identifiants compatibles peuvent être copiés. Utilisez `--no-logins` pour les exclure.
+
+```sh
+magpie-rust import-magpie --dry-run --no-logins
+magpie-rust import-magpie --no-logins
+magpie-rust group add safe-g models=p1/m1,p2/m2 routing=failover
+magpie-rust claude group/safe-g
+magpie-rust up
+magpie-rust doctor
+```
+
+La déconnexion restaure la configuration sauvegardée du client. Intégrez d’abord les modifications ultérieures. Le registre importé est conservé.
+
+```sh
+magpie-rust disconnect claude
+magpie-rust down
+```
+
 > Importez les identifiants OAuth d’une CLI connectée avec `magpie-rust auth import codex` (ou `claude`, `gemini`). Les jetons sont stockés dans `~/.config/magpie-rust/magpie.json` (mode Unix 0600). Vérifiez l’état avec `magpie-rust auth status` et choisissez un modèle disponible pour votre compte, par exemple `magpie-rust codex codex-oauth/gpt-5.6-luna`.
 
 ### Installation en une ligne
@@ -131,7 +120,7 @@ macOS arm64 / Linux x86_64. Le script vérifie le `.sha256` puis installe `magpi
 
 ## Pourquoi un périmètre plus restreint que [Magpie](https://github.com/yetone/magpie) ?
 
-Magpie-Rust transmet les noms de modèles et /v1/models tels quels. Aucun catalogue à synchroniser, marché d’extensions, MCP Hub ou classement automatique. Une API suffit, avec séparation par protocole si nécessaire.
+La passerelle peut fournir la liste des modèles configurés et remplacer le nom du groupe par le modèle sélectionné.
 
 L’application et la CLI partagent la même configuration. Fermez les clients. La connexion crée une sauvegarde .magpie-rust.bak et un marqueur .magpie-rust.json par fichier. La déconnexion restaure l’original exact ou supprime le nouveau fichier. Fusionnez manuellement les modifications ultérieures. doctor vérifie le port, la latence TCP et les clients. Utilisez --home DIR pour isoler le test.
 
@@ -153,9 +142,9 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 | `--openai-api-key` | `MAGPIE_RUST_OPENAI_API_KEY` | Clé indépendante réservée à OpenAI (CLI/env uniquement, jamais dans `magpie-rust.env`) |
 | `--shared-idempotency` | `MAGPIE_RUST_SHARED_IDEMPOTENCY` | Autorise le basculement POST avec un `Idempotency-Key` non vide |
 
-Basculement dans l’ordre uniquement en cas d’échec de connexion, délai dépassé, HTTP 429/5xx ou quota explicitement épuisé (402/422). Jamais après le début du flux ni sur un HTTP 200 vide. Le premier serveur peut avoir traité la requête malgré le délai dépassé. **Utilisez uniquement des cibles de confiance. Chaque serveur sollicité reçoit le corps initial et Authorization ou x-api-key. Aucune télémétrie.** Après envoi du POST, le basculement exige --shared-idempotency et une déduplication commune par Idempotency-Key entre serveurs de confiance.
+Un échec de connexion, une erreur 429 ou un quota explicitement épuisé (402/422) peut déclencher une bascule. Pour un POST avec erreur 5xx ou délai ambigu, utilisez --shared-idempotency avec une Idempotency-Key partagée ou activez --failover-on-5xx. Un renvoi peut entraîner des frais.
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [Notes de version v0.12.6](docs/releases/v0.12.6.md) (passerelles bidirectionnelles Chat ↔ Messages et Responses sans état, contrôle SSE, bascule 503 sécurisée et APK Android signé)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [Notes de version v0.12.6](docs/releases/v0.12.6.md)
 
 
 - **Quotas** — Limite la taille du corps par requête et le cumul des octets et des requêtes par X-Magpie-Task-Id. La réponse HTTP 400 indique dans error.message l’option à modifier et fournit reason, estimate et limit.
@@ -196,7 +185,7 @@ magpie-rust serve
 
 `http://127.0.0.1:8787` · `curl http://127.0.0.1:8787/healthz` — GET /healthz renvoie 200 ok si la passerelle fonctionne, sans vérifier le serveur cible ni les identifiants.
 
-Magpie-Rust transmet les noms de modèles et /v1/models tels quels. Aucun catalogue à synchroniser, marché d’extensions, MCP Hub ou classement automatique. Une API suffit, avec séparation par protocole si nécessaire.
+La passerelle peut fournir la liste des modèles configurés et remplacer le nom du groupe par le modèle sélectionné.
 
 
 
@@ -355,6 +344,10 @@ Apple M5 avec réponse locale simulée immédiate, hors temps de traitement du m
 
 Apple M5 (10 cœurs) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
+**Taille de la CLI** · Tailles des fichiers CLI macOS arm64 en octets et rapport arrondi. Comparez le binaire extrait à l’exécutable autonome de Magpie.
+
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [Reproduire avec un serveur simulé](docs/migration.md#cli-size-check)
+
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
 | API | p50 Direct | p50 Magpie-Rust | p99 Direct | p99 Magpie-Rust | Débit (Direct) | Débit (Magpie-Rust) |
@@ -364,7 +357,7 @@ Apple M5 (10 cœurs) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
 Avec les réglages par défaut, 200 requêtes de chauffe puis 2000 en série. Débit sur 32 connexions simultanées pendant 5 s sans détection des doublons, car le seuil est de 4096 corps distincts en 2 s (environ 2000/s). `--duplicate-window-ms 0` · `duplicate_tracker_capacity`
 
-v0.4.x · JSON +51 µs p50 · SSE +82 µs p50 · 15.3k / 7.4k req/s · RSS 3.6 → 5.6 MiB
+
 
 ```sh
 cargo build --release --locked
@@ -390,7 +383,7 @@ Priorité décroissante — CLI → `MAGPIE_RUST_*` → `$MAGPIE_RUST_CONFIG` (`
 ## Confidentialité et limites
 
 - Les journaux JSON sur stderr (request, response_usage) excluent paramètres de requête, corps, invites, texte du modèle, identifiants d’accès et ID de tâche bruts.
-- Basculement dans l’ordre uniquement en cas d’échec de connexion, délai dépassé, HTTP 429/5xx ou quota explicitement épuisé (402/422). Jamais après le début du flux ni sur un HTTP 200 vide. Le premier serveur peut avoir traité la requête malgré le délai dépassé. Après envoi du POST, le basculement exige --shared-idempotency et une déduplication commune par Idempotency-Key entre serveurs de confiance.
+Un échec de connexion, une erreur 429 ou un quota explicitement épuisé (402/422) peut déclencher une bascule. Pour un POST avec erreur 5xx ou délai ambigu, utilisez --shared-idempotency avec une Idempotency-Key partagée ou activez --failover-on-5xx. Un renvoi peut entraîner des frais.
 - L’analyse de l’usage lit au plus 1 MiB de JSON non compressé. Chaque événement SSE est limité à 1 MiB. Un flux compressé entraîne unsupported_sse_encoding.
 - HTTP → `x-magpie-estimate-bytes`, `x-magpie-limit-bytes` · `X-Magpie-Task-Id` → `x-magpie-task-requests`, `x-magpie-task-input-bytes`
 - HTTP 400 → `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, `duplicate_tracker_capacity`
@@ -442,7 +435,7 @@ Non, il fonctionne exclusivement sur votre réseau local (LAN) en HTTPS (`compan
 <details>
 <summary><strong>Pourquoi garder un périmètre plus restreint que Magpie ?</strong></summary>
 
-Magpie-Rust se concentre sur une couche de sécurité locale en Rust pur de `6.7 MiB` (`4.6 MiB` de RAM au repos, `+61 µs` JSON p50) qui transmet tels quels les ID de modèle et `/v1/models`. Il omet volontairement catalogue susceptible de dériver, marché d’extensions, MCP Hub et classifieur automatique afin de minimiser la maintenance et les points de défaillance.
+La passerelle peut fournir la liste des modèles configurés et remplacer le nom du groupe par le modèle sélectionné.
 
 </details>
 
@@ -457,7 +450,7 @@ Claude Code, Codex et OpenCode interprètent `429` comme une limitation temporai
 
 | Document | Contenu |
 | --- | --- |
-| [Notes de version (`v0.12.6`)](docs/releases/v0.12.6.md) | Récupération du journal, réponses compressées et tableaux de bord |
+| [Notes de version (`v0.12.6`)](docs/releases/v0.12.6.md) | Avec `up --listen`, status et doctor affichent l’adresse active et signalent les ports clients différents. Les erreurs de démarrage sont visibles, les variables booléennes acceptent 1/0 et yes/no, et trois routes POST rejettent localement avec une erreur 400 les corps vides ou les objets JSON invalides. |
 | [Journal des changements (`CHANGELOG`)](CHANGELOG.md) | Historique complet version par version |
 | [Architecture](docs/architecture.md) | Flux des requêtes, garde-fous, limites des ponts et porte de pause |
 | [Guide de déploiement](docs/deployment.md) | Binaires précompilés, Docker Compose, contrôles de santé et isolation |
@@ -478,11 +471,12 @@ cargo fmt --check && cargo test --locked
 
 - Partagez votre configuration ou lancez un échange dans [GitHub Discussions](https://github.com/wnzai/magpie-rust/discussions).
 - Signalez un bug ou proposez une fonctionnalité via [GitHub Issues](https://github.com/wnzai/magpie-rust/issues).
+- [Signaler un problème](https://github.com/wnzai/magpie-rust/issues/new?template=bug_report.yml) · [Proposer une fonction](https://github.com/wnzai/magpie-rust/issues/new?template=feature_request.yml) · [PR ouvertes](https://github.com/wnzai/magpie-rust/pulls)
 - Consultez [`CONTRIBUTING.md`](CONTRIBUTING.md) pour les consignes détaillées.
 
 ## Projets associés et remerciements
 
-> **Remerciements :** Un grand merci à [@yetone](https://github.com/yetone) et au projet **[yetone/magpie](https://github.com/yetone/magpie)** (51K★) pour avoir popularisé le pool unifié multi-forfaits. Magpie-Rust est une réécriture indépendante en Rust pur : binaire 17× plus léger (`6.7 MiB`), protection anti-double-facturation `5xx`, budgets anti-boucle et arrêt d’urgence sur mobile.
+> Magpie-Rust est un projet indépendant en Rust, sans affiliation ni approbation de [yetone/magpie](https://github.com/yetone/magpie).
 
 Autres projets open source de [@wnzai](https://github.com/wnzai) :
 
