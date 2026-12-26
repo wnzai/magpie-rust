@@ -246,12 +246,14 @@ def main() -> int:
         raise SystemExit("Usage: check-metrics.py [--check-binary <path>]")
 
     cargo_ver = load_cargo_version()
-    bench = json.loads((ROOT / "docs/benchmarks.json").read_text(encoding="utf-8"))
+    metrics = json.loads((ROOT / "docs/benchmarks.json").read_text(encoding="utf-8"))
+    local = metrics["local_build"]
+    bench = metrics["published_baselines"]
     errors: list[str] = []
 
-    if bench["version"] != cargo_ver:
+    if local["version"] != cargo_ver:
         errors.append(
-            f"docs/benchmarks.json version ({bench['version']}) != Cargo.toml ({cargo_ver})"
+            f"docs/benchmarks.json local build ({local['version']}) != Cargo.toml ({cargo_ver})"
         )
 
     # Verify arithmetic consistency inside docs/benchmarks.json
@@ -371,17 +373,18 @@ def main() -> int:
             return 1
         actual_bytes = check_binary.stat().st_size
         actual_mib = actual_bytes / (1024 * 1024)
-        expected_mib = float(bench["cli_binary_mib"])
+        expected_mib = local["cli_binary_bytes"] / (1024 * 1024)
         if abs(actual_mib - expected_mib) >= 0.2:
             print(
                 f"::warning::macOS arm64 CLI binary is {actual_bytes} B ({actual_mib:.2f} MiB), "
-                f"which differs from docs/benchmarks.json ({bench['cli_binary_mib']} MiB). "
-                "Update docs/benchmarks.json and published metrics before the next release.",
+                f"which differs from the local v{cargo_ver} build ({expected_mib:.2f} MiB). "
+                "Check the release build and measurement environment.",
                 file=sys.stderr,
             )
 
     print(
-        f"Published metrics check OK (v{cargo_ver}: {bench['cli_binary_mib']} MiB binary, "
+        f"Local build version v{cargo_ver} matches Cargo.toml. "
+        f"Published historical baselines check OK ({bench['cli_binary_mib']} MiB binary, "
         f"{bench['cli_size_ratio']}× vs yetone/magpie {bench['yetone_magpie_version']} {bench['yetone_cli_mib']} MiB, "
         f"{bench['idle_ram_mib']} MiB idle RAM, {bench['dmg_mib']} MiB DMG / {bench['dmg_size_ratio']}× vs {bench['yetone_dmg_mib']} MiB)."
     )
