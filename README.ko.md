@@ -60,7 +60,7 @@ Magpie-Rust v0.12.7 · yetone/magpie v0.1.7769 · [비교 자료](https://github
 
 ### 클라이언트 하나로 시작
 
-Claude Code를 닫고 가져오기를 미리 본 뒤 경고를 확인하세요. 기존 설정을 백업하고 지원되는 제공자를 가져와 실제 모델 ID로 그룹을 만드세요. 지원되는 로그인 정보도 복사될 수 있습니다. 제외하려면 `--no`-logins를 사용하세요.
+Claude Code를 닫고 가져오기를 미리 본 뒤 경고를 확인하세요. 기존 설정을 백업하고 지원되는 제공자를 가져와 실제 모델 ID로 그룹을 만드세요. 지원되는 로그인 정보도 복사될 수 있습니다. 제외하려면 `--no-logins`를 사용하세요.
 
 ```sh
 magpie-rust import-magpie --dry-run --no-logins
