@@ -490,27 +490,20 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 ## 网关开销
 
-在 Apple M5（10 核）、macOS 26.5 上，用 release 构建对本进程内立即响应的 mock 上游实测，每个请求带 4 KiB 请求体和 `x-api-key`。流式回复是 22 个逐块发送的 Anthropic 风格 SSE 事件。“直连”指同一客户端不经 Magpie-Rust 直接请求 mock，取三次运行的中位数：
-
-**CLI 大小核验** · macOS arm64 CLI 文件大小（字节），比值取整。对比解压后的程序和上游独立可执行文件。
-
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI 大小核验](docs/migration.md#cli-size-check)
-
-**v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
-
-| 场景 | 直连 p50 | 经 Magpie-Rust p50 | 直连 p99 | 经 Magpie-Rust p99 | 直连吞吐 | 经 Magpie-Rust 吞吐 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 非流式 JSON | 35 µs | 87 µs（+51 µs） | 67 µs | 108 µs（+41 µs） | 39,300 req/s | 15,300 req/s |
-| 流式 SSE | 201 µs | 285 µs（+82 µs） | 258 µs | 329 µs（+69 µs） | 23,000 req/s | 7,400 req/s |
-
-延迟是 200 次预热后的 2,000 次串行请求，使用默认参数。吞吐是 32 个并发连接持续 5 秒，并设 `--duplicate-window-ms 0`，因为默认的重复追踪器在 2 秒窗口内最多记录 4,096 个不同请求体，每秒新请求超过约 2,000 个时会返回 `duplicate_tracker_capacity`。Magpie-Rust 常驻内存空闲时 4.6 MiB，压测后 5.6 MiB。
-
-复现：
+在自己的硬件与构建环境下本地实测原生回环转发开销（不含模型推理、跨协议桥接、桌面端界面与手机端）：
 
 ```sh
 cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust
 ```
+
+[`examples/overhead.rs`](examples/overhead.rs) 会在同进程内启动立即响应的本机 mock 上游（约 4 KiB JSON 请求体并携带 `x-api-key`，流式场景返回含 20 个文本增量的 Anthropic 风格 SSE，每条事件单独分块），对比直连与经 Magpie-Rust 转发的表现：延迟以默认参数做 200 次预热 + 2,000 次串行请求；吞吐以 32 并发持续 5 秒并加 `--duplicate-window-ms 0`（默认重复检测在 2 秒窗口内最多记录 4,096 个不同请求体，超限会按设计返回 `duplicate_tracker_capacity`）。具体结果取决于硬件、系统与构建版本。
+
+**历史发布记录：** [v0.4.0 本地测量](docs/releases/v0.4.0.md#local-measurements) · [v0.5.0 本地验证](docs/releases/v0.5.0.md#local-verification) · [v0.9.1 macOS arm64 验证（空闲 RSS 4.6 MiB）](docs/releases/v0.9.1.md#local-verification-macos-arm64)
+
+**CLI 大小核验** · macOS arm64 CLI 文件大小（字节），比值取整。对比解压后的程序和上游独立可执行文件。
+
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI 大小核验](docs/migration.md#cli-size-check)
 
 ## 测试
 

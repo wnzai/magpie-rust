@@ -347,31 +347,20 @@ cd app && npm ci && npx tauri build
 
 ## 성능 측정
 
-Apple M5에서 즉시 응답하는 로컬 모의 서버로 측정했습니다. 모델 처리 시간은 제외했습니다. 그림은 요청 흐름을 설명합니다. 릴리스 빌드에서 프로세스 내 모의 서버에 직접 또는 Magpie-Rust을 통해 연결한 3회 측정의 중앙값입니다. SSE 이벤트마다 별도 청크를 사용합니다.
-
-Apple M5 (10코어) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
-
-**CLI 크기 확인** · macOS arm64 CLI 파일의 바이트 수와 반올림한 비율입니다. 압축을 푼 바이너리와 업스트림의 단독 실행 파일을 비교하세요.
-
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI 크기 확인](docs/migration.md#cli-size-check)
-
-[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification-macos-arm64)
-
-**v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
-
-| API | p50 직접 연결 | p50 Magpie-Rust | p99 직접 연결 | p99 Magpie-Rust | 처리량 (직접 연결) | 처리량 (Magpie-Rust) |
-| --- | --- | --- | --- | --- | --- | --- |
-| JSON | 35 µs | 87 µs (+51 µs) | 67 µs | 108 µs (+41 µs) | 39,300 req/s | 15,300 req/s |
-| SSE | 201 µs | 285 µs (+82 µs) | 258 µs | 329 µs (+69 µs) | 23,000 req/s | 7,400 req/s |
-
-기본 설정에서 200회 예열 후 2000회 순차 측정했습니다. 처리량은 동시 연결 32개로 5초간 측정했습니다. 기본값은 2초에 4096종(초당 약 2000개)을 넘으면 거부하므로 중복 검사를 껐습니다. `--duplicate-window-ms 0` · `duplicate_tracker_capacity`
-
-
+사용자의 하드웨어와 빌드 환경에서 네이티브 로컬 전달 오버헤드를 직접 재현해 측정할 수 있습니다(모델 추론 시간, 프로토콜 브리지, 데스크톱 UI, 컴패니언 제외):
 
 ```sh
 cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust
 ```
+
+[`examples/overhead.rs`](examples/overhead.rs)는 같은 프로세스에서 즉시 응답하는 로컬 HTTP 모의 서버(약 4 KiB JSON 본문과 `x-api-key`, 스트리밍은 20개의 텍스트 델타를 이벤트별 청크로 보내는 Anthropic 형식 SSE)에 대해 직접 연결과 Magpie-Rust 경유를 비교합니다. 지연 시간은 기본 설정으로 200회 예열 후 2,000회 순차 요청으로, 처리량은 동시 연결 32개로 5초간 `--duplicate-window-ms 0`으로 측정합니다(기본 중복 감지기는 2초 창에 서로 다른 요청 4,096개를 넘으면 설계상 `duplicate_tracker_capacity`를 반환합니다). 결과는 하드웨어, OS 및 빌드에 따라 달라집니다.
+
+**과거 릴리스 기록:** [v0.4.0 로컬 측정](docs/releases/v0.4.0.md#local-measurements) · [v0.5.0 로컬 검증](docs/releases/v0.5.0.md#local-verification) · [v0.9.1 macOS arm64 검증(유휴 RSS 4.6 MiB)](docs/releases/v0.9.1.md#local-verification-macos-arm64)
+
+**CLI 크기 확인** · macOS arm64 CLI 파일의 바이트 수와 반올림한 비율입니다. 압축을 푼 바이너리와 업스트림의 단독 실행 파일을 비교하세요.
+
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI 크기 확인](docs/migration.md#cli-size-check)
 
 ## 설정
 

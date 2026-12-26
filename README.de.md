@@ -347,31 +347,20 @@ Bei 429 vermuten Clients eine Ratenbegrenzung, wiederholen Anfragen oder verberg
 
 ## Messwerte
 
-Apple M5 mit sofort antwortendem lokalem Testserver, ohne Modelllaufzeit. Die Grafik zeigt den Ablauf schematisch. Median aus drei Läufen im Release-Modus, direkt oder über Magpie-Rust zum Testserver im selben Prozess. Pro SSE-Ereignis ein eigener Chunk.
-
-Apple M5 (10 Kerne) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
-
-**CLI-Größe prüfen** · Dateigrößen der macOS-arm64-CLI in Byte und gerundetes Verhältnis. Vergleiche das entpackte Programm mit der eigenständigen Magpie-Datei.
-
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI-Größe prüfen](docs/migration.md#cli-size-check)
-
-[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification-macos-arm64)
-
-**v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
-
-| API | p50 Direkt | p50 Magpie-Rust | p99 Direkt | p99 Magpie-Rust | Durchsatz (Direkt) | Durchsatz (Magpie-Rust) |
-| --- | --- | --- | --- | --- | --- | --- |
-| JSON | 35 µs | 87 µs (+51 µs) | 67 µs | 108 µs (+41 µs) | 39,300 req/s | 15,300 req/s |
-| SSE | 201 µs | 285 µs (+82 µs) | 258 µs | 329 µs (+69 µs) | 23,000 req/s | 7,400 req/s |
-
-Mit Standardwerten 200 Anfragen zum Aufwärmen, danach 2000 nacheinander. Durchsatz mit 32 parallelen Verbindungen über 5 s ohne Duplikatprüfung, da sonst über 4096 verschiedene Inhalte in 2 s (etwa 2000/s) abgelehnt werden. `--duplicate-window-ms 0` · `duplicate_tracker_capacity`
-
-
+Miss den lokalen Loopback-Weiterleitungs-Overhead direkt auf deiner eigenen Hardware und deinem Build (ohne Modelllaufzeit, Protokollbrücke, Desktop-UI oder Companion):
 
 ```sh
 cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust
 ```
+
+Der Benchmark [`examples/overhead.rs`](examples/overhead.rs) startet einen sofort antwortenden lokalen HTTP-Mock im selben Prozess (~4 KiB JSON-Body mit `x-api-key` sowie einen Anthropic-SSE-Stream mit 20 Text-Deltas, jeweils als einzelner Chunk) und vergleicht Direktzugriffe mit der Weiterleitung über Magpie-Rust: 200 Aufwärm- und 2.000 sequenzielle Anfragen mit Standardwerten für Latenz sowie 32 parallele Verbindungen über 5 s mit `--duplicate-window-ms 0` für Durchsatz (der Standard-Duplikatfilter begrenzt auf 4.096 unterschiedliche Bodies pro 2-s-Fenster und liefert `duplicate_tracker_capacity`). Die Ergebnisse hängen von Hardware, Betriebssystem und Build ab.
+
+**Historische Release-Messungen:** [v0.4.0 Lokale Messungen](docs/releases/v0.4.0.md#local-measurements) · [v0.5.0 Lokale Prüfung](docs/releases/v0.5.0.md#local-verification) · [v0.9.1 macOS-arm64-Prüfung (4.6 MiB RSS im Leerlauf)](docs/releases/v0.9.1.md#local-verification-macos-arm64)
+
+**CLI-Größe prüfen** · Dateigrößen der macOS-arm64-CLI in Byte und gerundetes Verhältnis. Vergleiche das entpackte Programm mit der eigenständigen Magpie-Datei.
+
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI-Größe prüfen](docs/migration.md#cli-size-check)
 
 ## Einstellungen
 

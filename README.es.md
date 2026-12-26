@@ -347,31 +347,20 @@ Se usa 400 porque los clientes interpretan 429 como limitación de frecuencia y 
 
 ## Rendimiento
 
-Apple M5 con respuesta simulada local inmediata. Se excluye el tiempo del modelo. El diagrama es ilustrativo. Mediana de tres ejecuciones en modo release, con acceso directo o mediante Magpie-Rust al simulador en el mismo proceso. Un bloque por evento SSE.
-
-Apple M5 (10 núcleos) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
-
-**Tamaño de la CLI** · Tamaños de los archivos CLI para macOS arm64 en bytes y proporción redondeada. Compara el binario extraído con el ejecutable independiente de Magpie.
-
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [Tamaño de la CLI](docs/migration.md#cli-size-check)
-
-[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification-macos-arm64)
-
-**v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
-
-| API | p50 Directo | p50 Magpie-Rust | p99 Directo | p99 Magpie-Rust | Rendimiento (Directo) | Rendimiento (Magpie-Rust) |
-| --- | --- | --- | --- | --- | --- | --- |
-| JSON | 35 µs | 87 µs (+51 µs) | 67 µs | 108 µs (+41 µs) | 39,300 req/s | 15,300 req/s |
-| SSE | 201 µs | 285 µs (+82 µs) | 258 µs | 329 µs (+69 µs) | 23,000 req/s | 7,400 req/s |
-
-Con valores predeterminados, 200 solicitudes de calentamiento y 2000 secuenciales. Para el rendimiento, 32 conexiones simultáneas durante 5 s sin detección de duplicados porque el límite es de 4096 cuerpos distintos en 2 s (unos 2000/s). `--duplicate-window-ms 0` · `duplicate_tracker_capacity`
-
-
+Mide la sobrecarga de reenvío local nativo en tu propio hardware y compilación (excluye inferencia del modelo, puentes entre protocolos, interfaz de escritorio y Companion):
 
 ```sh
 cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust
 ```
+
+El banco de pruebas [`examples/overhead.rs`](examples/overhead.rs) ejecuta un servidor HTTP simulado local en el mismo proceso con respuesta inmediata (~4 KiB de cuerpo JSON con `x-api-key` y un flujo SSE de estilo Anthropic con 20 deltas de texto enviados en un bloque por evento) y compara las solicitudes directas frente al paso por Magpie-Rust: 200 solicitudes de calentamiento y 2.000 secuenciales con los valores predeterminados para latencia, y 32 conexiones simultáneas durante 5 s con `--duplicate-window-ms 0` para rendimiento (el detector de duplicados predeterminado admite 4.096 cuerpos distintos por ventana de 2 s y responde con `duplicate_tracker_capacity`). Los resultados dependen del hardware, el sistema operativo y la compilación.
+
+**Mediciones históricas publicadas:** [Mediciones locales v0.4.0](docs/releases/v0.4.0.md#local-measurements) · [Verificación local v0.5.0](docs/releases/v0.5.0.md#local-verification) · [Verificación macOS arm64 v0.9.1 (4.6 MiB RSS en reposo)](docs/releases/v0.9.1.md#local-verification-macos-arm64)
+
+**Tamaño de la CLI** · Tamaños de los archivos CLI para macOS arm64 en bytes y proporción redondeada. Compara el binario extraído con el ejecutable independiente de Magpie.
+
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [Tamaño de la CLI](docs/migration.md#cli-size-check)
 
 ## Ajustes
 

@@ -421,27 +421,20 @@ Every message below is what Magpie-Rust prints. Rejections reach the client as H
 
 ## Overhead
 
-Measured on an Apple M5 (10 cores), historical v0.4.x release build, against an in-process mock upstream that replies instantly. Each request carries a 4 KiB body with `x-api-key`. The streaming reply is 22 Anthropic-style SSE events, each sent as its own chunk. "Direct" is the same client hitting the mock without Magpie-Rust. Medians of three runs:
-
-**CLI size check** · macOS arm64 CLI file sizes in bytes, rounded ratio. Compare the extracted binary with the standalone upstream asset.
-
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI size check](docs/migration.md#cli-size-check)
-
-**v0.4.x baseline** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
-
-| Scenario | p50 direct | p50 via Magpie-Rust | p99 direct | p99 via Magpie-Rust | Throughput direct | Throughput via Magpie-Rust |
-| --- | --- | --- | --- | --- | --- | --- |
-| Non-streaming JSON | 35 µs | 87 µs (+51 µs) | 67 µs | 108 µs (+41 µs) | 39,300 req/s | 15,300 req/s |
-| Streaming SSE | 201 µs | 285 µs (+82 µs) | 258 µs | 329 µs (+69 µs) | 23,000 req/s | 7,400 req/s |
-
-Latency is 2,000 sequential requests after 200 warm-up requests, with default settings. Throughput is 32 concurrent connections for 5 s with `--duplicate-window-ms 0`, because the default duplicate tracker holds 4,096 distinct bodies per 2 s window and rejects with `duplicate_tracker_capacity` above about 2,000 new requests per second. Magpie-Rust's resident memory was 4.6 MiB idle and 5.6 MiB after the load runs.
-
-Reproduce:
+Measure native loopback forwarding overhead locally on your own hardware and build (excludes model inference time, cross-protocol bridging, Desktop UI, and Companion):
 
 ```sh
 cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust
 ```
+
+The [`examples/overhead.rs`](examples/overhead.rs) harness runs an in-process loopback HTTP mock upstream that replies immediately (~4 KiB JSON body with `x-api-key`, plus an Anthropic-style SSE stream with 20 text deltas sent one event per chunk) and compares direct requests against forwarding through Magpie-Rust: 200 warm-up + 2,000 sequential requests with default settings for latency, and 32 concurrent connections for 5 s with `--duplicate-window-ms 0` for throughput (the default duplicate tracker caps 4,096 distinct bodies per 2 s window and returns `duplicate_tracker_capacity`). Results vary by hardware, OS, and build.
+
+**Historical release measurements:** [v0.4.0 local measurements](docs/releases/v0.4.0.md#local-measurements) · [v0.5.0 local verification](docs/releases/v0.5.0.md#local-verification) · [v0.9.1 macOS arm64 verification (4.6 MiB idle RSS)](docs/releases/v0.9.1.md#local-verification-macos-arm64)
+
+**CLI size check** · macOS arm64 CLI file sizes in bytes, rounded ratio. Compare the extracted binary with the standalone upstream asset.
+
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI size check](docs/migration.md#cli-size-check)
 
 ## Configuration
 
