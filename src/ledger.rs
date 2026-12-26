@@ -660,37 +660,38 @@ impl UsageLedger {
             if !state.pending_jsonl.is_empty() {
                 match open_jsonl_for_append(jsonl) {
                     Ok(mut file) => {
-                        while let Some(line) = state.pending_jsonl.front() {
-                            let orig_len = file.metadata().map(|m| m.len()).ok();
-                            let mut buf = Vec::with_capacity(line.len() + 1);
+                        let orig_len = file.metadata().map(|m| m.len()).ok();
+                        let total_bytes: usize =
+                            state.pending_jsonl.iter().map(|line| line.len() + 1).sum();
+                        let mut buf = Vec::with_capacity(total_bytes);
+                        for line in &state.pending_jsonl {
                             buf.extend_from_slice(line.as_bytes());
                             buf.push(b'\n');
-                            match file.write_all(&buf).and_then(|()| file.flush()) {
-                                Ok(()) => {
-                                    state.pending_jsonl.pop_front();
-                                    if let Some(len) = orig_len {
-                                        state.jsonl_bytes_on_disk =
-                                            Some(len.saturating_add(buf.len() as u64));
-                                    }
+                        }
+                        match file.write_all(&buf).and_then(|()| file.flush()) {
+                            Ok(()) => {
+                                state.pending_jsonl.clear();
+                                if let Some(len) = orig_len {
+                                    state.jsonl_bytes_on_disk =
+                                        Some(len.saturating_add(buf.len() as u64));
                                 }
-                                Err(err) => {
-                                    // Roll back any partial write (e.g. ENOSPC crossing a block
-                                    // boundary) so `usage.jsonl` never ends with a truncated line.
-                                    if let Some(len) = orig_len {
-                                        let _ = file.set_len(len);
-                                        state.jsonl_bytes_on_disk = Some(len);
-                                    }
-                                    state.state_dirty = true;
-                                    if log_errors {
-                                        crate::paths::write_stderr_line(json!({
-                                            "event": "usage_ledger_write_failed",
-                                            "file": "usage.jsonl",
-                                            "path": jsonl.display().to_string(),
-                                            "error": err.to_string(),
-                                            "pending_events": state.pending_jsonl.len(),
-                                        }));
-                                    }
-                                    break;
+                            }
+                            Err(err) => {
+                                // Roll back any partial write (e.g. ENOSPC crossing a block
+                                // boundary) so `usage.jsonl` never ends with a truncated line.
+                                if let Some(len) = orig_len {
+                                    let _ = file.set_len(len);
+                                    state.jsonl_bytes_on_disk = Some(len);
+                                }
+                                state.state_dirty = true;
+                                if log_errors {
+                                    crate::paths::write_stderr_line(json!({
+                                        "event": "usage_ledger_write_failed",
+                                        "file": "usage.jsonl",
+                                        "path": jsonl.display().to_string(),
+                                        "error": err.to_string(),
+                                        "pending_events": state.pending_jsonl.len(),
+                                    }));
                                 }
                             }
                         }
@@ -1001,6 +1002,7 @@ impl UsageLedger {
         self.persist_state(&mut state, new_line, true, false);
     }
 
+    #[allow(dead_code)]
     pub fn snapshot(&self) -> LedgerSnapshot {
         let mut state = self.state.lock().expect("usage ledger poisoned");
         self.sync_for_read(&mut state);
@@ -1022,31 +1024,73 @@ impl UsageLedger {
         snap
     }
 
+    fn build_windows_summary(state: &LedgerState, now_ms: u128) -> Value {
+        let summarize = |since: Option<u128>| -> Value {
+            let Some(cutoff) = since else {
+                let mut v = bucket_with_cache_metrics(&state.snapshot.totals);
+                v["by_provider"] = buckets_with_metrics(&state.snapshot.by_provider);
+                v["by_model"] = buckets_with_metrics(&state.snapshot.by_model);
+                v["by_client"] = buckets_with_metrics(&state.snapshot.by_client);
+                return v;
+            };
+            let mut snap = LedgerSnapshot::default();
+            for ev in &state.window_events {
+                if ev.time_unix_ms >= cutoff {
+                    snap.apply(ev);
+                }
+            }
+            let mut v = bucket_with_cache_metrics(&snap.totals);
+            v["by_provider"] = buckets_with_metrics(&snap.by_provider);
+            v["by_model"] = buckets_with_metrics(&snap.by_model);
+            v["by_client"] = buckets_with_metrics(&snap.by_client);
+            v
+        };
+        json!({
+            "today": summarize(TimeWindow::Today.since_ms(now_ms)),
+            "7d": summarize(TimeWindow::Days7.since_ms(now_ms)),
+            "30d": summarize(TimeWindow::Days30.since_ms(now_ms)),
+            "all": summarize(None),
+        })
+    }
+
+    fn build_status_json(&self, snap: &LedgerSnapshot) -> Value {
+        json!({
+            "totals": bucket_with_cache_metrics(&snap.totals),
+            "by_provider": buckets_with_metrics(&snap.by_provider),
+            "by_group": buckets_with_metrics(&snap.by_group),
+            "by_agent": buckets_with_metrics(&snap.by_agent),
+            "by_model": buckets_with_metrics(&snap.by_model),
+            "by_client": buckets_with_metrics(&snap.by_client),
+            "by_account": buckets_with_metrics(&snap.by_account),
+            "by_target": buckets_with_metrics(&snap.by_target),
+            "by_caller": buckets_with_metrics(&snap.by_caller),
+            "cache": cache_summary_json(&snap.totals),
+            "jsonl_path": self.jsonl_path.as_ref().map(|p| p.display().to_string()),
+            "state_path": self.state_path.as_ref().map(|p| p.display().to_string()),
+        })
+    }
+
     pub fn windows_summary_json(&self, now_ms: u128) -> Value {
         let mut state = self.state.lock().expect("usage ledger poisoned");
         self.sync_for_read(&mut state);
-        let summarize = |since: Option<u128>| -> Bucket {
-            let Some(cutoff) = since else {
-                return state.snapshot.totals.clone();
-            };
-            let mut b = Bucket::default();
-            for ev in &state.window_events {
-                if ev.time_unix_ms >= cutoff {
-                    b.apply_event(ev);
-                }
-            }
-            b
-        };
-        let today = summarize(TimeWindow::Today.since_ms(now_ms));
-        let d7 = summarize(TimeWindow::Days7.since_ms(now_ms));
-        let d30 = summarize(TimeWindow::Days30.since_ms(now_ms));
-        let all = state.snapshot.totals.clone();
-        json!({
-            "today": bucket_with_cache_metrics(&today),
-            "7d": bucket_with_cache_metrics(&d7),
-            "30d": bucket_with_cache_metrics(&d30),
-            "all": bucket_with_cache_metrics(&all),
-        })
+        Self::build_windows_summary(&state, now_ms)
+    }
+
+    /// Computes `(usage_ledger, usage_windows, burn_rate)` in a single lock acquisition
+    /// and a single epoch/flush check, avoiding redundant locks and snapshot clones on
+    /// high-frequency `/api/status` polls.
+    pub fn status_bundle(
+        &self,
+        reg: &crate::registry::Registry,
+        upstream_quotas: &[UpstreamQuotaResult],
+        now_ms: u128,
+    ) -> (Value, Value, BurnRate) {
+        let mut state = self.state.lock().expect("usage ledger poisoned");
+        self.sync_for_read(&mut state);
+        let usage_ledger = self.build_status_json(&state.snapshot);
+        let usage_windows = Self::build_windows_summary(&state, now_ms);
+        let burn_rate = compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms);
+        (usage_ledger, usage_windows, burn_rate)
     }
 
     pub fn burn_rate(
@@ -1060,22 +1104,11 @@ impl UsageLedger {
         compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms)
     }
 
+    #[allow(dead_code)]
     pub fn status_json(&self) -> Value {
-        let snap = self.snapshot();
-        json!({
-            "totals": bucket_with_cache_metrics(&snap.totals),
-            "by_provider": snap.by_provider,
-            "by_group": snap.by_group,
-            "by_agent": snap.by_agent,
-            "by_model": snap.by_model,
-            "by_client": snap.by_client,
-            "by_account": snap.by_account,
-            "by_target": snap.by_target,
-            "by_caller": snap.by_caller,
-            "cache": cache_summary_json(&snap.totals),
-            "jsonl_path": self.jsonl_path.as_ref().map(|p| p.display().to_string()),
-            "state_path": self.state_path.as_ref().map(|p| p.display().to_string()),
-        })
+        let mut state = self.state.lock().expect("usage ledger poisoned");
+        self.sync_for_read(&mut state);
+        self.build_status_json(&state.snapshot)
     }
 }
 
@@ -1104,10 +1137,19 @@ pub fn cache_summary_json(b: &Bucket) -> Value {
 
 pub(crate) fn bucket_with_cache_metrics(b: &Bucket) -> Value {
     let mut value = json!(b);
+    value["total_tokens"] = json!(b.total_tokens());
     value["client_requests"] = json!(b.client_requests());
     value["upstream_attempts"] = json!(b.requests);
     value["cache_hit_rate_pct"] = json!(b.cache_hit_rate_pct());
     value
+}
+
+pub(crate) fn buckets_with_metrics(map: &BTreeMap<String, Bucket>) -> Value {
+    let mut obj = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        obj.insert(k.clone(), bucket_with_cache_metrics(v));
+    }
+    Value::Object(obj)
 }
 
 pub fn compute_burn_rate<'a>(
@@ -1512,6 +1554,7 @@ struct QuotaReport {
     rate_limits: Vec<RateLimitWindow>,
     cooldowns: Vec<CooldownStatus>,
     alerts: Vec<QuotaAlert>,
+    oauth_providers: Vec<Value>,
     privacy_json: Value,
     live_privacy: bool,
     live_status: Option<Value>,
@@ -1667,6 +1710,37 @@ fn collect_quota_report(
         })
     });
 
+    let live_providers_map: BTreeMap<String, Value> = live_status
+        .as_ref()
+        .filter(|_| live_matches_home)
+        .and_then(|s| s["providers"].as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| Some((p["name"].as_str()?.to_owned(), p.clone())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let now_s = crate::oauth::now_unix_s();
+    let oauth_providers: Vec<Value> = reg
+        .providers
+        .values()
+        .filter(|p| p.auth == crate::registry::AuthMode::Oauth)
+        .map(|p| {
+            let mut pub_p = p.public_json();
+            if let Some(live_oa) = live_providers_map
+                .get(&p.name)
+                .and_then(|lp| lp.get("oauth"))
+                .filter(|v| v.is_object())
+            {
+                pub_p["oauth"] = live_oa.clone();
+            } else if let Some(cfg) = p.oauth.as_ref() {
+                pub_p["oauth"]["refresh_health"] =
+                    crate::oauth::OAuthRefreshHealth::default().to_json(cfg, now_s);
+            }
+            pub_p
+        })
+        .collect();
+
     QuotaReport {
         window,
         snap,
@@ -1676,6 +1750,7 @@ fn collect_quota_report(
         rate_limits,
         cooldowns,
         alerts,
+        oauth_providers,
         privacy_json,
         live_privacy,
         live_status: live_matches_home.then_some(live_status).flatten(),
@@ -1716,22 +1791,37 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
     }
 
     if args.json || matches!(args.export, Some(ExportFormat::Json)) {
+        let tasks_val = report
+            .live_status
+            .as_ref()
+            .and_then(|s| s.get("tasks"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let current_provider = report
+            .live_status
+            .as_ref()
+            .and_then(|s| s.get("current_provider"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let out = json!({
             "window": report.window.as_str(),
+            "current_provider": current_provider,
             "totals": bucket_with_cache_metrics(&report.snap.totals),
-            "by_provider": report.snap.by_provider,
-            "by_group": report.snap.by_group,
-            "by_agent": report.snap.by_agent,
-            "by_model": report.snap.by_model,
-            "by_client": report.snap.by_client,
-            "by_account": report.snap.by_account,
-            "by_target": report.snap.by_target,
-            "by_caller": report.snap.by_caller,
+            "by_provider": buckets_with_metrics(&report.snap.by_provider),
+            "by_group": buckets_with_metrics(&report.snap.by_group),
+            "by_agent": buckets_with_metrics(&report.snap.by_agent),
+            "by_model": buckets_with_metrics(&report.snap.by_model),
+            "by_client": buckets_with_metrics(&report.snap.by_client),
+            "by_account": buckets_with_metrics(&report.snap.by_account),
+            "by_target": buckets_with_metrics(&report.snap.by_target),
+            "by_caller": buckets_with_metrics(&report.snap.by_caller),
             "cache": cache_summary_json(&report.snap.totals),
             "burn_rate": report.burn_rate,
             "upstream_quotas": report.upstream_quotas,
             "rate_limits": report.rate_limits,
             "cooldowns": report.cooldowns,
+            "oauth_providers": report.oauth_providers,
+            "tasks": tasks_val,
             "alerts": report.alerts,
             "privacy": report.privacy_json,
             "jsonl_path": report.jsonl.as_ref().map(|p| p.display().to_string()),
@@ -1771,7 +1861,7 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
     let print_section = |title: &str, rows: Vec<(&str, &Bucket)>| {
         println!("{title}");
         println!(
-            "  {:<22} {:>5} {:>5} {:>5} {:>4} {:>4} {:>8} {:>10} {:>10} {:>9} {:>9} {:>10} {:>9} {:>4}",
+            "  {:<22} {:>5} {:>5} {:>5} {:>4} {:>4} {:>8} {:>10} {:>10} {:>9} {:>9} {:>10} {:>10} {:>9} {:>4}",
             "NAME",
             "ATTEMPTS",
             "OK",
@@ -1783,6 +1873,7 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
             "OUT TOK",
             "CACHE RD",
             "CACHE WR",
+            "TOTAL",
             "COST",
             "SAVED",
             "EST"
@@ -1814,7 +1905,7 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
                 "-".to_owned()
             };
             println!(
-                "  {:<22} {:>5} {:>5} {:>5} {:>4} {:>4} {:>8} {:>10} {:>10} {:>9} {:>9} {:>10} {:>9} {:>4}",
+                "  {:<22} {:>5} {:>5} {:>5} {:>4} {:>4} {:>8} {:>10} {:>10} {:>9} {:>9} {:>10} {:>10} {:>9} {:>4}",
                 name,
                 b.requests,
                 b.success,
@@ -1826,6 +1917,7 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
                 out_tok,
                 b.cache_read_tokens,
                 b.cache_write_tokens,
+                b.total_tokens(),
                 cost_str,
                 saved_str,
                 est_label
@@ -2008,6 +2100,67 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
             );
         }
     }
+    if !report.oauth_providers.is_empty() {
+        println!();
+        println!("OAuth Subscription Accounts:");
+        println!(
+            "  {:<18} {:<8} {:<8} {:<15} {:<12} {:<16} PLAN",
+            "PROVIDER", "KIND", "SOURCE", "STATUS", "EXPIRES", "REFRESH HEALTH"
+        );
+        for p in &report.oauth_providers {
+            let oa = &p["oauth"];
+            let src = oa["import_source"]
+                .as_str()
+                .or_else(|| oa["provider"].as_str())
+                .unwrap_or("-");
+            let exp = crate::oauth::format_expires_in(oa["expires_in_seconds"].as_i64());
+            let health = oa["refresh_health"]["state"].as_str().unwrap_or("ready");
+            let health_cell = match oa["refresh_health"]["last_error_code"].as_str() {
+                Some(code) => format!("{health} ({code})"),
+                None => health.to_owned(),
+            };
+            println!(
+                "  {:<18} {:<8} {:<8} {:<15} {:<12} {:<16} {}",
+                p["name"].as_str().unwrap_or("-"),
+                oa["provider"].as_str().unwrap_or("oauth"),
+                src,
+                oa["status"].as_str().unwrap_or("unknown"),
+                exp,
+                health_cell,
+                oa["plan"].as_str().unwrap_or("-"),
+            );
+        }
+    }
+    if let Some(tasks) = report
+        .live_status
+        .as_ref()
+        .and_then(|s| s["tasks"].as_array())
+        && !tasks.is_empty()
+    {
+        println!();
+        println!("Active Task Budgets:");
+        println!(
+            "  {:<20} {:<16} {:>7} {:>12} {:>10} BAR",
+            "TASK", "REQUESTS", "PCT", "TOKENS", "COST"
+        );
+        for task in tasks {
+            let id = task["id"].as_str().unwrap_or("-");
+            let u = task["requests"]["used"].as_u64().unwrap_or(0);
+            let l = task["requests"]["limit"].as_u64().unwrap_or(0);
+            let pct = task["requests_used_percent"].as_f64().unwrap_or(0.0);
+            let tot = task["total_tokens"].as_u64().unwrap_or(0);
+            let cost_usd = task["cost_usd"].as_f64().unwrap_or(0.0);
+            println!(
+                "  {:<20} {:<16} {:>6.1}% {:>12} {:>10} {}",
+                id,
+                format!("{u}/{l}"),
+                pct,
+                observability::format_tokens_short(tot),
+                pricing::format_usd(cost_usd),
+                observability::ascii_bar(pct, 14),
+            );
+        }
+    }
     println!();
     let priv_enabled = report.privacy_json["enabled"].as_bool().unwrap_or(false);
     let priv_redacted = report.privacy_json["redacted_count"].as_u64().unwrap_or(0);
@@ -2051,9 +2204,15 @@ fn render_watch_frame(report: &QuotaReport, interval_secs: f64) -> String {
         .and_then(|s| s["uptime_s"].as_u64())
         .map(observability::format_countdown)
         .unwrap_or_else(|| "-".to_owned());
+    let serving = report
+        .live_status
+        .as_ref()
+        .and_then(|s| s["current_provider"].as_str())
+        .map(|p| format!("  |  serving {p}"))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "Magpie-Rust Live Quota Monitor  |  {listen}  |  uptime {uptime}  |  refresh {interval_secs:.1}s  (Ctrl+C to exit)"
+        "Magpie-Rust Live Quota Monitor  |  {listen}  |  uptime {uptime}{serving}  |  refresh {interval_secs:.1}s  (Ctrl+C to exit)"
     );
     let _ = writeln!(out, "{}", "=".repeat(96));
 
@@ -2715,5 +2874,70 @@ mod tests {
         let snap = reopened.snapshot();
         assert_eq!(snap.totals.requests, 1000);
         assert_eq!(snap.totals.input_tokens, 10_000);
+    }
+
+    #[test]
+    fn status_bundle_exposes_total_tokens_and_window_breakdowns() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+        let ctx1 = test_ctx(
+            "anthropic",
+            None,
+            "claude",
+            None,
+            Some("claude-sonnet-4-6"),
+            pricing::resolve_price(&BTreeMap::new(), "anthropic", Some("claude-sonnet-4-6")),
+        );
+        let ctx2 = test_ctx(
+            "openai",
+            None,
+            "codex",
+            None,
+            Some("gpt-5.2"),
+            pricing::resolve_price(&BTreeMap::new(), "openai", Some("gpt-5.2")),
+        );
+        ledger.record_completion_detailed(
+            &ctx1,
+            200,
+            false,
+            200,
+            Some(10_000),
+            Some(1_500),
+            Some(6_000),
+            Some(1_000),
+            Some(120.0),
+        );
+        ledger.record_completion_detailed(
+            &ctx2,
+            200,
+            false,
+            100,
+            Some(4_000),
+            Some(500),
+            Some(2_000),
+            Some(0),
+            Some(80.0),
+        );
+
+        let reg = crate::registry::Registry::default();
+        let (ul, windows, _) = ledger.status_bundle(&reg, &[], now_ms());
+        assert_eq!(ul["totals"]["total_tokens"], 16_000);
+        assert_eq!(ul["by_provider"]["anthropic"]["total_tokens"], 11_500);
+        assert_eq!(ul["by_provider"]["anthropic"]["cache_read_tokens"], 6_000);
+        assert_eq!(ul["by_provider"]["anthropic"]["cache_write_tokens"], 1_000);
+        assert_eq!(ul["by_model"]["gpt-5.2"]["total_tokens"], 4_500);
+        assert_eq!(windows["today"]["total_tokens"], 16_000);
+        assert_eq!(
+            windows["today"]["by_provider"]["anthropic"]["total_tokens"],
+            11_500
+        );
+        assert_eq!(
+            windows["today"]["by_model"]["claude-sonnet-4-6"]["total_tokens"],
+            11_500
+        );
+        assert_eq!(
+            windows["today"]["by_client"]["Codex"]["total_tokens"],
+            4_500
+        );
     }
 }

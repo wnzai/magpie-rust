@@ -617,3 +617,270 @@ async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_c
             .all(|r| r["blocked"] == true || r["status"].as_u64().unwrap_or(0) >= 400)
     );
 }
+
+#[tokio::test]
+async fn track_b_token_breakdown_task_budget_failover_trace_and_cli_status() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Primary returns 429 with standard OpenAI/generic rate-limit headers + Retry-After: 45
+    let primary_app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let mut h = HeaderMap::new();
+            h.insert("retry-after", HeaderValue::from_static("45"));
+            h.insert("x-ratelimit-limit-requests", HeaderValue::from_static("100"));
+            h.insert("x-ratelimit-remaining-requests", HeaderValue::from_static("5"));
+            h.insert("x-ratelimit-reset-requests", HeaderValue::from_static("45s"));
+            h.insert("x-ratelimit-limit-tokens", HeaderValue::from_static("50000"));
+            h.insert("x-ratelimit-remaining-tokens", HeaderValue::from_static("2500"));
+            h.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("45s"));
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                h,
+                Json(json!({"type": "error", "error": {"type": "rate_limit_error", "message": "limit hit"}})),
+            )
+        }),
+    );
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(primary_listener, primary_app).await.unwrap() });
+
+    // Backup returns 200 with cache_read + cache_write tokens
+    let backup_app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let mut h = HeaderMap::new();
+            h.insert(
+                "anthropic-ratelimit-requests-limit",
+                HeaderValue::from_static("200"),
+            );
+            h.insert(
+                "anthropic-ratelimit-requests-remaining",
+                HeaderValue::from_static("180"),
+            );
+            h.insert(
+                "anthropic-ratelimit-requests-reset",
+                HeaderValue::from_static("60s"),
+            );
+            (
+                StatusCode::OK,
+                h,
+                Json(json!({
+                    "id": "msg_b_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "backup ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {
+                        "input_tokens": 2000,
+                        "cache_read_input_tokens": 12000,
+                        "cache_creation_input_tokens": 1000,
+                        "output_tokens": 500
+                    }
+                })),
+            )
+        }),
+    );
+    let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(backup_listener, backup_app).await.unwrap() });
+
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "prov-primary",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{primary_addr}"),
+            "--api-key",
+            "sk-primary-secret-111",
+            "--models",
+            "claude-sonnet-4-6",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "prov-backup",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{backup_addr}"),
+            "--api-key",
+            "sk-backup-secret-222",
+            "--models",
+            "claude-sonnet-4-6",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "ha-pool",
+            "--models",
+            "prov-primary/claude-sonnet-4-6,prov-backup/claude-sonnet-4-6",
+            "--routing",
+            "failover",
+        ],
+        &[],
+    );
+
+    let gw = RunningGateway::start(home.path(), &[("MAGPIE_RUST_MAX_TASK_REQUESTS", "2")]).await;
+    let client = reqwest::Client::new();
+
+    // Request 1 with X-Magpie-Task-Id: primary 429 (Retry-After 45) -> fails over to prov-backup
+    let r1 = client
+        .post(gw.url("/v1/messages"))
+        .header("x-magpie-agent", "claude")
+        .header("x-magpie-task-id", "sprint-obs")
+        .json(&json!({
+            "model": "group/ha-pool",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "first task request"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers()["x-magpie-provider"], "prov-backup");
+    assert_eq!(r1.headers()["x-magpie-failover-from"], "prov-primary");
+    assert_eq!(r1.headers()["x-magpie-failover-reason"], "http_429");
+    let _ = r1.text().await.unwrap();
+
+    // Request 2 with same task ID: hits budget 2/2 (100%)
+    let r2 = client
+        .post(gw.url("/v1/messages"))
+        .header("x-magpie-agent", "claude")
+        .header("x-magpie-task-id", "sprint-obs")
+        .json(&json!({
+            "model": "group/ha-pool",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "second task request"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let _ = r2.text().await.unwrap();
+
+    // Request 3 exceeds task budget (max_task_requests=2) -> blocked with task_requests_exceeded
+    let r3 = client
+        .post(gw.url("/v1/messages"))
+        .header("x-magpie-agent", "claude")
+        .header("x-magpie-task-id", "sprint-obs")
+        .json(&json!({
+            "model": "group/ha-pool",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "third task request"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::BAD_REQUEST);
+    let _ = r3.text().await.unwrap();
+
+    // Verify /api/status enriched fields
+    let st: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["current_provider"], "prov-backup");
+
+    // Per-provider & per-model total_tokens + cache_read + cache_write + USD cost
+    let bp = &st["usage_ledger"]["by_provider"]["prov-backup"];
+    assert_eq!(bp["input_tokens"], 30_000);
+    assert_eq!(bp["output_tokens"], 1_000);
+    assert_eq!(bp["cache_read_tokens"], 24_000);
+    assert_eq!(bp["cache_write_tokens"], 2_000);
+    assert_eq!(bp["total_tokens"], 31_000);
+    assert!(bp["cost_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(
+        st["usage_ledger"]["by_model"]["claude-sonnet-4-6"]["total_tokens"],
+        31_000
+    );
+    assert_eq!(
+        st["usage_windows"]["today"]["by_provider"]["prov-backup"]["total_tokens"],
+        31_000
+    );
+
+    // Per-task budget progress + tokens + USD cost
+    let task = st["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "sprint-obs")
+        .expect("sprint-obs task");
+    assert_eq!(task["requests"]["used"], 2);
+    assert_eq!(task["requests"]["limit"], 2);
+    assert_eq!(task["requests_used_percent"], 100.0);
+    assert_eq!(task["total_tokens"], 31_000);
+    assert_eq!(task["cache_read_tokens"], 24_000);
+    assert_eq!(task["cache_write_tokens"], 2_000);
+    assert!(task["cost_usd"].as_f64().unwrap() > 0.0);
+
+    // Rate-limit snapshots & 429 cooldown captured from headers
+    assert!(
+        st["rate_limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["provider"] == "prov-primary"
+                && w["window"] == "requests"
+                && w["remaining"] == 5.0
+                && w["limit"] == 100.0)
+    );
+    assert!(st["cooldowns"].as_array().unwrap().iter().any(
+        |cd| cd["provider"] == "prov-primary" && cd["remaining_seconds"].as_u64().unwrap() > 0
+    ));
+
+    // Trace carries failover_from + failover_reason
+    let fo_trace = st["recent_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["failover_from"] == "prov-primary")
+        .expect("failover trace entry");
+    assert_eq!(fo_trace["failover_reason"], "http_429");
+
+    // CLI status, quota, and tail surface all of the above clearly
+    let listen_env = gw.addr.to_string();
+    let cli_env = [("MAGPIE_RUST_LISTEN", listen_env.as_str())];
+
+    let cli_status = run_ok(home.path(), &["status", "--offline"], &cli_env);
+    assert!(cli_status.contains("serving: prov-backup"), "{cli_status}");
+    assert!(cli_status.contains("429 cooldown"), "{cli_status}");
+    assert!(cli_status.contains("Task Budgets:"), "{cli_status}");
+    assert!(cli_status.contains("sprint-obs"), "{cli_status}");
+    assert!(
+        cli_status.contains("prov-primary -> prov-backup"),
+        "{cli_status}"
+    );
+    assert!(
+        cli_status.contains("task_requests_exceeded"),
+        "{cli_status}"
+    );
+
+    let cli_quota = run_ok(home.path(), &["quota", "--offline"], &cli_env);
+    assert!(cli_quota.contains("TOTAL"), "{cli_quota}");
+    assert!(cli_quota.contains("Active Task Budgets:"), "{cli_quota}");
+    assert!(cli_quota.contains("sprint-obs"), "{cli_quota}");
+
+    let cli_tail = run_ok(home.path(), &["tail", "-n", "10"], &cli_env);
+    assert!(
+        cli_tail.contains("failover:prov-primary(http_429)"),
+        "{cli_tail}"
+    );
+}

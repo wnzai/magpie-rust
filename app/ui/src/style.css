@@ -122,7 +122,8 @@ input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px va
 .providers { display: grid; }
 .provider { display: grid; gap: .32rem; padding: .62rem .1rem; border-bottom: 1px solid var(--line); }
 .provider:last-child { border-bottom: 0; }
-.provider-top { display: flex; align-items: center; flex-wrap: wrap; gap: .26rem .45rem; overflow-wrap: anywhere; }
+.provider-top { display: flex; align-items: center; flex-wrap: wrap; gap: .24rem .4rem; overflow-wrap: anywhere; }
+.provider-top button { padding: .22rem .66rem; font-size: .74rem; }
 .provider-editor { margin: .3rem 0; gap: .4rem; }
 .provider-editor fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem .75rem; padding: .75rem; margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: 12px; }
 .provider-editor .wide { grid-column: 1 / -1; }
@@ -170,7 +171,7 @@ input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px va
 .usage-row { display: grid; grid-template-columns: minmax(4.5rem, 9rem) 1fr auto; align-items: center; gap: .65rem; font-size: .8rem; }
 .usage-row > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-row > span:last-child { text-align: right; white-space: nowrap; }
-.seg { display: inline-flex; gap: .12rem; padding: .14rem; border-radius: 999px; background: var(--track); }
+.seg { display: inline-flex; flex-wrap: wrap; max-width: 100%; gap: .12rem; padding: .14rem; border-radius: 999px; background: var(--track); }
 .seg-btn { border: 0; background: transparent; color: var(--muted); padding: .18rem .6rem; font-size: .74rem; font-weight: 600; border-radius: 999px; }
 .seg-btn.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(15, 23, 42, .08); }
 .small-btn { padding: .22rem .68rem; font-size: .74rem; margin-left: auto; }
@@ -200,6 +201,7 @@ th, td { text-align: left; padding: .48rem .55rem; border-bottom: 1px solid var(
 th { font-size: .72rem; font-weight: 600; color: var(--muted); }
 [data-testid="recent-requests"] { grid-column: 1 / -1; }
 td.path, td:last-child { white-space: normal; overflow-wrap: anywhere; max-width: 24rem; }
+@media (max-width: 640px) { td.path { min-width: 10rem; } }
 .cooldowns { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .75rem; }
 .cooldowns:empty { display: none; }
 .cooldown { min-width: 0; white-space: normal; overflow-wrap: anywhere; }

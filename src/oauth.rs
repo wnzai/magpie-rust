@@ -152,6 +152,10 @@ pub struct OAuthConfig {
     pub expires_at_unix_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// Redacted canonical import source (`codex`, `claude`, `gemini`, `magpie`).
+    /// Never stores local filesystem paths, usernames, or emails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_source: Option<String>,
 }
 
 impl OAuthConfig {
@@ -221,6 +225,14 @@ impl OAuthConfig {
             .or_else(|| self.access_token.as_deref().and_then(extract_jwt_exp))
     }
 
+    /// Signed seconds remaining until expiry (negative when already expired).
+    pub fn expires_in_seconds(&self, now_s: u64) -> Option<i64> {
+        let exp = self.effective_expires_at()?;
+        let exp_i = i64::try_from(exp).unwrap_or(i64::MAX);
+        let now_i = i64::try_from(now_s).unwrap_or(i64::MAX);
+        Some(exp_i.saturating_sub(now_i))
+    }
+
     pub fn is_expired(&self, now_s: u64) -> bool {
         self.effective_expires_at().is_some_and(|exp| now_s >= exp)
     }
@@ -252,8 +264,13 @@ impl OAuthConfig {
 
     /// Strictly redacted public JSON metadata (ZERO tokens, ZERO account_id, ZERO emails).
     pub fn public_json(&self) -> Value {
-        let now_s = now_unix_s();
+        self.public_json_at(now_unix_s())
+    }
+
+    pub fn public_json_at(&self, now_s: u64) -> Value {
         let exp = self.effective_expires_at();
+        let expires_in = self.expires_in_seconds(now_s);
+        let source = sanitize_import_source(self.import_source.as_deref());
         json!({
             "provider": self.provider.as_str(),
             "configured": self.has_credentials(),
@@ -262,9 +279,21 @@ impl OAuthConfig {
             "has_refresh_token": self.has_refresh_token(),
             "account_id_configured": self.effective_account_id().is_some(),
             "expires_at_unix_s": exp,
+            "expires_in_seconds": expires_in,
             "expired": self.is_expired(now_s),
             "plan": self.plan,
+            "import_source": source,
         })
+    }
+}
+
+pub fn sanitize_import_source(raw: Option<&str>) -> Option<String> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "codex" => Some("codex".to_owned()),
+        "claude" => Some("claude".to_owned()),
+        "gemini" => Some("gemini".to_owned()),
+        "magpie" => Some("magpie".to_owned()),
+        _ => None,
     }
 }
 
@@ -478,6 +507,7 @@ pub fn parse_codex_auth_value(root: &Value) -> Result<OAuthConfig, String> {
         token_url: Some(token_url),
         expires_at_unix_s,
         plan,
+        import_source: Some("codex".to_owned()),
     })
 }
 
@@ -523,6 +553,7 @@ pub fn parse_claude_credentials_value(root: &Value) -> Result<OAuthConfig, Strin
         token_url: Some(CLAUDE_DEFAULT_TOKEN_URL.to_owned()),
         expires_at_unix_s,
         plan,
+        import_source: Some("claude".to_owned()),
     })
 }
 
@@ -569,6 +600,7 @@ pub fn parse_gemini_oauth_value(root: &Value) -> Result<OAuthConfig, String> {
         token_url: Some(GEMINI_DEFAULT_TOKEN_URL.to_owned()),
         expires_at_unix_s,
         plan: None,
+        import_source: Some("gemini".to_owned()),
     })
 }
 
@@ -693,6 +725,7 @@ pub fn parse_magpie_logins(text: &str) -> Result<(Vec<Provider>, Vec<String>), S
         if oauth.plan.is_none() {
             oauth.plan = sanitize_plan_label(non_empty_str(obj, &["plan"]));
         }
+        oauth.import_source = Some("magpie".to_owned());
 
         let count = kind_counts.entry(kind).or_insert(0);
         *count += 1;
@@ -885,10 +918,108 @@ pub fn extract_completed_response_from_sse(raw: &[u8]) -> Option<Vec<u8>> {
 
 // ---------- Concurrent-safe Pure-Rust OAuth Token Refresh Manager ----------
 
-/// Manages in-memory fresh tokens and per-provider serialized refresh locks.
+/// Per-provider OAuth refresh telemetry (strictly redacted: no tokens, no raw bodies).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OAuthRefreshHealth {
+    pub success_count: u64,
+    pub failure_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_unix_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+}
+
+impl OAuthRefreshHealth {
+    pub fn state_label(&self, cfg: &OAuthConfig, now_s: u64) -> &'static str {
+        if !cfg.has_credentials() {
+            return "missing";
+        }
+        if self.last_refresh_ok == Some(false) {
+            if !cfg.has_refresh_token()
+                || matches!(
+                    self.last_error_code.as_deref(),
+                    Some(
+                        "invalid_grant" | "no_refresh_token" | "http_400" | "http_401" | "http_403"
+                    )
+                )
+            {
+                return "relogin_required";
+            }
+            return "degraded";
+        }
+        if cfg.is_expired(now_s) && !cfg.has_refresh_token() {
+            return "relogin_required";
+        }
+        if cfg.is_expired(now_s) || cfg.needs_refresh(now_s) {
+            return "expiring_soon";
+        }
+        if self.success_count > 0 {
+            return "healthy";
+        }
+        if cfg.has_refresh_token() {
+            "ready"
+        } else {
+            "manual"
+        }
+    }
+
+    pub fn to_json(&self, cfg: &OAuthConfig, now_s: u64) -> Value {
+        json!({
+            "state": self.state_label(cfg, now_s),
+            "success_count": self.success_count,
+            "failure_count": self.failure_count,
+            "last_refresh_unix_ms": self.last_refresh_unix_ms,
+            "last_refresh_ok": self.last_refresh_ok,
+            "last_error_code": self.last_error_code,
+        })
+    }
+}
+
+fn classify_refresh_error_code(err: &str) -> String {
+    if err.contains("no refresh_token") {
+        return "no_refresh_token".to_owned();
+    }
+    if err.contains("exceeded maximum allowed size") {
+        return "response_too_large".to_owned();
+    }
+    if err.contains("invalid JSON")
+        || err.contains("missing access_token")
+        || err.contains("non-object JSON")
+    {
+        return "invalid_response".to_owned();
+    }
+    if err.contains("network/timeout") {
+        return "timeout".to_owned();
+    }
+    if err.contains("could not be read") {
+        return "read_error".to_owned();
+    }
+    if let Some(rest) = err.split("OAuth token refresh rejected (HTTP ").nth(1) {
+        if let Some((_, after_paren)) = rest.split_once('(')
+            && let Some((code, _)) = after_paren.split_once(')')
+            && !code.is_empty()
+            && code.len() <= 48
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return code.to_owned();
+        }
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            return format!("http_{digits}");
+        }
+    }
+    "refresh_failed".to_owned()
+}
+
+/// Manages in-memory fresh tokens, refresh health telemetry, and per-provider serialized refresh locks.
 pub struct OAuthManager {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     cache: Mutex<HashMap<String, OAuthConfig>>,
+    health: Mutex<HashMap<String, OAuthRefreshHealth>>,
     registry_path: Option<PathBuf>,
 }
 
@@ -897,6 +1028,7 @@ impl OAuthManager {
         Self {
             locks: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
+            health: Mutex::new(HashMap::new()),
             registry_path,
         }
     }
@@ -924,8 +1056,72 @@ impl OAuthManager {
         from_registry.clone()
     }
 
+    /// Returns the strictly redacted public JSON for an OAuth provider merged with
+    /// live in-memory expiry and refresh health telemetry.
+    pub fn public_json_for(&self, provider_name: &str, from_registry: &OAuthConfig) -> Value {
+        let now_s = now_unix_s();
+        let current = self.current_config(provider_name, from_registry);
+        let health = self
+            .health
+            .lock()
+            .expect("oauth health poisoned")
+            .get(provider_name)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = current.public_json_at(now_s);
+        out["refresh_health"] = health.to_json(&current, now_s);
+        out
+    }
+
+    fn record_refresh_result(&self, provider_name: &str, result: &Result<OAuthConfig, String>) {
+        let now_ms = crate::share::now_unix_ms();
+        let mut map = self.health.lock().expect("oauth health poisoned");
+        let entry = map.entry(provider_name.to_owned()).or_default();
+        entry.last_refresh_unix_ms = Some(now_ms);
+        match result {
+            Ok(_) => {
+                entry.success_count = entry.success_count.saturating_add(1);
+                entry.last_refresh_ok = Some(true);
+                entry.last_error_code = None;
+            }
+            Err(err) => {
+                entry.failure_count = entry.failure_count.saturating_add(1);
+                entry.last_refresh_ok = Some(false);
+                entry.last_error_code = Some(classify_refresh_error_code(err));
+            }
+        }
+    }
+
+    /// Ensures a valid access token before forwarding, refreshing proactively if
+    /// near expiry or missing an access token. Returns `(config, did_refresh)`.
+    pub async fn ensure_fresh_with_status(
+        &self,
+        client: &reqwest::Client,
+        provider_name: &str,
+        from_registry: &OAuthConfig,
+        timeout: Duration,
+    ) -> Result<(OAuthConfig, bool), String> {
+        let current = self.current_config(provider_name, from_registry);
+        if !current.needs_refresh(now_unix_s()) {
+            return Ok((current, false));
+        }
+        let stale_token = current.access_token.clone();
+        let refreshed = self
+            .refresh_provider_inner(
+                client,
+                provider_name,
+                &current,
+                stale_token.as_deref(),
+                false,
+                timeout,
+            )
+            .await?;
+        Ok((refreshed, true))
+    }
+
     /// Ensures a valid access token before forwarding, refreshing proactively if
     /// near expiry or missing an access token. Serializes concurrent refreshes per provider.
+    #[allow(dead_code)]
     pub async fn ensure_fresh_with_timeout(
         &self,
         client: &reqwest::Client,
@@ -933,20 +1129,9 @@ impl OAuthManager {
         from_registry: &OAuthConfig,
         timeout: Duration,
     ) -> Result<OAuthConfig, String> {
-        let current = self.current_config(provider_name, from_registry);
-        if !current.needs_refresh(now_unix_s()) {
-            return Ok(current);
-        }
-        let stale_token = current.access_token.clone();
-        self.refresh_provider_inner(
-            client,
-            provider_name,
-            &current,
-            stale_token.as_deref(),
-            false,
-            timeout,
-        )
-        .await
+        self.ensure_fresh_with_status(client, provider_name, from_registry, timeout)
+            .await
+            .map(|(cfg, _)| cfg)
     }
 
     /// Refreshes the OAuth token for `provider_name` under a per-provider async mutex.
@@ -1002,7 +1187,9 @@ impl OAuthManager {
             }
         }
 
-        let refreshed = execute_token_refresh_with_timeout(client, &latest, timeout).await?;
+        let res = execute_token_refresh_with_timeout(client, &latest, timeout).await;
+        self.record_refresh_result(provider_name, &res);
+        let refreshed = res?;
 
         // Update in-memory cache first so even read-only disks stay working.
         self.cache
@@ -1265,6 +1452,7 @@ pub async fn execute_token_refresh_with_timeout(
         token_url: cfg.token_url.clone(),
         expires_at_unix_s: new_expires_at,
         plan: new_plan,
+        import_source: cfg.import_source.clone(),
     })
 }
 
@@ -1592,13 +1780,63 @@ fn run_auth_import(args: AuthImportArgs, home: Option<PathBuf>) -> Result<(), St
     Ok(())
 }
 
+pub fn format_expires_in(expires_in: Option<i64>) -> String {
+    match expires_in {
+        Some(secs) if secs > 0 => {
+            format!("in {}", crate::observability::format_countdown(secs as u64))
+        }
+        Some(0) => "now".to_owned(),
+        Some(secs) => format!(
+            "{} ago",
+            crate::observability::format_countdown(secs.unsigned_abs())
+        ),
+        None => "-".to_owned(),
+    }
+}
+
 fn run_auth_status(as_json: bool, home: Option<PathBuf>) -> Result<(), String> {
     let reg = registry::load()?;
+    // Merge live refresh health from a running gateway serving this config home when available.
+    let live_providers: HashMap<String, Value> = crate::ledger::query_live_status()
+        .and_then(|st| {
+            let expected_state = crate::ledger::ledger_dir()
+                .map(|d| d.join("usage-state.json").display().to_string());
+            let matches_home = expected_state.is_some()
+                && st
+                    .get("usage_ledger")
+                    .and_then(|ul| ul.get("state_path"))
+                    .and_then(Value::as_str)
+                    == expected_state.as_deref();
+            if !matches_home {
+                return None;
+            }
+            st.get("providers")?.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|p| Some((p.get("name")?.as_str()?.to_owned(), p.clone())))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+
+    let now_s = now_unix_s();
     let oauth_providers: Vec<Value> = reg
         .providers
         .values()
         .filter(|p| p.auth == AuthMode::Oauth)
-        .map(Provider::public_json)
+        .map(|p| {
+            let mut pub_p = p.public_json();
+            if let Some(live_oauth) = live_providers
+                .get(&p.name)
+                .and_then(|lp| lp.get("oauth"))
+                .filter(|v| v.is_object())
+            {
+                pub_p["oauth"] = live_oauth.clone();
+            } else if let Some(cfg) = p.oauth.as_ref() {
+                let default_health = OAuthRefreshHealth::default();
+                pub_p["oauth"]["refresh_health"] = default_health.to_json(cfg, now_s);
+            }
+            pub_p
+        })
         .collect();
 
     let detected: Vec<Value> = [
@@ -1636,26 +1874,37 @@ fn run_auth_status(as_json: bool, home: Option<PathBuf>) -> Result<(), String> {
         println!("  (none configured yet)");
     } else {
         println!(
-            "  {:<16} {:<10} {:<14} {:<9} {:<9} BASE URL",
-            "PROVIDER", "KIND", "STATUS", "REFRESH", "ACCOUNT"
+            "  {:<16} {:<8} {:<8} {:<15} {:<12} {:<16} {:<8} BASE URL",
+            "PROVIDER", "KIND", "SOURCE", "STATUS", "EXPIRES", "REFRESH HEALTH", "PLAN"
         );
         for p in &oauth_providers {
             let oauth = &p["oauth"];
+            let source = oauth["import_source"]
+                .as_str()
+                .or_else(|| oauth["provider"].as_str())
+                .unwrap_or("-");
+            let expires = format_expires_in(oauth["expires_in_seconds"].as_i64());
+            let health = oauth["refresh_health"]["state"].as_str().unwrap_or(
+                if oauth["has_refresh_token"] == true {
+                    "ready"
+                } else {
+                    "manual"
+                },
+            );
+            let health_cell = match oauth["refresh_health"]["last_error_code"].as_str() {
+                Some(code) => format!("{health} ({code})"),
+                None => health.to_owned(),
+            };
+            let plan = oauth["plan"].as_str().unwrap_or("-");
             println!(
-                "  {:<16} {:<10} {:<14} {:<9} {:<9} {}",
+                "  {:<16} {:<8} {:<8} {:<15} {:<12} {:<16} {:<8} {}",
                 p["name"].as_str().unwrap_or_default(),
                 oauth["provider"].as_str().unwrap_or("oauth"),
+                source,
                 oauth["status"].as_str().unwrap_or("unknown"),
-                if oauth["has_refresh_token"] == true {
-                    "yes"
-                } else {
-                    "no"
-                },
-                if oauth["account_id_configured"] == true {
-                    "set"
-                } else {
-                    "-"
-                },
+                expires,
+                health_cell,
+                plan,
                 p["base_url"].as_str().unwrap_or_default(),
             );
         }
@@ -1918,5 +2167,107 @@ mod tests {
         assert_eq!(resp["id"], "resp_x");
         assert_eq!(resp["status"], "completed");
         assert_eq!(resp["output"][0]["content"][0]["text"], "pong");
+    }
+
+    #[test]
+    fn oauth_status_boundaries_import_source_and_refresh_health_states() {
+        let now = 1_800_000_000u64;
+        let base = |exp: Option<u64>, at: Option<&str>, rt: Option<&str>| OAuthConfig {
+            provider: OAuthProviderKind::Codex,
+            access_token: at.map(str::to_owned),
+            refresh_token: rt.map(str::to_owned),
+            id_token: None,
+            account_id: None,
+            client_id: None,
+            client_secret: None,
+            token_url: None,
+            expires_at_unix_s: exp,
+            plan: Some("plus".into()),
+            import_source: Some("codex".into()),
+        };
+
+        // Missing credentials
+        let missing = base(None, None, None);
+        assert_eq!(missing.status_label(now), "missing");
+        assert_eq!(
+            OAuthRefreshHealth::default().state_label(&missing, now),
+            "missing"
+        );
+
+        // Refresh required (refresh_token present, no access_token)
+        let req_refresh = base(None, None, Some("rt-1"));
+        assert_eq!(req_refresh.status_label(now), "refresh_required");
+        assert!(req_refresh.needs_refresh(now));
+
+        // Expiring soon (within REFRESH_LEEWAY_SECS = 120s)
+        let soon = base(Some(now + 90), Some("at-1"), Some("rt-1"));
+        assert_eq!(soon.status_label(now), "expiring_soon");
+        assert_eq!(soon.expires_in_seconds(now), Some(90));
+        assert!(soon.needs_refresh(now));
+        assert_eq!(
+            OAuthRefreshHealth::default().state_label(&soon, now),
+            "expiring_soon"
+        );
+
+        // Valid (> 120s remaining)
+        let valid = base(Some(now + 3600), Some("at-1"), Some("rt-1"));
+        assert_eq!(valid.status_label(now), "valid");
+        assert_eq!(valid.expires_in_seconds(now), Some(3600));
+        let pub_j = valid.public_json_at(now);
+        assert_eq!(pub_j["expires_in_seconds"], 3600);
+        assert_eq!(pub_j["import_source"], "codex");
+
+        // Expired without refresh token -> relogin_required
+        let exp_manual = base(Some(now - 300), Some("at-1"), None);
+        assert_eq!(exp_manual.status_label(now), "expired");
+        assert_eq!(exp_manual.expires_in_seconds(now), Some(-300));
+        assert_eq!(
+            OAuthRefreshHealth::default().state_label(&exp_manual, now),
+            "relogin_required"
+        );
+
+        // Refresh health error classification never leaks secrets
+        let err_invalid_grant =
+            "OAuth token refresh rejected (HTTP 400 (invalid_grant)). Run `codex login`.";
+        assert_eq!(
+            classify_refresh_error_code(err_invalid_grant),
+            "invalid_grant"
+        );
+        assert_eq!(
+            classify_refresh_error_code("OAuth token refresh request failed (network/timeout)."),
+            "timeout"
+        );
+        let failed_health = OAuthRefreshHealth {
+            success_count: 1,
+            failure_count: 1,
+            last_refresh_unix_ms: Some(1_800_000_000_000),
+            last_refresh_ok: Some(false),
+            last_error_code: Some("invalid_grant".into()),
+        };
+        assert_eq!(failed_health.state_label(&valid, now), "relogin_required");
+        let degraded = OAuthRefreshHealth {
+            last_error_code: Some("timeout".into()),
+            ..failed_health
+        };
+        assert_eq!(degraded.state_label(&valid, now), "degraded");
+        let healthy = OAuthRefreshHealth {
+            success_count: 2,
+            failure_count: 0,
+            last_refresh_unix_ms: Some(1_800_000_000_000),
+            last_refresh_ok: Some(true),
+            last_error_code: None,
+        };
+        assert_eq!(healthy.state_label(&valid, now), "healthy");
+
+        // Unsafe import_source values (paths, emails) are rejected by sanitizer
+        assert_eq!(
+            sanitize_import_source(Some("/Users/alice/.codex/auth.json")),
+            None
+        );
+        assert_eq!(sanitize_import_source(Some("alice@corp.invalid")), None);
+        assert_eq!(
+            sanitize_import_source(Some("magpie")),
+            Some("magpie".into())
+        );
     }
 }

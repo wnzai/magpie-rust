@@ -66,6 +66,9 @@ struct Totals {
     input_bytes: u64,
     output_bytes: u64,
     tokens: Tokens,
+    cost_usd: f64,
+    cache_saved_usd: f64,
+    unpriced_requests: u64,
 }
 
 impl Ledger {
@@ -120,10 +123,27 @@ impl Ledger {
     }
 
     pub fn record_output(&self, ticket: Ticket, bytes: u64, tokens: Tokens) -> (u64, Tokens) {
+        self.record_usage(ticket, bytes, tokens, 0.0, 0.0, false)
+    }
+
+    pub fn record_usage(
+        &self,
+        ticket: Ticket,
+        bytes: u64,
+        tokens: Tokens,
+        cost_usd: f64,
+        cache_saved_usd: f64,
+        unpriced: bool,
+    ) -> (u64, Tokens) {
         let mut tasks = self.tasks.lock().expect("task ledger poisoned");
         let task = tasks.get_mut(&ticket.key).expect("admitted task exists");
         task.output_bytes = task.output_bytes.saturating_add(bytes);
         task.tokens.add(tokens);
+        task.cost_usd += cost_usd;
+        task.cache_saved_usd += cache_saved_usd;
+        if unpriced {
+            task.unpriced_requests = task.unpriced_requests.saturating_add(1);
+        }
         (task.output_bytes, task.tokens)
     }
 
@@ -132,16 +152,40 @@ impl Ledger {
         let tasks = self.tasks.lock().expect("task ledger poisoned");
         let mut rows: Vec<_> = tasks.values().collect();
         rows.sort_by_key(|task| task.number);
-        let budget = |used: u64, limit: u64| serde_json::json!({"used": used, "limit": limit, "remaining": limit.saturating_sub(used)});
+        let budget = |used: u64, limit: u64| {
+            serde_json::json!({
+                "used": used,
+                "limit": limit,
+                "remaining": limit.saturating_sub(used),
+            })
+        };
+        let pct = |used: u64, limit: u64| -> f64 {
+            if limit > 0 {
+                (((used as f64 / limit as f64) * 1000.0).round() / 10.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        };
         rows.into_iter()
             .map(|task| {
+                let in_tok = task.tokens.input().unwrap_or(0);
+                let out_tok = task.tokens.output().unwrap_or(0);
+                let total_tok = in_tok.saturating_add(out_tok);
                 serde_json::json!({
                     "id": task.id,
                     "number": task.number,
                     "requests": budget(task.requests, max_requests),
+                    "requests_used_percent": pct(task.requests, max_requests),
                     "input_bytes": budget(task.input_bytes, max_bytes),
+                    "input_bytes_used_percent": pct(task.input_bytes, max_bytes),
                     "output_bytes": task.output_bytes,
                     "model_tokens": task.tokens.json(),
+                    "cache_read_tokens": task.tokens.cache_read().unwrap_or(0),
+                    "cache_write_tokens": task.tokens.cache_write().unwrap_or(0),
+                    "total_tokens": total_tok,
+                    "cost_usd": (task.cost_usd * 1_000_000.0).round() / 1_000_000.0,
+                    "cache_saved_usd": (task.cache_saved_usd * 1_000_000.0).round() / 1_000_000.0,
+                    "unpriced_requests": task.unpriced_requests,
                 })
             })
             .collect()

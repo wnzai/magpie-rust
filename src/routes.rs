@@ -74,6 +74,7 @@ impl Config {
 #[derive(Default)]
 pub struct History {
     pub current: Option<String>,
+    pub current_provider: Option<String>,
     pub count: u64,
     pub events: VecDeque<Value>,
 }
