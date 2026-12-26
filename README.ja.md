@@ -17,7 +17,7 @@ Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデ�
 
 グループに予備の接続先があれば HTTP 429 で切り替えられます。既定では 503 を返した POST を別のプロバイダーに再送しません。
 
-**[🌐 公式サイト](https://wnzai.github.io/magpie-rust/?lang=ja)** · **[🕹️ ライブデモ](https://wnzai.github.io/magpie-rust/?lang=ja#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 公式サイト](https://wnzai.github.io/magpie-rust/?lang=ja)** · **[🕹️ 対話デモ（模擬）](https://wnzai.github.io/magpie-rust/?lang=ja#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 [リリースノート](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [未解決の Issue](https://github.com/wnzai/magpie-rust/issues) · [未マージの PR](https://github.com/wnzai/magpie-rust/pulls) · [貢献ガイド](CONTRIBUTING.md)
 
@@ -123,7 +123,7 @@ macOS arm64 / Linux x86_64 対応。スクリプトが `.sha256` を検証し、
 > ブラウザから `.dmg` をダウンロードした場合（ad-hoc 署名済み・Apple 公証なし）：**macOS 15 以降**は一度起動を試みた後、**システム設定 → プライバシーとセキュリティ → このまま開く**から許可してください（macOS 11–14 は右クリック → 開く）。
 
 > [!NOTE]
-> **正直な注記：** サイトのステージ、GIF、スクリーンショットはシミュレーションまたはモックデータで、あなたのマシンには接続しません。旧 `MAGPIE_RUST_*`、`X-Magpie-Task-Id`、`.magpie-rust.bak`、`magpie-rust` エイリアスも後方互換として維持されます。
+> **注記：** サイトの対話デモ、GIF、スクリーンショットはシミュレーション／モックデータを使用しており、あなたのマシンへの接続や課金 API 呼び出しは行いません。実ゲートウェイとローカルモックの検証は [ローカル検証](docs/migration.md#try-it-locally) を参照してください。
 
 ## [Magpie](https://github.com/yetone/magpie) よりも機能を絞った理由
 
@@ -353,9 +353,9 @@ Apple M5 (10 コア) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
 **CLI サイズの確認** · macOS arm64 の CLI のバイト数と丸めた比率です。展開したバイナリと上流の単体実行ファイルを比較します。
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI サイズの確認](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI サイズの確認](docs/migration.md#cli-size-check)
 
-[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification)
+[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification-macos-arm64)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -461,6 +461,7 @@ Claude Code・Codex・OpenCode は `429` を上流のレート制限と見なし
 | --- | --- |
 | [リリースノート（`v0.12.7`）](docs/releases/v0.12.7.md) | 更新後に古いゲートウェイが稼働中なら、status、doctor、up がバージョンの不一致を通知します。`magpie-rust down && magpie-rust up` で再起動してください。Homebrew 7 ではインストール前に `brew trust wnzai/tap` を実行します。 |
 | [変更履歴（CHANGELOG）](CHANGELOG.md) | バージョンごとの変更一覧 |
+| [移行・検証ガイド](docs/migration.md) | 機能比較（`v0.12.7` vs `yetone/magpie v0.1.7769`）、ローカル 429/503 テスト、復元手順、CLI サイズ検証 |
 | [アーキテクチャ](docs/architecture.md) | リクエスト経路、ガードレール、ブリッジ境界、一時停止ゲート |
 | [デプロイガイド](docs/deployment.md) | ビルド済みバイナリ、Docker Compose、ヘルスチェック、隔離オプション |
 | [サポートマトリクス](docs/support-matrix.md) | 検証済みプラットフォーム、クライアント版本、機能カバレッジ |

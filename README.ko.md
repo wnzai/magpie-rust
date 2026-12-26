@@ -17,7 +17,7 @@ Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 
 
 그룹의 첫 서버가 HTTP 429를 반환하면 예비 서버를 시도할 수 있습니다. 기본 설정에서는 503을 반환한 POST를 다른 제공자에게 재전송하지 않습니다.
 
-**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 라이브 데모](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 대화형 데모(시뮬레이션)](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 [릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md)
 
@@ -123,7 +123,7 @@ macOS arm64 / Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤 `magpie-r
 > 브라우저로 `.dmg`를 받은 경우(ad-hoc 서명, Apple 공증 미적용): **macOS 15+**에서는 한 번 실행을 시도한 뒤 **시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기**를 선택하세요(macOS 11–14는 우클릭 → 열기).
 
 > [!NOTE]
-> **솔직한 안내:** 웹사이트 스테이지, GIF, 스크린샷은 시뮬레이션 또는 모의 데이터이며 사용자 컴퓨터에 접속하지 않습니다. 레거시 `MAGPIE_RUST_*`, `X-Magpie-Task-Id`, `.magpie-rust.bak`, `magpie-rust` 별칭도 계속 호환됩니다.
+> **안내:** 웹사이트 대화형 데모, GIF, 스크린샷은 시뮬레이션 또는 모의 데이터를 사용하며 사용자 컴퓨터에 접속하거나 유료 API 요청을 보내지 않습니다. 실제 게이트웨이와 로컬 모의 서버 검증은 [로컬 검증](docs/migration.md#try-it-locally)을 참고하세요.
 
 ## [Magpie](https://github.com/yetone/magpie)보다 범위를 좁힌 이유
 
@@ -353,9 +353,9 @@ Apple M5 (10코어) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
 **CLI 크기 확인** · macOS arm64 CLI 파일의 바이트 수와 반올림한 비율입니다. 압축을 푼 바이너리와 업스트림의 단독 실행 파일을 비교하세요.
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI 크기 확인](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI 크기 확인](docs/migration.md#cli-size-check)
 
-[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification)
+[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification-macos-arm64)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -461,6 +461,7 @@ Claude Code, Codex, OpenCode는 `429`를 업스트림 속도 제한으로 판단
 | --- | --- |
 | [릴리스 노트 (`v0.12.7`)](docs/releases/v0.12.7.md) | 업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요. |
 | [변경 기록 (CHANGELOG)](CHANGELOG.md) | 버전별 전체 변경 이력 |
+| [마이그레이션 및 검증 가이드](docs/migration.md) | 기능 비교(`v0.12.7` vs `yetone/magpie v0.1.7769`), 로컬 429/503 테스트, 롤백 절차 및 CLI 크기 확인 |
 | [아키텍처](docs/architecture.md) | 요청 흐름, 가드레일, 브리지 경계, 일시 중지 게이트 |
 | [배포 가이드](docs/deployment.md) | 프리빌트 바이너리, Docker Compose, 헬스 체크, 격리 옵션 |
 | [지원 매트릭스](docs/support-matrix.md) | 검증된 플랫폼, 클라이언트 버전, 기능 지원 범위 |

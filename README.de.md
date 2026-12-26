@@ -17,7 +17,7 @@ Nutze API-Schlüssel, lokale Modelle oder unterstützte OAuth-Konten für Claude
 
 Bei HTTP 429 kann eine Gruppe einen Ersatzanbieter versuchen. Bei 503 sendet sie einen POST standardmäßig nicht erneut an einen anderen Anbieter.
 
-**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=de)** · **[🕹️ Live-Demo](https://wnzai.github.io/magpie-rust/?lang=de#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=de)** · **[🕹️ Simulierte Demo](https://wnzai.github.io/magpie-rust/?lang=de#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 [Versionshinweise](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [Offene Issues](https://github.com/wnzai/magpie-rust/issues) · [Offene PRs](https://github.com/wnzai/magpie-rust/pulls) · [Mitwirken](CONTRIBUTING.md)
 
@@ -123,7 +123,7 @@ macOS arm64 / Linux x86_64. Das Skript prüft die `.sha256` und installiert `mag
 > Falls du das `.dmg` im Browser geladen hast (ad-hoc signiert, nicht Apple-notarisiert): Unter **macOS 15+** einmal öffnen und unter **Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen** freigeben (macOS 11–14: Rechtsklick → Öffnen).
 
 > [!NOTE]
-> **Ehrliches Kleingedrucktes:** Website-Bühne, GIFs und Screenshots nutzen simulierte bzw. Mock-Daten und greifen nie auf deinen Rechner zu. Ältere `MAGPIE_RUST_*`-Variablen, `X-Magpie-Task-Id`, `.magpie-rust.bak` und der `magpie-rust`-Alias bleiben kompatibel.
+> **Hinweis:** Die interaktive Website-Demo, GIFs und Desktop-Screenshots nutzen simulierte bzw. Mock-Daten und greifen nie auf deinen Rechner zu oder senden kostenpflichtige API-Anfragen. Für echte Gateway-Tests gegen lokale Mock-Server siehe [Lokal testen](docs/migration.md#try-it-locally).
 
 ## Warum weniger Funktionen als bei [Magpie](https://github.com/yetone/magpie)?
 
@@ -353,9 +353,9 @@ Apple M5 (10 Kerne) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
 **CLI-Größe prüfen** · Dateigrößen der macOS-arm64-CLI in Byte und gerundetes Verhältnis. Vergleiche das entpackte Programm mit der eigenständigen Magpie-Datei.
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI-Größe prüfen](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI-Größe prüfen](docs/migration.md#cli-size-check)
 
-[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification)
+[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification-macos-arm64)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -461,6 +461,7 @@ Claude Code, Codex und OpenCode deuten `429` als temporäres Upstream-Ratenlimit
 | --- | --- |
 | [Release Notes (`v0.12.7`)](docs/releases/v0.12.7.md) | Nach dem Upgrade melden status, doctor und up ein noch laufendes älteres Gateway. Starte es mit `magpie-rust down && magpie-rust up` neu. Führe bei Homebrew 7 vor der Installation `brew trust wnzai/tap` aus. |
 | [Änderungsprotokoll (`CHANGELOG`)](CHANGELOG.md) | Vollständige Versionshistorie |
+| [Migrationsleitfaden](docs/migration.md) | Funktionsvergleich (`v0.12.7` vs `yetone/magpie v0.1.7769`), lokale 429/503-Tests, Rückbau und CLI-Größenprüfung |
 | [Architektur](docs/architecture.md) | Anfragefluss, Leitplanken, Brückengrenzen und Pause-Gate |
 | [Deployment-Leitfaden](docs/deployment.md) | Vorkompilierte Binärdateien, Docker Compose, Health Checks und Isolation |
 | [Support-Matrix](docs/support-matrix.md) | Geprüfte Plattformen, Client-Versionen und Funktionsabdeckung |

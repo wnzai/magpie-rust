@@ -17,7 +17,7 @@
 
 主要服務回傳 HTTP 429 時，路由群組可嘗試備援服務。預設情況下，收到 503 的 POST 請求不會重送給另一家服務。
 
-**[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[🕹️ 線上互動展示](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[🕹️ 線上模擬展示](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
 
 [發行說明](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [開放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [開放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [參與貢獻](CONTRIBUTING.md)
 
@@ -123,7 +123,7 @@ magpie-rust up && magpie-rust doctor && magpie-rust quota
 > 如果你是從瀏覽器下載的 `.dmg`（已做 ad-hoc 簽署，`codesign --verify --deep --strict` 通過，未經 Apple 公證）：**macOS 15+** 請先開啟一次，再到 **系統設定 → 隱私權與安全性 → 強制打開**（macOS 11–14 可右鍵 → 開啟）。
 
 > [!NOTE]
-> 模擬資料
+> 官網互動展示、GIF 與桌面端截圖皆使用模擬／mock 資料，不會存取你的本機或送出真實付費請求。若要以真實閘道搭配本機 mock 上游實測，請見 [本機實測](docs/migration.md#try-it-locally)。
 
 ## 為什麼比 [Magpie](https://github.com/yetone/magpie) 做得更少？
 
@@ -390,7 +390,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 **CLI 大小驗證** · macOS arm64 CLI 檔案大小（位元組），比值取整。比較解壓縮後的程式和上游獨立執行檔。
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI 大小驗證](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI 大小驗證](docs/migration.md#cli-size-check)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -465,6 +465,7 @@ cargo test --offline --locked
 | --- | --- |
 | [發行說明（`v0.12.7`）](docs/releases/v0.12.7.md) | 升級後，若舊版閘道仍在執行，status、doctor 和 up 會提示版本不符。用 `magpie-rust down && magpie-rust up` 重新啟動。Homebrew 7 安裝前先執行 `brew trust wnzai/tap`。 |
 | [變更紀錄（CHANGELOG）](CHANGELOG.md) | 各版本完整更新歷程 |
+| [遷移與驗證指南](docs/migration.md) | 功能對照（`v0.12.7` vs `yetone/magpie v0.1.7769`）、本機 429/503 測試、還原步驟與 CLI 大小驗證 |
 | [架構說明](docs/architecture.md) | 請求流程、護欄機制、橋接邊界與暫停門控設計 |
 | [部署指南](docs/deployment.md) | 預編譯安裝、Docker Compose、健康檢查與隔離參數 |
 | [支援矩陣](docs/support-matrix.md) | 已驗證平台、用戶端版本與功能涵蓋範圍 |

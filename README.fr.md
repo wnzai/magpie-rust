@@ -17,7 +17,7 @@ Utilisez des clés API, des modèles locaux ou des comptes OAuth compatibles ave
 
 Un groupe peut essayer un fournisseur de secours après une erreur HTTP 429. Par défaut, un POST qui reçoit une erreur 503 n’est pas renvoyé à un autre fournisseur.
 
-**[🌐 Site web](https://wnzai.github.io/magpie-rust/?lang=fr)** · **[🕹️ Démo interactive](https://wnzai.github.io/magpie-rust/?lang=fr#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 Site web](https://wnzai.github.io/magpie-rust/?lang=fr)** · **[🕹️ Démo simulée](https://wnzai.github.io/magpie-rust/?lang=fr#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 [Notes de version](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [Tickets ouverts](https://github.com/wnzai/magpie-rust/issues) · [PR ouvertes](https://github.com/wnzai/magpie-rust/pulls) · [Contribuer](CONTRIBUTING.md)
 
@@ -123,7 +123,7 @@ macOS arm64 / Linux x86_64. Le script vérifie le `.sha256` puis installe `magpi
 > Si vous avez téléchargé le `.dmg` dans un navigateur (signature ad-hoc, non notarisé par Apple) : sur **macOS 15+**, ouvrez-le une fois puis autorisez-le dans **Réglages Système → Confidentialité et sécurité → Ouvrir quand même** (macOS 11–14 : clic droit → Ouvrir).
 
 > [!NOTE]
-> **En toute transparence :** la scène du site, les GIF et les captures utilisent des données simulées ou fictives et ne touchent jamais votre machine. Les variables `MAGPIE_RUST_*`, `X-Magpie-Task-Id`, `.magpie-rust.bak` et l’alias `magpie-rust` restent pris en charge.
+> **Note :** la démo interactive du site, les GIF et les captures desktop utilisent des données simulées et ne touchent jamais votre machine ni n’envoient de requêtes payantes. Pour tester la passerelle réelle avec des serveurs locaux simulés, voir [Tests locaux](docs/migration.md#try-it-locally).
 
 ## Pourquoi un périmètre plus restreint que [Magpie](https://github.com/yetone/magpie) ?
 
@@ -353,9 +353,9 @@ Apple M5 (10 cœurs) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
 **Taille de la CLI** · Tailles des fichiers CLI macOS arm64 en octets et rapport arrondi. Comparez le binaire extrait à l’exécutable autonome de Magpie.
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [Taille de la CLI](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [Taille de la CLI](docs/migration.md#cli-size-check)
 
-[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification)
+[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification-macos-arm64)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -461,6 +461,7 @@ Claude Code, Codex et OpenCode interprètent `429` comme une limitation temporai
 | --- | --- |
 | [Notes de version (`v0.12.7`)](docs/releases/v0.12.7.md) | Après une mise à jour, status, doctor et up signalent une ancienne passerelle encore active. Redémarrez-la avec `magpie-rust down && magpie-rust up`. Sous Homebrew 7, exécutez `brew trust wnzai/tap` avant l’installation. |
 | [Journal des changements (`CHANGELOG`)](CHANGELOG.md) | Historique complet version par version |
+| [Guide de migration](docs/migration.md) | Comparaison (`v0.12.7` vs `yetone/magpie v0.1.7769`), tests locaux 429/503, retour arrière et taille de la CLI |
 | [Architecture](docs/architecture.md) | Flux des requêtes, garde-fous, limites des ponts et porte de pause |
 | [Guide de déploiement](docs/deployment.md) | Binaires précompilés, Docker Compose, contrôles de santé et isolation |
 | [Matrice de support](docs/support-matrix.md) | Plateformes vérifiées, versions de clients et couverture fonctionnelle |

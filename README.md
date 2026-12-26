@@ -17,7 +17,7 @@ Use API keys, local models or supported OAuth accounts with Claude Code, Codex, 
 
 A failover group can try a backup on HTTP 429. By default, a POST that returns 503 is not replayed on another provider.
 
-**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=en)** · **[🕹️ Interactive Demo](https://wnzai.github.io/magpie-rust/?lang=en#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=en)** · **[🕹️ Interactive Demo (Simulated)](https://wnzai.github.io/magpie-rust/?lang=en#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 [Release notes](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [Open issues](https://github.com/wnzai/magpie-rust/issues) · [Open PRs](https://github.com/wnzai/magpie-rust/pulls) · [Contribute](CONTRIBUTING.md)
 
@@ -128,7 +128,7 @@ macOS arm64 / Linux x86_64. The script verifies the `.sha256` and installs `magp
 > **Updates & upgrades (all platforms):** run `magpie-rust update` (CLI), open **Settings → Updates** (Desktop), or tap **Check for updates** (Android Companion). Stable releases only, 24 h rate-limited, 3 s timeout, offline non-blocking, zero user data sent, no silent installation, and existing config is always preserved. Disable auto-checks anytime via `magpie-rust update --auto off`, `MAGPIE_RUST_NO_UPDATE_CHECK=1`, or the GUI toggle. Upgrading from `v0.9.2` or earlier? See [deployment.md](docs/deployment.md#upgrading-from-v092-or-earlier-first-time-upgrade).
 
 > [!NOTE]
-> Mock data
+> The website interactive demo, GIFs, and desktop screenshots use simulated/mock data and never touch your machine or send paid API requests. For real gateway forwarding against local mock HTTP servers, see [Try it locally](docs/migration.md#try-it-locally).
 
 ## Privacy, LAN sharing & `pace` routing
 
@@ -425,7 +425,7 @@ Measured on an Apple M5 (10 cores), historical v0.4.x release build, against an 
 
 **CLI size check** · macOS arm64 CLI file sizes in bytes, rounded ratio. Compare the extracted binary with the standalone upstream asset.
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI size check](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI size check](docs/migration.md#cli-size-check)
 
 **v0.4.x baseline** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -546,6 +546,7 @@ Claude Code, Codex, and OpenCode treat `429` as a transient upstream rate limit 
 | --- | --- |
 | [Release notes (`v0.12.7`)](docs/releases/v0.12.7.md) | After an upgrade, status, doctor and up warn if an older gateway is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 uses `brew trust wnzai/tap` before installation. |
 | [Changelog](CHANGELOG.md) | Full version-by-version history |
+| [Migration guide](docs/migration.md) | Scope comparison (`v0.12.7` vs `yetone/magpie v0.1.7769`), local 429/503 tests, rollback steps, and CLI size check |
 | [Architecture](docs/architecture.md) | Request flow, guardrails, bridge boundaries, and pause gate |
 | [Deployment guide](docs/deployment.md) | Prebuilt binaries, Docker Compose, health checks, and isolation flags |
 | [Support matrix](docs/support-matrix.md) | Verified platforms, client versions, and feature coverage |
