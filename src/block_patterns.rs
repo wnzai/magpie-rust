@@ -124,6 +124,11 @@ pub fn run(command: Command) -> Result<(), String> {
 
 impl Guard {
     fn compile(bytes: &[u8]) -> Result<Self, String> {
+        // Serde structs also accept positional arrays. Keep typed deserialization
+        // for duplicate-key detection, but require an object at the root.
+        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err("guard options must be a JSON object".into());
+        }
         let options: Options = serde_json::from_slice(bytes)
             .map_err(|_| "expected a JSON object with words, patterns, system and message")?;
         let count = options.words.len() + options.patterns.len();
@@ -187,6 +192,17 @@ impl Guard {
         parsed: Option<&Value>,
         sessions: &sessions::SessionStore,
     ) -> Option<Response> {
+        // Match aliases here only. Preserve the original path for forwarding.
+        let route = route.trim_end_matches('/');
+        let route = match route
+            .strip_prefix("/agent/")
+            .and_then(|s| s.split_once('/'))
+        {
+            Some((agent, tail)) if !agent.is_empty() && tail.starts_with("v1beta/") => {
+                &route["/agent/".len() + agent.len()..]
+            }
+            _ => route,
+        };
         let protocol = match route.strip_prefix("/bridge").unwrap_or(route) {
             "/v1/messages" => Protocol::Anthropic,
             "/v1/chat/completions" => Protocol::Chat,
@@ -260,6 +276,8 @@ fn pattern_source(pattern: &str) -> Option<String> {
     let mut source = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
     let mut in_class = false;
+    let mut class_start = 0;
+    let mut ascii_word_class = false;
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
@@ -269,10 +287,22 @@ fn pattern_source(pattern: &str) -> Option<String> {
                         if source.ends_with('-') || chars.peek() == Some(&'-') {
                             return None;
                         }
+                        ascii_word_class |= escape == 'w';
                         source.push_str(if escape == 'd' { "0-9" } else { "A-Za-z0-9_" })
                     }
                     'D' if !in_class => source.push_str("[^0-9]"),
-                    'W' if !in_class => source.push_str("[^A-Za-z0-9_]"),
+                    'W' if !in_class => source.push_str("(?-i:[^A-Za-z0-9_])"),
+                    'W' if chars.peek() == Some(&']') => {
+                        let replacement = match &source[class_start..] {
+                            "[" => "(?-i:[^A-Za-z0-9_])",
+                            "[^" => "(?-i:[A-Za-z0-9_])",
+                            _ => return None,
+                        };
+                        source.truncate(class_start);
+                        source.push_str(replacement);
+                        chars.next();
+                        in_class = false;
+                    }
                     'd' | 'w' | 'b' | 'B' if !in_class => {
                         source.push_str("(?-u:\\");
                         source.push(escape);
@@ -290,11 +320,32 @@ fn pattern_source(pattern: &str) -> Option<String> {
             '[' if in_class => return None,
             '[' => {
                 in_class = true;
+                class_start = source.len();
+                ascii_word_class = false;
                 source.push(ch);
             }
             ']' => {
                 in_class = false;
                 source.push(ch);
+                if ascii_word_class {
+                    // Unicode folding would otherwise add Kelvin sign and long s.
+                    if !source[class_start..].is_ascii() || source[class_start..].contains("\\u") {
+                        return None;
+                    }
+                    source.insert_str(class_start, "(?-i:");
+                    source.push(')');
+                }
+            }
+            '*' | '+' | '?' | '}' if !in_class => {
+                source.push(ch);
+                // A single lazy suffix is valid. Rust also accepts nested
+                // repetition, which the original JavaScript parser rejects.
+                if chars.peek() == Some(&'?') {
+                    source.push(chars.next()?);
+                }
+                if matches!(chars.peek(), Some('*' | '+' | '?' | '{')) {
+                    return None;
+                }
             }
             '&' | '-' | '~' if in_class && chars.peek() == Some(&ch) => return None,
             '(' if !in_class && chars.peek() == Some(&'?') => {
@@ -345,6 +396,10 @@ impl Guard {
         turn["role"] == "user" || self.system_turn(turn)
     }
 
+    fn reads_response_turn(&self, turn: &Value) -> bool {
+        turn.get("role").is_none() || self.reads_turn(turn)
+    }
+
     fn turn(&self, turn: &Value) -> bool {
         self.reads_turn(turn) && self.content(&turn["content"])
     }
@@ -359,7 +414,7 @@ impl Guard {
         }
         let mut bytes = 0;
         let matched = store.history_matches(previous, conversation.as_deref(), |turn| {
-            self.reads_turn(turn)
+            self.reads_response_turn(turn)
                 && fragments(&turn["content"]).any(|text| {
                     bytes += text.len();
                     bytes > MAX_REQUEST || self.matcher.is_match(text)
@@ -393,7 +448,10 @@ impl Guard {
                 {
                     return true;
                 }
-                self.text(&body["input"]) || items(&body["input"]).any(|turn| self.turn(turn))
+                self.text(&body["input"])
+                    || items(&body["input"]).any(|turn| {
+                        self.reads_response_turn(turn) && self.content(&turn["content"])
+                    })
             }
             Protocol::Anthropic | Protocol::Chat => {
                 self.system
@@ -460,6 +518,39 @@ mod tests {
         let guard = compile(json!({"patterns":[r"^\D+\W+$", r"^\w+\d+$"]})).unwrap();
         assert!(guard.text(&json!("abc中文")));
         assert!(guard.text(&json!("ABC123")));
+    }
+
+    #[test]
+    fn js_repetition_and_lazy_suffixes() {
+        for pattern in [
+            "a++", "a{2}+", "a??+", "a*?", "a{2,4}?", "a??", r"\++", "[+?*]+", "(?:a+)+",
+        ] {
+            let result = compile(json!({"patterns":[pattern]}));
+            assert_eq!(
+                result.is_ok(),
+                !matches!(pattern, "a++" | "a{2}+" | "a??+"),
+                "{pattern}"
+            );
+        }
+        let lazy = compile(json!({"patterns":["a{2,4}?b+?"]})).unwrap();
+        assert!(lazy.text(&json!("AAAb")));
+        assert!(!lazy.text(&json!("ab")));
+    }
+
+    #[test]
+    fn ascii_word_classes_do_not_fold_unicode_lookalikes() {
+        for pattern in [r"^\w+$", r"^[\w]+$", r"^[\w.]+$", r"^[^\W]+$"] {
+            let guard = compile(json!({"patterns":[pattern]})).unwrap();
+            assert!(guard.text(&json!("K_s9")));
+            for text in ["K", "ſ", "中"] {
+                assert!(!guard.text(&json!(text)), "{pattern} {text}");
+            }
+        }
+        for pattern in [r"^\W+$", r"^[^\w]+$", r"^[\W]+$"] {
+            let guard = compile(json!({"patterns":[pattern]})).unwrap();
+            assert!(!guard.text(&json!("K_s9")));
+            assert!(guard.text(&json!("Kſ中")));
+        }
     }
 
     #[test]

@@ -64,10 +64,16 @@ The supported regex subset includes literals, ordinary character classes,
 alternation, groups, noncapturing groups, anchors and quantifiers. The
 engine uses Unicode simple case folding. `\d`, `\w` and `\b` use ASCII
 digits, word characters and boundaries so a phone number next to Chinese
-text can match. Unicode whitespace, line terminators, case folding and
+text can match. Both `\w` and `[\w]` exclude Kelvin sign (K) and long s (ſ).
+The complementary `\W` and `[\W]` include them. Use alternation for non-ASCII
+literals alongside `\w`. Classes containing `\w` accept ASCII members only,
+and `\W` must stand alone inside a class.
+Unicode whitespace, line terminators, case folding and
 single-character matching can differ from JavaScript's UTF-16 behavior.
 There is no normalization of canonically equivalent text.
 
+Lazy quantifiers such as `a+?` and `a{2,4}?` are supported. Repeated
+quantifiers such as `a++` and `a{2}+` fail validation.
 Lookaround, backreferences, named groups, inline flags, Unicode property
 escapes, nested character classes, set operations and unsupported escapes
 fail validation. Use `guard check` before importing patterns. Regex syntax
@@ -90,8 +96,11 @@ turns in the request.
 | `/v1/responses` | String `input` or user input items | `instructions`, system/developer input items and system/developer `messages` |
 | Gemini `/v1` or `/v1beta` model `:generateContent` and `:streamGenerateContent` | `contents[].parts[].text` for user or omitted role | `systemInstruction` and `system_instruction` strings or parts |
 
-The three `/bridge/v1` routes and supported `/agent/<name>/v1` prefixes
-use the same checks. Message content can be a string or an array of
+The three `/bridge/v1` routes and `/agent/<name>/v1` and `/agent/<name>/v1beta`
+prefixes use the same checks. The guard ignores trailing slashes for route
+matching and preserves the original forwarding path. Responses input items
+with a missing role are scanned as user turns, including stored items.
+Message content can be a string or an array of
 `text`, `input_text` and `output_text` blocks. Assistant and model turns,
 tool calls, arguments, tool results, images, Gemini thought parts and
 responses are outside the scan. A word split across blocks can pass.

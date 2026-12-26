@@ -113,6 +113,11 @@ fn check_and_failed_writes_leave_the_existing_policy_intact() {
     install(home, OPTIONS);
     let installed = home.join(".config/magpie-rust/magpie-rust.env.block-patterns.json");
     for invalid in [
+        r#"  [["NEW"]]"#.to_string(),
+        r#"{"words":["NEW"],"words":["OLD"]}"#.to_string(),
+        r#"{"patterns":["a++"]}"#.to_string(),
+        r#"{"patterns":["a{2}+"]}"#.to_string(),
+        r#"{"patterns":["a*??"]}"#.to_string(),
         r#"{"words":["private"],"patterns":["(?=private)"]}"#.to_string(),
         " ".repeat(32 * 1024 + 1),
     ] {
@@ -124,6 +129,12 @@ fn check_and_failed_writes_leave_the_existing_policy_intact() {
         }
         assert_eq!(fs::read_to_string(&installed).unwrap(), OPTIONS);
     }
+    let lazy = r#"{"patterns":["a{2,4}?b+?"]}"#;
+    fs::write(&path, lazy).unwrap();
+    assert!(guard(home, &["check", file]).status.success());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), OPTIONS);
+    assert!(guard(home, &["on", file]).status.success());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), lazy);
     fs::write(&installed, r#"{"patterns":["(unclosed"]}"#).unwrap();
     assert!(!guard(home, &["status"]).status.success());
     let startup = run_cli(
@@ -237,9 +248,21 @@ async fn rejects_before_routing_conversion_and_task_admission() {
         {"type":"input_text","text":"fine"},{"type":"input_text","text":"电话555-1234号码"}
     ]}]});
     let gemini = json!({"contents":[{"role":"user","parts":[{"text":"fine"},{"text":"机密é"}]}]});
+    let roleless = json!({"model":"m","input":[{"content":"机密é"}]});
+    let message = json!({"model":"m","input":[{"type":"message","content":"机密é"}]});
     for (path, body) in [
         ("/v1/messages", &messages),
+        ("/v1/messages/", &messages),
         (CHAT, &messages),
+        ("/v1/chat/completions/", &messages),
+        ("/v1/responses", &roleless),
+        ("/v1/responses/", &message),
+        ("/agent/check/v1beta/models/m:generateContent", &gemini),
+        (
+            "/agent/check/v1beta/models/m:streamGenerateContent/?alt=sse",
+            &gemini,
+        ),
+        ("/bridge/v1/chat/completions/", &messages),
         ("/agent/codex/v1/responses", &responses),
         ("/v1beta/models/m:generateContent", &gemini),
         ("/v1/models/m:streamGenerateContent?alt=sse", &gemini),
