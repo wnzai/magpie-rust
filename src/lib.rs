@@ -12,6 +12,7 @@ mod legacy;
 mod oauth;
 mod observability;
 mod paths;
+mod plugin;
 mod pricing;
 mod privacy;
 mod registry;
@@ -44,7 +45,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::{Stream, StreamExt, pin_mut};
 use http_body_util::LengthLimitError;
 use reqwest::Url;
@@ -75,6 +76,7 @@ Start:
 
 Routing:
   provider    Manage named upstream providers and multi-account pools
+  plugin      Inspect original Magpie plugins and select local gateway models
   group       Manage failover, round-robin, usage, and pace routing groups
   claude      Bind Claude Code to <provider/model | group/name | passthrough>
   codex       Bind Codex CLI to <provider/model | group/name | passthrough>
@@ -117,6 +119,8 @@ enum Command {
     Setup(wizard::SetupArgs),
     /// Import providers, multi-key pools, models, quotaGroups, and OAuth logins from original Magpie.
     ImportMagpie(import::ImportMagpieArgs),
+    /// Inspect original Magpie plugins and select local gateway models.
+    Plugin(plugin::PluginArgs),
     /// Import, inspect, and refresh official subscription OAuth accounts (pure Rust, zero browser runtime).
     Auth {
         #[command(subcommand)]
@@ -246,7 +250,7 @@ struct Config {
     /// Base URL of the OpenAI- or Anthropic-compatible API, without /v1
     /// (for example https://api.anthropic.com or http://127.0.0.1:8080).
     #[arg(long, env = "MAGPIE_RUST_UPSTREAM", value_parser = upstream_url)]
-    upstream: Url,
+    upstream: Option<Url>,
     #[command(flatten)]
     routes: routes::Routes,
     /// Largest request body, in bytes, forwarded in a single request.
@@ -408,22 +412,24 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             subcommand = Some(arg);
         }
     }
+    let cmd = subcommand.as_deref().and_then(|s| s.to_str());
     if let Some(home) = home {
         if home.is_empty() {
             return fatal(bin_name, "empty --home");
         }
         let cfg_base = std::path::PathBuf::from(&home).join(".config");
-        legacy::migrate_config_dir(&cfg_base);
+        if cmd != Some("plugin") {
+            legacy::migrate_config_dir(&cfg_base);
+        }
         let cfg = paths::config_path_in_config_dir(&cfg_base);
         // SAFETY: this runs before creating threads, as below.
         unsafe {
             std::env::set_var("MAGPIE_RUST_HOME", &home);
             std::env::set_var("MAGPIE_RUST_CONFIG", &cfg);
         }
-    } else {
+    } else if cmd != Some("plugin") {
         legacy::migrate_default_config_dir();
     }
-    let cmd = subcommand.as_deref().and_then(|s| s.to_str());
     let replace = cmd == Some("configure") || (cmd == Some("doctor") && preview);
     let config = if matches!(
         cmd,
@@ -435,6 +441,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 | "upgrade"
                 | "import-magpie"
                 | "auth"
+                | "plugin"
                 | "guard"
         )
     ) {
@@ -501,33 +508,33 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         .try_get_matches()
     {
         Ok(matches) => matches,
-        Err(err)
-            if err.kind() == ErrorKind::MissingRequiredArgument
-                && err.to_string().contains("--upstream") =>
-        {
-            if let Some(reg_err) = registry_error {
-                return fatal(bin_name, &reg_err);
-            }
-            let place = setup::config_path().map_or_else(
-                || "a config file".to_owned(),
-                |path| path.display().to_string(),
-            );
-            return fatal(
-                bin_name,
-                &format!(
-                    "no upstream configured. Run `{bin_name} setup` for interactive onboarding, \
-                     or `{bin_name} provider add <name> ...`, \
-                     or `{bin_name} init --upstream <URL>` to write {place}, \
-                     or pass --upstream <URL>, or set MAGPIE_RUST_UPSTREAM."
-                ),
-            );
-        }
         Err(err) => err.exit(),
     };
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => err.exit(),
     };
+    if let Command::Serve(config) = &cli.command
+        && config.upstream.is_none()
+        && !registry::load().is_ok_and(|reg| !reg.plugin_routes.is_empty())
+    {
+        if let Some(reg_err) = registry_error {
+            return fatal(bin_name, &reg_err);
+        }
+        let place = setup::config_path().map_or_else(
+            || "a config file".to_owned(),
+            |path| path.display().to_string(),
+        );
+        return fatal(
+            bin_name,
+            &format!(
+                "no upstream configured. Run `{bin_name} setup` for interactive onboarding, \
+                     or `{bin_name} provider add <name> ...`, \
+                     or `{bin_name} init --upstream <URL>` to write {place}, \
+                     or pass --upstream <URL>, or set MAGPIE_RUST_UPSTREAM."
+            ),
+        );
+    }
     let done = |r: Result<(), String>| match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fatal(bin_name, &e),
@@ -542,6 +549,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             code
         }
         Command::ImportMagpie(args) => done(import::run(args, cli.home)),
+        Command::Plugin(args) => plugin::run(args, cli.home),
         Command::Auth { command } => done(oauth::run_auth(command, cli.home)),
         Command::Up { listen } => {
             let code =
@@ -667,6 +675,11 @@ async fn serve(
     let guard = block_patterns::load()?;
     let registry_path = registry::registry_path();
     let registry = Arc::new(registry::RegistryStore::open(registry_path.clone())?);
+    let initial = registry.snapshot();
+    plugin::validate_listener(&initial, config.listen)?;
+    if config.upstream.is_none() && initial.plugin_routes.is_empty() {
+        return Err("no upstream configured. Run magpie-rust setup or add a provider.".into());
+    }
     let oauth = Arc::new(oauth::OAuthManager::new(registry_path));
     let _managed = background::running_lock()?;
     let alt_port = if config.listen.port() < u16::MAX {
@@ -737,11 +750,10 @@ async fn serve(
     paths::write_stderr_line(json!({
         "event": "listening",
         "address": address,
-        "upstream": state.config.upstream.origin().ascii_serialization(),
+        "upstream": state.config.upstream.as_ref().map(|url| url.origin().ascii_serialization()),
         "config_file": config_file,
         "message": format!(
-            "Magpie-Rust is forwarding http://{address} to {}. Point clients at http://{address}.",
-            state.config.upstream.origin().ascii_serialization().trim_end_matches('/')
+            "Magpie-Rust is listening on http://{address}. Point clients at http://{address}."
         ),
     }));
     for (health, url) in state.health.iter().zip(state.config.targets(None)) {
@@ -1762,7 +1774,7 @@ fn models_list_response(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<Response> {
-    if reg.providers.is_empty() && reg.groups.is_empty() {
+    if reg.providers.is_empty() && reg.groups.is_empty() && reg.plugin_routes.is_empty() {
         return None;
     }
 
@@ -1827,6 +1839,18 @@ fn models_list_response(
                     owned_by: p.name.clone(),
                 });
             }
+        }
+    }
+
+    for model in plugin::models(reg) {
+        let id = format!("plugin/{model}");
+        if seen.insert(id.clone()) {
+            entries.push(ModelEntry {
+                id,
+                display_name: model.clone(),
+                description: "Original Magpie gateway".into(),
+                owned_by: "plugin".into(),
+            });
         }
     }
 
@@ -2498,7 +2522,22 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Check multi-provider / routing-group / agent-route dispatch first.
     // Match on path only so query parameters such as Claude Code's `?beta=true` are preserved.
     let mut pool_dispatch: Option<(Vec<PreparedCandidate>, bool, Vec<String>)> = None;
-    if explicit_mode.is_none()
+    if let Some(model) = plugin::selection(&reg_snap, request_model.as_deref()) {
+        let candidate = plugin::prepare(
+            &state,
+            &reg_snap,
+            model,
+            &parts.method,
+            route,
+            &body,
+            authenticated_caller.as_ref(),
+        );
+        let Some(candidate) = candidate else {
+            log(route, REJECTED, estimate, 0, Some("plugin_route_rejected"));
+            return failure(REJECTED, "plugin_route_rejected", 0, 0, "routes");
+        };
+        pool_dispatch = Some((vec![candidate], false, Vec::new()));
+    } else if explicit_mode.is_none()
         && parts.method == Method::POST
         && (matches!(
             route,
@@ -2675,6 +2714,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
     }
 
+    if pool_dispatch.is_none() && state.config.upstream.is_none() {
+        log(route, REJECTED, estimate, 0, Some("unknown_provider"));
+        return failure(REJECTED, "unknown_provider", 0, 0, "routes");
+    }
     let allow_5xx_replay = replay || state.config.failover_on_5xx;
     let mut failover_diag_headers: Vec<(&'static str, String)> = Vec::new();
     let mut did_failover = false;
@@ -2985,7 +3028,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
             };
             match sent {
-                Ok(response) => {
+                Ok(mut response) => {
+                    if cand_provider_name == "plugin" && !reg_snap.plugin_routes.is_empty() {
+                        if response.status().is_redirection() {
+                            log(
+                                route,
+                                StatusCode::BAD_GATEWAY,
+                                estimate,
+                                attempts,
+                                Some("plugin_redirect"),
+                            );
+                            return failure(
+                                StatusCode::BAD_GATEWAY,
+                                "plugin_redirect",
+                                0,
+                                0,
+                                "routes",
+                            );
+                        }
+                        plugin::filter_response(response.headers_mut());
+                    }
                     // Reactive pure-Rust OAuth token refresh on HTTP 401 (serialized per provider).
                     if response.status() == StatusCode::UNAUTHORIZED
                         && !oauth_refreshed_for_idx

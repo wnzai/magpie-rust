@@ -1,0 +1,583 @@
+//! Original Magpie owns all plugin code and credentials. Only explicitly selected
+//! gateway model IDs enter the Rust routing table.
+use crate::{Gateway, PreparedCandidate, registry, share};
+use axum::body::Bytes;
+use clap::{Args, Subcommand};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    io::{ErrorKind, Read},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
+
+const LIMIT: usize = 4 * 1024 * 1024;
+const BAD_REGISTRY: &str = "cannot safely access the Magpie-Rust registry";
+
+#[derive(Args)]
+pub(crate) struct PluginArgs {
+    #[command(subcommand)]
+    command: PluginCmd,
+    /// Print a redacted JSON result.
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// Read original plugin metadata. No network or plugin execution.
+    List {
+        /// Original Magpie configuration directory, for example a portable installation.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// List qualified model IDs from the specified original gateway.
+    Discover(GatewayArgs),
+    /// Register one exact model as plugin/<provider>/<model>.
+    Add {
+        #[command(flatten)]
+        gateway: GatewayArgs,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show saved plugin routes without contacting their gateways.
+    Routes,
+    /// Remove only a matching route, even when the original gateway is offline.
+    Remove {
+        #[arg(long)]
+        gateway: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Args)]
+struct GatewayArgs {
+    /// Explicit loopback origin, e.g. http://127.0.0.1:3425.
+    #[arg(long)]
+    gateway: String,
+    /// Environment variable containing a dedicated original Magpie gateway key.
+    #[arg(long)]
+    key_env: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Route {
+    gateway: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_env: Option<String>,
+}
+
+fn origin(input: &str) -> Result<SocketAddr, &'static str> {
+    let invalid = "expected http://127.0.0.1:PORT or http://[::1]:PORT";
+    let addr: SocketAddr = input
+        .strip_prefix("http://")
+        .ok_or(invalid)?
+        .parse()
+        .map_err(|_| invalid)?;
+    if !addr.ip().is_loopback() || addr.port() == 0 || input != format!("http://{addr}") {
+        return Err(invalid);
+    }
+    Ok(addr)
+}
+
+fn safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
+        && !s.starts_with("sk-")
+        && !s.starts_with("mgp_")
+        && !(s.starts_with("local-") && s.len() > 22)
+}
+
+fn qualified(model: &str) -> bool {
+    model.len() <= 512
+        && model.contains('/')
+        && !model.starts_with("group/")
+        && !model.starts_with("auto/")
+        && model.split('/').all(safe_name)
+}
+
+fn bearer(key_env: Option<&str>) -> Result<String, &'static str> {
+    let Some(name) = key_env else {
+        return Ok("magpie".into());
+    };
+    let invalid = "missing or invalid original gateway key environment variable";
+    if !name.starts_with("MAGPIE_PLUGIN_")
+        || !name.ends_with("_KEY")
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return Err(invalid);
+    }
+    let value = env::var(name).map_err(|_| invalid)?;
+    let suffix = value
+        .strip_prefix("sk-magpie-")
+        .or_else(|| value.strip_prefix("local-"))
+        .ok_or(invalid)?;
+    if !safe_name(suffix) {
+        return Err(invalid);
+    }
+    Ok(value)
+}
+
+#[derive(Deserialize)]
+struct Inventory {
+    #[serde(default)]
+    plugins: Option<Vec<Entry>>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    spec: String,
+    #[serde(default)]
+    off: bool,
+    #[serde(default, rename = "autoUpdate")]
+    auto_update: String,
+}
+
+#[derive(Deserialize)]
+struct CachedProvider {
+    spec: String,
+    id: String,
+    #[serde(rename = "signedIn")]
+    signed_in: Option<bool>,
+}
+
+fn metadata<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, &'static str> {
+    let error = "cannot read original plugin metadata as a bounded regular file";
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(error),
+    };
+    if !meta.is_file() || meta.len() > LIMIT as u64 {
+        return Err(error);
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| error)?
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| error)?;
+    if bytes.len() > LIMIT {
+        return Err(error);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| "invalid original plugin metadata")
+}
+
+fn inspect(home: Option<&Path>, dir: Option<PathBuf>) -> Result<Value, &'static str> {
+    let dir = dir
+        .or_else(|| home.map(|h| h.join(".config/magpie")))
+        .or_else(|| {
+            env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join("magpie"))
+        })
+        .or_else(|| {
+            env::var_os("HOME")
+                .or_else(|| env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".config/magpie"))
+        })
+        .ok_or("specify the original configuration directory with --dir")?;
+    let Some(list) = metadata::<Inventory>(&dir.join("plugins.json"))? else {
+        return Ok(json!({"found":false,"plugins":[]}));
+    };
+    let (cache, providers) =
+        match metadata::<Vec<CachedProvider>>(&dir.join("plugin-providers.json")) {
+            Ok(Some(providers)) => ("last_seen", providers),
+            Ok(None) => ("missing", Vec::new()),
+            Err(_) => ("unreadable", Vec::new()),
+        };
+    let plugins: Vec<_> = list
+        .plugins
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| {
+            let spec = entry.spec.as_str();
+            let name = if spec.contains("://")
+                || spec.contains('?')
+                || spec.contains('#')
+                || spec.contains(':')
+            {
+                None
+            } else if let Some(scope) = spec.strip_prefix('@') {
+                scope
+                    .split_once('/')
+                    .filter(|(a, b)| safe_name(a) && safe_name(b))
+                    .map(|_| spec)
+            } else {
+                spec.rsplit(['/', '\\']).next().filter(|s| safe_name(s))
+            };
+            let kind = if spec.ends_with(".middleware.js") || spec.ends_with(".middleware.ts") {
+                "middleware"
+            } else if spec.ends_with(".hooks.js") || spec.ends_with(".hooks.ts") {
+                "hooks"
+            } else {
+                "unknown"
+            };
+            let update = match entry.auto_update.as_str() {
+                "on" => "on",
+                "off" => "off",
+                _ => "default",
+            };
+            let cached: Vec<_> = providers
+                .iter()
+                .filter(|p| p.spec == spec && safe_name(&p.id))
+                .map(|p| json!({"id":p.id,"signed_in":p.signed_in}))
+                .collect();
+            json!({
+                "name": name,
+                "enabled": !entry.off,
+                "auto_update": update,
+                "kind": kind,
+                "requires_original": true,
+                "cached_providers": cached,
+            })
+        })
+        .collect();
+    Ok(json!({"found":true,"provider_cache":cache,"plugins":plugins}))
+}
+
+fn check_target(addr: SocketAddr, reg: &registry::Registry) -> Result<(), &'static str> {
+    let configured = crate::setup::load()
+        .map_err(|_| "cannot read listen settings")?
+        .and_then(|(_, settings)| {
+            settings
+                .into_iter()
+                .rev()
+                .find(|(k, _)| k == "MAGPIE_RUST_LISTEN")
+                .map(|(_, v)| v)
+        });
+    let listen = env::var("MAGPIE_RUST_LISTEN")
+        .ok()
+        .or(configured)
+        .or_else(|| {
+            reg.share
+                .enabled
+                .then(|| reg.share.listen.clone())
+                .flatten()
+        })
+        .unwrap_or_else(|| "127.0.0.1:8787".into());
+    let listen: SocketAddr = listen.parse().map_err(|_| "invalid listen setting")?;
+    if listen.port() == addr.port()
+        || crate::background::active_managed_listen().is_some_and(|s| s.port() == addr.port())
+    {
+        return Err("gateway port overlaps the Magpie-Rust listener");
+    }
+    Ok(())
+}
+
+async fn discover(args: &GatewayArgs) -> Result<BTreeSet<String>, &'static str> {
+    let error = "original gateway discovery failed";
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|_| error)?;
+    let mut response = client
+        .get(format!("{}/v1/models", args.gateway))
+        .bearer_auth(bearer(args.key_env.as_deref())?)
+        .send()
+        .await
+        .map_err(|_| error)?;
+    match response.status().as_u16() {
+        200 => (),
+        401 | 403 => return Err("gateway denied access; check the dedicated gateway key"),
+        300..=399 => return Err("gateway redirect refused"),
+        _ => return Err(error),
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| error)? {
+        if bytes.len() + chunk.len() > LIMIT {
+            return Err("model list too large");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| error)?;
+    let invalid = "expected the original Magpie model catalog";
+    if data["object"] != "list" || data["has_more"] != false {
+        return Err(invalid);
+    }
+    let mut ids = BTreeSet::new();
+    for row in data["data"].as_array().ok_or(invalid)? {
+        let id = row["id"].as_str().ok_or(invalid)?;
+        if row["object"] != "model" || !row["magpie_label"].is_string() {
+            return Err(invalid);
+        }
+        if qualified(id)
+            && row["owned_by"].as_str() == id.split_once('/').map(|(p, _)| p)
+            && !ids.insert(id.to_owned())
+        {
+            return Err("ambiguous gateway model ID");
+        }
+    }
+    Ok(ids)
+}
+
+fn registry_path() -> Result<PathBuf, &'static str> {
+    let path = registry::registry_path().ok_or(BAD_REGISTRY)?;
+    let dir = path.parent().ok_or(BAD_REGISTRY)?;
+    if dir.file_name() != Some("magpie-rust".as_ref()) || dir.join("plugins.json").exists() {
+        return Err(BAD_REGISTRY);
+    }
+    for candidate in [dir, &path, &dir.join("magpie.lock")] {
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) if meta.is_symlink() || (candidate != dir && !meta.is_file()) => {
+                return Err(BAD_REGISTRY);
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(_) => return Err(BAD_REGISTRY),
+        }
+    }
+    Ok(path)
+}
+
+fn edit(
+    path: &Path,
+    model: &str,
+    route: Route,
+    remove: bool,
+    dry_run: bool,
+) -> Result<Value, &'static str> {
+    if !qualified(model) {
+        return Err("expected a qualified provider/model ID");
+    }
+    let change = |reg: &mut registry::Registry| -> Result<(), &'static str> {
+        let existing = reg.plugin_routes.get(model);
+        if remove {
+            if existing.is_none_or(|r| r.gateway != route.gateway) {
+                return Err("no matching route for that model and gateway");
+            }
+            reg.plugin_routes.remove(model);
+        } else {
+            if reg.providers.contains_key("plugin")
+                || existing.is_some()
+                || reg
+                    .agent_routes
+                    .values()
+                    .chain(reg.profiles.values().flat_map(|p| p.agent_routes.values()))
+                    .any(|s| s.starts_with("plugin/"))
+                || reg
+                    .groups
+                    .values()
+                    .any(|g| g.targets.iter().any(|t| t.provider == "plugin"))
+            {
+                return Err("route or plugin namespace already in use");
+            }
+            check_target(origin(&route.gateway)?, reg)?;
+            reg.plugin_routes.insert(model.to_owned(), route.clone());
+        }
+        Ok(())
+    };
+    registry::update_plugin_routes(path, dry_run, change).map_err(|_| BAD_REGISTRY)??;
+    Ok(json!({
+        "action": if remove {"remove"} else {"add"},
+        "dry_run": dry_run,
+        "model": format!("plugin/{model}"),
+        "gateway": route.gateway,
+    }))
+}
+
+async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'static str> {
+    if let PluginCmd::List { dir } = command {
+        return inspect(home, dir);
+    }
+    let path = registry_path()?;
+    let reg = registry::load_from_path(&path).map_err(|_| BAD_REGISTRY)?;
+    match command {
+        PluginCmd::List { .. } => unreachable!(),
+        PluginCmd::Routes => {
+            let mut routes = Vec::new();
+            for (model, route) in &reg.plugin_routes {
+                if !qualified(model) || origin(&route.gateway).is_err() {
+                    return Err(BAD_REGISTRY);
+                }
+                routes.push(json!({"model":format!("plugin/{model}"),"gateway":route.gateway,"key_required":route.key_env.is_some()}));
+            }
+            Ok(json!({"routes":routes}))
+        }
+        PluginCmd::Discover(args) => {
+            check_target(origin(&args.gateway)?, &reg)?;
+            let ids = discover(&args).await?;
+            Ok(json!({"gateway":args.gateway,"models":ids,"plugin_ownership":"unverified"}))
+        }
+        PluginCmd::Add {
+            gateway,
+            model,
+            dry_run,
+        } => {
+            if !qualified(&model) {
+                return Err("expected a qualified provider/model ID");
+            }
+            check_target(origin(&gateway.gateway)?, &reg)?;
+            if !discover(&gateway).await?.contains(&model) {
+                return Err("model absent from the original gateway catalog");
+            }
+            edit(
+                &path,
+                &model,
+                Route {
+                    gateway: gateway.gateway,
+                    key_env: gateway.key_env,
+                },
+                false,
+                dry_run,
+            )
+        }
+        PluginCmd::Remove {
+            gateway,
+            model,
+            dry_run,
+        } => {
+            origin(&gateway)?;
+            edit(
+                &path,
+                &model,
+                Route {
+                    gateway,
+                    key_env: None,
+                },
+                true,
+                dry_run,
+            )
+        }
+    }
+}
+
+pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "cannot start plugin command")
+        .and_then(|runtime| runtime.block_on(execute(args.command, home.as_deref())));
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            if args.json {
+                eprintln!("{}", json!({"error":error}))
+            } else {
+                eprintln!("magpie-rust plugin: {error}")
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    if args.json {
+        println!("{value}")
+    } else {
+        println!("{value:#}")
+    }
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn models(reg: &registry::Registry) -> impl Iterator<Item = &String> {
+    reg.plugin_routes.iter().filter_map(|(model, route)| {
+        (qualified(model)
+            && origin(&route.gateway).is_ok()
+            && !reg.providers.contains_key("plugin"))
+        .then_some(model)
+    })
+}
+
+pub(crate) fn validate_listener(
+    reg: &registry::Registry,
+    listen: SocketAddr,
+) -> Result<(), &'static str> {
+    for (model, route) in &reg.plugin_routes {
+        if !qualified(model) || reg.providers.contains_key("plugin") {
+            return Err("invalid or conflicting plugin route");
+        }
+        if origin(&route.gateway)?.port() == listen.port() {
+            return Err("plugin gateway port overlaps the Magpie-Rust listener");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn filter_response(headers: &mut axum::http::HeaderMap) {
+    headers.retain(|name, _| {
+        matches!(
+            name.as_str(),
+            "content-type" | "content-length" | "content-encoding" | "retry-after"
+        )
+    });
+}
+
+pub(crate) fn selection<'a>(
+    reg: &registry::Registry,
+    requested: Option<&'a str>,
+) -> Option<&'a str> {
+    let requested = requested?;
+    let normalized = requested
+        .strip_prefix("magpie-rust/")
+        .or_else(|| requested.strip_prefix("magpie/"))
+        .or_else(|| crate::legacy::strip_model_prefix(requested))
+        .unwrap_or(requested);
+    if reg.plugin_routes.is_empty() && reg.providers.contains_key("plugin") {
+        return None;
+    }
+    normalized.strip_prefix("plugin/")
+}
+
+// Only the chat endpoint is supported. A missing or unsafe route fails closed,
+// even if another agent binding or a legacy default upstream is configured.
+pub(crate) fn prepare(
+    state: &Gateway,
+    reg: &registry::Registry,
+    model: &str,
+    method: &axum::http::Method,
+    route: &str,
+    body: &Bytes,
+    caller: Option<&share::CallerKey>,
+) -> Option<PreparedCandidate> {
+    if method != axum::http::Method::POST
+        || route != "/v1/chat/completions"
+        || !qualified(model)
+        || reg.providers.contains_key("plugin")
+        || !state.listen.ip().is_loopback()
+        || state.share_enabled(reg)
+        || caller.is_some_and(|c| !c.allows_model(Some(&format!("plugin/{model}")), None))
+    {
+        return None;
+    }
+    let saved = reg.plugin_routes.get(model)?;
+    let addr = origin(&saved.gateway).ok()?;
+    if addr.port() == state.listen.port() {
+        return None;
+    }
+    let key = bearer(saved.key_env.as_deref()).ok()?;
+    Some(PreparedCandidate {
+        provider_name: "plugin".into(),
+        group_name: None,
+        model: model.to_owned(),
+        key_slot: None,
+        oauth_cfg: None,
+        codex_collect_sse: false,
+        target: Url::parse(&saved.gateway).ok()?,
+        path: route.to_owned(),
+        mode: None,
+        body: crate::rewrite_model(body, model, true)?,
+        headers: crate::openai_bridge_headers(&key, None)?,
+        streaming: false,
+        include_usage: false,
+    })
+}

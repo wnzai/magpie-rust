@@ -514,7 +514,7 @@ pub async fn handler(
         "uptime_s": state.started.elapsed().as_secs(),
         "config": {
             "listen": state.listen.to_string(),
-            "upstream": config.upstream.origin().ascii_serialization(),
+            "upstream": config.upstream.as_ref().map(|url| url.origin().ascii_serialization()),
             "max_request_bytes": config.max_request_bytes,
             "max_task_requests": config.max_task_requests,
             "max_task_input_bytes": config.max_task_input_bytes,
@@ -523,7 +523,7 @@ pub async fn handler(
             "max_attempts": config.max_attempts,
             "retries": config.retries,
         },
-        "upstream": state.health[0].json(),
+        "upstream": state.health.first().map(|health| health.json()),
         "latency": latency,
         "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes),
         "recent_requests": requests,
