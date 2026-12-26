@@ -43,6 +43,24 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
       return { running: false, address: null, error: null };
     },
     gateway_status: () => (state.running ? state.status : null),
+    provider_editor: ({ request }) => {
+      const providers = state.status?.providers ?? [];
+      if (request.action === "list") return providers.map(p => p.name);
+      const p = providers.find(p => p.name === request.name);
+      if (!p) throw "providerMissing";
+      if (request.action === "read") {
+        const { name, protocol, base_url, models, priority, weight, enabled } = p;
+        return { name, protocol, base_url, models, priority, weight, enabled,
+          auth: p.auth ?? "api-key", uses_env: Boolean(p.api_key_env),
+          fixed_origin: Boolean(p.api_key_env) || p.api_key_count > 1, revision: String(p.revision ?? 0) };
+      }
+      if (request.revision !== String(p.revision ?? 0)) throw "providerStale";
+      const { api_key, api_key_env, ...patch } = request.patch;
+      Object.assign(p, patch);
+      if (api_key || api_key_env) p.api_key_configured = true;
+      p.revision = (p.revision ?? 0) + 1;
+      return { restart: Boolean(patch.base_url) };
+    },
     gateway_quota: ({ window = "all", format = "json" } = {}) => {
       if (!state.running || !state.status) return null;
       if (format === "csv") return state.quotaCsv ?? null;

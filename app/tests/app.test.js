@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBridge } from "../ui/src/bridge.js";
 import { bytes, ms, percent, relativeExpiry, uptime } from "../ui/src/format.js";
 import { initialLocale, messages, systemLocale, translate } from "../ui/src/i18n.js";
@@ -13,13 +13,74 @@ const memoryStorage = () => {
   return { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, v) };
 };
 
-async function mount(mock, languages = ["en-US"]) {
+async function mount(mock, languages = ["en-US"], bridge = createBridge(mock)) {
   document.body.innerHTML = '<div id="root"></div>';
   const root = document.getElementById("root");
-  const app = createApp(root, { bridge: createBridge(mock), storage: memoryStorage(), languages, pollMs: 0 });
+  const app = createApp(root, { bridge, storage: memoryStorage(), languages, pollMs: 0 });
   await app.start();
   return { app, root };
 }
+
+describe("single provider editor", () => {
+  async function open(bridge, name) {
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    expect(root.querySelector(".provider-editor")).toBeNull();
+    root.querySelector(`[data-edit-provider="${name}"]`).click();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).not.toBeNull());
+    return { app, root, form: root.querySelector(".provider-editor") };
+  }
+
+  it("sends only changed fields and keeps a blank secret out of the patch", async () => {
+    const bridge = createBridge(runningMock);
+    const before = structuredClone(bridge.state.status.providers);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root, form } = await open(bridge, "ollama");
+    expect(form.elements.api_key.type).toBe("password");
+    expect(form.elements.api_key.value).toBe("");
+    form.elements.api_key.value = "   ";
+    form.elements.enabled.checked = true;
+    form.elements.weight.value = "4";
+    await app.refresh();
+    expect(form.isConnected).toBe(true);
+    form.requestSubmit();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).toBeNull());
+    expect(invoke).toHaveBeenCalledWith("provider_editor", { request: {
+      action: "update", name: "ollama", revision: "0", patch: { enabled: true, weight: 4 },
+    } });
+    expect(bridge.state.status.providers.slice(0, 3)).toEqual(before.slice(0, 3));
+    expect(root.textContent).toContain(messages.en.providerSaved);
+    app.stop();
+  });
+
+  it("preserves a draft on conflict and reloads on reopen", async () => {
+    const bridge = createBridge(runningMock);
+    const { app, root, form } = await open(bridge, "openai");
+    expect(form.elements.api_key_env.value).toBe("");
+    expect(form.textContent).not.toContain("OPENAI_API_KEY");
+    form.elements.priority.value = "13";
+    bridge.state.status.providers[1].revision = 1;
+    bridge.state.status.providers[1].priority = 9;
+    form.requestSubmit();
+    await vi.waitFor(() => expect(root.textContent).toContain(messages.en.providerStale));
+    expect(root.querySelector('[name="priority"]').value).toBe("13");
+    root.querySelector('[data-action="cancel-provider"]').click();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).toBeNull());
+    root.querySelector('[data-edit-provider="openai"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[name="priority"]')?.value).toBe("9"));
+    app.stop();
+  });
+
+  it("opens a stopped gateway's provider and protects OAuth settings", async () => {
+    const bridge = createBridge(runningMock);
+    bridge.state.running = false;
+    bridge.state.status.providers[0].auth = "oauth";
+    const { app, form } = await open(bridge, "anthropic");
+    expect(form.elements.base_url.disabled).toBe(true);
+    expect(form.elements.protocol.disabled).toBe(true);
+    expect(form.querySelector('input[type="password"]')).toBeNull();
+    app.stop();
+  });
+});
 
 describe("i18n", () => {
   it("matches the first supported language and Chinese script", () => {

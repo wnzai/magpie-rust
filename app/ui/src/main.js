@@ -60,6 +60,9 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     setup: null,
     gateway: { running: false, address: null, error: null },
     status: null,
+    offlineProviders: null,
+    editor: null,
+    providerNotice: null,
     clients: {},
     diagnostics: null,
     manual: false,
@@ -264,6 +267,51 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     }
   }
 
+  function providerEditor(p) {
+    const editable = p.auth === "api-key";
+    const protocols = ["anthropic", "openai", "openai-responses"];
+    const credential = p.uses_env ? "api_key_env" : "api_key";
+    return `<form class="provider-editor" data-form="provider" autocomplete="off">
+      <fieldset>
+        <label class="wide">${t("upstreamUrl")}<input name="base_url" value="${escape(p.base_url)}" ${editable ? "" : "disabled"}></label>
+        <label>${t("providerProtocol")}<select name="protocol" ${editable ? "" : "disabled"}>
+          ${protocols.map(v => `<option ${v === p.protocol ? "selected" : ""}>${v}</option>`).join("")}
+        </select></label>
+        <label class="toggle-inline"><input type="checkbox" name="enabled" ${p.enabled ? "checked" : ""}> ${t("providerEnabled")}</label>
+        <label>${t("providerPriority")}<input type="number" name="priority" min="0" max="4294967295" value="${p.priority}"></label>
+        <label>${t("providerWeight")}<input type="number" name="weight" min="1" max="100" value="${p.weight}"></label>
+        <label class="wide">${t("providerModels")}<input name="models" value="${escape(p.models.join(", "))}"></label>
+        ${editable ? `<label class="wide">${t(p.uses_env ? "providerEnv" : "providerKey")}
+          <input type="${p.uses_env ? "text" : "password"}" name="${credential}" autocomplete="new-password" placeholder="${t("providerKeep")}"></label>
+          <span class="wide muted small">${t(p.fixed_origin ? "providerFixedOrigin" : "providerNewOrigin")}</span>` : ""}
+        <div class="wide provider-actions">
+          <button type="submit" class="primary">${t("providerSave")}</button>
+          <button type="button" data-action="cancel-provider">${t("providerCancel")}</button>
+        </div>
+      </fieldset>
+      <span class="bad small" role="alert"></span>
+    </form>`;
+  }
+
+  function providerRow(name, summary, meta = "") {
+    const editing = app.editor?.name === name;
+    const notice = app.providerNotice?.name === name ? app.providerNotice : null;
+    return `<div class="provider" data-testid="provider">
+      <div class="provider-top">${summary}
+        <button type="button" class="small" data-edit-provider="${escape(name)}" ${app.editor ? "disabled" : ""} aria-expanded="${editing}">${t("providerEdit")}</button>
+      </div>
+      ${meta}
+      ${editing && app.editor.data ? providerEditor(app.editor.data) : ""}
+      ${notice ? `<span role="status" class="small ${notice.error ? "bad" : "ok"}">${t(notice.key)}</span>` : ""}
+    </div>`;
+  }
+
+  function offlinePool() {
+    if (!app.offlineProviders?.length) return "";
+    const rows = app.offlineProviders.map(name => providerRow(name, `<strong class="mono push">${escape(name)}</strong>`));
+    return `<section class="card" data-testid="routes"><h2>${t("providers")}</h2><div class="providers">${rows.join("")}</div></section>`;
+  }
+
   function poolCard(st) {
     const providers = st.providers ?? [];
     const providerMap = new Map(providers.map((p) => [p.name, p]));
@@ -289,11 +337,9 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const metaLine = oa
         ? `<div class="provider-meta" data-testid="oauth-meta"><span>${oa.metaParts.join(" · ")}</span>${oa.cmdHint}</div>`
         : "";
-      return `<div class="provider ${p.enabled ? "" : "disabled"}" data-testid="provider">
-        <div class="provider-top"><span class="dot ${dotClass}"></span>
+      return providerRow(p.name, `<span class="dot ${dotClass}"></span>
           <strong class="mono">${escape(p.name)}</strong><span class="muted mono small">${escape(p.protocol)}</span>${oauthBadge}${state}
-          <span class="muted mono small push">${escape(num(u.requests ?? 0))} ${t("attempts")}${u.status_429 || u.status_503 ? ` · <b class="bad">${escape(u.status_429 ?? 0)}×429 ${escape(u.status_503 ?? 0)}×503</b>` : ""}</span></div>
-        ${metaLine}</div>`;
+          <span class="muted mono small push">${escape(num(u.requests ?? 0))} ${t("attempts")}${u.status_429 || u.status_503 ? ` · <b class="bad">${escape(u.status_429 ?? 0)}×429 ${escape(u.status_503 ?? 0)}×503</b>` : ""}</span>`, metaLine);
     }).join("");
     const groups = (st.groups ?? []).map((g) => {
       const hasOAuthTarget = g.targets.some((x) => providerMap.get(x.provider)?.auth === "oauth");
@@ -424,7 +470,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   function dashboard() {
     const st = app.status;
-    if (!app.gateway.running || !st) return `<section class="card empty" data-testid="not-running"><p>${t("gatewayNotRunning")}</p></section>${connect()}`;
+    if (!app.gateway.running || !st) return `<section class="card empty" data-testid="not-running"><p>${t("gatewayNotRunning")}</p></section>${offlinePool()}${connect()}`;
     const up = st.upstream ?? {};
     const upText = up.reachable === true ? t("reachable") : up.reachable === false ? t("unreachable") : t("unknown");
     const lat = st.latency ?? {};
@@ -581,12 +627,25 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   }
 
   function render() {
+    const draft = root.querySelector('[data-form="provider"]');
     document.documentElement.lang = app.locale;
     document.title = t("appName");
-    const body = !app.setup?.configured ? wizard() : app.tab === "setup" ? connect() : app.tab === "settings" ? settings() : dashboard();
+    const body = !app.setup?.configured ? offlinePool() + wizard() : app.tab === "setup" ? connect() : app.tab === "settings" ? settings() : dashboard();
     const noticeKind = app.notice?.kind === "error" ? "error" : app.notice?.kind === "ok" ? "ok" : "";
     const notice = app.notice ? `<div class="notice ${noticeKind}" role="status">${escape(app.notice.kind === "error" ? t("errorPrefix", { message: errorText(app.notice.text) }) : app.notice.text)}</div>` : "";
     root.innerHTML = `${header()}<main>${updateBanner()}${notice}${body}</main>`;
+    const form = root.querySelector('[data-form="provider"]');
+    if (draft && form) {
+      for (const field of draft.querySelectorAll("[name]")) {
+        const next = form.elements.namedItem(field.name);
+        if (field.type === "checkbox") next.checked = field.checked;
+        else next.value = field.value;
+      }
+    }
+    if (form) {
+      form.querySelector("fieldset").disabled = app.editor.saving;
+      form.querySelector('[role="alert"]').textContent = app.editor.error ? t(app.editor.error) : "";
+    }
   }
 
   async function runUpdateCheck(manual = false) {
@@ -611,23 +670,98 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   }
 
   async function refresh() {
+    if (app.editor) return;
     try {
       if (app.setup?.configured && app.tab !== "settings") {
         app.clients = (await bridge.invoke("wiring", {action:"clients",client:"all"})).clients;
       }
-      app.gateway = await bridge.invoke("gateway_state");
-      app.status = app.gateway.running ? await bridge.invoke("gateway_status") : null;
+      const gateway = await bridge.invoke("gateway_state");
+      const status = gateway.running ? await bridge.invoke("gateway_status") : null;
+      const names = status ? null : app.offlineProviders ??
+        await bridge.invoke("provider_editor", { request: { action: "list" } });
+      if (app.editor) return;
+      app.gateway = gateway;
+      app.status = status;
+      app.offlineProviders = names;
       if (app.gateway.error) app.notice = { kind: "error", text: app.gateway.error };
     } catch (err) {
-      app.notice = { kind: "error", text: err.message ?? err };
+      if (app.editor) return;
+      app.notice = { kind: "error", text: String(err).startsWith("provider") ? t(err) : err.message ?? err };
     }
     render();
+  }
+
+  async function openProvider(name) {
+    const editor = { name };
+    app.editor = editor;
+    app.providerNotice = null;
+    render();
+    try {
+      editor.data = await bridge.invoke("provider_editor", { request: { action: "read", name } });
+    } catch (err) {
+      if (app.editor !== editor) return;
+      app.editor = null;
+      app.providerNotice = { name, error: true, key: String(err) };
+    }
+    if (app.editor === editor || !app.editor) render();
+  }
+
+  async function saveProvider(form) {
+    const editor = app.editor;
+    if (!editor || editor.saving) return;
+    const { name, data } = editor;
+    const patch = {};
+    for (const [key, raw] of new FormData(form)) {
+      if (key === "enabled") continue;
+      const value = raw.trim();
+      if (!value) continue;
+      if (key === "models") {
+        if (raw === data.models.join(", ")) continue;
+        const models = value.split(",").map(model => model.trim());
+        if (JSON.stringify(models) !== JSON.stringify(data.models)) patch.models = models;
+      } else if (key === "weight" || key === "priority") {
+        if (Number(value) !== data[key]) patch[key] = Number(value);
+      } else if (value !== data[key]) patch[key] = value;
+    }
+    if (form.elements.enabled.checked !== data.enabled) patch.enabled = form.elements.enabled.checked;
+    if (!Object.keys(patch).length) {
+      editor.error = "providerUnchanged";
+      form.querySelector('[role="alert"]').textContent = t(editor.error);
+      return;
+    }
+    editor.saving = true;
+    editor.error = null;
+    form.querySelector("fieldset").disabled = true;
+    form.querySelector('[role="alert"]').textContent = "";
+    let result;
+    try {
+      result = await bridge.invoke("provider_editor", {
+        request: { action: "update", name, revision: data.revision, patch },
+      });
+    } catch (err) {
+      editor.saving = false;
+      editor.error = String(err);
+      render();
+      return;
+    }
+    app.editor = null;
+    app.providerNotice = { name, key: result.restart ? "providerRestart" : "providerSaved" };
+    app.offlineProviders = null;
+    app.setup = await bridge.invoke("load_setup").catch(() => app.setup);
+    await refresh();
   }
 
   root.addEventListener("click", async (event) => {
     const target = event.target.closest("button");
     if (!target) return;
-    if (target.dataset.wire) {
+    if (target.dataset.editProvider !== undefined) {
+      if (!app.editor) await openProvider(target.dataset.editProvider);
+    } else if (target.dataset.action === "cancel-provider") {
+      app.editor = null;
+      app.offlineProviders = null;
+      await refresh();
+    } else if (target.dataset.wire) {
+      if (app.editor) return;
       const action = target.dataset.wire;
       const form = root.querySelector('[data-form="settings"]');
       if (form && !form.reportValidity()) return;
@@ -648,12 +782,16 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         for (const input of root.querySelectorAll("input[name]")) input.value = draft[input.name];
       }
     } else if (target.dataset.tab) {
+      if (app.editor?.saving) return;
+      app.editor = null;
       app.tab = target.dataset.tab;
       app.manual = false;
       app.diagnostics = null;
       app.notice = null;
       render();
     } else if (target.dataset.action === "toggle") {
+      if (app.editor?.saving) return;
+      app.editor = null;
       app.busy = true;
       render();
       try {
@@ -763,6 +901,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   root.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.target;
+    if (form.dataset.form === "provider") return saveProvider(form);
     const data = Object.fromEntries(new FormData(form));
     try {
       if (form.dataset.form === "setup") {
@@ -797,7 +936,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     }
     app.cooldownTimer = setInterval(updateCooldowns, 1000);
     if (pollMs) app.timer = setInterval(() => {
-      if (app.setup?.configured && app.tab !== "settings" && !app.busy && !app.manual) refresh();
+      if (app.setup?.configured && app.tab !== "settings" && !app.busy && !app.manual && !app.editor) refresh();
     }, pollMs);
   };
   app.stop = () => {

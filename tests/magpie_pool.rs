@@ -193,6 +193,64 @@ fn magpie_rust_binary_works_and_redacts_keys() {
 }
 
 #[tokio::test]
+async fn provider_update_reloads_named_routes_but_keeps_the_startup_default() {
+    let home = tempfile::tempdir().unwrap();
+    for (name, url, priority) in [
+        ("first", "http://127.0.0.1:1", "1"),
+        ("second", "http://127.0.0.1:2", "2"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--base-url",
+                url,
+                "--priority",
+                priority,
+            ],
+            &[],
+        );
+    }
+    let gateway = RunningGateway::start(home.path(), &[], &[]).await;
+    let client = http_client();
+    let status = || async {
+        client
+            .get(gateway.url("/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let before = status().await;
+    assert_eq!(before["config"]["upstream"], "http://127.0.0.1:1");
+    let saved = run_ok(
+        home.path(),
+        &["provider", "update", "first", "--enabled", "false"],
+        &[],
+    );
+    assert!(saved.contains("Restart"));
+    let after = status().await;
+    assert_eq!(after["config"]["upstream"], before["config"]["upstream"]);
+    let providers = after["providers"].as_array().unwrap();
+    assert_eq!(
+        providers.iter().find(|p| p["name"] == "first").unwrap()["enabled"],
+        false
+    );
+    assert_eq!(
+        providers.iter().find(|p| p["name"] == "second"),
+        before["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "second")
+    );
+}
+
+#[tokio::test]
 async fn group_failover_429_and_503_cross_protocol_anthropic_to_openai_and_quota_ledger() {
     let home = tempfile::tempdir().unwrap();
 
