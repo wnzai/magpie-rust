@@ -322,6 +322,9 @@ for (const [nav, expected] of cases) {
         for lang in LANGS:
             val = self.translations[lang]["exRevRevert"]
             self.assertIn("magpie.json", val)
+            self.assertIn("magpie-rust disconnect claude", val)
+            self.assertIn("magpie-rust down", val)
+            self.assertNotIn("magpie-rust disconnect claude && magpie-rust down", val, f"{lang}.exRevRevert should not chain down onto single-client disconnect")
             for phrase in misleading:
                 self.assertNotIn(phrase, val, f"{lang}.exRevRevert still suggests deleting whole magpie.json: {val}")
 
@@ -332,8 +335,18 @@ for (const [nav, expected] of cases) {
             "runId !== simRunId",
             "consoleState.log = [];",
             "autoLoopKickoffTimer",
+            "activeScene: null",
+            "magpie-rust status  # gate: active",
+            'heroInstallBar.hidden = !(selectedOs === "mac" || selectedOs === "linux")',
         ):
             self.assertIn(needle, self.js)
+        # Superseded animation frame must return early without hiding the shared packet dot
+        self.assertRegex(
+            self.js,
+            r"if\s*\(token !== activeAnimId\)\s*\{\s*return resolve\(false\);\s*\}",
+        )
+        # Narrow mobile log box must reserve room for two full wrapped entries without clipping
+        self.assertIn(".c-log { height: 8.8rem; overflow-y: auto; }", self.html)
         for key in ("demoTag", "oauthMockCaption", "desktopMockCaption", "phoneMockCaption", "osDownloadAndroid", "osMetaAndroid", "osDownloadIos", "osMetaIos", "osDownloadUnknown", "osMetaUnknown"):
             for lang in LANGS:
                 self.assertTrue(self.translations[lang][key].strip(), f"missing {lang}.{key}")

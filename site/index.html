@@ -645,8 +645,9 @@ footer a:hover { color: var(--text); }
   pre { font-size: .76rem; padding: .78rem .88rem; white-space: pre; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .bento-card { padding: 1.08rem 1rem; }
   .oauth-meta { margin-left: 0; width: 100%; }
+  .c-log { height: 8.8rem; overflow-y: auto; }
   .c-log li { grid-template-columns: 2.55rem minmax(0, 1fr); }
-  .c-log .detail { grid-column: 1 / -1; }
+  .c-log .detail { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
   .phone { width: 100%; max-width: 15.2rem; }
   .cmp-table { min-width: 40rem; font-size: .83rem; }
   .cmp-table th, .cmp-table td { padding: .62rem .72rem; }
@@ -1024,7 +1025,7 @@ magpie-rust import-magpie --no-logins
 magpie-rust group add safe-g models=p1/m1,p2/m2 routing=failover
 magpie-rust claude group/safe-g
 magpie-rust up &amp;&amp; magpie-rust doctor</code></pre>
-        <p class="case-note" data-i18n-rich="exRevRevert"><strong>Reversible scope:</strong> `magpie-rust disconnect claude && magpie-rust down` only restores the backed-up client config (`.magpie-rust.bak`) or removes a newly created client file; reconcile later manual edits first. Your existing `~/.config/magpie-rust/magpie.json` registry stays intact — remove only newly added entries from this trial if needed.</p>
+        <p class="case-note" data-i18n-rich="exRevRevert"><strong>Reversible scope:</strong> `magpie-rust disconnect claude` only restores the backed-up client config (`.magpie-rust.bak`) or removes a newly created client file; reconcile later manual edits first. Run `magpie-rust down` optionally only if you started the gateway for this trial and no other client is using it. Your existing `~/.config/magpie-rust/magpie.json` registry stays intact — remove only newly added entries from this trial if needed.</p>
       </article>
 
       <article class="bento-card bento-narrow">

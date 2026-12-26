@@ -93,7 +93,7 @@ const translations = {
     "exMockTag": "REAL GATEWAY · LOCAL MOCK PROVIDERS",
     "exMockTitle": "429 tries a backup. 503 does not replay paid POST by default.",
     "exRevDesc": "Close Claude Code first. Preview with `--dry-run --no-logins` and inspect warnings. Without `--no-logins`, `import-magpie` can also copy supported logins from `logins.json`.",
-    "exRevRevert": "**Reversible scope:** `magpie-rust disconnect claude && magpie-rust down` only restores the backed-up client config (`.magpie-rust.bak`) or removes a newly created client file; reconcile later manual edits first. Your existing `~/.config/magpie-rust/magpie.json` registry stays intact — remove only newly added entries from this trial if needed.",
+    "exRevRevert": "**Reversible scope:** `magpie-rust disconnect claude` only restores the backed-up client config (`.magpie-rust.bak`) or removes a newly created client file; reconcile later manual edits first. Run `magpie-rust down` optionally only if you started the gateway for this trial and no other client is using it. Your existing `~/.config/magpie-rust/magpie.json` registry stays intact — remove only newly added entries from this trial if needed.",
     "exRevTag": "TRY ONE CLIENT · REVERSIBLE SCOPE",
     "exRevTitle": "Preview first, bind one client, and know what disconnect reverts.",
     "exSimBoundary": "The browser console above and the desktop GIF below are simulated with mock data only and make no live provider calls.",
@@ -366,7 +366,7 @@ const translations = {
     "exMockTag": "真实网关 · 本地模拟上游",
     "exMockTitle": "遇到 429 可转备用；收到 503 默认不重放付费 POST。",
     "exRevDesc": "先关闭 Claude Code。用 `--dry-run --no-logins` 预览并检查警告；不加 `--no-logins` 时，`import-magpie` 也会一并复制 `logins.json` 中支持的登录凭据。",
-    "exRevRevert": "**可逆范围说明：** 执行 `magpie-rust disconnect claude && magpie-rust down` 仅恢复客户端配置（还原 `.magpie-rust.bak` 或删除新建文件；连接后若有手动编辑请先自行合并），原有 `~/.config/magpie-rust/magpie.json` 配置库会完整保留；如不再需要，只需按需移除本次试用的新增条目。",
+    "exRevRevert": "**可逆范围说明：** 执行 `magpie-rust disconnect claude` 仅恢复该客户端配置（还原 `.magpie-rust.bak` 或删除新建文件；连接后若有手动编辑请先自行合并）。仅当网关是本次试用自行启动且无其他客户端使用时，才按需执行 `magpie-rust down`。原有 `~/.config/magpie-rust/magpie.json` 配置库会完整保留，如不再需要只按需移除本次试用的新增条目。",
     "exRevTag": "先试一个客户端 · 可逆迁移范围",
     "exRevTitle": "先预览再绑定单个客户端，明确 disconnect 会恢复哪些文件。",
     "exSimBoundary": "上方浏览器控制台与下方桌面端动图均为纯模拟数据演示，不连接本地网关，也不会发起真实上游调用。",
@@ -639,7 +639,7 @@ const translations = {
     "exMockTag": "真實閘道 · 本機模擬上游",
     "exMockTitle": "遇到 429 可轉備援；收到 503 預設不重送付費 POST。",
     "exRevDesc": "先關閉 Claude Code。用 `--dry-run --no-logins` 預覽並檢查警告；未加 `--no-logins` 時，`import-magpie` 也可能複製 `logins.json` 中支援的登入憑證。",
-    "exRevRevert": "**可逆範圍說明：** 執行 `magpie-rust disconnect claude && magpie-rust down` 僅還原用戶端設定（恢復 `.magpie-rust.bak` 或移除新建檔案；連線後若有手動修改請先合併），原有 `~/.config/magpie-rust/magpie.json` 設定會完整保留；若不再需要，只按需移除本次試用的新增項目即可。",
+    "exRevRevert": "**可逆範圍說明：** 執行 `magpie-rust disconnect claude` 僅還原該用戶端設定（恢復 `.magpie-rust.bak` 或移除新建檔案；連線後若有手動修改請先合併）。僅當閘道為本次試用自行啟動且無其他用戶端使用時，才按需執行 `magpie-rust down`。原有 `~/.config/magpie-rust/magpie.json` 設定會完整保留，若不再需要只按需移除本次試用的新增項目即可。",
     "exRevTag": "先試一個用戶端 · 可逆遷移範圍",
     "exRevTitle": "先預覽再綁定單一用戶端，明確掌握 disconnect 會還原哪些檔案。",
     "exSimBoundary": "上方瀏覽器控制台與下方桌面端動圖皆為純模擬資料展示，不連線本機閘道，也不會發起真實上游呼叫。",
@@ -912,7 +912,7 @@ const translations = {
     "exMockTag": "実際のゲートウェイ · ローカル模擬上流",
     "exMockTitle": "429 は予備へ切替。503 は既定で有料 POST を再送しません。",
     "exRevDesc": "先に Claude Code を終了し、`--dry-run --no-logins` で警告を確認します。`--no-logins` を付けない場合、`import-magpie` は `logins.json` の対応ログイン情報もコピーします。",
-    "exRevRevert": "**可逆範囲:** `magpie-rust disconnect claude && magpie-rust down` はクライアント設定の復元（`.magpie-rust.bak` の復元または新規作成ファイルの削除、接続後の手動編集は先に調整）のみを行い、既存の `~/.config/magpie-rust/magpie.json` は保持されます。不要な場合は今回の試用で追加した項目だけを削除してください。",
+    "exRevRevert": "**可逆範囲:** `magpie-rust disconnect claude` はクライアント設定の復元（`.magpie-rust.bak` の復元または新規作成ファイルの削除、接続後の手動編集は先に調整）のみを行います。`magpie-rust down` は今回の試用で自らゲートウェイを起動し、他のクライアントが使っていない場合のみ任意で実行してください。既存の `~/.config/magpie-rust/magpie.json` は保持され、不要なら今回追加した項目だけを削除できます。",
     "exRevTag": "クライアントを 1 つ試す · 可逆な移行範囲",
     "exRevTitle": "プレビュー後に 1 クライアントだけ接続し、切断時の復元範囲を確認。",
     "exSimBoundary": "上のブラウザコンソールと下のデスクトップ GIF は模擬データによるデモであり、実際のプロバイダー通信は行いません。",
@@ -1185,7 +1185,7 @@ const translations = {
     "exMockTag": "실제 게이트웨이 · 로컬 모의 서버",
     "exMockTitle": "429는 예비로 전환합니다. 503은 기본적으로 유료 POST를 재전송하지 않습니다.",
     "exRevDesc": "먼저 Claude Code를 닫고 `--dry-run --no-logins`로 경고를 확인하세요. `--no-logins`를 빼면 `import-magpie`가 `logins.json`의 지원 로그인 정보도 복사할 수 있습니다.",
-    "exRevRevert": "**복원 범위:** `magpie-rust disconnect claude && magpie-rust down`은 클라이언트 설정만 되돌리며(`.magpie-rust.bak` 복원 또는 새 파일 제거, 연결 후 수동 편집은 먼저 병합) 기존 `~/.config/magpie-rust/magpie.json`은 그대로 보존됩니다. 필요 시 이번 시험에서 추가한 항목만 선택적으로 제거하세요.",
+    "exRevRevert": "**복원 범위:** `magpie-rust disconnect claude`는 해당 클라이언트 설정만 되돌립니다(`.magpie-rust.bak` 복원 또는 새 파일 제거, 연결 후 수동 편집은 먼저 병합). `magpie-rust down`은 이번 시험에서 직접 게이트웨이를 시작했고 다른 클라이언트가 쓰지 않을 때만 선택적으로 실행하세요. 기존 `~/.config/magpie-rust/magpie.json`은 그대로 보존되며 필요 시 이번 시험에서 추가한 항목만 제거하세요.",
     "exRevTag": "클라이언트 하나로 시작 · 되돌릴 수 있는 범위",
     "exRevTitle": "미리 보기 후 클라이언트 하나만 연결하고 복원 범위를 확인하세요.",
     "exSimBoundary": "위 브라우저 콘솔과 아래 데스크톱 GIF는 모의 데이터 시뮬레이션이며 실제 제공자에 요청을 보내지 않습니다.",
@@ -1458,7 +1458,7 @@ const translations = {
     "exMockTag": "PASARELA REAL · SERVIDORES SIMULADOS",
     "exMockTitle": "El 429 prueba respaldo. El 503 no reenvía un POST de pago por defecto.",
     "exRevDesc": "Cierra Claude Code primero. Previsualiza con `--dry-run --no-logins` y revisa avisos. Sin `--no-logins`, `import-magpie` también puede copiar inicios de sesión compatibles desde `logins.json`.",
-    "exRevRevert": "**Alcance reversible:** `magpie-rust disconnect claude && magpie-rust down` solo restaura la configuración del cliente (`.magpie-rust.bak` o elimina un archivo recién creado; integra antes tus ediciones manuales) y conserva intacto tu `~/.config/magpie-rust/magpie.json` existente; elimina solo las entradas añadidas en esta prueba si ya no las necesitas.",
+    "exRevRevert": "**Alcance reversible:** `magpie-rust disconnect claude` solo restaura la configuración de ese cliente (`.magpie-rust.bak` o elimina un archivo recién creado; integra antes tus ediciones manuales). Ejecuta `magpie-rust down` de forma opcional solo si iniciaste la pasarela para esta prueba y ningún otro cliente la usa. Tu `~/.config/magpie-rust/magpie.json` existente se conserva intacto; elimina solo las entradas añadidas en esta prueba si ya no las necesitas.",
     "exRevTag": "PROBAR UN CLIENTE · ALCANCE REVERSIBLE",
     "exRevTitle": "Previsualiza, conecta un cliente y verifica qué revierte disconnect.",
     "exSimBoundary": "La consola del navegador superior y el GIF de escritorio inferior son simulaciones con datos ficticios y no realizan llamadas reales.",
@@ -1731,7 +1731,7 @@ const translations = {
     "exMockTag": "ECHTES GATEWAY · LOKALE TESTSERVER",
     "exMockTitle": "429 nutzt Ersatz. 503 wiederholt kostenpflichtige POSTs standardmäßig nicht.",
     "exRevDesc": "Schließe Claude Code zuerst. Prüfe mit `--dry-run --no-logins` alle Warnungen. Ohne `--no-logins` kann `import-magpie` auch unterstützte Anmeldungen aus `logins.json` kopieren.",
-    "exRevRevert": "**Umkehrbarer Umfang:** `magpie-rust disconnect claude && magpie-rust down` stellt nur die Client-Konfiguration wieder her (`.magpie-rust.bak` oder entfernt neu erzeugte Dateien; spätere manuelle Änderungen vorher abgleichen) und behält deine bestehende `~/.config/magpie-rust/magpie.json` unverändert; entferne bei Bedarf nur die neu hinzugefügten Einträge dieses Tests.",
+    "exRevRevert": "**Umkehrbarer Umfang:** `magpie-rust disconnect claude` stellt nur die Konfiguration dieses Clients wieder her (`.magpie-rust.bak` oder entfernt neu erzeugte Dateien; spätere manuelle Änderungen vorher abgleichen). Führe `magpie-rust down` nur optional aus, wenn du das Gateway selbst für diesen Test gestartet hast und kein anderer Client es nutzt. Deine bestehende `~/.config/magpie-rust/magpie.json` bleibt unverändert; entferne bei Bedarf nur die neu hinzugefügten Einträge dieses Tests.",
     "exRevTag": "EINEN CLIENT TESTEN · UMKEHRBARER UMFANG",
     "exRevTitle": "Erst Vorschau prüfen, einen Client verbinden und Rückbauumfang kennen.",
     "exSimBoundary": "Die Browser-Konsole oben und das Desktop-GIF unten sind Simulationen mit Testdaten und senden keine echten Anfragen.",
@@ -2004,7 +2004,7 @@ const translations = {
     "exMockTag": "PASSERELLE RÉELLE · SERVEURS SIMULÉS LOCAUX",
     "exMockTitle": "429 tente un secours. 503 ne renvoie pas un POST payant par défaut.",
     "exRevDesc": "Fermez d’abord Claude Code. Prévisualisez avec `--dry-run --no-logins` et lisez les avertissements. Sans `--no-logins`, `import-magpie` peut aussi copier les identifiants pris en charge depuis `logins.json`.",
-    "exRevRevert": "**Portée réversible :** `magpie-rust disconnect claude && magpie-rust down` rétablit uniquement la configuration du client (`.magpie-rust.bak` ou supprime un fichier neuf ; intégrez d’abord vos éditions manuelles) et conserve votre `~/.config/magpie-rust/magpie.json` existant ; retirez uniquement, au besoin, les entrées ajoutées lors de cet essai.",
+    "exRevRevert": "**Portée réversible :** `magpie-rust disconnect claude` rétablit uniquement la configuration de ce client (`.magpie-rust.bak` ou supprime un fichier neuf ; intégrez d’abord vos éditions manuelles). N’exécutez `magpie-rust down` en option que si vous avez démarré la passerelle pour cet essai et qu’aucun autre client ne l’utilise. Votre `~/.config/magpie-rust/magpie.json` existant est conservé ; retirez uniquement, au besoin, les entrées ajoutées lors de cet essai.",
     "exRevTag": "ESSAYER UN CLIENT · PORTÉE RÉVERSIBLE",
     "exRevTitle": "Prévisualisez, liez un client et sachez ce que disconnect rétablit.",
     "exSimBoundary": "La console navigateur ci-dessus et le GIF ci-dessous sont simulés avec des données fictives et n’effectuent aucun appel réel.",
@@ -2202,7 +2202,7 @@ const POOL = ["codex-oauth/gpt-5.3-codex", "openai/gpt-5.5", "deepseek/deepseek-
 const consoleState = {};
 function consoleInit() {
   Object.assign(consoleState, {
-    profile: "work", routes: { ...PROFILES.work }, live: 0, limited: {}, status503: false, used: 0, paused: false, next: 0, log: [],
+    profile: "work", routes: { ...PROFILES.work }, live: 0, limited: {}, status503: false, activeScene: null, used: 0, paused: false, next: 0, log: [],
     tokens: { "codex-oauth": 412, openai: 188, deepseek: 96 }, hot: null, cmd: "magpie-rust use work"
   });
 }
@@ -2305,7 +2305,7 @@ function renderOsSelection() {
   }
   const heroInstallBar = document.getElementById("hero-install-bar");
   if (heroInstallBar) {
-    heroInstallBar.hidden = (selectedOs === "android" || selectedOs === "ios");
+    heroInstallBar.hidden = !(selectedOs === "mac" || selectedOs === "linux");
   }
   const desktopAsset = selectedDesktopOs ? OS_ASSETS[selectedDesktopOs] : OS_ASSETS.unknown;
   for (const dlBtn of document.querySelectorAll("[data-desktop-dl-primary]")) {
@@ -2584,6 +2584,7 @@ async function runNoReplay503() {
   consoleState.live = 0;
   consoleState.limited = {};
   consoleState.status503 = true;
+  consoleState.activeScene = "no503";
   consoleState.log = [];
   consoleState.routes.claude = "group/sub-hybrid";
   consoleState.hot = "claude";
@@ -2682,7 +2683,10 @@ function animatePacketAlong(pathId, color, durationMs) {
   return new Promise((resolve) => {
     const start = performance.now();
     function step(now) {
-      if (token !== activeAnimId || consoleState.paused) {
+      if (token !== activeAnimId) {
+        return resolve(false);
+      }
+      if (consoleState.paused) {
         pkt.setAttribute("opacity", "0");
         return resolve(false);
       }
@@ -2702,6 +2706,7 @@ async function runFailoverSequence(isAuto) {
   if (consoleState.paused) return;
   const runId = cancelActiveSim(isAuto);
   consoleState.status503 = false;
+  if (!isAuto) consoleState.activeScene = "failover";
   consoleState.log = [];
   if (consoleState.live >= POOL.length - 1) {
     consoleState.live = 0;
@@ -2771,6 +2776,9 @@ function renderConsole() {
   for (const btn of document.querySelectorAll("[data-profile]")) {
     btn.setAttribute("aria-pressed", String(btn.dataset.profile === consoleState.profile));
   }
+  for (const b of document.querySelectorAll("[data-scene]")) {
+    b.setAttribute("aria-pressed", String(b.dataset.scene === consoleState.activeScene));
+  }
   const quota = document.getElementById("c-quota");
   quota.textContent = "";
   const max = Math.max(...Object.values(consoleState.tokens), 1);
@@ -2826,6 +2834,7 @@ document.getElementById("c-agents")?.addEventListener("click", (event) => {
   if (!btn) return;
   cancelActiveSim();
   consoleState.status503 = false;
+  consoleState.activeScene = null;
   const id = btn.dataset.agent;
   const next = CHOICES[(CHOICES.indexOf(consoleState.routes[id]) + 1) % CHOICES.length];
   consoleState.routes[id] = next;
@@ -2838,6 +2847,7 @@ for (const btn of document.querySelectorAll("[data-profile]")) {
   btn.addEventListener("click", () => {
     cancelActiveSim();
     consoleState.status503 = false;
+    consoleState.activeScene = null;
     consoleState.profile = btn.dataset.profile;
     consoleState.routes = { ...PROFILES[consoleState.profile] };
     setCmd("magpie-rust use " + consoleState.profile);
@@ -2847,6 +2857,7 @@ for (const btn of document.querySelectorAll("[data-profile]")) {
 }
 document.getElementById("c-send")?.addEventListener("click", () => {
   const runId = cancelActiveSim();
+  consoleState.activeScene = null;
   consoleRequest(false);
   if (!consoleState.paused) {
     animatePacketAlong("w-in", "#475569", 300).then((ok) => {
@@ -2858,6 +2869,7 @@ document.getElementById("c-send")?.addEventListener("click", () => {
 });
 document.getElementById("c-loop")?.addEventListener("click", () => {
   cancelActiveSim();
+  consoleState.activeScene = "loop";
   consoleState.log = [];
   consoleRequest(false, "claude");
   if (!consoleState.paused) for (let i = 0; i < 3; i++) consoleRequest(true);
@@ -2865,6 +2877,8 @@ document.getElementById("c-loop")?.addEventListener("click", () => {
 document.getElementById("c-pause")?.addEventListener("click", () => {
   cancelActiveSim();
   consoleState.paused = !consoleState.paused;
+  consoleState.activeScene = consoleState.paused ? "pause" : null;
+  setCmd(consoleState.paused ? "magpie-rust status  # gate: paused" : "magpie-rust status  # gate: active");
   consolePush("gate", "GATE", consoleState.paused ? "paused 1" : "active 0", consoleState.paused ? "cLogPauseOn" : "cLogResume");
   renderConsole();
 });
@@ -2872,7 +2886,6 @@ document.getElementById("c-reset")?.addEventListener("click", () => {
   cancelActiveSim();
   consoleInit();
   consolePush("gate", "INIT", "127.0.0.1:8787", "cLogReset");
-  for (const b of document.querySelectorAll("[data-scene]")) b.setAttribute("aria-pressed", "false");
   renderConsole();
   startAutoLoop();
 });
@@ -2887,6 +2900,7 @@ for (const btn of document.querySelectorAll("[data-scene]")) {
       runNoReplay503();
     } else if (scene === "bridge") {
       consoleState.status503 = false;
+      consoleState.activeScene = "bridge";
       consoleState.log = [];
       consoleState.routes.codex = "anthropic/claude-opus-5-5";
       setCmd("magpie-rust codex anthropic/claude-opus-5-5");
@@ -2897,18 +2911,19 @@ for (const btn of document.querySelectorAll("[data-scene]")) {
         }
       });
     } else if (scene === "loop") {
+      consoleState.activeScene = "loop";
       consoleState.log = [];
       setCmd("magpie-rust status");
       consoleRequest(false, "claude");
       for (let i = 0; i < 3; i++) consoleRequest(true);
     } else {
+      consoleState.activeScene = "pause";
       consoleState.log = [];
       consoleState.paused = true;
       setCmd("magpie-rust status  # gate: paused");
       consolePush("gate", "GATE", "paused 1", "cLogPauseOn");
       consoleRequest(false, "codex");
     }
-    for (const b of document.querySelectorAll("[data-scene]")) b.setAttribute("aria-pressed", String(b === btn));
   });
 }
 consolePush("ok", "200", "POST /v1/messages", "cLogRouted", { route: POOL[0] });
