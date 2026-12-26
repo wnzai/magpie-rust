@@ -65,6 +65,16 @@ class SiteRegressionTests(unittest.TestCase):
             missing = sorted(html_keys - set(self.translations[lang].keys()))
             self.assertEqual(missing, [], f"missing keys in {lang}: {missing}")
 
+    def test_plain_i18n_keys_do_not_leak_raw_markdown_markers(self) -> None:
+        plain_keys = set(re.findall(r'data-i18n="([^"]+)"', self.html))
+        rich_keys = set(re.findall(r'data-i18n-rich="([^"]+)"', self.html))
+        plain_only = plain_keys - rich_keys
+        for lang in LANGS:
+            for key in sorted(plain_only):
+                val = self.translations[lang][key]
+                self.assertNotIn("`", val, f"raw backtick in plain data-i18n {lang}.{key}: {val}")
+                self.assertNotIn("**", val, f"raw bold marker in plain data-i18n {lang}.{key}: {val}")
+
     def test_core_sections_are_localized_in_all_non_english_languages(self) -> None:
         must_differ_from_en = [
             "unofficialBadge",
@@ -107,8 +117,12 @@ class SiteRegressionTests(unittest.TestCase):
         self.assertIn('data-i18n="heroValue"', self.html)
         for lang in LANGS:
             self.assertIn("Magpie-Rust", self.translations[lang]["pageTitle"])
-            self.assertIn("429", self.translations[lang]["heroValue"])
-            self.assertIn("503", self.translations[lang]["heroValue"])
+            self.assertIn("Claude Code", self.translations[lang]["heroValue"])
+            # Title (heroValue) explains core value; subtitle (headline) explains 429/503 without repeating them in both.
+            self.assertNotIn("429", self.translations[lang]["heroValue"])
+            self.assertNotIn("503", self.translations[lang]["heroValue"])
+            self.assertIn("429", self.translations[lang]["headline"])
+            self.assertIn("503", self.translations[lang]["headline"])
 
     def test_migration_boundaries_cover_plugins_mcp_groups_and_logins(self) -> None:
         for key in (

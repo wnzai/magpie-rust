@@ -692,12 +692,12 @@ footer a:hover { color: var(--text); }
       <div class="hero-copy">
         <div class="notice-bar" role="note" aria-label="Independent project notice">
           <span class="notice-badge" data-i18n="unofficialBadge">INDEPENDENT · UNOFFICIAL</span>
-          <span><span data-i18n="unofficialNotice">Magpie-Rust is an independent Rust project, not affiliated with or endorsed by</span> <a href="https://github.com/yetone/magpie" target="_blank" rel="noopener">yetone/magpie</a>.</span>
+          <span><span data-i18n="unofficialNotice">Not affiliated with or endorsed by</span> <a href="https://github.com/yetone/magpie" target="_blank" rel="noopener">yetone/magpie</a></span>
         </div>
         <h1>Magpie-Rust</h1>
         <p class="hero-ver-line"><span class="led" aria-hidden="true"></span><span>v0.12.7 · MIT · 127.0.0.1:8787</span></p>
-        <p class="tagline" data-i18n="heroValue">Route Claude Code, Codex, OpenCode, and Gemini CLI through one local Rust gateway using API keys, local models, or supported OAuth logins — with 429 backup failover and default-off 503 POST replay.</p>
-        <p class="lead" data-i18n="headline">A failover group can try a backup on HTTP 429, while a POST returning 503 is not replayed to another paid provider by default. Keep yetone/magpie if you depend on its plugin host, MCP Hub, or intent routing.</p>
+        <p class="tagline" data-i18n="heroValue">One local Rust gateway for Claude Code, Codex, OpenCode, and Gemini CLI — unifying API keys, local models, and supported OAuth logins.</p>
+        <p class="lead" data-i18n="headline">Tries a backup on HTTP 429, keeps 503 POST replay off by default, and leaves plugins, MCP Hub, and intent routing to yetone/magpie.</p>
         <div class="install-bar" role="group" aria-label="Install">
           <span class="prompt" aria-hidden="true">$</span>
           <code id="install-cmd">brew trust wnzai/tap &amp;&amp; brew install wnzai/tap/magpie-rust</code>
@@ -735,10 +735,10 @@ footer a:hover { color: var(--text); }
             <div class="flow-box" aria-label="Simulated request routing diagram">
               <svg class="flow-svg" viewBox="0 0 540 162" width="540" height="162" role="img" aria-label="Simulated request path from agent through magpie-rust to providers, showing 429 failover and default-off 503 replay.">
                 <!-- Wires -->
-                <path id="w-in" class="wire wire-in" d="M 116 81 C 142 81, 146 81, 174 81"/>
-                <path id="w-p0" class="wire" d="M 278 72 C 312 72, 316 30, 352 30"/>
-                <path id="w-p1" class="wire" d="M 278 81 C 312 81, 316 81, 352 81"/>
-                <path id="w-p2" class="wire" d="M 278 90 C 312 90, 316 132, 352 132"/>
+                <path id="w-in" class="wire wire-in" d="M 116 81 C 138 81, 144 81, 168 81"/>
+                <path id="w-p0" class="wire" d="M 284 72 C 316 72, 320 30, 352 30"/>
+                <path id="w-p1" class="wire" d="M 284 81 C 316 81, 320 81, 352 81"/>
+                <path id="w-p2" class="wire" d="M 284 90 C 316 90, 320 132, 352 132"/>
 
                 <!-- Agent Box -->
                 <g>
@@ -750,10 +750,10 @@ footer a:hover { color: var(--text); }
 
                 <!-- Gateway Hub -->
                 <g>
-                  <rect x="174" y="42" width="104" height="78" rx="11" class="node-hub"/>
+                  <rect x="168" y="42" width="116" height="78" rx="11" class="node-hub"/>
                   <text x="226" y="68" text-anchor="middle" class="hub-title">magpie-rust</text>
                   <text x="226" y="85" text-anchor="middle" class="hub-sub">127.0.0.1:8787</text>
-                  <text x="226" y="104" text-anchor="middle" class="node-sub" id="flow-hub-tag" style="fill:#94A3B8">429 hop · 503 stop</text>
+                  <text x="226" y="104" text-anchor="middle" class="node-sub" id="flow-hub-tag" style="fill:#94A3B8;font-size:8.8px">429 hop · 503 stop</text>
                 </g>
 
                 <!-- Provider 0: Codex OAuth Subscription -->
@@ -915,7 +915,7 @@ footer a:hover { color: var(--text); }
       <div class="scope-card is-keep">
         <span class="scope-pill keep" data-i18n="scopeKeepBadge">KEEP ORIGINAL MAGPIE</span>
         <h3 data-i18n="scopeKeepTitle">Plugins, MCP Hub, Copilot &amp; sync</h3>
-        <p data-i18n="scopeKeepBody">No Bun host for provider plugins, no JS middleware hooks, no plugin tools or client plugin sync, no MCP Hub or shared skills, no smart/nested/intent routing, and no Copilot login or WebDAV/S3 sync.</p>
+        <p data-i18n-rich="scopeKeepBody">No Bun host for provider plugins, no JS middleware hooks, no plugin tools or client plugin sync, no MCP Hub or shared skills, no `smart`/nested/intent routing, and no Copilot login or WebDAV/S3 sync.</p>
       </div>
     </div>
 
