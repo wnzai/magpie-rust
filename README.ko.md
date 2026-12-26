@@ -11,82 +11,76 @@
 
 <h1>Magpie-Rust</h1>
 
-**API 키 사용자를 위한 6.7 MiB 안전벨트.**
+**Magpie-Rust는 독립적인 Rust 프로젝트입니다. [yetone/magpie](https://github.com/yetone/magpie)의 공식 프로젝트가 아니며 제휴나 승인을 받은 바 없습니다.**
 
-<a href="https://wnzai.github.io/magpie-rust/?lang=ko">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
-  <img src="assets/banner-light.svg" width="100%" alt="Magpie-Rust — API 키 사용자를 위한 6.7 MiB 안전벨트: 17배 경량, 4.6 MiB RAM, +61 µs p50, 429 자동 전환, 휴대폰 긴급 정지" />
-</picture>
-</a>
+Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 지원되는 OAuth 계정을 사용하세요.
 
-### **새벽 2시 Claude Code가 `429`로 멈추거나, 에이전트 무한 루프가 밤새 API 요금을 태워 버립니다.**
+그룹의 첫 서버가 HTTP 429를 반환하면 예비 서버를 시도할 수 있습니다. 기본 설정에서는 503을 반환한 POST를 다른 제공자에게 재전송하지 않습니다.
 
-**Magpie-Rust는 API 키 사용자를 위한 `6.7 MiB` 순수 Rust 안전벨트**(**17배 경량**, `4.6 MiB` 유휴 RAM, `+61 µs` p50)입니다. `magpie-rust setup` 한 번으로 Claude Code / Codex / OpenCode / Gemini CLI를 연결하고 `429`·`usage` 라우팅, 메모리 내 프라이버시 마스킹, 비용 추적, `5xx` 중복 과금 방지, 휴대폰 긴급 정지를 바로 쓸 수 있습니다.
+**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 대화형 데모(시뮬레이션)](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
-[![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&color=2563EB&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&color=0B0B0E&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&color=0B0B0E&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust/releases) [![Binary](https://img.shields.io/badge/binary-6.7%20MiB-2563EB?style=flat-square&labelColor=F8FAFC)](docs/releases/v0.12.3.md) [![Idle RAM](https://img.shields.io/badge/idle%20RAM-4.6%20MiB-0B0B0E?style=flat-square&labelColor=F8FAFC)](docs/releases/v0.5.0.md#local-verification) [![p50 Overhead](https://img.shields.io/badge/p50-+61%20%C2%B5s-10B981?style=flat-square&labelColor=F8FAFC)](docs/releases/v0.5.0.md#local-verification) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=F8FAFC)](LICENSE) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?branch=main&style=flat-square&label=CI&color=2563EB&labelColor=F8FAFC)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml)
-
-**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 라이브 데모](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
-
-**[설치 없이 체험](https://wnzai.github.io/magpie-rust/#live-demo) · [첫 실행 및 보안 경고](docs/first-run.md)**
-
-```sh
-brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# 또는: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- v0.12.7
-```
-
-<sub><code>curl | sh</code> 설치 후 <code>~/.local/bin</code>이 <code>PATH</code>에 없다면 <code>export PATH="$HOME/.local/bin:$PATH"</code>를 실행하세요 (<code>~/.zprofile</code> 또는 <code>~/.bashrc</code>에도 추가).</sub>
-
-```sh
-magpie-rust setup          # interactive wizard (provider, agent, up, smoke test)
-magpie-rust import-magpie  # one-click migrate providers, key pools & quotaGroups
-magpie-rust privacy on     # optional in-memory secret redaction
-magpie-rust quota          # tokens, USD cost, live upstream quotaGroups & failovers
-```
-
-<a href="https://wnzai.github.io/magpie-rust/?lang=ko#live-demo">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
-  <img src="docs/screenshots/demo-light.gif" width="900" alt="Magpie-Rust 인터랙티브 무대(시뮬레이션): 에이전트 provider/model 연결, 429 페일오버, 프로파일 전환, 할당량 막대, 루프 차단, 휴대폰 PAUSE 버튼." />
-</picture>
-</a>
-
-<sub>웹사이트 무대의 시뮬레이션 데모(로컬 연결·유료 호출 없음) — <a href="https://wnzai.github.io/magpie-rust/?lang=ko#live-demo">브라우저에서 직접 체험하기 ↗</a></sub>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/showcase-dark.svg" />
-  <img src="assets/showcase-light.svg" alt="에이전트 → 127.0.0.1:8787의 magpie-rust → 429 자동 전환, OpenAI ↔ Anthropic 브리지, 휴대폰 긴급 정지가 있는 프로바이더 풀." width="960" />
-</picture>
+[릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md)
 
 </div>
 
-### 왜 Magpie-Rust인가요
+### 변경 사항 · v0.12.7
 
-| 항목 | 🦀 **Magpie-Rust** (`v0.12.3` 크기 실측) | 🐦 **[Magpie](https://github.com/yetone/magpie) (`v0.1.7254`)** | 😵 **직접 호출 / 수동 키** |
-| :--- | :--- | :--- | :--- |
-| **구독 로그인 (ChatGPT Pro / Claude Max)** | `auth import` + 구독 패스스루 (동일 에이전트 자체 구독 그대로 사용 + 안전벨트 + `429` API 키 폴백; 약관상 에이전트 간 공유 미지원) | ✅ 에이전트 간 구독 공유 | ❌ |
-| **CLI 바이너리 (macOS arm64)** | **`6.7 MiB`** 순수 Rust (**17배 경량**) | `111.1 MiB` Go 바이너리 | — |
-| **데스크톱 DMG (macOS)** | **`6.1 MiB`** Tauri 2 DMG (**7.4배 경량**) | `44.5 MiB` DMG | — |
-| **유휴 / 부하 후 RAM** | **`4.6 MiB`** 유휴 · **`5.6 MiB`** 부하 후 | Go 런타임 + GUI | — |
-| **추가 p50 지연** | **`+61 µs`** JSON · **`+91 µs`** SSE (Apple M5) | 로컬 Go 프록시 | `0 µs` |
-| **Magpie 스타일 CLI 명령어** | ✅ `claude`/`codex`/`opencode`/`gemini`, `group`, `save`/`use`, `quota` | ✅ 네이티브 | ❌ 수동 편집 |
-| **실제 Claude Code & Codex 0.179.0** | ✅ [`tests/clients.rs`](tests/clients.rs) 검증 | ✅ 네이티브 | 기본 API만 |
-| **`429` 자동 전환 & 교차 프로토콜** | ✅ 자동 전환 + fail-closed OpenAI ↔ Anthropic 브리지 | ✅ 내장 | ❌ 429에서 중단 |
-| **`5xx` 중복 과금 방지** | ✅ 기본 안전 (`Idempotency-Key` / `--failover-on-5xx`) | 일반 재시도 | ❌ 클라이언트 의존 |
-| **작업별 루프 방지 예산** | ✅ 로컬 `HTTP 400` + 중복 창 차단 (`X-Magpie-Task-Id`) | ❌ 없음 | ❌ 무한 루프 과금 |
-| **휴대폰 원탭 긴급 정지** | ✅ LAN HTTPS PWA + `~80 KiB` 서명 APK → `HTTP 503` | ❌ 없음 | ❌ 원격 차단 불가 |
-| **바이트 단위 설정 복원** | ✅ 무손실 `.magpie-rust.bak` (레거시 `.magpie-rust.bak` 복원 지원) | 설정 덮어쓰기 | ❌ 수동 백업 |
-| **프라이버시 마스킹** | ✅ `magpie-rust privacy on` (안정 플레이스홀더, JSON/SSE/교차 프로토콜 복원, 메모리 전용) | ✅ 내장 | ❌ 원문 그대로 전송 |
-| **비용 추적** | ✅ 내장 단가표 + `price set` 재정의, `quota` USD 비용 열 | ✅ 내장 | ❌ 콘솔에서 수동 확인 |
-| **`usage` 라우팅** | ✅ `failover` / `round-robin` / `usage` (최소 사용량 우선) | ✅ 내장 | ❌ 수동 전환 |
-| **LAN 공유 + 호출자별 한도** | ✅ `magpie-rust share on` + `key add` (SHA-256 해시, 일간 토큰/월간 USD 한도 → `429`, `/api/status` 인증) | ✅ 내장 | ❌ 원본 API 키 공유 |
-| **`pace` 라우팅** | ✅ `routing=pace` (`잔여 한도 / 리셋까지 남은 시간` 순 배분, `--quota-limit` / `--quota-reset`) | ✅ 내장 | ❌ 수동 전환 |
-| **추천 대상 (Who it's for)** | API 키·코딩 플랜(GLM/Kimi/DeepSeek)·로컬 모델로 429 중단과 폭주 과금을 막고 싶은 개발자 | 로그인된 ChatGPT Pro / Claude Max / Copilot 구독을 묶어 쓰고 싶은 사용자 | 단일 키, 소량 수동 실행 |
+업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요.
 
-<sub>**재현 가능한 출처:** 바이너리·설치 파일 크기는 `gh release view v0.12.3` 및 `gh api repos/yetone/magpie/releases/latest`(`v0.1.7254`) 기준; 지연·RSS는 Apple M5 `v0.5.0` 로컬 mock 벤치마크(`cargo run --release --locked --example overhead -- target/release/magpie-rust`).</sub>
+**[v0.12.6](docs/releases/v0.12.6.md)**
 
-> **적용 범위 및 구독 패스스루:** API 키, 키 기반 코딩 플랜(GLM·Kimi·DeepSeek 등), 로컬 모델을 위해 설계되었으며 **동일 에이전트 구독 패스스루**(`magpie-rust claude passthrough`: 자체 구독에 루프 방지 예산·휴대폰 정지·선택적 `429` API 키 폴백 적용)를 지원합니다.
->
+`up --listen` 실행 후 status와 doctor는 실제 주소를 표시하고 포트 불일치를 알립니다. 시작 오류를 표시하고 불리언 환경 변수에 1/0과 yes/no를 허용합니다. 세 POST 엔드포인트에서 빈 본문이나 잘못된 JSON 객체를 로컬에서 400으로 거부합니다.
+
+### 요청 하나 보내기 · 실제 게이트웨이와 로컬 모의 서버
+
+테스트에서 POST /v1/messages의 모델 group/safe-g는 p1/m1로 전달됩니다. 429이면 p2/m2가 200과 x-magpie-provider: p2를 반환합니다. 503이면 클라이언트가 503을 받고 예비 서버는 요청을 받지 않습니다. 유료 서버로 전환하면 비용이 발생할 수 있습니다.
+
+```sh
+cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
+```
+
+### 어떤 기능을 이전할 수 있나요?
+
+출시된 버전을 비교합니다. 플러그인 호스트나 MCP 라우터, 의도 기반 라우팅에 의존한다면 Magpie를 계속 사용하세요.
+
+Magpie-Rust v0.12.7 · yetone/magpie v0.1.7769 · [비교 자료](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [테스트 근거](docs/migration.md)
+
+| 기능 | 지원 범위 | 이전 방법 |
+| --- | --- | --- |
+| API 키와 모델 | 지원 | 지원하는 Anthropic Messages, OpenAI Chat 및 Responses 제공자, 키 풀, 모델 목록과 quotaGroups를 가져올 수 있습니다. 건너뛴 항목을 확인하세요. |
+| 클라이언트 설정 | 부분 지원 | 위의 네 CLI 어댑터를 사용하세요. Pi 등의 다른 연동에는 Magpie를 유지하세요. |
+| 그룹 라우팅 | 부분 지원 | 단일 단계 그룹을 다시 만드세요. order는 failover로, rotate는 round-robin으로 바꾸고 usage와 `pace` 설정을 확인하세요. `smart`, 중첩 그룹, 의도 분류는 지원하지 않습니다. |
+| OAuth와 구독 | 부분 지원 | Codex, Claude, Gemini 자격 증명을 가져올 수 있습니다. 모델과 프로토콜을 확인하세요. Copilot과 플러그인 로그인에는 Magpie를 유지하세요. |
+| 제공자 플러그인 | 미지원 | OpenCode 인증 플러그인이나 pi 패키지용 Bun 호스트가 없습니다. 지원되는 엔드포인트를 사용하거나 Magpie를 유지하세요. |
+| 게이트웨이 미들웨어 | 미지원 | JavaScript `onRequest`, `onEvent`, `onResponse` 훅이 없습니다. 전환 전에 사용자 정의 변환 규칙을 확인하세요. |
+| 플러그인 도구와 확장 | 미지원 | 플러그인 도구 실행, 사용자 정의 에이전트 어댑터, 런타임 확장 및 플러그인 페이지를 지원하지 않습니다. |
+| 클라이언트 플러그인 | 미지원 | Library에서 Claude 플러그인이나 Pi 패키지를 동기화할 수 없습니다. 클라이언트 확장을 따로 관리하세요. |
+| MCP와 라이브러리 | 미지원 | MCP Hub, 서버 동기화, 스킬 공유가 없습니다. 클라이언트 MCP 설정을 유지하고 프로토콜 변환 전에 도구 지원을 확인하세요. |
+| 공유와 동기화 | 부분 지원 | LAN 호출자 키에 일일 토큰과 월간 USD 한도를 설정할 수 있습니다. 원격 설정과 WebDAV 또는 S3 동기화에는 Magpie를 유지하세요. |
+
+### 클라이언트 하나로 시작
+
+Claude Code를 닫고 가져오기를 미리 본 뒤 경고를 확인하세요. 기존 설정을 백업하고 지원되는 제공자를 가져와 실제 모델 ID로 그룹을 만드세요. 지원되는 로그인 정보도 복사될 수 있습니다. 제외하려면 `--no-logins`를 사용하세요.
+
+```sh
+magpie-rust import-magpie --dry-run --no-logins
+```
+
+```sh
+magpie-rust import-magpie --no-logins
+magpie-rust group add safe-g models=p1/m1,p2/m2 routing=failover
+magpie-rust claude group/safe-g
+magpie-rust up
+magpie-rust doctor
+```
+
+연결을 해제하면 백업한 클라이언트 설정을 복원합니다. 이후 편집한 내용은 먼저 병합하세요. 가져온 설정은 남습니다.
+
+```sh
+magpie-rust disconnect claude
+magpie-rust down
+```
+
 > 로그인한 CLI의 OAuth 자격 증명은 `magpie-rust auth import codex`로 가져옵니다(`claude`, `gemini`도 지원). 토큰은 `~/.config/magpie-rust/magpie.json`(Unix 권한 0600)에 저장됩니다. `magpie-rust auth status`로 상태를 확인하고 계정에서 사용 가능한 모델을 선택하세요. 예시 `magpie-rust codex codex-oauth/gpt-5.6-luna`.
 
 ### 한 줄로 설치
@@ -129,11 +123,11 @@ macOS arm64 / Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤 `magpie-r
 > 브라우저로 `.dmg`를 받은 경우(ad-hoc 서명, Apple 공증 미적용): **macOS 15+**에서는 한 번 실행을 시도한 뒤 **시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기**를 선택하세요(macOS 11–14는 우클릭 → 열기).
 
 > [!NOTE]
-> **솔직한 안내:** 웹사이트 스테이지, GIF, 스크린샷은 시뮬레이션 또는 모의 데이터이며 사용자 컴퓨터에 접속하지 않습니다. 레거시 `MAGPIE_RUST_*`, `X-Magpie-Task-Id`, `.magpie-rust.bak`, `magpie-rust` 별칭도 계속 호환됩니다.
+> **안내:** 웹사이트 대화형 데모, GIF, 스크린샷은 시뮬레이션 또는 모의 데이터를 사용하며 사용자 컴퓨터에 접속하거나 유료 API 요청을 보내지 않습니다. 실제 게이트웨이와 로컬 모의 서버 검증은 [로컬 검증](docs/migration.md#try-it-locally)을 참고하세요.
 
 ## [Magpie](https://github.com/yetone/magpie)보다 범위를 좁힌 이유
 
-모델 이름과 /v1/models를 그대로 전달합니다. 동기화 문제가 생길 수 있는 별도 카탈로그, 플러그인 마켓, MCP Hub, 자동 분류기는 없습니다. 기본 API 하나로 시작하고 필요할 때만 프로토콜별로 분리하세요.
+게이트웨이는 설정한 모델 목록을 제공하고 그룹 이름을 선택한 제공자의 모델로 바꿀 수 있습니다.
 
 데스크톱과 CLI가 같은 연결 설정을 사용합니다. 클라이언트를 닫고 연결하면 각 파일에 .magpie-rust.bak 백업과 .magpie-rust.json 표시를 만듭니다. 해제 시 원본을 복원하거나 새 파일을 삭제합니다. 추가 변경은 직접 병합하세요. doctor로 포트, TCP 지연 시간과 연결 설정을 확인합니다. --home DIR로 격리할 수 있습니다.
 
@@ -155,9 +149,9 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 | `--openai-api-key` | `MAGPIE_RUST_OPENAI_API_KEY` | OpenAI 전달 전용 독립 키 (CLI/환경 변수만 허용, `magpie-rust.env` 미저장) |
 | `--shared-idempotency` | `MAGPIE_RUST_SHARED_IDEMPOTENCY` | 비어 있지 않은 `Idempotency-Key`가 있는 POST의 안전한 장애 조치 허용 |
 
-연결 실패, 시간 초과, HTTP 429/5xx 또는 명시적 할당량 소진(402/422)에만 순서대로 전환합니다. 스트림 시작 후나 빈 HTTP 200에는 전환하지 않습니다. 시간 초과 시에도 원래 서버에서 처리했을 수 있습니다. **신뢰하는 서버만 지정하세요. 시도하는 각 서버에 원래 본문과 Authorization 또는 x-api-key가 전달됩니다. 원격 측정은 없습니다.** POST 전송 후 전환하려면 --shared-idempotency 및 신뢰하는 서버 간 Idempotency-Key 중복 제거가 필요합니다.
+연결 실패, 429 또는 명시적 할당량 소진(402/422) 시 전환할 수 있습니다. POST의 5xx나 시간 초과로 결과를 알 수 없으면 --shared-idempotency와 공유 Idempotency-Key를 사용하거나 --failover-on-5xx를 명시하세요. 재전송은 비용을 발생시킬 수 있습니다.
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.12.7 릴리스 노트](docs/releases/v0.12.7.md) (양방향 Chat ↔ Messages 및 무상태 Responses 브리지, SSE 검증, 503 안전 전환, 정식 서명 Android APK)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md)
 
 
 - **사용 한도** — 요청별 본문 크기와 X-Magpie-Task-Id별 총 바이트 및 요청 수를 제한합니다. HTTP 400의 error.message에 조정할 옵션을 표시하고 reason, estimate, limit을 반환합니다.
@@ -198,7 +192,7 @@ magpie-rust serve
 
 `http://127.0.0.1:8787` · `curl http://127.0.0.1:8787/healthz` — GET /healthz의 200 ok는 게이트웨이 실행 상태만 나타냅니다. 업스트림과 인증 정보는 검사하지 않습니다.
 
-모델 이름과 /v1/models를 그대로 전달합니다. 동기화 문제가 생길 수 있는 별도 카탈로그, 플러그인 마켓, MCP Hub, 자동 분류기는 없습니다. 기본 API 하나로 시작하고 필요할 때만 프로토콜별로 분리하세요.
+게이트웨이는 설정한 모델 목록을 제공하고 그룹 이름을 선택한 제공자의 모델로 바꿀 수 있습니다.
 
 
 
@@ -353,25 +347,20 @@ cd app && npm ci && npx tauri build
 
 ## 성능 측정
 
-Apple M5에서 즉시 응답하는 로컬 모의 서버로 측정했습니다. 모델 처리 시간은 제외했습니다. 그림은 요청 흐름을 설명합니다. 릴리스 빌드에서 프로세스 내 모의 서버에 직접 또는 Magpie-Rust을 통해 연결한 3회 측정의 중앙값입니다. SSE 이벤트마다 별도 청크를 사용합니다.
-
-Apple M5 (10코어) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
-
-**v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
-
-| API | p50 직접 연결 | p50 Magpie-Rust | p99 직접 연결 | p99 Magpie-Rust | 처리량 (직접 연결) | 처리량 (Magpie-Rust) |
-| --- | --- | --- | --- | --- | --- | --- |
-| JSON | 35 µs | 87 µs (+51 µs) | 67 µs | 108 µs (+41 µs) | 39,300 req/s | 15,300 req/s |
-| SSE | 201 µs | 285 µs (+82 µs) | 258 µs | 329 µs (+69 µs) | 23,000 req/s | 7,400 req/s |
-
-기본 설정에서 200회 예열 후 2000회 순차 측정했습니다. 처리량은 동시 연결 32개로 5초간 측정했습니다. 기본값은 2초에 4096종(초당 약 2000개)을 넘으면 거부하므로 중복 검사를 껐습니다. `--duplicate-window-ms 0` · `duplicate_tracker_capacity`
-
-v0.4.x · JSON +51 µs p50 · SSE +82 µs p50 · 15.3k / 7.4k req/s · RSS 3.6 → 5.6 MiB
+사용자의 하드웨어와 빌드 환경에서 네이티브 로컬 전달 오버헤드를 직접 재현해 측정할 수 있습니다(모델 추론 시간, 프로토콜 브리지, 데스크톱 UI, 컴패니언 제외):
 
 ```sh
 cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust
 ```
+
+[`examples/overhead.rs`](examples/overhead.rs)는 같은 프로세스에서 즉시 응답하는 로컬 HTTP 모의 서버(약 4 KiB JSON 본문과 `x-api-key`, 스트리밍은 20개의 텍스트 델타를 이벤트별 청크로 보내는 Anthropic 형식 SSE)에 대해 직접 연결과 Magpie-Rust 경유를 비교합니다. 지연 시간은 기본 설정으로 200회 예열 후 2,000회 순차 요청으로, 처리량은 동시 연결 32개로 5초간 `--duplicate-window-ms 0`으로 측정합니다(기본 중복 감지기는 2초 창에 서로 다른 요청 4,096개를 넘으면 설계상 `duplicate_tracker_capacity`를 반환합니다). 결과는 하드웨어, OS 및 빌드에 따라 달라집니다.
+
+**과거 릴리스 기록:** [v0.4.0 로컬 측정](docs/releases/v0.4.0.md#local-measurements) · [v0.5.0 로컬 검증](docs/releases/v0.5.0.md#local-verification) · [v0.9.1 macOS arm64 검증(유휴 RSS 4.6 MiB)](docs/releases/v0.9.1.md#local-verification-macos-arm64)
+
+**CLI 크기 확인** · macOS arm64 CLI 파일의 바이트 수와 반올림한 비율입니다. 압축을 푼 바이너리와 업스트림의 단독 실행 파일을 비교하세요.
+
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) (7,045,040 B ≈ 6.7 MiB) ≈ 17× · [CLI 크기 확인](docs/migration.md#cli-size-check)
 
 ## 설정
 
@@ -392,7 +381,7 @@ cargo run --release --locked --example overhead -- target/release/magpie-rust
 ## 개인정보 보호 및 제한
 
 - stderr JSON 로그(request, response_usage)에 쿼리, 본문, 프롬프트, 모델 텍스트, 인증 정보, 원본 작업 ID를 남기지 않습니다.
-- 연결 실패, 시간 초과, HTTP 429/5xx 또는 명시적 할당량 소진(402/422)에만 순서대로 전환합니다. 스트림 시작 후나 빈 HTTP 200에는 전환하지 않습니다. 시간 초과 시에도 원래 서버에서 처리했을 수 있습니다. POST 전송 후 전환하려면 --shared-idempotency 및 신뢰하는 서버 간 Idempotency-Key 중복 제거가 필요합니다.
+연결 실패, 429 또는 명시적 할당량 소진(402/422) 시 전환할 수 있습니다. POST의 5xx나 시간 초과로 결과를 알 수 없으면 --shared-idempotency와 공유 Idempotency-Key를 사용하거나 --failover-on-5xx를 명시하세요. 재전송은 비용을 발생시킬 수 있습니다.
 - 사용량 분석은 압축하지 않은 JSON의 첫 1 MiB까지만 수행합니다. SSE 이벤트는 최대 1 MiB이며 압축 시 unsupported_sse_encoding을 반환합니다.
 - HTTP → `x-magpie-estimate-bytes`, `x-magpie-limit-bytes` · `X-Magpie-Task-Id` → `x-magpie-task-requests`, `x-magpie-task-input-bytes`
 - HTTP 400 → `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, `duplicate_tracker_capacity`
@@ -444,7 +433,7 @@ cargo test --offline --locked
 <details>
 <summary><strong>Magpie와 비교해 왜 핵심 기능만 남긴 경량 구조인가요?</strong></summary>
 
-Magpie-Rust는 `6.7 MiB` 순수 Rust 단일 바이너리(유휴 RAM `4.6 MiB`, JSON `+61 µs` p50)로서 업스트림 모델 ID와 `/v1/models`를 변경 없이 통과시키는 로컬 안전 계층에 집중합니다. 동기화가 어긋나기 쉬운 모델 카탈로그, 플러그인 마켓, MCP Hub, 자동 분류기를 의도적으로 제외해 유지보수 부담과 장애 지점을 최소화했습니다.
+게이트웨이는 설정한 모델 목록을 제공하고 그룹 이름을 선택한 제공자의 모델로 바꿀 수 있습니다.
 
 </details>
 
@@ -459,8 +448,9 @@ Claude Code, Codex, OpenCode는 `429`를 업스트림 속도 제한으로 판단
 
 | 문서 | 설명 |
 | --- | --- |
-| [릴리스 노트 (`v0.12.7`)](docs/releases/v0.12.7.md) | 사용량 장부 복구, 압축 응답 및 사용량 대시보드 |
+| [릴리스 노트 (`v0.12.7`)](docs/releases/v0.12.7.md) | 업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요. |
 | [변경 기록 (CHANGELOG)](CHANGELOG.md) | 버전별 전체 변경 이력 |
+| [마이그레이션 및 검증 가이드](docs/migration.md) | 기능 비교(`v0.12.7` vs `yetone/magpie v0.1.7769`), 로컬 429/503 테스트, 롤백 절차 및 CLI 크기 확인 |
 | [아키텍처](docs/architecture.md) | 요청 흐름, 가드레일, 브리지 경계, 일시 중지 게이트 |
 | [배포 가이드](docs/deployment.md) | 프리빌트 바이너리, Docker Compose, 헬스 체크, 격리 옵션 |
 | [지원 매트릭스](docs/support-matrix.md) | 검증된 플랫폼, 클라이언트 버전, 기능 지원 범위 |
@@ -480,11 +470,12 @@ cargo fmt --check && cargo test --locked
 
 - 설정 팁과 활용 사례는 [GitHub Discussions](https://github.com/wnzai/magpie-rust/discussions)에서 나눠 주세요.
 - 버그 제보와 기능 요청은 [GitHub Issues](https://github.com/wnzai/magpie-rust/issues)로 올려 주세요.
+- [문제 신고](https://github.com/wnzai/magpie-rust/issues/new?template=bug_report.yml) · [기능 제안](https://github.com/wnzai/magpie-rust/issues/new?template=feature_request.yml) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls)
 - 자세한 기여 절차는 [`CONTRIBUTING.md`](CONTRIBUTING.md)를 참고해 주세요.
 
 ## 관련 프로젝트 및 감사 인사
 
-> **업스트림 감사:** 통합 요금제 풀 워크플로를 개척한 [@yetone](https://github.com/yetone)과 5.1만 스타 **[yetone/magpie](https://github.com/yetone/magpie)**에 감사드립니다. Magpie-Rust는 17배 가벼운 `6.7 MiB` 단일 바이너리, `5xx` 중복 과금 방지, 작업별 루프 방지 예산, 휴대폰 긴급 정지를 더한 독립 순수 Rust 재작성입니다.
+> Magpie-Rust는 독립적인 Rust 프로젝트입니다. [yetone/magpie](https://github.com/yetone/magpie)의 공식 프로젝트가 아니며 제휴나 승인을 받은 바 없습니다.
 
 [@wnzai](https://github.com/wnzai)의 다른 오픈소스 프로젝트:
 

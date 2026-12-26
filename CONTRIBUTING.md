@@ -1,35 +1,49 @@
 # Contributing to Magpie-Rust
 
-Start with the [architecture](docs/architecture.md) and
-[support matrix](docs/support-matrix.md). For security concerns, follow
-[SECURITY.md](SECURITY.md) before opening a public discussion.
+Start with [architecture](docs/architecture.md),
+[support matrix](docs/support-matrix.md), and the
+[migration & scope guide](docs/migration.md). For security issues, follow
+[SECURITY.md](SECURITY.md) privately instead of opening a public issue.
+
+## Report bugs and track work
+
+- Use the [Bug report](.github/ISSUE_TEMPLATE/bug_report.yml) or
+  [Feature request](.github/ISSUE_TEMPLATE/feature_request.yml) template so
+  version, platform, component, and reproduction steps stay searchable.
+- State whether you ran a published release (`magpie-rust --version`) or a
+  local build from `main`.
+- Prefer minimal reproductions with an isolated `--home <tmp-dir>`, dummy
+  keys, and loopback mock servers.
+- **Protect privacy:** redact API keys, OAuth tokens, caller keys (`mgp_...`),
+  `magpie.json` secrets, private prompts, and personal file paths before
+  pasting logs, `magpie-rust doctor` output, configs, or screenshots.
 
 ## Build and test the gateway
 
-Use stable Rust (minimum 1.88) with rustfmt and Clippy. Run from the
-repository root. Keep tests on loopback with mock upstreams and dummy keys.
-Never send test requests to a paid API.
+Use stable Rust (MSRV 1.88) with `rustfmt` and Clippy. Run from the repository
+root. Keep all tests on loopback with mock upstreams and dummy keys—never send
+test requests to a paid API.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 scripts/check-metrics.py
 cargo build --release --locked
 ./target/release/magpie-rust --version
 ```
 
 After fetching dependencies you can add `--offline` to Cargo commands.
-For changes to the request path, reproduce the [benchmark](README.md#overhead)
-and report hardware, settings and the direct baseline.
+For request-path performance changes, reproduce the
+[overhead benchmark](README.md#overhead) and report hardware, settings, and the
+direct baseline.
 
-## Test Magpie-Rust Desktop without opening a window
+## Test Magpie-Rust Desktop (headless)
 
-Use Node.js 22, npm, the native Tauri 2 build tools for your platform and
-Chrome or Chromium. See the [desktop workflow](.github/workflows/desktop.yml)
-for Linux packages and the platform-specific bundle targets. The following
-commands use a POSIX shell, including Git Bash on Windows. Build the gateway
-above first. The target-qualified copy supplies the bundled CLI. Setting
-`MAGPIE_RUST_BIN` ensures the integration tests exercise the real executable.
+Use Node.js 22, npm, native Tauri 2 build tools, and headless Chrome/Chromium
+(see [desktop workflow](.github/workflows/desktop.yml) for platform packages).
+Build the release gateway above first, then run from a POSIX shell (including
+Git Bash on Windows):
 
 ```sh
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -40,51 +54,45 @@ test -x "$MAGPIE_RUST_BIN" || exit 1
 mkdir -p app/src-tauri/binaries
 cp "$MAGPIE_RUST_BIN" "app/src-tauri/binaries/magpie-rust-$host$ext"
 cd app
-npm ci
-npm test
-npm run build
-npm run screenshots
+npm ci && npm test && npm run build && npm run screenshots
 cd src-tauri
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Set `CHROME` to the browser executable if needed. The screenshot suite uses
-mock status data and headless Chrome. Inspect any changes under
-`docs/screenshots/` before staging. Keep automated checks headless. Do not
-launch the desktop app, open a visible browser or record the screen.
-To build installers without starting the app, run `npx tauri build --ci`
-from `app/` after setting up the sidecar.
+Set `CHROME` if needed. The screenshot suite uses mock status data and headless
+Chrome; inspect changes under `docs/screenshots/` before staging. Keep checks
+headless—do not launch the desktop app, open a visible browser, or record the
+screen. To build installers headless, run `npx tauri build --ci` from `app/`.
 
 ## Release steps
 
 1. Bump the version in `Cargo.toml`, `app/package.json`, `app/package-lock.json`,
    `app/src-tauri/Cargo.toml`, `app/src-tauri/tauri.conf.json`, `scripts/install.sh`,
-   the website and the eight READMEs. In `mobile/android/AndroidManifest.xml`, set
-   `android:versionName` to the same version and increase `android:versionCode` by one.
-   Add `docs/releases/vX.Y.Z.md` and a changelog entry. Refresh `Cargo.lock` files.
-2. Merge the release PR after `test`, `windows` and `msrv` pass, then tag `main`:
+   `docs/benchmarks.json`, the website, and the eight READMEs. In
+   `mobile/android/AndroidManifest.xml`, match `android:versionName` and
+   increment `android:versionCode` by one. Add `docs/releases/vX.Y.Z.md`,
+   update `CHANGELOG.md`, and refresh `Cargo.lock` files.
+2. Merge the release PR after CI passes, then tag `main`:
    `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. Wait for the Release workflow to create the GitHub Release.
-4. On the signing machine (keystore and Keychain entry as in
-   [SIGNING.md](mobile/android/SIGNING.md)), run `scripts/release-apk.sh vX.Y.Z`.
-   It builds the APK from the tag, checks the pinned certificate, uploads the APK and
-   its `.sha256`, and verifies the uploaded copy.
-5. The Release workflow's `android-apk` job waits up to 30 minutes for the APK and fails
-   if it is missing or signed by another key. If you upload later, run the Release
-   workflow manually with `tag=vX.Y.Z` to re-check.
-6. Confirm the Homebrew tap update (`wnzai/homebrew-tap`) and the Pages deployment.
+3. Wait for the Release workflow to create the GitHub Release, then run
+   `scripts/release-apk.sh vX.Y.Z` on the offline signing machine (see
+   [SIGNING.md](mobile/android/SIGNING.md)).
+4. Confirm the `android-apk` verification job, the Homebrew tap update
+   (`wnzai/homebrew-tap`), and the Pages deployment.
 
 ## Pull request checklist
 
-- [ ] Describe the user-visible change, reproduction and checks run. Include
-      a regression test for a fix and identify any untested platforms.
-- [ ] Run the relevant commands above and keep manifests and lockfiles in sync.
-- [ ] Check that logs, fixtures, screenshots and artifacts contain no private
-      data, credentials, personal paths or real prompts.
-- [ ] Update the changelog and relevant documentation. Check all eight language
-      links, translation keys and placeholders for user-facing changes.
-- [ ] For website changes, assemble the files as in the [Pages workflow](.github/workflows/pages.yml).
-      Check narrow and desktop widths in both themes with headless Chrome.
-      Verify image loading, language selection and keyboard navigation.
-- [ ] Keep generated build output and temporary test captures out of the PR.
+- [ ] Link the related issue (`Closes #` / `Refs #`) and describe user-visible
+      behavior, reproduction steps, checks run, and any untested platforms.
+- [ ] Add or update a regression test for fixes, and run the relevant local
+      checks above (including `python3 scripts/check-metrics.py` when editing
+      READMEs, banners, or website metrics).
+- [ ] Verify logs, fixtures, configs, and screenshots contain no API keys,
+      OAuth tokens, caller keys, personal paths, or real prompts.
+- [ ] Keep docs, changelog, manifests, lockfiles, and all eight README links
+      and anchors in sync; keep build output and temporary captures out of the PR.
+- [ ] For website changes, assemble files as in the
+      [Pages workflow](.github/workflows/pages.yml) and verify mobile/desktop
+      layouts, both themes, images, language switching, and keyboard navigation
+      in headless Chrome.
