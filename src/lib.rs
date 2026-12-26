@@ -2503,6 +2503,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             &state,
             &reg_snap,
             model,
+            &parts.method,
             route,
             &body,
             authenticated_caller.as_ref(),

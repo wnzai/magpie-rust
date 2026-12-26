@@ -333,19 +333,6 @@ async fn discover(args: &GatewayArgs) -> Result<BTreeSet<String>, &'static str> 
     Ok(ids)
 }
 
-// Registry serialization fills defaults. Refuse to discard any existing field.
-pub(crate) fn preserved(before: &Value, after: &Value) -> bool {
-    match (before, after) {
-        (Value::Object(old), Value::Object(new)) => old
-            .iter()
-            .all(|(key, value)| new.get(key).is_some_and(|v| preserved(value, v))),
-        (Value::Array(old), Value::Array(new)) => {
-            old.len() == new.len() && old.iter().zip(new).all(|(a, b)| preserved(a, b))
-        }
-        _ => before == after,
-    }
-}
-
 fn registry_path() -> Result<PathBuf, &'static str> {
     let path = registry::registry_path().ok_or(BAD_REGISTRY)?;
     let dir = path.parent().ok_or(BAD_REGISTRY)?;
@@ -402,16 +389,7 @@ fn edit(
         }
         Ok(())
     };
-    if dry_run {
-        let mut reg = registry::load_checked(path).map_err(|_| BAD_REGISTRY)?;
-        change(&mut reg)?;
-    } else {
-        registry::update_checked(path, |reg| {
-            let result = change(reg);
-            Ok((result.is_ok(), result))
-        })
-        .map_err(|_| BAD_REGISTRY)??;
-    }
+    registry::update_plugin_routes(path, dry_run, change).map_err(|_| BAD_REGISTRY)??;
     Ok(json!({
         "action": if remove {"remove"} else {"add"},
         "dry_run": dry_run,
@@ -566,11 +544,13 @@ pub(crate) fn prepare(
     state: &Gateway,
     reg: &registry::Registry,
     model: &str,
+    method: &axum::http::Method,
     route: &str,
     body: &Bytes,
     caller: Option<&share::CallerKey>,
 ) -> Option<PreparedCandidate> {
-    if route != "/v1/chat/completions"
+    if method != axum::http::Method::POST
+        || route != "/v1/chat/completions"
         || !qualified(model)
         || reg.providers.contains_key("plugin")
         || !state.listen.ip().is_loopback()

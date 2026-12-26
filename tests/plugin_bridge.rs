@@ -6,7 +6,15 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpListener,
@@ -25,7 +33,29 @@ fn command(home: &Path) -> Command {
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .arg("--home")
         .arg(home);
+    // Windows expands %SystemRoot% in registered DLL paths when opening sockets.
+    // Keep the rest of the parent environment isolated (rust-lang/rust#114737).
+    #[cfg(windows)]
+    cmd.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows requires SystemRoot for networking"),
+    );
     cmd
+}
+
+#[cfg(windows)]
+#[test]
+fn isolated_child_preserves_windows_socket_environment() {
+    let home = tempfile::tempdir().unwrap();
+    let cmd = command(home.path());
+    let env: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+    assert_eq!(
+        env.get(std::ffi::OsStr::new("SystemRoot"))
+            .copied()
+            .flatten(),
+        std::env::var_os("SystemRoot").as_deref()
+    );
+    assert_eq!(env.len(), 5);
 }
 
 async fn plugin(home: &Path, args: &[&str], success: bool) -> Value {
@@ -194,6 +224,176 @@ async fn chat(request: Request) -> impl IntoResponse {
     response
 }
 
+async fn start_gateway(
+    root: &Path,
+    extra: &[&str],
+) -> (
+    tokio::process::Child,
+    tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+    String,
+) {
+    let mut child = command(root)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .args(extra)
+        .kill_on_drop(true)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(5), stderr.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let base = format!("http://{}", ready["address"].as_str().unwrap());
+    (child, stderr, base)
+}
+
+#[tokio::test]
+async fn plugin_routes_only_forward_post_and_never_fall_back() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new()
+        .route("/v1/models", get(catalog))
+        .fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { Json(json!({"choices":[]})) }
+        });
+    let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let default = format!("http://{}", fallback.local_addr().unwrap());
+    let defaults = Arc::new(AtomicUsize::new(0));
+    let count = defaults.clone();
+    let other = Router::new().fallback(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Json(json!({"choices":[]})) }
+    });
+    let _fallback = tokio::spawn(async move { axum::serve(fallback, other).await.unwrap() });
+    plugin(
+        root,
+        &[
+            "add",
+            "--gateway",
+            &origin,
+            "--key-env",
+            "MAGPIE_PLUGIN_TEST_KEY",
+            "--model",
+            MODEL,
+        ],
+        true,
+    )
+    .await;
+    let (_child, _stderr, base) = start_gateway(root, &["--upstream", &default]).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("{base}/v1/chat/completions");
+    let send = |method: reqwest::Method| {
+        client.request(method.clone(), &url)
+        .json(&json!({"model":format!("plugin/{MODEL}"), "messages":[{"role":"user","content":method.as_str()}]}))
+        .send()
+    };
+    for method in [
+        reqwest::Method::PUT,
+        reqwest::Method::GET,
+        reqwest::Method::DELETE,
+        reqwest::Method::PATCH,
+        reqwest::Method::HEAD,
+        reqwest::Method::OPTIONS,
+    ] {
+        let response = send(method.clone()).await.unwrap();
+        assert_eq!(response.status(), 400, "{method}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{method} reached plugin");
+        assert_eq!(
+            defaults.load(Ordering::SeqCst),
+            0,
+            "{method} reached default"
+        );
+    }
+    assert_eq!(send(reqwest::Method::POST).await.unwrap().status(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(defaults.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn plugin_edits_preserve_existing_provider_fields_and_bytes() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/v1/models", get(catalog));
+    let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let registry = root.join(".config/magpie-rust/magpie.json");
+    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    let providers = r#"{"existing": {"name":"existing", "protocol":"openai", "base_url":"http://127.0.0.1:1", "api_keys": [], "api_key": null, "api_key_env":null, "oauth":null, "quota_groups":[]}}"#;
+    let original = format!(
+        r#"{{"schema_version":1,"providers":{providers},"privacy_enabled":true,"active_profile":null,"caller_keys":{{}},"pricing_overrides":{{}}}}"#
+    );
+    fs::write(&registry, &original).unwrap();
+    let add = [
+        "add",
+        "--gateway",
+        &origin,
+        "--key-env",
+        "MAGPIE_PLUGIN_TEST_KEY",
+        "--model",
+        MODEL,
+    ];
+    plugin(root, &[&add[..], &["--dry-run"]].concat(), true).await;
+    assert_eq!(fs::read_to_string(&registry).unwrap(), original);
+    plugin(root, &add, true).await;
+    let saved = fs::read_to_string(&registry).unwrap();
+    assert!(saved.contains(providers));
+    let mut future: Value = serde_json::from_str(&saved).unwrap();
+    future["schema_version"] = json!(99);
+    fs::write(&registry, future.to_string()).unwrap();
+    plugin(
+        root,
+        &["remove", "--gateway", &origin, "--model", MODEL],
+        false,
+    )
+    .await;
+    assert_eq!(fs::read_to_string(&registry).unwrap(), future.to_string());
+    fs::write(&registry, &saved).unwrap();
+    let conflict = command(root)
+        .args([
+            "provider",
+            "add",
+            "plugin",
+            "--base-url",
+            "http://127.0.0.1:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("conflicts with registered plugin routes")
+    );
+    assert_eq!(fs::read_to_string(&registry).unwrap(), saved);
+    let mut actual: Value = serde_json::from_str(&saved).unwrap();
+    assert!(actual["plugin_routes"][MODEL].is_object());
+    actual.as_object_mut().unwrap().remove("plugin_routes");
+    assert_eq!(actual, serde_json::from_str::<Value>(&original).unwrap());
+    plugin(
+        root,
+        &["remove", "--gateway", &origin, "--model", MODEL],
+        true,
+    )
+    .await;
+    let restored = fs::read_to_string(&registry).unwrap();
+    assert!(restored.contains(providers));
+    assert_eq!(serde_json::from_str::<Value>(&restored).unwrap(), actual);
+}
+
 #[tokio::test]
 async fn selected_route_is_exact_and_hot_reloadable() {
     let home = tempfile::tempdir().unwrap();
@@ -206,6 +406,10 @@ async fn selected_route_is_exact_and_hot_reloadable() {
     let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let key = "MAGPIE_PLUGIN_TEST_KEY";
     let result = plugin(root, &["discover", "--gateway", &origin], false).await;
+    assert_eq!(
+        result["error"],
+        "gateway denied access; check the dedicated gateway key"
+    );
     assert!(!result.to_string().contains("secret upstream text"));
     let result = plugin(
         root,
@@ -280,20 +484,7 @@ async fn selected_route_is_exact_and_hot_reloadable() {
     )
     .await;
     assert_eq!(fs::read_to_string(&registry).unwrap(), saved);
-    let mut child = command(root)
-        .args(["serve", "--listen", "127.0.0.1:0"])
-        .kill_on_drop(true)
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(5), stderr.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap();
-    let base = format!("http://{}", ready["address"].as_str().unwrap());
+    let (mut child, mut stderr, base) = start_gateway(root, &[]).await;
     plugin(root, &["discover", "--gateway", &base], false).await;
     let client = reqwest::Client::builder()
         .no_proxy()

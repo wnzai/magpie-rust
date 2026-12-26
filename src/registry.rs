@@ -16,7 +16,7 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::{setup, upstream_url};
 
@@ -889,7 +889,7 @@ fn try_lock_shared_registry_dir(dir: &Path) -> Option<RegistryLockGuard> {
     Some(RegistryLockGuard(file))
 }
 
-fn load_with_stamp_unlocked(path: &Path) -> Result<(Option<FileStamp>, Registry), String> {
+fn read_document(path: &Path) -> Result<Option<String>, String> {
     let read_res = retry_read_loop(
         WINDOWS_FS_MAX_RETRIES,
         |err| cfg!(windows) && is_transient_windows_fs_error(err),
@@ -897,23 +897,28 @@ fn load_with_stamp_unlocked(path: &Path) -> Result<(Option<FileStamp>, Registry)
         || fs::read_to_string(path),
     );
     match read_res {
-        Ok(text) => {
-            let stamp = file_stamp(path);
-            let reg: Registry = serde_json::from_str(&text).map_err(|e| {
-                format!(
-                    "invalid {}: {e}. Fix this file or restore magpie.json from a backup.",
-                    path.display()
-                )
-            })?;
-            Ok((stamp, reg))
-        }
+        Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             crate::paths::resolve_file(path)
                 .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-            Ok((None, Registry::default()))
+            Ok(None)
         }
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
+}
+
+fn load_with_stamp_unlocked(path: &Path) -> Result<(Option<FileStamp>, Registry), String> {
+    let Some(text) = read_document(path)? else {
+        return Ok((None, Registry::default()));
+    };
+    let stamp = file_stamp(path);
+    let reg = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "invalid {}: {e}. Fix this file or restore magpie.json from a backup.",
+            path.display()
+        )
+    })?;
+    Ok((stamp, reg))
 }
 
 fn load_with_stamp(path: &Path) -> Result<(Option<FileStamp>, Registry), String> {
@@ -967,45 +972,9 @@ pub fn update_at<T, F>(path: &Path, mutate: F) -> Result<T, String>
 where
     F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
 {
-    update_with(path, load_unlocked, mutate)
-}
-
-fn load_unlocked(path: &Path) -> Result<Registry, String> {
-    load_with_stamp_unlocked(path).map(|(_, reg)| reg)
-}
-
-/// Reject a plugin edit if the current schema would lose existing fields on save.
-pub(crate) fn load_checked(path: &Path) -> Result<Registry, String> {
-    let (stamp, reg) = load_with_stamp_unlocked(path)?;
-    if stamp.is_some() {
-        let original = fs::read(path).map_err(|_| "cannot read registry")?;
-        let before: Value = serde_json::from_slice(&original).map_err(|_| "invalid registry")?;
-        let after = serde_json::to_value(&reg).map_err(|_| "invalid registry")?;
-        if reg.schema_version != SCHEMA_VERSION || !crate::plugin::preserved(&before, &after) {
-            return Err("unsupported registry fields or version".into());
-        }
-    }
-    Ok(reg)
-}
-
-pub(crate) fn update_checked<T, F>(path: &Path, mutate: F) -> Result<T, String>
-where
-    F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
-{
-    update_with(path, load_checked, mutate)
-}
-
-fn update_with<T, F>(
-    path: &Path,
-    load: fn(&Path) -> Result<Registry, String>,
-    mutate: F,
-) -> Result<T, String>
-where
-    F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
-{
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, path)?;
-    let mut reg = load(path)?;
+    let (_, mut reg) = load_with_stamp_unlocked(path)?;
     crate::paths::resolve_for_write(path)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     let (dirty, out) = mutate(&mut reg)?;
@@ -1013,6 +982,58 @@ where
         save_to_path(path, &reg)?;
     }
     Ok(out)
+}
+
+/// Validate the typed registry, but replace only plugin_routes. Preserve raw
+/// provider JSON, including explicit empty fields and editor revision bytes.
+pub(crate) fn update_plugin_routes(
+    path: &Path,
+    dry_run: bool,
+    mutate: impl FnOnce(&mut Registry) -> Result<(), &'static str>,
+) -> Result<Result<(), &'static str>, String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _guard = if dry_run {
+        try_lock_shared_registry_dir(dir)
+    } else {
+        Some(lock_registry_dir(dir, path)?)
+    };
+    let text = read_document(path)?.unwrap_or_else(|| "{}".into());
+    let mut reg: Registry = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut document: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if reg.schema_version != SCHEMA_VERSION
+        || document.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "schema_version"
+                    | "providers"
+                    | "plugin_routes"
+                    | "groups"
+                    | "agent_routes"
+                    | "profiles"
+                    | "active_profile"
+                    | "privacy_enabled"
+                    | "pricing_overrides"
+                    | "share"
+                    | "caller_keys"
+            )
+        })
+    {
+        return Err("unsupported registry fields or version".into());
+    }
+    let result = mutate(&mut reg);
+    if dry_run || result.is_err() {
+        return Ok(result);
+    }
+    if reg.plugin_routes.is_empty() {
+        document.remove("plugin_routes");
+    } else {
+        let routes =
+            serde_json::value::to_raw_value(&reg.plugin_routes).map_err(|e| e.to_string())?;
+        document.insert("plugin_routes".into(), routes);
+    }
+    write_document(path, &document)?;
+    Ok(result)
 }
 
 /// Runs a locked read-modify-write update on the active `magpie.json`.
@@ -1040,7 +1061,11 @@ pub fn save_to_path(path: &Path, reg: &Registry) -> Result<PathBuf, String> {
     if !reg.plugin_routes.is_empty() && reg.providers.contains_key("plugin") {
         return Err("provider 'plugin' conflicts with registered plugin routes".into());
     }
-    let mut data = serde_json::to_vec_pretty(reg).map_err(|e| e.to_string())?;
+    write_document(path, reg)
+}
+
+fn write_document(path: &Path, document: &impl Serialize) -> Result<PathBuf, String> {
+    let mut data = serde_json::to_vec_pretty(document).map_err(|e| e.to_string())?;
     data.push(b'\n');
     let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
