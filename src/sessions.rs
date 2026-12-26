@@ -277,8 +277,14 @@ impl SessionStore {
 }
 
 /// Parses a `/v1/responses` request body into a `PendingTurn` for post-response recording.
+#[allow(dead_code)]
 pub fn capture_request_turn(body: &Bytes) -> Option<PendingTurn> {
     let v: Value = serde_json::from_slice(body).ok()?;
+    capture_request_turn_from_value(&v)
+}
+
+/// Captures a `/v1/responses` `PendingTurn` from an already-parsed JSON `Value`.
+pub fn capture_request_turn_from_value(v: &Value) -> Option<PendingTurn> {
     let obj = v.as_object()?;
     let store_enabled = obj
         .get("store")

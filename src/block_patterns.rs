@@ -8,9 +8,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use regex::{RegexSet, RegexSetBuilder};
-use serde::Deserialize;
+use serde::{
+    Deserialize,
+    de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Value, json};
 use std::{
+    fmt,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -189,7 +193,8 @@ impl Guard {
         route: &str,
         headers: &HeaderMap,
         raw: &[u8],
-        parsed: Option<&Value>,
+        parsed: &mut Option<Value>,
+        has_duplicate_keys: bool,
         sessions: &sessions::SessionStore,
     ) -> Option<Response> {
         // Match aliases here only. Preserve the original path for forwarding.
@@ -221,22 +226,33 @@ impl Guard {
                 "Guard requires uncompressed JSON up to 8 MiB.",
             ));
         }
-        let decoded;
-        let body = match parsed {
-            Some(body) => body,
-            None => {
-                decoded = serde_json::from_slice::<Value>(raw).ok();
-                match decoded.as_ref().filter(|v| v.is_object()) {
-                    Some(body) => body,
-                    None => {
-                        return Some(rejection(
-                            "guard_unscannable",
-                            "Guard requires a JSON object.",
-                        ));
-                    }
+        if parsed.is_some() {
+            if has_duplicate_keys {
+                return Some(rejection(
+                    "guard_unscannable",
+                    "Guard rejects JSON objects with duplicate keys.",
+                ));
+            }
+        } else {
+            match parse_json_checking_duplicates(raw) {
+                Ok((_, true)) => {
+                    return Some(rejection(
+                        "guard_unscannable",
+                        "Guard rejects JSON objects with duplicate keys.",
+                    ));
+                }
+                Ok((val, false)) if val.is_object() => {
+                    *parsed = Some(val);
+                }
+                _ => {
+                    return Some(rejection(
+                        "guard_unscannable",
+                        "Guard requires a JSON object.",
+                    ));
                 }
             }
-        };
+        }
+        let body = parsed.as_ref().expect("guard body populated above");
         if self.matches(protocol, body) {
             return Some(self.blocked());
         }
@@ -254,6 +270,101 @@ impl Guard {
         };
         rejection("block_patterns", message)
     }
+}
+
+struct UniqueJsonSeed<'a>(&'a mut bool);
+
+impl<'de> DeserializeSeed<'de> for UniqueJsonSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueJsonSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        self.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(UniqueJsonSeed(self.0))? {
+            out.push(elem);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let val = map.next_value_seed(UniqueJsonSeed(self.0))?;
+            if out.insert(key, val).is_some() {
+                *self.0 = true;
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
+/// Parses a JSON slice into a `Value` in a single pass while detecting duplicate
+/// keys in any nested JSON object (including Unicode-escaped duplicates).
+pub fn parse_json_checking_duplicates(raw: &[u8]) -> Result<(Value, bool), serde_json::Error> {
+    let mut has_duplicate = false;
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let value = UniqueJsonSeed(&mut has_duplicate).deserialize(&mut de)?;
+    de.end()?;
+    Ok((value, has_duplicate))
 }
 
 fn rejection(reason: &'static str, message: &str) -> Response {
@@ -304,6 +415,8 @@ fn pattern_source(pattern: &str) -> Option<String> {
                         source.push_str(replacement);
                         chars.next();
                         in_class = false;
+                        ascii_word_class = false;
+                        non_ascii_member = false;
                     }
                     'd' | 'w' | 'b' | 'B' if !in_class => {
                         source.push_str("(?-u:\\");
@@ -339,7 +452,7 @@ fn pattern_source(pattern: &str) -> Option<String> {
                 non_ascii_member = false;
                 source.push(ch);
             }
-            ']' => {
+            ']' if in_class => {
                 in_class = false;
                 source.push(ch);
                 if ascii_word_class {
@@ -350,6 +463,8 @@ fn pattern_source(pattern: &str) -> Option<String> {
                     source.insert_str(class_start, "(?-i:");
                     source.push(')');
                 }
+                ascii_word_class = false;
+                non_ascii_member = false;
             }
             '*' | '+' | '?' | '}' if !in_class => {
                 source.push(ch);
@@ -403,6 +518,10 @@ impl Guard {
         items(&value["parts"]).any(|part| part["thought"] != true && self.text(&part["text"]))
     }
 
+    fn gemini_system_content(&self, value: &Value) -> bool {
+        items(&value["parts"]).any(|part| self.text(&part["text"]))
+    }
+
     fn system_turn(&self, turn: &Value) -> bool {
         self.system && matches!(turn["role"].as_str(), Some("system" | "developer"))
     }
@@ -448,12 +567,11 @@ impl Guard {
         match protocol {
             Protocol::Gemini => {
                 items(&body["contents"]).any(|turn| {
-                    (turn.get("role").is_none() || turn["role"] == "user")
-                        && self.gemini_content(turn)
+                    turn["role"].as_str() != Some("model") && self.gemini_content(turn)
                 }) || self.system
                     && ["systemInstruction", "system_instruction"]
                         .iter()
-                        .any(|key| self.text(&body[key]) || self.gemini_content(&body[key]))
+                        .any(|key| self.text(&body[key]) || self.gemini_system_content(&body[key]))
             }
             Protocol::Responses => {
                 if self.system
@@ -674,10 +792,81 @@ mod tests {
             ),
             (
                 Protocol::Gemini,
-                json!({"contents":[{"role":"model","parts":[{"text":"BAD"}]},{"role":"user","parts":[{"text":"BAD","thought":true}]}],"systemInstruction":{"parts":[{"text":"BAD","thought":true}]}}),
+                json!({"contents":[{"role":"model","parts":[{"text":"BAD"}]},{"role":"user","parts":[{"text":"BAD","thought":true}]}]}),
             ),
         ] {
             assert!(!guard.matches(protocol, &request));
         }
+    }
+
+    #[test]
+    fn gemini_role_and_system_instruction_alignment_regressions() {
+        let guard = compile(json!({"words":["TOPSECRET"]})).unwrap();
+        // D-01: role null, non-"model" strings, and non-string roles map to "user" in gemini.rs.
+        for role in [json!(null), json!("human"), json!("user"), json!(123)] {
+            assert!(
+                guard.matches(
+                    Protocol::Gemini,
+                    &json!({"contents":[{"role":role,"parts":[{"text":"TOPSECRET"}]}]}),
+                ),
+                "role={role}"
+            );
+        }
+        assert!(!guard.matches(
+            Protocol::Gemini,
+            &json!({"contents":[{"role":"model","parts":[{"text":"TOPSECRET"}]}]}),
+        ));
+        // D-02: systemInstruction / system_instruction with thought:true must still be scanned.
+        for key in ["systemInstruction", "system_instruction"] {
+            assert!(
+                guard.matches(
+                    Protocol::Gemini,
+                    &json!({key:{"parts":[{"text":"TOPSECRET","thought":true}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}),
+                ),
+                "key={key}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_closing_bracket_after_word_class_preserves_case_insensitivity_and_grouping() {
+        // D-05: [\w] followed by literal ']' must not re-trigger ascii_word_class wrapping.
+        let guard = compile(json!({"patterns":[r"[\w]secret]"]})).unwrap();
+        assert!(guard.text(&json!("xsecret]")));
+        assert!(guard.text(&json!("xSECRET]")));
+        assert!(!guard.text(&json!("Ksecret]")));
+
+        let grouped = compile(json!({"patterns":[r"(?:foo|[\w])a]"]})).unwrap();
+        assert!(grouped.text(&json!("FOOA]")));
+        assert!(grouped.text(&json!("xA]")));
+        assert!(grouped.text(&json!("xa]")));
+    }
+
+    #[test]
+    fn duplicate_json_key_detection_catches_nested_and_escaped_keys() {
+        // D-06: single-pass parser detects duplicate keys at any nesting level.
+        let (_, dup) = parse_json_checking_duplicates(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"ok"}]}"#,
+        )
+        .unwrap();
+        assert!(!dup);
+
+        let (_, dup) = parse_json_checking_duplicates(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"TOPSECRET"}],"messages":[{"role":"user","content":"clean"}]}"#,
+        )
+        .unwrap();
+        assert!(dup);
+
+        let (_, dup) = parse_json_checking_duplicates(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","role":"assistant","content":"TOPSECRET"}]}"#,
+        )
+        .unwrap();
+        assert!(dup);
+
+        let (_, dup) = parse_json_checking_duplicates(
+            br#"{"messages":[{"role":"user","content":"TOPSECRET"}],"\u006dessages":[{"role":"user","content":"clean"}]}"#,
+        )
+        .unwrap();
+        assert!(dup);
     }
 }

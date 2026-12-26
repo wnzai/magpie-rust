@@ -118,13 +118,17 @@ impl History {
 
 // Inspect only bounded, non-streaming error payloads. Replay consumed chunks
 // unmodified if the response doesn't explicitly indicate exhausted quota.
-pub async fn classify(response: Response) -> (Response, Option<&'static str>) {
-    classify_for_failover(response, false).await
+pub async fn classify(
+    response: Response,
+    idle_timeout: std::time::Duration,
+) -> (Response, Option<&'static str>) {
+    classify_for_failover(response, false, idle_timeout).await
 }
 
 pub async fn classify_for_failover(
     mut response: Response,
     allow_auth_failover: bool,
+    idle_timeout: std::time::Duration,
 ) -> (Response, Option<&'static str>) {
     let reason = match response.status().as_u16() {
         401 if allow_auth_failover => Some("http_401"),
@@ -158,12 +162,17 @@ pub async fn classify_for_failover(
         .version(response.version());
     *rebuilt.headers_mut().unwrap() = response.headers().clone();
     use futures_util::StreamExt;
-    let mut stream = Box::pin(decoding.stream(response));
+    let mut stream = Box::pin(decoding.stream(
+        response,
+        idle_timeout,
+        Some(crate::decompress::MAX_ERROR_DECOMPRESSED_BYTES),
+    ));
     let mut buf = Vec::new();
     let mut complete = false;
     let mut error = None;
+    let probe_timeout = idle_timeout.min(std::time::Duration::from_secs(5));
     while buf.len() <= 65536 {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), stream.next()).await {
+        match tokio::time::timeout(probe_timeout, stream.next()).await {
             Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
             Ok(None) => {
                 complete = true;

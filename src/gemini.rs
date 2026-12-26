@@ -97,6 +97,7 @@ fn extract_system_text(obj: &Map<String, V>) -> Option<String> {
     let parts = sys.get("parts")?.as_array()?;
     let joined: Vec<&str> = parts
         .iter()
+        .filter(|p| p.get("thought").and_then(V::as_bool) != Some(true))
         .filter_map(|p| p.get("text").and_then(V::as_str))
         .filter(|s| !s.is_empty())
         .collect();
@@ -123,13 +124,27 @@ pub fn to_anthropic_request(
     model: &str,
     streaming: bool,
 ) -> Result<Bytes, BridgeReject> {
+    let v: V = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            "invalid_gemini_request",
+            "invalid Gemini generateContent JSON",
+        )
+    })?;
+    to_anthropic_request_from_value(&v, model, streaming)
+}
+
+/// Translates an already-parsed Gemini GenerateContent JSON value into an Anthropic `/v1/messages` body.
+pub fn to_anthropic_request_from_value(
+    v: &V,
+    model: &str,
+    streaming: bool,
+) -> Result<Bytes, BridgeReject> {
     let invalid = || {
         (
             "invalid_gemini_request",
             "invalid Gemini generateContent JSON",
         )
     };
-    let v: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let obj = v.as_object().ok_or_else(invalid)?;
 
     let mut out = Map::new();
@@ -349,13 +364,27 @@ pub fn to_openai_chat_request(
     model: &str,
     streaming: bool,
 ) -> Result<Bytes, BridgeReject> {
+    let v: V = serde_json::from_slice(bytes).map_err(|_| {
+        (
+            "invalid_gemini_request",
+            "invalid Gemini generateContent JSON",
+        )
+    })?;
+    to_openai_chat_request_from_value(&v, model, streaming)
+}
+
+/// Translates an already-parsed Gemini GenerateContent JSON value into an OpenAI `/v1/chat/completions` body.
+pub fn to_openai_chat_request_from_value(
+    v: &V,
+    model: &str,
+    streaming: bool,
+) -> Result<Bytes, BridgeReject> {
     let invalid = || {
         (
             "invalid_gemini_request",
             "invalid Gemini generateContent JSON",
         )
     };
-    let v: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let obj = v.as_object().ok_or_else(invalid)?;
 
     let mut out = Map::new();
@@ -933,5 +962,60 @@ pub fn from_openai_chat_stream(
         yield Ok(usage::Chunk::from(Bytes::from(format!(
             "data: {payload}\n\n"
         ))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_system_text_filters_thought_parts_for_both_targets() {
+        let req = Bytes::from(
+            json!({
+                "systemInstruction": {
+                    "parts": [
+                        {"text": "TOPSECRET", "thought": true},
+                        {"text": "visible system prompt"}
+                    ]
+                },
+                "contents": [
+                    {"role": "user", "parts": [{"text": "hello"}]}
+                ]
+            })
+            .to_string(),
+        );
+        let ant: V =
+            serde_json::from_slice(&to_anthropic_request(&req, "claude-sonnet-4-5", false).unwrap())
+                .unwrap();
+        assert_eq!(ant["system"], json!("visible system prompt"));
+
+        let oa: V =
+            serde_json::from_slice(&to_openai_chat_request(&req, "gpt-4o", false).unwrap())
+                .unwrap();
+        assert_eq!(oa["messages"][0]["role"], json!("system"));
+        assert_eq!(oa["messages"][0]["content"], json!("visible system prompt"));
+
+        let only_thought = Bytes::from(
+            json!({
+                "system_instruction": {
+                    "parts": [{"text": "TOPSECRET", "thought": true}]
+                },
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+            })
+            .to_string(),
+        );
+        let ant2: V = serde_json::from_slice(
+            &to_anthropic_request(&only_thought, "claude-sonnet-4-5", false).unwrap(),
+        )
+        .unwrap();
+        assert!(ant2.get("system").is_none());
+
+        let oa2: V = serde_json::from_slice(
+            &to_openai_chat_request(&only_thought, "gpt-4o", false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(oa2["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(oa2["messages"][0]["role"], json!("user"));
     }
 }

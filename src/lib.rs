@@ -29,9 +29,11 @@ mod usage;
 mod wizard;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     error::Error,
+    fmt,
     net::SocketAddr,
+    ops::Range,
     process::ExitCode,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -49,7 +51,8 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::{Stream, StreamExt, pin_mut};
 use http_body_util::LengthLimitError;
 use reqwest::Url;
-use serde_json::{Value, json};
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 const QUICK_START: &str = "\
@@ -347,6 +350,68 @@ fn upstream_url(input: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+#[derive(Default)]
+struct DuplicateTracker {
+    entries: HashMap<[u8; 32], (Instant, u32)>,
+    order: VecDeque<([u8; 32], Instant)>,
+}
+
+impl DuplicateTracker {
+    const CAPACITY: usize = 4096;
+
+    fn check(
+        &mut self,
+        key: [u8; 32],
+        now: Instant,
+        window: Duration,
+        limit: u32,
+    ) -> Result<(), task::Rejection> {
+        while let Some(&(oldest_key, first_seen)) = self.order.front() {
+            if now.saturating_duration_since(first_seen) < window {
+                break;
+            }
+            self.order.pop_front();
+            if let Some(&(entry_first, _)) = self.entries.get(&oldest_key)
+                && entry_first == first_seen
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        if let Some((_, seen)) = self.entries.get_mut(&key) {
+            if *seen >= limit {
+                return Err((
+                    "duplicate_request",
+                    u64::from(*seen) + 1,
+                    u64::from(limit),
+                    "requests",
+                ));
+            }
+            *seen += 1;
+            return Ok(());
+        }
+        while self.entries.len() >= Self::CAPACITY {
+            let Some((oldest_key, first_seen)) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if let Some(&(entry_first, _)) = self.entries.get(&oldest_key)
+                && entry_first == first_seen
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, (now, 1));
+        self.order.push_back((key, now));
+        Ok(())
+    }
+
+    fn release(&mut self, key: [u8; 32]) {
+        if let Some((_, seen)) = self.entries.get_mut(&key) {
+            *seen = seen.saturating_sub(1);
+        }
+    }
+}
+
 struct Gateway {
     guard: Option<block_patterns::Guard>,
     gate: Option<tokio::sync::watch::Receiver<gate::Gate>>,
@@ -355,7 +420,7 @@ struct Gateway {
     started: Instant,
     client: reqwest::Client,
     tasks: Arc<task::Ledger>,
-    recent: Mutex<HashMap<[u8; 32], (Instant, u32)>>,
+    recent: Mutex<DuplicateTracker>,
     requests: Arc<status::Recent>,
     rate_limits: Arc<observability::RateLimitStore>,
     cooldowns: Arc<observability::CooldownStore>,
@@ -736,7 +801,7 @@ async fn serve(
         started: Instant::now(),
         client,
         tasks: Arc::default(),
-        recent: Mutex::new(HashMap::new()),
+        recent: Mutex::new(DuplicateTracker::default()),
         requests: Arc::new(status::Recent::default()),
         rate_limits: Arc::new(observability::RateLimitStore::default()),
         cooldowns: Arc::new(observability::CooldownStore::default()),
@@ -857,8 +922,10 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         ),
         "invalid_upstream_json" => "the upstream returned a truncated or invalid JSON response body (502 Bad Gateway).".to_owned(),
         "upstream_body_error" => "the upstream connection closed before the full response body arrived (502 Bad Gateway).".to_owned(),
+        "upstream_body_timeout" => "the upstream stalled while sending the response body (502 Bad Gateway).".to_owned(),
         "upstream_decompression_budget_exceeded" => "the gateway response decoding budget is exhausted (502 Bad Gateway).".to_owned(),
         "upstream_json_too_large" => "the upstream JSON response exceeded the maximum inspectable size (502 Bad Gateway).".to_owned(),
+        "plugin_redirect" => "the plugin gateway returned an HTTP redirect, which Magpie-Rust refuses (502 Bad Gateway).".to_owned(),
         "invalid_bridge_json" => "the upstream returned a JSON response that could not be translated for this protocol (502 Bad Gateway).".to_owned(),
         "all_accounts_in_cooldown" => "all accounts in the routing group are cooling down after HTTP 429; retry after Retry-After.".to_owned(),
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
@@ -940,8 +1007,10 @@ fn static_reason(reason: &str) -> &'static str {
         "header_timeout",
         "invalid_upstream_json",
         "upstream_body_error",
+        "upstream_body_timeout",
         "upstream_decompression_budget_exceeded",
         "upstream_json_too_large",
+        "plugin_redirect",
         "invalid_bridge_json",
         "all_accounts_in_cooldown",
         "upstream_request_failed",
@@ -1062,27 +1131,7 @@ impl Gateway {
         let window = Duration::from_millis(self.config.duplicate_window_ms);
         let limit = self.config.max_identical_requests;
         let mut recent = self.recent.lock().expect("duplicate tracker poisoned");
-        recent.retain(|_, (first_seen, _)| now.saturating_duration_since(*first_seen) < window);
-        const CAPACITY: usize = 4096;
-        if recent.len() == CAPACITY && !recent.contains_key(&key) {
-            return Err((
-                "duplicate_tracker_capacity",
-                (CAPACITY + 1) as u64,
-                CAPACITY as u64,
-                "requests",
-            ));
-        }
-        let (_, seen) = recent.entry(key).or_insert((now, 0));
-        if *seen >= limit {
-            return Err((
-                "duplicate_request",
-                u64::from(*seen) + 1,
-                u64::from(limit),
-                "requests",
-            ));
-        }
-        *seen += 1;
-        Ok(())
+        recent.check(key, now, window, limit)
     }
 
     /// Un-counts a request that never reached the upstream, so a client that
@@ -1090,9 +1139,7 @@ impl Gateway {
     fn release_duplicate(&self, key: Option<[u8; 32]>) {
         let Some(key) = key else { return };
         let mut recent = self.recent.lock().expect("duplicate tracker poisoned");
-        if let Some((_, seen)) = recent.get_mut(&key) {
-            *seen = seen.saturating_sub(1);
-        }
+        recent.release(key);
     }
 }
 
@@ -1285,8 +1332,165 @@ fn is_safe_unprocessed_failover(reason: &str) -> bool {
     matches!(reason, "http_429" | "quota_exhausted")
 }
 
-fn rewrite_model(body: &Bytes, new_model: &str, ensure_chat_stream_usage: bool) -> Option<Bytes> {
-    let mut v: Value = serde_json::from_slice(body).ok()?;
+enum RawJsonError {
+    NotObject,
+    Invalid(serde_json::Error),
+}
+
+pub(crate) struct RawObjectIndex {
+    entries: Vec<(String, Range<usize>)>,
+    has_dup: bool,
+    model: Option<String>,
+}
+
+/// Validates a JSON object in a single zero-DOM pass using `&RawValue` slices,
+/// recording top-level field byte ranges and extracting `"model"`.
+fn inspect_json_object(bytes: &[u8]) -> Result<RawObjectIndex, RawJsonError> {
+    struct IndexVisitor {
+        base_ptr: usize,
+        total_len: usize,
+    }
+
+    impl<'de> Visitor<'de> for IndexVisitor {
+        type Value = RawObjectIndex;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut entries: Vec<(String, Range<usize>)> = Vec::with_capacity(8);
+            let mut has_dup = false;
+            let mut model = None;
+            while let Some((key, raw)) = map.next_entry::<String, &'de RawValue>()? {
+                let slice = raw.get().as_bytes();
+                let start = (slice.as_ptr() as usize).saturating_sub(self.base_ptr);
+                let end = start.saturating_add(slice.len());
+                if end > self.total_len {
+                    has_dup = true;
+                }
+                if !has_dup && entries.iter().any(|(prev, _)| prev == &key) {
+                    has_dup = true;
+                }
+                if key == "model" {
+                    model = serde_json::from_str::<Option<String>>(raw.get())
+                        .ok()
+                        .flatten();
+                }
+                entries.push((key, start..end));
+            }
+            Ok(RawObjectIndex {
+                entries,
+                has_dup,
+                model,
+            })
+        }
+    }
+
+    let first = bytes
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    if first != Some(b'{') {
+        return match serde_json::from_slice::<&RawValue>(bytes) {
+            Ok(_) => Err(RawJsonError::NotObject),
+            Err(err) => Err(RawJsonError::Invalid(err)),
+        };
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let idx = de
+        .deserialize_map(IndexVisitor {
+            base_ptr: bytes.as_ptr() as usize,
+            total_len: bytes.len(),
+        })
+        .map_err(RawJsonError::Invalid)?;
+    de.end().map_err(RawJsonError::Invalid)?;
+    Ok(idx)
+}
+
+/// Rewrites `"model"` and/or injects `"stream_options": {"include_usage": true}`
+/// directly from pre-indexed top-level byte ranges without re-parsing or building a DOM.
+fn rewrite_model_from_index(
+    body: &Bytes,
+    idx: &RawObjectIndex,
+    new_model: &str,
+    ensure_chat_stream_usage: bool,
+) -> Option<Bytes> {
+    if idx.has_dup {
+        return None;
+    }
+    let want_model_override = new_model != "*" && new_model != "passthrough";
+    let mut has_model = false;
+    let mut model_matches = false;
+    let mut stream_true = false;
+    let mut has_non_null_stream_options = false;
+    for (k, range) in &idx.entries {
+        let raw = body.get(range.clone())?;
+        if k == "model" {
+            has_model = true;
+            if want_model_override && idx.model.as_deref() == Some(new_model) {
+                model_matches = true;
+            }
+        } else if k == "stream" {
+            stream_true = raw == b"true";
+        } else if k == "stream_options" {
+            has_non_null_stream_options = raw != b"null";
+        }
+    }
+    let need_model_write = want_model_override && !model_matches;
+    let need_stream_opts_write =
+        ensure_chat_stream_usage && stream_true && !has_non_null_stream_options;
+
+    if !need_model_write && !need_stream_opts_write {
+        return Some(body.clone());
+    }
+
+    let mut out = Vec::with_capacity(body.len() + new_model.len() + 64);
+    out.push(b'{');
+    let mut first = true;
+    let mut wrote_stream_options = false;
+    for (k, range) in &idx.entries {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        serde_json::to_writer(&mut out, k).ok()?;
+        out.push(b':');
+        if need_model_write && k == "model" {
+            serde_json::to_writer(&mut out, new_model).ok()?;
+        } else if need_stream_opts_write && k == "stream_options" {
+            out.extend_from_slice(br#"{"include_usage":true}"#);
+            wrote_stream_options = true;
+        } else {
+            out.extend_from_slice(body.get(range.clone())?);
+        }
+    }
+    if need_model_write && !has_model {
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.extend_from_slice(br#""model":"#);
+        serde_json::to_writer(&mut out, new_model).ok()?;
+    }
+    if need_stream_opts_write && !wrote_stream_options {
+        if !first {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""stream_options":{"include_usage":true}"#);
+    }
+    out.push(b'}');
+    Some(Bytes::from(out))
+}
+
+fn rewrite_model_value(
+    v: &mut Value,
+    new_model: &str,
+    ensure_chat_stream_usage: bool,
+) -> Option<()> {
     let obj = v.as_object_mut()?;
     if new_model != "*" && new_model != "passthrough" {
         obj.insert("model".into(), json!(new_model));
@@ -1297,7 +1501,94 @@ fn rewrite_model(body: &Bytes, new_model: &str, ensure_chat_stream_usage: bool) 
     {
         obj.insert("stream_options".into(), json!({"include_usage": true}));
     }
-    Some(v.to_string().into())
+    Some(())
+}
+
+pub(crate) fn rewrite_model_from(
+    body: &Bytes,
+    parsed_json: Option<&mut Value>,
+    raw_idx: Option<&RawObjectIndex>,
+    new_model: &str,
+    ensure_chat_stream_usage: bool,
+) -> Option<Bytes> {
+    if let Some(idx) = raw_idx
+        && let Some(spliced) =
+            rewrite_model_from_index(body, idx, new_model, ensure_chat_stream_usage)
+    {
+        return Some(spliced);
+    }
+    if let Some(val) = parsed_json {
+        let obj = val.as_object_mut()?;
+        let want_model_override = new_model != "*" && new_model != "passthrough";
+        let need_model_write = want_model_override
+            && obj.get("model").and_then(Value::as_str) != Some(new_model);
+        let need_stream_opts_write = ensure_chat_stream_usage
+            && obj.get("stream").and_then(Value::as_bool) == Some(true)
+            && obj.get("stream_options").is_none_or(Value::is_null);
+        if !need_model_write && !need_stream_opts_write {
+            return Some(body.clone());
+        }
+        // Temporarily mutate only top-level `model` / `stream_options` in-place, serialize
+        // directly without cloning the whole JSON tree, then restore them for any sibling target.
+        let prev_model = if need_model_write {
+            Some(obj.insert("model".into(), json!(new_model)))
+        } else {
+            None
+        };
+        let prev_stream_opts = if need_stream_opts_write {
+            Some(obj.insert("stream_options".into(), json!({"include_usage": true})))
+        } else {
+            None
+        };
+        let mut buf = Vec::with_capacity(body.len() + new_model.len() + 64);
+        let serialized = serde_json::to_writer(&mut buf, obj)
+            .ok()
+            .map(|()| Bytes::from(buf));
+        if let Some(prev) = prev_model {
+            match prev {
+                Some(old) => {
+                    obj.insert("model".into(), old);
+                }
+                None => {
+                    obj.remove("model");
+                }
+            }
+        }
+        if let Some(prev) = prev_stream_opts {
+            match prev {
+                Some(old) => {
+                    obj.insert("stream_options".into(), old);
+                }
+                None => {
+                    obj.remove("stream_options");
+                }
+            }
+        }
+        return serialized;
+    }
+    if let Ok(idx) = inspect_json_object(body)
+        && let Some(spliced) =
+            rewrite_model_from_index(body, &idx, new_model, ensure_chat_stream_usage)
+    {
+        return Some(spliced);
+    }
+    let mut v: Value = serde_json::from_slice(body).ok()?;
+    rewrite_model_value(&mut v, new_model, ensure_chat_stream_usage)?;
+    serde_json::to_vec(&v).ok().map(Bytes::from)
+}
+
+fn prepare_value_with_model(
+    body: &Bytes,
+    parsed_json: Option<&Value>,
+    new_model: &str,
+    ensure_chat_stream_usage: bool,
+) -> Option<Value> {
+    let mut v = match parsed_json {
+        Some(existing) => existing.clone(),
+        None => serde_json::from_slice(body).ok()?,
+    };
+    rewrite_model_value(&mut v, new_model, ensure_chat_stream_usage)?;
+    Some(v)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1305,6 +1596,8 @@ fn prepare_candidates_for_target(
     route: &str,
     path: &str,
     original_body: &Bytes,
+    parsed_json: Option<&mut Value>,
+    raw_idx: Option<&RawObjectIndex>,
     client_headers: &HeaderMap,
     idem: Option<&HeaderValue>,
     cand: &registry::Candidate,
@@ -1323,6 +1616,8 @@ fn prepare_candidates_for_target(
             route,
             path,
             original_body,
+            parsed_json,
+            raw_idx,
             client_headers,
             idem,
             cand,
@@ -1339,6 +1634,8 @@ fn prepare_candidates_for_target(
             route,
             path,
             original_body,
+            parsed_json,
+            raw_idx,
             client_headers,
             idem,
             cand,
@@ -1349,23 +1646,114 @@ fn prepare_candidates_for_target(
         )?;
         return Ok(vec![single]);
     }
+    // Prepare body once and reuse via O(1) Bytes::clone across every API key slot.
     let total = keys.len();
+    let mut keys_iter = keys.into_iter().enumerate();
+    let (first_idx, first_key) = keys_iter.next().expect("keys.len() > 1");
+    let first = prepare_candidate_with_key(
+        route,
+        path,
+        original_body,
+        parsed_json,
+        raw_idx,
+        client_headers,
+        idem,
+        cand,
+        sessions,
+        Some(first_key),
+        Some((first_idx + 1, total)),
+        None,
+    )?;
     let mut out = Vec::with_capacity(total);
-    for (idx, key) in keys.into_iter().enumerate() {
-        out.push(prepare_candidate_with_key(
+    let shared_body = first.body.clone();
+    let shared_path = first.path.clone();
+    let shared_mode = first.mode;
+    let shared_streaming = first.streaming;
+    let shared_include_usage = first.include_usage;
+    let shared_codex_collect = first.codex_collect_sse;
+    let shared_target = first.target.clone();
+    out.push(first);
+    for (idx, key) in keys_iter {
+        let headers = build_api_key_headers(
             route,
-            path,
-            original_body,
+            cand,
             client_headers,
             idem,
-            cand,
-            sessions,
-            Some(key),
-            Some((idx + 1, total)),
-            None,
-        )?);
+            &key,
+        )?;
+        out.push(PreparedCandidate {
+            provider_name: cand.provider.name.clone(),
+            group_name: cand.group.clone(),
+            model: cand.model.clone(),
+            key_slot: Some((idx + 1, total)),
+            oauth_cfg: None,
+            codex_collect_sse: shared_codex_collect,
+            target: shared_target.clone(),
+            path: shared_path.clone(),
+            mode: shared_mode,
+            body: shared_body.clone(),
+            headers,
+            streaming: shared_streaming,
+            include_usage: shared_include_usage,
+        });
     }
     Ok(out)
+}
+
+fn build_api_key_headers(
+    route: &str,
+    cand: &registry::Candidate,
+    client_headers: &HeaderMap,
+    idem: Option<&HeaderValue>,
+    key: &str,
+) -> Result<HeaderMap, PrepError> {
+    if gemini::parse_route(route).is_some() {
+        return match cand.provider.protocol {
+            registry::Protocol::Anthropic => {
+                anthropic_bridge_headers(key, idem).ok_or(PrepError::Translate)
+            }
+            registry::Protocol::Openai | registry::Protocol::OpenaiResponses => {
+                openai_bridge_headers(key, idem).ok_or(PrepError::Translate)
+            }
+        };
+    }
+    match (route, cand.provider.protocol) {
+        ("/v1/messages", registry::Protocol::Anthropic) => {
+            let mut h = client_headers.clone();
+            if cand.provider.auth != registry::AuthMode::Passthrough {
+                h.remove(header::COOKIE);
+            }
+            let val: HeaderValue = key.parse().map_err(|_| PrepError::Translate)?;
+            h.insert("x-api-key", val);
+            h.remove(header::AUTHORIZATION);
+            if !h.contains_key("anthropic-version") {
+                h.insert("anthropic-version", "2023-06-01".parse().unwrap());
+            }
+            Ok(h)
+        }
+        (
+            "/v1/chat/completions" | "/v1/responses",
+            registry::Protocol::Openai | registry::Protocol::OpenaiResponses,
+        ) => {
+            let mut h = client_headers.clone();
+            if cand.provider.auth != registry::AuthMode::Passthrough {
+                h.remove(header::COOKIE);
+            }
+            let val: HeaderValue = format!("Bearer {key}")
+                .parse()
+                .map_err(|_| PrepError::Translate)?;
+            h.insert(header::AUTHORIZATION, val);
+            h.remove("x-api-key");
+            Ok(h)
+        }
+        ("/v1/messages", registry::Protocol::Openai | registry::Protocol::OpenaiResponses) => {
+            openai_bridge_headers(key, idem).ok_or(PrepError::Translate)
+        }
+        ("/v1/chat/completions" | "/v1/responses", registry::Protocol::Anthropic) => {
+            anthropic_bridge_headers(key, idem).ok_or(PrepError::Translate)
+        }
+        _ => Err(PrepError::Translate),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1373,6 +1761,8 @@ fn prepare_candidate_with_key(
     route: &str,
     path: &str,
     original_body: &Bytes,
+    parsed_json: Option<&mut Value>,
+    raw_idx: Option<&RawObjectIndex>,
     client_headers: &HeaderMap,
     idem: Option<&HeaderValue>,
     cand: &registry::Candidate,
@@ -1397,9 +1787,19 @@ fn prepare_candidate_with_key(
                     let key = provider_key.ok_or(PrepError::Auth("missing_provider_credential"))?;
                     anthropic_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
                 };
-                let translated =
-                    gemini::to_anthropic_request(original_body, &cand.model, gemini_streaming)
-                        .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+                let translated = match parsed_json.as_deref() {
+                    Some(v) => gemini::to_anthropic_request_from_value(
+                        v,
+                        &cand.model,
+                        gemini_streaming,
+                    ),
+                    None => gemini::to_anthropic_request(
+                        original_body,
+                        &cand.model,
+                        gemini_streaming,
+                    ),
+                }
+                .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
                 Ok(PreparedCandidate {
                     provider_name: cand.provider.name.clone(),
                     group_name: cand.group.clone(),
@@ -1435,9 +1835,19 @@ fn prepare_candidate_with_key(
                 } else {
                     return Err(PrepError::Auth("missing_provider_credential"));
                 };
-                let translated =
-                    gemini::to_openai_chat_request(original_body, &cand.model, gemini_streaming)
-                        .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+                let translated = match parsed_json.as_deref() {
+                    Some(v) => gemini::to_openai_chat_request_from_value(
+                        v,
+                        &cand.model,
+                        gemini_streaming,
+                    ),
+                    None => gemini::to_openai_chat_request(
+                        original_body,
+                        &cand.model,
+                        gemini_streaming,
+                    ),
+                }
+                .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
                 Ok(PreparedCandidate {
                     provider_name: cand.provider.name.clone(),
                     group_name: cand.group.clone(),
@@ -1461,11 +1871,17 @@ fn prepare_candidate_with_key(
             cand.provider.protocol,
             registry::Protocol::Openai | registry::Protocol::OpenaiResponses
         );
-    let rewritten = rewrite_model(original_body, &cand.model, ensure_chat_stream_usage)
-        .ok_or(PrepError::Translate)?;
 
     match (route, cand.provider.protocol) {
         ("/v1/messages", registry::Protocol::Anthropic) => {
+            let rewritten = rewrite_model_from(
+                original_body,
+                parsed_json,
+                raw_idx,
+                &cand.model,
+                ensure_chat_stream_usage,
+            )
+            .ok_or(PrepError::Translate)?;
             let mut h = client_headers.clone();
             if cand.provider.auth != registry::AuthMode::Passthrough {
                 h.remove(header::COOKIE);
@@ -1506,6 +1922,14 @@ fn prepare_candidate_with_key(
                     "Codex OAuth subscription endpoints support /v1/responses and /v1/messages",
                 ));
             }
+            let rewritten = rewrite_model_from(
+                original_body,
+                parsed_json,
+                raw_idx,
+                &cand.model,
+                ensure_chat_stream_usage,
+            )
+            .ok_or(PrepError::Translate)?;
             let mut h = client_headers.clone();
             if cand.provider.auth != registry::AuthMode::Passthrough {
                 h.remove(header::COOKIE);
@@ -1536,6 +1960,14 @@ fn prepare_candidate_with_key(
             })
         }
         ("/v1/responses", registry::Protocol::Openai | registry::Protocol::OpenaiResponses) => {
+            let rewritten = rewrite_model_from(
+                original_body,
+                parsed_json,
+                raw_idx,
+                &cand.model,
+                ensure_chat_stream_usage,
+            )
+            .ok_or(PrepError::Translate)?;
             if is_codex_oauth {
                 let (adapted, client_streaming) =
                     oauth::adapt_codex_responses_body(&rewritten).ok_or(PrepError::Translate)?;
@@ -1599,8 +2031,15 @@ fn prepare_candidate_with_key(
             } else {
                 return Err(PrepError::Auth("missing_provider_credential"));
             };
+            let val = prepare_value_with_model(
+                original_body,
+                parsed_json.as_deref(),
+                &cand.model,
+                ensure_chat_stream_usage,
+            )
+            .ok_or(PrepError::Translate)?;
             let (translated, streaming) =
-                bridge::request(&rewritten).map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+                bridge::request_from_value(val).map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             Ok(PreparedCandidate {
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
@@ -1622,8 +2061,16 @@ fn prepare_candidate_with_key(
                 return Err(PrepError::Auth("passthrough_cross_protocol_blocked"));
             }
             // Cross-protocol: never forward Anthropic x-api-key to an OpenAI Responses provider.
-            let (translated, client_streaming) = bridge::messages_to_responses_request(&rewritten)
-                .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+            let val = prepare_value_with_model(
+                original_body,
+                parsed_json.as_deref(),
+                &cand.model,
+                ensure_chat_stream_usage,
+            )
+            .ok_or(PrepError::Translate)?;
+            let (translated, client_streaming) =
+                bridge::messages_to_responses_request_from_value(&val)
+                    .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             if is_codex_oauth {
                 let (adapted, _) =
                     oauth::adapt_codex_responses_body(&translated).ok_or(PrepError::Translate)?;
@@ -1680,8 +2127,16 @@ fn prepare_candidate_with_key(
                 let key = provider_key.ok_or(PrepError::Auth("missing_provider_credential"))?;
                 anthropic_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
             };
+            let val = prepare_value_with_model(
+                original_body,
+                parsed_json.as_deref(),
+                &cand.model,
+                ensure_chat_stream_usage,
+            )
+            .ok_or(PrepError::Translate)?;
             let (translated, streaming, include_usage) =
-                bridge::chat_request(&rewritten).map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+                bridge::chat_request_from_value(&val)
+                    .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             Ok(PreparedCandidate {
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
@@ -1709,8 +2164,15 @@ fn prepare_candidate_with_key(
                 let key = provider_key.ok_or(PrepError::Auth("missing_provider_credential"))?;
                 anthropic_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
             };
+            let val = prepare_value_with_model(
+                original_body,
+                parsed_json.as_deref(),
+                &cand.model,
+                ensure_chat_stream_usage,
+            )
+            .ok_or(PrepError::Translate)?;
             let (translated, streaming) =
-                bridge::responses_request_with_sessions(&rewritten, Some(sessions))
+                bridge::responses_request_with_sessions_from_value(&val, Some(sessions))
                     .map_err(|(r, d)| PrepError::ResponsesReject(r, d))?;
             Ok(PreparedCandidate {
                 provider_name: cand.provider.name.clone(),
@@ -2056,10 +2518,24 @@ async fn read_validated_json_body(
     response: reqwest::Response,
     decoding: decompress::Decoding,
     max_bytes: usize,
+    idle_timeout: Duration,
 ) -> Result<(Bytes, Value), &'static str> {
-    let bytes = decoding.read(response, max_bytes).await?;
+    let bytes = decoding.read(response, max_bytes, idle_timeout).await?;
     let parsed = serde_json::from_slice(&bytes).map_err(|_| "invalid_upstream_json")?;
     Ok((bytes, parsed))
+}
+
+fn observability_provider_key(
+    provider_name: &str,
+    model: &str,
+    target: &Url,
+    is_plugin_route: bool,
+) -> String {
+    if is_plugin_route {
+        format!("plugin/{model}@{}", target.origin().ascii_serialization())
+    } else {
+        provider_name.to_owned()
+    }
 }
 
 enum UpstreamOutcome {
@@ -2377,11 +2853,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
     };
     let estimate = body.len() as u64;
-    let parsed_json_body: Option<Value> = if parts.method == Method::POST
+    let privacy_on = state.privacy_enabled(&reg_snap);
+    let mut parsed_json_body: Option<Value> = None;
+    let mut raw_json_index: Option<RawObjectIndex> = None;
+    let mut has_duplicate_keys = false;
+    if parts.method == Method::POST
         && matches!(
             route,
             "/v1/messages" | "/v1/chat/completions" | "/v1/responses"
-        ) {
+        )
+    {
         if body.iter().all(u8::is_ascii_whitespace) {
             let reason = "invalid_request_json";
             log(route, REJECTED, estimate, 0, Some(reason));
@@ -2391,37 +2872,85 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 estimate,
             );
         }
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(val) if val.is_object() => Some(val),
-            Ok(_) => {
-                let reason = "invalid_request_json";
-                log(route, REJECTED, estimate, 0, Some(reason));
-                return invalid_json_failure(
-                    reason,
-                    format!("request body for POST {route} must be a JSON object."),
-                    estimate,
-                );
+        if state.guard.is_some() {
+            match block_patterns::parse_json_checking_duplicates(&body) {
+                Ok((val, dup)) if val.is_object() => {
+                    parsed_json_body = Some(val);
+                    has_duplicate_keys = dup;
+                }
+                Ok(_) => {
+                    let reason = "invalid_request_json";
+                    log(route, REJECTED, estimate, 0, Some(reason));
+                    return invalid_json_failure(
+                        reason,
+                        format!("request body for POST {route} must be a JSON object."),
+                        estimate,
+                    );
+                }
+                Err(err) => {
+                    let reason = "invalid_request_json";
+                    log(route, REJECTED, estimate, 0, Some(reason));
+                    return invalid_json_failure(
+                        reason,
+                        format!("invalid JSON request body for POST {route}: {err}."),
+                        estimate,
+                    );
+                }
             }
-            Err(err) => {
-                let reason = "invalid_request_json";
-                log(route, REJECTED, estimate, 0, Some(reason));
-                return invalid_json_failure(
-                    reason,
-                    format!("invalid JSON request body for POST {route}: {err}."),
-                    estimate,
-                );
+        } else if privacy_on || route == "/v1/responses" {
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(val) if val.is_object() => parsed_json_body = Some(val),
+                Ok(_) => {
+                    let reason = "invalid_request_json";
+                    log(route, REJECTED, estimate, 0, Some(reason));
+                    return invalid_json_failure(
+                        reason,
+                        format!("request body for POST {route} must be a JSON object."),
+                        estimate,
+                    );
+                }
+                Err(err) => {
+                    let reason = "invalid_request_json";
+                    log(route, REJECTED, estimate, 0, Some(reason));
+                    return invalid_json_failure(
+                        reason,
+                        format!("invalid JSON request body for POST {route}: {err}."),
+                        estimate,
+                    );
+                }
+            }
+        } else {
+            match inspect_json_object(&body) {
+                Ok(idx) => raw_json_index = Some(idx),
+                Err(RawJsonError::NotObject) => {
+                    let reason = "invalid_request_json";
+                    log(route, REJECTED, estimate, 0, Some(reason));
+                    return invalid_json_failure(
+                        reason,
+                        format!("request body for POST {route} must be a JSON object."),
+                        estimate,
+                    );
+                }
+                Err(RawJsonError::Invalid(err)) => {
+                    let reason = "invalid_request_json";
+                    log(route, REJECTED, estimate, 0, Some(reason));
+                    return invalid_json_failure(
+                        reason,
+                        format!("invalid JSON request body for POST {route}: {err}."),
+                        estimate,
+                    );
+                }
             }
         }
-    } else {
-        None
-    };
+    }
     if let Some(guard) = &state.guard
         && parts.method == Method::POST
         && let Some(rejection) = guard.reject(
             route,
             &parts.headers,
             &body,
-            parsed_json_body.as_ref(),
+            &mut parsed_json_body,
+            has_duplicate_keys,
             &state.sessions,
         )
     {
@@ -2486,26 +3015,43 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     };
 
     let gemini_route = gemini::parse_route(route);
-    let request_model = gemini_route.as_ref().map(|(m, _)| m.clone()).or_else(|| {
-        if let Some(v) = &parsed_json_body {
-            v["model"].as_str().map(str::to_owned)
-        } else {
-            serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|v| v["model"].as_str().map(str::to_owned))
-        }
-    });
+    let request_model = gemini_route
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .or_else(|| raw_json_index.as_ref().and_then(|idx| idx.model.clone()))
+        .or_else(|| {
+            if let Some(v) = &parsed_json_body {
+                v["model"].as_str().map(str::to_owned)
+            } else {
+                inspect_json_object(&body).ok().and_then(|idx| idx.model)
+            }
+        });
     let pending_responses_turn = if parts.method == Method::POST
         && matches!(route, "/v1/responses" | "/bridge/v1/responses")
     {
-        sessions::capture_request_turn(&body)
+        if let Some(v) = &parsed_json_body {
+            sessions::capture_request_turn_from_value(v)
+        } else {
+            sessions::capture_request_turn(&body)
+        }
     } else {
         None
     };
 
-    let privacy_on = state.privacy_enabled(&reg_snap);
     let (body, redacted_count) = if privacy_on && parts.method == Method::POST {
-        state.privacy.redact_request_json(&body)
+        if let Some(val) = parsed_json_body.as_mut() {
+            let count = state.privacy.redact_request_value(val);
+            if count > 0 {
+                match serde_json::to_vec(val) {
+                    Ok(bytes) => (Bytes::from(bytes), count),
+                    Err(_) => (body, 0),
+                }
+            } else {
+                (body, 0)
+            }
+        } else {
+            state.privacy.redact_request_json(&body)
+        }
     } else {
         (body, 0)
     };
@@ -2523,6 +3069,28 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Match on path only so query parameters such as Claude Code's `?beta=true` are preserved.
     let mut pool_dispatch: Option<(Vec<PreparedCandidate>, bool, Vec<String>)> = None;
     if let Some(model) = plugin::selection(&reg_snap, request_model.as_deref()) {
+        let plugin_spec = format!("plugin/{model}");
+        if let Some(caller) = &authenticated_caller
+            && !caller.allows_model(Some(&plugin_spec), None)
+        {
+            log(
+                route,
+                StatusCode::FORBIDDEN,
+                estimate,
+                0,
+                Some("caller_model_forbidden"),
+            );
+            return caller_auth_error(
+                StatusCode::FORBIDDEN,
+                "caller_model_forbidden",
+                format!(
+                    "caller '{}' is not permitted to use this model (allowed: {}). Update with `magpie-rust key add {} --models ...`.",
+                    caller.name,
+                    caller.models.join(", "),
+                    caller.name
+                ),
+            );
+        }
         let candidate = plugin::prepare(
             &state,
             &reg_snap,
@@ -2530,6 +3098,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             &parts.method,
             route,
             &body,
+            parsed_json_body.as_mut(),
+            raw_json_index.as_ref(),
             authenticated_caller.as_ref(),
         );
         let Some(candidate) = candidate else {
@@ -2641,6 +3211,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             route,
                             path,
                             &body,
+                            parsed_json_body.as_mut(),
+                            raw_json_index.as_ref(),
                             &headers,
                             idem.as_ref(),
                             cand,
@@ -2734,9 +3306,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         mut ledger_ctx,
         routed_meta,
     ) = if let Some((mut prepared, is_group, mut skipped_targets)) = pool_dispatch {
+        // Release request JSON DOM, raw index, and raw body buffer before awaiting upstream I/O
+        // so large concurrent request bodies do not stay resident across network waits.
+        drop(parsed_json_body);
+        drop(raw_json_index);
+        drop(body);
         let original_cooldown_keys: Vec<String> = prepared
             .iter()
-            .map(|c| observability::cooldown_key(&c.provider_name, c.key_slot))
+            .map(|c| {
+                let is_plugin = c.provider_name == "plugin" && !reg_snap.plugin_routes.is_empty();
+                let obs_provider =
+                    observability_provider_key(&c.provider_name, &c.model, &c.target, is_plugin);
+                observability::cooldown_key(&obs_provider, c.key_slot)
+            })
             .collect();
         if is_group || prepared.len() > 1 {
             let mut ready = Vec::with_capacity(prepared.len());
@@ -3029,21 +3611,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             };
             match sent {
                 Ok(mut response) => {
-                    if cand_provider_name == "plugin" && !reg_snap.plugin_routes.is_empty() {
+                    let is_plugin_route =
+                        cand_provider_name == "plugin" && !reg_snap.plugin_routes.is_empty();
+                    if is_plugin_route {
                         if response.status().is_redirection() {
-                            log(
+                            return record_upstream_body_failure(
+                                &state,
+                                &parts.method,
                                 route,
-                                StatusCode::BAD_GATEWAY,
                                 estimate,
                                 attempts,
-                                Some("plugin_redirect"),
-                            );
-                            return failure(
-                                StatusCode::BAD_GATEWAY,
+                                req_started,
+                                task_id_str,
+                                ticket,
+                                cand_ctx,
+                                cand_mode,
                                 "plugin_redirect",
-                                0,
-                                0,
-                                "routes",
+                                did_failover,
+                                redacted_count,
+                                did_oauth_refresh,
+                                &failover_diag_headers,
                             );
                         }
                         plugin::filter_response(response.headers_mut());
@@ -3130,14 +3717,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
 
                     // Passively capture upstream rate-limit and subscription window headers
                     // on every response (including 429s before failover).
+                    let obs_provider = observability_provider_key(
+                        &cand_provider_name,
+                        &cand_model,
+                        &cand_target,
+                        is_plugin_route,
+                    );
                     state
                         .rate_limits
-                        .observe_headers(&cand_provider_name, response.headers());
+                        .observe_headers(&obs_provider, response.headers());
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                        let ck = observability::cooldown_key(&cand_provider_name, cand_key_slot);
+                        let ck = observability::cooldown_key(&obs_provider, cand_key_slot);
                         if let Some(cd) = state.cooldowns.record_429(
                             &ck,
-                            &cand_provider_name,
+                            &obs_provider,
                             cand_ctx.account.as_deref(),
                             cand_group_name.as_deref(),
                             response.headers(),
@@ -3167,6 +3760,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             routes::classify_for_failover(
                                 response,
                                 next_is_same_provider_key || oauth_group_auth_failover,
+                                Duration::from_secs(timeout_secs),
                             )
                             .await
                         } else {
@@ -3363,7 +3957,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         } else {
                             MAX_JSON_BODY_BYTES
                         };
-                        match read_validated_json_body(response, decoding, max_bytes).await {
+                        match read_validated_json_body(
+                            response,
+                            decoding,
+                            max_bytes,
+                            Duration::from_secs(timeout_secs),
+                        )
+                        .await
+                        {
                             Ok((raw_bytes, parsed_val)) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = cand_mode {
@@ -3664,7 +4265,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 if parts.method != Method::POST || parts.uri.query().is_some() {
                     return bridge::error(REJECTED);
                 }
-                let Ok((converted, streaming)) = bridge::request(&body) else {
+                let Ok((converted, streaming)) = (match parsed_json_body.take() {
+                    Some(v) => bridge::request_from_value(v),
+                    None => bridge::request(&body),
+                }) else {
                     return bridge::error(REJECTED);
                 };
                 let bridge_headers = if let Some(key) = configured_key(&state.config.openai_api_key)
@@ -3709,7 +4313,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 if parts.method != Method::POST || parts.uri.query().is_some() {
                     return bridge::chat_error(REJECTED);
                 }
-                let Ok((converted, streaming, include_usage)) = bridge::chat_request(&body) else {
+                let Ok((converted, streaming, include_usage)) = (match parsed_json_body.as_ref() {
+                    Some(v) => bridge::chat_request_from_value(v),
+                    None => bridge::chat_request(&body),
+                }) else {
                     return bridge::chat_error(REJECTED);
                 };
                 let bridge_headers =
@@ -3757,14 +4364,30 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         "only POST /bridge/v1/responses without query parameters is supported",
                     );
                 }
-                let (converted, streaming) =
-                    match bridge::responses_request_with_sessions(&body, Some(&state.sessions)) {
-                        Ok(parsed) => parsed,
-                        Err((reason, detail)) => {
-                            log(route, REJECTED, estimate, 0, Some(reason));
-                            return bridge::responses_reject(reason, detail);
+                let (converted, streaming) = match parsed_json_body.as_ref() {
+                    Some(v) => {
+                        match bridge::responses_request_with_sessions_from_value(
+                            v,
+                            Some(&state.sessions),
+                        ) {
+                            Ok(parsed) => parsed,
+                            Err((reason, detail)) => {
+                                log(route, REJECTED, estimate, 0, Some(reason));
+                                return bridge::responses_reject(reason, detail);
+                            }
                         }
-                    };
+                    }
+                    None => {
+                        match bridge::responses_request_with_sessions(&body, Some(&state.sessions))
+                        {
+                            Ok(parsed) => parsed,
+                            Err((reason, detail)) => {
+                                log(route, REJECTED, estimate, 0, Some(reason));
+                                return bridge::responses_reject(reason, detail);
+                            }
+                        }
+                    }
+                };
                 let bridge_headers =
                     if let Some(key) = configured_key(&state.config.anthropic_api_key) {
                         let Some(h) = anthropic_bridge_headers(key, idem.as_ref()) else {
@@ -3826,7 +4449,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             let key = configured_key(&state.config.anthropic_api_key)?;
                             let ant_headers = anthropic_bridge_headers(key, idem.as_ref())?;
                             let (translated, streaming, include_usage) =
-                                bridge::chat_request(&req_body).ok()?;
+                                match parsed_json_body.as_ref() {
+                                    Some(v) => bridge::chat_request_from_value(v).ok()?,
+                                    None => bridge::chat_request(&req_body).ok()?,
+                                };
                             Some(CrossPlan {
                                 target: url,
                                 path: "/v1/messages",
@@ -3846,7 +4472,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         .and_then(|url| {
                             let key = configured_key(&state.config.openai_api_key)?;
                             let oa_headers = openai_bridge_headers(key, idem.as_ref())?;
-                            let (translated, streaming) = bridge::request(&req_body).ok()?;
+                            let (translated, streaming) = match parsed_json_body.clone() {
+                                Some(v) => bridge::request_from_value(v).ok()?,
+                                None => bridge::request(&req_body).ok()?,
+                            };
                             Some(CrossPlan {
                                 target: url,
                                 path: "/v1/chat/completions",
@@ -3866,11 +4495,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         .and_then(|url| {
                             let key = configured_key(&state.config.anthropic_api_key)?;
                             let ant_headers = anthropic_bridge_headers(key, idem.as_ref())?;
-                            let (translated, streaming) = bridge::responses_request_with_sessions(
-                                &req_body,
-                                Some(&state.sessions),
-                            )
-                            .ok()?;
+                            let (translated, streaming) = match parsed_json_body.as_ref() {
+                                Some(v) => bridge::responses_request_with_sessions_from_value(
+                                    v,
+                                    Some(&state.sessions),
+                                )
+                                .ok()?,
+                                None => bridge::responses_request_with_sessions(
+                                    &req_body,
+                                    Some(&state.sessions),
+                                )
+                                .ok()?,
+                            };
                             Some(CrossPlan {
                                 target: url,
                                 path: "/v1/messages",
@@ -3886,6 +4522,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             } else {
                 None
             };
+        // Free parsed JSON DOM and raw index before entering upstream I/O loop.
+        drop(parsed_json_body);
+        drop(raw_json_index);
         let mut index = 0;
         let mut used_cross = false;
         let mut local_attempts = 0;
@@ -3983,7 +4622,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     );
                     let status_code = response.status().as_u16();
                     let (response, reason) = if replay && next.is_some() {
-                        routes::classify(response).await
+                        routes::classify(response, Duration::from_secs(timeout_secs)).await
                     } else {
                         (response, None)
                     };
@@ -4121,7 +4760,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ),
                             ttfb_ms: None,
                         };
-                        match read_validated_json_body(response, decoding, max_bytes).await {
+                        match read_validated_json_body(
+                            response,
+                            decoding,
+                            max_bytes,
+                            Duration::from_secs(timeout_secs),
+                        )
+                        .await
+                        {
                             Ok((raw_bytes, parsed_val)) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = active_mode {
@@ -4496,15 +5142,15 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             let no_body = parts.method == Method::HEAD
                 || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
+            let idle_timeout = Duration::from_secs(state.config.upstream_timeout_secs);
             if codex_sse_to_json && !no_body {
-                let collected =
-                    decoding
-                        .read(upstream, MAX_JSON_BODY_BYTES)
-                        .await
-                        .and_then(|raw| {
-                            oauth::extract_completed_response_from_sse(&raw)
-                                .ok_or("invalid_responses_sse")
-                        });
+                let collected = decoding
+                    .read(upstream, MAX_JSON_BODY_BYTES, idle_timeout)
+                    .await
+                    .and_then(|raw| {
+                        oauth::extract_completed_response_from_sse(&raw)
+                            .ok_or("invalid_responses_sse")
+                    });
                 let Ok(collected) = collected else {
                     return record_upstream_body_failure(
                         &state,
@@ -4739,7 +5385,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     } else {
                         sse::Mode::Default
                     };
-                    let events = sse::validated(decoding.stream(upstream), sse_mode, report_error);
+                    let max_decoded_bytes = Some(if status.is_success() {
+                        decompress::MAX_SSE_DECOMPRESSED_BYTES
+                    } else {
+                        decompress::MAX_ERROR_DECOMPRESSED_BYTES
+                    });
+                    let events = sse::validated(
+                        decoding.stream(upstream, idle_timeout, max_decoded_bytes),
+                        sse_mode,
+                        report_error,
+                    );
                     let vault = restore_privacy.then(|| Arc::clone(&state.privacy));
                     macro_rules! finish_sse {
                         ($stream:expr) => {
@@ -4770,13 +5425,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         None => finish_sse!(events),
                     }
                 } else {
+                    let max_decoded_bytes = Some(if status.is_success() {
+                        decompress::MAX_STREAM_DECOMPRESSED_BYTES
+                    } else {
+                        decompress::MAX_ERROR_DECOMPRESSED_BYTES
+                    });
                     response_stream(
-                        decoding.stream(upstream).map(move |result| {
-                            if result.is_err() {
-                                report_error("upstream_body_error");
-                            }
-                            result.map(usage::Chunk::from)
-                        }),
+                        decoding
+                            .stream(upstream, idle_timeout, max_decoded_bytes)
+                            .map(move |result| {
+                                if let Err(ref err) = result {
+                                    report_error(decompress::error_reason(err));
+                                }
+                                result.map(usage::Chunk::from)
+                            }),
                         report,
                     )
                 };
@@ -4893,5 +5555,64 @@ mod bool_flag_tests {
         assert!(cfg.privacy);
         assert!(cfg.share);
         assert!(cfg.require_key_local);
+    }
+
+    #[test]
+    fn duplicate_tracker_evicts_oldest_at_capacity_and_blocks_duplicates() {
+        let mut tracker = DuplicateTracker::default();
+        let base = Instant::now();
+        let window = Duration::from_secs(2);
+        let mut keys = Vec::new();
+        for i in 0..(DuplicateTracker::CAPACITY + 500) {
+            let mut k = [0u8; 32];
+            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            keys.push(k);
+            assert!(
+                tracker
+                    .check(k, base + Duration::from_micros(i as u64), window, 2)
+                    .is_ok(),
+                "unique key #{i} must not be rejected at capacity"
+            );
+        }
+        assert_eq!(tracker.entries.len(), DuplicateTracker::CAPACITY);
+        assert_eq!(tracker.order.len(), DuplicateTracker::CAPACITY);
+        // Earliest 500 keys were evicted; newest key is still tracked and blocked on 3rd hit.
+        assert!(!tracker.entries.contains_key(&keys[0]));
+        let newest = *keys.last().unwrap();
+        assert!(tracker.check(newest, base + Duration::from_millis(10), window, 2).is_ok());
+        let err = tracker
+            .check(newest, base + Duration::from_millis(11), window, 2)
+            .unwrap_err();
+        assert_eq!(err.0, "duplicate_request");
+    }
+
+    #[test]
+    fn raw_json_inspect_and_model_splice_preserve_semantics() {
+        let raw = Bytes::from_static(
+            br#"{ "model": "openai/gpt-4o", "stream": true, "messages": [{"role":"user","content":"hello \"world\""}] }"#,
+        );
+        let idx = inspect_json_object(&raw).ok().unwrap();
+        assert_eq!(idx.model.as_deref(), Some("openai/gpt-4o"));
+        assert!(matches!(
+            inspect_json_object(b"[1,2,3]"),
+            Err(RawJsonError::NotObject)
+        ));
+        assert!(matches!(
+            inspect_json_object(b"{\"bad\":"),
+            Err(RawJsonError::Invalid(_))
+        ));
+
+        let rewritten = rewrite_model_from(&raw, None, Some(&idx), "gpt-4o", true).unwrap();
+        let v: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(v["model"], json!("gpt-4o"));
+        assert_eq!(v["stream_options"]["include_usage"], json!(true));
+        assert_eq!(v["messages"][0]["content"], json!("hello \"world\""));
+
+        // Zero-copy passthrough when model already matches and no stream_options needed.
+        let clean = Bytes::from_static(br#"{"model":"gpt-4o","messages":[]}"#);
+        let clean_idx = inspect_json_object(&clean).ok().unwrap();
+        let passthrough = rewrite_model_from(&clean, None, Some(&clean_idx), "gpt-4o", true).unwrap();
+        assert_eq!(passthrough, clean);
+        assert_eq!(passthrough.as_ptr(), clean.as_ptr());
     }
 }
