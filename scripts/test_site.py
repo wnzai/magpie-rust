@@ -247,6 +247,11 @@ class SiteRegressionTests(unittest.TestCase):
             readme = ROOT / ("README.md" if lang == "en" else f"README.{lang}.md")
             text = readme.read_text()
             self.assertIn(apk, text)
+            # A correct download URL can still have an outdated visible label.
+            for line in text.splitlines():
+                if apk in line:
+                    for label in re.findall(r"\bversionCode\s*=\s*(\d+)", line):
+                        self.assertEqual(label, code, f"{readme.name}: stale APK versionCode")
             self.assertIn(f"docs/releases/{tag}.md", text)
             self.assertIn("7,045,040 B", text)
             self.assertIn("v0.12.7", next(line for line in text.splitlines() if "7,045,040 B" in line))
