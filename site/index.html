@@ -3,60 +3,143 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="2 AM Claude Code 429 stalls & runaway agent loops, stopped: the 6.7 MiB pure-Rust seatbelt for official OAuth subscriptions (Codex, Claude, Gemini), API keys & local models. Subscription-first + API-key hybrid failover, zero-PII redaction, LAN caller quotas, zero 5xx double-billing, anti-loop budgets, phone kill-switch.">
+<meta name="description" content="Magpie-Rust is an independent Rust local gateway (not affiliated with yetone/magpie) for Claude Code, Codex, OpenCode, and Gemini CLI using API keys, local models, or supported OAuth logins — with 429 backup failover and default-off 503 POST replay.">
 <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
 <link rel="icon" href="mark-small.svg" type="image/svg+xml" media="(prefers-color-scheme: light)">
 <link rel="icon" href="mark-small-dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="manifest" href="site.webmanifest">
 <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0B0B0E" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#0B0D10" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
-<meta property="og:title" content="Magpie-Rust · 6.7 MiB seatbelt for OAuth subscriptions &amp; API-key agents">
-<meta property="og:description" content="Stop 2 AM 429 stalls and runaway agent bills. 6.7 MiB pure-Rust gateway for official OAuth subscriptions (Codex, Claude, Gemini), API keys, and local models: subscription-first hybrid failover, zero-PII status, privacy redaction, LAN caller quotas, zero 5xx double-billing, phone kill-switch.">
+<meta property="og:title" content="Magpie-Rust · Independent Rust gateway for coding CLIs">
+<meta property="og:description" content="Route Claude Code, Codex, OpenCode, and Gemini CLI through one local Rust gateway for API keys, local models, or supported OAuth logins, with 429 failover and default-off 503 POST replay. Independent project; not affiliated with yetone/magpie.">
 <meta property="og:image" content="https://wnzai.github.io/magpie-rust/social-preview.png?v=091">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="Magpie-Rust magpie mark and wordmark: the 6.7 MiB seatbelt for API-key coding agents">
+<meta property="og:image:alt" content="Magpie-Rust mark and wordmark — independent Rust local gateway for coding CLIs">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="https://wnzai.github.io/magpie-rust/social-preview.png?v=091">
-<title>Magpie-Rust · 6.7 MiB seatbelt for API-key coding agents</title>
+<title>Magpie-Rust · Independent Rust gateway for coding CLIs</title>
 <script>try{const t=localStorage.getItem("magpie.theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t;}catch{}</script>
 <style>
 :root {
-  --bg: #FFFFFF; --panel: #FFFFFF; --panel-0: rgba(255, 255, 255, 0); --cmp-shadow: rgba(15, 23, 42, .12); --soft: #F8FAFC; --soft2: #F1F5F9; --line: #E5E7EB; --line2: #CBD5E1;
-  --text: #0A0A0A; --text2: #1E293B; --muted: #475569; --ink: #0A0A0A; --ink-text: #FFFFFF; --hub-bg: #0A0A0A; --hub-fg: #FFFFFF;
-  --accent: #1D4ED8; --accent-solid: #2563EB; --accent-glow: rgba(37, 99, 235, .14); --accent-bg: #EFF6FF; --accent-line: rgba(29, 78, 216, .32);
-  --green: #047857; --green-solid: #047857; --green-bg: #ECFDF5; --green-line: rgba(4, 120, 87, .36);
-  --amber: #B45309; --amber-bg: #FFFBEB; --amber-line: rgba(180, 83, 9, .32);
-  --red: #B91C1C; --red-solid: #DC2626; --red-bg: #FEF2F2; --red-line: rgba(185, 28, 28, .38);
-  --dot: rgba(15, 23, 42, .08); --glass: rgba(255, 255, 255, .88); --bar: rgba(255, 255, 255, .86);
-  --shadow: 0 24px 64px rgba(15, 23, 42, .09); --shadow-s: 0 1px 2px rgba(15, 23, 42, .05);
+  --bg: #FFFFFF;
+  --panel: #FFFFFF;
+  --panel-0: rgba(255, 255, 255, 0);
+  --cmp-shadow: rgba(15, 23, 42, .10);
+  --soft: #F6F8FA;
+  --soft2: #EDF0F4;
+  --line: #DFE4EC;
+  --line2: #C5CDD8;
+  --text: #0B0D10;
+  --text2: #242A33;
+  --muted: #525B68;
+  --ink: #0B0D10;
+  --ink-text: #FFFFFF;
+  --hub-bg: #111419;
+  --hub-fg: #FFFFFF;
+  --accent: #18202C;
+  --accent-solid: #18202C;
+  --accent-bg: #EEF1F5;
+  --accent-line: #CBD3DE;
+  --green: #0F6B4A;
+  --green-solid: #0F6B4A;
+  --green-bg: #EDF8F3;
+  --green-line: rgba(15, 107, 74, .32);
+  --amber: #8A5300;
+  --amber-bg: #FEF7E8;
+  --amber-line: rgba(138, 83, 0, .30);
+  --red: #A81D24;
+  --red-solid: #B91C1C;
+  --red-bg: #FDF1F2;
+  --red-line: rgba(168, 29, 36, .34);
+  --dot: rgba(15, 23, 42, .07);
+  --glass: rgba(255, 255, 255, .94);
+  --bar: rgba(255, 255, 255, .90);
+  --shadow: 0 18px 46px rgba(15, 23, 42, .07);
+  --shadow-s: 0 1px 2px rgba(15, 23, 42, .04);
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", Inter, "Segoe UI", "PingFang SC", "Hiragino Sans", "Malgun Gothic", sans-serif;
   --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #0B0B0E; --panel: #121217; --panel-0: rgba(18, 18, 23, 0); --cmp-shadow: rgba(0, 0, 0, .52); --soft: #17171E; --soft2: #1E1E27; --line: rgba(255, 255, 255, .09); --line2: rgba(255, 255, 255, .18);
-    --text: #F4F5F8; --text2: #CBD5E1; --muted: #9CA3AF; --ink: #F8FAFC; --ink-text: #0B0B0E; --hub-bg: #1E293B; --hub-fg: #F8FAFC;
-    --accent: #60A5FA; --accent-solid: #2563EB; --accent-glow: rgba(59, 130, 246, .24); --accent-bg: rgba(96, 165, 250, .14); --accent-line: rgba(96, 165, 250, .42);
-    --green: #34D399; --green-solid: #047857; --green-bg: rgba(52, 211, 153, .14); --green-line: rgba(52, 211, 153, .42);
-    --amber: #FBBF24; --amber-bg: rgba(251, 191, 36, .14); --amber-line: rgba(251, 191, 36, .38);
-    --red: #FCA5A5; --red-solid: #DC2626; --red-bg: rgba(239, 68, 68, .16); --red-line: rgba(248, 113, 113, .45);
-    --dot: rgba(255, 255, 255, .07); --glass: rgba(18, 18, 24, .88); --bar: rgba(11, 11, 14, .84);
-    --shadow: 0 28px 72px rgba(0, 0, 0, .58); --shadow-s: none; color-scheme: dark;
+    --bg: #0B0D10;
+    --panel: #12151B;
+    --panel-0: rgba(18, 21, 27, 0);
+    --cmp-shadow: rgba(0, 0, 0, .55);
+    --soft: #171B22;
+    --soft2: #20252F;
+    --line: rgba(226, 232, 240, .11);
+    --line2: rgba(226, 232, 240, .22);
+    --text: #F2F4F7;
+    --text2: #D1D7E0;
+    --muted: #94A0B0;
+    --ink: #F2F4F7;
+    --ink-text: #0B0D10;
+    --hub-bg: #1B2029;
+    --hub-fg: #F2F4F7;
+    --accent: #E2E7EF;
+    --accent-solid: #E2E7EF;
+    --accent-bg: rgba(226, 232, 240, .08);
+    --accent-line: rgba(226, 232, 240, .22);
+    --green: #4ADE80;
+    --green-solid: #15803D;
+    --green-bg: rgba(74, 222, 128, .12);
+    --green-line: rgba(74, 222, 128, .35);
+    --amber: #FBBF24;
+    --amber-bg: rgba(251, 191, 36, .12);
+    --amber-line: rgba(251, 191, 36, .34);
+    --red: #FCA5A5;
+    --red-solid: #DC2626;
+    --red-bg: rgba(239, 68, 68, .14);
+    --red-line: rgba(248, 113, 113, .40);
+    --dot: rgba(226, 232, 240, .06);
+    --glass: rgba(18, 21, 27, .94);
+    --bar: rgba(11, 13, 16, .88);
+    --shadow: 0 24px 60px rgba(0, 0, 0, .52);
+    --shadow-s: none;
+    color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --bg: #0B0B0E; --panel: #121217; --panel-0: rgba(18, 18, 23, 0); --cmp-shadow: rgba(0, 0, 0, .52); --soft: #17171E; --soft2: #1E1E27; --line: rgba(255, 255, 255, .09); --line2: rgba(255, 255, 255, .18);
-  --text: #F4F5F8; --text2: #CBD5E1; --muted: #9CA3AF; --ink: #F8FAFC; --ink-text: #0B0B0E; --hub-bg: #1E293B; --hub-fg: #F8FAFC;
-  --accent: #60A5FA; --accent-solid: #2563EB; --accent-glow: rgba(59, 130, 246, .24); --accent-bg: rgba(96, 165, 250, .14); --accent-line: rgba(96, 165, 250, .42);
-  --green: #34D399; --green-solid: #047857; --green-bg: rgba(52, 211, 153, .14); --green-line: rgba(52, 211, 153, .42);
-  --amber: #FBBF24; --amber-bg: rgba(251, 191, 36, .14); --amber-line: rgba(251, 191, 36, .38);
-  --red: #FCA5A5; --red-solid: #DC2626; --red-bg: rgba(239, 68, 68, .16); --red-line: rgba(248, 113, 113, .45);
-  --dot: rgba(255, 255, 255, .07); --glass: rgba(18, 18, 24, .88); --bar: rgba(11, 11, 14, .84);
-  --shadow: 0 28px 72px rgba(0, 0, 0, .58); --shadow-s: none; color-scheme: dark;
+  --bg: #0B0D10;
+  --panel: #12151B;
+  --panel-0: rgba(18, 21, 27, 0);
+  --cmp-shadow: rgba(0, 0, 0, .55);
+  --soft: #171B22;
+  --soft2: #20252F;
+  --line: rgba(226, 232, 240, .11);
+  --line2: rgba(226, 232, 240, .22);
+  --text: #F2F4F7;
+  --text2: #D1D7E0;
+  --muted: #94A0B0;
+  --ink: #F2F4F7;
+  --ink-text: #0B0D10;
+  --hub-bg: #1B2029;
+  --hub-fg: #F2F4F7;
+  --accent: #E2E7EF;
+  --accent-solid: #E2E7EF;
+  --accent-bg: rgba(226, 232, 240, .08);
+  --accent-line: rgba(226, 232, 240, .22);
+  --green: #4ADE80;
+  --green-solid: #15803D;
+  --green-bg: rgba(74, 222, 128, .12);
+  --green-line: rgba(74, 222, 128, .35);
+  --amber: #FBBF24;
+  --amber-bg: rgba(251, 191, 36, .12);
+  --amber-line: rgba(251, 191, 36, .34);
+  --red: #FCA5A5;
+  --red-solid: #DC2626;
+  --red-bg: rgba(239, 68, 68, .14);
+  --red-line: rgba(248, 113, 113, .40);
+  --dot: rgba(226, 232, 240, .06);
+  --glass: rgba(18, 21, 27, .94);
+  --bar: rgba(11, 13, 16, .88);
+  --shadow: 0 24px 60px rgba(0, 0, 0, .52);
+  --shadow-s: none;
+  color-scheme: dark;
 }
 @media (prefers-contrast: more) { :root { --muted: var(--text); --line: var(--text); } }
 
@@ -73,459 +156,453 @@ body {
   font: 100%/1.58 var(--sans); -webkit-font-smoothing: antialiased;
   overflow-wrap: anywhere; overflow-x: clip; letter-spacing: -.008em;
 }
-a { color: var(--accent); text-underline-offset: .2em; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
-code, pre { font-family: var(--mono); font-size: .88em; }
-:not(pre) > code { background: var(--soft2); border-radius: 6px; padding: .08em .4em; overflow-wrap: anywhere; }
-pre { background: var(--soft); border: 1px solid var(--line); border-radius: 14px; padding: 1rem 1.1rem; overflow-x: auto; margin: .5rem 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+a { color: var(--text); text-decoration-color: var(--line2); text-underline-offset: .22em; }
+a:hover { text-decoration-color: var(--text); }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; border-radius: 6px; }
+code, pre { font-family: var(--mono); font-size: .86em; }
+:not(pre) > code { background: var(--soft2); border-radius: 5px; padding: .08em .38em; overflow-wrap: anywhere; }
+pre { background: var(--soft); border: 1px solid var(--line); border-radius: 12px; padding: .95rem 1.05rem; overflow-x: auto; margin: .5rem 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.66; }
 .skip { position: absolute; left: -999px; top: .5rem; background: var(--ink); color: var(--ink-text); padding: .6rem 1rem; z-index: 30; font-weight: 600; text-decoration: none; border-radius: 999px; }
 .skip:focus { left: .5rem; }
-.wrap { width: min(76rem, 100% - 2.5rem); margin-inline: auto; }
-.wrap-wide { width: min(88rem, 100% - 2.5rem); margin-inline: auto; }
+.wrap { width: min(74rem, 100% - 2.5rem); margin-inline: auto; }
+.wrap-wide { width: min(86rem, 100% - 2.5rem); margin-inline: auto; }
 .mono { font-family: var(--mono); }
 
 /* scroll reveal */
-.reveal { opacity: 0; transform: translateY(14px); transition: opacity .55s cubic-bezier(.2, .8, .2, 1), transform .55s cubic-bezier(.2, .8, .2, 1); }
+.reveal { opacity: 0; transform: translateY(10px); transition: opacity .45s cubic-bezier(.2, .8, .2, 1), transform .45s cubic-bezier(.2, .8, .2, 1); }
 .reveal.in { opacity: 1; transform: none; }
 
 /* header */
-header.top { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--line); background: var(--bar); backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); }
-.top-inner { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.35rem; padding: .55rem 0; }
-.brand { display: inline-flex; align-items: center; gap: .52rem; font-weight: 700; font-size: 1rem; letter-spacing: -.025em; color: var(--text); text-decoration: none; }
-.brand img { display: block; width: 28px; height: 28px; border-radius: 7px; border: 1px solid var(--line); }
-.brand-ver { font: 600 .68rem var(--mono); color: var(--accent); background: var(--accent-bg); border: 1px solid var(--accent-line); border-radius: 999px; padding: .1rem .45rem; }
-header nav { display: flex; flex-wrap: wrap; gap: .2rem 1.15rem; }
-header nav a { color: var(--muted); text-decoration: none; font-size: .87rem; font-weight: 500; padding: .25rem 0; transition: color .15s; }
+header.top { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--line); background: var(--bar); backdrop-filter: saturate(160%) blur(18px); -webkit-backdrop-filter: saturate(160%) blur(18px); }
+.top-inner { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.25rem; padding: .58rem 0; }
+.brand { display: inline-flex; align-items: center; gap: .5rem; font-weight: 700; font-size: .98rem; letter-spacing: -.025em; color: var(--text); text-decoration: none; }
+.brand img { display: block; width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--line); }
+.brand-ver { font: 600 .68rem var(--mono); color: var(--text2); background: var(--soft2); border: 1px solid var(--line); border-radius: 999px; padding: .09rem .46rem; }
+header nav { display: flex; flex-wrap: wrap; gap: .2rem 1.05rem; }
+header nav a { color: var(--muted); text-decoration: none; font-size: .85rem; font-weight: 500; padding: .24rem 0; transition: color .15s; }
 header nav a:hover { color: var(--text); }
-.top-actions { margin-left: auto; display: flex; align-items: center; gap: .45rem; }
+.top-actions { margin-left: auto; display: flex; align-items: center; gap: .42rem; }
 .star-btn {
-  display: inline-flex; align-items: center; gap: .42rem; min-height: 2.2rem;
-  padding: .2rem .3rem .2rem .75rem; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: .4rem; min-height: 2.15rem;
+  padding: .2rem .3rem .2rem .72rem; border-radius: 999px;
   border: 1px solid var(--line); color: var(--text); background: var(--panel);
-  text-decoration: none; font: 600 .82rem var(--sans); cursor: pointer;
-  transition: border-color .15s, transform .15s, box-shadow .2s;
+  text-decoration: none; font: 600 .8rem var(--sans); cursor: pointer;
+  transition: border-color .15s, background .15s;
 }
-.star-btn:hover { border-color: var(--accent-line); transform: translateY(-1px); box-shadow: 0 4px 16px var(--accent-glow); }
-.star-btn svg { color: var(--accent); flex: none; }
+.star-btn:hover { border-color: var(--line2); background: var(--soft); }
+.star-btn svg { color: var(--text2); flex: none; }
 .star-count {
-  font: 650 .76rem var(--mono); padding: .15rem .52rem; border-radius: 999px;
-  background: var(--soft2); color: var(--text); min-width: 1.7rem; text-align: center;
+  font: 650 .74rem var(--mono); padding: .14rem .48rem; border-radius: 999px;
+  background: var(--soft2); color: var(--text); min-width: 1.6rem; text-align: center;
 }
 .star-count[hidden] { display: none; }
-.star-btn:has(.star-count[hidden]) { padding-right: .75rem; }
-.hero-star-btn:has(.star-count[hidden]) { padding-right: 1.18rem; }
-.theme-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.2rem; height: 2.2rem; border-radius: 999px; border: 1px solid var(--line); color: var(--text); background: var(--panel); cursor: pointer; transition: border-color .15s; }
-.theme-btn:hover { border-color: var(--line2); }
-.theme-btn svg { width: 16px; height: 16px; }
-select { font: 500 .82rem var(--sans); color: var(--text); background: var(--panel); min-height: 2.2rem; padding: .2rem .68rem; border-radius: 999px; border: 1px solid var(--line); cursor: pointer; }
+.star-btn:has(.star-count[hidden]) { padding-right: .72rem; }
+.hero-star-btn:has(.star-count[hidden]) { padding-right: 1.05rem; }
+.theme-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.15rem; height: 2.15rem; border-radius: 999px; border: 1px solid var(--line); color: var(--text); background: var(--panel); cursor: pointer; transition: border-color .15s, background .15s; }
+.theme-btn:hover { border-color: var(--line2); background: var(--soft); }
+.theme-btn svg { width: 15px; height: 15px; }
+select { font: 500 .8rem var(--sans); color: var(--text); background: var(--panel); min-height: 2.15rem; padding: .2rem .66rem; border-radius: 999px; border: 1px solid var(--line); cursor: pointer; }
 
 /* HERO */
-.hero-wrap { position: relative; overflow: hidden; }
-.hero-wrap::before {
-  content: ""; position: absolute; right: -8%; top: -18%; width: 52rem; height: 42rem; pointer-events: none; z-index: 0;
-  background: radial-gradient(circle at center, var(--accent-glow) 0%, transparent 66%);
-}
+.hero-wrap { position: relative; border-bottom: 1px solid var(--line); background: var(--bg); }
 .hero {
   position: relative; z-index: 1;
-  display: grid; grid-template-columns: minmax(0, .84fr) minmax(0, 1.36fr);
-  gap: clamp(1.4rem, 3vw, 2.8rem); align-items: center;
-  padding: clamp(1.6rem, 3.8vw, 3.1rem) 0 clamp(1.8rem, 3.4vw, 2.8rem);
+  display: grid; grid-template-columns: minmax(0, .88fr) minmax(0, 1.32fr);
+  gap: clamp(1.5rem, 3vw, 2.8rem); align-items: start;
+  padding: clamp(1.6rem, 3.6vw, 3rem) 0 clamp(1.9rem, 3.6vw, 3rem);
 }
 .hero-copy { min-width: 0; }
-.overline {
-  display: inline-flex; flex-wrap: wrap; align-items: center; gap: .38rem .48rem; margin: 0 0 1rem;
-  max-width: 100%; padding: .28rem .78rem .28rem .42rem; border: 1px solid var(--line); border-radius: 18px;
-  font: 560 .76rem/1.35 var(--sans); color: var(--text2); background: var(--panel); box-shadow: var(--shadow-s);
+.notice-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .42rem .6rem;
+  margin: 0 0 1.05rem; padding: .52rem .78rem;
+  border: 1px solid var(--line2); border-radius: 12px;
+  background: var(--soft); color: var(--text2); font-size: .82rem; line-height: 1.45;
 }
-.overline b { font: 650 .69rem var(--mono); color: var(--accent); background: var(--accent-bg); border-radius: 999px; padding: .12rem .5rem; }
-.overline-mark { display: block; border-radius: 6px; }
-.led { width: .44rem; height: .44rem; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); animation: pulseLed 2.2s ease-in-out infinite; }
-@keyframes pulseLed { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.86); } }
-
+.notice-badge {
+  font: 700 .66rem var(--mono); letter-spacing: .05em; text-transform: uppercase;
+  padding: .14rem .48rem; border-radius: 6px; background: var(--ink); color: var(--ink-text);
+  white-space: nowrap;
+}
+.notice-bar a { font-weight: 600; color: var(--text); }
 .hero h1 {
-  font-size: clamp(2.8rem, 4.7vw, 4.45rem); letter-spacing: -.054em; line-height: .99;
-  margin: 0; font-weight: 800; text-wrap: balance; color: var(--text);
+  font-size: clamp(2.45rem, 4.1vw, 3.7rem); letter-spacing: -.048em; line-height: 1.04;
+  margin: 0; font-weight: 800; color: var(--text);
 }
-:lang(ja) .hero h1, :lang(zh-CN) .hero h1, :lang(zh-TW) .hero h1, :lang(ko) .hero h1 {
-  font-size: clamp(2.35rem, 3.9vw, 3.55rem); letter-spacing: -.03em; line-height: 1.1;
-}
-.hero h1 .accent-word { color: var(--accent); }
-.tagline { margin: .95rem 0 .45rem; font-size: clamp(1.02rem, 1.45vw, 1.18rem); font-weight: 600; letter-spacing: -.018em; color: var(--text); }
-.tagline .rs { font-family: var(--mono); font-size: .88em; padding: .08em .46em; border-radius: 7px; background: var(--soft2); border: 1px solid var(--line); margin-right: .25rem; }
-.lead { margin: .35rem 0 1.25rem; color: var(--muted); font-size: .95rem; max-width: 34rem; line-height: 1.56; }
+.hero-ver-line { display: inline-flex; align-items: center; gap: .45rem; margin: .45rem 0 0; font: 500 .78rem var(--mono); color: var(--muted); }
+.led { width: .42rem; height: .42rem; border-radius: 50%; background: var(--green); flex: none; }
+.tagline { margin: .95rem 0 .5rem; font-size: clamp(1.04rem, 1.45vw, 1.2rem); font-weight: 620; letter-spacing: -.018em; line-height: 1.46; color: var(--text); }
+.lead { margin: .35rem 0 1.15rem; color: var(--muted); font-size: .92rem; max-width: 36rem; line-height: 1.58; }
 
-/* Install bar with light-band sweep */
+/* Install bar */
 .install-bar {
-  position: relative; overflow: hidden; display: flex; align-items: center; gap: .55rem;
-  width: 100%; max-width: 35rem; padding: .34rem .34rem .34rem .95rem;
-  background: var(--soft); border: 1px solid var(--line); border-radius: 999px;
-  transition: border-color .2s, box-shadow .2s;
+  display: flex; align-items: center; gap: .55rem;
+  width: 100%; max-width: 36rem; padding: .34rem .34rem .34rem .9rem;
+  background: var(--soft); border: 1px solid var(--line); border-radius: 12px;
+  transition: border-color .18s;
 }
-.install-bar:hover { border-color: var(--accent-line); box-shadow: 0 0 0 3px var(--accent-bg); }
-.install-bar::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
-  background: linear-gradient(105deg, transparent 20%, var(--accent-glow) 50%, transparent 80%);
-  transform: translateX(-120%); animation: sheenPass 6s cubic-bezier(.4, 0, .2, 1) infinite;
-}
-@keyframes sheenPass { 0%, 62% { transform: translateX(-120%); } 100% { transform: translateX(130%); } }
-.install-bar .prompt { font-family: var(--mono); color: var(--accent); font-weight: 700; }
-.install-bar code { flex: 1; min-width: 0; background: none; padding: 0; overflow-x: auto; white-space: nowrap; font-size: .77rem; scrollbar-width: none; color: var(--text); }
+.install-bar:hover { border-color: var(--line2); }
+.install-bar .prompt { font-family: var(--mono); color: var(--muted); font-weight: 700; }
+.install-bar code { flex: 1; min-width: 0; background: none; padding: 0; overflow-x: auto; white-space: nowrap; font-size: .78rem; scrollbar-width: none; color: var(--text); }
 .copy-btn {
   position: relative; z-index: 1; appearance: none; border: 0; background: var(--ink); color: var(--ink-text);
-  font: 600 .8rem var(--sans); border-radius: 999px; min-height: 2.2rem; padding: 0 1rem;
-  cursor: pointer; white-space: nowrap; transition: opacity .15s, transform .15s;
+  font: 600 .79rem var(--sans); border-radius: 8px; min-height: 2.15rem; padding: 0 .92rem;
+  cursor: pointer; white-space: nowrap; transition: opacity .15s;
 }
-.copy-btn:hover { opacity: .86; } .copy-btn:active { transform: scale(.97); }
+.copy-btn:hover { opacity: .86; }
 
-.cta-row { display: flex; flex-wrap: wrap; gap: .48rem; align-items: center; margin: .95rem 0 .45rem; }
+.cta-row { display: flex; flex-wrap: wrap; gap: .48rem; align-items: center; margin: .9rem 0 .45rem; }
 .btn {
   white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
-  min-height: 2.55rem; padding: .48rem 1.05rem; border-radius: 999px;
-  border: 1px solid var(--line); text-decoration: none; font: 600 .85rem/1.2 var(--sans);
+  min-height: 2.45rem; padding: .45rem 1rem; border-radius: 10px;
+  border: 1px solid var(--line); text-decoration: none; font: 600 .84rem/1.2 var(--sans);
   color: var(--text); background: var(--panel); cursor: pointer;
-  transition: transform .16s ease, border-color .16s ease, box-shadow .18s ease, opacity .15s;
+  transition: border-color .15s, background .15s, opacity .15s;
 }
-.btn:hover { border-color: var(--line2); transform: translateY(-2px); box-shadow: 0 8px 20px rgba(15, 23, 42, .07); }
+.btn:hover { border-color: var(--line2); background: var(--soft); }
 .btn.primary { background: var(--ink); border-color: var(--ink); color: var(--ink-text); }
-.btn.primary:hover { opacity: .9; box-shadow: 0 10px 24px rgba(10, 10, 10, .18); }
-.btn.accent { background: var(--accent-solid); border-color: var(--accent-solid); color: #FFFFFF; }
-.btn.accent:hover { opacity: .92; box-shadow: 0 8px 22px var(--accent-glow); }
+.btn.primary:hover { opacity: .88; background: var(--ink); }
+.btn.accent { background: var(--ink); border-color: var(--ink); color: var(--ink-text); }
+.btn.accent:hover { opacity: .88; background: var(--ink); }
 .btn.ghost, .btn.subtle { background: transparent; }
 .btn.warn { color: var(--red); border-color: var(--red-line); background: var(--red-bg); }
 .btn.warn:hover { border-color: var(--red); }
-.btn:disabled { opacity: .5; cursor: not-allowed; transform: none; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
 .hero-star-btn { padding-right: .45rem; }
-.hero-star-btn .star-count { background: var(--accent-bg); color: var(--accent); }
-.meta-note { margin: .25rem 0 0; font-size: .8rem; color: var(--muted); }
-.hero-micro { display: flex; flex-wrap: wrap; gap: .45rem .9rem; margin: .85rem 0 0; font-size: .78rem; color: var(--muted); }
-.hero-micro span { display: inline-flex; align-items: center; gap: .32rem; }
-.hero-micro i { width: .38rem; height: .38rem; border-radius: 50%; background: var(--accent); display: inline-block; }
+.hero-star-btn .star-count { background: var(--soft2); color: var(--text); }
+.meta-note { margin: .25rem 0 0; font-size: .79rem; color: var(--muted); }
+.hero-links {
+  display: flex; flex-wrap: wrap; gap: .45rem .9rem; margin: .9rem 0 0; padding-top: .85rem;
+  border-top: 1px solid var(--line); font-size: .81rem; color: var(--muted);
+}
+.hero-links a { color: var(--text2); text-decoration: none; font-weight: 560; }
+.hero-links a:hover { color: var(--text); text-decoration: underline; }
 
 /* INTERACTIVE STAGE: Mac Console + Phone Kill-Switch */
 .stage {
-  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 13.4rem;
-  gap: 1rem; align-items: center; padding: 1.15rem; border-radius: 26px;
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 13.2rem;
+  gap: .95rem; align-items: center; padding: 1.05rem; border-radius: 20px;
   border: 1px solid var(--line); background-color: var(--soft);
   background-image: radial-gradient(var(--dot) 1px, transparent 1px); background-size: 16px 16px;
-  box-shadow: var(--shadow); transition: border-color .3s ease;
+  box-shadow: var(--shadow); transition: border-color .25s ease;
 }
 .stage.is-paused { border-color: var(--red-line); }
 
 .win {
-  background: var(--glass); backdrop-filter: blur(22px) saturate(160%); -webkit-backdrop-filter: blur(22px) saturate(160%);
-  border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow);
-  overflow: hidden; min-width: 0; transition: border-color .3s ease;
+  background: var(--glass); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow-s); overflow: hidden; min-width: 0; transition: border-color .25s ease;
 }
 .stage.is-paused .win { border-color: var(--red-line); }
-.win-bar { display: flex; align-items: center; gap: .55rem; padding: .55rem .8rem; border-bottom: 1px solid var(--line); background: var(--panel); }
-.dots { display: inline-flex; gap: .38rem; }
-.dots i { display: block; width: .64rem; height: .64rem; border-radius: 50%; }
-.dots i:nth-child(1) { background: #FF5F57; } .dots i:nth-child(2) { background: #FEBC2E; } .dots i:nth-child(3) { background: #28C840; }
-.win-title { flex: 1; text-align: center; font: 600 .74rem var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sim-tag { font: 650 .6rem var(--mono); letter-spacing: .06em; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: .08rem .42rem; }
-.state-pill { font: 650 .7rem var(--mono); color: var(--green); background: var(--green-bg); border-radius: 999px; padding: .12rem .52rem; white-space: nowrap; transition: color .25s, background .25s; }
+.win-bar { display: flex; align-items: center; gap: .5rem; padding: .52rem .75rem; border-bottom: 1px solid var(--line); background: var(--panel); }
+.dots { display: inline-flex; gap: .34rem; }
+.dots i { display: block; width: .58rem; height: .58rem; border-radius: 50%; background: var(--line2); }
+.win-title { flex: 1; text-align: center; font: 600 .72rem var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sim-tag { font: 650 .6rem var(--mono); letter-spacing: .06em; color: var(--text2); background: var(--soft2); border: 1px solid var(--line); border-radius: 6px; padding: .08rem .4rem; }
+.state-pill { font: 650 .68rem var(--mono); color: var(--green); background: var(--green-bg); border-radius: 999px; padding: .1rem .48rem; white-space: nowrap; }
 .state-pill.paused { color: var(--red); background: var(--red-bg); }
-.win-body { padding: .8rem; display: grid; gap: .65rem; min-width: 0; }
+.win-body { padding: .75rem; display: grid; gap: .6rem; min-width: 0; }
 .win-body > *, .win-dimmable, .win-dimmable > * { min-width: 0; }
 
 /* LIVE PACKET ROUTING CANVAS INSIDE MAC WINDOW */
 .flow-box {
-  position: relative; border: 1px solid var(--line); border-radius: 12px;
-  background: var(--panel); padding: .55rem .65rem .45rem; overflow: hidden;
-  transition: filter .38s ease, opacity .38s ease, border-color .3s ease;
+  position: relative; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel); padding: .5rem .6rem .42rem; overflow: hidden;
+  transition: filter .3s ease, opacity .3s ease, border-color .25s ease;
 }
-.stage.is-paused .flow-box .flow-svg { filter: grayscale(1); opacity: .38; }
-.stage.is-paused .win-dimmable { filter: grayscale(1); opacity: .48; transition: filter .38s ease, opacity .38s ease; }
-.win-dimmable { transition: filter .38s ease, opacity .38s ease; }
+.stage.is-paused .flow-box .flow-svg { filter: grayscale(1); opacity: .36; }
+.stage.is-paused .win-dimmable { filter: grayscale(1); opacity: .48; transition: filter .3s ease, opacity .3s ease; }
+.win-dimmable { transition: filter .3s ease, opacity .3s ease; }
 .pause-banner {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-  background: rgba(11, 11, 14, .18); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px);
-  opacity: 0; pointer-events: none; transition: opacity .3s ease;
+  background: rgba(11, 13, 16, .20); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px);
+  opacity: 0; pointer-events: none; transition: opacity .25s ease;
 }
 .stage.is-paused .pause-banner { opacity: 1; }
 .pause-chip {
-  display: inline-flex; align-items: center; gap: .45rem; padding: .42rem .9rem; border-radius: 999px;
-  background: var(--red-solid); color: #FFFFFF; font: 700 .74rem var(--mono); letter-spacing: .04em;
-  box-shadow: 0 10px 28px rgba(220, 38, 38, .42);
+  display: inline-flex; align-items: center; gap: .4rem; padding: .38rem .82rem; border-radius: 999px;
+  background: var(--red-solid); color: #FFFFFF; font: 700 .72rem var(--mono); letter-spacing: .04em;
 }
 .flow-svg { width: 100%; max-width: 100%; height: auto; display: block; }
-.flow-svg .wire { fill: none; stroke: var(--line2); stroke-width: 1.8; stroke-linecap: round; transition: stroke .3s, stroke-width .3s, opacity .3s; }
-.flow-svg .wire.wire-in { stroke: var(--accent); stroke-dasharray: 4 4; animation: dashFlow 1.1s linear infinite; }
-.flow-svg .wire.wire-err { stroke: var(--red); stroke-width: 2.2; stroke-dasharray: 4 3; }
-.flow-svg .wire.wire-ok { stroke: var(--green); stroke-width: 2.5; }
+.flow-svg .wire { fill: none; stroke: var(--line2); stroke-width: 1.75; stroke-linecap: round; transition: stroke .25s, stroke-width .25s; }
+.flow-svg .wire.wire-in { stroke: var(--muted); stroke-dasharray: 4 4; animation: dashFlow 1.2s linear infinite; }
+.flow-svg .wire.wire-err { stroke: var(--red); stroke-width: 2.1; stroke-dasharray: 4 3; }
+.flow-svg .wire.wire-ok { stroke: var(--green); stroke-width: 2.3; }
 .stage.is-paused .flow-svg .wire { animation: none !important; stroke: var(--muted) !important; }
 @keyframes dashFlow { to { stroke-dashoffset: -16; } }
-.flow-svg .node-bg { fill: var(--soft); stroke: var(--line); stroke-width: 1.25; transition: fill .28s, stroke .28s; }
-.flow-svg .node-hub { fill: var(--hub-bg); stroke: var(--accent); stroke-width: 1.3; }
-.flow-svg .node-title { font: 700 11.5px var(--sans); fill: var(--text); }
-.flow-svg .node-sub { font: 500 9.8px var(--mono); fill: var(--muted); }
+.flow-svg .node-bg { fill: var(--soft); stroke: var(--line); stroke-width: 1.2; transition: fill .25s, stroke .25s; }
+.flow-svg .node-hub { fill: var(--hub-bg); stroke: var(--line2); stroke-width: 1.25; }
+.flow-svg .node-title { font: 700 11.2px var(--sans); fill: var(--text); }
+.flow-svg .node-sub { font: 500 9.6px var(--mono); fill: var(--muted); }
 .flow-svg .hub-title { font: 700 11px var(--mono); fill: var(--hub-fg); }
-.flow-svg .hub-sub { font: 600 9.4px var(--mono); fill: var(--accent); }
-.flow-svg .p-node.is-err .node-bg { fill: var(--red-bg); stroke: var(--red); stroke-width: 1.6; }
-.flow-svg .p-node.is-ok .node-bg { fill: var(--green-bg); stroke: var(--green); stroke-width: 1.6; }
-.flow-svg .p-node.is-live .node-bg { fill: var(--accent-bg); stroke: var(--accent); stroke-width: 1.6; }
-.flow-svg .p-badge-bg { fill: var(--soft2); transition: fill .25s; }
-.flow-svg .p-badge-txt { font: 700 9.5px var(--mono); fill: var(--muted); transition: fill .25s; }
-.flow-svg .p-node.is-err .p-badge-bg { fill: var(--red); }
+.flow-svg .hub-sub { font: 600 9.2px var(--mono); fill: #CBD5E1; }
+.flow-svg .p-node.is-err .node-bg { fill: var(--red-bg); stroke: var(--red); stroke-width: 1.5; }
+.flow-svg .p-node.is-ok .node-bg { fill: var(--green-bg); stroke: var(--green); stroke-width: 1.5; }
+.flow-svg .p-node.is-live .node-bg { fill: var(--soft2); stroke: var(--text2); stroke-width: 1.5; }
+.flow-svg .p-badge-bg { fill: var(--soft2); transition: fill .2s; }
+.flow-svg .p-badge-txt { font: 700 9.2px var(--mono); fill: var(--muted); transition: fill .2s; }
+.flow-svg .p-node.is-err .p-badge-bg { fill: var(--red-solid); }
 .flow-svg .p-node.is-err .p-badge-txt { fill: #FFFFFF; }
-.flow-svg .p-node.is-ok .p-badge-bg { fill: var(--green); }
+.flow-svg .p-node.is-ok .p-badge-bg { fill: var(--green-solid); }
 .flow-svg .p-node.is-ok .p-badge-txt { fill: #FFFFFF; }
-.flow-svg .p-node.is-live .p-badge-bg { fill: var(--accent); }
-.flow-svg .p-node.is-live .p-badge-txt { fill: #FFFFFF; }
+.flow-svg .p-node.is-live .p-badge-bg { fill: var(--ink); }
+.flow-svg .p-node.is-live .p-badge-txt { fill: var(--ink-text); }
 
-.cmd { display: flex; align-items: center; gap: .45rem; padding: .42rem .68rem; border-radius: 9px; background: var(--soft); border: 1px solid var(--line); font: .73rem var(--mono); white-space: nowrap; overflow: hidden; }
-.cmd::before { content: "$"; color: var(--accent); font-weight: 700; }
+.cmd { display: flex; align-items: center; gap: .45rem; padding: .4rem .64rem; border-radius: 8px; background: var(--soft); border: 1px solid var(--line); font: .72rem var(--mono); white-space: nowrap; overflow: hidden; }
+.cmd::before { content: "$"; color: var(--muted); font-weight: 700; }
 .cmd span { overflow: hidden; text-overflow: ellipsis; }
-.cmd.flash { animation: flash .55s ease; }
-@keyframes flash { from { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); } to { border-color: var(--line); box-shadow: none; } }
+.cmd.flash { animation: flash .45s ease; }
+@keyframes flash { from { border-color: var(--text2); } to { border-color: var(--line); } }
 
-.c-label { white-space: nowrap; display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin: 0 0 .32rem; font: 600 .68rem var(--sans); color: var(--muted); }
+.c-label { white-space: nowrap; display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin: 0 0 .3rem; font: 600 .67rem var(--sans); color: var(--muted); }
 .c-label .mono { font-weight: 500; }
-.agents { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .35rem; }
-.agent { appearance: none; display: flex; white-space: nowrap; align-items: center; justify-content: space-between; gap: .35rem; padding: .36rem .52rem; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; font: 560 .74rem var(--sans); text-align: left; min-width: 0; transition: border-color .15s, box-shadow .2s; }
+.agents { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .34rem; }
+.agent { appearance: none; display: flex; white-space: nowrap; align-items: center; justify-content: space-between; gap: .35rem; padding: .34rem .5rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; font: 560 .73rem var(--sans); text-align: left; min-width: 0; transition: border-color .15s; }
 .agent:hover { border-color: var(--line2); }
 .agent span { flex: none; }
-.agent code { background: var(--accent-bg) !important; color: var(--accent); font-size: .67rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.agent.hot { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-bg); }
+.agent code { background: var(--soft2) !important; color: var(--text2); font-size: .66rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent.hot { border-color: var(--text2); }
 
-.duo { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: .55rem; }
-.box { border: 1px solid var(--line); border-radius: 11px; padding: .52rem .6rem; background: var(--panel); min-width: 0; }
-.profiles { display: flex; gap: .2rem; padding: .16rem; border-radius: 999px; background: var(--soft2); margin-bottom: .42rem; }
-.seg { appearance: none; flex: 1; border: 0; background: transparent; color: var(--muted); border-radius: 999px; padding: .22rem .42rem; font: 600 .69rem var(--mono); cursor: pointer; transition: background .2s, color .2s; }
-.seg[aria-pressed="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(15, 23, 42, .12); }
-.quota { display: grid; gap: .28rem; }
-.q { display: grid; grid-template-columns: 4.9rem 1fr 2.4rem; align-items: center; gap: .38rem; font: .66rem var(--mono); color: var(--muted); }
+.duo { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: .5rem; }
+.box { border: 1px solid var(--line); border-radius: 10px; padding: .5rem .58rem; background: var(--panel); min-width: 0; }
+.profiles { display: flex; gap: .2rem; padding: .15rem; border-radius: 8px; background: var(--soft2); margin-bottom: .4rem; }
+.seg { appearance: none; flex: 1; border: 0; background: transparent; color: var(--muted); border-radius: 6px; padding: .2rem .4rem; font: 600 .68rem var(--mono); cursor: pointer; transition: background .18s, color .18s; }
+.seg[aria-pressed="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(15, 23, 42, .10); }
+.quota { display: grid; gap: .26rem; }
+.q { display: grid; grid-template-columns: 4.9rem 1fr 2.4rem; align-items: center; gap: .36rem; font: .65rem var(--mono); color: var(--muted); }
 .q span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .q span:last-child { text-align: right; color: var(--text); }
 .bar { height: 5px; border-radius: 999px; background: var(--soft2); overflow: hidden; }
-.bar i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .45s cubic-bezier(.2, .8, .2, 1); }
-.meter.segmented { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; height: 7px; margin-top: .32rem; }
-.meter.segmented i { display: block; background: var(--soft2); border-radius: 999px; transition: background .25s; }
+.bar i { display: block; height: 100%; border-radius: 999px; background: var(--text2); transition: width .4s ease; }
+.meter.segmented { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; height: 7px; margin-top: .3rem; }
+.meter.segmented i { display: block; background: var(--soft2); border-radius: 999px; transition: background .2s; }
 .meter.segmented i.on { background: var(--green); }
-.meter.segmented i.warn { background: var(--accent); }
+.meter.segmented i.warn { background: var(--amber); }
 .meter.segmented i.full { background: var(--red); }
 
 .c-log { list-style: none; padding: 0; margin: 0; display: grid; align-content: start; gap: .22rem; height: 5.55rem; overflow: hidden; }
-.c-log li { display: grid; grid-template-columns: 2.55rem auto minmax(0, 1fr); align-items: center; gap: .42rem; padding: .24rem .44rem; border-radius: 7px; background: var(--soft); font-size: .7rem; animation: rise .3s ease; }
+.c-log li { display: grid; grid-template-columns: 2.55rem auto minmax(0, 1fr); align-items: center; gap: .4rem; padding: .22rem .42rem; border-radius: 7px; background: var(--soft); font-size: .69rem; animation: rise .25s ease; }
 .c-log li:first-child { background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
-@keyframes rise { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
-.c-log .code { font: 700 .63rem var(--mono); padding: .06rem .26rem; border-radius: 5px; text-align: center; }
+@keyframes rise { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+.c-log .code { font: 700 .62rem var(--mono); padding: .06rem .24rem; border-radius: 5px; text-align: center; }
 .c-log .ok { background: var(--green-bg); color: var(--green); }
 .c-log .block { background: var(--red-bg); color: var(--red); }
-.c-log .gate, .c-log .route { background: var(--accent-bg); color: var(--accent); }
-.c-log code { background: none !important; padding: 0 !important; font-size: .68rem; white-space: nowrap; }
+.c-log .gate, .c-log .route { background: var(--soft2); color: var(--text2); }
+.c-log code { background: none !important; padding: 0 !important; font-size: .67rem; white-space: nowrap; }
 .c-log .detail { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.c-actions { display: flex; flex-wrap: wrap; gap: .36rem; }
-.c-actions .btn { min-height: 2rem; padding: .26rem .78rem; font-size: .75rem; }
+.c-actions { display: flex; flex-wrap: wrap; gap: .34rem; }
+.c-actions .btn { min-height: 1.95rem; padding: .24rem .68rem; font-size: .73rem; border-radius: 8px; }
 
 /* PHONE KILL-SWITCH */
-.phone { justify-self: center; width: 13.4rem; padding: .46rem; border-radius: 2.5rem; background: linear-gradient(155deg, #2C2C34, #0C0C10); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .15), 0 0 0 1px rgba(0, 0, 0, .4), var(--shadow); }
-.phone-screen { position: relative; border-radius: 2.1rem; background: var(--panel); color: var(--text); padding: 2.45rem .85rem .95rem; display: grid; justify-items: center; gap: .42rem; min-height: 28.8rem; overflow: hidden; }
-.island { position: absolute; top: .5rem; left: 50%; transform: translateX(-50%); width: 5.2rem; height: 1.38rem; border-radius: 999px; background: #000; transition: width .32s cubic-bezier(.2, .8, .2, 1); }
-.island.alert { width: 6.5rem; }
-.island.alert::after { content: ""; position: absolute; right: .52rem; top: 50%; width: .42rem; height: .42rem; margin-top: -.21rem; border-radius: 50%; background: #EF4444; box-shadow: 0 0 8px #EF4444; }
-.status-row { position: absolute; top: .72rem; left: 1.25rem; right: 1.25rem; display: flex; justify-content: space-between; font: 600 .64rem var(--sans); }
-.phone-app { margin: .25rem 0 0; display: inline-flex; align-items: center; gap: .36rem; font-weight: 650; font-size: .82rem; }
+.phone { justify-self: center; width: 13.2rem; padding: .44rem; border-radius: 2.3rem; background: #14171D; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14), var(--shadow); }
+.phone-screen { position: relative; border-radius: 1.95rem; background: var(--panel); color: var(--text); padding: 2.35rem .8rem .9rem; display: grid; justify-items: center; gap: .4rem; min-height: 28.4rem; overflow: hidden; }
+.island { position: absolute; top: .48rem; left: 50%; transform: translateX(-50%); width: 5rem; height: 1.32rem; border-radius: 999px; background: #000; transition: width .28s ease; }
+.island.alert { width: 6.2rem; }
+.island.alert::after { content: ""; position: absolute; right: .5rem; top: 50%; width: .4rem; height: .4rem; margin-top: -.2rem; border-radius: 50%; background: #EF4444; }
+.status-row { position: absolute; top: .68rem; left: 1.2rem; right: 1.2rem; display: flex; justify-content: space-between; font: 600 .63rem var(--sans); color: var(--muted); }
+.phone-app { margin: .2rem 0 0; display: inline-flex; align-items: center; gap: .34rem; font-weight: 650; font-size: .8rem; }
 .phone-app img { border-radius: 4px; }
-.phone-state { margin: 0; font: 700 .98rem var(--mono); letter-spacing: .04em; color: var(--green); transition: color .2s; }
+.phone-state { margin: 0; font: 700 .94rem var(--mono); letter-spacing: .04em; color: var(--green); }
 .phone-state.paused { color: var(--red); }
-.breaker { appearance: none; display: grid; place-items: center; width: 8.4rem; height: 8.4rem; margin: .18rem 0; border-radius: 50%; border: 0; background: var(--soft2); box-shadow: inset 0 0 0 1px var(--line); cursor: pointer; }
-.breaker-cap { display: grid; place-items: center; width: 6.6rem; height: 6.6rem; border-radius: 50%; background-color: #DC2626; background-image: radial-gradient(circle at 50% 35%, #EF4444, #DC2626 55%, #B91C1C); box-shadow: 0 10px 26px rgba(220, 38, 38, .38), inset 0 -4px 8px rgba(0, 0, 0, .18), inset 0 2px 4px rgba(255, 255, 255, .32); transition: transform .14s ease, box-shadow .2s, background .2s; }
-.breaker:hover .breaker-cap { transform: scale(1.04); }
-.breaker:active .breaker-cap { transform: scale(.95); }
-.breaker-word { font: 800 .9rem var(--sans); letter-spacing: .14em; color: #FFFFFF; }
-.breaker[aria-pressed="true"] .breaker-cap { background-color: #047857; background-image: radial-gradient(circle at 50% 35%, #059669, #047857 58%, #065F46); box-shadow: 0 10px 26px rgba(4, 120, 87, .34), inset 0 -4px 8px rgba(0, 0, 0, .18); }
-.phone-hint { margin: 0; font-size: .68rem; text-align: center; color: var(--muted); line-height: 1.4; }
-.scenes { display: grid; gap: .3rem; width: 100%; margin-top: .22rem; }
-.scene { appearance: none; position: relative; display: flex; align-items: center; gap: .45rem; border: 1px solid var(--line); background: var(--soft); color: var(--text); border-radius: 999px; padding: .38rem .68rem; font: 600 .69rem var(--sans); cursor: pointer; text-align: left; transition: background .2s, border-color .2s, color .2s, transform .15s; }
-.scene::before { content: ""; width: .4rem; height: .4rem; border-radius: 50%; background: var(--line2); transition: background .2s; }
-.scene:hover { border-color: var(--accent-line); transform: translateX(2px); }
+.breaker { appearance: none; display: grid; place-items: center; width: 8rem; height: 8rem; margin: .14rem 0; border-radius: 50%; border: 0; background: var(--soft2); box-shadow: inset 0 0 0 1px var(--line); cursor: pointer; }
+.breaker-cap { display: grid; place-items: center; width: 6.3rem; height: 6.3rem; border-radius: 50%; background: #B91C1C; transition: transform .14s ease, background .2s; }
+.breaker:hover .breaker-cap { transform: scale(1.03); }
+.breaker:active .breaker-cap { transform: scale(.96); }
+.breaker-word { font: 800 .86rem var(--sans); letter-spacing: .12em; color: #FFFFFF; }
+.breaker[aria-pressed="true"] .breaker-cap { background: #0F6B4A; }
+.phone-hint { margin: 0; font-size: .67rem; text-align: center; color: var(--muted); line-height: 1.4; }
+.scenes { display: grid; gap: .28rem; width: 100%; margin-top: .2rem; }
+.scene { appearance: none; position: relative; display: flex; align-items: center; gap: .42rem; border: 1px solid var(--line); background: var(--soft); color: var(--text); border-radius: 8px; padding: .35rem .62rem; font: 600 .68rem var(--sans); cursor: pointer; text-align: left; transition: background .18s, border-color .18s, color .18s; }
+.scene::before { content: ""; width: .38rem; height: .38rem; border-radius: 50%; background: var(--line2); flex: none; }
+.scene:hover { border-color: var(--line2); }
 .scene[aria-pressed="true"] { background: var(--ink); color: var(--ink-text); border-color: var(--ink); }
 .scene[aria-pressed="true"]::before { background: var(--green); }
 .scene[data-scene="pause"][aria-pressed="true"]::before { background: #EF4444; }
-.c-foot { grid-column: 1 / -1; margin: 0; font-size: .68rem; color: var(--muted); text-align: center; font-family: var(--mono); }
-
-/* COMPARISON DATA BAND (immediately below Hero) */
-.metric-band {
-  position: relative; overflow: hidden; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-  background: var(--soft); padding: 1.55rem 0;
-}
-.metric-band::after {
-  content: ""; position: absolute; inset: 0; pointer-events: none;
-  background: linear-gradient(105deg, transparent 25%, var(--accent-glow) 50%, transparent 75%);
-  transform: translateX(-110%); animation: bandSweep 9s cubic-bezier(.4, 0, .2, 1) infinite;
-}
-@keyframes bandSweep { 0%, 70% { transform: translateX(-110%); } 100% { transform: translateX(115%); } }
-.metric-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem 1.2rem; margin-bottom: 1rem; }
-.metric-kicker { font: 700 .74rem var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--accent); margin: 0; }
-.metric-src { font: 500 .74rem var(--mono); color: var(--muted); margin: 0; }
-.metric-src a { color: var(--muted); }
-.metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .85rem; }
-.metric-cell {
-  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
-  padding: 1rem 1.15rem; position: relative; transition: transform .18s ease, border-color .18s ease;
-}
-.metric-cell:hover { transform: translateY(-2px); border-color: var(--accent-line); }
-.metric-label { font: 600 .75rem var(--sans); color: var(--muted); margin: 0 0 .25rem; display: flex; justify-content: space-between; align-items: center; gap: .4rem; }
-.metric-pill { font: 700 .66rem var(--mono); color: var(--accent); background: var(--accent-bg); border-radius: 999px; padding: .08rem .44rem; }
-.metric-val { font: 800 clamp(1.65rem, 2.6vw, 2.25rem)/1.06 var(--mono); letter-spacing: -.04em; color: var(--text); margin: 0 0 .28rem; }
-.metric-vs { font: 500 .78rem var(--sans); color: var(--muted); margin: 0; }
-.metric-vs strong { color: var(--text2); font-weight: 650; }
-.unique-strip { display: flex; flex-wrap: wrap; gap: .48rem; margin-top: 1rem; padding-top: .95rem; border-top: 1px solid var(--line); align-items: center; }
-.unique-tag { font: 650 .7rem var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin-right: .25rem; }
-.chip { display: inline-flex; align-items: center; gap: .36rem; padding: .28rem .68rem; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); font: 600 .76rem var(--sans); color: var(--text2); }
-.chip b { width: .4rem; height: .4rem; border-radius: 50%; background: var(--accent); display: inline-block; }
+.c-foot { grid-column: 1 / -1; margin: 0; font-size: .67rem; color: var(--muted); text-align: center; font-family: var(--mono); }
 
 /* SECTIONS */
-section.block { padding-block: 3.4rem; border-top: 1px solid var(--line); }
+section.block { padding-block: 3.1rem; border-top: 1px solid var(--line); }
 section.block.no-border { border-top: 0; }
-h2 { font-size: clamp(1.75rem, 3.2vw, 2.55rem); letter-spacing: -.042em; line-height: 1.1; margin: 0 0 .8rem; font-weight: 780; }
-h3 { font-size: 1.04rem; margin: 0 0 .4rem; letter-spacing: -.018em; font-weight: 660; }
-.section-head { max-width: 48rem; margin: 0 0 1.65rem; }
-.section-lead { color: var(--muted); margin: 0; font-size: .98rem; }
+h2 { font-size: clamp(1.55rem, 2.8vw, 2.2rem); letter-spacing: -.038em; line-height: 1.14; margin: 0 0 .7rem; font-weight: 760; }
+h3 { font-size: 1.02rem; margin: 0 0 .38rem; letter-spacing: -.016em; font-weight: 660; }
+.section-head { max-width: 50rem; margin: 0 0 1.45rem; }
+.section-lead { color: var(--muted); margin: 0; font-size: .95rem; line-height: 1.6; }
 
-/* COMPARISON TABLE + ASYMMETRIC BENTO (replaces 3-card template) */
-.cmp-wrap { position: relative; border: 1px solid var(--line); border-radius: 20px; background: var(--panel); overflow: hidden; box-shadow: var(--shadow-s); margin-bottom: 1.4rem; }
+/* VERSION CHANGES & COMMUNITY BAND */
+.changes-band { background: var(--soft); border-bottom: 1px solid var(--line); padding: 2.2rem 0; }
+.changes-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.change-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  padding: 1.15rem 1.25rem; display: flex; flex-direction: column; gap: .45rem;
+}
+.change-meta { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.change-tag { font: 700 .7rem var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--text2); background: var(--soft2); border-radius: 6px; padding: .12rem .46rem; }
+.change-card h2, .change-card h3 { font-size: 1rem; margin: .1rem 0 0; }
+.change-card p { margin: 0; color: var(--muted); font-size: .88rem; line-height: 1.55; }
+.change-links { display: flex; flex-wrap: wrap; gap: .4rem .75rem; margin-top: auto; padding-top: .45rem; font-size: .82rem; font-weight: 600; }
+
+/* 3-COLUMN MIGRATION SUMMARY STRIP */
+.scope-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; margin-bottom: 1.35rem; }
+.scope-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  padding: 1.1rem 1.2rem; display: flex; flex-direction: column; gap: .38rem;
+}
+.scope-card.is-keep { background: var(--soft); }
+.scope-pill {
+  align-self: flex-start; font: 700 .68rem var(--mono); letter-spacing: .04em; text-transform: uppercase;
+  padding: .16rem .52rem; border-radius: 6px;
+}
+.scope-pill.ok { background: var(--green-bg); color: var(--green); }
+.scope-pill.partial { background: var(--amber-bg); color: var(--amber); }
+.scope-pill.keep { background: var(--soft2); color: var(--text2); border: 1px solid var(--line); }
+.scope-card h3 { margin: .15rem 0 0; font-size: .98rem; }
+.scope-card p { margin: 0; font-size: .87rem; color: var(--muted); line-height: 1.55; }
+.cmp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .9rem; margin: 0 0 .85rem; font: 500 .8rem var(--mono); color: var(--muted); }
+
+/* COMPARISON TABLE */
+.cmp-wrap { position: relative; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); overflow: hidden; box-shadow: var(--shadow-s); margin-bottom: 1.4rem; }
 .cmp-wrap::before, .cmp-wrap::after { content: ""; position: absolute; top: 0; bottom: 0; pointer-events: none; z-index: 4; opacity: 0; transition: opacity .2s ease; }
-.cmp-wrap::before { left: var(--cmp-sticky-w, 0px); width: 1.75rem; background: linear-gradient(to right, var(--panel) 12%, var(--panel-0)); }
-.cmp-wrap::after { right: 0; width: 2.25rem; background: linear-gradient(to left, var(--panel) 20%, var(--panel-0)); }
+.cmp-wrap::before { left: var(--cmp-sticky-w, 0px); width: 1.6rem; background: linear-gradient(to right, var(--panel) 12%, var(--panel-0)); }
+.cmp-wrap::after { right: 0; width: 2rem; background: linear-gradient(to left, var(--panel) 20%, var(--panel-0)); }
 .cmp-wrap.can-scroll-left::before { opacity: 1; }
 .cmp-wrap.can-scroll-right::after { opacity: 1; }
 .cmp-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }
-.cmp-table { border-collapse: separate; border-spacing: 0; width: 100%; min-width: 44rem; font-size: .9rem; overflow-wrap: normal; word-break: normal; }
-.cmp-table th, .cmp-table td { text-align: left; padding: .78rem 1rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+.cmp-table { border-collapse: separate; border-spacing: 0; width: 100%; min-width: 42rem; font-size: .89rem; overflow-wrap: normal; word-break: normal; }
+.cmp-table th, .cmp-table td { text-align: left; padding: .78rem .95rem; border-bottom: 1px solid var(--line); vertical-align: top; line-height: 1.52; }
 .cmp-table tr:last-child td { border-bottom: 0; }
-.cmp-table thead th { background: var(--soft); font: 700 .8rem var(--sans); color: var(--muted); }
-.cmp-table th:first-child, .cmp-table td:first-child { position: sticky; left: 0; z-index: 2; background: var(--panel); width: 24%; }
+.cmp-table thead th { background: var(--soft); font: 700 .79rem var(--sans); color: var(--muted); }
+.cmp-table th:first-child, .cmp-table td:first-child { position: sticky; left: 0; z-index: 2; background: var(--panel); width: 22%; }
 .cmp-table thead th:first-child { background: var(--soft); z-index: 3; }
 .cmp-wrap.can-scroll-left .cmp-table th:first-child, .cmp-wrap.can-scroll-left .cmp-table td:first-child { box-shadow: 1px 0 0 var(--line), 6px 0 12px -6px var(--cmp-shadow); }
-.cmp-table th.col-ours, .cmp-table td.col-ours { background: var(--accent-bg); border-left: 2px solid var(--accent); color: var(--text); font-weight: 600; }
-.cmp-table thead th.col-ours { color: var(--accent); }
-.cmp-table td:first-child { font-weight: 600; color: var(--text); }
-.cmp-table td.dim { color: var(--muted); }
+.cmp-table td:first-child { font-weight: 640; color: var(--text); }
+.cmp-table th.col-status, .cmp-table td.col-status { width: 18%; white-space: nowrap; }
+.cmp-table td.col-decision { color: var(--text2); }
 .cmp-table code { overflow-wrap: break-word; }
-.ok-mark { color: var(--green); font-weight: 700; margin-right: .25rem; }
-.no-mark { color: var(--muted); margin-right: .25rem; }
+.status-chip { display: inline-flex; align-items: center; gap: .3rem; font: 650 .74rem var(--mono); padding: .16rem .52rem; border-radius: 6px; }
+.status-chip.aligned { background: var(--green-bg); color: var(--green); }
+.status-chip.partial { background: var(--amber-bg); color: var(--amber); }
+.status-chip.missing { background: var(--soft2); color: var(--text2); border: 1px solid var(--line); }
 
+/* BENTO */
 .bento { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 1rem; }
 .bento-card {
-  background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 1.45rem 1.5rem;
-  box-shadow: var(--shadow-s); transition: transform .18s ease, border-color .18s ease, box-shadow .2s ease;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 1.35rem 1.45rem;
+  box-shadow: var(--shadow-s); transition: border-color .16s ease;
 }
-.bento-card:hover { transform: translateY(-2px); border-color: var(--accent-line); box-shadow: var(--shadow); }
+.bento-card:hover { border-color: var(--line2); }
 .bento-wide { grid-column: span 7; }
 .bento-narrow { grid-column: span 5; }
+.bento-half { grid-column: span 6; }
 .bento-full { grid-column: span 12; }
-.bento-tag { display: inline-block; font: 700 .7rem var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent); margin-bottom: .5rem; }
-.bento-card h3 { font-size: 1.18rem; margin: 0 0 .5rem; letter-spacing: -.025em; }
-.bento-card p { margin: 0; color: var(--muted); font-size: .92rem; }
-.bento-code { margin: .85rem 0 0; padding: .75rem .9rem; font-size: .78rem; border-radius: 12px; background: var(--soft); border: 1px solid var(--line); }
+.bento-tag { display: inline-block; font: 700 .68rem var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--muted); margin-bottom: .45rem; }
+.bento-card h3 { font-size: 1.12rem; margin: 0 0 .48rem; letter-spacing: -.022em; }
+.bento-card p { margin: 0; color: var(--muted); font-size: .9rem; line-height: 1.58; }
+.bento-code { margin: .82rem 0 0; padding: .74rem .88rem; font-size: .78rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); }
+.case-list { margin: .75rem 0 0; padding: 0; list-style: none; display: grid; gap: .45rem; }
+.case-list li { padding: .55rem .72rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); font-size: .86rem; color: var(--text2); }
+.case-list strong { font-family: var(--mono); font-size: .8rem; margin-right: .35rem; }
+.case-note { margin-top: .7rem !important; font-size: .82rem !important; color: var(--muted); }
 
 /* OAuth & Hybrid Failover + Channel Upgrade */
-.oauth-preview { display: grid; gap: .45rem; margin: .85rem 0 .2rem; }
-.oauth-row { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .55rem; padding: .52rem .72rem; border-radius: 11px; background: var(--soft); border: 1px solid var(--line); font-size: .78rem; }
-.oauth-dot { width: .46rem; height: .46rem; border-radius: 50%; flex: none; }
+.oauth-preview { display: grid; gap: .42rem; margin: .8rem 0 .2rem; }
+.oauth-row { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .55rem; padding: .5rem .7rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); font-size: .78rem; }
+.oauth-dot { width: .44rem; height: .44rem; border-radius: 50%; flex: none; }
 .oauth-dot.ok { background: var(--green); }
 .oauth-dot.amber { background: var(--amber); }
 .oauth-dot.err { background: var(--red); }
 .oauth-name { font: 700 .78rem var(--mono); color: var(--text); }
-.oauth-pill { font: 650 .68rem var(--mono); padding: .1rem .48rem; border-radius: 999px; background: var(--soft2); color: var(--muted); }
+.oauth-pill { font: 650 .67rem var(--mono); padding: .1rem .46rem; border-radius: 6px; background: var(--soft2); color: var(--muted); }
 .oauth-pill.ok { background: var(--green-bg); color: var(--green); }
 .oauth-pill.amber { background: var(--amber-bg); color: var(--amber); }
 .oauth-pill.err { background: var(--red-bg); color: var(--red); }
-.oauth-meta { margin-left: auto; font: 500 .72rem var(--mono); color: var(--muted); }
-.hybrid-chain { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .85rem 0 .25rem; }
-.hybrid-node { display: inline-flex; align-items: center; gap: .34rem; padding: .34rem .62rem; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); font: 600 .75rem var(--mono); color: var(--text); }
-.hybrid-node.sub { background: var(--accent-bg); border-color: var(--accent-line); color: var(--accent); }
-.hybrid-role { font: 700 .63rem var(--mono); padding: .06rem .32rem; border-radius: 5px; background: var(--panel); color: var(--muted); }
+.oauth-meta { margin-left: auto; font: 500 .71rem var(--mono); color: var(--muted); }
+.hybrid-chain { display: flex; flex-wrap: wrap; align-items: center; gap: .38rem; margin: .8rem 0 .2rem; }
+.hybrid-node { display: inline-flex; align-items: center; gap: .32rem; padding: .32rem .6rem; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); font: 600 .74rem var(--mono); color: var(--text); }
+.hybrid-node.sub { background: var(--soft2); border-color: var(--line2); }
+.hybrid-role { font: 700 .62rem var(--mono); padding: .06rem .3rem; border-radius: 4px; background: var(--panel); color: var(--muted); }
 .hybrid-node.sub .hybrid-role { background: var(--green-bg); color: var(--green); }
-.hybrid-arrow { color: var(--muted); font: 600 .76rem var(--mono); }
-.upgrade-bar { display: flex; align-items: center; gap: .55rem; margin-top: .75rem; padding: .34rem .34rem .34rem .9rem; background: var(--soft); border: 1px solid var(--line); border-radius: 14px; }
-.upgrade-bar .prompt { font-family: var(--mono); color: var(--accent); font-weight: 700; flex: none; }
+.hybrid-arrow { color: var(--muted); font: 600 .75rem var(--mono); }
+.upgrade-bar { display: flex; align-items: center; gap: .52rem; margin-top: .72rem; padding: .32rem .32rem .32rem .85rem; background: var(--soft); border: 1px solid var(--line); border-radius: 10px; }
+.upgrade-bar .prompt { font-family: var(--mono); color: var(--muted); font-weight: 700; flex: none; }
 .upgrade-bar code { flex: 1; min-width: 0; background: none; padding: 0; overflow-x: auto; white-space: nowrap; font-size: .78rem; color: var(--text); scrollbar-width: none; }
-.upgrade-note { margin: .6rem 0 0 !important; font-size: .82rem !important; color: var(--muted); }
+.upgrade-note { margin: .58rem 0 0 !important; font-size: .82rem !important; color: var(--muted); }
 
-.showcase { padding-block: 1.5rem 2rem; }
-.showcase img { width: 100%; height: auto; display: block; border: 1px solid var(--line); border-radius: 22px; box-shadow: var(--shadow); }
-
-.grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 20px; padding: 1.4rem; box-shadow: var(--shadow-s); transition: transform .18s ease, border-color .18s ease; }
-.card:hover { transform: translateY(-2px); border-color: var(--line2); }
-.card p { margin: 0; color: var(--muted); }
-.card .icon { display: block; margin-bottom: .6rem; }
+.grid { display: grid; gap: .95rem; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 1.3rem; box-shadow: var(--shadow-s); transition: border-color .16s ease; }
+.card:hover { border-color: var(--line2); }
+.card p { margin: 0; color: var(--muted); font-size: .9rem; }
+.card .icon { display: block; margin-bottom: .55rem; }
 .grid > *, .two > *, .hero > * { min-width: 0; }
-.two { display: grid; gap: 1.5rem; grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr)); }
-ul.facts { padding-left: 1.2rem; margin: 0; color: var(--muted); }
+.two { display: grid; gap: 1.4rem; grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr)); }
+ul.facts { padding-left: 1.2rem; margin: 0; color: var(--muted); font-size: .92rem; }
 ul.facts li { margin-bottom: .45rem; }
-table.std { border-collapse: collapse; width: 100%; font-size: .9rem; }
-table.std th, table.std td { text-align: left; padding: .55rem .65rem; border-bottom: 1px solid var(--line); vertical-align: top; }
-table.std th { font-weight: 600; color: var(--muted); font-size: .82rem; }
+table.std { border-collapse: collapse; width: 100%; font-size: .88rem; }
+table.std th, table.std td { text-align: left; padding: .54rem .64rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.std th { font-weight: 600; color: var(--muted); font-size: .8rem; }
 .scroll { overflow-x: auto; }
-.badge { display: inline-flex; align-items: center; gap: .35rem; font: 600 .74rem/1.2 var(--mono); padding: .26rem .65rem; border-radius: 999px; background: var(--soft2); color: var(--muted); }
+.badge { display: inline-flex; align-items: center; gap: .34rem; font: 600 .73rem/1.2 var(--mono); padding: .24rem .6rem; border-radius: 6px; background: var(--soft2); color: var(--text2); }
 .badge.ok { color: var(--green); background: var(--green-bg); }
 .badge.warn { color: var(--red); background: var(--red-bg); }
-.caption { font-size: .84rem; color: var(--muted); margin: .6rem 0 0; text-align: center; }
+.caption { font-size: .83rem; color: var(--muted); margin: .6rem 0 0; text-align: center; }
 
 .dl-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .85rem; }
-.dl { display: grid; gap: .18rem; padding: 1.15rem 1.2rem; border-radius: 18px; border: 1px solid var(--line); background: var(--panel); color: var(--text); text-decoration: none; transition: transform .16s, border-color .16s, box-shadow .2s; }
-.dl:hover { border-color: var(--accent-line); transform: translateY(-2px); box-shadow: var(--shadow); }
-.dl svg { margin-bottom: .35rem; }
-.dl b { font-size: 1.02rem; } .dl span { color: var(--muted); font-size: .8rem; }
-.dl[aria-current="true"] { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+.dl { display: grid; gap: .18rem; padding: 1.1rem 1.15rem; border-radius: 14px; border: 1px solid var(--line); background: var(--panel); color: var(--text); text-decoration: none; transition: border-color .15s, background .15s; }
+.dl:hover { border-color: var(--line2); background: var(--soft); }
+.dl svg { margin-bottom: .32rem; }
+.dl b { font-size: 1rem; } .dl span { color: var(--muted); font-size: .8rem; }
+.dl[aria-current="true"] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
 
-.agent-card { display: grid; grid-template-columns: minmax(0, .75fr) minmax(0, 1.25fr); gap: 1.5rem; align-items: center; border: 1px solid var(--line); border-radius: 24px; background: var(--panel); padding: clamp(1.25rem, 3vw, 2rem); box-shadow: var(--shadow); }
-.agent-box { background: var(--soft); border: 1px solid var(--line); border-radius: 16px; padding: 1.1rem 1.15rem; display: grid; gap: .8rem; justify-items: start; }
-.agent-box p { margin: 0; font-size: .92rem; }
+.agent-card { display: grid; grid-template-columns: minmax(0, .75fr) minmax(0, 1.25fr); gap: 1.4rem; align-items: center; border: 1px solid var(--line); border-radius: 18px; background: var(--panel); padding: clamp(1.2rem, 3vw, 1.85rem); box-shadow: var(--shadow-s); }
+.agent-box { background: var(--soft); border: 1px solid var(--line); border-radius: 12px; padding: 1rem 1.1rem; display: grid; gap: .75rem; justify-items: start; }
+.agent-box p { margin: 0; font-size: .9rem; }
 
 .mode-switch-wrap { text-align: center; }
-.mode-switch { display: inline-flex; gap: .25rem; padding: .25rem; margin: 0 auto 1.3rem; background: var(--soft2); border-radius: 999px; }
-.mode-btn { appearance: none; border: 0; background: transparent; color: var(--muted); font: 600 .9rem/1.2 var(--sans); min-height: 2.5rem; padding: .5rem 1.15rem; border-radius: 999px; cursor: pointer; transition: background .15s, color .15s; }
-.mode-btn[aria-selected="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(15, 23, 42, .12); }
-.onboard-card { background: var(--panel); border: 1px solid var(--line); border-radius: 24px; padding: clamp(1.2rem, 3vw, 1.9rem); box-shadow: var(--shadow); }
+.mode-switch { display: inline-flex; gap: .22rem; padding: .22rem; margin: 0 auto 1.2rem; background: var(--soft2); border-radius: 10px; }
+.mode-btn { appearance: none; border: 0; background: transparent; color: var(--muted); font: 600 .88rem/1.2 var(--sans); min-height: 2.35rem; padding: .46rem 1.05rem; border-radius: 8px; cursor: pointer; transition: background .15s, color .15s; }
+.mode-btn[aria-selected="true"] { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(15, 23, 42, .10); }
+.onboard-card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: clamp(1.15rem, 3vw, 1.8rem); box-shadow: var(--shadow-s); }
 .onboard-card[hidden] { display: none; }
-.onboard-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .75rem 1.25rem; margin-bottom: 1.25rem; }
-.onboard-top h2 { font-size: clamp(1.25rem, 2.4vw, 1.65rem); margin: 0 0 .25rem; }
-.onboard-sub { margin: 0; color: var(--muted); font-size: .94rem; max-width: 40rem; }
-.steps-grid { display: grid; gap: .8rem; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 1rem 0 1.25rem; }
-.step-item { background: var(--soft); border: 1px solid var(--line); border-radius: 16px; padding: 1rem 1.05rem; }
-.step-num { display: inline-flex; align-items: center; justify-content: center; width: 1.6rem; height: 1.6rem; border-radius: 999px; margin-bottom: .5rem; background: var(--ink); color: var(--ink-text); font: 650 .78rem var(--mono); }
-.step-item h3 { font-size: .96rem; margin: 0 0 .3rem; }
-.step-item p { margin: 0; color: var(--muted); font-size: .88rem; line-height: 1.5; }
-.os-row { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: 1rem; }
-.pill-btn { appearance: none; background: var(--soft); color: var(--muted); border: 1px solid var(--line); border-radius: 999px; min-height: 2.4rem; padding: .38rem .95rem; font: 600 .84rem/1.2 var(--sans); cursor: pointer; }
+.onboard-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .75rem 1.2rem; margin-bottom: 1.15rem; }
+.onboard-top h2 { font-size: clamp(1.22rem, 2.2vw, 1.55rem); margin: 0 0 .25rem; }
+.onboard-sub { margin: 0; color: var(--muted); font-size: .92rem; max-width: 42rem; }
+.steps-grid { display: grid; gap: .78rem; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: .95rem 0 1.15rem; }
+.step-item { background: var(--soft); border: 1px solid var(--line); border-radius: 12px; padding: .95rem 1rem; }
+.step-num { display: inline-flex; align-items: center; justify-content: center; width: 1.55rem; height: 1.55rem; border-radius: 6px; margin-bottom: .45rem; background: var(--ink); color: var(--ink-text); font: 650 .76rem var(--mono); }
+.step-item h3 { font-size: .94rem; margin: 0 0 .28rem; }
+.step-item p { margin: 0; color: var(--muted); font-size: .86rem; line-height: 1.5; }
+.os-row { display: flex; flex-wrap: wrap; gap: .38rem; margin-bottom: .95rem; }
+.pill-btn { appearance: none; background: var(--soft); color: var(--muted); border: 1px solid var(--line); border-radius: 8px; min-height: 2.25rem; padding: .34rem .85rem; font: 600 .82rem/1.2 var(--sans); cursor: pointer; }
 .pill-btn[aria-pressed="true"] { background: var(--ink); color: var(--ink-text); border-color: var(--ink); }
-.troubleshoot { margin-top: 1.15rem; padding-top: 1.1rem; border-top: 1px solid var(--line); }
-.troubleshoot-title { font-size: .92rem; font-weight: 600; margin: 0 0 .6rem; }
-.trouble-box { margin-top: .75rem; padding: .9rem 1rem; border-radius: 14px; background: var(--soft); border: 1px solid var(--line); font-size: .9rem; }
-.trouble-box strong { display: block; margin-bottom: .25rem; color: var(--accent); }
+.troubleshoot { margin-top: 1.1rem; padding-top: 1.05rem; border-top: 1px solid var(--line); }
+.troubleshoot-title { font-size: .9rem; font-weight: 600; margin: 0 0 .55rem; }
+.trouble-box { margin-top: .7rem; padding: .85rem .95rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); font-size: .88rem; }
+.trouble-box strong { display: block; margin-bottom: .22rem; color: var(--text); }
 .trouble-box p { margin: 0; color: var(--muted); }
-.fallback-box { margin-top: 1.15rem; padding: 1rem 1.1rem; border-radius: 16px; background: var(--accent-bg); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem 1rem; }
-.fallback-box h3 { font-size: .96rem; margin: 0 0 .2rem; }
-.fallback-box p { margin: 0; font-size: .88rem; color: var(--muted); max-width: 34rem; }
-.test-pkg-note { margin-top: 1rem; padding: .8rem 1rem; border-radius: 14px; background: var(--soft); border: 1px dashed var(--line2); font-size: .86rem; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .75rem; }
+.fallback-box { margin-top: 1.1rem; padding: .95rem 1.05rem; border-radius: 12px; background: var(--soft); border: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem 1rem; }
+.fallback-box h3 { font-size: .94rem; margin: 0 0 .2rem; }
+.fallback-box p { margin: 0; font-size: .86rem; color: var(--muted); max-width: 34rem; }
+.test-pkg-note { margin-top: .95rem; padding: .78rem .95rem; border-radius: 10px; background: var(--soft); border: 1px dashed var(--line2); font-size: .84rem; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .72rem; }
 
-.demo { margin: 1.5rem auto 2.2rem; max-width: 64rem; text-align: center; }
-.demo img, #desktop picture img { width: 100%; height: auto; display: block; border-radius: 18px; border: 1px solid var(--line); box-shadow: var(--shadow); }
-#desktop img { display: block; width: 100%; height: auto; border-radius: 16px; border: 1px solid var(--line); }
-#desktop picture { display: block; max-width: 62rem; margin: 1.5rem auto; }
+.demo { margin: 1.4rem auto 2rem; max-width: 62rem; text-align: center; }
+.demo img, #desktop picture img { width: 100%; height: auto; display: block; border-radius: 14px; border: 1px solid var(--line); box-shadow: var(--shadow-s); }
+#desktop img { display: block; width: 100%; height: auto; border-radius: 14px; border: 1px solid var(--line); }
+#desktop picture { display: block; max-width: 60rem; margin: 1.4rem auto; }
 #desktop .two { align-items: center; }
-.flow { display: flex; flex-wrap: wrap; gap: .7rem; align-items: center; }
-.flow span { padding: .5rem .8rem; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+.flow { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; }
+.flow span { padding: .48rem .78rem; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: .9rem; }
 .flow b { color: var(--muted); }
-.flow-side { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin: .85rem 0 1rem; font-size: .9rem; color: var(--muted); }
-.flow-side span { padding: .38rem .72rem; background: var(--soft); border: 1px dashed var(--line2); border-radius: 12px; color: var(--text); }
+.flow-side { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; margin: .8rem 0 .95rem; font-size: .88rem; color: var(--muted); }
+.flow-side span { padding: .36rem .68rem; background: var(--soft); border: 1px dashed var(--line2); border-radius: 10px; color: var(--text); }
 
-/* STAR CTA & FOOTER */
+/* COMMUNITY / STAR CTA & FOOTER */
 .star-banner {
-  border: 1px solid var(--accent-line); border-radius: 24px; background: var(--soft);
-  padding: clamp(1.5rem, 3.5vw, 2.4rem); display: flex; flex-wrap: wrap;
-  align-items: center; justify-content: space-between; gap: 1.2rem;
+  border: 1px solid var(--line2); border-radius: 18px; background: var(--soft);
+  padding: clamp(1.35rem, 3.2vw, 2.1rem); display: flex; flex-wrap: wrap;
+  align-items: center; justify-content: space-between; gap: 1.1rem;
 }
-.star-banner h2 { font-size: clamp(1.45rem, 2.5vw, 2rem); margin: 0 0 .35rem; }
-.star-banner p { margin: 0; color: var(--muted); max-width: 38rem; }
-footer { padding-block: 2.2rem 3rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .86rem; }
-footer p { margin: .35rem 0; }
+.star-banner h2 { font-size: clamp(1.35rem, 2.3vw, 1.85rem); margin: 0 0 .32rem; }
+.star-banner p { margin: 0; color: var(--muted); max-width: 40rem; font-size: .92rem; }
+footer { padding-block: 2rem 2.8rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .84rem; }
+footer p { margin: .38rem 0; }
 footer a { color: var(--muted); }
 footer a:hover { color: var(--text); }
 
@@ -534,16 +611,16 @@ footer a:hover { color: var(--text); }
   html { scroll-padding-top: 7.5rem; }
   section[id], .stage[id] { scroll-margin-top: 7.5rem; }
   .hero { grid-template-columns: minmax(0, 1fr); }
-  .hero-copy { max-width: 44rem; }
-  .metric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .bento-wide, .bento-narrow { grid-column: span 12; }
+  .hero-copy { max-width: 46rem; }
+  .changes-grid, .scope-grid { grid-template-columns: minmax(0, 1fr); }
+  .bento-wide, .bento-narrow, .bento-half { grid-column: span 12; }
   .agent-card { grid-template-columns: minmax(0, 1fr); }
   .dl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 52rem) {
   html { scroll-padding-top: 1.5rem; }
   section[id], .stage[id] { scroll-margin-top: 1.5rem; }
-  .stage { grid-template-columns: minmax(0, 1fr); padding: .85rem; }
+  .stage { grid-template-columns: minmax(0, 1fr); padding: .82rem; }
   .steps-grid { grid-template-columns: minmax(0, 1fr); }
   header.top { position: static; }
   header.top nav { order: 3; width: 100%; }
@@ -551,25 +628,25 @@ footer a:hover { color: var(--text); }
 @media (max-width: 36rem) {
   .wrap, .wrap-wide { width: 100%; max-width: 100%; padding-inline: .85rem; }
   .top-inner { padding: .45rem 0; gap: .38rem .55rem; }
-  header nav { gap: .12rem .75rem; }
-  header nav a { font-size: .82rem; padding: .18rem 0; }
+  header nav { gap: .12rem .7rem; }
+  header nav a { font-size: .8rem; padding: .16rem 0; }
   .top-actions { margin-left: 0; width: 100%; justify-content: flex-start; flex-wrap: wrap; }
-  .hero { padding-top: .95rem; }
-  .overline { padding: .24rem .6rem .24rem .36rem; font-size: .72rem; border-radius: 14px; margin-bottom: .75rem; }
-  .duo, .agents, .metric-grid, .dl-grid { grid-template-columns: minmax(0, 1fr); }
+  .hero { padding-top: 1rem; }
+  .notice-bar { padding: .46rem .65rem; font-size: .77rem; }
+  .duo, .agents, .dl-grid { grid-template-columns: minmax(0, 1fr); }
   .cta-row .btn { width: 100%; }
-  .stage { padding: .65rem; border-radius: 20px; }
-  .win-body { padding: .6rem; }
+  .stage { padding: .62rem; border-radius: 16px; }
+  .win-body { padding: .58rem; }
   .c-actions .btn { flex: 1 1 auto; }
-  section.block { padding-block: 2.3rem; }
-  pre { font-size: .77rem; padding: .8rem .9rem; white-space: pre; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-  .bento-card { padding: 1.1rem 1.05rem; }
+  section.block { padding-block: 2.2rem; }
+  pre { font-size: .76rem; padding: .78rem .88rem; white-space: pre; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .bento-card { padding: 1.08rem 1rem; }
   .oauth-meta { margin-left: 0; width: 100%; }
   .c-log li { grid-template-columns: 2.55rem minmax(0, 1fr); }
   .c-log .detail { grid-column: 1 / -1; }
-  .phone { width: 100%; max-width: 15.5rem; }
-  .cmp-table { min-width: 42rem; font-size: .84rem; }
-  .cmp-table th, .cmp-table td { padding: .64rem .75rem; }
+  .phone { width: 100%; max-width: 15.2rem; }
+  .cmp-table { min-width: 40rem; font-size: .83rem; }
+  .cmp-table th, .cmp-table td { padding: .62rem .72rem; }
   .cmp-table th:first-child, .cmp-table td:first-child { width: 8rem; min-width: 8rem; max-width: 8.75rem; }
 }
 </style>
@@ -577,19 +654,19 @@ footer a:hover { color: var(--text); }
 <a class="skip" href="#main"><span data-i18n="skip">Skip to content</span></a>
 <header class="top">
   <div class="wrap-wide top-inner">
-    <a class="brand" href="./"><img data-themed-light="mark.svg" data-themed-dark="mark-dark.svg" src="mark.svg" width="28" height="28" alt=""><span>Magpie-Rust</span><span class="brand-ver">v0.12.7</span></a>
+    <a class="brand" href="./"><img data-themed-light="mark.svg" data-themed-dark="mark-dark.svg" src="mark.svg" width="26" height="26" alt=""><span>Magpie-Rust</span><span class="brand-ver">v0.12.7</span></a>
     <nav>
-      <a href="#live-demo"><span data-i18n="navDemo">Live Demo</span></a>
-      <a href="#compare"><span data-i18n="navCompare">Compare</span></a>
-      <a href="#oauth-hybrid"><span data-i18n="navOAuthHybrid">OAuth &amp; Hybrid</span></a>
-      <a href="#privacy-sharing"><span data-i18n="navPrivacySharing">Privacy &amp; Sharing</span></a>
+      <a href="#live-demo"><span data-i18n="navDemo">Demo</span></a>
+      <a href="#compare"><span data-i18n="navCompare">Migration</span></a>
+      <a href="#failover-example"><span data-i18n="navExample">429 &amp; 503</span></a>
+      <a href="#changes"><span data-i18n="navChanges">Changes</span></a>
       <a href="#download"><span data-i18n="navDownload">Download</span></a>
       <a href="#install"><span data-i18n="install">Install</span></a>
       <a href="#cli">CLI</a>
     </nav>
     <div class="top-actions">
       <a class="star-btn" href="https://github.com/wnzai/magpie-rust" target="_blank" rel="noopener" aria-label="Star wnzai/magpie-rust on GitHub">
-        <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
         <span data-i18n="starCta">Star</span>
         <span class="star-count" data-gh-stars hidden></span>
       </a>
@@ -613,10 +690,14 @@ footer a:hover { color: var(--text); }
   <div class="hero-wrap">
     <section class="hero wrap-wide" id="top">
       <div class="hero-copy">
-        <p class="overline"><img class="overline-mark" data-themed-light="mark.svg" data-themed-dark="mark-dark.svg" src="mark.svg" width="22" height="22" alt=""><b>PURE RUST</b><span class="led"></span><span data-i18n="heroOverlineV2">6.7 MiB seatbelt for API keys · 17× smaller · MIT</span></p>
-        <h1 data-i18n="heroTitle">No 2 AM 429s. No runaway bills.</h1>
-        <p class="tagline"><span class="rs">magpie-rust</span> <span data-i18n="heroTagline">The 6.7 MiB seatbelt for API-key coding agents.</span></p>
-        <p class="lead"><span data-i18n="headline">2 AM: Claude Code hits a 429 and freezes — or a looping agent burns through your API bill overnight. Built for API keys, key-based coding plans (GLM, Kimi, DeepSeek), and local models — plus same-agent subscription passthrough (no cross-agent OAuth sharing): 429 auto-failover, cross-protocol failover, zero 5xx double-billing, per-task anti-loop budgets, a phone kill-switch, and byte-exact .magpie-rust.bak restore.</span></p>
+        <div class="notice-bar" role="note" aria-label="Independent project notice">
+          <span class="notice-badge" data-i18n="unofficialBadge">INDEPENDENT · UNOFFICIAL</span>
+          <span><span data-i18n="unofficialNotice">Magpie-Rust is an independent Rust project, not affiliated with or endorsed by</span> <a href="https://github.com/yetone/magpie" target="_blank" rel="noopener">yetone/magpie</a>.</span>
+        </div>
+        <h1>Magpie-Rust</h1>
+        <p class="hero-ver-line"><span class="led" aria-hidden="true"></span><span>v0.12.7 · MIT · 127.0.0.1:8787</span></p>
+        <p class="tagline" data-i18n="heroValue">Route Claude Code, Codex, OpenCode, and Gemini CLI through one local Rust gateway using API keys, local models, or supported OAuth logins — with 429 backup failover and default-off 503 POST replay.</p>
+        <p class="lead" data-i18n="headline">A failover group can try a backup on HTTP 429, while a POST returning 503 is not replayed to another paid provider by default. Keep yetone/magpie if you depend on its plugin host, MCP Hub, or intent routing.</p>
         <div class="install-bar" role="group" aria-label="Install">
           <span class="prompt" aria-hidden="true">$</span>
           <code id="install-cmd">brew trust wnzai/tap &amp;&amp; brew install wnzai/tap/magpie-rust</code>
@@ -625,21 +706,22 @@ footer a:hover { color: var(--text); }
         <div class="cta-row">
           <a class="btn primary" data-dl-primary href="https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg">Download Desktop v0.12.7</a>
           <a class="btn hero-star-btn" href="https://github.com/wnzai/magpie-rust" target="_blank" rel="noopener">
-            <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
             <span data-i18n="starHero">Star on GitHub</span>
             <span class="star-count" data-gh-stars hidden></span>
           </a>
           <a class="btn ghost" href="#download"><span data-i18n="allPlatforms">All platforms ↓</span></a>
         </div>
         <p class="meta-note" data-dl-meta></p>
-        <div class="hero-micro">
-          <span><i></i><span data-i18n="micro1">API keys, coding plans &amp; local models</span></span>
-          <span><i></i><span data-i18n="micro2">Zero silent 5xx double-billing</span></span>
-          <span><i></i><span data-i18n="micro3">.magpie-rust.bak byte-exact restore</span></span>
+        <div class="hero-links">
+          <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotes">v0.12.7 Release Notes</span> ↗</a>
+          <a href="https://github.com/wnzai/magpie-rust/issues" target="_blank" rel="noopener"><span data-i18n="linkIssues">Open Issues</span> ↗</a>
+          <a href="https://github.com/wnzai/magpie-rust/pulls" target="_blank" rel="noopener"><span data-i18n="linkPrs">Open PRs</span> ↗</a>
+          <a href="https://github.com/wnzai/magpie-rust/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener"><span data-i18n="linkContribute">Contribute</span> ↗</a>
         </div>
       </div>
 
-      <!-- INTERACTIVE MAC CONSOLE + PHONE KILL-SWITCH -->
+      <!-- INTERACTIVE MAC CONSOLE + PHONE KILL-SWITCH (SIMULATED) -->
       <div class="stage" id="live-demo" aria-labelledby="demo-heading">
         <div class="win">
           <div class="win-bar">
@@ -650,14 +732,8 @@ footer a:hover { color: var(--text); }
           </div>
           <div class="win-body">
             <!-- LIVE PACKET ROUTING CANVAS -->
-            <div class="flow-box" aria-label="Live request routing animation">
-              <svg class="flow-svg" viewBox="0 0 540 162" width="540" height="162" role="img" aria-label="Agent sends request through magpie-rust; provider 1 flashes 429 red and packet hops to provider 2 green 200 OK.">
-                <defs>
-                  <filter id="liveGlow" x="-80%" y="-80%" width="260%" height="260%">
-                    <feGaussianBlur stdDeviation="2.8" result="b"/>
-                    <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-                  </filter>
-                </defs>
+            <div class="flow-box" aria-label="Simulated request routing diagram">
+              <svg class="flow-svg" viewBox="0 0 540 162" width="540" height="162" role="img" aria-label="Simulated request path from agent through magpie-rust to providers, showing 429 failover and default-off 503 replay.">
                 <!-- Wires -->
                 <path id="w-in" class="wire wire-in" d="M 116 81 C 142 81, 146 81, 174 81"/>
                 <path id="w-p0" class="wire" d="M 278 72 C 312 72, 316 30, 352 30"/>
@@ -666,57 +742,57 @@ footer a:hover { color: var(--text); }
 
                 <!-- Agent Box -->
                 <g>
-                  <rect x="6" y="48" width="110" height="66" rx="11" class="node-bg"/>
+                  <rect x="6" y="48" width="110" height="66" rx="10" class="node-bg"/>
                   <text x="18" y="70" class="node-title" id="flow-agent-name">Claude Code</text>
                   <text x="18" y="87" class="node-sub" id="flow-agent-path">/v1/messages</text>
-                  <text x="18" y="103" class="node-sub" id="flow-agent-route">group/opus-pool</text>
+                  <text x="18" y="103" class="node-sub" id="flow-agent-route">group/sub-hybrid</text>
                 </g>
 
                 <!-- Gateway Hub -->
                 <g>
-                  <rect x="174" y="42" width="104" height="78" rx="13" class="node-hub"/>
+                  <rect x="174" y="42" width="104" height="78" rx="11" class="node-hub"/>
                   <text x="226" y="68" text-anchor="middle" class="hub-title">magpie-rust</text>
                   <text x="226" y="85" text-anchor="middle" class="hub-sub">127.0.0.1:8787</text>
-                  <text x="226" y="104" text-anchor="middle" class="node-sub" id="flow-hub-tag" style="fill:#94A3B8">429 → auto-hop</text>
+                  <text x="226" y="104" text-anchor="middle" class="node-sub" id="flow-hub-tag" style="fill:#94A3B8">429 hop · 503 stop</text>
                 </g>
 
                 <!-- Provider 0: Codex OAuth Subscription -->
                 <g id="p-node-0" class="p-node">
-                  <rect x="352" y="10" width="182" height="40" rx="10" class="node-bg"/>
+                  <rect x="352" y="10" width="182" height="40" rx="9" class="node-bg"/>
                   <text x="364" y="27" class="node-title">Codex OAuth</text>
                   <text x="364" y="41" class="node-sub">gpt-5.3-codex · sub</text>
-                  <rect x="484" y="20" width="40" height="20" rx="10" class="p-badge-bg"/>
+                  <rect x="484" y="20" width="40" height="20" rx="8" class="p-badge-bg"/>
                   <text x="504" y="33.5" text-anchor="middle" class="p-badge-txt" id="p-badge-0">LIVE</text>
                 </g>
 
                 <!-- Provider 1: OpenAI API Fallback -->
                 <g id="p-node-1" class="p-node">
-                  <rect x="352" y="61" width="182" height="40" rx="10" class="node-bg"/>
+                  <rect x="352" y="61" width="182" height="40" rx="9" class="node-bg"/>
                   <text x="364" y="78" class="node-title">OpenAI API</text>
                   <text x="364" y="92" class="node-sub">gpt-5.5 · api</text>
-                  <rect x="484" y="71" width="40" height="20" rx="10" class="p-badge-bg"/>
+                  <rect x="484" y="71" width="40" height="20" rx="8" class="p-badge-bg"/>
                   <text x="504" y="84.5" text-anchor="middle" class="p-badge-txt" id="p-badge-1">READY</text>
                 </g>
 
                 <!-- Provider 2: DeepSeek API Fallback -->
                 <g id="p-node-2" class="p-node">
-                  <rect x="352" y="112" width="182" height="40" rx="10" class="node-bg"/>
+                  <rect x="352" y="112" width="182" height="40" rx="9" class="node-bg"/>
                   <text x="364" y="129" class="node-title">DeepSeek API</text>
                   <text x="364" y="143" class="node-sub">deepseek-v4 · api</text>
-                  <rect x="484" y="122" width="40" height="20" rx="10" class="p-badge-bg"/>
+                  <rect x="484" y="122" width="40" height="20" rx="8" class="p-badge-bg"/>
                   <text x="504" y="135.5" text-anchor="middle" class="p-badge-txt" id="p-badge-2">READY</text>
                 </g>
 
                 <!-- Animated Request Packet Dot -->
-                <circle id="flow-pkt" cx="116" cy="81" r="5.2" fill="#2563EB" opacity="0" filter="url(#liveGlow)"/>
+                <circle id="flow-pkt" cx="116" cy="81" r="4.8" fill="#18202C" opacity="0"/>
               </svg>
               <div class="pause-banner" aria-hidden="true">
-                <span class="pause-chip">■ PAUSED · HTTP 503 · ALL ROUTES STOPPED</span>
+                <span class="pause-chip">■ PAUSED · HTTP 503 · NEW REQUESTS BLOCKED</span>
               </div>
             </div>
 
-            <div class="win-dimmable" style="display:grid;gap:.55rem;">
-              <div class="cmd" id="c-cmd"><span id="c-cmd-text">magpie-rust claude group/opus-pool</span></div>
+            <div class="win-dimmable" style="display:grid;gap:.52rem;">
+              <div class="cmd" id="c-cmd"><span id="c-cmd-text">magpie-rust use work</span></div>
               <div>
                 <p class="c-label"><span data-i18n="cAgents">Agents → provider/model</span><span class="mono" data-i18n="cAgentsHint">click to switch</span></p>
                 <div class="agents" id="c-agents"></div>
@@ -735,12 +811,13 @@ footer a:hover { color: var(--text); }
                     <p class="c-label"><span data-i18n="cBudget">TASK BUDGET · refactor-42</span><span class="mono" id="c-budget">0 / 8</span></p>
                     <div class="meter segmented" id="c-meter" aria-hidden="true"></div>
                   </div>
-                  <p class="c-label" style="margin:0;"><span data-i18n="cPoolStat">5xx replay</span><span class="mono" style="color:var(--green)">SAFE OFF</span></p>
+                  <p class="c-label" style="margin:0;"><span data-i18n="cPoolStat">503 POST replay</span><span class="mono" style="color:var(--green)">OFF</span></p>
                 </div>
               </div>
               <ol class="c-log" id="c-log" aria-live="polite"></ol>
               <div class="c-actions">
-                <button type="button" class="btn accent" id="c-sim429" data-i18n="cSim429">⚡ Simulate 429</button>
+                <button type="button" class="btn accent" id="c-sim429" data-i18n="cSim429">Simulate 429</button>
+                <button type="button" class="btn" id="c-sim503" data-i18n="cSim503">Simulate 503</button>
                 <button type="button" class="btn" id="c-send" data-i18n="cSend">Send request</button>
                 <button type="button" class="btn warn" id="c-loop" data-i18n="cLoop">Simulate loop ×4</button>
                 <button type="button" class="btn ghost" id="c-reset" data-i18n="cReset">Reset</button>
@@ -749,7 +826,7 @@ footer a:hover { color: var(--text); }
           </div>
         </div>
 
-        <div class="phone" aria-label="Phone kill-switch">
+        <div class="phone" aria-label="Simulated phone kill-switch">
           <div class="phone-screen">
             <div class="island" id="p-island" aria-hidden="true"></div>
             <div class="status-row" aria-hidden="true"><span>9:41</span><span>LAN</span></div>
@@ -759,222 +836,207 @@ footer a:hover { color: var(--text); }
               <span class="breaker-cap"><span class="breaker-word" id="c-breaker-word">PAUSE</span></span>
             </button>
             <p class="phone-hint" data-i18n="cBreakerHint">Press it. New requests get HTTP 503 locally; in-flight turns finish.</p>
-            <div class="scenes" role="group" aria-label="Scenes">
-              <button type="button" class="scene" data-scene="failover" aria-pressed="false">429 Auto-Failover</button>
-              <button type="button" class="scene" data-scene="bridge" aria-pressed="false">Cross-Protocol Bridge</button>
-              <button type="button" class="scene" data-scene="loop" aria-pressed="false">Loop Blocked</button>
-              <button type="button" class="scene" data-scene="pause" aria-pressed="false">Phone Kill-Switch</button>
+            <div class="scenes" role="group" aria-label="Simulated scenes">
+              <button type="button" class="scene" data-scene="failover" aria-pressed="false" data-i18n="scene429">429 Backup Failover</button>
+              <button type="button" class="scene" data-scene="no503" aria-pressed="false" data-i18n="scene503">503 No POST Replay</button>
+              <button type="button" class="scene" data-scene="bridge" aria-pressed="false" data-i18n="sceneBridge">Cross-Protocol Bridge</button>
+              <button type="button" class="scene" data-scene="loop" aria-pressed="false" data-i18n="sceneLoop">Loop Blocked</button>
+              <button type="button" class="scene" data-scene="pause" aria-pressed="false" data-i18n="scenePause">Phone Pause Gate</button>
             </div>
           </div>
         </div>
-        <p class="c-foot"><span data-i18n="demoBadge">INTERACTIVE DEMO · SIMULATED ONLY · NO LOCAL CONNECTION</span></p>
+        <p class="c-foot"><span data-i18n="demoBadge">SIMULATED IN BROWSER · MOCK DATA ONLY · NO LOCAL CONNECTION</span></p>
       </div>
     </section>
   </div>
 
-  <!-- MAGPIE vs MAGPIE-RUST COMPARISON DATA BAND -->
-  <section class="metric-band" id="compare" aria-label="Magpie vs Magpie-Rust comparison metrics">
+  <!-- VERSION CHANGES & COMMUNITY BAND -->
+  <section class="changes-band" id="changes" aria-label="Version changes and community links">
     <div class="wrap-wide">
-      <div class="metric-head">
-        <p class="metric-kicker" data-i18n="bandKicker">MAGPIE vs MAGPIE-RUST — VERIFIED NUMBERS</p>
-        <p class="metric-src"><a href="#verified" data-i18n="bandSource">v0.12.3 release assets · v0.5.0 local mock baseline · yetone/magpie v0.1.7254 ↗</a></p>
-      </div>
-      <div class="metric-grid">
-        <div class="metric-cell">
-          <p class="metric-label"><span data-i18n="mBinLabel">CLI Binary (macOS arm64)</span><span class="metric-pill">17× smaller</span></p>
-          <p class="metric-val"><span class="countup" data-target="6.7" data-decimals="1">6.7</span> MiB</p>
-          <p class="metric-vs" data-i18n="mBinSub">vs 111.1 MiB Magpie CLI · 6.1 MiB vs 44.5 MiB DMG</p>
-        </div>
-        <div class="metric-cell">
-          <p class="metric-label"><span data-i18n="mRamLabel">Resident Memory (RSS)</span><span class="metric-pill">Pure Rust</span></p>
-          <p class="metric-val"><span class="countup" data-target="4.6" data-decimals="1">4.6</span> MiB</p>
-          <p class="metric-vs" data-i18n="mRamVs">Idle RSS · 5.6 MiB after 2,000-req load · zero GC</p>
-        </div>
-        <div class="metric-cell">
-          <p class="metric-label"><span data-i18n="mLatLabel">Gateway Overhead (p50)</span><span class="metric-pill">Apple M5</span></p>
-          <p class="metric-val">+<span class="countup" data-target="61" data-decimals="0">61</span> µs</p>
-          <p class="metric-vs" data-i18n="mLatVs">JSON p50 · +91 µs SSE · 14.8k req/s local mock</p>
-        </div>
-        <div class="metric-cell">
-          <p class="metric-label"><span data-i18n="mApkLabel">Phone Kill-Switch APK</span><span class="metric-pill">LAN HTTPS</span></p>
-          <p class="metric-val"><span class="countup" data-target="20.5" data-decimals="1">20.5</span> KiB</p>
-          <p class="metric-vs" data-i18n="mApkVs">Offline release-signed · zero cloud · instant HTTP 503</p>
-        </div>
-      </div>
-      <div class="unique-strip">
-        <span class="unique-tag" data-i18n="uniqueTag">EXCLUSIVE IN PURE RUST</span>
-        <span class="chip"><b></b><span data-i18n="u1">5xx Anti-Double-Billing</span></span>
-        <span class="chip"><b></b><span data-i18n="u2">Per-Task Anti-Loop Budgets (HTTP 400)</span></span>
-        <span class="chip"><b></b><span data-i18n="u3">Phone One-Tap Kill-Switch (HTTP 503)</span></span>
-        <span class="chip"><b></b><span data-i18n="u4">Byte-Exact .magpie-rust.bak Restore</span></span>
-        <span class="chip"><b></b><span data-i18n="u5">Real Claude Code &amp; Codex 0.179.0 Bridges</span></span>
+      <div class="changes-grid">
+        <article class="change-card">
+          <div class="change-meta">
+            <span class="change-tag">v0.12.7</span>
+            <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotes">v0.12.7 Release Notes</span> ↗</a>
+          </div>
+          <h2 data-i18n="chg0127Title">What changed in v0.12.7</h2>
+          <p data-i18n-rich="chg0127Body">After an upgrade, `status`, `doctor`, and `up` warn if an older gateway daemon is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 requires `brew trust wnzai/tap` before installation.</p>
+        </article>
+
+        <article class="change-card">
+          <div class="change-meta">
+            <span class="change-tag">v0.12.6</span>
+            <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.12.6.md" target="_blank" rel="noopener">docs/releases/v0.12.6.md ↗</a>
+          </div>
+          <h3 data-i18n="chg0126Title">Previous patch · v0.12.6</h3>
+          <p data-i18n-rich="chg0126Body">With `up --listen`, `status` and `doctor` report the active address and flag client port mismatches. Startup errors are shown directly, boolean env vars accept `1`/`0` and `yes`/`no`, and three POST endpoints reject empty or invalid JSON locally with `400`.</p>
+          <div class="change-links">
+            <a href="https://github.com/wnzai/magpie-rust/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span data-i18n="linkChangelog">Full CHANGELOG</span> ↗</a>
+          </div>
+        </article>
+
+        <article class="change-card">
+          <div class="change-meta">
+            <span class="change-tag" data-i18n="contribTag">COMMUNITY · PR &amp; ISSUES</span>
+          </div>
+          <h3 data-i18n="contribTitle">Issues, PRs, and contributions</h3>
+          <p data-i18n="contribBody">Track released changes, report bugs or compatibility gaps, review open pull requests, and check the contributor guide before submitting patches.</p>
+          <div class="change-links">
+            <a href="https://github.com/wnzai/magpie-rust/issues" target="_blank" rel="noopener"><span data-i18n="linkIssues">Open Issues</span> ↗</a>
+            <a href="https://github.com/wnzai/magpie-rust/issues/new?template=bug_report.yml" target="_blank" rel="noopener"><span data-i18n="linkReportBug">Report Bug</span> ↗</a>
+            <a href="https://github.com/wnzai/magpie-rust/issues/new?template=feature_request.yml" target="_blank" rel="noopener"><span data-i18n="linkRequestFeat">Request Feature</span> ↗</a>
+            <a href="https://github.com/wnzai/magpie-rust/pulls" target="_blank" rel="noopener"><span data-i18n="linkPrs">Open PRs</span> ↗</a>
+            <a href="https://github.com/wnzai/magpie-rust/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener"><span data-i18n="linkContribute">Contribute</span> ↗</a>
+            <a href="https://github.com/wnzai/magpie-rust/discussions" target="_blank" rel="noopener"><span data-i18n="linkDiscussions">Discussions</span> ↗</a>
+          </div>
+        </article>
       </div>
     </div>
   </section>
 
-  <!-- ARCHITECTURE SHOWCASE SVG -->
-  <section class="wrap showcase reveal" aria-label="Architecture">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="showcase-dark.svg">
-      <img data-themed-light="showcase-light.svg" data-themed-dark="showcase-dark.svg" src="showcase-light.svg" width="1200" height="640" alt="Agents route through magpie-rust on 127.0.0.1:8787 with 429 auto-failover, OpenAI ↔ Anthropic bridging, per-task anti-loop budgets, and a phone kill-switch.">
-    </picture>
-  </section>
-
-  <!-- WHY SWITCH: HEAD-TO-HEAD MATRIX + ASYMMETRIC BENTO -->
-  <section id="why" class="block wrap reveal">
+  <!-- MIGRATION & SCOPE MATRIX -->
+  <section id="compare" class="block no-border wrap reveal">
     <div class="section-head">
-      <h2 data-i18n="whyTitle">Honest comparison</h2>
-      <p class="section-lead" data-i18n="whyLead">Use yetone/magpie if you want to sign in with ChatGPT Pro / Claude Max subscriptions. Use Magpie-Rust if you run API keys, coding plans (GLM, Kimi, DeepSeek), or local models and want a 6.7 MiB seatbelt against 429 stalls and runaway bills.</p>
+      <h2 data-i18n="whyTitle">What carries over from Magpie?</h2>
+      <p class="section-lead" data-i18n="whyLead">Compare the released versions before switching. Keep yetone/magpie if your workflow depends on its plugin host, MCP Hub, or intent routing.</p>
     </div>
+
+    <div class="scope-grid">
+      <div class="scope-card">
+        <span class="scope-pill ok" data-i18n="scopeCanBadge">MIGRATABLE</span>
+        <h3 data-i18n="scopeCanTitle">Import supported providers &amp; keys</h3>
+        <p data-i18n-rich="scopeCanBody">`import-magpie` imports supported Anthropic Messages, OpenAI Chat, and Responses providers, multi-key pools, model lists, and `quotaGroups` (with optional `--no-logins` to skip OAuth tokens).</p>
+      </div>
+      <div class="scope-card">
+        <span class="scope-pill partial" data-i18n="scopeManualBadge">MANUAL / PARTIAL</span>
+        <h3 data-i18n="scopeManualTitle">Group routing, logins &amp; client adapters</h3>
+        <p data-i18n-rich="scopeManualBody">Rebuild flat routing groups (`order` → `failover`, `rotate` → `round-robin`; check `usage`/`pace`). Supports Claude Code, Codex, OpenCode, Gemini CLI, and Codex/Claude/Gemini OAuth import.</p>
+      </div>
+      <div class="scope-card is-keep">
+        <span class="scope-pill keep" data-i18n="scopeKeepBadge">KEEP ORIGINAL MAGPIE</span>
+        <h3 data-i18n="scopeKeepTitle">Plugins, MCP Hub, Copilot &amp; sync</h3>
+        <p data-i18n="scopeKeepBody">No Bun host for provider plugins, no JS middleware hooks, no plugin tools or client plugin sync, no MCP Hub or shared skills, no smart/nested/intent routing, and no Copilot login or WebDAV/S3 sync.</p>
+      </div>
+    </div>
+
+    <p class="cmp-meta">
+      <span>Magpie-Rust v0.12.7 · yetone/magpie v0.1.7769</span>
+      <a href="https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md" target="_blank" rel="noopener"><span data-i18n="cmpRefLink">Upstream reference (v0.1.7769)</span> ↗</a>
+      <a href="https://github.com/wnzai/magpie-rust/blob/main/tests/import_magpie.rs" target="_blank" rel="noopener"><span data-i18n="cmpTestLink">Migration test suite</span> ↗</a>
+    </p>
 
     <div class="cmp-wrap" id="cmp-wrap">
       <div class="cmp-scroll scroll" id="cmp-scroll" tabindex="0">
         <table class="cmp-table">
         <thead>
           <tr>
-            <th scope="col" data-i18n="cmpDim">Dimension</th>
-            <th scope="col" class="col-ours">Magpie-Rust (v0.12.7)</th>
-            <th scope="col">Magpie (yetone/magpie)</th>
-            <th scope="col" data-i18n="cmpDirect">Direct / Unmanaged Keys</th>
+            <th scope="col" data-i18n="cmpColWorkflow">Workflow</th>
+            <th scope="col" class="col-status" data-i18n="cmpColStatus">Status</th>
+            <th scope="col" data-i18n="cmpColDecision">Migration decision (v0.12.7 vs yetone/magpie v0.1.7769)</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td data-i18n="cmpSub">Subscription sign-in (ChatGPT Pro / Claude Max)</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpSubOurs">Pure-Rust OAuth import (`codex`/`claude`/`gemini` via `auth import|status|refresh`) + subscription-first → API-key hybrid failover + zero-PII `/api/status`</span></td>
-            <td class="dim"><span class="ok-mark">✓</span><span data-i18n="cmpSubMagpie">Cross-agent subscription sharing</span></td>
-            <td class="dim"><span class="no-mark">✕</span></td>
+            <td data-i18n="mRowKeys">API keys &amp; models</td>
+            <td class="col-status"><span class="status-chip aligned" data-i18n="stMigratable">Migratable</span></td>
+            <td class="col-decision" data-i18n-rich="mRowKeysDesc">Import supported Anthropic Messages, OpenAI Chat, and Responses providers, key pools, model lists, and `quotaGroups` via `import-magpie`. Inspect skipped entries.</td>
           </tr>
           <tr>
-            <td data-i18n="cmpBin">CLI binary (macOS arm64)</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpBinOurs"><strong>6.7 MiB</strong> single Rust binary (17× smaller)</span></td>
-            <td class="dim" data-i18n="cmpBinMagpie">111.1 MiB Go binary (v0.1.7254)</td>
-            <td class="dim">—</td>
+            <td data-i18n="mRowClients">Client setup</td>
+            <td class="col-status"><span class="status-chip partial" data-i18n="stManual">Manual / Partial</span></td>
+            <td class="col-decision" data-i18n="mRowClientsDesc">Uses built-in CLI adapters for Claude Code, Codex, OpenCode, and Gemini CLI. Keep original Magpie for other integrations such as Pi.</td>
           </tr>
           <tr>
-            <td data-i18n="cmpDmg">Desktop installer (macOS)</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpDmgOurs"><strong>6.1 MiB</strong> Tauri 2 DMG (7.4× smaller)</span></td>
-            <td class="dim">44.5 MiB DMG (v0.1.7254)</td>
-            <td class="dim">—</td>
+            <td data-i18n="mRowGroups">Group routing</td>
+            <td class="col-status"><span class="status-chip partial" data-i18n="stManual">Manual / Partial</span></td>
+            <td class="col-decision" data-i18n-rich="mRowGroupsDesc">Rebuild flat groups manually: map `order` to `failover` and `rotate` to `round-robin`, and check `usage` and `pace` settings. No `smart`, nested groups, or intent classifier.</td>
           </tr>
           <tr>
-            <td data-i18n="cmpRam">Idle / loaded RAM</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpRamOurs"><strong>4.6 MiB</strong> idle · 5.6 MiB post-load</span></td>
-            <td class="dim" data-i18n="cmpRamMagpie">Go runtime + GUI shell</td>
-            <td class="dim">—</td>
+            <td data-i18n="mRowOAuth">OAuth &amp; logins</td>
+            <td class="col-status"><span class="status-chip partial" data-i18n="stManual">Manual / Partial</span></td>
+            <td class="col-decision" data-i18n-rich="mRowOAuthDesc">Import Codex, Claude, or Gemini credentials (`auth import` or `import-magpie`; pass `--no-logins` to skip). Check model and protocol. Keep original Magpie for Copilot and plugin-based sign-in.</td>
           </tr>
           <tr>
-            <td data-i18n="cmpLat">Added p50 latency</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><strong>+61 µs</strong> JSON · +91 µs SSE</td>
-            <td class="dim" data-i18n="cmpLatMagpie">Local Go proxy hop</td>
-            <td class="dim">0 µs</td>
+            <td data-i18n="mRowProvPlugins">Provider plugins</td>
+            <td class="col-status"><span class="status-chip missing" data-i18n="stKeep">Keep Magpie</span></td>
+            <td class="col-decision" data-i18n="mRowProvPluginsDesc">No Bun host for OpenCode auth plugins or pi packages. Use a supported API endpoint or keep original Magpie.</td>
           </tr>
           <tr>
-            <td data-i18n="cmpCli">Magpie-style CLI commands</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><code>claude</code>/<code>codex</code>/<code>opencode</code>/<code>gemini</code>, <code>group</code>, <code>save</code>/<code>use</code>, <code>quota</code></td>
-            <td class="dim" data-i18n="cmpCliMagpie">Native</td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpCliDirect">Hand-edit configs</span></td>
+            <td data-i18n="mRowMiddleware">Gateway middleware</td>
+            <td class="col-status"><span class="status-chip missing" data-i18n="stKeep">Keep Magpie</span></td>
+            <td class="col-decision" data-i18n-rich="mRowMiddlewareDesc">No JavaScript `onRequest`, `onEvent`, or `onResponse` hooks. Audit custom rewrite rules before switching.</td>
           </tr>
           <tr>
-            <td data-i18n="cmp429">429 &amp; cross-protocol failover</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n="cmp429Ours">Auto-hop + OpenAI ↔ Anthropic fail-closed bridge</span></td>
-            <td class="dim" data-i18n="cmpBuiltin">Built-in</td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmp429Direct">Agent stops on 429</span></td>
+            <td data-i18n="mRowExt">Plugin tools &amp; extensions</td>
+            <td class="col-status"><span class="status-chip missing" data-i18n="stKeep">Keep Magpie</span></td>
+            <td class="col-decision" data-i18n="mRowExtDesc">No plugin tool execution, custom agent adapters, runtime extensions, or plugin pages.</td>
           </tr>
           <tr>
-            <td data-i18n="cmp5xx">5xx anti-double-billing</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmp5xxOurs">Default-safe (opt-in <code>Idempotency-Key</code> / <code>--failover-on-5xx</code>)</span></td>
-            <td class="dim" data-i18n="cmp5xxMagpie">Standard retry</td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmp5xxDirect">Client-dependent</span></td>
+            <td data-i18n="mRowClientPlugins">Client plugins</td>
+            <td class="col-status"><span class="status-chip missing" data-i18n="stKeep">Keep Magpie</span></td>
+            <td class="col-decision" data-i18n="mRowClientPluginsDesc">No Library sync for Claude plugins or Pi packages. Manage client-side extensions separately.</td>
           </tr>
           <tr>
-            <td data-i18n="cmpLoop">Per-task anti-loop budgets</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpLoopOurs">Local <code>HTTP 400</code> + duplicate window block (<code>X-Magpie-Task-Id</code>)</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpNotBuiltin">Not built-in</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpLoopDirect">Silent bill burn</span></td>
+            <td data-i18n="mRowMcp">MCP &amp; Library</td>
+            <td class="col-status"><span class="status-chip missing" data-i18n="stKeep">Keep Magpie</span></td>
+            <td class="col-decision" data-i18n="mRowMcpDesc">No MCP Hub, server sync, or shared skills. Keep client MCP settings and test tool support before bridging across protocols.</td>
           </tr>
           <tr>
-            <td data-i18n="cmpPhone">Phone one-tap kill-switch</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpPhoneOurs">LAN HTTPS PWA + ~80 KiB signed APK → <code>HTTP 503</code></span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpNotBuiltin">Not built-in</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpPhoneDirect">No remote cutoff</span></td>
-          </tr>
-          <tr>
-            <td data-i18n="cmpRestore">Byte-exact config restore</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpRestoreOurs">Lossless <code>.magpie-rust.bak</code> (auto-migrates legacy backups)</span></td>
-            <td class="dim" data-i18n="cmpRestoreMagpie">Config rewrite</td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpRestoreDirect">Manual backup</span></td>
-          </tr>
-          <tr>
-            <td data-i18n="cmpPrivacy">In-memory privacy redaction</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpPrivacyOurs"><code>magpie-rust privacy on</code> (stable placeholders, JSON/SSE/bridge, RAM-only)</span></td>
-            <td class="dim"><span class="ok-mark">✓</span><span data-i18n="cmpBuiltin">Built-in</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpPrivacyDirect">Raw secrets sent</span></td>
-          </tr>
-          <tr>
-            <td data-i18n="cmpCost">Cost tracking</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpCostOurs">Built-in pricing table + <code>price set</code>, <code>quota</code> USD cost</span></td>
-            <td class="dim"><span class="ok-mark">✓</span><span data-i18n="cmpBuiltin">Built-in</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpCostDirect">Check dashboards</span></td>
-          </tr>
-          <tr>
-            <td data-i18n="cmpUsage">Least-used (<code>usage</code>) routing</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><code>failover</code> / <code>round-robin</code> / <code>usage</code></td>
-            <td class="dim"><span class="ok-mark">✓</span><span data-i18n="cmpBuiltin">Built-in</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpManualSwitch">Manual switching</span></td>
-          </tr>
-          <tr>
-            <td data-i18n="cmpShare">LAN sharing + per-caller quotas</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpShareOurs"><code>share on</code> + <code>key add</code> (SHA-256 keys, daily/monthly caps → <code>429</code>, <code>/api/status</code> gated)</span></td>
-            <td class="dim"><span class="ok-mark">✓</span><span data-i18n="cmpBuiltin">Built-in</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpShareDirect">Share raw keys</span></td>
-          </tr>
-          <tr>
-            <td data-i18n="cmpPace"><code>pace</code> routing</td>
-            <td class="col-ours"><span class="ok-mark">✓</span><span data-i18n-rich="cmpPaceOurs"><code>routing=pace</code> (<code>remaining_quota / time_to_reset</code> via <code>--quota-limit</code> &amp; <code>--quota-reset</code>)</span></td>
-            <td class="dim"><span class="ok-mark">✓</span><span data-i18n="cmpBuiltin">Built-in</span></td>
-            <td class="dim"><span class="no-mark">✕</span><span data-i18n="cmpManualSwitch">Manual switching</span></td>
-          </tr>
-          <tr>
-            <td data-i18n="cmpWho">Who it’s for</td>
-            <td class="col-ours"><strong data-i18n="cmpWhoOurs">API-key, coding-plan (GLM / Kimi / DeepSeek), &amp; local-model users wanting a tiny seatbelt</strong></td>
-            <td class="dim" data-i18n="cmpWhoMagpie">Users pooling logged-in ChatGPT Pro / Claude Max / Copilot subscriptions</td>
-            <td class="dim" data-i18n="cmpWhoDirect">Single key, low-volume manual runs</td>
+            <td data-i18n="mRowShare">Sharing &amp; sync</td>
+            <td class="col-status"><span class="status-chip partial" data-i18n="stManual">Manual / Partial</span></td>
+            <td class="col-decision" data-i18n="mRowShareDesc">LAN caller keys support daily token and monthly USD caps. Keep original Magpie for remote configuration and WebDAV or S3 sync.</td>
           </tr>
         </tbody>
         </table>
       </div>
     </div>
+  </section>
+
+  <!-- 429 vs 503 EXAMPLE + REVERSIBLE MIGRATION SCOPE -->
+  <section id="failover-example" class="block wrap reveal">
+    <div class="section-head">
+      <h2 data-i18n="exTitle">429 failover, 503 paid-POST safety &amp; reversible trial</h2>
+      <p class="section-lead" data-i18n="exLead">See how the real gateway handles 429 vs 503 against local mock servers, and know exactly what a single-client trial writes and reverts.</p>
+    </div>
 
     <div class="bento">
-      <article class="bento-card bento-wide">
-        <span class="bento-tag" data-i18n="b1Tag">SAFE FAILOVER &amp; BRIDGES</span>
-        <h3 data-i18n="b1Title">Automatic on 429. Never silently double-bills on 5xx.</h3>
-        <p data-i18n="b1Desc">Failover groups switch automatically only on guaranteed-unprocessed failures (connect errors, HTTP 429, 402/422 quota). Ambiguous POST 5xx and timeouts never silently replay unless you supply Idempotency-Key with --shared-idempotency or explicitly pass --failover-on-5xx. Cross-protocol bridges keep credentials strictly isolated.</p>
-        <pre class="bento-code"><code># Skipped backups &amp; blocked 5xx replays are always explicit:
-x-magpie-failover-skipped: ambiguous_5xx_post
-x-magpie-skipped-targets: anthropic:stateful_previous_response_id</code></pre>
+      <article class="bento-card bento-half">
+        <span class="bento-tag" data-i18n="exMockTag">REAL GATEWAY · LOCAL MOCK PROVIDERS</span>
+        <h3 data-i18n="exMockTitle">429 tries a backup. 503 does not replay paid POST by default.</h3>
+        <p data-i18n-rich="exMockDesc">In the integration test below, `POST /v1/messages` with model `group/safe-g` goes first to `p1/m1` against local mock upstreams (not live billing):</p>
+        <ul class="case-list">
+          <li><strong>HTTP 429</strong><span data-i18n-rich="exCase429">Backup `p2/m2` answers `200` with header `x-magpie-provider: p2`. Note: switching to a paid fallback in live use can incur charges.</span></li>
+          <li><strong>HTTP 503</strong><span data-i18n-rich="exCase503">Client receives `503` (with `x-magpie-failover-skipped`) and backup `p2/m2` receives 0 requests. 5xx POST replay stays off unless you opt in with `--shared-idempotency` + `Idempotency-Key` or `--failover-on-5xx`.</span></li>
+        </ul>
+        <pre class="bento-code"><code>cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in</code></pre>
+        <p class="case-note" data-i18n="exSimBoundary">The browser console above and the desktop GIF below are simulated with mock data only and make no live provider calls.</p>
+      </article>
+
+      <article class="bento-card bento-half">
+        <span class="bento-tag" data-i18n="exRevTag">TRY ONE CLIENT · REVERSIBLE SCOPE</span>
+        <h3 data-i18n="exRevTitle">Preview first, bind one client, and know what disconnect reverts.</h3>
+        <p data-i18n-rich="exRevDesc">Close Claude Code first. Preview with `--dry-run --no-logins` and inspect warnings. Without `--no-logins`, `import-magpie` can also copy supported logins from `logins.json`.</p>
+        <pre class="bento-code"><code>magpie-rust import-magpie --dry-run --no-logins
+magpie-rust import-magpie --no-logins
+magpie-rust group add safe-g models=p1/m1,p2/m2 routing=failover
+magpie-rust claude group/safe-g
+magpie-rust up &amp;&amp; magpie-rust doctor</code></pre>
+        <p class="case-note" data-i18n-rich="exRevRevert"><strong>Reversible scope:</strong> `magpie-rust disconnect claude && magpie-rust down` restores the backed-up client config (`.magpie-rust.bak`) or removes a newly created file; reconcile later manual edits first. The imported registry (`~/.config/magpie-rust/magpie.json`) stays in place until you delete it.</p>
       </article>
 
       <article class="bento-card bento-narrow">
-        <span class="bento-tag" data-i18n="b2Tag">MAGPIE-STYLE COMMANDS</span>
-        <h3 data-i18n="b2Title">Familiar CLI, zero bloat.</h3>
-        <p data-i18n="b2Desc">Add API-key accounts or local models, group them, bind any agent, save profiles, and inspect token usage — zero catalog drift.</p>
+        <span class="bento-tag" data-i18n="b2Tag">CLI WORKFLOW</span>
+        <h3 data-i18n="b2Title">Focused local gateway commands.</h3>
+        <p data-i18n="b2Desc">Add API-key accounts or local models, build flat routing groups, bind supported CLIs, save profiles, and inspect request/token ledgers.</p>
         <pre class="bento-code"><code>magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
-magpie-rust claude group/opus-pool
+magpie-rust claude group/safe-g
 magpie-rust up</code></pre>
       </article>
 
-      <article class="bento-card bento-narrow">
-        <span class="bento-tag" data-i18n="b3Tag">LOSSLESS WIRING</span>
-        <h3 data-i18n="b3Title">Byte-exact .magpie-rust.bak restore.</h3>
-        <p data-i18n="b3Desc">Before touching Claude Code, Codex, or OpenCode configs, Magpie-Rust writes a lossless backup and marker. Disconnect restores the exact original bytes — or warns if you edited the file yourself.</p>
-      </article>
-
       <article class="bento-card bento-wide">
-        <span class="bento-tag" data-i18n="b4Tag">ANTI-LOOP GUARDRAILS + MOBILE BREAKER</span>
-        <h3 data-i18n="b4Title">Stop runaway loops at 400. Cut everything from your phone at 503.</h3>
-        <p data-i18n="b4Desc">Identical retries inside the duplicate window and tasks exceeding X-Magpie-Task-Id request or byte caps stop locally with HTTP 400 (x-should-retry: false) before the upstream ever sees them. Away from your desk? Tap PAUSE over LAN HTTPS to reject new requests with HTTP 503 while in-flight turns finish cleanly.</p>
+        <span class="bento-tag" data-i18n="b4Tag">LOCAL GUARDRAILS &amp; LAN PAUSE GATE</span>
+        <h3 data-i18n="b4Title">Stop duplicate loops at HTTP 400. Pause new traffic over LAN at HTTP 503.</h3>
+        <p data-i18n="b4Desc">Repeated identical requests inside the duplicate window and tasks exceeding X-Magpie-Task-Id request or byte limits are rejected locally with HTTP 400 (x-should-retry: false) before reaching an upstream. With the optional LAN HTTPS companion, tapping PAUSE rejects new requests with HTTP 503 while in-flight turns finish.</p>
       </article>
     </div>
   </section>
@@ -982,15 +1044,15 @@ magpie-rust up</code></pre>
   <!-- OAUTH SUBSCRIPTIONS, HYBRID FAILOVER & CHANNEL-AWARE UPGRADES -->
   <section id="oauth-hybrid" class="block wrap reveal">
     <div class="section-head">
-      <h2 data-i18n="v011Title">OAuth subscriptions, hybrid failover &amp; channel upgrades</h2>
-      <p class="section-lead" data-i18n="v011Lead">Import official Codex, Claude, or Gemini subscription credentials in pure Rust, put subscriptions first with API-key fallback, and keep zero PII in logs or /api/status.</p>
+      <h2 data-i18n="v011Title">Supported OAuth import, hybrid failover &amp; channel upgrades</h2>
+      <p class="section-lead" data-i18n="v011Lead">Import local Codex, Claude, or Gemini CLI credentials in Rust, place them ahead of API-key fallbacks in a routing group, and inspect channel-specific upgrade commands.</p>
     </div>
     <div class="bento">
       <article class="bento-card bento-wide">
-        <span class="bento-tag" data-i18n="v011OAuthTag">OFFICIAL OAUTH SUBSCRIPTIONS · ZERO PII</span>
-        <h3 data-i18n="v011OAuthTitle">Proactive expiry &amp; single-flight 401 refresh — never leaks a token.</h3>
-        <p data-i18n="v011OAuthDesc">Import local credentials from Codex, Claude, Gemini, or original Magpie into 0600 magpie.json. Tokens, emails, and account IDs never appear in stdout, stderr, logs, --json, or /api/status. Near-expiry and 401 refreshes serialize behind a per-provider async lock and persist atomically.</p>
-        <div class="oauth-preview" aria-label="Sample zero-PII OAuth account states">
+        <span class="bento-tag" data-i18n="v011OAuthTag">SUPPORTED OAUTH CREDENTIALS · REDACTED STATUS</span>
+        <h3 data-i18n="v011OAuthTitle">Proactive expiry &amp; single-flight 401 refresh for Codex, Claude, and Gemini.</h3>
+        <p data-i18n="v011OAuthDesc">Import signed-in CLI credentials into ~/.config/magpie-rust/magpie.json (mode 0600 on Unix). Tokens, emails, and account IDs are omitted from stdout, stderr, logs, --json, and /api/status. Near-expiry and 401 refreshes serialize behind a per-provider async lock. Keep original Magpie for Copilot or plugin logins.</p>
+        <div class="oauth-preview" aria-label="Sample redacted OAuth account states">
           <div class="oauth-row">
             <span class="oauth-dot ok" aria-hidden="true"></span>
             <span class="oauth-name">codex-oauth</span>
@@ -1013,14 +1075,14 @@ magpie-rust up</code></pre>
           </div>
         </div>
         <pre class="bento-code"><code>magpie-rust auth import codex --dry-run &amp;&amp; magpie-rust auth import codex
-magpie-rust auth status --json   # zero PII: no tokens, emails, or account_id
+magpie-rust auth status --json   # omits tokens, emails, and account_id
 magpie-rust auth refresh codex-oauth</code></pre>
       </article>
 
       <article class="bento-card bento-narrow">
         <span class="bento-tag" data-i18n="v011HybridTag">HYBRID FAILOVER · SUB → API</span>
-        <h3 data-i18n="v011HybridTitle">Drain subscription quota first, fall back to API keys on 429.</h3>
-        <p data-i18n="v011HybridDesc">Place OAuth subscription providers ahead of API-key providers in one routing group. On 429, quota exhaustion, or refresh failure, traffic seamlessly hops to your API key with accurate x-magpie-provider attribution and returns to the subscription on recovery.</p>
+        <h3 data-i18n="v011HybridTitle">Try subscription quota first, fall back to API keys on 429.</h3>
+        <p data-i18n="v011HybridDesc">Place supported OAuth providers ahead of API-key providers in one routing group. On 429, quota exhaustion, or refresh failure, traffic can switch to your backup API key with x-magpie-provider attribution (paid backups can incur charges).</p>
         <div class="hybrid-chain" aria-label="Subscription-first to API-key fallback routing chain">
           <span class="hybrid-node sub"><span class="hybrid-role">SUB</span>codex-oauth</span>
           <span class="hybrid-arrow">429 →</span>
@@ -1036,9 +1098,9 @@ magpie-rust claude group/sub-hybrid</code></pre>
 
       <article class="bento-card bento-full">
         <span class="bento-tag" data-i18n="v011UpgradeTag">CHANNEL-AWARE UPGRADES · NON-SILENT</span>
-        <h3 data-i18n="v011UpgradeTitle">magpie-rust update detects your install channel and prints the exact command.</h3>
-        <p data-i18n="v011UpgradeDesc">Checks stable releases every 24 h with zero telemetry, never installs silently, and preserves your existing ~/.config/magpie-rust configuration.</p>
-        <div class="os-row" style="margin:.85rem 0 0;" role="group" aria-label="Install channel">
+        <h3 data-i18n="v011UpgradeTitle">magpie-rust update detects your install channel and prints the upgrade command.</h3>
+        <p data-i18n="v011UpgradeDesc">Checks stable releases every 24 h without telemetry, does not install silently, and leaves ~/.config/magpie-rust intact. After upgrading, run magpie-rust down && magpie-rust up if an older daemon is still running.</p>
+        <div class="os-row" style="margin:.82rem 0 0;" role="group" aria-label="Install channel">
           <button type="button" class="pill-btn" data-upgrade-channel="homebrew" aria-pressed="true">Homebrew</button>
           <button type="button" class="pill-btn" data-upgrade-channel="script" aria-pressed="false" data-i18n="v011ChScript">CLI Script</button>
           <button type="button" class="pill-btn" data-upgrade-channel="desktop" aria-pressed="false" data-i18n="v011ChDesktop">Desktop macOS</button>
@@ -1050,7 +1112,7 @@ magpie-rust claude group/sub-hybrid</code></pre>
           <code id="upgrade-cmd-code">brew update &amp;&amp; brew upgrade wnzai/tap/magpie-rust</code>
           <button type="button" class="copy-btn" id="copy-upgrade-cmd"><span data-i18n="copyInstall">Copy</span></button>
         </div>
-        <p class="upgrade-note" id="upgrade-cmd-note" data-i18n="v011UpgradeNote">Run `magpie-rust update` anytime to inspect your detected channel; disable background checks with MAGPIE_RUST_NO_UPDATE_CHECK=1.</p>
+        <p class="upgrade-note" id="upgrade-cmd-note" data-i18n="v011UpgradeNote">Run magpie-rust update anytime to inspect your detected channel; disable background checks with MAGPIE_RUST_NO_UPDATE_CHECK=1.</p>
       </article>
     </div>
   </section>
@@ -1058,24 +1120,24 @@ magpie-rust claude group/sub-hybrid</code></pre>
   <!-- PRIVACY & SHARING -->
   <section id="privacy-sharing" class="block wrap reveal">
     <div class="section-head">
-      <h2 data-i18n="psTitle">Privacy &amp; Sharing</h2>
-      <p class="section-lead" data-i18n="psLead">Keep secrets strictly in RAM, share one gateway across your LAN with per-caller quotas, and drain expiring accounts first with pace routing.</p>
+      <h2 data-i18n="psTitle">Privacy &amp; LAN Sharing</h2>
+      <p class="section-lead" data-i18n="psLead">Opt in to in-memory secret redaction, share one local gateway on your LAN with per-caller quotas, and drain expiring accounts first with pace routing.</p>
     </div>
     <div class="bento">
       <article class="bento-card bento-narrow">
         <span class="bento-tag" data-i18n="ps1Tag">IN-MEMORY REDACTION</span>
-        <h3 data-i18n="ps1Title">Mask secrets before they leave your machine.</h3>
-        <p data-i18n="ps1Desc">Opt in with magpie-rust privacy on. API keys, private keys, tokens, emails, and checksum-valid card or ID numbers map to deterministic {{API_KEY_xxxx}} placeholders so prompt caches stay warm, then restore cleanly across JSON, SSE, and cross-protocol tool calls. Originals stay in RAM only.</p>
+        <h3 data-i18n="ps1Title">Mask secrets before forwarding upstream.</h3>
+        <p data-i18n="ps1Desc">Opt in with magpie-rust privacy on. API keys, private keys, tokens, emails, and checksum-valid card or ID numbers map to stable {{API_KEY_xxxx}} placeholders and restore across JSON, SSE, and cross-protocol tool calls. Originals stay in process memory only.</p>
         <pre class="bento-code"><code>magpie-rust privacy on
-magpie-rust quota   # shows session redactions &amp; USD cost</code></pre>
+magpie-rust quota   # shows session redactions &amp; estimated USD</code></pre>
       </article>
 
       <article class="bento-card bento-wide">
         <span class="bento-tag" data-i18n="ps2Tag">LAN SHARING + CALLER QUOTAS</span>
         <h3 data-i18n="ps2Title">Share on your LAN without handing out provider keys.</h3>
-        <p data-i18n="ps2Desc">Off by default (127.0.0.1 only). Run share on and issue SHA-256 hashed caller keys with constant-time verification and per-caller daily token, monthly USD, and model caps. Missing or bad keys get HTTP 401; exhausted caps get HTTP 429 with reset time. /api/status checks caller keys on LAN too, while the phone breaker keeps its separate LAN HTTPS pairing.</p>
+        <p data-i18n="ps2Desc">Off by default (127.0.0.1 only). Run share on and issue SHA-256 hashed caller keys with per-caller daily token, monthly USD, and model caps. Missing or invalid keys get HTTP 401; exhausted caps get HTTP 429 with reset time. Remote config and WebDAV/S3 sync remain in original Magpie.</p>
         <pre class="bento-code"><code>magpie-rust share on --listen 0.0.0.0:8787
-magpie-rust key add teammate --daily-tokens 200000 --monthly-usd 20 --models group/opus-pool
+magpie-rust key add teammate --daily-tokens 200000 --monthly-usd 20 --models group/safe-g
 magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus-5-5 routing=pace</code></pre>
       </article>
     </div>
@@ -1084,28 +1146,28 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
   <!-- DOWNLOAD CARDS -->
   <section id="download" class="block wrap reveal">
     <div class="section-head">
-      <h2 data-i18n="dlTitle">Download for every platform</h2>
+      <h2 data-i18n="dlTitle">Download v0.12.7</h2>
       <p class="section-lead" data-i18n="artifacts">macOS verified install (no browser quarantine): curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7. Browser DMG (ad-hoc signed, not notarized): on macOS 15+, approve once in System Settings → Privacy &amp; Security → Open Anyway. Windows installers are unsigned (SmartScreen may warn).</p>
     </div>
     <div class="dl-grid">
       <a class="dl" data-dl="mac" href="https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg">
-        <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.4 12.6c0-2.6 2.1-3.8 2.2-3.9-1.2-1.8-3.1-2-3.7-2-1.6-.2-3.1.9-3.9.9-.8 0-2-.9-3.4-.9-1.7 0-3.3 1-4.2 2.6-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8 1.6 0 2 .8 3.4.8 1.4 0 2.3-1.3 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.7-1-2.7-4.1zM13.9 5c.7-.9 1.2-2 1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.2.1 2.3-.6 3.1-1.5z"/></svg>
+        <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.4 12.6c0-2.6 2.1-3.8 2.2-3.9-1.2-1.8-3.1-2-3.7-2-1.6-.2-3.1.9-3.9.9-.8 0-2-.9-3.4-.9-1.7 0-3.3 1-4.2 2.6-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8 1.6 0 2 .8 3.4.8 1.4 0 2.3-1.3 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.7-1-2.7-4.1zM13.9 5c.7-.9 1.2-2 1-3.2-1 0-2.3.7-3 1.6-.7.8-1.2 2-1.1 3.1 1.2.1 2.3-.6 3.1-1.5z"/></svg>
         <b>macOS</b><span>Apple Silicon · 6.1 MiB .dmg</span>
       </a>
       <a class="dl" data-dl="win" href="https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi">
-        <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5.5 10.4 4.5v7H3zm0 13 7.4 1v-7H3zm8.4 1.2L21 21v-8.5h-9.6zm0-15.4v7.2H21V3z"/></svg>
+        <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5.5 10.4 4.5v7H3zm0 13 7.4 1v-7H3zm8.4 1.2L21 21v-8.5h-9.6zm0-15.4v7.2H21V3z"/></svg>
         <b>Windows</b><span>x64 · .msi / .exe</span>
       </a>
       <a class="dl" data-dl="linux" href="https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage">
-        <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c-2 0-3.3 1.7-3.3 4.3 0 1.4.4 2.3-.4 3.6-1 1.6-2.8 3.8-2.8 6.6 0 .8.2 1.4.4 1.9-.8.4-1.6 1-1.4 1.8.3 1 2.3.9 3.9 1.6 1.3.6 2.4.4 2.8-.4h1.6c.4.8 1.5 1 2.8.4 1.6-.7 3.6-.6 3.9-1.6.2-.8-.6-1.4-1.4-1.8.2-.5.4-1.1.4-1.9 0-2.8-1.8-5-2.8-6.6-.8-1.3-.4-2.2-.4-3.6C15.3 3.7 14 2 12 2zm-1.3 3.4c.5 0 .8.6.8 1.2s-.2.9-.5 1c-.3-.2-.7-.3-1-.3 0-1 .2-1.9.7-1.9zm2.6 0c.5 0 .8.8.8 1.8l-1 .4c-.1-.2-.3-.4-.3-.9 0-.7.2-1.3.5-1.3z"/></svg>
+        <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2c-2 0-3.3 1.7-3.3 4.3 0 1.4.4 2.3-.4 3.6-1 1.6-2.8 3.8-2.8 6.6 0 .8.2 1.4.4 1.9-.8.4-1.6 1-1.4 1.8.3 1 2.3.9 3.9 1.6 1.3.6 2.4.4 2.8-.4h1.6c.4.8 1.5 1 2.8.4 1.6-.7 3.6-.6 3.9-1.6.2-.8-.6-1.4-1.4-1.8.2-.5.4-1.1.4-1.9 0-2.8-1.8-5-2.8-6.6-.8-1.3-.4-2.2-.4-3.6C15.3 3.7 14 2 12 2zm-1.3 3.4c.5 0 .8.6.8 1.2s-.2.9-.5 1c-.3-.2-.7-.3-1-.3 0-1 .2-1.9.7-1.9zm2.6 0c.5 0 .8.8.8 1.8l-1 .4c-.1-.2-.3-.4-.3-.9 0-.7.2-1.3.5-1.3z"/></svg>
         <b>Linux</b><span>x64 · .AppImage / .deb</span>
       </a>
       <a class="dl" data-dl="android" href="https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk">
-        <svg width="28" height="28" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M17.6 9.5 19.4 6.4a.4.4 0 0 0-.7-.4l-1.8 3.1A11 11 0 0 0 12 8a11 11 0 0 0-4.9 1.1L5.3 6a.4.4 0 1 0-.7.4l1.8 3.1A10 10 0 0 0 1 18h22a10 10 0 0 0-5.4-8.5zM7 15.3a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm10 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"/></svg>
-        <b>Android</b><span data-i18n="dlAndroid">Phone breaker · ~80 KiB signed .apk</span>
+        <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M17.6 9.5 19.4 6.4a.4.4 0 0 0-.7-.4l-1.8 3.1A11 11 0 0 0 12 8a11 11 0 0 0-4.9 1.1L5.3 6a.4.4 0 1 0-.7.4l1.8 3.1A10 10 0 0 0 1 18h22a10 10 0 0 0-5.4-8.5zM7 15.3a1 1 0 1 1 0-2 1 1 0 0 1 0 2zm10 0a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"/></svg>
+        <b>Android</b><span data-i18n="dlAndroid">LAN companion · release-signed .apk</span>
       </a>
     </div>
-    <p class="caption"><a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7">SHA256SUMS.txt · v0.12.7 ↗</a> · macOS verified install: <code>curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7</code> · browser DMG (macOS 15+): System Settings → Privacy &amp; Security → Open Anyway</p>
+    <p class="caption"><a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7">SHA256SUMS.txt · v0.12.7 ↗</a> · macOS CLI binary (v0.12.3 measurement): 6.7 MiB · macOS Desktop verified install: <code>curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7</code></p>
   </section>
 
   <!-- AI AGENT ONE-LINER -->
@@ -1117,7 +1179,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
         <p class="section-lead" data-i18n="agentLead">Paste this sentence into Claude Code, Codex or OpenCode.</p>
       </div>
       <div class="agent-box">
-        <p id="agent-text" data-i18n="agentPrompt">Install magpie-rust from github.com/wnzai/magpie-rust, verify the release checksum, add my providers with magpie-rust provider add, create a failover group, bind my agent with magpie-rust claude group/&lt;name&gt;, run magpie-rust up and magpie-rust doctor, then show magpie-rust quota without making a paid request.</p>
+        <p id="agent-text" data-i18n="agentPrompt">Install magpie-rust from github.com/wnzai/magpie-rust (via brew trust wnzai/tap && brew install wnzai/tap/magpie-rust or the verified release installer), add my providers with magpie-rust provider add, create a failover group, bind my agent with magpie-rust claude group/&lt;name&gt;, run magpie-rust up and magpie-rust doctor, then show magpie-rust quota without making a paid request.</p>
         <button type="button" class="copy-btn" id="copy-agent"><span aria-hidden="true">⧉ </span><span data-i18n="copyPrompt">Copy prompt</span></button>
       </div>
     </div>
@@ -1126,7 +1188,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
   <div class="wrap">
   <section id="start" class="block reveal">
     <div class="section-head">
-      <h2 data-i18n="startTitle">Get running in a minute</h2>
+      <h2 data-i18n="startTitle">Get running locally</h2>
     </div>
     <div class="mode-switch-wrap">
       <div class="mode-switch" role="tablist" aria-label="Device setup">
@@ -1138,7 +1200,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
       <div class="onboard-top">
         <div>
           <h2 data-i18n="phoneTitle">Pair with your installed gateway</h2>
-          <p class="onboard-sub" data-i18n="phoneSub">Keep the gateway on 127.0.0.1. Pair this phone over your trusted local network with three real prerequisites.</p>
+          <p class="onboard-sub" data-i18n="phoneSub">Keep the gateway on 127.0.0.1. Pair this phone over your trusted local network with three prerequisites.</p>
         </div>
         <span class="badge ok" data-i18n="phoneBadge">PWA · LAN HTTPS</span>
       </div>
@@ -1177,10 +1239,10 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
       <div class="fallback-box">
         <div>
           <h3 data-i18n="noPcTitle">No computer with Magpie-Rust yet?</h3>
-          <p data-i18n="noPcBody">Try the safe Pause &amp; Resume demo above right now, or save the desktop download link to open on macOS, Windows or Linux.</p>
+          <p data-i18n="noPcBody">Try the simulated Pause &amp; Resume demo above right now, or save the desktop download link to open on macOS, Windows or Linux.</p>
         </div>
         <div class="cta-row" style="margin:0">
-          <a class="btn primary" href="#live-demo" data-i18n="tryDemoCta">Try Pause &amp; Resume demo</a>
+          <a class="btn primary" href="#live-demo" data-i18n="tryDemoCta">Try simulated demo</a>
           <button class="btn" type="button" id="copy-desktop-link"><span data-i18n="copyReleaseLink">Copy desktop link</span></button>
           <button class="btn subtle" type="button" id="switch-to-desktop"><span data-i18n="seeDesktopSteps">See desktop steps</span></button>
         </div>
@@ -1196,7 +1258,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
     <div class="onboard-card" id="panel-desktop" role="tabpanel" aria-labelledby="tab-desktop">
       <div class="onboard-top">
         <div>
-          <h2 data-i18n="desktopStartTitle">Install for your system, then confirm it is running</h2>
+          <h2 data-i18n="desktopStartTitle">Install for your system, then verify locally</h2>
           <p class="onboard-sub" data-i18n="desktopStartSub">Pick your OS to download Magpie-Rust Desktop v0.12.7 or use the CLI. Verify the gateway locally before connecting clients.</p>
         </div>
         <span class="badge" id="os-detected-badge">v0.12.7</span>
@@ -1210,7 +1272,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
 
       <div class="cta-row">
         <a class="btn primary" id="os-download-btn" data-dl-primary href="https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg">Download Desktop v0.12.7</a>
-        <a class="btn subtle" href="#live-demo" data-i18n="tryDemoCta">Try Pause &amp; Resume demo</a>
+        <a class="btn subtle" href="#live-demo" data-i18n="tryDemoCta">Try simulated demo</a>
         <a class="btn subtle" href="https://github.com/wnzai/magpie-rust">GitHub ↗</a>
       </div>
       <p class="meta-note" id="os-meta-note" data-dl-meta></p>
@@ -1229,7 +1291,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
         <div class="step-item">
           <span class="step-num">3</span>
           <h3 data-i18n="verifyStep3Title">Run magpie-rust doctor</h3>
-          <p data-i18n="verifyStep3Body">Verify port reachability, TCP latency and Claude Code, Codex or OpenCode wiring before starting agent tasks.</p>
+          <p data-i18n="verifyStep3Body">Verify port reachability, TCP latency, stale daemon checks, and Claude Code, Codex, OpenCode, or Gemini CLI wiring before starting agent tasks.</p>
         </div>
       </div>
     </div>
@@ -1240,12 +1302,12 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
     <figure class="demo">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="demo-dark.gif">
-        <img data-themed-light="demo-light.gif" data-themed-dark="demo-dark.gif" src="demo-light.gif" width="1302" height="983" loading="lazy" alt="Agent routing, 429 failover, protocol bridge, loop blocking and phone pause (simulated)">
+        <img data-themed-light="demo-light.gif" data-themed-dark="demo-dark.gif" src="demo-light.gif" width="1302" height="983" loading="lazy" alt="Simulated agent routing, 429 failover, protocol bridge, loop blocking and phone pause">
       </picture>
-      <figcaption class="caption" data-i18n="mock">Recorded with a local mock server</figcaption>
+      <figcaption class="caption" data-i18n="mock">Simulated recording against a local mock server</figcaption>
     </figure>
-    <p><span data-i18n="wiring">Desktop and the CLI use the same endpoint overrides. Close clients first. Connect backs up each file to .magpie-rust.bak and writes a .magpie-rust.json marker. Disconnect restores original bytes or removes a newly created file. If a file changed, reconcile edits manually. Doctor checks the port, TCP latency and client wiring. Use --home DIR for an isolated setup.</span></p>
-    <p><span data-i18n="desktopText">Start and stop the same magpie-rust binary with Tauri 2, write settings as with magpie-rust init, copy client commands and edit budgets and the duplicate window. The dashboard polls GET /api/status every second for task budgets, connectivity, p50/p99 latency and recent requests. Blocked requests appear in red with reasons. The app follows the system theme and offers eight languages in the header.</span></p>
+    <p><span data-i18n="wiring">Desktop and the CLI use the same endpoint overrides. Close clients first. Connect backs up each file to .magpie-rust.bak and writes a .magpie-rust.json marker. Disconnect restores the backed-up client file or removes a newly created file; reconcile manual edits first. The imported provider registry stays in ~/.config/magpie-rust/magpie.json. Use --home DIR for an isolated setup.</span></p>
+    <p><span data-i18n="desktopText">Start and stop the same magpie-rust binary with Tauri 2, write settings as with magpie-rust init, copy client commands and edit budgets and the duplicate window. The dashboard polls GET /api/status every second for task budgets, connectivity, p50/p99 latency and recent requests. Blocked requests appear with reasons. The app follows the system theme and offers eight languages in the header.</span></p>
     <picture id="desktop-shot">
       <source media="(prefers-color-scheme: dark)" srcset="app-dashboard-dark.png">
       <img src="app-dashboard-light.png" data-alt="tabDashboard" alt="Dashboard">
@@ -1253,7 +1315,7 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
     <div class="two">
       <div>
         <p>macOS arm64 (.dmg) · Windows x64 (.msi, .exe) · Linux x64 (.AppImage, .deb)</p>
-        <p><span data-i18n="artifacts">macOS DMG is ad-hoc signed (codesign --verify --deep --strict passes), not Apple-notarized. Use install.sh --desktop or on macOS 15+ approve once in System Settings → Privacy &amp; Security → Open Anyway. Windows installers are unsigned (SmartScreen may warn).</span></p>
+        <p><span data-i18n="artifacts">macOS DMG is ad-hoc signed, not Apple-notarized. Use install.sh --desktop or on macOS 15+ approve once in System Settings → Privacy &amp; Security → Open Anyway. Windows installers are unsigned (SmartScreen may warn).</span></p>
         <a class="btn" href="https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7">Magpie-Rust Desktop v0.12.7 ↗</a>
       </div>
       <a href="app-wizard-light.png"><img src="app-wizard-light.png" data-alt="wizardTitle" alt="Set up Magpie-Rust"></a>
@@ -1264,32 +1326,32 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
     <h2><span data-i18n="features">Features</span></h2>
     <div class="grid">
       <div class="card">
-        <svg class="icon" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><path d="M5 10h16m0 0-4-4m4 4-4 4M23 18H7m0 0 4-4m-4 4 4 4" fill="none" style="stroke:var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <h3><span data-i18n="bridgeTitle">OpenAI ↔ Anthropic &amp; safe 503 failover</span></h3>
-        <p><span data-i18n="bridgeDesc">Same-protocol routes pass through unchanged. Explicit /bridge/v1/* routes translate Messages ↔ Chat and stateless Responses → Messages with credential isolation and idempotency-gated 503 failover.</span></p>
+        <svg class="icon" width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><path d="M5 10h16m0 0-4-4m4 4-4 4M23 18H7m0 0 4-4m-4 4 4 4" fill="none" style="stroke:var(--text)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <h3><span data-i18n="bridgeTitle">OpenAI ↔ Anthropic &amp; default-off 503 replay</span></h3>
+        <p><span data-i18n="bridgeDesc">Same-protocol routes pass through unchanged. Explicit /bridge/v1/* routes translate Messages ↔ Chat and Responses → Messages with credential isolation and default-off 5xx POST replay.</span></p>
       </div>
       <div class="card">
-        <svg class="icon" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><rect x="2" y="11" width="24" height="7" rx="3.5" fill="none" style="stroke:var(--green)" stroke-width="2"/><rect x="4" y="13" width="12" height="3" rx="1.5" style="fill:var(--green)"/></svg>
+        <svg class="icon" width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect x="2" y="11" width="24" height="7" rx="3.5" fill="none" style="stroke:var(--green)" stroke-width="2"/><rect x="4" y="13" width="12" height="3" rx="1.5" style="fill:var(--green)"/></svg>
         <h3><span data-i18n="budget">Budget limits</span></h3>
         <p><span data-i18n="caps">Limit body bytes per request and total bytes and requests per X-Magpie-Task-Id. HTTP 400 names the flag to change in error.message and includes reason, estimate and limit.</span></p>
       </div>
       <div class="card">
-        <svg class="icon" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" fill="none" style="stroke:var(--red)" stroke-width="2"/><path d="M7 21 L21 7" style="stroke:var(--red)" stroke-width="2"/></svg>
+        <svg class="icon" width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" fill="none" style="stroke:var(--red)" stroke-width="2"/><path d="M7 21 L21 7" style="stroke:var(--red)" stroke-width="2"/></svg>
         <h3><span data-i18n="duplicates">Duplicate blocking</span></h3>
         <p><span data-i18n="window">Repeated requests with the same method, path, query, credentials, task and body beyond the window’s allowance are rejected before forwarding (duplicate_request).</span></p>
       </div>
       <div class="card">
-        <svg class="icon" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><path d="M3 8h22M3 14h16M3 20h10" style="stroke:var(--accent)" stroke-width="2" stroke-linecap="round"/></svg>
+        <svg class="icon" width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><path d="M3 8h22M3 14h16M3 20h10" style="stroke:var(--text)" stroke-width="2" stroke-linecap="round"/></svg>
         <h3>JSON / SSE</h3>
-        <p><span data-i18n="stream">JSON and SSE keep their byte order. A tool_calls finish without tool deltas or a lost upstream connection ends the stream with an error. Streams are never retried.</span></p>
+        <p><span data-i18n="stream">JSON and SSE keep their byte order. A tool_calls finish without tool deltas or a lost upstream connection ends the stream with an error. Streams are not retried once started.</span></p>
       </div>
       <div class="card">
-        <svg class="icon" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><path d="M4 15 L11 21 L24 7" fill="none" style="stroke:var(--green)" stroke-width="2.5" stroke-linecap="round"/></svg>
+        <svg class="icon" width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><path d="M4 15 L11 21 L24 7" fill="none" style="stroke:var(--green)" stroke-width="2.5" stroke-linecap="round"/></svg>
         <h3>/healthz</h3>
         <p><span data-i18n="health">GET /healthz returns 200 ok when the gateway is running. It does not test the upstream or credentials.</span></p>
       </div>
       <div class="card">
-        <svg class="icon" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><rect x="6" y="12" width="16" height="12" rx="2" fill="none" style="stroke:var(--accent)" stroke-width="2"/><path d="M9 12V9a5 5 0 0 1 10 0v3" fill="none" style="stroke:var(--accent)" stroke-width="2"/></svg>
+        <svg class="icon" width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect x="6" y="12" width="16" height="12" rx="2" fill="none" style="stroke:var(--text)" stroke-width="2"/><path d="M9 12V9a5 5 0 0 1 10 0v3" fill="none" style="stroke:var(--text)" stroke-width="2"/></svg>
         <h3>127.0.0.1</h3>
         <p><span data-i18n="keys">Only configure trusted destinations. Each attempted server receives the original body and Authorization or x-api-key. No telemetry.</span></p>
       </div>
@@ -1305,9 +1367,10 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
         <pre><code>brew trust wnzai/tap &amp;&amp; brew install wnzai/tap/magpie-rust
 # or: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- v0.12.7
 # migrating from original Magpie (~/.config/magpie/providers.json):
-magpie-rust import-magpie --dry-run &amp;&amp; magpie-rust import-magpie
+magpie-rust import-magpie --dry-run --no-logins
+magpie-rust import-magpie --no-logins
 magpie-rust up &amp;&amp; magpie-rust quota</code></pre>
-        <a class="readme" href="https://github.com/wnzai/magpie-rust/blob/main/README.md"><span data-i18n="tabSetup">Connect clients</span> · Claude Code / Codex / OpenCode</a>
+        <a class="readme" href="https://github.com/wnzai/magpie-rust/blob/main/README.md"><span data-i18n="tabSetup">Connect clients</span> · Claude Code / Codex / OpenCode / Gemini CLI</a>
       </div>
       <div>
         <h3>Windows x86_64</h3>
@@ -1318,14 +1381,14 @@ magpie-rust up &amp;&amp; magpie-rust quota</code></pre>
         <p><a href="https://github.com/wnzai/magpie-rust/blob/main/docs/deployment.md"><span data-i18n="guide">Deployment</span></a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/support-matrix.md"><span data-i18n="platforms">Supported platforms</span></a></p>
       </div>
     </div>
-    <pre><code>magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
-magpie-rust claude group/opus-pool
+    <pre><code>magpie-rust group add safe-g models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
+magpie-rust claude group/safe-g
 magpie-rust codex openai/gpt-5.5
 magpie-rust save work &amp;&amp; magpie-rust use work
 magpie-rust quota
 magpie-rust status
 magpie-rust disconnect all &amp;&amp; magpie-rust down</code></pre>
-    <p><span data-i18n="custom"></span> → <code>codex --profile magpie-rust</code> · <code>OPENAI_API_KEY</code></p>
+    <p><span data-i18n="custom">For a custom Codex provider, launch with</span> → <code>codex --profile magpie-rust</code> · <code>OPENAI_API_KEY</code></p>
   </section>
 
   <section id="docker" class="block reveal">
@@ -1337,7 +1400,7 @@ curl --fail http://127.0.0.1:8787/healthz</code></pre>
 
   <section id="cli" class="block reveal">
     <h2>CLI · <span data-i18n="focus">Why a smaller scope than Magpie?</span></h2>
-    <p><span data-i18n="scope">Magpie-Rust forwards model names and /v1/models unchanged. It maintains no catalog that could drift, plugin marketplace, MCP Hub or automatic classifier. One API is enough by default. Override routes by protocol only when needed.</span></p>
+    <p><span data-i18n="scope">Magpie-Rust focuses on local routing, flat failover groups, protocol bridging, budgets, and LAN pause controls. It can serve configured models and rewrite group names to the selected upstream model, while omitting a Bun plugin host, JS middleware, MCP Hub, and intent classifier.</span></p>
     <pre><code>magpie-rust connect all
 magpie-rust doctor
 magpie-rust disconnect all</code></pre>
@@ -1368,10 +1431,10 @@ magpie-rust serve --max-task-requests 16 --duplicate-window-ms 2000</code></pre>
     </div>
   </section>
 
-  <section id="companion" class="card reveal" style="display:flex;align-items:center;justify-content:space-around;gap:2rem;flex-wrap:wrap;margin-block:2.5rem;">
+  <section id="companion" class="card reveal" style="display:flex;align-items:center;justify-content:space-around;gap:2rem;flex-wrap:wrap;margin-block:2.4rem;">
     <div style="max-width:29rem">
       <h2>Magpie-Rust Companion · v0.12.7</h2>
-      <p style="margin-bottom:.75rem" data-i18n="companion">Bidirectional Chat ↔ Messages and stateless Responses bridges, SSE checks, safe 503 failover, tray controls and a LAN companion. Offline mode keeps the interface only.</p>
+      <p style="margin-bottom:.75rem" data-i18n="companion">Optional LAN HTTPS companion for monitoring status and toggling the local pause gate from your phone. Offline mode keeps the interface only.</p>
       <p style="margin-bottom:.85rem"><span class="badge warn" data-i18n="androidTestBadge">Android APK · Release-signed</span></p>
       <p style="margin-bottom:.85rem" data-i18n="androidTestNote">Offline release-signed APK (not a Play Store listing). Verify its .sha256 and pinned certificate fingerprint before sideloading, or use the LAN PWA.</p>
       <p><a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.12.7.md">HTTPS · QR · PWA →</a> · <a href="https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk" data-i18n="androidTestLink">Download Android APK ↗</a></p>
@@ -1384,7 +1447,7 @@ magpie-rust serve --max-task-requests 16 --duplicate-window-ms 2000</code></pre>
   <section id="architecture" class="block reveal">
     <h2><span data-i18n="architecture">Architecture</span></h2>
     <div class="flow">
-      <span>Claude Code / OpenAI Codex / OpenCode</span> <b>→</b>
+      <span>Claude Code / Codex / OpenCode / Gemini CLI</span> <b>→</b>
       <span data-i18n="archGateway">Magpie-Rust (127.0.0.1:8787 · Budgets + Anti-loop + OpenAI ↔ Anthropic)</span> <b>→</b>
       <span data-i18n="archUpstream">Primary / Backup Upstream APIs</span>
     </div>
@@ -1393,7 +1456,7 @@ magpie-rust serve --max-task-requests 16 --duplicate-window-ms 2000</code></pre>
       <code data-i18n="archGate">Pause / Resume Gate (magpie-rust.gate · HTTP 503)</code>
     </div>
     <p>JSON / SSE → Magpie-Rust → CLI · response_usage → stderr · <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/architecture.md"><span data-i18n="architecture">Architecture</span></a></p>
-    <p><span data-i18n="limits">Memory resets on restart. Maximum 4096 tasks and 4096 active digests. No built-in client authentication or load balancing.</span></p>
+    <p><span data-i18n="limits">Memory resets on restart. Maximum 4096 tasks and 4096 active digests. No built-in client authentication (unless LAN sharing caller keys are enabled) or load balancing.</span></p>
   </section>
 
   <section id="privacy" class="block reveal">
@@ -1403,36 +1466,38 @@ magpie-rust serve --max-task-requests 16 --duplicate-window-ms 2000</code></pre>
       <li><span data-i18n="logs">JSON logs on stderr (request, response_usage) omit query strings, bodies, prompts, model text, credentials and raw task IDs.</span></li>
       <li><span data-i18n="usage">Budgets count requests and body bytes. Output bytes and reported tokens are statistics only. Usage estimates do not represent a bill or guaranteed savings.</span></li>
       <li><span data-i18n="encoding">Uncompressed data only for usage parsing (first 1 MiB of JSON). SSE events must not exceed 1 MiB. Compressed SSE returns unsupported_sse_encoding.</span></li>
-      <li><span data-i18n="retry">Backups are tried in order only on connection failure, HTTP 429 or explicit quota exhaustion (402/422) by default. Ambiguous POST 5xx/timeouts require --shared-idempotency + Idempotency-Key or --failover-on-5xx. Never after streaming starts or on an empty HTTP 200.</span></li>
+      <li><span data-i18n="retry">Backups are tried in order on connection failure, HTTP 429 or explicit quota exhaustion (402/422) by default. Ambiguous POST 5xx/timeouts require --shared-idempotency + Idempotency-Key or --failover-on-5xx. Not retried after streaming starts or on an empty HTTP 200.</span></li>
     </ul>
   </section>
 
   <section id="verified" class="block reveal">
-    <h2><span data-i18n="verified">Benchmarks</span></h2>
+    <h2><span data-i18n="verified">Measured baseline</span></h2>
     <div class="card">
-      <h3>JSON +61 µs p50 · SSE +91 µs p50 · 4.6 MiB idle RAM · 6.7 MiB binary</h3>
-      <p>v0.5.0 local mock · 14.8k / 7.0k req/s · 4.6–5.6 MiB RSS · v0.12.3 macOS arm64 binary 6.7 MiB (vs yetone/magpie v0.1.7254 CLI 111.1 MiB, Desktop DMG 6.1 MiB vs 44.5 MiB)</p>
-      <p><span data-i18n="benchmark">Apple M5, local mock with immediate replies. Model time excluded. Reproducible via the commands below.</span></p>
+      <h3>6.7 MiB CLI binary · 6.1 MiB macOS DMG · 4.6 MiB idle RSS · +61 µs JSON p50</h3>
+      <p data-i18n="verifiedDetail">Measured locally on Apple M5 with immediate mock replies (v0.5.0 local mock: +61 µs JSON p50, +91 µs SSE p50, 4.6–5.6 MiB RSS; v0.12.3 macOS arm64 CLI binary: 6.7 MiB; macOS Desktop DMG: 6.1 MiB). Model latency is excluded; reproduce with the commands below.</p>
       <pre><code>cargo run --release --locked --example overhead -- target/release/magpie-rust
-gh api repos/yetone/magpie/releases/latest --jq '.assets[] | "\(.name): \(.size)"'</code></pre>
-      <p><span data-i18n="tests">Local tests replay real client requests without a model or internet once dependencies are installed.</span> <code>tests/clients.rs</code></p>
+cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in</code></pre>
+      <p><span data-i18n="tests">Local tests replay client requests against mock servers without a model or internet once dependencies are installed.</span> <code>tests/clients.rs</code> · <code>tests/import_magpie.rs</code></p>
       <p>macOS arm64 · cargo fmt --check · Clippy · cargo build --release · <a href="https://github.com/wnzai/magpie-rust/blob/main/demo/index.html"><span data-i18n="offline">Offline demo</span></a></p>
     </div>
   </section>
 
-  <!-- STAR CTA BANNER -->
+  <!-- COMMUNITY & STAR BANNER -->
   <section class="block reveal">
     <div class="star-banner">
       <div>
-        <h2 data-i18n="starBannerTitle">Saved you a 429 stall or a runaway bill?</h2>
-        <p data-i18n="starBannerBody">Star Magpie-Rust on GitHub — MIT licensed, pure Rust, zero telemetry. Independent project; not affiliated with yetone/magpie.</p>
+        <h2 data-i18n="starBannerTitle">Inspect the code or open an issue</h2>
+        <p data-i18n="starBannerBody">Magpie-Rust is MIT licensed and developed independently — not affiliated with or endorsed by yetone/magpie. Check open PRs, report issues, or contribute.</p>
       </div>
       <div class="cta-row" style="margin:0;">
         <a class="btn primary" href="https://github.com/wnzai/magpie-rust" target="_blank" rel="noopener">
-          <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
           <span data-i18n="starHero">Star on GitHub</span>
           <span class="star-count" data-gh-stars hidden style="background:rgba(128,128,128,.22);color:inherit;"></span>
         </a>
+        <a class="btn" href="https://github.com/wnzai/magpie-rust/issues" target="_blank" rel="noopener"><span data-i18n="linkIssues">Open Issues</span> ↗</a>
+        <a class="btn" href="https://github.com/wnzai/magpie-rust/pulls" target="_blank" rel="noopener"><span data-i18n="linkPrs">Open PRs</span> ↗</a>
+        <a class="btn" href="https://github.com/wnzai/magpie-rust/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener"><span data-i18n="linkContribute">Contribute</span> ↗</a>
         <a class="btn" href="https://github.com/wnzai/unrattle" target="_blank" rel="noopener">UnRattle ↗</a>
       </div>
     </div>
@@ -1440,7 +1505,7 @@ gh api repos/yetone/magpie/releases/latest --jq '.assets[] | "\(.name): \(.size)
 </div>
 </main>
 <footer class="wrap">
-  <p><a href="https://github.com/wnzai/magpie-rust">GitHub</a> · <a class="readme" href="https://github.com/wnzai/magpie-rust/blob/main/README.md">README</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/LICENSE">MIT</a> · <a href="https://github.com/yetone/magpie">Upstream Magpie</a> · <a href="https://github.com/wnzai/unrattle">UnRattle</a> · <a href="https://github.com/wnzai/curtain">Curtain</a> · <a href="https://github.com/wnzai/parachute">Parachute</a> · <a href="https://github.com/wnzai/portaplug">PortaPlug</a></p>
+  <p><a href="https://github.com/wnzai/magpie-rust">GitHub</a> · <a class="readme" href="https://github.com/wnzai/magpie-rust/blob/main/README.md">README</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/CHANGELOG.md">CHANGELOG</a> · <a href="https://github.com/wnzai/magpie-rust/issues">Issues</a> · <a href="https://github.com/wnzai/magpie-rust/pulls">PRs</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/CONTRIBUTING.md">Contributing</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/LICENSE">MIT</a> · <a href="https://github.com/yetone/magpie">Upstream Magpie</a> · <a href="https://github.com/wnzai/unrattle">UnRattle</a> · <a href="https://github.com/wnzai/curtain">Curtain</a> · <a href="https://github.com/wnzai/parachute">Parachute</a> · <a href="https://github.com/wnzai/portaplug">PortaPlug</a></p>
   <p><span data-i18n="footer">Independent open-source project; not affiliated with or endorsed by yetone/magpie. No external fonts, trackers, or third-party scripts (optional GitHub API call for live star count).</span></p>
 </footer>
 <script src="languages.js"></script>
