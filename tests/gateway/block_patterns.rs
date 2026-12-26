@@ -114,9 +114,17 @@ fn check_and_failed_writes_leave_the_existing_policy_intact() {
     let installed = home.join(".config/magpie-rust/magpie-rust.env.block-patterns.json");
     for invalid in [
         r#"  [["NEW"]]"#.to_string(),
+        r#"[["NEW"],[],false,""]"#.to_string(),
         r#"{"words":["NEW"],"words":["OLD"]}"#.to_string(),
         r#"{"patterns":["a++"]}"#.to_string(),
         r#"{"patterns":["a{2}+"]}"#.to_string(),
+        r#"{"patterns":["a??+"]}"#.to_string(),
+        r#"{"patterns":["a+?{2}"]}"#.to_string(),
+        r#"{"patterns":["a{2,4}*"]}"#.to_string(),
+        r#"{"words":["NEW"],"patterns":["a++"]}"#.to_string(),
+        r#"{"patterns":["^[\\w\\xFF]+$"]}"#.to_string(),
+        r#"{"patterns":["^[\\w\\u00FF]+$"]}"#.to_string(),
+        r#"{"patterns":["^[\\w中]+$"]}"#.to_string(),
         r#"{"patterns":["a*??"]}"#.to_string(),
         r#"{"words":["private"],"patterns":["(?=private)"]}"#.to_string(),
         " ".repeat(32 * 1024 + 1),
@@ -152,6 +160,44 @@ fn check_and_failed_writes_leave_the_existing_policy_intact() {
     assert!(!startup.status.success());
     assert!(String::from_utf8_lossy(&startup.stderr).contains("guard regex"));
     assert!(guard(home, &["off"]).status.success());
+}
+
+#[tokio::test]
+async fn installed_word_class_escapes_survive_restart() {
+    for (options, prompt) in [
+        (r#"{"patterns":["^[\\w\\u0041]+$"]}"#, "A"),
+        (r#"{"patterns":["^[\\w\\\\u]+$"]}"#, "\\"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // Use the original installed bytes directly, without rewriting the rules.
+        let installed = home.join(".config/magpie-rust/magpie-rust.env.block-patterns.json");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        fs::write(&installed, options).unwrap();
+        assert!(guard(home, &["status"]).status.success());
+        assert!(
+            guard(home, &["check", installed.to_str().unwrap()])
+                .status
+                .success()
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let gateway = start(home, hits.clone()).await;
+        let http = client();
+        for (text, expected, count) in [
+            (prompt, StatusCode::BAD_REQUEST, 0),
+            ("!", StatusCode::OK, 1),
+        ] {
+            let response = http
+                .post(gateway.url(CHAT))
+                .json(&json!({"model":"m","messages":[{"role":"user","content":text}]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            assert_eq!(hits.load(Ordering::SeqCst), count);
+        }
+        assert_eq!(fs::read_to_string(installed).unwrap(), options);
+    }
 }
 
 #[tokio::test]

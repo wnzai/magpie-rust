@@ -66,8 +66,13 @@ engine uses Unicode simple case folding. `\d`, `\w` and `\b` use ASCII
 digits, word characters and boundaries so a phone number next to Chinese
 text can match. Both `\w` and `[\w]` exclude Kelvin sign (K) and long s (ſ).
 The complementary `\W` and `[\W]` include them. Use alternation for non-ASCII
-literals alongside `\w`. Classes containing `\w` accept ASCII members only,
-and `\W` must stand alone inside a class.
+literals alongside `\w`. Classes containing `\w` accept ASCII literals and
+ASCII escapes such as `\x41` and `\u0041`. A literal backslash followed by
+`u`, as in `[\w\\u]`, is valid. Non-ASCII members such as `中`, `\xFF` and
+`\u00FF` in the same class fail validation. `\W` must stand alone inside a
+class. Use `[\w\-]` for a literal hyphen alongside `\w`. If an earlier
+installation used a mixed class such as `[\w中]` or `[\w\xFF]`, replace it
+with `(?:\w|中)` or `(?:\w|\xFF)` and run `guard on rules.json` before restarting.
 Unicode whitespace, line terminators, case folding and
 single-character matching can differ from JavaScript's UTF-16 behavior.
 There is no normalization of canonically equivalent text.

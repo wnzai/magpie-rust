@@ -278,7 +278,9 @@ fn pattern_source(pattern: &str) -> Option<String> {
     let mut in_class = false;
     let mut class_start = 0;
     let mut ascii_word_class = false;
+    let mut non_ascii_member = false;
     while let Some(ch) = chars.next() {
+        non_ascii_member |= in_class && !ch.is_ascii();
         match ch {
             '\\' => {
                 let escape = chars.next()?;
@@ -308,9 +310,21 @@ fn pattern_source(pattern: &str) -> Option<String> {
                         source.push(escape);
                         source.push(')');
                     }
-                    'x' | 'u' if chars.peek() == Some(&'{') => return None,
-                    's' | 'S' | 't' | 'r' | 'n' | 'f' | 'x' | 'u' | '\\' | '.' | '$' | '^'
-                    | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '-' | '/' => {
+                    'x' | 'u' => {
+                        // Consume exactly one escape. A literal backslash was
+                        // already consumed by the '\\' arm and cannot start one.
+                        source.push('\\');
+                        source.push(escape);
+                        let mut code = 0;
+                        for _ in 0..if escape == 'x' { 2 } else { 4 } {
+                            let digit = chars.next()?;
+                            code = code * 16 + digit.to_digit(16)?;
+                            source.push(digit);
+                        }
+                        non_ascii_member |= in_class && code > 0x7f;
+                    }
+                    's' | 'S' | 't' | 'r' | 'n' | 'f' | '\\' | '.' | '$' | '^' | '*' | '+'
+                    | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '-' | '/' => {
                         source.push('\\');
                         source.push(escape);
                     }
@@ -322,6 +336,7 @@ fn pattern_source(pattern: &str) -> Option<String> {
                 in_class = true;
                 class_start = source.len();
                 ascii_word_class = false;
+                non_ascii_member = false;
                 source.push(ch);
             }
             ']' => {
@@ -329,7 +344,7 @@ fn pattern_source(pattern: &str) -> Option<String> {
                 source.push(ch);
                 if ascii_word_class {
                     // Unicode folding would otherwise add Kelvin sign and long s.
-                    if !source[class_start..].is_ascii() || source[class_start..].contains("\\u") {
+                    if non_ascii_member {
                         return None;
                     }
                     source.insert_str(class_start, "(?-i:");
@@ -535,6 +550,40 @@ mod tests {
         let lazy = compile(json!({"patterns":["a{2,4}?b+?"]})).unwrap();
         assert!(lazy.text(&json!("AAAb")));
         assert!(!lazy.text(&json!("ab")));
+    }
+
+    #[test]
+    fn word_class_checks_decoded_members_and_literal_backslashes() {
+        for (pattern, text) in [
+            (r"^[\w\u0041]+$", "A"),
+            (r"^[\w\u006b]+$", "K"),
+            (r"^[\w\x21]+$", "!"),
+            (r"^[\w\\u]+$", "\\"),
+            (r"^[\w\\u0041]+$", "\\"),
+            (r"^[\u007f\w]+$", "\u{7f}"),
+            (r"^[\w\\u00FF]+$", "\\"),
+        ] {
+            let guard = compile(json!({"patterns":[pattern]})).unwrap();
+            assert!(guard.text(&json!(text)), "{pattern}");
+            assert!(!guard.text(&json!("K")), "{pattern}");
+        }
+        for pattern in [
+            r"[\w\xFF]",
+            r"[\x80\w]",
+            r"[\w\u0080]",
+            r"[\u00FF\w]",
+            r"[\w中]",
+            r"[中\w]",
+            r"[\w\x4]",
+            r"[\w\u004]",
+            r"[\w\xG0]",
+            r"[\w\u{0041}]",
+            r"[\w\\\u00FF]",
+        ] {
+            assert!(compile(json!({"patterns":[pattern]})).is_err(), "{pattern}");
+        }
+        let guard = compile(json!({"patterns":[r"^[\w][\xFF]$"]})).unwrap();
+        assert!(guard.text(&json!("AŸ")));
     }
 
     #[test]
