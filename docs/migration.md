@@ -1,13 +1,13 @@
 # Moving one client from Magpie to Magpie-Rust
 
-This comparison covers **[Magpie-Rust v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0)**
+This comparison covers **[Magpie-Rust v0.13.1](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.1)**
 and **[yetone/magpie v0.1.7769](https://github.com/yetone/magpie/blob/v0.1.7769/README.md)**.
 Magpie-Rust is an independent open-source Rust project with no affiliation with
 or endorsement from `yetone/magpie`.
 
 The tables compare workflows. Check provider configuration and behavior before
 routing live traffic. For upgrade and downgrade steps, see the
-[v0.13.0 notes](releases/v0.13.0.md).
+[v0.13.1 notes](releases/v0.13.1.md).
 
 ## Try it locally
 
@@ -136,7 +136,7 @@ Notes on exactness and scope:
 
 - `Magpie-Rust v0.12.6` extracted to `7,028,304 B` (`6.7 MiB`), while
   `v0.12.7` extracts to `7,045,040 B` (`6.7 MiB`, `+16,736 B`). The README size comparison
-  uses the fixed `v0.12.7` release. For the separate local v0.13.0 build,
+  uses the fixed `v0.12.7` release. For the separate local v0.13.1 build,
   see [benchmarks.json](benchmarks.json).
 - Against the pinned `v0.1.7254` baseline (`docs/benchmarks.json`),
   `116,520,098 ÷ 7,045,040 ≈ 16.54`, which rounds to **`17×`**.

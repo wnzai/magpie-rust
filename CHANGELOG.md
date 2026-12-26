@@ -5,6 +5,30 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-26
+
+### Fixed
+
+- **Security & boundary hardening (D-01..D-10, #83)**:
+  - **D-01 (`src/block_patterns.rs`)**: Aligned Gemini turn role scanning with `src/gemini.rs` (`turn["role"].as_str() != Some("model")`), blocking `role: null`, `"human"`, and non-string role bypasses.
+  - **D-02 (`src/block_patterns.rs`, `src/gemini.rs`)**: Filtered `thought: true` parts in `gemini::extract_system_text` and scanned all `systemInstruction`/`system_instruction` parts in Guard so bridged and passthrough paths cannot leak blocked text via `thought: true`.
+  - **D-03 (`src/decompress.rs`, `src/routes.rs`, `src/sse.rs`, `src/lib.rs`)**: Enforced `upstream_timeout_secs` idle read timeout on upstream response bodies and streaming responses (including `routes::classify_for_failover`), releasing `DECODERS`/`BUFFERS` permits on stalled streams while allowing slow-but-steady SSE streams to complete.
+  - **D-04 (`src/decompress.rs`, `src/routes.rs`, `src/lib.rs`)**: Capped total decompressed output on compressed streams (4 MiB for non-2xx, 16 MiB for 2xx non-SSE, 64 MiB for 2xx SSE) with 100× expansion-ratio bomb protection past 1 MiB, blocking gzip bombs without inflating ledger tokens or cost (`0` output tokens / `$0.00`).
+  - **D-05 (`src/block_patterns.rs`)**: Only closed regex character classes when `in_class` is `true` and reset `ascii_word_class` / `non_ascii_member` on close, fixing case-insensitivity loss and grouping corruption in patterns such as `[\w]secret]` and `(?:foo|[\w])a]`.
+  - **D-06 (`src/block_patterns.rs`, `src/lib.rs`)**: Added single-pass duplicate JSON key detection (`parse_json_checking_duplicates`, including nested and Unicode-escaped keys) rejecting duplicate-key payloads with HTTP `400` (`guard_unscannable`) whenever Guard is enabled while preserving byte-for-byte passthrough for valid non-duplicate JSON.
+  - **D-07 (`src/registry.rs`)**: Rejected symlink and non-regular `magpie.lock` targets in `lock_registry_dir` and `try_lock_shared_registry_dir` via `symlink_metadata`, Unix `O_NOFOLLOW`, and post-open `fstat` `(dev, ino)` verification before `chmod 0600` or `flock`.
+  - **D-08 (`src/lib.rs`)**: Replaced `recent: HashMap` O(N) expiry scans and capacity rejection with `DuplicateTracker` (`HashMap` + `VecDeque`) providing O(1) amortized expiry and oldest-`first_seen` eviction at `CAPACITY = 4096` instead of rejecting valid high-concurrency unique traffic with HTTP `400` (`duplicate_tracker_capacity`).
+  - **D-09 (`src/lib.rs`)**: Routed `502 plugin_redirect` through `record_upstream_body_failure` so `usage_ledger.record_completion_detailed`, `tasks.record_output`, and request trace recording all settle consistently.
+  - **D-10 (`src/lib.rs`, `src/plugin.rs`)**: Scoped plugin cooldown and rate-limit observability keys per plugin route/origin (`plugin/<model>@<origin>`) so one plugin's HTTP 429 does not pollute global `"plugin"` state, and returned HTTP `403` (`caller_model_forbidden`) when a caller key's model allowlist denies a plugin route.
+
+### Changed
+
+- **Request & SSE hot-path optimizations (#83)**:
+  - Added single-pass `&RawValue` validation + top-level byte-range indexing (`RawObjectIndex`) on Guard-OFF / Privacy-OFF routes, single-parse `parsed_json_body` reuse across Guard, Privacy, Sessions, Bridges, and multi-key candidate pools, chunk-level slice scanning in `src/sse.rs`, and lock-free `file_stamp` checks in `src/registry.rs` with zero new dependencies.
+  - Same-machine release benchmark (PR #83, 3-trial median on macOS arm64 Apple M5): 4 MiB JSON Guard OFF (`conc=10`) **234.4 → 478.6 RPS (+104.2%)**, TTFB P50 **37.11 → 19.76 ms**, peak RSS **218.20 → 111.86 MiB (-48.7%)**; 4 MiB JSON Guard ON 20 (`conc=10`) **279.5 → 365.0 RPS (+30.6%)**, TTFB P50 **33.38 → 25.38 ms**, peak RSS **215.44 → 158.52 MiB (-26.4%)**; OpenAI SSE Guard OFF (`conc=50`) **5,940.0 → 6,362.5 RPS (+7.1%)**, TTFB P50 **3.39 → 3.13 ms**, peak RSS **13.36 → 13.12 MiB (-1.8%)**; OpenAI SSE Guard ON 20 (`conc=100`) **4,704.5 → 6,745.3 RPS (+43.4%)**, TTFB P50 **6.71 → 5.10 ms**, peak RSS **19.03 → 18.25 MiB (-4.1%)**; OpenAI JSON Guard ON 20 (`conc=100`, 2,000-request burst subject to 100 ms ledger `fsync` jitter) **8,787.2 → 7,213.5 RPS (-17.9%)**, TTFB P50 **10.80 → 12.26 ms**, peak RSS **19.72 → 18.73 MiB (-5.0%)**.
+- **Documentation (#84)**: Clarified across all eight READMEs, localized website copy, deployment guide, first-run guide, and `SECURITY.md` that the macOS DMG is unsigned while the mounted `.app` and its binaries carry ad-hoc signatures (without Apple Developer ID signing or notarization), and documented verifying `SHA256SUMS.txt` before mounting.
+- Updated the CLI, Desktop, installer, website, eight READMEs, and Android Companion to `0.13.1`. Android uses `versionCode` 43.
+
 ## [0.13.0] - 2026-12-26
 
 ### Added

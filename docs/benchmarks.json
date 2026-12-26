@@ -1,26 +1,24 @@
 {
   "local_build": {
-    "version": "0.13.0",
-    "source": "8d90296 with v0.13.0 version changes",
+    "version": "0.13.1",
+    "source": "572359a with v0.13.1 version changes",
     "environment": "macOS 26.5.1 (25F80), Apple M5, aarch64-apple-darwin, Rust 1.100.1",
-    "cli_binary_bytes": 8471344,
-    "cli_sha256": "068abb4aad23a3a2ddb27f7bd52e4c312f8279d7572c6fa513c277ad30a7639b",
-    "dmg_bytes": 7671788,
-    "dmg_sha256": "bab7def2c8f95abc1857ba131a8df4e966e945968bab908728de3242c682ae52",
+    "cli_binary_bytes": 8505888,
+    "cli_sha256": "5d89727f405958ff408b57556b43ca1e4b57fff1c68fd16a3d7706811286478e",
     "overhead": {
-      "method": "examples/overhead.rs, one loopback mock run during desktop compilation, 200 warm-ups and 2000 serial requests per scenario, then 32 concurrent clients for 5 seconds per path",
+      "method": "examples/overhead.rs, loopback mock run, 200 warm-ups and 2000 serial requests per scenario, then 32 concurrent clients for 5 seconds per path",
       "json_p50_us": {
-        "direct": 48,
-        "gateway": 109,
-        "added": 61
+        "direct": 38,
+        "gateway": 114,
+        "added": 76
       },
       "sse_p50_us": {
-        "direct": 320,
-        "gateway": 531,
-        "added": 211
+        "direct": 273,
+        "gateway": 358,
+        "added": 84
       },
-      "idle_ram_mib": "5.8",
-      "loaded_ram_mib": "13.2"
+      "idle_ram_mib": "5.7",
+      "loaded_ram_mib": "13.1"
     }
   },
   "published_baselines": {
