@@ -5,6 +5,18 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.12.7] - 2026-12-26
+
+### Fixed
+
+- **Stale daemon version detection after upgrade** — `magpie-rust up` now records the daemon version alongside the lease (`.version`, while staying compatible with legacy leases and `/api/status` responses lacking a version field by treating them as unknown/older). When the running daemon version differs from the CLI version, `status`, `status --json` (`daemon_version`, `cli_version`, `version_mismatch`), `doctor` (`⚠` check + `magpie-rust down && magpie-rust up` fix), `up` (`Already running` warning), and `scripts/install.sh` (non-destructive post-install notice) all warn clearly without killing the running process.
+- **Homebrew 7.x untrusted tap instructions** — Updated Homebrew installation commands across all 8 READMEs and the website to include `brew trust wnzai/tap` so non-interactive installs succeed without prompting.
+
+### Changed
+
+- Clarified the comparison table header (`size measured at v0.12.3`), added a `~/.local/bin` `PATH` tip under `curl | sh` across all 8 READMEs, and removed stale `v0.11.0` version prefixes from website section descriptions.
+- Updated the CLI, Desktop, Android Companion (versionCode 41), installer, website, and documentation to 0.12.7.
+
 ## [0.12.6] - 2026-12-26
 
 ### Fixed

@@ -2468,3 +2468,466 @@ fn up_accepts_boolish_env_vars_and_surfaces_real_clap_startup_error() {
         "should not surface only the trailing clap help hint:\n{stderr}"
     );
 }
+
+#[test]
+fn daemon_version_mismatch_same_old_and_legacy_lease_without_version() {
+    use fs2::FileExt;
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct DownGuard(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .env("HOME", &self.0)
+                .env("USERPROFILE", &self.0)
+                .env("XDG_CONFIG_HOME", &self.1)
+                .arg("down")
+                .output();
+        }
+    }
+
+    struct MockStatusServer {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl MockStatusServer {
+        fn start(body: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+    impl Drop for MockStatusServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cli_ver = env!("CARGO_PKG_VERSION");
+
+    // Helper to invoke the CLI with an isolated HOME + XDG_CONFIG_HOME.
+    let run_in = |home: &std::path::Path, cfg_dir: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_")
+                || k == "XDG_CONFIG_HOME"
+                || k == "XDG_DATA_HOME"
+                || k == "APPDATA"
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", cfg_dir)
+            .env("XDG_DATA_HOME", home.join("xdg-data"))
+            .env("MOCK_KEY", "sk-test-ver");
+        cmd.args(args).output().unwrap()
+    };
+
+    #[cfg(unix)]
+    let run_install_warn = |home: &std::path::Path, cfg_dir: &std::path::Path| -> String {
+        let script_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+        let script = fs::read_to_string(&script_path).unwrap();
+        let start = script
+            .find("warn_stale_gateway() {")
+            .expect("warn_stale_gateway missing");
+        let end = script[start..]
+            .find("\n}\n")
+            .map(|idx| start + idx + 3)
+            .expect("warn_stale_gateway closing brace missing");
+        let fn_def = &script[start..end];
+        let mut cmd = Command::new("sh");
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_")
+                || k == "XDG_CONFIG_HOME"
+                || k == "XDG_DATA_HOME"
+                || k == "APPDATA"
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("XDG_CONFIG_HOME", cfg_dir)
+            .env("XDG_DATA_HOME", home.join("xdg-data"))
+            .arg("-c")
+            .arg(format!(
+                "{fn_def}\nwarn_stale_gateway \"{}\" \"v{cli_ver}\"",
+                env!("CARGO_BIN_EXE_magpie-rust")
+            ));
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "warn_stale_gateway failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Reachable dummy upstream so `doctor` checks pass cleanly when version matches.
+    let dummy_upstream = MockStatusServer::start("{}".to_owned());
+    let upstream_url = format!("http://{}", dummy_upstream.addr);
+
+    // -------------------------------------------------------------------------
+    // Case 1: Same version (real managed daemon started via `magpie-rust up`)
+    // -------------------------------------------------------------------------
+    {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join("xdg-config");
+        let free_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen_addr = free_guard.local_addr().unwrap().to_string();
+        drop(free_guard);
+
+        assert!(
+            run_in(
+                home.path(),
+                &cfg_dir,
+                &[
+                    "provider",
+                    "add",
+                    "pa",
+                    "--protocol",
+                    "anthropic",
+                    "--base-url",
+                    &upstream_url,
+                    "--api-key-env",
+                    "MOCK_KEY",
+                ],
+            )
+            .status
+            .success()
+        );
+        let mut wire_cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                wire_cmd.env_remove(k);
+            }
+        }
+        assert!(
+            wire_cmd
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("XDG_CONFIG_HOME", &cfg_dir)
+                .env("MAGPIE_RUST_LISTEN", &listen_addr)
+                .args(["claude", "pa/m1"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let up_out = run_in(home.path(), &cfg_dir, &["up", "--listen", &listen_addr]);
+        let _guard = DownGuard(home.path().to_path_buf(), cfg_dir.clone());
+        assert!(
+            up_out.status.success(),
+            "up failed: {}",
+            String::from_utf8_lossy(&up_out.stderr)
+        );
+
+        let lease_dir = cfg_dir.join("magpie-rust");
+        let version_lease = lease_dir.join("magpie-rust.version");
+        assert_eq!(fs::read_to_string(&version_lease).unwrap().trim(), cli_ver);
+
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &run_in(home.path(), &cfg_dir, &["status", "--json", "--offline"]).stdout,
+        )
+        .unwrap();
+        assert_eq!(status_json["running"], true, "{status_json}");
+        assert_eq!(status_json["daemon_version"], cli_ver, "{status_json}");
+        assert_eq!(status_json["cli_version"], cli_ver, "{status_json}");
+        assert_eq!(status_json["version_mismatch"], false, "{status_json}");
+
+        let status_human =
+            String::from_utf8(run_in(home.path(), &cfg_dir, &["status", "--offline"]).stdout)
+                .unwrap();
+        assert!(status_human.contains("✓ Running"), "{status_human}");
+        assert!(!status_human.contains("⚠"), "{status_human}");
+
+        let doctor_json: serde_json::Value = serde_json::from_slice(
+            &run_in(home.path(), &cfg_dir, &["doctor", "--json", "--offline"]).stdout,
+        )
+        .unwrap();
+        assert_eq!(doctor_json["gateway_running"], true, "{doctor_json}");
+        assert_eq!(doctor_json["daemon_version"], cli_ver, "{doctor_json}");
+        assert_eq!(doctor_json["version_mismatch"], false, "{doctor_json}");
+
+        let doctor_human =
+            String::from_utf8(run_in(home.path(), &cfg_dir, &["doctor", "--offline"]).stdout)
+                .unwrap();
+        assert!(
+            doctor_human.contains("All checks passed."),
+            "{doctor_human}"
+        );
+        assert!(!doctor_human.contains("⚠"), "{doctor_human}");
+
+        let up_again = String::from_utf8(run_in(home.path(), &cfg_dir, &["up"]).stdout).unwrap();
+        assert!(up_again.contains("Already running"), "{up_again}");
+        assert!(!up_again.contains("⚠"), "{up_again}");
+
+        #[cfg(unix)]
+        {
+            let warn = run_install_warn(home.path(), &cfg_dir);
+            assert!(
+                warn.trim().is_empty(),
+                "expected no install.sh warning on same version, got: {warn}"
+            );
+        }
+
+        // `down` must remove the `.version` sidecar lease file cleanly.
+        assert!(run_in(home.path(), &cfg_dir, &["down"]).status.success());
+        assert!(!version_lease.exists());
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 2: Different version (running daemon v0.12.5 vs current CLI)
+    // -------------------------------------------------------------------------
+    {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join("xdg-config");
+        let lease_dir = cfg_dir.join("magpie-rust");
+        fs::create_dir_all(&lease_dir).unwrap();
+
+        let mock_pid = 42424u32;
+        let server = MockStatusServer::start(
+            serde_json::json!({
+                "pid": mock_pid,
+                "version": "0.12.5",
+                "upstreams": [],
+                "failover_count": 0,
+                "recent_requests": [],
+                "cooldowns": []
+            })
+            .to_string(),
+        );
+        let listen_str = server.addr.to_string();
+
+        fs::write(lease_dir.join("magpie-rust.pid"), mock_pid.to_string()).unwrap();
+        fs::write(lease_dir.join("magpie-rust.listen"), &listen_str).unwrap();
+        fs::write(lease_dir.join("magpie-rust.version"), "0.12.5").unwrap();
+        let running_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lease_dir.join("magpie-rust.running"))
+            .unwrap();
+        running_lock.try_lock_exclusive().unwrap();
+
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &run_in(home.path(), &cfg_dir, &["status", "--json", "--offline"]).stdout,
+        )
+        .unwrap();
+        assert_eq!(status_json["running"], true, "{status_json}");
+        assert_eq!(status_json["daemon_version"], "0.12.5", "{status_json}");
+        assert_eq!(status_json["cli_version"], cli_ver, "{status_json}");
+        assert_eq!(status_json["version_mismatch"], true, "{status_json}");
+
+        let status_human =
+            String::from_utf8(run_in(home.path(), &cfg_dir, &["status", "--offline"]).stdout)
+                .unwrap();
+        assert!(status_human.contains("⚠"), "{status_human}");
+        assert!(status_human.contains("v0.12.5"), "{status_human}");
+        assert!(
+            status_human.contains("magpie-rust down && magpie-rust up"),
+            "{status_human}"
+        );
+
+        let doctor_json: serde_json::Value = serde_json::from_slice(
+            &run_in(home.path(), &cfg_dir, &["doctor", "--json", "--offline"]).stdout,
+        )
+        .unwrap();
+        assert_eq!(doctor_json["gateway_running"], true, "{doctor_json}");
+        assert_eq!(doctor_json["daemon_version"], "0.12.5", "{doctor_json}");
+        assert_eq!(doctor_json["version_mismatch"], true, "{doctor_json}");
+        assert!(
+            doctor_json["fixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str() == Some("magpie-rust down && magpie-rust up")),
+            "{doctor_json}"
+        );
+
+        let doctor_human =
+            String::from_utf8(run_in(home.path(), &cfg_dir, &["doctor", "--offline"]).stdout)
+                .unwrap();
+        assert!(doctor_human.contains("⚠"), "{doctor_human}");
+        assert!(doctor_human.contains("v0.12.5"), "{doctor_human}");
+        assert!(
+            doctor_human.contains("magpie-rust down && magpie-rust up"),
+            "{doctor_human}"
+        );
+        assert!(
+            !doctor_human.contains("All checks passed."),
+            "{doctor_human}"
+        );
+
+        let up_out = String::from_utf8(run_in(home.path(), &cfg_dir, &["up"]).stdout).unwrap();
+        assert!(up_out.contains("Already running"), "{up_out}");
+        assert!(up_out.contains("⚠"), "{up_out}");
+        assert!(up_out.contains("v0.12.5"), "{up_out}");
+        assert!(
+            up_out.contains("magpie-rust down && magpie-rust up"),
+            "{up_out}"
+        );
+
+        #[cfg(unix)]
+        {
+            let warn = run_install_warn(home.path(), &cfg_dir);
+            assert!(
+                warn.contains("v0.12.5") && warn.contains("magpie-rust down && magpie-rust up"),
+                "expected install.sh stale daemon warning, got: {warn}"
+            );
+        }
+
+        drop(running_lock);
+    }
+
+    // -------------------------------------------------------------------------
+    // Case 3: Legacy lease with no `.version` file and no `version` in /api/status
+    // -------------------------------------------------------------------------
+    {
+        let home = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join("xdg-config");
+        let lease_dir = cfg_dir.join("magpie-rust");
+        fs::create_dir_all(&lease_dir).unwrap();
+
+        let mock_pid = 42425u32;
+        let server = MockStatusServer::start(
+            serde_json::json!({
+                "pid": mock_pid,
+                "upstreams": [],
+                "failover_count": 0,
+                "recent_requests": [],
+                "cooldowns": []
+            })
+            .to_string(),
+        );
+        let listen_str = server.addr.to_string();
+
+        fs::write(lease_dir.join("magpie-rust.pid"), mock_pid.to_string()).unwrap();
+        fs::write(lease_dir.join("magpie-rust.listen"), &listen_str).unwrap();
+        // Deliberately do NOT write `magpie-rust.version`.
+        let running_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lease_dir.join("magpie-rust.running"))
+            .unwrap();
+        running_lock.try_lock_exclusive().unwrap();
+
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &run_in(home.path(), &cfg_dir, &["status", "--json", "--offline"]).stdout,
+        )
+        .unwrap();
+        assert_eq!(status_json["running"], true, "{status_json}");
+        assert!(status_json["daemon_version"].is_null(), "{status_json}");
+        assert_eq!(status_json["cli_version"], cli_ver, "{status_json}");
+        assert_eq!(status_json["version_mismatch"], true, "{status_json}");
+
+        let status_human =
+            String::from_utf8(run_in(home.path(), &cfg_dir, &["status", "--offline"]).stdout)
+                .unwrap();
+        assert!(status_human.contains("⚠"), "{status_human}");
+        assert!(
+            status_human.contains("unknown (older release)"),
+            "{status_human}"
+        );
+        assert!(
+            status_human.contains("magpie-rust down && magpie-rust up"),
+            "{status_human}"
+        );
+
+        let doctor_json: serde_json::Value = serde_json::from_slice(
+            &run_in(home.path(), &cfg_dir, &["doctor", "--json", "--offline"]).stdout,
+        )
+        .unwrap();
+        assert_eq!(doctor_json["gateway_running"], true, "{doctor_json}");
+        assert!(doctor_json["daemon_version"].is_null(), "{doctor_json}");
+        assert_eq!(doctor_json["version_mismatch"], true, "{doctor_json}");
+        assert!(
+            doctor_json["fixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str() == Some("magpie-rust down && magpie-rust up")),
+            "{doctor_json}"
+        );
+
+        let doctor_human =
+            String::from_utf8(run_in(home.path(), &cfg_dir, &["doctor", "--offline"]).stdout)
+                .unwrap();
+        assert!(doctor_human.contains("⚠"), "{doctor_human}");
+        assert!(
+            doctor_human.contains("unknown (older release)"),
+            "{doctor_human}"
+        );
+        assert!(
+            doctor_human.contains("magpie-rust down && magpie-rust up"),
+            "{doctor_human}"
+        );
+        assert!(
+            !doctor_human.contains("All checks passed."),
+            "{doctor_human}"
+        );
+
+        let up_out = String::from_utf8(run_in(home.path(), &cfg_dir, &["up"]).stdout).unwrap();
+        assert!(up_out.contains("Already running"), "{up_out}");
+        assert!(up_out.contains("⚠"), "{up_out}");
+        assert!(up_out.contains("unknown (older release)"), "{up_out}");
+        assert!(
+            up_out.contains("magpie-rust down && magpie-rust up"),
+            "{up_out}"
+        );
+
+        #[cfg(unix)]
+        {
+            let warn = run_install_warn(home.path(), &cfg_dir);
+            assert!(
+                warn.contains("older/unknown version")
+                    && warn.contains("magpie-rust down && magpie-rust up"),
+                "expected install.sh legacy lease warning, got: {warn}"
+            );
+        }
+
+        drop(running_lock);
+    }
+}
