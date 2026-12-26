@@ -753,6 +753,15 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                 let port_ok = data["port_available"].as_bool().unwrap_or(false);
                 if let Some(pid) = data["gateway_pid"].as_u64() {
                     out.push_str(&format!("  ✓ Gateway running on {listen} (PID {pid})\n"));
+                    if data["version_mismatch"].as_bool() == Some(true) {
+                        let msg = crate::background::format_version_mismatch_warning(
+                            data["daemon_version"].as_str(),
+                            data["cli_version"]
+                                .as_str()
+                                .unwrap_or(crate::background::CLI_VERSION),
+                        );
+                        out.push_str(&format!("  ⚠ {msg}\n"));
+                    }
                 } else if port_ok {
                     out.push_str(&format!("  ✓ Port {listen} is available\n"));
                 } else {
@@ -1064,17 +1073,33 @@ pub fn report(
             .build()
             .map_err(|e| e.to_string())?;
         let mut port_available = std::net::TcpListener::bind(addr).is_ok();
-        let managed_pid = if !port_available || share_enabled {
-            runtime.block_on(crate::background::managed_gateway_pid(addr, share_enabled))
+        let managed_info = if !port_available || share_enabled {
+            runtime.block_on(crate::background::managed_gateway_info(addr, share_enabled))
         } else {
             None
         };
+        let managed_pid = managed_info.as_ref().map(|info| info.pid);
+        let daemon_version = managed_info
+            .as_ref()
+            .and_then(|info| info.daemon_version.clone());
+        let version_mismatch = managed_info
+            .as_ref()
+            .is_some_and(|info| info.version_mismatch);
         if managed_pid.is_some() {
             port_available = false;
         }
         report["port_available"] = json!(port_available);
         report["gateway_running"] = json!(managed_pid.is_some());
         report["gateway_pid"] = json!(managed_pid);
+        report["cli_version"] = json!(crate::background::CLI_VERSION);
+        report["daemon_version"] = json!(daemon_version);
+        report["version_mismatch"] = json!(version_mismatch);
+        if version_mismatch {
+            report["fixes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("magpie-rust down && magpie-rust up"));
+        }
         if let Some(err) = &registry_error {
             report["registry_error"] = json!(err);
             let fix = crate::registry::registry_path().map_or_else(

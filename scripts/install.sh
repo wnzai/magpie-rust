@@ -62,10 +62,10 @@ if [ -z "$tag" ]; then
     esac
 fi
 case "$tag" in
-    *[!v0-9.]*) fail "expected a stable release tag such as v0.12.6" ;;
+    *[!v0-9.]*) fail "expected a stable release tag such as v0.12.7" ;;
 esac
 printf '%s\n' "$tag" | LC_ALL=C grep -Exq 'v[0-9]+\.[0-9]+\.[0-9]+' ||
-    fail "expected a stable release tag such as v0.12.6"
+    fail "expected a stable release tag such as v0.12.7"
 
 work_dir=$(mktemp -d)
 pending=
@@ -146,6 +146,25 @@ printf '%s\n' "$entries" | grep -Fxq 'magpie-rust' ||
 tar -xOzf "$work_dir/$archive" magpie-rust > "$work_dir/magpie-rust"
 install_bin "$work_dir/magpie-rust" magpie-rust
 printf 'Installed %s/magpie-rust (%s)\n' "$destination" "$tag"
+
+warn_stale_gateway() {
+    bin_path=$1
+    installed_tag=$2
+    status_json=$("$bin_path" status --json --offline 2>/dev/null) || return 0
+    case "$status_json" in
+        *'"running":true'*'"version_mismatch":true'*|*'"version_mismatch":true'*'"running":true'*)
+            daemon_ver=$(printf '%s\n' "$status_json" | sed -n 's/.*"daemon_version":"\([^"]*\)".*/\1/p')
+            if [ -n "$daemon_ver" ]; then
+                printf 'Warning: running magpie-rust gateway is still v%s (installed %s).\n' "$daemon_ver" "$installed_tag"
+            else
+                printf 'Warning: running magpie-rust gateway is an older/unknown version (installed %s).\n' "$installed_tag"
+            fi
+            printf 'The background daemon was not stopped automatically. Restart it to apply the upgrade:\n  magpie-rust down && magpie-rust up\n'
+            ;;
+    esac
+}
+
+warn_stale_gateway "$destination/magpie-rust" "$tag"
 
 shell_rc() {
     os_name=${MAGPIE_INSTALL_OS:-$(uname -s)}
