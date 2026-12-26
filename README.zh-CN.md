@@ -120,12 +120,13 @@ magpie-rust up && magpie-rust doctor && magpie-rust quota
 | [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk.sha256) |
 | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/SHA256SUMS.txt) |
 
-> [!TIP]
-> **macOS 桌面安装** · 脚本核对 SHA-256 并保留已有配置。
+> [!IMPORTANT]
+> **macOS 桌面安装** · 在 macOS 上，先对照同版本的 `SHA256SUMS.txt` 核对 DMG 的 SHA-256。DMG 未签名。挂载后，对其中的 `.app` 运行 `codesign --verify --deep --strict`。应用和两个可执行文件仅有 ad-hoc 临时签名，未用 Apple Developer ID 签名，也未经 Apple 公证。临时签名不能证明开发者身份，也不能保证 Gatekeeper 放行。
+>
+> 脚本在挂载前对照 `SHA256SUMS.txt` 核对 DMG，并保留已有配置。参阅 [macOS 校验步骤](docs/deployment.md#macos-desktop-dmg) 和 [首次使用与系统拦截说明](docs/first-run.md#中文)。
 > ```sh
 > curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0
 > ```
-> [首次使用与系统拦截说明](docs/first-run.md#中文) · macOS (ad hoc) / Windows (unsigned)
 
 > [!TIP]
 > **各端检查更新与升级：** CLI 运行 `magpie-rust update`，桌面端打开 **设置 → 版本更新**，Android 熔断端点击 **Check for updates**。仅提醒稳定版、24 小时限频、3 秒超时离线不阻塞、不上传任何用户数据、绝不静默安装，升级保留全部配置。可通过 `magpie-rust update --auto off`、`MAGPIE_RUST_NO_UPDATE_CHECK=1` 或 GUI 开关随时关闭。老版本（`v0.9.2` 及以前）首次升级步骤见 [deployment.md](docs/deployment.md#upgrading-from-v092-or-earlier-first-time-upgrade)。
@@ -280,7 +281,7 @@ Magpie-Rust 桌面版（`app/`，Tauri 2）包装同一个 `magpie-rust` 二进�
 
 [Magpie-Rust Desktop v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`) · [Android Companion APK (`v0.13.0`, `versionCode=42`，本地离线固定密钥签名)](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk)
 
-macOS `.dmg` 已做完整 ad-hoc 签名（`codesign --verify --deep --strict` 通过，未做 Apple 公证），推荐用 `install.sh --desktop` 校验安装，若从浏览器下载 `.dmg`，在 macOS 15+ 需前往 **系统设置 → 隐私与安全性 → 仍要打开**；Windows 安装包未签名，SmartScreen 可能会提示；Android APK 校验指纹见 [`mobile/android/SIGNING.md`](mobile/android/SIGNING.md)。本地构建桌面版：
+见 [macOS 校验步骤](docs/deployment.md#macos-desktop-dmg)。Windows 安装包未签名，SmartScreen 可能会提示；Android APK 校验指纹见 [`mobile/android/SIGNING.md`](mobile/android/SIGNING.md)。本地构建桌面版：
 
 ```sh
 cargo build --release --locked

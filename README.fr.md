@@ -118,12 +118,13 @@ macOS arm64 / x86_64 · Linux x86_64. Le script vérifie le `.sha256` puis insta
 | [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk.sha256) |
 | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/SHA256SUMS.txt) |
 
-> [!TIP]
-> **Installation macOS sans quarantaine (double-clic direct) :** `curl` n’ajoute pas `com.apple.quarantine` :
+> [!IMPORTANT]
+> **Application de bureau sur macOS** · Sur macOS, comparez d’abord le SHA-256 du DMG à celui de `SHA256SUMS.txt` pour la même version. Le DMG est non signé. Après montage, exécutez `codesign --verify --deep --strict` sur la `.app` qu’il contient. L’app et ses deux exécutables ont uniquement des signatures ad-hoc, sans signature Apple Developer ID ni notarisation par Apple. Ces signatures ne prouvent pas l’identité du développeur et ne garantissent pas l’autorisation de Gatekeeper.
+>
+> Le script vérifie le DMG avec `SHA256SUMS.txt` avant le montage et conserve votre configuration. Voir la [vérification sur macOS](docs/deployment.md#macos-desktop-dmg).
 > ```sh
 > curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0
 > ```
-> Si vous avez téléchargé le `.dmg` dans un navigateur (signature ad-hoc, non notarisé par Apple) : sur **macOS 15+**, ouvrez-le une fois puis autorisez-le dans **Réglages Système → Confidentialité et sécurité → Ouvrir quand même** (macOS 11–14 : clic droit → Ouvrir).
 
 > [!NOTE]
 > **Note :** la démo interactive du site, les GIF et les captures desktop utilisent des données simulées et ne touchent jamais votre machine ni n’envoient de requêtes payantes. Pour tester la passerelle réelle avec des serveurs locaux simulés, voir [Tests locaux](docs/migration.md#try-it-locally).
@@ -305,7 +306,7 @@ curl --fail http://127.0.0.1:8787/healthz
 
 [Magpie-Rust Desktop v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
-Les programmes d’installation ne sont pas signés. macOS Gatekeeper et Windows SmartScreen peuvent afficher un avertissement.
+Voir la [vérification sur macOS](docs/deployment.md#macos-desktop-dmg). Les programmes d’installation Windows ne sont pas signés. SmartScreen peut afficher un avertissement.
 
 ### Compilation locale
 

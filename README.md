@@ -120,12 +120,13 @@ macOS arm64 / x86_64 · Linux x86_64. The script verifies the `.sha256` and inst
 | [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk.sha256) |
 | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/SHA256SUMS.txt) |
 
-> [!TIP]
-> **macOS Desktop** · The installer verifies SHA-256 and keeps your configuration.
+> [!IMPORTANT]
+> **macOS Desktop** · On macOS, first compare the DMG’s SHA-256 with `SHA256SUMS.txt` from the same release. The DMG is unsigned. After mounting it, run `codesign --verify --deep --strict` on the `.app` inside. The app and its two executables have ad-hoc signatures, with no Apple Developer ID signature or notarization. These signatures cannot prove developer identity or guarantee Gatekeeper approval.
+>
+> The installer checks the DMG against `SHA256SUMS.txt` before mounting and keeps your configuration. See [macOS verification](docs/deployment.md#macos-desktop-dmg) and [first run & OS warnings](docs/first-run.md).
 > ```sh
 > curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0
 > ```
-> [First run & OS warnings](docs/first-run.md) · macOS (ad hoc) / Windows (unsigned)
 
 > [!TIP]
 > **Updates & upgrades (all platforms):** run `magpie-rust update` (CLI), open **Settings → Updates** (Desktop), or tap **Check for updates** (Android Companion). Stable releases only, 24 h rate-limited, 3 s timeout, offline non-blocking, zero user data sent, no silent installation, and existing config is always preserved. Disable auto-checks anytime via `magpie-rust update --auto off`, `MAGPIE_RUST_NO_UPDATE_CHECK=1`, or the GUI toggle. Upgrading from `v0.9.2` or earlier? See [deployment.md](docs/deployment.md#upgrading-from-v092-or-earlier-first-time-upgrade).
@@ -392,7 +393,7 @@ Magpie-Rust Desktop (`app/`, Tauri 2) wraps the same `magpie-rust` binary. It st
 
 <sub>Magpie-Rust Desktop v0.12.3, real UI rendered with mock status data (not a live paid run): reversible client wiring, failover history, per-task budgets, and requests blocked locally.</sub>
 
-[Magpie-Rust Desktop v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0) is available for macOS arm64 (`.dmg`), Windows x64 (`.msi` and setup `.exe`) and Linux x64 (`.AppImage` and `.deb`). The macOS `.dmg` is ad-hoc signed (`codesign --verify --deep --strict` passes, not Apple-notarized): use `install.sh --desktop` for a verified SHA-256 install without browser quarantine, or for browser `.dmg` downloads on macOS 15+ approve once in **System Settings → Privacy & Security → Open Anyway**. Windows installers are unsigned (verify `SHA256SUMS.txt`; SmartScreen may warn). The [Android Companion APK (`v0.13.0`, `versionCode=42`)](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk) is offline release-signed with a pinned certificate (see [`mobile/android/SIGNING.md`](mobile/android/SIGNING.md)). To build Desktop locally:
+[Magpie-Rust Desktop v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0) is available for macOS arm64 (`.dmg`), Windows x64 (`.msi` and setup `.exe`) and Linux x64 (`.AppImage` and `.deb`). See [macOS verification](docs/deployment.md#macos-desktop-dmg). Windows installers are unsigned (verify `SHA256SUMS.txt`; SmartScreen may warn). The [Android Companion APK (`v0.13.0`, `versionCode=42`)](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk) is offline release-signed with a pinned certificate (see [`mobile/android/SIGNING.md`](mobile/android/SIGNING.md)). To build Desktop locally:
 
 ```sh
 cargo build --release --locked
