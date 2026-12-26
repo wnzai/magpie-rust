@@ -626,14 +626,57 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       </section>${updatesCard()}`;
   }
 
-  function render() {
+  // Keep the provider list attached while telemetry changes around it. A
+  // full innerHTML replacement can invalidate a click between pointer events.
+  function updateSiblings(current, incoming) {
+    while (current.previousSibling) current.previousSibling.remove();
+    while (current.nextSibling) current.nextSibling.remove();
+    while (incoming.previousSibling) current.before(incoming.previousSibling);
+    while (incoming.nextSibling) current.after(incoming.nextSibling);
+  }
+
+  function refreshDashboard(html) {
+    const list = root.querySelector(".providers");
+    if (!list) return false;
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const next = template.content.querySelector(".providers");
+    if (!next || list.children.length !== next.children.length) return false;
+    const buttons = [...list.querySelectorAll("[data-edit-provider]")];
+    const replacements = [...next.querySelectorAll("[data-edit-provider]")];
+    if (!buttons.length || buttons.length !== replacements.length ||
+        !buttons.every((button, i) => button.isEqualNode(replacements[i]))) return false;
+    // Check the dashboard structure before moving any nodes. Starting or
+    // stopping the gateway changes the provider list's enclosing layout.
+    for (let a = list, b = next; a !== root; a = a.parentNode, b = b.parentNode) {
+      if (!b || a.className !== b.className || a.tagName !== b.tagName) return false;
+    }
+    for (const [i, button] of buttons.entries()) {
+      const replacement = replacements[i];
+      if (button.closest(".provider").isEqualNode(replacement.closest(".provider"))) continue;
+      updateSiblings(button, replacement);
+      updateSiblings(button.parentNode, replacement.parentNode);
+    }
+    let current = list;
+    let incoming = next;
+    while (current !== root) {
+      updateSiblings(current, incoming);
+      current = current.parentNode;
+      incoming = incoming.parentNode;
+    }
+    return true;
+  }
+
+  function render(refreshing = false) {
     const draft = root.querySelector('[data-form="provider"]');
     document.documentElement.lang = app.locale;
     document.title = t("appName");
     const body = !app.setup?.configured ? offlinePool() + wizard() : app.tab === "setup" ? connect() : app.tab === "settings" ? settings() : dashboard();
     const noticeKind = app.notice?.kind === "error" ? "error" : app.notice?.kind === "ok" ? "ok" : "";
     const notice = app.notice ? `<div class="notice ${noticeKind}" role="status">${escape(app.notice.kind === "error" ? t("errorPrefix", { message: errorText(app.notice.text) }) : app.notice.text)}</div>` : "";
-    root.innerHTML = `${header()}<main>${updateBanner()}${notice}${body}</main>`;
+    const html = `${header()}<main>${updateBanner()}${notice}${body}</main>`;
+    if (refreshing && refreshDashboard(html)) return;
+    root.innerHTML = html;
     const form = root.querySelector('[data-form="provider"]');
     if (draft && form) {
       for (const field of draft.querySelectorAll("[name]")) {
@@ -666,7 +709,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       }
     }
     app.updateChecking = false;
-    render();
+    render(!manual && !app.editor);
   }
 
   async function refresh() {
@@ -688,7 +731,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       if (app.editor) return;
       app.notice = { kind: "error", text: String(err).startsWith("provider") ? t(err) : err.message ?? err };
     }
-    render();
+    render(true);
   }
 
   async function openProvider(name) {

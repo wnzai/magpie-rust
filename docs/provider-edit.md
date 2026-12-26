@@ -22,6 +22,8 @@ Use `--base-url` for an HTTP or HTTPS endpoint without credentials, a query, a f
 
 `--api-key` sets a primary inline key. Literal command-line arguments may appear in shell history and process listings. Use the desktop password field for a new inline key or `--api-key-env` for an environment variable name. An empty or whitespace-only credential leaves the existing value in place. A request without any effective changes reports `No changes` and skips the write.
 
+Switching a single inline key to `--api-key-env` removes the inline field in the same write. If the variable is missing or the upstream rejects its value, the gateway cannot retry with the previous key. Set the variable in the gateway process environment. Restart the gateway if you changed that environment after startup. A provider with additional pool keys or both inline and environment sources rejects this switch. Use a separate provider for the new credential in that case.
+
 ## Changing the destination
 
 An origin consists of scheme, host, and effective port. A path change on the same origin can retain the existing key. A different origin requires a distinct new inline key in the same save. The gateway compares parsed origins, including normalized hosts and default ports.

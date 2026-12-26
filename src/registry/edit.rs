@@ -24,7 +24,7 @@ struct Patch {
     /// Replace the primary inline key. A blank value leaves it unchanged.
     #[arg(long, conflicts_with = "api_key_env")]
     api_key: Option<String>,
-    /// Change the primary key's environment variable.
+    /// Replace a single primary key with an environment variable. Rejects multiple credentials.
     #[arg(long)]
     api_key_env: Option<String>,
     /// Comma-separated model IDs.
@@ -69,6 +69,7 @@ enum Error {
     Stale,
     Invalid,
     Credentials,
+    MultipleKeys,
     Destination,
     Unchanged,
 }
@@ -82,6 +83,7 @@ impl Error {
             Self::Stale => "providerStale",
             Self::Invalid => "providerInvalid",
             Self::Credentials => "providerCredentials",
+            Self::MultipleKeys => "providerMultipleKeys",
             Self::Destination => "providerDestination",
             Self::Unchanged => "providerUnchanged",
         }
@@ -98,6 +100,9 @@ impl Error {
             Self::Invalid => "Invalid update. Check the base URL, models, weight and quota.",
             Self::Credentials => {
                 "Check the key and authentication mode. Use --api-key-env for environment-backed keys. OAuth and passthrough endpoints are fixed."
+            }
+            Self::MultipleKeys => {
+                "This provider has multiple credentials. Use a separate provider to switch to an environment key."
             }
             Self::Destination => {
                 "Changing origin requires a distinct new key. For an environment key, key pool, OAuth or passthrough, create a separate provider."
@@ -205,6 +210,9 @@ impl Patch {
             }
         }
         if let Some(env) = env {
+            if !p.api_keys.is_empty() || (p.api_key_env.is_some() && p.api_key.is_some()) {
+                return Err(Error::MultipleKeys);
+            }
             if !env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 || env.as_bytes()[0].is_ascii_digit()
             {
@@ -273,6 +281,11 @@ fn update(path: &Path, name: &str, expected: Option<&str>, patch: Patch) -> Resu
     }
     let changes = patch.apply(p)?;
     let mut fields: Object = serde_json::from_str(raw.get()).map_err(|_| Error::Read)?;
+    // A primary environment key replaces the inline source. Leaving it in
+    // the document would let the gateway fall back to it on a missing var or 401.
+    if changes.contains_key("api_key_env") {
+        fields.remove("api_key");
+    }
     for (field, value) in changes {
         fields.insert(
             field.into(),

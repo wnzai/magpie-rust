@@ -22,6 +22,20 @@ async function mount(mock, languages = ["en-US"], bridge = createBridge(mock)) {
 }
 
 describe("single provider editor", () => {
+  it("keeps the edit button clickable across a live telemetry refresh", async () => {
+    const bridge = createBridge(runningMock);
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    const button = root.querySelector('[data-edit-provider="ollama"]');
+    bridge.state.status.uptime_s++;
+    bridge.state.status.usage_ledger.by_provider.ollama = { requests: 123 };
+    await app.refresh();
+    expect(button.isConnected).toBe(true);
+    expect(button.closest(".provider").textContent).toContain("123");
+    button.click();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).not.toBeNull());
+    app.stop();
+  });
+
   async function open(bridge, name) {
     const { app, root } = await mount(runningMock, ["en"], bridge);
     expect(root.querySelector(".provider-editor")).toBeNull();

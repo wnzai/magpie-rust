@@ -193,6 +193,84 @@ fn magpie_rust_binary_works_and_redacts_keys() {
 }
 
 #[tokio::test]
+async fn provider_update_env_never_retries_with_the_old_inline_key() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&received);
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |request: Request| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let key = request
+                    .headers()
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_owned());
+                seen.lock().unwrap().push(key.clone());
+                if key.as_deref() == Some("Bearer new-env") {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::OK
+                }
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = http_client();
+    for envs in [vec![], vec![("MAGPIE_RUST_TEST_NEW_KEY", "new-env")]] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                "single",
+                "--base-url",
+                &url,
+                "--api-key",
+                "old-inline",
+            ],
+            &[],
+        );
+        let gateway = RunningGateway::start(home.path(), &[], &envs).await;
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "update",
+                "single",
+                "--api-key-env",
+                "MAGPIE_RUST_TEST_NEW_KEY",
+            ],
+            &[],
+        );
+        for gateway in [
+            gateway,
+            RunningGateway::start(home.path(), &[], &envs).await,
+        ] {
+            let response = client
+                .post(gateway.url("/v1/chat/completions"))
+                .json(
+                    &json!({"model":"single/alpha","messages":[{"role":"user","content":"hello"}]}),
+                )
+                .send()
+                .await
+                .unwrap();
+            if !envs.is_empty() {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            }
+            let hits = std::mem::take(&mut *received.lock().unwrap());
+            if envs.is_empty() {
+                assert!(hits.iter().all(Option::is_none), "{hits:?}");
+            } else {
+                assert_eq!(hits, vec![Some("Bearer new-env".to_owned())]);
+            }
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn provider_update_reloads_named_routes_but_keeps_the_startup_default() {
     let home = tempfile::tempdir().unwrap();
     for (name, url, priority) in [

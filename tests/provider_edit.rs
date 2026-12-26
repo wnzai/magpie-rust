@@ -173,6 +173,27 @@ fn destination_changes_require_new_credentials_and_keep_other_fields() {
 }
 
 #[test]
+fn environment_switch_replaces_one_key_and_rejects_multiple_sources() {
+    let home = tempfile::tempdir().unwrap();
+    let (path, mut expected) = fixture(home.path());
+    run(home.path(), &["single", "--api-key-env", "NEW_ENV"], true);
+    expected["providers"]["single"]
+        .as_object_mut()
+        .unwrap()
+        .remove("api_key");
+    expected["providers"]["single"]["api_key_env"] = json!("NEW_ENV");
+    assert_eq!(read(&path), expected);
+    expected["providers"]["env"]["api_key"] = json!("private-key");
+    fs::write(&path, expected.to_string()).unwrap();
+    let original = fs::read(&path).unwrap();
+    for name in ["pool", "env"] {
+        let output = run(home.path(), &[name, "--api-key-env", "NEW_ENV"], false);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("multiple credentials"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
 fn failures_and_noops_leave_bytes_untouched() {
     let home = tempfile::tempdir().unwrap();
     let (path, _) = fixture(home.path());

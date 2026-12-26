@@ -2472,11 +2472,6 @@ fn up_accepts_boolish_env_vars_and_surfaces_real_clap_startup_error() {
 #[test]
 fn daemon_version_mismatch_same_old_and_legacy_lease_without_version() {
     use fs2::FileExt;
-    use std::io::{Read, Write};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
 
     struct DownGuard(std::path::PathBuf, std::path::PathBuf);
     impl Drop for DownGuard {
@@ -2492,7 +2487,7 @@ fn daemon_version_mismatch_same_old_and_legacy_lease_without_version() {
 
     struct MockStatusServer {
         addr: std::net::SocketAddr,
-        stop: Arc<AtomicBool>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
     impl MockStatusServer {
@@ -2500,40 +2495,44 @@ fn daemon_version_mismatch_same_old_and_legacy_lease_without_version() {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_flag = stop.clone();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let (ready, started) = mpsc::channel();
             let handle = std::thread::spawn(move || {
-                while !stop_flag.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let mut buf = [0u8; 2048];
-                            let _ = stream.read(&mut buf);
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
+                // Serve complete HTTP requests independently. A partial or idle
+                // socket must not block the next 500 ms status probe.
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                        let app = axum::Router::new().route(
+                            "/api/status",
+                            axum::routing::get(move || async move {
+                                (
+                                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                    body,
+                                )
+                            }),
+                        );
+                        ready.send(()).unwrap();
+                        tokio::select! {
+                            result = axum::serve(listener, app) => result.unwrap(),
+                            _ = stopped => {}
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => break,
-                    }
-                }
+                    });
             });
+            started.recv().unwrap();
             Self {
                 addr,
-                stop,
+                stop: Some(stop),
                 handle: Some(handle),
             }
         }
     }
     impl Drop for MockStatusServer {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.stop.take().unwrap().send(());
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
@@ -2842,6 +2841,9 @@ fn daemon_version_mismatch_same_old_and_legacy_lease_without_version() {
             .to_string(),
         );
         let listen_str = server.addr.to_string();
+        // A pending connection must not prevent the independent status and
+        // doctor probes from receiving the legacy status response.
+        let _idle = std::net::TcpStream::connect(server.addr).unwrap();
 
         fs::write(lease_dir.join("magpie-rust.pid"), mock_pid.to_string()).unwrap();
         fs::write(lease_dir.join("magpie-rust.listen"), &listen_str).unwrap();
