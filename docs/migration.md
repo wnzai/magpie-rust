@@ -1,19 +1,13 @@
 # Moving one client from Magpie to Magpie-Rust
 
-This comparison covers the released **[Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7)**
+This comparison covers **[Magpie-Rust v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0)**
 and **[yetone/magpie v0.1.7769](https://github.com/yetone/magpie/blob/v0.1.7769/README.md)**.
 Magpie-Rust is an independent open-source Rust project with no affiliation with
 or endorsement from `yetone/magpie`.
 
-The README comparison tables focus on released `v0.12.7` behavior per workflow.
-An aligned row means the described operation exists in both projects, not that
-every option or scheduling detail is identical. Unreleased changes merged to
-`main` after `v0.12.7` (such as single-provider editing in
-[provider-edit.md](provider-edit.md), the opt-in native `block-patterns`
-guard in [block-patterns.md](block-patterns.md), or loopback plugin model
-bridging in [plugin-bridge.md](plugin-bridge.md)) are not part of the `v0.12.7`
-release packages. Check each provider's configuration and behavior before
-routing live traffic.
+The tables compare workflows. Check provider configuration and behavior before
+routing live traffic. For upgrade and downgrade steps, see the
+[v0.13.0 notes](releases/v0.13.0.md).
 
 ## Try it locally
 
@@ -25,6 +19,9 @@ HTTP mock servers—no provider account or paid API call is needed.
 cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
 cargo test --locked --test import_magpie
 cargo test --locked --test oauth_subscription
+cargo test --locked --test provider_edit
+cargo test --locked --test gateway block_patterns
+cargo test --locked --test plugin_bridge
 ```
 
 The [group failover test](../tests/magpie_pool.rs) creates two local Anthropic
@@ -58,12 +55,12 @@ capture harness and do not touch your local files or send gateway requests.
 
 | Workflow | Evidence and limits |
 | --- | --- |
-| Provider data | [The importer](../src/import.rs) reads `providers.json` and optionally `logins.json`. It selects one supported protocol per provider, merges keys, and imports model lists and `quotaGroups`. Review skipped providers, renamed IDs, and endpoints. |
+| Provider data | [The importer](../src/import.rs) reads `providers.json` and optionally `logins.json`. It selects one supported protocol per provider, merges keys, and imports model lists and `quotaGroups`. Review skipped providers, renamed IDs, and endpoints. [Edit one provider](provider-edit.md) in Desktop or with `provider update`. |
 | Client setup | [Magpie's agent list](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md#agents) includes Pi and other integrations. [Magpie-Rust](../src/clients.rs) has adapters for Claude Code, Codex, OpenCode, and Gemini CLI. Existing client-side extensions remain the client's responsibility. |
 | Routing | [Magpie groups](https://github.com/yetone/magpie/blob/v0.1.7769/README.md#routing-groups) can nest and route by intent. [Magpie-Rust groups](../src/registry.rs) use flat `provider/model` targets. Recreate them and check weights, token windows, and fallback order. Similar mode names do not imply identical scheduling. |
 | Authentication | [Magpie subscriptions](https://github.com/yetone/magpie/blob/v0.1.7769/README.md#subscriptions) include Copilot. [Magpie-Rust OAuth](../src/oauth.rs) imports supported Codex, Claude, and Gemini credentials and stores tokens in the registry (`0600` on Unix). Check the account and model before using a paid fallback. |
-| Provider plugins | Magpie's [provider host](https://github.com/yetone/magpie/blob/v0.1.7769/docs/subsystems/provider-plugins.md) handles plugin sign-in and requests. Magpie-Rust has no Bun plugin host. Keep Magpie for OpenCode auth plugins and pi packages that need that host. |
-| Middleware | [Magpie gateway middleware](https://github.com/yetone/magpie/blob/v0.1.7769/docs/subsystems/gateway-middleware.md) can rewrite requests or responses. Check custom rules before switching; Magpie-Rust does not load those JS hooks. |
+| Provider plugins | Magpie's [provider host](https://github.com/yetone/magpie/blob/v0.1.7769/docs/subsystems/provider-plugins.md) handles plugin sign-in and requests. Magpie-Rust has no Bun plugin host. Keep the original host running. [Register a selected model](plugin-bridge.md) for loopback Chat Completions and SSE only. Use `plugin/<provider>/<model>` and keep LAN sharing off. |
+| Middleware | [Magpie gateway middleware](https://github.com/yetone/magpie/blob/v0.1.7769/docs/subsystems/gateway-middleware.md) can rewrite requests or responses. The [native block-patterns adapter](block-patterns.md) accepts a subset of rules. Run `guard check rules.json`, then `guard on rules.json` and restart. Lookaround and backreferences are unsupported. JavaScript hooks still require Magpie. |
 | Tools, pages and adapters | Magpie has [plugin tools](https://github.com/yetone/magpie/blob/v0.1.7769/docs/subsystems/plugin-tools.md), [runtime extensions](https://github.com/yetone/magpie/blob/v0.1.7769/docs/subsystems/plugin-runtime.md), and [agent plugins](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md#agent-plugins). The [Magpie-Rust CLI](../src/lib.rs) has no equivalent extension loader. |
 | Client plugins | [Magpie Library](https://github.com/yetone/magpie/blob/v0.1.7769/internal/cli/library_plugin_cli.go) distributes Claude plugins and Pi packages. Importing providers does not install or synchronize them. |
 | MCP | Magpie's [MCP router](https://github.com/yetone/magpie/blob/v0.1.7769/docs/subsystems/mcp-router.md) manages servers and tools. Keep the client's own MCP configuration—an HTTP model gateway does not replace the hub. Check [bridge limits](architecture.md) for provider-native tools. |
@@ -121,7 +118,7 @@ capture harness and do not touch your local files or send gateway requests.
    `.magpie-rust.bak` (or removes a file created from scratch). If the file or
    backup was edited after connecting, reconcile those edits first. Imported
    providers and groups remain in the Magpie-Rust registry. Stop the background
-   gateway with `magpie-rust down` only if no other clients are using it.
+   gateway with `magpie-rust down` only if you started it for this trial and no other clients are using it.
 
 ## CLI size check
 
@@ -138,9 +135,9 @@ archive against an uncompressed binary):
 Notes on exactness and scope:
 
 - `Magpie-Rust v0.12.6` extracted to `7,028,304 B` (`6.7 MiB`), while
-  `v0.12.7` extracts to `7,045,040 B` (`6.7 MiB`, `+16,736 B`). All published
-  README figures on this branch cite `v0.12.7` (`7,045,040 B`) rather than
-  mixing `v0.12.6` and `v0.12.7`.
+  `v0.12.7` extracts to `7,045,040 B` (`6.7 MiB`, `+16,736 B`). The README size comparison
+  uses the fixed `v0.12.7` release. For the separate local v0.13.0 build,
+  see [benchmarks.json](benchmarks.json).
 - Against the pinned `v0.1.7254` baseline (`docs/benchmarks.json`),
   `116,520,098 ÷ 7,045,040 ≈ 16.54`, which rounds to **`17×`**.
 - `yetone/magpie` ships a broader feature set (embedded UI/runtime, plugin

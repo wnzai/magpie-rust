@@ -5,6 +5,19 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-26
+
+### Added
+
+- Edit one provider in the Desktop dashboard or with `magpie-rust provider update <name>` (#77). Save only the fields you change. Desktop detects a concurrent edit to the same row. Switching a single inline key to an environment variable removes the inline key.
+- Opt in to the native `block-patterns` guard with `guard check` and `guard on` (#78). Restart after enabling or disabling it. A match returns HTTP 400 before forwarding. The bounded regex subset rejects lookaround, backreferences and inline flags.
+- Discover and register individual models from a running original Magpie host (#79). Use `plugin/<provider>/<model>` for local Chat Completions and SSE over numeric HTTP loopback addresses. Original Magpie handles plugin loading and sign-in.
+
+### Changed
+
+- Clarified migration, client recovery and local tests in eight languages (#80). Updated the site with routing examples and platform-specific downloads (#81).
+- Updated the CLI, Desktop, installer and Android Companion to 0.13.0. Android uses versionCode 42.
+
 ## [0.12.7] - 2026-12-26
 
 ### Fixed
