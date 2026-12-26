@@ -351,6 +351,16 @@ try {
               failures.push(`${label}: PII leaked (${secret})`);
             }
           }
+          if (tab === "dashboard" && vp.width <= 390) {
+            await page.click('[data-edit-provider="ollama"]');
+            await page.waitForSelector(".provider-editor");
+            const editor = await page.evaluate(IN_PAGE_AUDIT);
+            if (editor.docOverflow) failures.push(`${label} editor: horizontal overflow (+${editor.overflowPx}px)`);
+            if (editor.contrastFailures.length) failures.push(`${label} editor: ${JSON.stringify(editor.contrastFailures[0])}`);
+            if (await page.$eval('.provider-editor input[type="password"]', field => field.value !== "")) {
+              failures.push(`${label} editor: prefilled key`);
+            }
+          }
           await page.close();
         }
       }

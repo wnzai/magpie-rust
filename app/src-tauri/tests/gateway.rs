@@ -13,6 +13,7 @@ use magpie_rust_desktop::{
     config,
     gateway::{self, Gateway},
 };
+use serde_json::json;
 
 fn binary() -> Option<PathBuf> {
     let path = std::env::var_os("MAGPIE_RUST_BIN")
@@ -60,6 +61,81 @@ fn mock_upstream() -> String {
 fn free_port() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().to_string()
+}
+
+#[test]
+fn desktop_provider_updates_are_redacted_and_detect_conflicts() {
+    let Some(binary) = binary() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("magpie-rust.env");
+    let path = dir.path().join("magpie.json");
+    let mut document = json!({
+        "providers": {
+            "main": {"name":"main", "protocol":"openai", "base_url":"https://main.invalid",
+                "api_key":"secret-inline", "models":["alpha"], "extension":"secret-extension",
+                "quota_groups":[{"name":"q","url":"https://quota.invalid","headers":{"X-Key":"secret-header"}}]},
+            "other": {"name":"other", "protocol":"openai-responses", "base_url":"https://other.invalid",
+                "auth":"oauth", "oauth":{"provider":"codex", "refresh_token":"secret-oauth"}}
+        },
+        "extension": {"extra":true}
+    });
+    std::fs::write(&path, document.to_string()).unwrap();
+    let invoke = |request| gateway::provider_editor(&binary, &config, &request);
+    assert_eq!(
+        invoke(json!({"action":"list"})).unwrap(),
+        json!(["main", "other"])
+    );
+    let main = invoke(json!({"action":"read","name":"main"})).unwrap();
+    let other = invoke(json!({"action":"read","name":"other"})).unwrap();
+    assert!(!main.to_string().contains("secret-"));
+    assert!(!other.to_string().contains("secret-"));
+    let save = |row: &serde_json::Value, patch| {
+        invoke(json!({
+            "action":"update", "name":row["name"], "revision":row["revision"], "patch":patch
+        }))
+    };
+    save(&other, json!({"weight": 3})).unwrap();
+    document["providers"]["other"]["weight"] = json!(3);
+    let result = save(&main, json!({"models":["beta"],"api_key":"   "})).unwrap();
+    assert_eq!(result, json!({"restart":false}));
+    document["providers"]["main"]["models"] = json!(["beta"]);
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&after).unwrap(),
+        document
+    );
+    assert_eq!(
+        save(&main, json!({"weight": 4})).unwrap_err(),
+        "providerStale"
+    );
+    let fresh = invoke(json!({"action":"read","name":"main"})).unwrap();
+    assert_eq!(
+        save(&fresh, json!({"base_url":"https://new.invalid"})).unwrap_err(),
+        "providerDestination"
+    );
+    assert_eq!(
+        save(&fresh, json!({"oauth":{"token":"injected"}})).unwrap_err(),
+        "providerInvalid"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), after);
+    let result = save(
+        &fresh,
+        json!({"base_url":"https://new.invalid","api_key":"secret-new"}),
+    )
+    .unwrap();
+    assert_eq!(result, json!({"restart":true}));
+    document["providers"]["main"]["api_key"] = json!("secret-new");
+    document["providers"]["main"]["base_url"] = json!("https://new.invalid");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        document
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(
+        save(&fresh, json!({"weight": 5})).unwrap_err(),
+        "providerMissing"
+    );
+    assert!(!path.exists());
 }
 
 #[test]

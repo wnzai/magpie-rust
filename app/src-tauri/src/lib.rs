@@ -170,6 +170,16 @@ fn save_setup(setup: config::SetupInput) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn provider_editor(request: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = config_path().map_err(|_| "providerReadError")?;
+        gateway::provider_editor(&gateway::magpie_binary(), &path, &request)
+    })
+    .await
+    .map_err(|_| "providerUnavailable")?
+}
+
+#[tauri::command]
 async fn wiring(
     action: String,
     client: String,
@@ -394,6 +404,7 @@ pub fn run() {
             load_setup,
             save_setup,
             wiring,
+            provider_editor,
             save_settings,
             gateway_state,
             start_gateway,
