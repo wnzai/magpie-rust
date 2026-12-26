@@ -17,13 +17,17 @@ Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 
 
 그룹의 첫 서버가 HTTP 429를 반환하면 예비 서버를 시도할 수 있습니다. 기본 설정에서는 503을 반환한 POST를 다른 제공자에게 재전송하지 않습니다.
 
-**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 라이브 데모](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-android-v0.12.6-vc40-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 라이브 데모](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
-[릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md)
+[릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md)
 
 </div>
 
-### 변경 사항 · v0.12.6
+### 변경 사항 · v0.12.7
+
+업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요.
+
+**[v0.12.6](docs/releases/v0.12.6.md)**
 
 `up --listen` 실행 후 status와 doctor는 실제 주소를 표시하고 포트 불일치를 알립니다. 시작 오류를 표시하고 불리언 환경 변수에 1/0과 yes/no를 허용합니다. 세 POST 엔드포인트에서 빈 본문이나 잘못된 JSON 객체를 로컬에서 400으로 거부합니다.
 
@@ -39,7 +43,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 
 출시된 버전을 비교합니다. 플러그인 호스트나 MCP 라우터, 의도 기반 라우팅에 의존한다면 Magpie를 계속 사용하세요.
 
-Magpie-Rust v0.12.6 · yetone/magpie v0.1.7767 · [비교 자료](https://github.com/yetone/magpie/blob/v0.1.7767/docs/reference.md) · [테스트 근거](docs/migration.md)
+Magpie-Rust v0.12.7 · yetone/magpie v0.1.7769 · [비교 자료](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [테스트 근거](docs/migration.md)
 
 | 기능 | 지원 범위 | 이전 방법 |
 | --- | --- | --- |
@@ -60,6 +64,9 @@ Claude Code를 닫고 가져오기를 미리 본 뒤 경고를 확인하세요. 
 
 ```sh
 magpie-rust import-magpie --dry-run --no-logins
+```
+
+```sh
 magpie-rust import-magpie --no-logins
 magpie-rust group add safe-g models=p1/m1,p2/m2 routing=failover
 magpie-rust claude group/safe-g
@@ -79,7 +86,7 @@ magpie-rust down
 ### 한 줄로 설치
 
 ```sh
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
 # 또는: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh
 # 계정 추가(키는 환경 변수에만)
 magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
@@ -95,23 +102,23 @@ magpie-rust save work && magpie-rust use work
 magpie-rust up && magpie-rust doctor && magpie-rust quota
 ```
 
-macOS arm64 / Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤 `magpie-rust`(호환 별칭 `magpie-rust` 포함)를 `~/.local/bin`에 설치합니다. Windows는 Releases에서 `.zip`을 받으세요.
+macOS arm64 / Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤 `magpie-rust`를 `~/.local/bin`에 설치합니다(`PATH`에 없으면 `export PATH="$HOME/.local/bin:$PATH"` 실행). Windows는 Releases에서 `.zip`을 받으세요.
 
 ### 🤖 AI 에이전트에게 맡기기
 
-> github.com/wnzai/magpie-rust에서 `brew install wnzai/tap/magpie-rust` 또는 체크섬 검증 스크립트로 magpie-rust를 설치해 줘. `magpie-rust provider add`로 프로바이더를 추가하고 페일오버 그룹을 만든 뒤 `magpie-rust claude group/<name>`으로 에이전트를 연결해. `magpie-rust up`과 `magpie-rust doctor`를 실행하고, 유료 요청 없이 `magpie-rust quota`를 보여 줘.
+> github.com/wnzai/magpie-rust에서 `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` 또는 체크섬 검증 스크립트로 magpie-rust를 설치해 줘. `magpie-rust provider add`로 프로바이더를 추가하고 페일오버 그룹을 만든 뒤 `magpie-rust claude group/<name>`으로 에이전트를 연결해. `magpie-rust up`과 `magpie-rust doctor`를 실행하고, 유료 요청 없이 `magpie-rust quota`를 보여 줘.
 
-### 다운로드 (v0.12.6)
+### 다운로드 (v0.12.7)
 
 | macOS | Windows | Linux | Android 차단기 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-android-v0.12.6-vc40-release.apk) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-macos-arm64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-macos-arm64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/SHA256SUMS.txt) |
 
 > [!TIP]
 > **macOS 격리 없는 한 줄 설치(더블클릭 즉시 실행):** `curl` 다운로드는 quarantine 속성이 붙지 않습니다:
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.6/scripts/install.sh | sh -s -- --desktop v0.12.6
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7
 > ```
 > 브라우저로 `.dmg`를 받은 경우(ad-hoc 서명, Apple 공증 미적용): **macOS 15+**에서는 한 번 실행을 시도한 뒤 **시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기**를 선택하세요(macOS 11–14는 우클릭 → 열기).
 
@@ -144,7 +151,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 연결 실패, 429 또는 명시적 할당량 소진(402/422) 시 전환할 수 있습니다. POST의 5xx나 시간 초과로 결과를 알 수 없으면 --shared-idempotency와 공유 Idempotency-Key를 사용하거나 --failover-on-5xx를 명시하세요. 재전송은 비용을 발생시킬 수 있습니다.
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.12.6 릴리스 노트](docs/releases/v0.12.6.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md)
 
 
 - **사용 한도** — 요청별 본문 크기와 X-Magpie-Task-Id별 총 바이트 및 요청 수를 제한합니다. HTTP 400의 error.message에 조정할 옵션을 표시하고 reason, estimate, limit을 반환합니다.
@@ -168,7 +175,7 @@ curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/inst
 magpie-rust --version
 ```
 
-필요하면 출력된 `export PATH=...`로 `~/.local/bin`을 추가하세요. 버전 고정 예시 `... | sh -s -- v0.12.6`
+필요하면 출력된 `export PATH=...`로 `~/.local/bin`을 추가하세요. 버전 고정 예시 `... | sh -s -- v0.12.7`
 
 Windows x86_64 — ZIP과 .sha256을 내려받아 Get-FileHash로 검증하세요. [배포 안내](docs/deployment.md#install-a-github-release)
 
@@ -293,7 +300,7 @@ curl --fail http://127.0.0.1:8787/healthz
 
 <sub>Magpie-Rust Desktop v0.12.3 실제 화면 (모의 상태 데이터로 렌더링, 실제 유료 호출 아님): 되돌릴 수 있는 클라이언트 연결, 장애 조치 기록, 작업별 예산, 로컬에서 차단된 요청.</sub>
 
-[Magpie-Rust Desktop v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 설치 파일에 서명이 없어 macOS Gatekeeper와 Windows SmartScreen에서 경고가 표시될 수 있습니다.
 
@@ -346,7 +353,9 @@ Apple M5 (10코어) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
 **CLI 크기 확인** · macOS arm64 CLI 파일의 바이트 수와 반올림한 비율입니다. 압축을 푼 바이너리와 업스트림의 단독 실행 파일을 비교하세요.
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [로컬 모의 서버로 재현](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI 크기 확인](docs/migration.md#cli-size-check)
+
+[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -450,7 +459,7 @@ Claude Code, Codex, OpenCode는 `429`를 업스트림 속도 제한으로 판단
 
 | 문서 | 설명 |
 | --- | --- |
-| [릴리스 노트 (`v0.12.6`)](docs/releases/v0.12.6.md) | `up --listen` 실행 후 status와 doctor는 실제 주소를 표시하고 포트 불일치를 알립니다. 시작 오류를 표시하고 불리언 환경 변수에 1/0과 yes/no를 허용합니다. 세 POST 엔드포인트에서 빈 본문이나 잘못된 JSON 객체를 로컬에서 400으로 거부합니다. |
+| [릴리스 노트 (`v0.12.7`)](docs/releases/v0.12.7.md) | 업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요. |
 | [변경 기록 (CHANGELOG)](CHANGELOG.md) | 버전별 전체 변경 이력 |
 | [아키텍처](docs/architecture.md) | 요청 흐름, 가드레일, 브리지 경계, 일시 중지 게이트 |
 | [배포 가이드](docs/deployment.md) | 프리빌트 바이너리, Docker Compose, 헬스 체크, 격리 옵션 |

@@ -17,13 +17,17 @@
 
 主要服務回傳 HTTP 429 時，路由群組可嘗試備援服務。預設情況下，收到 503 的 POST 請求不會重送給另一家服務。
 
-**[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[🕹️ 線上互動展示](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-android-v0.12.6-vc40-release.apk)** · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[🕹️ 線上互動展示](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
 
-[發行說明](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) · [開放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [開放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [參與貢獻](CONTRIBUTING.md)
+[發行說明](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [開放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [開放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [參與貢獻](CONTRIBUTING.md)
 
 </div>
 
-### 本次更新 · v0.12.6
+### 本次更新 · v0.12.7
+
+升級後，若舊版閘道仍在執行，status、doctor 和 up 會提示版本不符。用 `magpie-rust down && magpie-rust up` 重新啟動。Homebrew 7 安裝前先執行 `brew trust wnzai/tap`。
+
+**[v0.12.6](docs/releases/v0.12.6.md)**
 
 使用 `up --listen` 後，status 和 doctor 會顯示實際監聽位址並提示用戶端連接埠不符。啟動失敗時顯示具體錯誤，布林環境變數支援 1/0 和 yes/no，三個 POST 端點會在本機以 400 拒絕空本文或無效的 JSON 物件。
 
@@ -39,7 +43,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 
 下表對照已發行版本。依賴原版外掛執行環境、MCP 路由或意圖路由時，請保留 Magpie。
 
-Magpie-Rust v0.12.6 · yetone/magpie v0.1.7767 · [對照來源](https://github.com/yetone/magpie/blob/v0.1.7767/docs/reference.md) · [測試依據](docs/migration.md)
+Magpie-Rust v0.12.7 · yetone/magpie v0.1.7769 · [對照來源](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [測試依據](docs/migration.md)
 
 | 功能 | 支援程度 | 遷移建議 |
 | --- | --- | --- |
@@ -60,6 +64,9 @@ Magpie-Rust v0.12.6 · yetone/magpie v0.1.7767 · [對照來源](https://github.
 
 ```sh
 magpie-rust import-magpie --dry-run --no-logins
+```
+
+```sh
 magpie-rust import-magpie --no-logins
 magpie-rust group add safe-g models=p1/m1,p2/m2 routing=failover
 magpie-rust claude group/safe-g
@@ -79,7 +86,7 @@ magpie-rust down
 ### 一行指令安裝
 
 ```sh
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
 # 或：curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh
 # 新增帳號（金鑰只放在環境變數裡）
 magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
@@ -95,23 +102,23 @@ magpie-rust save work && magpie-rust use work
 magpie-rust up && magpie-rust doctor && magpie-rust quota
 ```
 
-支援 macOS arm64 / Linux x86_64。腳本先驗證 `.sha256`，再把 `magpie-rust`安裝到 `~/.local/bin`。Windows 請在 Releases 下載 `.zip`。
+支援 macOS arm64 / Linux x86_64。腳本先驗證 `.sha256`，再把 `magpie-rust` 安裝到 `~/.local/bin`（若不在 `PATH` 中，執行 `export PATH="$HOME/.local/bin:$PATH"`）。Windows 請在 Releases 下載 `.zip`。
 
 ### 🤖 或者，讓 AI Agent 替你裝
 
-> 從 github.com/wnzai/magpie-rust 安裝 magpie-rust（透過 `brew install wnzai/tap/magpie-rust` 或驗證 checksum 的安裝腳本），用 `magpie-rust provider add` 新增我的 Provider，建立一個故障轉移組，用 `magpie-rust claude group/<name>` 綁定我的 Agent，執行 `magpie-rust up` 和 `magpie-rust doctor`，最後在不產生付費請求的前提下顯示 `magpie-rust quota`。
+> 從 github.com/wnzai/magpie-rust 安裝 magpie-rust（透過 `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` 或驗證 checksum 的安裝腳本），用 `magpie-rust provider add` 新增我的 Provider，建立一個故障轉移組，用 `magpie-rust claude group/<name>` 綁定我的 Agent，執行 `magpie-rust up` 和 `magpie-rust doctor`，最後在不產生付費請求的前提下顯示 `magpie-rust quota`。
 
-### 下載（v0.12.6）
+### 下載（v0.12.7）
 
 | macOS | Windows | Linux | Android 熔斷端 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-android-v0.12.6-vc40-release.apk) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-macos-arm64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-macos-arm64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/SHA256SUMS.txt) |
 
 > [!TIP]
 > **macOS 桌面端免隔離一鍵安裝（雙擊即開，無需右鍵）：** `curl` 下載不帶瀏覽器 quarantine 屬性：
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.6/scripts/install.sh | sh -s -- --desktop v0.12.6
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7
 > ```
 > 如果你是從瀏覽器下載的 `.dmg`（已做 ad-hoc 簽署，`codesign --verify --deep --strict` 通過，未經 Apple 公證）：**macOS 15+** 請先開啟一次，再到 **系統設定 → 隱私權與安全性 → 強制打開**（macOS 11–14 可右鍵 → 開啟）。
 
@@ -144,7 +151,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 連線失敗、429 或明確的額度耗盡（402/422）可觸發切換。POST 遇到結果不明的 5xx 或逾時，可用 --shared-idempotency 搭配共用的 Idempotency-Key，或明確啟用 --failover-on-5xx。重送可能產生費用。
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.12.6 發行說明](docs/releases/v0.12.6.md)（雙向 Chat ↔ Messages 與無狀態 Responses 橋接、SSE 檢查、503 安全切換與正式簽署 Android APK）
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.12.7 發行說明](docs/releases/v0.12.7.md)（雙向 Chat ↔ Messages 與無狀態 Responses 橋接、SSE 檢查、503 安全切換與正式簽署 Android APK）
 
 另外還回傳帳號池欄位：`providers`（名稱、協定、模型、優先順序、`enabled`、`api_key_source`，不含金鑰本身）、`groups`（策略與有序 `provider/model` 目標）、`profiles` 與 `active_profile`、`agent_routes`（Agent → `provider/model` 或 `group/name`）、`gate`（手機熔斷狀態）以及 `usage_ledger`（按 Provider / 路由組 / Agent 統計的請求數、429/503 次數、故障轉移與 Token）。`/api/status` 作為別名保留。
 
@@ -172,7 +179,7 @@ Linux x86_64 和 macOS arm64 可以安裝 [GitHub Release](https://github.com/wn
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh             # 最新版本
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.6/scripts/install.sh | sh -s -- v0.12.6  # 指定版本
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- v0.12.7  # 指定版本
 ```
 
 如果提示 `~/.local/bin` 不在 `PATH` 中，按提示執行那行 `export PATH=...`。
@@ -203,7 +210,7 @@ Magpie-Rust 桌面版（`app/`，Tauri 2）包裝同一個 `magpie-rust` 執行�
 
 <sub>Magpie-Rust 桌面版 v0.12.3 真實介面（以模擬狀態資料渲染，並非真實付費呼叫）：可逆的用戶端接線、容錯移轉紀錄、依任務預算與本機攔截的請求。</sub>
 
-[Magpie-Rust Desktop v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 安裝檔未經簽署，macOS Gatekeeper 和 Windows SmartScreen 可能會顯示警告。本機建置：
 
@@ -383,7 +390,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 **CLI 大小驗證** · macOS arm64 CLI 檔案大小（位元組），比值取整。比較解壓縮後的程式和上游獨立執行檔。
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [使用本機模擬服務重現](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI 大小驗證](docs/migration.md#cli-size-check)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -456,7 +463,7 @@ cargo test --offline --locked
 
 | 文件 | 說明 |
 | --- | --- |
-| [發行說明（`v0.12.6`）](docs/releases/v0.12.6.md) | 使用 `up --listen` 後，status 和 doctor 會顯示實際監聽位址並提示用戶端連接埠不符。啟動失敗時顯示具體錯誤，布林環境變數支援 1/0 和 yes/no，三個 POST 端點會在本機以 400 拒絕空本文或無效的 JSON 物件。 |
+| [發行說明（`v0.12.7`）](docs/releases/v0.12.7.md) | 升級後，若舊版閘道仍在執行，status、doctor 和 up 會提示版本不符。用 `magpie-rust down && magpie-rust up` 重新啟動。Homebrew 7 安裝前先執行 `brew trust wnzai/tap`。 |
 | [變更紀錄（CHANGELOG）](CHANGELOG.md) | 各版本完整更新歷程 |
 | [架構說明](docs/architecture.md) | 請求流程、護欄機制、橋接邊界與暫停門控設計 |
 | [部署指南](docs/deployment.md) | 預編譯安裝、Docker Compose、健康檢查與隔離參數 |

@@ -17,13 +17,17 @@ Nutze API-Schlüssel, lokale Modelle oder unterstützte OAuth-Konten für Claude
 
 Bei HTTP 429 kann eine Gruppe einen Ersatzanbieter versuchen. Bei 503 sendet sie einen POST standardmäßig nicht erneut an einen anderen Anbieter.
 
-**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=de)** · **[🕹️ Live-Demo](https://wnzai.github.io/magpie-rust/?lang=de#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-android-v0.12.6-vc40-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=de)** · **[🕹️ Live-Demo](https://wnzai.github.io/magpie-rust/?lang=de#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
-[Versionshinweise](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) · [Offene Issues](https://github.com/wnzai/magpie-rust/issues) · [Offene PRs](https://github.com/wnzai/magpie-rust/pulls) · [Mitwirken](CONTRIBUTING.md)
+[Versionshinweise](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [Offene Issues](https://github.com/wnzai/magpie-rust/issues) · [Offene PRs](https://github.com/wnzai/magpie-rust/pulls) · [Mitwirken](CONTRIBUTING.md)
 
 </div>
 
-### Was ist neu? · v0.12.6
+### Was ist neu? · v0.12.7
+
+Nach dem Upgrade melden status, doctor und up ein noch laufendes älteres Gateway. Starte es mit `magpie-rust down && magpie-rust up` neu. Führe bei Homebrew 7 vor der Installation `brew trust wnzai/tap` aus.
+
+**[v0.12.6](docs/releases/v0.12.6.md)**
 
 Nach `up --listen` zeigen status und doctor die aktive Adresse und melden abweichende Client-Ports. Startfehler werden angezeigt, boolesche Umgebungsvariablen akzeptieren 1/0 und yes/no. Drei POST-Endpunkte lehnen leere Anfragen und ungültige JSON-Objekte lokal mit 400 ab.
 
@@ -39,7 +43,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 
 Vergleiche die veröffentlichten Versionen. Behalte Magpie, wenn du dessen Plugin-Umgebung, MCP-Router oder absichtsbasierte Routen benötigst.
 
-Magpie-Rust v0.12.6 · yetone/magpie v0.1.7767 · [Quellen](https://github.com/yetone/magpie/blob/v0.1.7767/docs/reference.md) · [Testnachweise](docs/migration.md)
+Magpie-Rust v0.12.7 · yetone/magpie v0.1.7769 · [Quellen](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [Testnachweise](docs/migration.md)
 
 | Funktion | Umfang | Migration |
 | --- | --- | --- |
@@ -60,6 +64,9 @@ Schließe Claude Code. Prüfe die Importvorschau und Warnungen. Sichere die vorh
 
 ```sh
 magpie-rust import-magpie --dry-run --no-logins
+```
+
+```sh
 magpie-rust import-magpie --no-logins
 magpie-rust group add safe-g models=p1/m1,p2/m2 routing=failover
 magpie-rust claude group/safe-g
@@ -79,7 +86,7 @@ magpie-rust down
 ### Installation in einer Zeile
 
 ```sh
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
 # oder: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh
 # Konten hinzufügen (Schlüssel nur in Umgebungsvariablen)
 magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
@@ -95,23 +102,23 @@ magpie-rust save work && magpie-rust use work
 magpie-rust up && magpie-rust doctor && magpie-rust quota
 ```
 
-macOS arm64 / Linux x86_64. Das Skript prüft die `.sha256` und installiert `magpie-rust` (plus kompatiblen Alias `magpie-rust`) nach `~/.local/bin`. Windows: `.zip` aus den Releases laden.
+macOS arm64 / Linux x86_64. Das Skript prüft die `.sha256` und installiert `magpie-rust` nach `~/.local/bin` (falls nicht im `PATH`, führe `export PATH="$HOME/.local/bin:$PATH"` aus). Windows: `.zip` aus den Releases laden.
 
 ### 🤖 Oder lass deinen KI-Agenten ran
 
-> Installiere magpie-rust von github.com/wnzai/magpie-rust (per `brew install wnzai/tap/magpie-rust` oder verifiziertem Skript), füge meine Provider mit `magpie-rust provider add` hinzu, lege eine Failover-Gruppe an, weise meinen Agenten mit `magpie-rust claude group/<name>` zu, starte `magpie-rust up` und `magpie-rust doctor` und zeige `magpie-rust quota`, ohne eine kostenpflichtige Anfrage zu senden.
+> Installiere magpie-rust von github.com/wnzai/magpie-rust (per `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` oder verifiziertem Skript), füge meine Provider mit `magpie-rust provider add` hinzu, lege eine Failover-Gruppe an, weise meinen Agenten mit `magpie-rust claude group/<name>` zu, starte `magpie-rust up` und `magpie-rust doctor` und zeige `magpie-rust quota`, ohne eine kostenpflichtige Anfrage zu senden.
 
-### Downloads (v0.12.6)
+### Downloads (v0.12.7)
 
 | macOS | Windows | Linux | Android-Not-Aus |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-android-v0.12.6-vc40-release.apk) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-macos-arm64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.6/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-macos-arm64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/SHA256SUMS.txt) |
 
 > [!TIP]
 > **macOS ohne Quarantäne installieren (direkt per Doppelklick öffnen):** `curl` setzt kein Quarantäne-Attribut:
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.6/scripts/install.sh | sh -s -- --desktop v0.12.6
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7
 > ```
 > Falls du das `.dmg` im Browser geladen hast (ad-hoc signiert, nicht Apple-notarisiert): Unter **macOS 15+** einmal öffnen und unter **Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen** freigeben (macOS 11–14: Rechtsklick → Öffnen).
 
@@ -144,7 +151,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 Verbindungsfehler, 429 oder ausdrücklich erschöpftes Kontingent (402/422) können den Wechsel auslösen. Bei unklarem POST-Ergebnis nach 5xx oder Timeout nutze --shared-idempotency mit gemeinsamem Idempotency-Key oder aktiviere --failover-on-5xx. Erneutes Senden kann Kosten verursachen.
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [Hinweise zu v0.12.6](docs/releases/v0.12.6.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md)
 
 
 - **Budgets** — Begrenzt die Größe des Anfragekörpers sowie Gesamtbytes und Anfragen pro X-Magpie-Task-Id. HTTP 400 nennt in error.message die anzupassende Option und liefert reason, estimate und limit.
@@ -168,7 +175,7 @@ curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/inst
 magpie-rust --version
 ```
 
-Füge bei Bedarf `~/.local/bin` mit der angezeigten Zeile `export PATH=...` hinzu. Für eine feste Version nutze `... | sh -s -- v0.12.6`
+Füge bei Bedarf `~/.local/bin` mit der angezeigten Zeile `export PATH=...` hinzu. Für eine feste Version nutze `... | sh -s -- v0.12.7`
 
 Windows x86_64 — Lade ZIP und .sha256 herunter und prüfe die Datei mit Get-FileHash. [Bereitstellung](docs/deployment.md#install-a-github-release)
 
@@ -293,7 +300,7 @@ curl --fail http://127.0.0.1:8787/healthz
 
 <sub>Magpie-Rust Desktop v0.12.3, echte Oberfläche mit Mock-Statusdaten (kein kostenpflichtiger Live-Lauf): reversible Client-Anbindung, Failover-Verlauf, Aufgabenbudgets und lokal blockierte Anfragen.</sub>
 
-[Magpie-Rust Desktop v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 Die Installationspakete sind nicht signiert. macOS Gatekeeper und Windows SmartScreen können Warnungen anzeigen.
 
@@ -346,7 +353,9 @@ Apple M5 (10 Kerne) · macOS 26.5 · 4 KiB + `x-api-key` · 22 × Anthropic SSE
 
 **CLI-Größe prüfen** · Dateigrößen der macOS-arm64-CLI in Byte und gerundetes Verhältnis. Vergleiche das entpackte Programm mit der eigenständigen Magpie-Datei.
 
-[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [Mit lokalem Testserver reproduzieren](docs/migration.md#cli-size-check)
+[yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) (116,520,098 B) ÷ [Magpie-Rust v0.12.6](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.6) (7,028,304 B ≈ 6.7 MiB) ≈ 17× · [CLI-Größe prüfen](docs/migration.md#cli-size-check)
+
+[v0.9.1 · RSS 4.6 MiB](docs/releases/v0.9.1.md#local-verification)
 
 **v0.4.x · 2026-12-22** · [v0.12.3 ↗](docs/releases/v0.12.3.md#local-verification)
 
@@ -450,7 +459,7 @@ Claude Code, Codex und OpenCode deuten `429` als temporäres Upstream-Ratenlimit
 
 | Dokument | Inhalt |
 | --- | --- |
-| [Release Notes (`v0.12.6`)](docs/releases/v0.12.6.md) | Nach `up --listen` zeigen status und doctor die aktive Adresse und melden abweichende Client-Ports. Startfehler werden angezeigt, boolesche Umgebungsvariablen akzeptieren 1/0 und yes/no. Drei POST-Endpunkte lehnen leere Anfragen und ungültige JSON-Objekte lokal mit 400 ab. |
+| [Release Notes (`v0.12.7`)](docs/releases/v0.12.7.md) | Nach dem Upgrade melden status, doctor und up ein noch laufendes älteres Gateway. Starte es mit `magpie-rust down && magpie-rust up` neu. Führe bei Homebrew 7 vor der Installation `brew trust wnzai/tap` aus. |
 | [Änderungsprotokoll (`CHANGELOG`)](CHANGELOG.md) | Vollständige Versionshistorie |
 | [Architektur](docs/architecture.md) | Anfragefluss, Leitplanken, Brückengrenzen und Pause-Gate |
 | [Deployment-Leitfaden](docs/deployment.md) | Vorkompilierte Binärdateien, Docker Compose, Health Checks und Isolation |

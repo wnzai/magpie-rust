@@ -67,8 +67,79 @@ pub fn running_lock() -> io::Result<Option<fs::File>> {
     Ok(Some(file))
 }
 
+pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedGatewayInfo {
+    pub pid: u32,
+    pub daemon_version: Option<String>,
+    pub version_mismatch: bool,
+}
+
 fn listen_path(pid_path: &std::path::Path) -> PathBuf {
     pid_path.with_extension("listen")
+}
+
+fn version_path(pid_path: &std::path::Path) -> PathBuf {
+    pid_path.with_extension("version")
+}
+
+fn normalize_version(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let ver = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    (!ver.is_empty()).then_some(ver)
+}
+
+fn read_lease_version(pid_path: &std::path::Path) -> Option<String> {
+    let raw = fs::read_to_string(version_path(pid_path)).ok()?;
+    normalize_version(&raw).map(str::to_owned)
+}
+
+fn status_version(data: &Value) -> Option<String> {
+    data.get("version")
+        .and_then(Value::as_str)
+        .and_then(normalize_version)
+        .map(str::to_owned)
+}
+
+/// Returns true when the running daemon's version does not match the CLI version.
+/// A missing version (`None`, e.g. a legacy lease or status response without a
+/// version field) is treated as unknown/older and therefore a mismatch.
+pub fn is_version_mismatch(daemon_version: Option<&str>, cli_version: &str) -> bool {
+    let cli = normalize_version(cli_version).unwrap_or(cli_version);
+    daemon_version.and_then(normalize_version) != Some(cli)
+}
+
+pub fn format_version_mismatch_warning(daemon_version: Option<&str>, cli_version: &str) -> String {
+    let cli = normalize_version(cli_version).unwrap_or(cli_version);
+    match daemon_version.and_then(normalize_version) {
+        Some(ver) => format!(
+            "Running gateway is v{ver}, but CLI is v{cli}. Restart with `magpie-rust down && magpie-rust up`."
+        ),
+        None => format!(
+            "Running gateway version is unknown (older release), but CLI is v{cli}. Restart with `magpie-rust down && magpie-rust up`."
+        ),
+    }
+}
+
+fn resolve_running_daemon_version(
+    pid_path: &std::path::Path,
+    status_data: Option<&Value>,
+) -> Option<String> {
+    let file_pid = fs::read_to_string(pid_path)
+        .ok()
+        .and_then(|p| p.trim().parse::<u32>().ok());
+    let is_managed = is_running_lock_held(pid_path)
+        && match (file_pid, status_data.and_then(|d| d["pid"].as_u64())) {
+            (Some(managed), Some(live)) => u64::from(managed) == live,
+            (Some(_), None) => true,
+            _ => false,
+        };
+    if is_managed {
+        read_lease_version(pid_path).or_else(|| status_data.and_then(status_version))
+    } else {
+        status_data.and_then(status_version)
+    }
 }
 
 fn is_running_lock_held(pid_path: &std::path::Path) -> bool {
@@ -93,10 +164,13 @@ pub fn active_managed_listen() -> Option<SocketAddr> {
         .ok()
 }
 
-/// Returns the PID of the gateway managed by this home if it is currently
-/// serving `addr` (verified via PID file + `/api/status` PID match, or
-/// `/healthz` + active `.running` lease lock when local status requires a key).
-pub async fn managed_gateway_pid(addr: SocketAddr, share_enabled: bool) -> Option<u32> {
+/// Returns PID and version metadata for the gateway managed by this home if it
+/// is currently serving `addr` (verified via PID file + `/api/status` PID match,
+/// or `/healthz` + active `.running` lease lock when local status requires a key).
+pub async fn managed_gateway_info(
+    addr: SocketAddr,
+    share_enabled: bool,
+) -> Option<ManagedGatewayInfo> {
     let pid_path = setup::config_path()?.with_extension("pid");
     let managed_pid: u32 = fs::read_to_string(&pid_path).ok()?.trim().parse().ok()?;
     let probe_addr = if addr.ip().is_unspecified() {
@@ -121,7 +195,16 @@ pub async fn managed_gateway_pid(addr: SocketAddr, share_enabled: bool) -> Optio
     if status_resp.status().is_success() {
         let data: Value = serde_json::from_slice(&status_resp.bytes().await.ok()?).ok()?;
         data["upstreams"].as_array()?;
-        return (data["pid"].as_u64() == Some(u64::from(managed_pid))).then_some(managed_pid);
+        if data["pid"].as_u64() != Some(u64::from(managed_pid)) {
+            return None;
+        }
+        let daemon_version = resolve_running_daemon_version(&pid_path, Some(&data));
+        let version_mismatch = is_version_mismatch(daemon_version.as_deref(), CLI_VERSION);
+        return Some(ManagedGatewayInfo {
+            pid: managed_pid,
+            daemon_version,
+            version_mismatch,
+        });
     }
     if status_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         let health_resp = http
@@ -135,7 +218,13 @@ pub async fn managed_gateway_pid(addr: SocketAddr, share_enabled: bool) -> Optio
                 .await
                 .is_ok_and(|body| body.trim() == "ok");
         if health_ok && is_running_lock_held(&pid_path) {
-            return Some(managed_pid);
+            let daemon_version = read_lease_version(&pid_path);
+            let version_mismatch = is_version_mismatch(daemon_version.as_deref(), CLI_VERSION);
+            return Some(ManagedGatewayInfo {
+                pid: managed_pid,
+                daemon_version,
+                version_mismatch,
+            });
         }
     }
     None
@@ -206,6 +295,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
         let file = open_lock(&path.with_extension("running"))?;
         fs::remove_file(&path)?;
         let _ = fs::remove_file(listen_path(&path));
+        let _ = fs::remove_file(version_path(&path));
         for _ in 0..50 {
             if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
                 println!("Released gateway PID {id}");
@@ -274,15 +364,35 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
     let status = inspect();
     match cmd {
         Command::Status { json, .. } => {
-            let running = status.is_some();
-            let mut data = status.unwrap_or_else(
-                || json!({"pid":null,"upstreams":[],"failover_count":0,"recent_requests":[],"cooldowns":[]}),
-            );
+            let managed_fallback = if status.is_none() {
+                rt.block_on(managed_gateway_info(addr, share_enabled))
+            } else {
+                None
+            };
+            let running = status.is_some() || managed_fallback.is_some();
+            let (daemon_version, version_mismatch) = if let Some(ref s) = status {
+                let ver = resolve_running_daemon_version(&path, Some(s));
+                let mismatch = is_version_mismatch(ver.as_deref(), CLI_VERSION);
+                (ver, mismatch)
+            } else if let Some(ref info) = managed_fallback {
+                (info.daemon_version.clone(), info.version_mismatch)
+            } else {
+                (None, false)
+            };
+            let mut data = status.unwrap_or_else(|| {
+                let pid_val = managed_fallback
+                    .as_ref()
+                    .map_or(Value::Null, |info| json!(info.pid));
+                json!({"pid":pid_val,"upstreams":[],"failover_count":0,"recent_requests":[],"cooldowns":[]})
+            });
             if !running && let Some(reg) = &reg_for_share {
                 data["providers"] = json!(crate::status::status_providers(reg));
             }
             data["running"] = json!(running);
             data["listen"] = json!(addr);
+            data["cli_version"] = json!(CLI_VERSION);
+            data["daemon_version"] = json!(daemon_version);
+            data["version_mismatch"] = json!(version_mismatch);
             let mut client_report = clients::report(home, None, true, false)?;
             data["clients"] = client_report["clients"].take();
             if let Some(mismatches) = client_report
@@ -300,6 +410,12 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                         addr,
                         data["pid"].as_u64().unwrap_or(0)
                     );
+                    if version_mismatch {
+                        println!(
+                            "⚠ {}",
+                            format_version_mismatch_warning(daemon_version.as_deref(), CLI_VERSION)
+                        );
+                    }
                 } else {
                     println!("✗ Stopped  http://{}", addr);
                 }
@@ -447,6 +563,26 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             }
             if let Some(data) = status {
                 println!("Already running http://{addr} PID {}", data["pid"]);
+                let daemon_ver = resolve_running_daemon_version(&path, Some(&data));
+                if is_version_mismatch(daemon_ver.as_deref(), CLI_VERSION) {
+                    println!(
+                        "⚠ {}",
+                        format_version_mismatch_warning(daemon_ver.as_deref(), CLI_VERSION)
+                    );
+                }
+                return Ok(());
+            }
+            if let Some(info) = rt.block_on(managed_gateway_info(addr, share_enabled)) {
+                println!("Already running http://{addr} PID {}", info.pid);
+                if info.version_mismatch {
+                    println!(
+                        "⚠ {}",
+                        format_version_mismatch_warning(
+                            info.daemon_version.as_deref(),
+                            CLI_VERSION
+                        )
+                    );
+                }
                 return Ok(());
             }
             if path.exists() {
@@ -467,6 +603,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 // `.running` lock, leaving a stale `.pid` lease behind. Clean it up so `up` recovers.
                 let _ = fs::remove_file(&path);
                 let _ = fs::remove_file(listen_path(&path));
+                let _ = fs::remove_file(version_path(&path));
                 let _ = fs::remove_file(path.with_extension("running"));
             }
             let log_path = path.with_extension("log");
@@ -509,6 +646,13 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 let _ = child.wait();
                 return Err(e.into());
             }
+            if let Err(e) = clients::write(&version_path(&path), CLI_VERSION.as_bytes(), true) {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(listen_path(&path));
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e.into());
+            }
             let require_local = reg_for_share
                 .as_ref()
                 .is_some_and(|r| r.share.require_key_local);
@@ -529,6 +673,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             }
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(listen_path(&path));
+            let _ = fs::remove_file(version_path(&path));
             let _ = child.kill();
             let _ = child.wait();
             let detail = read_startup_error(&log_path, log_start)
@@ -548,7 +693,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
 
 #[cfg(test)]
 mod tests {
-    use super::extract_startup_error;
+    use super::{extract_startup_error, format_version_mismatch_warning, is_version_mismatch};
 
     #[test]
     fn extract_startup_error_surfaces_clap_error_instead_of_help_hint() {
@@ -566,5 +711,22 @@ mod tests {
             extract_startup_error(log).as_deref(),
             Some("127.0.0.1:8787 is already in use")
         );
+    }
+
+    #[test]
+    fn version_mismatch_handles_missing_same_and_different_versions() {
+        assert!(is_version_mismatch(None, "0.12.7"));
+        assert!(is_version_mismatch(Some(""), "0.12.7"));
+        assert!(!is_version_mismatch(Some("0.12.7"), "0.12.7"));
+        assert!(!is_version_mismatch(Some("v0.12.7"), "0.12.7"));
+        assert!(is_version_mismatch(Some("0.12.6"), "0.12.7"));
+
+        let old_msg = format_version_mismatch_warning(Some("0.12.6"), "0.12.7");
+        assert!(old_msg.contains("v0.12.6") && old_msg.contains("v0.12.7"));
+        assert!(old_msg.contains("magpie-rust down && magpie-rust up"));
+
+        let unknown_msg = format_version_mismatch_warning(None, "0.12.7");
+        assert!(unknown_msg.contains("unknown (older release)") && unknown_msg.contains("v0.12.7"));
+        assert!(unknown_msg.contains("magpie-rust down && magpie-rust up"));
     }
 }
