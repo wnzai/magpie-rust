@@ -834,6 +834,8 @@ async fn hybrid_subscription_429_and_refresh_failure_failover_to_api_key_with_pr
     assert_eq!(r1.status(), StatusCode::OK);
     assert_eq!(r1.headers()["x-magpie-provider"], "openai-backup");
     assert_eq!(r1.headers()["x-magpie-group"], "hybrid-pool");
+    assert_eq!(r1.headers()["x-magpie-failover-from"], "codex-oauth");
+    assert_eq!(r1.headers()["x-magpie-failover-reason"], "http_429");
     // Upstream never saw the raw email; client received the restored email!
     assert!(
         !backup_seen_body.lock().unwrap().contains(secret_email),
@@ -859,6 +861,44 @@ async fn hybrid_subscription_429_and_refresh_failure_failover_to_api_key_with_pr
         .unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
     assert_eq!(r2.headers()["x-magpie-provider"], "openai-backup");
+    assert_eq!(r2.headers()["x-magpie-failover-from"], "codex-oauth");
+    assert_eq!(
+        r2.headers()["x-magpie-failover-reason"],
+        "oauth_refresh_failed"
+    );
+
+    // Verify /api/status surfaces OAuth import_source, expires_in_seconds, and refresh_health=relogin_required (invalid_grant)!
+    let st: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["current_provider"], "openai-backup");
+    let codex_p = st["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "codex-oauth")
+        .unwrap();
+    assert_eq!(codex_p["oauth"]["import_source"], "codex");
+    assert!(codex_p["oauth"]["expires_in_seconds"].as_i64().unwrap() > 0);
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["state"],
+        "relogin_required"
+    );
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["last_error_code"],
+        "invalid_grant"
+    );
+    assert!(
+        codex_p["oauth"]["refresh_health"]["failure_count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
 
     // 3. Task budget (max_task_requests=2) still blocks the 3rd request!
     let r3 = client

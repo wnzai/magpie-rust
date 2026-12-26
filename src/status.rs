@@ -90,6 +90,10 @@ pub struct TraceEntry {
     pub reason: Option<String>,
     #[serde(default)]
     pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_reason: Option<String>,
     #[serde(default)]
     pub flags: Vec<String>,
 }
@@ -118,6 +122,8 @@ pub struct TraceStart {
     pub ttfb_ms: f64,
     pub reason: Option<&'static str>,
     pub task: Option<String>,
+    pub failover_from: Option<String>,
+    pub failover_reason: Option<String>,
     pub flags: Vec<String>,
 }
 
@@ -203,6 +209,8 @@ impl Recent {
             blocked: start.reason.is_some(),
             reason: start.reason.map(str::to_owned),
             task: start.task,
+            failover_from: start.failover_from,
+            failover_reason: start.failover_reason,
             flags: start.flags,
         };
         let mut entries = self.entries.lock().expect("request log poisoned");
@@ -274,6 +282,8 @@ impl Recent {
                 ttfb_ms: started.elapsed().as_secs_f64() * 1000.0,
                 reason,
                 task,
+                failover_from: None,
+                failover_reason: None,
                 flags,
             },
             true,
@@ -453,8 +463,29 @@ fn authorize_management(
 }
 
 pub fn status_providers(registry: &crate::registry::Registry) -> Vec<Value> {
+    status_providers_live(registry, None)
+}
+
+pub fn status_providers_live(
+    registry: &crate::registry::Registry,
+    oauth: Option<&crate::oauth::OAuthManager>,
+) -> Vec<Value> {
     let mut providers = registry.providers_public_json();
+    let now_s = crate::oauth::now_unix_s();
     for provider in &mut providers {
+        let name = provider["name"].as_str().unwrap_or_default().to_owned();
+        if let Some(reg_prov) = registry.providers.get(&name)
+            && let Some(oauth_cfg) = reg_prov.oauth.as_ref()
+        {
+            if let Some(mgr) = oauth {
+                provider["oauth"] = mgr.public_json_for(&name, oauth_cfg);
+            } else {
+                let mut pub_o = oauth_cfg.public_json_at(now_s);
+                pub_o["refresh_health"] =
+                    crate::oauth::OAuthRefreshHealth::default().to_json(oauth_cfg, now_s);
+                provider["oauth"] = pub_o;
+            }
+        }
         provider["base_url"] = json!(
             provider["base_url"]
                 .as_str()
@@ -484,7 +515,8 @@ pub async fn handler(
     let (requests, latency) = state.requests.json();
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
-    let burn_rate = state.usage_ledger.burn_rate(&registry, &[], now);
+    let (usage_ledger, usage_windows, burn_rate) =
+        state.usage_ledger.status_bundle(&registry, &[], now);
     let alerts = observability::evaluate_alerts(
         &registry,
         Some(&state.usage_ledger),
@@ -507,6 +539,7 @@ pub async fn handler(
         "pid": std::process::id(),
         "upstreams": upstreams,
         "current_upstream": history.current,
+        "current_provider": history.current_provider,
         "gate": state.gate.as_ref().map(|rx| rx.borrow().mode),
         "failover_count": history.count,
         "failovers": history.events,
@@ -527,13 +560,13 @@ pub async fn handler(
         "latency": latency,
         "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes),
         "recent_requests": requests,
-        "providers": status_providers(&registry),
+        "providers": status_providers_live(&registry, Some(&state.oauth)),
         "groups": registry.groups_public_json(),
         "profiles": registry.profiles_public_json(),
         "active_profile": registry.active_profile,
         "agent_routes": registry.agent_routes,
-        "usage_ledger": state.usage_ledger.status_json(),
-        "usage_windows": state.usage_ledger.windows_summary_json(now),
+        "usage_ledger": usage_ledger,
+        "usage_windows": usage_windows,
         "burn_rate": burn_rate,
         "rate_limits": rate_limits,
         "cooldowns": cooldowns,
@@ -613,14 +646,14 @@ pub async fn quota_handler(
     let body = json!({
         "window": window.as_str(),
         "totals": ledger::bucket_with_cache_metrics(&snap.totals),
-        "by_provider": snap.by_provider,
-        "by_group": snap.by_group,
-        "by_agent": snap.by_agent,
-        "by_model": snap.by_model,
-        "by_client": snap.by_client,
-        "by_account": snap.by_account,
-        "by_target": snap.by_target,
-        "by_caller": snap.by_caller,
+        "by_provider": ledger::buckets_with_metrics(&snap.by_provider),
+        "by_group": ledger::buckets_with_metrics(&snap.by_group),
+        "by_agent": ledger::buckets_with_metrics(&snap.by_agent),
+        "by_model": ledger::buckets_with_metrics(&snap.by_model),
+        "by_client": ledger::buckets_with_metrics(&snap.by_client),
+        "by_account": ledger::buckets_with_metrics(&snap.by_account),
+        "by_target": ledger::buckets_with_metrics(&snap.by_target),
+        "by_caller": ledger::buckets_with_metrics(&snap.by_caller),
         "cache": ledger::cache_summary_json(&snap.totals),
         "windows": state.usage_ledger.windows_summary_json(now),
         "burn_rate": burn_rate,
@@ -813,29 +846,58 @@ pub fn format_trace_line(row: &Value) -> String {
     let in_t = row["input_tokens"].as_u64().unwrap_or(0);
     let out_t = row["output_tokens"].as_u64().unwrap_or(0);
     let cache_r = row["cache_read_tokens"].as_u64().unwrap_or(0);
+    let cache_w = row["cache_write_tokens"].as_u64().unwrap_or(0);
     let cost = row["cost_usd"].as_f64().unwrap_or(0.0);
-    let mut flags: Vec<&str> = row["flags"]
+    let failover_from = row["failover_from"].as_str().filter(|s| !s.is_empty());
+    let failover_reason = row["failover_reason"].as_str().filter(|s| !s.is_empty());
+    let mut flags: Vec<String> = row["flags"]
         .as_array()
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|f| {
+                    if f == "failover"
+                        && let Some(from) = failover_from
+                    {
+                        match failover_reason {
+                            Some(reason) => format!("failover:{from}({reason})"),
+                            None => format!("failover:{from}"),
+                        }
+                    } else {
+                        f.to_owned()
+                    }
+                })
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(reason) = row["reason"].as_str().filter(|s| !s.is_empty())
-        && !flags.contains(&reason)
+        && !flags.iter().any(|f| f == reason)
     {
-        flags.push(reason);
+        flags.push(reason.to_owned());
     }
     let flags_str = if flags.is_empty() {
         String::new()
     } else {
         format!("  [{}]", flags.join(","))
     };
-    let tok_part = if in_t > 0 || out_t > 0 || cache_r > 0 {
-        if cache_r > 0 {
-            format!(
-                "  in:{} out:{} cache:{}",
-                observability::format_tokens_short(in_t),
-                observability::format_tokens_short(out_t),
-                observability::format_tokens_short(cache_r),
-            )
+    let tok_part = if in_t > 0 || out_t > 0 || cache_r > 0 || cache_w > 0 {
+        if cache_r > 0 || cache_w > 0 {
+            if cache_w > 0 {
+                format!(
+                    "  in:{} out:{} cache:{}/{}",
+                    observability::format_tokens_short(in_t),
+                    observability::format_tokens_short(out_t),
+                    observability::format_tokens_short(cache_r),
+                    observability::format_tokens_short(cache_w),
+                )
+            } else {
+                format!(
+                    "  in:{} out:{} cache:{}",
+                    observability::format_tokens_short(in_t),
+                    observability::format_tokens_short(out_t),
+                    observability::format_tokens_short(cache_r),
+                )
+            }
         } else {
             format!(
                 "  in:{} out:{}",
@@ -1066,6 +1128,8 @@ mod tests {
                     ttfb_ms: 42.0,
                     reason: None,
                     task: None,
+                    failover_from: None,
+                    failover_reason: None,
                     flags: if i == 214 {
                         vec!["failover".into()]
                     } else {

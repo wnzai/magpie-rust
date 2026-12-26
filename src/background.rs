@@ -405,8 +405,13 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 println!("{data}")
             } else {
                 if running {
+                    let active_suffix = data["current_provider"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|p| format!("  ·  serving: {p}"))
+                        .unwrap_or_default();
                     println!(
-                        "✓ Running  http://{}  (PID {})",
+                        "✓ Running  http://{}  (PID {}){active_suffix}",
                         addr,
                         data["pid"].as_u64().unwrap_or(0)
                     );
@@ -443,14 +448,137 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 if let Some(providers) = data["providers"].as_array()
                     && !providers.is_empty()
                 {
+                    let current_prov = data["current_provider"].as_str();
+                    let by_provider = data["usage_ledger"]["by_provider"].as_object();
+                    let cooldowns_arr = data["cooldowns"].as_array();
+                    let rate_limits_arr = data["rate_limits"].as_array();
                     println!("\nProviders:");
                     for provider in providers {
-                        println!(
-                            "  {} · {} · {}",
-                            provider["name"].as_str().unwrap_or("—"),
-                            provider["protocol"].as_str().unwrap_or("—"),
-                            provider["base_url"].as_str().unwrap_or("—")
-                        );
+                        let name = provider["name"].as_str().unwrap_or("—");
+                        let proto = provider["protocol"].as_str().unwrap_or("—");
+                        let auth = provider["auth"].as_str().unwrap_or("api-key");
+                        let enabled = provider["enabled"].as_bool().unwrap_or(true);
+                        let url = provider["base_url"].as_str().unwrap_or("—");
+                        let is_active = current_prov == Some(name);
+                        let active_cd = cooldowns_arr.and_then(|list| {
+                            list.iter().find(|cd| cd["provider"].as_str() == Some(name))
+                        });
+                        let icon = if !enabled {
+                            "·"
+                        } else if active_cd.is_some()
+                            || provider["oauth"]["status"].as_str() == Some("expired")
+                            || provider["api_key_configured"] == false
+                        {
+                            "!"
+                        } else {
+                            "✓"
+                        };
+                        let mut tags = Vec::new();
+                        if is_active {
+                            tags.push("serving".to_owned());
+                        }
+                        if !enabled {
+                            tags.push("disabled".to_owned());
+                        } else if let Some(cd) = active_cd {
+                            let rem = cd["remaining_seconds"].as_u64().unwrap_or(0);
+                            tags.push(format!(
+                                "429 cooldown {} left",
+                                crate::observability::format_countdown(rem)
+                            ));
+                        }
+                        if auth == "oauth" {
+                            let oa = &provider["oauth"];
+                            let kind = oa["provider"].as_str().unwrap_or("oauth");
+                            let st = oa["status"].as_str().unwrap_or("unknown");
+                            let exp =
+                                crate::oauth::format_expires_in(oa["expires_in_seconds"].as_i64());
+                            let health = oa["refresh_health"]["state"].as_str().unwrap_or("ready");
+                            let src = oa["import_source"]
+                                .as_str()
+                                .map(|s| format!(" src:{s}"))
+                                .unwrap_or_default();
+                            let err_suffix = oa["refresh_health"]["last_error_code"]
+                                .as_str()
+                                .map(|c| format!(" ({c})"))
+                                .unwrap_or_default();
+                            tags.push(format!(
+                                "oauth:{kind}{src} {st} exp {exp} refresh:{health}{err_suffix}"
+                            ));
+                        } else if provider["api_key_configured"] == false {
+                            tags.push("no key".to_owned());
+                        }
+                        let tag_str = if tags.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  [{}]", tags.join(" · "))
+                        };
+                        println!("  {icon} {name} · {proto} · {url}{tag_str}");
+                        if let Some(u) = by_provider.and_then(|m| m.get(name)) {
+                            let bucket: crate::ledger::Bucket =
+                                serde_json::from_value(u.clone()).unwrap_or_default();
+                            if bucket.requests > 0 {
+                                println!(
+                                    "      tokens: in {} / out {} / cache rd {} wr {} / total {}  ·  cost {}  ·  {} ok / {} err ({}×429)",
+                                    crate::observability::format_tokens_short(bucket.input_tokens),
+                                    crate::observability::format_tokens_short(bucket.output_tokens),
+                                    crate::observability::format_tokens_short(
+                                        bucket.cache_read_tokens
+                                    ),
+                                    crate::observability::format_tokens_short(
+                                        bucket.cache_write_tokens
+                                    ),
+                                    crate::observability::format_tokens_short(
+                                        bucket.total_tokens()
+                                    ),
+                                    bucket.display_cost(),
+                                    bucket.success,
+                                    bucket.errors,
+                                    bucket.status_429,
+                                );
+                            }
+                        }
+                        if let Some(rls) = rate_limits_arr {
+                            let matches: Vec<String> = rls
+                                .iter()
+                                .filter(|w| w["provider"].as_str() == Some(name))
+                                .map(|w| {
+                                    let win = w["window"].as_str().unwrap_or("window");
+                                    let rem_part = match (
+                                        w["remaining"].as_f64(),
+                                        w["limit"].as_f64(),
+                                        w["unit"].as_str(),
+                                    ) {
+                                        (Some(r), Some(l), Some("%")) => {
+                                            format!("{r:.1}/{l:.0}% left")
+                                        }
+                                        (Some(r), Some(l), _) => format!(
+                                            "{}/{l:.0} left",
+                                            crate::observability::format_tokens_short(
+                                                r.max(0.0) as u64
+                                            )
+                                        ),
+                                        (Some(r), None, _) => format!("{r:.0} left"),
+                                        _ => w["used_percent"]
+                                            .as_f64()
+                                            .map(|p| format!("{p:.1}% used"))
+                                            .unwrap_or_default(),
+                                    };
+                                    let reset = w["reset_in_seconds"]
+                                        .as_u64()
+                                        .map(|s| {
+                                            format!(
+                                                " resets {}",
+                                                crate::observability::format_countdown(s)
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    format!("{win}: {rem_part}{reset}")
+                                })
+                                .collect();
+                            if !matches.is_empty() {
+                                println!("      rate limits: {}", matches.join(" · "));
+                            }
+                        }
                     }
                 }
                 if let Some(alerts) = data["alerts"].as_array()
@@ -481,11 +609,69 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                         );
                     }
                 }
+                if let Some(tasks) = data["tasks"].as_array()
+                    && !tasks.is_empty()
+                {
+                    println!("\nTask Budgets:");
+                    for task in tasks {
+                        let id = task["id"].as_str().unwrap_or("—");
+                        let req_u = task["requests"]["used"].as_u64().unwrap_or(0);
+                        let req_l = task["requests"]["limit"].as_u64().unwrap_or(0);
+                        let req_p = task["requests_used_percent"].as_f64().unwrap_or(0.0);
+                        let bytes_u = task["input_bytes"]["used"].as_u64().unwrap_or(0);
+                        let bytes_l = task["input_bytes"]["limit"].as_u64().unwrap_or(0);
+                        let tot_tok = task["total_tokens"].as_u64().unwrap_or(0);
+                        let cost_usd = task["cost_usd"].as_f64().unwrap_or(0.0);
+                        println!(
+                            "  {id:<20} req {req_u}/{req_l} ({req_p:.0}%) · in_bytes {bytes_u}/{bytes_l} · tokens {} · cost {}",
+                            crate::observability::format_tokens_short(tot_tok),
+                            crate::pricing::format_usd(cost_usd),
+                        );
+                    }
+                }
                 println!(
                     "\nTraffic:\n  Failovers: {}  ·  Recent requests: {}",
                     data["failover_count"].as_u64().unwrap_or(0),
                     data["recent_requests"].as_array().map_or(0, Vec::len),
                 );
+                if let Some(failovers) = data["failovers"].as_array()
+                    && !failovers.is_empty()
+                {
+                    println!("  Recent failovers:");
+                    for ev in failovers.iter().rev().take(3) {
+                        let from = ev["provider_from"]
+                            .as_str()
+                            .or_else(|| ev["from"].as_str())
+                            .unwrap_or("—");
+                        let to = ev["provider_to"]
+                            .as_str()
+                            .or_else(|| ev["to"].as_str())
+                            .unwrap_or("—");
+                        let reason = ev["reason"].as_str().unwrap_or("failover");
+                        let grp = ev["group"]
+                            .as_str()
+                            .map(|g| format!(" [group/{g}]"))
+                            .unwrap_or_default();
+                        println!("    → {from} -> {to}{grp} ({reason})");
+                    }
+                }
+                if let Some(recent) = data["recent_requests"].as_array() {
+                    let blocked: Vec<&Value> =
+                        recent.iter().filter(|r| r["blocked"] == true).collect();
+                    if !blocked.is_empty() {
+                        let mut counts: std::collections::BTreeMap<&str, usize> =
+                            std::collections::BTreeMap::new();
+                        for r in &blocked {
+                            let reason = r["reason"].as_str().unwrap_or("blocked");
+                            *counts.entry(reason).or_default() += 1;
+                        }
+                        let summary: Vec<String> = counts
+                            .into_iter()
+                            .map(|(k, v)| format!("{k}×{v}"))
+                            .collect();
+                        println!("  Blocked: {} ({})", blocked.len(), summary.join(", "));
+                    }
+                }
                 if let Some(today) = data.get("usage_windows").and_then(|w| w.get("today")) {
                     let req = today["requests"].as_u64().unwrap_or(0);
                     let bucket: crate::ledger::Bucket =

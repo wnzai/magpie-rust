@@ -347,7 +347,23 @@ impl Drop for Report {
             } else {
                 Tokens::default()
             };
-            let (bytes, tokens) = ledger.record_output(*ticket, self.output_bytes, recorded_tokens);
+            let (cost_usd, cache_saved_usd, unpriced) = if complete
+                && self.status.is_success()
+                && let Some(rec) = recorded.as_ref()
+            {
+                let has_tok = rec.input_tokens > 0 || rec.output_tokens > 0;
+                (rec.cost_usd, rec.cache_saved_usd, !rec.priced && has_tok)
+            } else {
+                (0.0, 0.0, false)
+            };
+            let (bytes, tokens) = ledger.record_usage(
+                *ticket,
+                self.output_bytes,
+                recorded_tokens,
+                cost_usd,
+                cache_saved_usd,
+                unpriced,
+            );
             json!({"number": ticket.number, "output_bytes": bytes, "model_tokens": tokens.json()})
         });
         let time = SystemTime::now()
