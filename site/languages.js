@@ -74,7 +74,8 @@ const translations = {
     "custom": "Custom Codex provider",
     "default": "Default",
     "demoBadge": "SIMULATED IN BROWSER · MOCK DATA ONLY · NO LOCAL CONNECTION",
-    "demoTag": "DEMO",
+    "demoTag": "SIMULATED",
+    "desktopMockCaption": "Sample desktop dashboard · local mock data",
     "desktopStartSub": "Pick your OS to download Magpie-Rust Desktop v0.12.7 or install via Homebrew / install.sh --desktop.",
     "desktopStartTitle": "Install for your system, then confirm it is running",
     "desktopText": "Start and stop the same magpie-rust binary with Tauri 2, write settings as with magpie-rust init, copy client commands and edit budgets and the duplicate window. The dashboard polls GET /api/status every second for task budgets, connectivity, p50/p99 latency and recent requests. Blocked requests appear in red with reasons. The app follows the system theme and offers eight languages in the header.",
@@ -92,7 +93,7 @@ const translations = {
     "exMockTag": "REAL GATEWAY · LOCAL MOCK PROVIDERS",
     "exMockTitle": "429 tries a backup. 503 does not replay paid POST by default.",
     "exRevDesc": "Close Claude Code first. Preview with `--dry-run --no-logins` and inspect warnings. Without `--no-logins`, `import-magpie` can also copy supported logins from `logins.json`.",
-    "exRevRevert": "**Reversible scope:** `magpie-rust disconnect claude && magpie-rust down` restores the backed-up client config (`.magpie-rust.bak`) or removes a newly created file; reconcile later manual edits first. The imported registry (`~/.config/magpie-rust/magpie.json`) stays in place until you delete it.",
+    "exRevRevert": "**Reversible scope:** `magpie-rust disconnect claude && magpie-rust down` only restores the backed-up client config (`.magpie-rust.bak`) or removes a newly created client file; reconcile later manual edits first. Your existing `~/.config/magpie-rust/magpie.json` registry stays intact — remove only newly added entries from this trial if needed.",
     "exRevTag": "TRY ONE CLIENT · REVERSIBLE SCOPE",
     "exRevTitle": "Preview first, bind one client, and know what disconnect reverts.",
     "exSimBoundary": "The browser console above and the desktop GIF below are simulated with mock data only and make no live provider calls.",
@@ -148,16 +149,25 @@ const translations = {
     "navExample": "429 & 503",
     "noPcBody": "Try the safe Pause & Resume demo below right now, or copy the desktop release link to open on macOS, Windows or Linux.",
     "noPcTitle": "No computer with Magpie-Rust yet?",
+    "oauthMockCaption": "Sample redacted OAuth states · mock data only",
     "offline": "Offline demo",
     "osDetected": "Recommended for your OS",
+    "osDetectedUnknown": "All platforms",
+    "osDownloadAndroid": "Download Android APK (v0.12.7)",
+    "osDownloadIos": "Pair over LAN HTTPS (PWA)",
     "osDownloadLinux": "Download for Linux x64 (.AppImage)",
     "osDownloadMac": "Download for macOS arm64 (.dmg)",
+    "osDownloadUnknown": "Choose your platform (v0.12.7)",
     "osDownloadWin": "Download for Windows x64 (.msi)",
+    "osMetaAndroid": "Signed Android LAN companion APK (requires a desktop gateway running on macOS, Windows, or Linux). Verify .sha256 before sideloading.",
+    "osMetaIos": "iOS uses the LAN HTTPS companion PWA (no App Store app; requires a desktop gateway running on macOS, Windows, or Linux).",
     "osMetaLinux": "v0.12.7 AppImage (.deb and CLI .tar.gz also on Releases) · Verify SHA256SUMS.txt.",
     "osMetaMac": "Verified install: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7 · Browser DMG (macOS 15+): System Settings → Privacy & Security → Open Anyway.",
+    "osMetaUnknown": "Select macOS, Windows, Linux, or Android below and verify SHA256SUMS.txt before installing.",
     "osMetaWin": "v0.12.7 unsigned installer (.exe and CLI .zip also on Releases) · Verify with Get-FileHash.",
     "pageTitle": "Magpie-Rust · Independent Rust gateway for coding CLIs",
     "phoneBadge": "PWA · LAN HTTPS",
+    "phoneMockCaption": "Sample companion UI · mock.local",
     "phoneStep1Body": "Run companion.py on the same computer over HTTPS (:9443) with a certificate trusted by this phone and your private LAN IP in its SAN.",
     "phoneStep1Title": "Trusted HTTPS on LAN",
     "phoneStep2Body": "Scan the terminal QR within 120 seconds (or paste the HTTPS link once). No provider key is inside; it creates one 24-hour HttpOnly session.",
@@ -337,7 +347,8 @@ const translations = {
     "custom": "Codex 已有自定义上游",
     "default": "默认值",
     "demoBadge": "浏览器纯前端模拟 · 仅模拟数据 · 不连接本地网关或真实上游",
-    "demoTag": "演示",
+    "demoTag": "模拟演示",
+    "desktopMockCaption": "桌面端仪表盘示例 · 本地模拟数据",
     "desktopStartSub": "按系统下载 Magpie-Rust Desktop v0.12.7，或在 macOS 直接用 install.sh --desktop 免隔离安装。",
     "desktopStartTitle": "按你的系统下载安装，并确认网关已在运行",
     "desktopText": "Tauri 2 桌面端可启停同一个 magpie-rust 程序，像 magpie-rust init 一样写配置、复制客户端命令并调整预算和重复窗口。面板每秒读取 GET /api/status，显示任务预算、上游连通性、p50/p99 延迟和最近请求。被拦截的请求标红并注明原因。主题跟随系统，顶栏可选八种语言。",
@@ -355,7 +366,7 @@ const translations = {
     "exMockTag": "真实网关 · 本地模拟上游",
     "exMockTitle": "遇到 429 可转备用；收到 503 默认不重放付费 POST。",
     "exRevDesc": "先关闭 Claude Code。用 `--dry-run --no-logins` 预览并检查警告；不加 `--no-logins` 时，`import-magpie` 也会一并复制 `logins.json` 中支持的登录凭据。",
-    "exRevRevert": "**可逆范围说明：** 执行 `magpie-rust disconnect claude && magpie-rust down` 会恢复备份的客户端配置文件（`.magpie-rust.bak`）或删除新建文件（若连接后手动改过该文件，请先自行合并）。已导入的配置库（`~/.config/magpie-rust/magpie.json`）默认保留，需手动删除。",
+    "exRevRevert": "**可逆范围说明：** 执行 `magpie-rust disconnect claude && magpie-rust down` 仅恢复客户端配置（还原 `.magpie-rust.bak` 或删除新建文件；连接后若有手动编辑请先自行合并），原有 `~/.config/magpie-rust/magpie.json` 配置库会完整保留；如不再需要，只需按需移除本次试用的新增条目。",
     "exRevTag": "先试一个客户端 · 可逆迁移范围",
     "exRevTitle": "先预览再绑定单个客户端，明确 disconnect 会恢复哪些文件。",
     "exSimBoundary": "上方浏览器控制台与下方桌面端动图均为纯模拟数据演示，不连接本地网关，也不会发起真实上游调用。",
@@ -411,16 +422,25 @@ const translations = {
     "navExample": "429 与 503",
     "noPcBody": "现在就可以在下方安全体验一次暂停与恢复，或复制桌面端下载链接发到 macOS、Windows 或 Linux 电脑。",
     "noPcTitle": "还没有在电脑上安装 Magpie-Rust？",
+    "oauthMockCaption": "脱敏 OAuth 状态示例 · 仅模拟数据",
     "offline": "离线演示",
     "osDetected": "已匹配当前系统",
+    "osDetectedUnknown": "全平台",
+    "osDownloadAndroid": "下载 Android 伴侣 APK (v0.12.7)",
+    "osDownloadIos": "通过局域网 HTTPS 配对 (PWA)",
     "osDownloadLinux": "下载 Linux x64 安装包 (.AppImage)",
     "osDownloadMac": "下载 macOS arm64 安装包 (.dmg)",
+    "osDownloadUnknown": "选择你的平台 (v0.12.7)",
     "osDownloadWin": "下载 Windows x64 安装包 (.msi)",
+    "osMetaAndroid": "已签名 Android 局域网伴侣 APK（需先在 macOS、Windows 或 Linux 上运行桌面/CLI 网关）。侧载前请校验 .sha256。",
+    "osMetaIos": "iOS 使用局域网 HTTPS 伴侣 PWA（无 App Store 应用；需先在 macOS、Windows 或 Linux 上运行桌面/CLI 网关）。",
     "osMetaLinux": "v0.12.7 AppImage（Releases 另含 .deb 与 CLI .tar.gz）· 请核对 SHA256SUMS.txt。",
     "osMetaMac": "校验一键装：curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7 · 浏览器 DMG（macOS 15+）：系统设置 → 隐私与安全性 → 仍要打开。",
+    "osMetaUnknown": "请在下方选择 macOS、Windows、Linux 或 Android 安装包，并在安装前核对 SHA256SUMS.txt。",
     "osMetaWin": "v0.12.7 未签名安装包（Releases 另含 .exe 与 CLI .zip）· 请用 Get-FileHash 校验。",
     "pageTitle": "Magpie-Rust · 独立的 Rust 本地编程 CLI 网关",
     "phoneBadge": "PWA · 局域网 HTTPS",
+    "phoneMockCaption": "手机伴侣端界面示例 · mock.local",
     "phoneStep1Body": "在同一台电脑运行 companion.py（HTTPS :9443），证书须受本手机信任，且 SAN 包含该电脑的局域网私网 IP。",
     "phoneStep1Title": "可信 HTTPS 证书",
     "phoneStep2Body": "120 秒内扫描终端二维码（或粘贴一次 HTTPS 链接）。链接不含上游密钥，仅换取一个 24 小时 HttpOnly 会话。",
@@ -600,7 +620,8 @@ const translations = {
     "custom": "Codex 已有自訂供應商",
     "default": "預設值",
     "demoBadge": "瀏覽器純前端模擬 · 僅模擬資料 · 不連線本機閘道或真實上游",
-    "demoTag": "演示",
+    "demoTag": "模擬展示",
+    "desktopMockCaption": "桌面端儀表板範例 · 本機模擬資料",
     "desktopStartSub": "按系統下載 Magpie-Rust Desktop v0.12.7 或使用 Homebrew / CLI，接入用戶端前先於本機驗證。",
     "desktopStartTitle": "依系統下載安裝，並確認閘道正在執行",
     "desktopText": "Tauri 2 桌面端可啟停同一個 magpie-rust 程式，像 magpie-rust init 一樣寫設定、複製用戶端命令並調整預算和重複偵測時間範圍。儀表板每秒讀取 GET /api/status，顯示任務預算、上游連通性、p50/p99 延遲和最近請求。被攔截的請求標紅並註明原因。主題跟隨系統，頂欄可選八種語言。",
@@ -618,7 +639,7 @@ const translations = {
     "exMockTag": "真實閘道 · 本機模擬上游",
     "exMockTitle": "遇到 429 可轉備援；收到 503 預設不重送付費 POST。",
     "exRevDesc": "先關閉 Claude Code。用 `--dry-run --no-logins` 預覽並檢查警告；未加 `--no-logins` 時，`import-magpie` 也可能複製 `logins.json` 中支援的登入憑證。",
-    "exRevRevert": "**可逆範圍說明：** 執行 `magpie-rust disconnect claude && magpie-rust down` 會還原備份的用戶端設定（`.magpie-rust.bak`）或移除新建檔案（連線後若有手動修改請先合併）。已匯入的設定檔（`~/.config/magpie-rust/magpie.json`）會保留直到您手動刪除。",
+    "exRevRevert": "**可逆範圍說明：** 執行 `magpie-rust disconnect claude && magpie-rust down` 僅還原用戶端設定（恢復 `.magpie-rust.bak` 或移除新建檔案；連線後若有手動修改請先合併），原有 `~/.config/magpie-rust/magpie.json` 設定會完整保留；若不再需要，只按需移除本次試用的新增項目即可。",
     "exRevTag": "先試一個用戶端 · 可逆遷移範圍",
     "exRevTitle": "先預覽再綁定單一用戶端，明確掌握 disconnect 會還原哪些檔案。",
     "exSimBoundary": "上方瀏覽器控制台與下方桌面端動圖皆為純模擬資料展示，不連線本機閘道，也不會發起真實上游呼叫。",
@@ -674,16 +695,25 @@ const translations = {
     "navExample": "429 與 503",
     "noPcBody": "現在即可在下方安全體驗暫停與恢復，或複製桌面端下載連結傳到 macOS、Windows 或 Linux 電腦。",
     "noPcTitle": "電腦上還沒安裝 Magpie-Rust？",
+    "oauthMockCaption": "脫敏 OAuth 狀態範例 · 僅模擬資料",
     "offline": "離線演示",
     "osDetected": "已符合目前系統",
+    "osDetectedUnknown": "全平台",
+    "osDownloadAndroid": "下載 Android 伴侶 APK (v0.12.7)",
+    "osDownloadIos": "透過區網 HTTPS 配對 (PWA)",
     "osDownloadLinux": "下載 Linux x64 安裝檔 (.AppImage)",
     "osDownloadMac": "下載 macOS arm64 安裝檔 (.dmg)",
+    "osDownloadUnknown": "選擇您的平台 (v0.12.7)",
     "osDownloadWin": "下載 Windows x64 安裝檔 (.msi)",
+    "osMetaAndroid": "已簽章 Android 區網伴侶 APK（須先於 macOS、Windows 或 Linux 執行桌面／CLI 閘道）。側載前請驗證 .sha256。",
+    "osMetaIos": "iOS 使用區網 HTTPS 伴侶 PWA（無 App Store 應用；須先於 macOS、Windows 或 Linux 執行桌面／CLI 閘道）。",
     "osMetaLinux": "v0.12.7 AppImage（Releases 另含 .deb 與 CLI .tar.gz）· 請核對 SHA256SUMS.txt。",
     "osMetaMac": "v0.12.7 ad-hoc 簽署 DMG · 建議用 install.sh --desktop，或於 macOS 15+ 系統設定 → 隱私權與安全性 → 強制打開。",
+    "osMetaUnknown": "請於下方選擇 macOS、Windows、Linux 或 Android 安裝檔，並於安裝前核對 SHA256SUMS.txt。",
     "osMetaWin": "v0.12.7 未簽署安裝檔（Releases 另含 .exe 與 CLI .zip）· 請用 Get-FileHash 驗證。",
     "pageTitle": "Magpie-Rust · 獨立的 Rust 本機編程 CLI 閘道",
     "phoneBadge": "PWA · 區網 HTTPS",
+    "phoneMockCaption": "手機伴侶端介面範例 · mock.local",
     "phoneStep1Body": "在同一台電腦執行 companion.py（HTTPS :9443），憑證須受本手機信任，且 SAN 包含該電腦的私有區網 IP。",
     "phoneStep1Title": "可信 HTTPS 憑證",
     "phoneStep2Body": "120 秒內掃描終端機 QR Code（或貼上一次 HTTPS 連結）。連結不含上游金鑰，僅建立一個 24 小時 HttpOnly 工作階段。",
@@ -863,7 +893,8 @@ const translations = {
     "custom": "Codex のカスタムプロバイダー",
     "default": "既定値",
     "demoBadge": "ブラウザ内シミュレーション · 模擬データのみ · ローカル接続なし",
-    "demoTag": "デモ",
+    "demoTag": "シミュレーション",
+    "desktopMockCaption": "デスクトップ画面サンプル · ローカル模擬データ",
     "desktopStartSub": "OS を選んで Magpie-Rust Desktop v0.12.7 または Homebrew / CLI を導入し、接続前にローカルで確認してください。",
     "desktopStartTitle": "お使いの OS 向けに入手し、稼働を確認",
     "desktopText": "Tauri 2 から同じ magpie-rust を起動・停止し、magpie-rust init と同じ設定を書き込めます。接続コマンドのコピーや上限と重複判定期間の変更も可能です。毎秒 GET /api/status でタスク別の利用状況、接続状態、p50/p99 レイテンシ、最近のリクエストを取得し、拒否したものは理由付きで赤く表示します。テーマは OS に連動し、上部で 8 言語を選べます。",
@@ -881,7 +912,7 @@ const translations = {
     "exMockTag": "実際のゲートウェイ · ローカル模擬上流",
     "exMockTitle": "429 は予備へ切替。503 は既定で有料 POST を再送しません。",
     "exRevDesc": "先に Claude Code を終了し、`--dry-run --no-logins` で警告を確認します。`--no-logins` を付けない場合、`import-magpie` は `logins.json` の対応ログイン情報もコピーします。",
-    "exRevRevert": "**可逆範囲:** `magpie-rust disconnect claude && magpie-rust down` はバックアップ済みクライアント設定（`.magpie-rust.bak`）を復元または新規作成ファイルを削除します（接続後の手動編集は先に調整）。取り込んだ設定庫（`~/.config/magpie-rust/magpie.json`）は手動で削除するまで残ります。",
+    "exRevRevert": "**可逆範囲:** `magpie-rust disconnect claude && magpie-rust down` はクライアント設定の復元（`.magpie-rust.bak` の復元または新規作成ファイルの削除、接続後の手動編集は先に調整）のみを行い、既存の `~/.config/magpie-rust/magpie.json` は保持されます。不要な場合は今回の試用で追加した項目だけを削除してください。",
     "exRevTag": "クライアントを 1 つ試す · 可逆な移行範囲",
     "exRevTitle": "プレビュー後に 1 クライアントだけ接続し、切断時の復元範囲を確認。",
     "exSimBoundary": "上のブラウザコンソールと下のデスクトップ GIF は模擬データによるデモであり、実際のプロバイダー通信は行いません。",
@@ -937,16 +968,25 @@ const translations = {
     "navExample": "429 と 503",
     "noPcBody": "下の安全なデモで一時停止と再開をすぐ試すか、macOS / Windows / Linux 用のダウンロードリンクをコピーできます。",
     "noPcTitle": "まだ PC に Magpie-Rust がありませんか？",
+    "oauthMockCaption": "秘匿済み OAuth 状態のサンプル · 模擬データのみ",
     "offline": "オフラインデモ",
     "osDetected": "現在の OS 向け",
+    "osDetectedUnknown": "全プラットフォーム",
+    "osDownloadAndroid": "Android コンパニオン APK をダウンロード (v0.12.7)",
+    "osDownloadIos": "LAN HTTPS でペアリング (PWA)",
     "osDownloadLinux": "Linux x64 版をダウンロード (.AppImage)",
     "osDownloadMac": "macOS arm64 版をダウンロード (.dmg)",
+    "osDownloadUnknown": "プラットフォームを選択 (v0.12.7)",
     "osDownloadWin": "Windows x64 版をダウンロード (.msi)",
+    "osMetaAndroid": "署名済み Android LAN コンパニオン APK（macOS・Windows・Linux 上のデスクトップ／CLI ゲートウェイが必要）。導入前に .sha256 を検証してください。",
+    "osMetaIos": "iOS は LAN HTTPS コンパニオン PWA を利用します（App Store 版はありません。macOS・Windows・Linux 上のゲートウェイが必要です）。",
     "osMetaLinux": "v0.12.7 AppImage（Releases に .deb / CLI .tar.gz あり）· SHA256SUMS.txt で検証。",
     "osMetaMac": "v0.12.7 ad-hoc 署名 DMG · install.sh --desktop 推奨、または macOS 15+ システム設定 → プライバシーとセキュリティ → このまま開く。",
+    "osMetaUnknown": "下から macOS・Windows・Linux・Android を選び、導入前に SHA256SUMS.txt を確認してください。",
     "osMetaWin": "v0.12.7 未署名インストーラー（Releases に .exe / CLI .zip あり）· Get-FileHash で検証。",
     "pageTitle": "Magpie-Rust · 独立した Rust 製ローカル CLI ゲートウェイ",
     "phoneBadge": "PWA · LAN HTTPS",
+    "phoneMockCaption": "コンパニオン UI サンプル · mock.local",
     "phoneStep1Body": "同じ PC で companion.py（HTTPS :9443）を起動します。スマホが信頼する証明書で、SAN に PC のプライベート IP を含める必要があります。",
     "phoneStep1Title": "信頼済み HTTPS 証明書",
     "phoneStep2Body": "120 秒以内に端末の QR を読み取るか HTTPS リンクを一度貼り付けます。API キーは含まれず、24 時間の HttpOnly セッションのみ作成されます。",
@@ -1126,7 +1166,8 @@ const translations = {
     "custom": "Codex 사용자 지정 공급자",
     "default": "기본값",
     "demoBadge": "브라우저 내 시뮬레이션 · 모의 데이터 전용 · 로컬 게이트웨이 미연결",
-    "demoTag": "데모",
+    "demoTag": "모의 실행",
+    "desktopMockCaption": "데스크톱 대시보드 예시 · 로컬 모의 데이터",
     "desktopStartSub": "OS에 맞는 Magpie-Rust Desktop v0.12.7 또는 Homebrew / CLI를 설치하고 로컬에서 먼저 확인하세요.",
     "desktopStartTitle": "운영체제에 맞게 설치하고 실행 상태를 확인하세요",
     "desktopText": "Tauri 2에서 같은 magpie-rust 실행 파일을 시작하거나 중지하고 magpie-rust init과 같은 설정을 저장합니다. 연결 명령을 복사하고 한도와 중복 감지 기간을 조정할 수 있습니다. 대시보드는 매초 GET /api/status로 작업별 한도, 연결 상태, p50/p99 지연 시간과 최근 요청을 확인합니다. 차단된 요청은 사유와 함께 빨간색으로 표시합니다. 시스템 테마를 따르며 상단에서 8개 언어를 선택할 수 있습니다.",
@@ -1144,7 +1185,7 @@ const translations = {
     "exMockTag": "실제 게이트웨이 · 로컬 모의 서버",
     "exMockTitle": "429는 예비로 전환합니다. 503은 기본적으로 유료 POST를 재전송하지 않습니다.",
     "exRevDesc": "먼저 Claude Code를 닫고 `--dry-run --no-logins`로 경고를 확인하세요. `--no-logins`를 빼면 `import-magpie`가 `logins.json`의 지원 로그인 정보도 복사할 수 있습니다.",
-    "exRevRevert": "**복원 범위:** `magpie-rust disconnect claude && magpie-rust down`은 백업한 클라이언트 설정(`.magpie-rust.bak`)을 복원하거나 새로 만든 파일을 제거합니다(연결 후 수동 편집 내용은 먼저 병합). 가져온 레지스트리(`~/.config/magpie-rust/magpie.json`)는 직접 삭제하기 전까지 유지됩니다.",
+    "exRevRevert": "**복원 범위:** `magpie-rust disconnect claude && magpie-rust down`은 클라이언트 설정만 되돌리며(`.magpie-rust.bak` 복원 또는 새 파일 제거, 연결 후 수동 편집은 먼저 병합) 기존 `~/.config/magpie-rust/magpie.json`은 그대로 보존됩니다. 필요 시 이번 시험에서 추가한 항목만 선택적으로 제거하세요.",
     "exRevTag": "클라이언트 하나로 시작 · 되돌릴 수 있는 범위",
     "exRevTitle": "미리 보기 후 클라이언트 하나만 연결하고 복원 범위를 확인하세요.",
     "exSimBoundary": "위 브라우저 콘솔과 아래 데스크톱 GIF는 모의 데이터 시뮬레이션이며 실제 제공자에 요청을 보내지 않습니다.",
@@ -1200,16 +1241,25 @@ const translations = {
     "navExample": "429 및 503",
     "noPcBody": "아래 안전한 데모에서 일시 중지와 재개를 바로 체험하거나, macOS·Windows·Linux용 다운로드 링크를 복사해 두세요.",
     "noPcTitle": "아직 PC에 Magpie-Rust이 없나요?",
+    "oauthMockCaption": "마스킹된 OAuth 상태 예시 · 모의 데이터 전용",
     "offline": "오프라인 데모",
     "osDetected": "현재 OS에 맞춤",
+    "osDetectedUnknown": "전체 플랫폼",
+    "osDownloadAndroid": "Android 컴패니언 APK 다운로드 (v0.12.7)",
+    "osDownloadIos": "LAN HTTPS로 페어링 (PWA)",
     "osDownloadLinux": "Linux x64 다운로드 (.AppImage)",
     "osDownloadMac": "macOS arm64 다운로드 (.dmg)",
+    "osDownloadUnknown": "플랫폼 선택 (v0.12.7)",
     "osDownloadWin": "Windows x64 다운로드 (.msi)",
+    "osMetaAndroid": "서명된 Android LAN 컴패니언 APK(macOS, Windows 또는 Linux 데스크톱/CLI 게이트웨이 필요). 설치 전 .sha256을 검증하세요.",
+    "osMetaIos": "iOS는 LAN HTTPS 컴패니언 PWA를 사용합니다(App Store 앱 없음; macOS, Windows 또는 Linux 게이트웨이 필요).",
     "osMetaLinux": "v0.12.7 AppImage(Releases에 .deb / CLI .tar.gz 포함) · SHA256SUMS.txt 검증.",
     "osMetaMac": "v0.12.7 ad-hoc 서명 DMG · install.sh --desktop 권장 · macOS 15+: 시스템 설정 → 개인정보 보호 및 보안 → 확인 없이 열기.",
+    "osMetaUnknown": "아래에서 macOS, Windows, Linux 또는 Android를 선택하고 설치 전 SHA256SUMS.txt를 확인하세요.",
     "osMetaWin": "v0.12.7 미서명 설치 파일(Releases에 .exe / CLI .zip 포함) · Get-FileHash 검증.",
     "pageTitle": "Magpie-Rust · 독립 Rust 로컬 코딩 CLI 게이트웨이",
     "phoneBadge": "PWA · LAN HTTPS",
+    "phoneMockCaption": "컴패니언 화면 예시 · mock.local",
     "phoneStep1Body": "같은 PC에서 companion.py(HTTPS :9443)를 실행하세요. 휴대폰이 신뢰하는 인증서와 사설 LAN IP가 SAN에 포함되어야 합니다.",
     "phoneStep1Title": "신뢰할 수 있는 HTTPS",
     "phoneStep2Body": "120초 안에 터미널 QR을 스캔하거나 HTTPS 링크를 한 번 붙여넣으세요. API 키는 포함되지 않으며 24시간 HttpOnly 세션만 생성됩니다.",
@@ -1389,7 +1439,8 @@ const translations = {
     "custom": "Proveedor personalizado de Codex",
     "default": "Valor predeterminado",
     "demoBadge": "SIMULADO EN NAVEGADOR · SOLO DATOS FICTICIOS · SIN CONEXIÓN LOCAL",
-    "demoTag": "DEMO",
+    "demoTag": "SIMULADO",
+    "desktopMockCaption": "Panel de escritorio de ejemplo · datos locales simulados",
     "desktopStartSub": "Descarga Magpie-Rust Desktop v0.12.7 o usa Homebrew / CLI. Verifica la pasarela en local antes de conectar clientes.",
     "desktopStartTitle": "Instala para tu sistema y confirma que funciona",
     "desktopText": "La aplicación Tauri 2 inicia y detiene el mismo binario magpie-rust, configura como magpie-rust init, permite copiar comandos y ajustar límites e intervalos de detección. Cada segundo, el panel consulta GET /api/status para mostrar cuotas, conectividad, latencia p50/p99 y solicitudes recientes. Las bloqueadas aparecen en rojo con el motivo. Sigue el tema del sistema y ofrece ocho idiomas en la barra superior.",
@@ -1407,7 +1458,7 @@ const translations = {
     "exMockTag": "PASARELA REAL · SERVIDORES SIMULADOS",
     "exMockTitle": "El 429 prueba respaldo. El 503 no reenvía un POST de pago por defecto.",
     "exRevDesc": "Cierra Claude Code primero. Previsualiza con `--dry-run --no-logins` y revisa avisos. Sin `--no-logins`, `import-magpie` también puede copiar inicios de sesión compatibles desde `logins.json`.",
-    "exRevRevert": "**Alcance reversible:** `magpie-rust disconnect claude && magpie-rust down` restaura la copia del cliente (`.magpie-rust.bak`) o elimina un archivo recién creado; integra antes tus cambios manuales posteriores. El registro importado (`~/.config/magpie-rust/magpie.json`) se conserva hasta que lo borres.",
+    "exRevRevert": "**Alcance reversible:** `magpie-rust disconnect claude && magpie-rust down` solo restaura la configuración del cliente (`.magpie-rust.bak` o elimina un archivo recién creado; integra antes tus ediciones manuales) y conserva intacto tu `~/.config/magpie-rust/magpie.json` existente; elimina solo las entradas añadidas en esta prueba si ya no las necesitas.",
     "exRevTag": "PROBAR UN CLIENTE · ALCANCE REVERSIBLE",
     "exRevTitle": "Previsualiza, conecta un cliente y verifica qué revierte disconnect.",
     "exSimBoundary": "La consola del navegador superior y el GIF de escritorio inferior son simulaciones con datos ficticios y no realizan llamadas reales.",
@@ -1463,16 +1514,25 @@ const translations = {
     "navExample": "429 y 503",
     "noPcBody": "Prueba ahora la demo segura de Pausa y Reanudación abajo, o copia el enlace de descarga para abrirlo en macOS, Windows o Linux.",
     "noPcTitle": "¿Aún no tienes Magpie-Rust en un ordenador?",
+    "oauthMockCaption": "Estados OAuth redactados de ejemplo · solo datos ficticios",
     "offline": "Demostración sin conexión",
     "osDetected": "Recomendado para tu sistema",
+    "osDetectedUnknown": "Todas las plataformas",
+    "osDownloadAndroid": "Descargar APK de Android (v0.12.7)",
+    "osDownloadIos": "Emparejar por LAN HTTPS (PWA)",
     "osDownloadLinux": "Descargar para Linux x64 (.AppImage)",
     "osDownloadMac": "Descargar para macOS arm64 (.dmg)",
+    "osDownloadUnknown": "Elegir plataforma (v0.12.7)",
     "osDownloadWin": "Descargar para Windows x64 (.msi)",
+    "osMetaAndroid": "APK complementario firmado para LAN en Android (requiere una pasarela de escritorio en macOS, Windows o Linux). Verifica .sha256 antes de instalar.",
+    "osMetaIos": "iOS usa la PWA complementaria por LAN HTTPS (sin app en App Store; requiere una pasarela ejecutándose en macOS, Windows o Linux).",
     "osMetaLinux": "v0.12.7 AppImage (.deb y CLI .tar.gz en Releases) · Verifica SHA256SUMS.txt.",
     "osMetaMac": "v0.12.7 DMG firmado ad-hoc · Usa install.sh --desktop o en macOS 15+ Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos.",
+    "osMetaUnknown": "Elige macOS, Windows, Linux o Android abajo y verifica SHA256SUMS.txt antes de instalar.",
     "osMetaWin": "v0.12.7 instalador sin firmar (.exe y CLI .zip en Releases) · Verifica con Get-FileHash.",
     "pageTitle": "Magpie-Rust · Pasarela local independiente en Rust para CLI de código",
     "phoneBadge": "PWA · HTTPS en LAN",
+    "phoneMockCaption": "Interfaz móvil de ejemplo · mock.local",
     "phoneStep1Body": "Ejecuta companion.py en el mismo equipo por HTTPS (:9443) con un certificado en el que confíe este teléfono y la IP privada en su SAN.",
     "phoneStep1Title": "HTTPS de confianza en LAN",
     "phoneStep2Body": "Escanea el QR del terminal en 120 segundos (o pega el enlace HTTPS una vez). No incluye claves de API; crea una sesión HttpOnly de 24 h.",
@@ -1652,7 +1712,8 @@ const translations = {
     "custom": "Eigener Codex-Anbieter",
     "default": "Standardwert",
     "demoBadge": "IM BROWSER SIMULIERT · NUR TESTDATEN · KEINE LOKALE VERBINDUNG",
-    "demoTag": "DEMO",
+    "demoTag": "SIMULIERT",
+    "desktopMockCaption": "Desktop-Dashboard-Beispiel · lokale Testdaten",
     "desktopStartSub": "Lade Magpie-Rust Desktop v0.12.7 oder nutze Homebrew / CLI. Prüfe das Gateway lokal vor dem Verbinden.",
     "desktopStartTitle": "Für dein System laden und Betrieb prüfen",
     "desktopText": "Die Tauri-2-App startet und stoppt dieselbe magpie-rust-Binärdatei und schreibt die Konfiguration wie magpie-rust init. Du kannst Clientbefehle kopieren, Budgets und Zeitfenster ändern. Die Übersicht ruft jede Sekunde über GET /api/status Aufgabenbudgets, Erreichbarkeit, p50/p99-Latenz und letzte Anfragen ab. Blockierte Anfragen erscheinen rot mit Begründung. Das Design folgt dem System, die Kopfzeile bietet acht Sprachen.",
@@ -1670,7 +1731,7 @@ const translations = {
     "exMockTag": "ECHTES GATEWAY · LOKALE TESTSERVER",
     "exMockTitle": "429 nutzt Ersatz. 503 wiederholt kostenpflichtige POSTs standardmäßig nicht.",
     "exRevDesc": "Schließe Claude Code zuerst. Prüfe mit `--dry-run --no-logins` alle Warnungen. Ohne `--no-logins` kann `import-magpie` auch unterstützte Anmeldungen aus `logins.json` kopieren.",
-    "exRevRevert": "**Umkehrbarer Umfang:** `magpie-rust disconnect claude && magpie-rust down` stellt die gesicherte Client-Datei (`.magpie-rust.bak`) wieder her oder entfernt neu erzeugte Dateien; spätere manuelle Änderungen vorher abgleichen. Die importierte Registry (`~/.config/magpie-rust/magpie.json`) bleibt bestehen, bis du sie löschst.",
+    "exRevRevert": "**Umkehrbarer Umfang:** `magpie-rust disconnect claude && magpie-rust down` stellt nur die Client-Konfiguration wieder her (`.magpie-rust.bak` oder entfernt neu erzeugte Dateien; spätere manuelle Änderungen vorher abgleichen) und behält deine bestehende `~/.config/magpie-rust/magpie.json` unverändert; entferne bei Bedarf nur die neu hinzugefügten Einträge dieses Tests.",
     "exRevTag": "EINEN CLIENT TESTEN · UMKEHRBARER UMFANG",
     "exRevTitle": "Erst Vorschau prüfen, einen Client verbinden und Rückbauumfang kennen.",
     "exSimBoundary": "Die Browser-Konsole oben und das Desktop-GIF unten sind Simulationen mit Testdaten und senden keine echten Anfragen.",
@@ -1726,16 +1787,25 @@ const translations = {
     "navExample": "429 & 503",
     "noPcBody": "Teste unten direkt die sichere Pause-&-Fortsetzen-Demo oder kopiere den Desktop-Link für macOS, Windows oder Linux.",
     "noPcTitle": "Noch kein Rechner mit Magpie-Rust eingerichtet?",
+    "oauthMockCaption": "Redaktierte OAuth-Beispielzustände · nur Testdaten",
     "offline": "Offline-Demo",
     "osDetected": "Passend zu deinem System",
+    "osDetectedUnknown": "Alle Plattformen",
+    "osDownloadAndroid": "Android-Companion-APK laden (v0.12.7)",
+    "osDownloadIos": "Per LAN-HTTPS koppeln (PWA)",
     "osDownloadLinux": "Für Linux x64 laden (.AppImage)",
     "osDownloadMac": "Für macOS arm64 laden (.dmg)",
+    "osDownloadUnknown": "Plattform wählen (v0.12.7)",
     "osDownloadWin": "Für Windows x64 laden (.msi)",
+    "osMetaAndroid": "Signierte Android-LAN-Companion-APK (erfordert ein laufendes Desktop-/CLI-Gateway auf macOS, Windows oder Linux). Vor dem Sideload .sha256 prüfen.",
+    "osMetaIos": "iOS nutzt die LAN-HTTPS-Companion-PWA (keine App-Store-App; erfordert ein laufendes Gateway auf macOS, Windows oder Linux).",
     "osMetaLinux": "v0.12.7 AppImage (.deb & CLI .tar.gz in Releases) · SHA256SUMS.txt prüfen.",
     "osMetaMac": "v0.12.7 ad-hoc signiertes DMG · Nutze install.sh --desktop oder macOS 15+ Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen.",
+    "osMetaUnknown": "Wähle unten macOS, Windows, Linux oder Android und prüfe SHA256SUMS.txt vor der Installation.",
     "osMetaWin": "v0.12.7 unsignierter Installer (.exe & CLI .zip in Releases) · Mit Get-FileHash prüfen.",
     "pageTitle": "Magpie-Rust · Unabhängiges lokales Rust-Gateway für Coding-CLIs",
     "phoneBadge": "PWA · LAN-HTTPS",
+    "phoneMockCaption": "Companion-Beispielansicht · mock.local",
     "phoneStep1Body": "Starte companion.py auf demselben Rechner über HTTPS (:9443) mit einem vom Handy vertrauten Zertifikat samt privater LAN-IP im SAN.",
     "phoneStep1Title": "Vertrauenswürdiges HTTPS im LAN",
     "phoneStep2Body": "Scanne den Terminal-QR innerhalb von 120 Sekunden (oder füge den HTTPS-Link einmal ein). Enthält keinen API-Schlüssel; erstellt eine 24h-HttpOnly-Sitzung.",
@@ -1915,7 +1985,8 @@ const translations = {
     "custom": "Fournisseur Codex personnalisé",
     "default": "Valeur par défaut",
     "demoBadge": "SIMULÉ DANS LE NAVIGATEUR · DONNÉES FICTIVES · AUCUNE CONNEXION LOCALE",
-    "demoTag": "DÉMO",
+    "demoTag": "SIMULÉ",
+    "desktopMockCaption": "Exemple de tableau de bord · données simulées locales",
     "desktopStartSub": "Téléchargez Magpie-Rust Desktop v0.12.7 ou utilisez Homebrew / CLI, puis vérifiez localement.",
     "desktopStartTitle": "Installez pour votre système puis vérifiez l’exécution",
     "desktopText": "L’application Tauri 2 démarre et arrête le même binaire magpie-rust et écrit la configuration comme magpie-rust init. Copiez les commandes de connexion et ajustez les quotas et la fenêtre de détection. Chaque seconde, le tableau de bord interroge GET /api/status pour afficher les quotas, la connectivité, la latence p50/p99 et les dernières requêtes. Les refus apparaissent en rouge avec leur motif. Le thème suit le système et le bandeau propose huit langues.",
@@ -1933,7 +2004,7 @@ const translations = {
     "exMockTag": "PASSERELLE RÉELLE · SERVEURS SIMULÉS LOCAUX",
     "exMockTitle": "429 tente un secours. 503 ne renvoie pas un POST payant par défaut.",
     "exRevDesc": "Fermez d’abord Claude Code. Prévisualisez avec `--dry-run --no-logins` et lisez les avertissements. Sans `--no-logins`, `import-magpie` peut aussi copier les identifiants pris en charge depuis `logins.json`.",
-    "exRevRevert": "**Portée réversible :** `magpie-rust disconnect claude && magpie-rust down` restaure la configuration sauvegardée du client (`.magpie-rust.bak`) ou supprime un fichier nouvellement créé ; intégrez d’abord vos modifications manuelles ultérieures. Le registre importé (`~/.config/magpie-rust/magpie.json`) reste en place jusqu’à suppression manuelle.",
+    "exRevRevert": "**Portée réversible :** `magpie-rust disconnect claude && magpie-rust down` rétablit uniquement la configuration du client (`.magpie-rust.bak` ou supprime un fichier neuf ; intégrez d’abord vos éditions manuelles) et conserve votre `~/.config/magpie-rust/magpie.json` existant ; retirez uniquement, au besoin, les entrées ajoutées lors de cet essai.",
     "exRevTag": "ESSAYER UN CLIENT · PORTÉE RÉVERSIBLE",
     "exRevTitle": "Prévisualisez, liez un client et sachez ce que disconnect rétablit.",
     "exSimBoundary": "La console navigateur ci-dessus et le GIF ci-dessous sont simulés avec des données fictives et n’effectuent aucun appel réel.",
@@ -1989,16 +2060,25 @@ const translations = {
     "navExample": "429 et 503",
     "noPcBody": "Essayez dès maintenant la démo sécurisée Pause et Reprise ci-dessous, ou copiez le lien de téléchargement pour macOS, Windows ou Linux.",
     "noPcTitle": "Pas encore d’ordinateur avec Magpie-Rust ?",
+    "oauthMockCaption": "États OAuth masqués d’exemple · données fictives uniquement",
     "offline": "Démo hors ligne",
     "osDetected": "Recommandé pour votre système",
+    "osDetectedUnknown": "Toutes les plateformes",
+    "osDownloadAndroid": "Télécharger l’APK Android (v0.12.7)",
+    "osDownloadIos": "Associer en LAN HTTPS (PWA)",
     "osDownloadLinux": "Télécharger pour Linux x64 (.AppImage)",
     "osDownloadMac": "Télécharger pour macOS arm64 (.dmg)",
+    "osDownloadUnknown": "Choisir votre plateforme (v0.12.7)",
     "osDownloadWin": "Télécharger pour Windows x64 (.msi)",
+    "osMetaAndroid": "APK compagnon LAN signé pour Android (nécessite une passerelle active sur macOS, Windows ou Linux). Vérifiez .sha256 avant l’installation.",
+    "osMetaIos": "iOS utilise la PWA compagnon LAN HTTPS (aucune app App Store ; nécessite une passerelle active sur macOS, Windows ou Linux).",
     "osMetaLinux": "v0.12.7 AppImage (.deb et CLI .tar.gz dans Releases) · Vérifiez SHA256SUMS.txt.",
     "osMetaMac": "v0.12.7 DMG signé ad-hoc · Utilisez install.sh --desktop ou macOS 15+ Réglages Système → Confidentialité et sécurité → Ouvrir quand même.",
+    "osMetaUnknown": "Sélectionnez macOS, Windows, Linux ou Android ci-dessous et vérifiez SHA256SUMS.txt avant l’installation.",
     "osMetaWin": "v0.12.7 installeur non signé (.exe et CLI .zip dans Releases) · Vérifiez avec Get-FileHash.",
     "pageTitle": "Magpie-Rust · Passerelle locale Rust indépendante pour CLI de code",
     "phoneBadge": "PWA · HTTPS LAN",
+    "phoneMockCaption": "Exemple d’interface mobile · mock.local",
     "phoneStep1Body": "Lancez companion.py sur le même ordinateur en HTTPS (:9443) avec un certificat approuvé par ce téléphone et votre IP privée dans le SAN.",
     "phoneStep1Title": "HTTPS de confiance en LAN",
     "phoneStep2Body": "Scannez le QR du terminal sous 120 s (ou collez le lien HTTPS une fois). Aucune clé API n’y figure ; une session HttpOnly de 24 h est créée.",
@@ -2131,40 +2211,73 @@ const OS_ASSETS = {
   mac: {
     url: "https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg",
     labelKey: "osDownloadMac",
-    metaKey: "osMetaMac"
+    metaKey: "osMetaMac",
+    badgeLabel: "macOS"
   },
   win: {
     url: "https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi",
     labelKey: "osDownloadWin",
-    metaKey: "osMetaWin"
+    metaKey: "osMetaWin",
+    badgeLabel: "Windows"
   },
   linux: {
     url: "https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage",
     labelKey: "osDownloadLinux",
-    metaKey: "osMetaLinux"
+    metaKey: "osMetaLinux",
+    badgeLabel: "Linux"
+  },
+  android: {
+    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk",
+    labelKey: "osDownloadAndroid",
+    metaKey: "osMetaAndroid",
+    badgeLabel: "Android"
+  },
+  ios: {
+    url: "#start",
+    labelKey: "osDownloadIos",
+    metaKey: "osMetaIos",
+    badgeLabel: "iOS"
+  },
+  unknown: {
+    url: "#download",
+    labelKey: "osDownloadUnknown",
+    metaKey: "osMetaUnknown",
+    badgeLabel: null
   }
 };
+const DESKTOP_OS_SET = new Set(["mac", "win", "linux"]);
 
 const picker = document.getElementById("language");
 const url = new URL(location.href);
 const storageKey = "magpie-rust.locale";
 
 let currentLang = "en";
-let selectedOs = detectOs();
+const detectedOs = detectOs();
+let selectedOs = detectedOs;
+let selectedDesktopOs = DESKTOP_OS_SET.has(detectedOs) ? detectedOs : null;
 let selectedTrouble = "expired";
 
-function detectOs() {
-  const ua = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "").toLowerCase();
-  if (ua.includes("win")) return "win";
-  if (ua.includes("linux") && !ua.includes("android")) return "linux";
-  return "mac";
+function detectOs(nav = navigator) {
+  const ua = String((nav && nav.userAgent) || "");
+  const uaDataPlatform = String((nav && nav.userAgentData && nav.userAgentData.platform) || "");
+  const platform = String((nav && nav.platform) || "");
+  const maxTouch = Number((nav && nav.maxTouchPoints) || 0);
+  const combined = (uaDataPlatform + " " + platform + " " + ua).toLowerCase();
+  if (/android/i.test(combined)) return "android";
+  if (/iphone|ipad|ipod/i.test(combined)) return "ios";
+  // iPadOS desktop-class Safari reports Macintosh / MacIntel with touch points > 1
+  if (/macintosh|macintel/i.test(platform + " " + ua) && maxTouch > 1) return "ios";
+  if (/\bwin(?:dows|32|64|nt)?\b/i.test(uaDataPlatform || platform) || /windows/i.test(ua)) return "win";
+  if (/\bmac(?:os|intel|intosh|ppc)?\b/i.test(uaDataPlatform || platform) || /mac os x|macintosh/i.test(ua)) return "mac";
+  if (/\blinux\b/i.test(uaDataPlatform || platform || ua) && !/\bcros\b/i.test(ua)) return "linux";
+  return "unknown";
 }
 
 function detectInitialMode() {
   const param = url.searchParams.get("mode");
   if (param === "phone" || param === "desktop") return param;
-  const mobileUa = /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent || "");
-  return (window.innerWidth <= 768 || mobileUa) ? "phone" : "desktop";
+  if (detectedOs === "android" || detectedOs === "ios") return "phone";
+  return window.innerWidth <= 768 ? "phone" : "desktop";
 }
 
 function setDeviceMode(mode) {
@@ -2182,16 +2295,35 @@ function setDeviceMode(mode) {
 
 function renderOsSelection() {
   const strings = translations[currentLang];
-  const asset = OS_ASSETS[selectedOs] || OS_ASSETS.mac;
+  const heroAsset = OS_ASSETS[selectedOs] || OS_ASSETS.unknown;
   for (const dlBtn of document.querySelectorAll("[data-dl-primary]")) {
-    dlBtn.href = asset.url;
-    dlBtn.textContent = strings[asset.labelKey];
+    dlBtn.href = heroAsset.url;
+    dlBtn.textContent = strings[heroAsset.labelKey];
   }
-  for (const meta of document.querySelectorAll("[data-dl-meta]")) meta.textContent = strings[asset.metaKey];
+  for (const meta of document.querySelectorAll("[data-dl-meta]")) {
+    meta.textContent = strings[heroAsset.metaKey];
+  }
+  const heroInstallBar = document.getElementById("hero-install-bar");
+  if (heroInstallBar) {
+    heroInstallBar.hidden = (selectedOs === "android" || selectedOs === "ios");
+  }
+  const desktopAsset = selectedDesktopOs ? OS_ASSETS[selectedDesktopOs] : OS_ASSETS.unknown;
+  for (const dlBtn of document.querySelectorAll("[data-desktop-dl-primary]")) {
+    dlBtn.href = desktopAsset.url;
+    dlBtn.textContent = strings[desktopAsset.labelKey];
+  }
+  for (const meta of document.querySelectorAll("[data-desktop-dl-meta]")) {
+    meta.textContent = strings[desktopAsset.metaKey];
+  }
   const badge = document.getElementById("os-detected-badge");
-  if (badge) badge.textContent = strings.osDetected + " · v0.12.7";
+  if (badge) {
+    const activeBadgeOs = selectedDesktopOs || detectedOs;
+    const badgeInfo = OS_ASSETS[activeBadgeOs] || OS_ASSETS.unknown;
+    const label = badgeInfo.badgeLabel ? `${strings.osDetected}: ${badgeInfo.badgeLabel}` : strings.osDetectedUnknown;
+    badge.textContent = `${label} · v0.12.7`;
+  }
   for (const btn of document.querySelectorAll("[data-os]")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.os === selectedOs));
+    btn.setAttribute("aria-pressed", String(btn.dataset.os === selectedDesktopOs));
   }
   for (const card of document.querySelectorAll("[data-dl]")) {
     card.setAttribute("aria-current", String(card.dataset.dl === selectedOs));
@@ -2336,13 +2468,21 @@ for (const btn of modeButtons) {
   });
 }
 
-// OS selector pills
+// OS selector pills (manual desktop choice never gets snapped back)
 for (const btn of document.querySelectorAll("[data-os]")) {
   btn.addEventListener("click", () => {
+    selectedDesktopOs = btn.dataset.os;
     selectedOs = btn.dataset.os;
     renderOsSelection();
   });
 }
+
+// Hero primary CTA: when iOS points to #start, ensure Phone · Pair tab is active
+document.getElementById("hero-dl-primary")?.addEventListener("click", () => {
+  if (selectedOs === "ios") {
+    setDeviceMode("phone");
+  }
+});
 
 // Troubleshooting pills
 for (const btn of document.querySelectorAll("[data-trouble]")) {
@@ -2439,19 +2579,20 @@ function failover() {
   renderConsole();
 }
 async function runNoReplay503() {
+  const runId = cancelActiveSim();
   consoleState.paused = false;
-  stopAutoLoop();
   consoleState.live = 0;
   consoleState.limited = {};
   consoleState.status503 = true;
+  consoleState.log = [];
   consoleState.routes.claude = "group/sub-hybrid";
   consoleState.hot = "claude";
   setCmd("magpie-rust status  # 503 POST not replayed");
   renderConsole();
-  await animatePacketAlong("w-in", "#475569", 340);
-  if (consoleState.paused) return;
-  await animatePacketAlong("w-p0", "#B91C1C", 400);
-  if (consoleState.paused) return;
+  const ok1 = await animatePacketAlong("w-in", "#475569", 340);
+  if (!ok1 || runId !== simRunId || consoleState.paused) return;
+  const ok2 = await animatePacketAlong("w-p0", "#B91C1C", 400);
+  if (!ok2 || runId !== simRunId || consoleState.paused) return;
   consolePush("gate", "SKIP", "x-magpie-failover-skipped", "cLog503Skip");
   consolePush("block", "503", "POST /v1/messages", "cLog503Client");
   renderConsole();
@@ -2510,11 +2651,30 @@ function renderFlowSvg() {
 }
 
 let activeAnimId = 0;
+let simRunId = 0;
+let autoLoopTimer = null;
+let autoLoopKickoffTimer = null;
+
+function stopAutoLoop() {
+  if (autoLoopKickoffTimer) { clearTimeout(autoLoopKickoffTimer); autoLoopKickoffTimer = null; }
+  if (autoLoopTimer) { clearInterval(autoLoopTimer); autoLoopTimer = null; }
+}
+
+function cancelActiveSim(keepAutoLoop = false) {
+  simRunId += 1;
+  activeAnimId += 1;
+  if (!keepAutoLoop) stopAutoLoop();
+  const pkt = document.getElementById("flow-pkt");
+  if (pkt) pkt.setAttribute("opacity", "0");
+  return simRunId;
+}
+
 function animatePacketAlong(pathId, color, durationMs) {
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const pkt = document.getElementById("flow-pkt");
   const path = document.getElementById(pathId);
-  if (!pkt || !path || reduced || consoleState.paused) return Promise.resolve();
+  if (!pkt || !path || consoleState.paused) return Promise.resolve(false);
+  if (reduced) return Promise.resolve(true);
   const token = ++activeAnimId;
   const len = path.getTotalLength();
   pkt.setAttribute("fill", color);
@@ -2524,7 +2684,7 @@ function animatePacketAlong(pathId, color, durationMs) {
     function step(now) {
       if (token !== activeAnimId || consoleState.paused) {
         pkt.setAttribute("opacity", "0");
-        return resolve();
+        return resolve(false);
       }
       const p = Math.min(1, (now - start) / durationMs);
       const ease = p < .5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
@@ -2532,7 +2692,7 @@ function animatePacketAlong(pathId, color, durationMs) {
       pkt.setAttribute("cx", pt.x.toFixed(1));
       pkt.setAttribute("cy", pt.y.toFixed(1));
       if (p < 1) requestAnimationFrame(step);
-      else { pkt.setAttribute("opacity", "0"); resolve(); }
+      else { pkt.setAttribute("opacity", "0"); resolve(true); }
     }
     requestAnimationFrame(step);
   });
@@ -2540,31 +2700,31 @@ function animatePacketAlong(pathId, color, durationMs) {
 
 async function runFailoverSequence(isAuto) {
   if (consoleState.paused) return;
+  const runId = cancelActiveSim(isAuto);
   consoleState.status503 = false;
+  consoleState.log = [];
   if (consoleState.live >= POOL.length - 1) {
     consoleState.live = 0;
     consoleState.limited = {};
-    renderConsole();
   }
+  renderConsole();
   const failIdx = consoleState.live;
   const nextIdx = Math.min(failIdx + 1, POOL.length - 1);
-  await animatePacketAlong("w-in", "#475569", 380);
-  if (consoleState.paused) return;
-  await animatePacketAlong("w-p" + failIdx, "#B91C1C", 420);
-  if (consoleState.paused) return;
+  const ok1 = await animatePacketAlong("w-in", "#475569", 380);
+  if (!ok1 || runId !== simRunId || consoleState.paused) return;
+  const ok2 = await animatePacketAlong("w-p" + failIdx, "#B91C1C", 420);
+  if (!ok2 || runId !== simRunId || consoleState.paused) return;
   failover();
   await animatePacketAlong("w-p" + nextIdx, "#0F6B4A", 500);
-  if (!isAuto) stopAutoLoop();
 }
 
-let autoLoopTimer = null;
-function stopAutoLoop() {
-  if (autoLoopTimer) { clearInterval(autoLoopTimer); autoLoopTimer = null; }
-}
 function startAutoLoop() {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   stopAutoLoop();
-  setTimeout(() => { if (!consoleState.paused && autoLoopTimer) runFailoverSequence(true); }, 950);
+  autoLoopKickoffTimer = setTimeout(() => {
+    autoLoopKickoffTimer = null;
+    if (!consoleState.paused && autoLoopTimer) runFailoverSequence(true);
+  }, 950);
   autoLoopTimer = setInterval(() => {
     if (document.hidden || consoleState.paused) return;
     if (consoleState.live >= 1) {
@@ -2656,7 +2816,6 @@ function renderConsole() {
 
 document.getElementById("c-sim429")?.addEventListener("click", () => {
   consoleState.paused = false;
-  stopAutoLoop();
   runFailoverSequence(false);
 });
 document.getElementById("c-sim503")?.addEventListener("click", () => {
@@ -2665,7 +2824,7 @@ document.getElementById("c-sim503")?.addEventListener("click", () => {
 document.getElementById("c-agents")?.addEventListener("click", (event) => {
   const btn = event.target.closest("[data-agent]");
   if (!btn) return;
-  stopAutoLoop();
+  cancelActiveSim();
   consoleState.status503 = false;
   const id = btn.dataset.agent;
   const next = CHOICES[(CHOICES.indexOf(consoleState.routes[id]) + 1) % CHOICES.length];
@@ -2677,7 +2836,7 @@ document.getElementById("c-agents")?.addEventListener("click", (event) => {
 });
 for (const btn of document.querySelectorAll("[data-profile]")) {
   btn.addEventListener("click", () => {
-    stopAutoLoop();
+    cancelActiveSim();
     consoleState.status503 = false;
     consoleState.profile = btn.dataset.profile;
     consoleState.routes = { ...PROFILES[consoleState.profile] };
@@ -2687,24 +2846,30 @@ for (const btn of document.querySelectorAll("[data-profile]")) {
   });
 }
 document.getElementById("c-send")?.addEventListener("click", () => {
-  stopAutoLoop();
+  const runId = cancelActiveSim();
   consoleRequest(false);
   if (!consoleState.paused) {
-    animatePacketAlong("w-in", "#475569", 300).then(() => animatePacketAlong("w-p" + consoleState.live, "#0F6B4A", 380));
+    animatePacketAlong("w-in", "#475569", 300).then((ok) => {
+      if (ok && runId === simRunId && !consoleState.paused) {
+        animatePacketAlong("w-p" + consoleState.live, "#0F6B4A", 380);
+      }
+    });
   }
 });
 document.getElementById("c-loop")?.addEventListener("click", () => {
-  stopAutoLoop();
+  cancelActiveSim();
+  consoleState.log = [];
   consoleRequest(false, "claude");
   if (!consoleState.paused) for (let i = 0; i < 3; i++) consoleRequest(true);
 });
 document.getElementById("c-pause")?.addEventListener("click", () => {
+  cancelActiveSim();
   consoleState.paused = !consoleState.paused;
-  if (consoleState.paused) stopAutoLoop();
   consolePush("gate", "GATE", consoleState.paused ? "paused 1" : "active 0", consoleState.paused ? "cLogPauseOn" : "cLogResume");
   renderConsole();
 });
 document.getElementById("c-reset")?.addEventListener("click", () => {
+  cancelActiveSim();
   consoleInit();
   consolePush("gate", "INIT", "127.0.0.1:8787", "cLogReset");
   for (const b of document.querySelectorAll("[data-scene]")) b.setAttribute("aria-pressed", "false");
@@ -2713,7 +2878,7 @@ document.getElementById("c-reset")?.addEventListener("click", () => {
 });
 for (const btn of document.querySelectorAll("[data-scene]")) {
   btn.addEventListener("click", () => {
-    stopAutoLoop();
+    const runId = cancelActiveSim();
     const scene = btn.dataset.scene;
     consoleState.paused = false;
     if (scene === "failover") {
@@ -2722,15 +2887,22 @@ for (const btn of document.querySelectorAll("[data-scene]")) {
       runNoReplay503();
     } else if (scene === "bridge") {
       consoleState.status503 = false;
+      consoleState.log = [];
       consoleState.routes.codex = "anthropic/claude-opus-5-5";
       setCmd("magpie-rust codex anthropic/claude-opus-5-5");
       consoleRequest(false, "codex");
-      animatePacketAlong("w-in", "#475569", 300).then(() => animatePacketAlong("w-p0", "#0F6B4A", 380));
+      animatePacketAlong("w-in", "#475569", 300).then((ok) => {
+        if (ok && runId === simRunId && !consoleState.paused) {
+          animatePacketAlong("w-p0", "#0F6B4A", 380);
+        }
+      });
     } else if (scene === "loop") {
+      consoleState.log = [];
       setCmd("magpie-rust status");
       consoleRequest(false, "claude");
       for (let i = 0; i < 3; i++) consoleRequest(true);
     } else {
+      consoleState.log = [];
       consoleState.paused = true;
       setCmd("magpie-rust status  # gate: paused");
       consolePush("gate", "GATE", "paused 1", "cLogPauseOn");

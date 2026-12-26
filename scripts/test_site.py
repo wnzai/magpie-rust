@@ -269,6 +269,77 @@ class SiteRegressionTests(unittest.TestCase):
         self.assertNotIn("sheenPass", self.html)
         self.assertNotIn("bandSweep", self.html)
 
+    def test_detect_os_handles_mobile_ipados_desktop_and_unknown(self) -> None:
+        m = re.search(r"function detectOs\([^\)]*\)\s*\{[\s\S]*?\n\}", self.js)
+        self.assertIsNotNone(m, "detectOs function not found in site/languages.js")
+        fn_src = m.group(0)
+        node_script = (
+            fn_src
+            + """
+const cases = [
+  [{ userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/128.0.0.0 Mobile Safari/537.36", platform: "Linux armv8l", maxTouchPoints: 5 }, "android"],
+  [{ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", platform: "iPhone", maxTouchPoints: 5 }, "ios"],
+  [{ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15", platform: "MacIntel", maxTouchPoints: 5 }, "ios"],
+  [{ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36", platform: "MacIntel", maxTouchPoints: 0 }, "mac"],
+  [{ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36", platform: "Win32", maxTouchPoints: 0 }, "win"],
+  [{ userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36", platform: "Linux x86_64", maxTouchPoints: 0 }, "linux"],
+  [{ userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/128.0.0.0 Safari/537.36", platform: "Linux x86_64", maxTouchPoints: 0 }, "unknown"],
+  [{ userAgent: "CustomBot/1.0", platform: "", maxTouchPoints: 0 }, "unknown"],
+];
+for (const [nav, expected] of cases) {
+  const actual = detectOs(nav);
+  if (actual !== expected) {
+    console.error("Mismatch:", nav, "expected", expected, "got", actual);
+    process.exit(1);
+  }
+}
+"""
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_mobile_safe_padding_and_install_bar_wrapping(self) -> None:
+        self.assertNotRegex(self.html, r"\.top-inner\s*\{[^}]*\bpadding:\s*[^;]*\s0\s*;")
+        self.assertIn(".top-inner { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.25rem; padding-block: .58rem; }", self.html)
+        install_code_match = re.search(r"\.install-bar code\s*\{([^}]*)\}", self.html)
+        self.assertIsNotNone(install_code_match)
+        install_code_css = install_code_match.group(1)
+        self.assertIn("pre-wrap", install_code_css)
+        self.assertNotIn("nowrap", install_code_css)
+        self.assertNotIn("scrollbar-width: none", install_code_css)
+
+    def test_ex_rev_revert_does_not_tell_users_to_delete_whole_magpie_json(self) -> None:
+        misleading = [
+            "until you delete it",
+            "需手动删除",
+            "手動刪除",
+            "手動で削除",
+            "직접 삭제",
+            "hasta que lo borres",
+            "bis du sie löschst",
+            "suppression manuelle",
+        ]
+        for lang in LANGS:
+            val = self.translations[lang]["exRevRevert"]
+            self.assertIn("magpie.json", val)
+            for phrase in misleading:
+                self.assertNotIn(phrase, val, f"{lang}.exRevRevert still suggests deleting whole magpie.json: {val}")
+
+    def test_simulation_epoch_guard_and_mock_captions(self) -> None:
+        for needle in (
+            "let simRunId = 0;",
+            "function cancelActiveSim(",
+            "runId !== simRunId",
+            "consoleState.log = [];",
+            "autoLoopKickoffTimer",
+        ):
+            self.assertIn(needle, self.js)
+        for key in ("demoTag", "oauthMockCaption", "desktopMockCaption", "phoneMockCaption", "osDownloadAndroid", "osMetaAndroid", "osDownloadIos", "osMetaIos", "osDownloadUnknown", "osMetaUnknown"):
+            for lang in LANGS:
+                self.assertTrue(self.translations[lang][key].strip(), f"missing {lang}.{key}")
+        self.assertEqual(self.translations["en"]["demoTag"], "SIMULATED")
+        self.assertNotEqual(self.translations["zh-CN"]["demoTag"], "演示")
+
 
 if __name__ == "__main__":
     unittest.main()
