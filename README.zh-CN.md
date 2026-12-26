@@ -17,19 +17,19 @@
 
 主服务返回 HTTP 429 时，路由组可尝试备用服务。默认情况下，收到 503 的 POST 请求不会重发给另一家服务。
 
-**[🌐 官网](https://wnzai.github.io/magpie-rust/?lang=zh-CN)** · **[🕹️ 在线模拟演示](https://wnzai.github.io/magpie-rust/?lang=zh-CN#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)** · **[⭐ 点个 Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 官网](https://wnzai.github.io/magpie-rust/?lang=zh-CN)** · **[🕹️ 在线模拟演示](https://wnzai.github.io/magpie-rust/?lang=zh-CN#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk)** · **[⭐ 点个 Star](https://github.com/wnzai/magpie-rust)**
 
-[发布说明](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · [开放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [开放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [参与贡献](CONTRIBUTING.md)
+[发布说明](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0) · [开放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [开放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [参与贡献](CONTRIBUTING.md)
 
 </div>
 
-### 本次更新 · v0.12.7
+### 本次更新 · v0.13.0
+
+在桌面端或用 `provider update` 单独编辑一个供应商。用 `guard on rules.json` 启用原生 `block-patterns` 规则并重启网关。JavaScript 钩子仍需原版 Magpie。插件登录和执行依赖持续运行的原版 Magpie。仅可通过本机回环桥接选定模型的 Chat Completions 和 SSE。
+
+**[v0.12.7](docs/releases/v0.12.7.md)**
 
 升级后，如果旧版网关仍在运行，status、doctor 和 up 会提示版本不匹配。用 `magpie-rust down && magpie-rust up` 重启。Homebrew 7 安装前先执行 `brew trust wnzai/tap`。
-
-**[v0.12.6](docs/releases/v0.12.6.md)**
-
-使用 `up --listen` 后，status 和 doctor 会显示实际监听地址并提示客户端端口不匹配。启动失败时显示具体错误，布尔环境变量支持 1/0 和 yes/no，三个 POST 接口会在本地以 400 拒绝空请求体或非法 JSON 对象。
 
 ### 试发一次请求 · 真实网关，模拟上游
 
@@ -43,16 +43,16 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 
 下表对照已发布版本。依赖原版插件运行环境、MCP 路由或意图路由时，请保留 Magpie。
 
-Magpie-Rust v0.12.7 · yetone/magpie v0.1.7769 · [对照来源](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [测试依据](docs/migration.md)
+Magpie-Rust v0.13.0 · yetone/magpie v0.1.7769 · [对照来源](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [测试依据](docs/migration.md)
 
 | 功能 | 支持程度 | 迁移建议 |
 | --- | --- | --- |
-| API Key 与模型 | 对齐 | 可导入支持的 Anthropic Messages、OpenAI Chat 和 Responses 提供商、密钥池、模型列表和 `quotaGroups`。检查跳过的条目。 |
+| API Key 与模型 | 对齐 | 可导入支持的 Anthropic Messages、OpenAI Chat 和 Responses 提供商、密钥池、模型列表和 `quotaGroups`。检查跳过的条目。在桌面端或用 `provider update` 单独编辑一个供应商。 [↗](docs/provider-edit.md) |
 | 客户端配置 | 部分 | 可用上面四种 CLI 适配器。Pi 等其他集成继续使用 Magpie。 |
 | 分组路由 | 部分 | 手动重建单层组。`order` 对应 `failover`，`rotate` 对应 `round-robin`。核对 `usage` 和 `pace` 配置。缺少 `smart`、嵌套组和意图分类器。 |
 | OAuth 与订阅 | 部分 | 可导入 Codex、Claude 或 Gemini 凭据。核对模型和协议。Copilot 和插件登录继续使用 Magpie。 |
-| 提供商插件 | 缺失 | 没有运行 OpenCode 认证插件或 pi 包的 Bun 环境。改用支持的接口或保留 Magpie。 |
-| 网关中间件 | 缺失 | 没有 JavaScript 的 `onRequest`、`onEvent` 和 `onResponse` 钩子。迁移前核对自定义改写规则。 |
+| 提供商插件 | 部分 | 没有运行 OpenCode 认证插件或 pi 包的 Bun 环境。改用支持的接口或保留 Magpie。插件登录和执行依赖持续运行的原版 Magpie。仅可通过本机回环桥接选定模型的 Chat Completions 和 SSE。 [↗](docs/plugin-bridge.md) |
+| 网关中间件 | 部分 | 没有 JavaScript 的 `onRequest`、`onEvent` 和 `onResponse` 钩子。迁移前核对自定义改写规则。用 `guard on rules.json` 启用原生 `block-patterns` 规则并重启网关。JavaScript 钩子仍需原版 Magpie。 [↗](docs/block-patterns.md) |
 | 插件工具与扩展 | 缺失 | 不执行插件工具，不支持自定义客户端适配器、运行时扩展或插件页面。 |
 | 客户端插件 | 缺失 | 不提供 Library 的 Claude 插件或 Pi 包同步。客户端扩展需单独管理。 |
 | MCP 与资源库 | 缺失 | 没有 MCP Hub、服务器同步或共享技能。保留客户端 MCP 配置，跨协议转发前测试工具支持情况。 |
@@ -78,17 +78,20 @@ magpie-rust doctor
 
 ```sh
 magpie-rust disconnect claude
-magpie-rust down
 ```
+
+仅当网关由本次操作启动且没有其他客户端使用时，才运行 `magpie-rust down`。
 
 > 用 `magpie-rust auth import codex` 导入已登录的 CLI 凭据（也支持 `claude` 或 `gemini`）。导入的令牌保存在 `~/.config/magpie-rust/magpie.json`（Unix 权限 0600），可用 `magpie-rust auth status` 查看状态。示例 `magpie-rust codex codex-oauth/gpt-5.6-luna`，请按账号可用模型选择。已有自定义 Codex 提供商时用 `codex --profile magpie-rust` 启动。若已使用旧版内嵌配置，先执行 `magpie-rust disconnect codex` 再重新绑定。
 
 ### 一行命令安装
 
+Windows x64 可下载 CLI ZIP 或桌面端 MSI，安装前请核对校验值。
+
 ```sh
 brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# 或通过脚本安装（macOS arm64 / Linux x86_64）：
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh
+# 或通过脚本安装（macOS arm64 / x86_64 · Linux x86_64）：
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- v0.13.0
 
 # 添加账号（密钥只放在环境变量里）
 magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
@@ -104,23 +107,23 @@ magpie-rust save work && magpie-rust use work
 magpie-rust up && magpie-rust doctor && magpie-rust quota
 ```
 
-支持 macOS arm64 / Linux x86_64。脚本先校验 `.sha256`，再把 `magpie-rust` 安装到 `~/.local/bin`（若不在 `PATH` 中，执行 `export PATH="$HOME/.local/bin:$PATH"`）。Windows 请在 Releases 下载 `.zip`。
+支持 macOS arm64 / x86_64 · Linux x86_64。脚本先校验 `.sha256`，再把 `magpie-rust` 安装到 `~/.local/bin`（若不在 `PATH` 中，执行 `export PATH="$HOME/.local/bin:$PATH"`）。Windows 请在 Releases 下载 `.zip`。
 
 ### 🤖 或者，让 AI Agent 替你装
 
 > 从 github.com/wnzai/magpie-rust 安装 magpie-rust（用 `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` 或带 checksum 校验的安装脚本），用 `magpie-rust provider add` 添加我的 Provider，创建一个故障转移组，用 `magpie-rust claude group/<name>` 绑定我的 Agent，运行 `magpie-rust up` 和 `magpie-rust doctor`，最后在不产生付费请求的前提下展示 `magpie-rust quota`。
 
-### 下载（v0.12.7）
+### 下载（v0.13.0）
 
 | macOS | Windows | Linux | Android 熔断端 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-macos-arm64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/SHA256SUMS.txt) |
 
 > [!TIP]
 > **macOS 桌面安装** · 脚本核对 SHA-256 并保留已有配置。
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- --desktop v0.12.7
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- --desktop v0.13.0
 > ```
 > [首次使用与系统拦截说明](docs/first-run.md#中文) · macOS (ad hoc) / Windows (unsigned)
 
@@ -215,10 +218,9 @@ magpie-rust serve \
   --shared-idempotency
 ```
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.12.7 发布说明](docs/releases/v0.12.7.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.13.0 发布说明](docs/releases/v0.13.0.md)
 
 另外还返回账号池字段：`providers`（名称、协议、模型、优先级、`enabled`、`api_key_source`，不含密钥本身）、`groups`（策略与有序 `provider/model` 目标）、`profiles` 与 `active_profile`、`agent_routes`（Agent → `provider/model` 或 `group/name`）、`gate`（手机熔断状态）以及 `usage_ledger`（按 Provider / 路由组 / Agent 统计的请求数、429/503 次数、故障转移与 Token）。`/api/status` 作为别名保留。
-
 
 
 
@@ -245,7 +247,7 @@ Linux x86_64 和 macOS arm64 可直接通过 Homebrew 安装，或运行校验 `
 brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
 # 或：
 curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh             # 最新版本
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.12.7/scripts/install.sh | sh -s -- v0.12.7  # 指定版本
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.0/scripts/install.sh | sh -s -- v0.13.0  # 指定版本
 ```
 
 如果提示 `~/.local/bin` 不在 `PATH` 中，按提示执行那行 `export PATH=...`。
@@ -276,7 +278,7 @@ Magpie-Rust 桌面版（`app/`，Tauri 2）包装同一个 `magpie-rust` 二进�
 
 <sub>Magpie-Rust 桌面版 v0.12.3 真实界面（使用模拟状态数据渲染，并非真实付费调用）：可逆的客户端接线、故障转移记录、按任务预算与本地拦截的请求。</sub>
 
-[Magpie-Rust Desktop v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`) · [Android Companion APK (`v0.12.7`, `versionCode=41`，本地离线固定密钥签名)](https://github.com/wnzai/magpie-rust/releases/download/v0.12.7/magpie-rust-android-v0.12.7-vc41-release.apk)
+[Magpie-Rust Desktop v0.13.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`) · [Android Companion APK (`v0.13.0`, `versionCode=41`，本地离线固定密钥签名)](https://github.com/wnzai/magpie-rust/releases/download/v0.13.0/magpie-rust-android-v0.13.0-vc42-release.apk)
 
 macOS `.dmg` 已做完整 ad-hoc 签名（`codesign --verify --deep --strict` 通过，未做 Apple 公证），推荐用 `install.sh --desktop` 校验安装，若从浏览器下载 `.dmg`，在 macOS 15+ 需前往 **系统设置 → 隐私与安全性 → 仍要打开**；Windows 安装包未签名，SmartScreen 可能会提示；Android APK 校验指纹见 [`mobile/android/SIGNING.md`](mobile/android/SIGNING.md)。本地构建桌面版：
 
@@ -569,9 +571,9 @@ cargo test --offline --locked
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [发布说明（`v0.12.7`）](docs/releases/v0.12.7.md) | 升级后，如果旧版网关仍在运行，status、doctor 和 up 会提示版本不匹配。用 `magpie-rust down && magpie-rust up` 重启。Homebrew 7 安装前先执行 `brew trust wnzai/tap`。 |
+| [发布说明（`v0.13.0`）](docs/releases/v0.13.0.md) | 在桌面端或用 `provider update` 单独编辑一个供应商。用 `guard on rules.json` 启用原生 `block-patterns` 规则并重启网关。JavaScript 钩子仍需原版 Magpie。插件登录和执行依赖持续运行的原版 Magpie。仅可通过本机回环桥接选定模型的 Chat Completions 和 SSE。 |
 | [变更日志（CHANGELOG）](CHANGELOG.md) | 各版本完整变更记录 |
-| [迁移与核验指南](docs/migration.md) | 功能对照（`v0.12.7` vs `yetone/magpie v0.1.7769`）、本机 429/503 测试、回滚步骤与 CLI 体积复现 |
+| [迁移与核验指南](docs/migration.md) | 功能对照（`v0.13.0` vs `yetone/magpie v0.1.7769`）、本机 429/503 测试、回滚步骤与 CLI 体积复现 |
 | [架构说明](docs/architecture.md) | 请求链路、护栏机制、桥接边界与暂停门控设计 |
 | [部署指南](docs/deployment.md) | 预编译安装、Docker Compose、健康检查与隔离运行参数 |
 | [支持矩阵](docs/support-matrix.md) | 已验证平台、客户端版本与功能覆盖范围 |

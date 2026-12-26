@@ -1,9 +1,9 @@
 # Deployment
 
-## Install via Homebrew (macOS arm64 / Linux x86_64)
+## Install via Homebrew (macOS arm64 and x86_64 / Linux x86_64)
 
 ```sh
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
 magpie-rust --version
 ```
 
@@ -13,15 +13,15 @@ The formula lives in [`wnzai/homebrew-tap`](https://github.com/wnzai/homebrew-ta
 
 The `Release` workflow automatically updates `wnzai/homebrew-tap` when the `HOMEBREW_TAP_TOKEN` repository secret (a PAT with `contents: write` on `wnzai/homebrew-tap`) is configured. If that secret is not set, update `Formula/magpie-rust.rb` manually after publishing a release:
 
-1. Download `SHA256SUMS.txt` from the GitHub Release and copy the SHA-256 hashes for `magpie-rust-macos-arm64.tar.gz` and `magpie-rust-linux-x86_64.tar.gz`.
-2. In `wnzai/homebrew-tap`, update `version`, both `url` tags, and both `sha256` values in `Formula/magpie-rust.rb`.
+1. Download `SHA256SUMS.txt` from the GitHub Release and copy the SHA-256 hashes for `magpie-rust-macos-arm64.tar.gz`, `magpie-rust-macos-x86_64.tar.gz` and `magpie-rust-linux-x86_64.tar.gz`.
+2. In `wnzai/homebrew-tap`, update `version`, all three `url` tags and their `sha256` values in `Formula/magpie-rust.rb`.
 3. Commit and push to `main`, then verify with `brew update && brew upgrade wnzai/tap/magpie-rust && magpie-rust --version`.
 
 ## Install a GitHub Release
 
 Once a version is available under [GitHub Releases](https://github.com/wnzai/magpie-rust/releases),
 run `curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh`
-(or `sh scripts/install.sh` from a checkout) on Linux x86_64 or macOS arm64.
+(or `sh scripts/install.sh` from a checkout) on Linux x86_64 or macOS arm64 and x86_64.
 Pass a release tag to select a version, or let the script use the latest
 published version. It checks the downloaded archive against its matching
 `.sha256` file before installing to `~/.local/bin/magpie-rust`. Set
@@ -54,6 +54,8 @@ The `.dmg` is ad-hoc signed (`codesign --verify --deep --strict` passes), **not*
 ### Android Companion (`.apk`)
 
 The official APK is offline release-signed with a pinned RSA-4096 certificate (`mobile/android/release-cert.sha256`), not distributed via Google Play. Verify the `.sha256` file and signer certificate (`apksigner verify --print-certs`) before sideloading; see [`mobile/android/SIGNING.md`](../mobile/android/SIGNING.md).
+
+For Android or iOS, run the [HTTPS companion](../mobile/companion.py) alongside the desktop gateway. Pair the phone on the same LAN using the QR code or one-time link. The PWA runs in the phone browser.
 
 ## Check for updates & upgrade
 

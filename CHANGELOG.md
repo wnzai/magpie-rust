@@ -15,6 +15,7 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ### Changed
 
+- Clarified migration, client recovery and local tests in eight languages (#80). Updated the site with routing examples and platform-specific downloads (#81).
 - Updated the CLI, Desktop, installer and Android Companion to 0.13.0. Android uses versionCode 42.
 
 ## [0.12.7] - 2026-12-26

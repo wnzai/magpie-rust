@@ -69,7 +69,9 @@ screen. To build installers headless, run `npx tauri build --ci` from `app/`.
 
 1. Bump the version in `Cargo.toml`, `app/package.json`, `app/package-lock.json`,
    `app/src-tauri/Cargo.toml`, `app/src-tauri/tauri.conf.json`, `scripts/install.sh`,
-   `docs/benchmarks.json`, the website, and the eight READMEs. In
+   the website, and the eight READMEs. Record a fresh measurement with its
+   environment in `docs/benchmarks.json` under `local_build`. Keep historical
+   comparison figures tied to their published sources. In
    `mobile/android/AndroidManifest.xml`, match `android:versionName` and
    increment `android:versionCode` by one. Add `docs/releases/vX.Y.Z.md`,
    update `CHANGELOG.md`, and refresh `Cargo.lock` files.

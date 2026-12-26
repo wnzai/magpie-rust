@@ -33,6 +33,7 @@ jobs:
         run: python3 scripts/check-metrics.py
       - name: Verify Pages release-readiness gate tests
         run: python3 scripts/test_check_pages_release.py
+      - run: python3 -B scripts/test_site.py
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets
   windows:

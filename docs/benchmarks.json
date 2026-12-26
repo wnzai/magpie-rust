@@ -25,11 +25,11 @@
   },
   "published_baselines": {
     "sources": {
-      "cli_binary": "v0.12.3 (docs/benchmarks.json at 160e4fc)",
+      "cli_binary": "v0.12.7 (docs/migration.md#cli-size-check)",
       "idle_ram_and_dmg": "v0.9.1 (docs/releases/v0.9.1.md)",
       "loaded_ram_and_latency": "v0.5.0 (docs/releases/v0.5.0.md)"
     },
-    "cli_binary_bytes": 6987808,
+    "cli_binary_bytes": 7045040,
     "cli_binary_mib": "6.7",
     "idle_ram_kib": 4752,
     "idle_ram_mib": "4.6",

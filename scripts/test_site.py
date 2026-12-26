@@ -81,8 +81,8 @@ class SiteRegressionTests(unittest.TestCase):
             "unofficialNotice",
             "heroValue",
             "headline",
-            "chg0127Title",
-            "chg0127Body",
+            "chg0130Title",
+            "chg0130Body",
             "whyTitle",
             "scopeCanBadge",
             "scopeManualBadge",
@@ -147,8 +147,22 @@ class SiteRegressionTests(unittest.TestCase):
         self.assertIn("Bun", en["mRowProvPluginsDesc"])
         self.assertIn("onRequest", en["mRowMiddlewareDesc"])
         self.assertIn("MCP Hub", en["mRowMcpDesc"])
-        self.assertNotIn("docs/migration.md", self.html)
-        self.assertNotIn("docs/migration.md", self.js)
+        self.assertIn("docs/migration.md", self.html)
+        for lang in LANGS:
+            strings = self.translations[lang]
+            for key, terms in (
+                ("mRowKeysDesc", ("provider update",)),
+                ("mRowMiddlewareDesc", ("block-patterns", "guard on rules.json")),
+                ("mRowProvPluginsDesc", ("Magpie", "Chat Completions", "SSE")),
+            ):
+                for term in terms:
+                    self.assertIn(term, strings[key], f"{lang}.{key}")
+                    self.assertIn(term, strings["chg0130Body"], lang)
+            self.assertIn(f"v{self.cargo_version}", strings["chg0130Title"])
+            self.assertIn("v0.12.7", strings["chg0127Title"])
+            self.assertIn("v0.12.7 macOS arm64 CLI", strings["verifiedDetail"])
+            self.assertIn("v0.9.1 macOS DMG", strings["verifiedDetail"])
+            self.assertIn("v0.5.0 Apple M5", strings["verifiedDetail"])
 
     def test_429_503_example_simulation_markers_and_reversible_scope(self) -> None:
         for needle in (
@@ -163,7 +177,7 @@ class SiteRegressionTests(unittest.TestCase):
         ):
             self.assertIn(needle, self.html + "\n" + self.js)
 
-    def test_no_absolute_promises_unsupported_multipliers_or_unreleased_features(self) -> None:
+    def test_no_absolute_promises_unsupported_multipliers_(self) -> None:
         combined = self.html + "\n" + self.js
         forbidden_patterns = [
             r"\b17×",
@@ -188,10 +202,6 @@ class SiteRegressionTests(unittest.TestCase):
             r"always preserved",
             r"20\.5 KiB",
             r"~80 KiB",
-            # Unreleased PRs (#77, #78, #79) must not be promoted on the v0.12.7 site
-            r"provider\s+edit\b",
-            r"native-guard",
-            r"plugin-bridge",
         ]
         for pat in forbidden_patterns:
             match = re.search(pat, combined, re.IGNORECASE)
@@ -199,10 +209,9 @@ class SiteRegressionTests(unittest.TestCase):
 
     def test_version_changes_and_community_links(self) -> None:
         tag = f"v{self.cargo_version}"
-        self.assertEqual(tag, "v0.12.7")
         for url in (
             f"https://github.com/wnzai/magpie-rust/releases/tag/{tag}",
-            "https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.12.6.md",
+            "https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.12.7.md",
             "https://github.com/wnzai/magpie-rust/blob/main/CHANGELOG.md",
             "https://github.com/wnzai/magpie-rust/issues",
             "https://github.com/wnzai/magpie-rust/issues/new?template=bug_report.yml",
@@ -224,7 +233,26 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(friend, self.html, f"missing friend link: {friend}")
 
         reqs = pages_gate.extract_requirements(SITE_DIR)
-        self.assertEqual(list(reqs.keys()), [f"v{self.cargo_version}"])
+        tag = f"v{self.cargo_version}"
+        self.assertEqual(list(reqs.keys()), [tag])
+        manifest = (ROOT / "mobile/android/AndroidManifest.xml").read_text()
+        code = re.search(r'android:versionCode="(\d+)"', manifest).group(1)
+        self.assertIn(f'android:versionName="{self.cargo_version}"', manifest)
+        apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
+        self.assertIn(apk, reqs[tag])
+        self.assertIn(apk + ".sha256", reqs[tag])
+        self.assertIn("magpie-rust-windows-x86_64.zip", reqs[tag])
+        self.assertIn("magpie-rust-windows-x86_64.zip.sha256", reqs[tag])
+        for lang in LANGS:
+            readme = ROOT / ("README.md" if lang == "en" else f"README.{lang}.md")
+            text = readme.read_text()
+            self.assertIn(apk, text)
+            self.assertIn(f"docs/releases/{tag}.md", text)
+            self.assertIn("7,045,040 B", text)
+            self.assertIn("v0.12.7", next(line for line in text.splitlines() if "7,045,040 B" in line))
+            for guide in ("provider-edit", "block-patterns", "plugin-bridge"):
+                self.assertIn(f"docs/{guide}.md", text)
+            self.assertNotIn("magpie-rust disconnect claude\nmagpie-rust down", text)
 
     def test_internal_anchors_and_assembled_assets_exist(self) -> None:
         ids = set(re.findall(r'\bid="([^"]+)"', self.html))
