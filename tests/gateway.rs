@@ -2620,3 +2620,6 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
     }
     task.abort();
 }
+
+#[path = "gateway/block_patterns.rs"]
+mod block_patterns;

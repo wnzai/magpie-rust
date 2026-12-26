@@ -1,4 +1,5 @@
 mod background;
+mod block_patterns;
 mod bridge;
 mod clients;
 mod dashboard_html;
@@ -82,6 +83,7 @@ Routing:
   use         Bind an agent (`use <agent> <target>`) or activate a saved profile
   save        Save current agent routes as a named scene profile
   privacy     Toggle in-memory secret redaction (`on` / `off` / `status`)
+  guard       Block request text (`check FILE` / `on FILE` / `off` / `status`)
   price       View or override model pricing ($/M tokens) for quota costs
   share       Toggle LAN sharing (`on` / `off` / `status`)
   key         Manage per-caller API keys and daily/monthly quotas (`add` / `list` / `remove`)
@@ -206,6 +208,11 @@ enum Command {
     Privacy {
         #[command(subcommand)]
         command: registry::PrivacyCmd,
+    },
+    /// Validate or configure native block-patterns rules. Restart the gateway after changes.
+    Guard {
+        #[command(subcommand)]
+        command: block_patterns::Command,
     },
     /// View built-in model pricing or override rates (`price set <provider/model> --input $/M --output $/M`).
     Price {
@@ -337,6 +344,7 @@ fn upstream_url(input: &str) -> Result<Url, String> {
 }
 
 struct Gateway {
+    guard: Option<block_patterns::Guard>,
     gate: Option<tokio::sync::watch::Receiver<gate::Gate>>,
     config: Config,
     listen: SocketAddr,
@@ -419,7 +427,16 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
     let replace = cmd == Some("configure") || (cmd == Some("doctor") && preview);
     let config = if matches!(
         cmd,
-        Some("configure" | "disconnect" | "down" | "update" | "upgrade" | "import-magpie" | "auth")
+        Some(
+            "configure"
+                | "disconnect"
+                | "down"
+                | "update"
+                | "upgrade"
+                | "import-magpie"
+                | "auth"
+                | "guard"
+        )
     ) {
         None
     } else {
@@ -610,6 +627,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             done(registry::run_profile(command, cli.home))
         }
         Command::Privacy { command } => done(registry::run_privacy(command)),
+        Command::Guard { command } => done(block_patterns::run(command)),
         Command::Price { command } => done(pricing::run_price(command)),
         Command::Share { command } => done(share::run_share(command)),
         Command::Key { command } => done(share::run_key(command)),
@@ -646,6 +664,7 @@ async fn serve(
     config: Config,
     config_file: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
+    let guard = block_patterns::load()?;
     let registry_path = registry::registry_path();
     let registry = Arc::new(registry::RegistryStore::open(registry_path.clone())?);
     let oauth = Arc::new(oauth::OAuthManager::new(registry_path));
@@ -692,6 +711,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        guard,
         gate: config.control_dir.as_deref().map(gate::watch),
         health: config
             .targets(None)
@@ -2371,6 +2391,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         None
     };
+    if let Some(guard) = &state.guard
+        && parts.method == Method::POST
+        && let Some(rejection) = guard.reject(
+            route,
+            &parts.headers,
+            &body,
+            parsed_json_body.as_ref(),
+            &state.sessions,
+        )
+    {
+        return rejection;
+    }
     let duplicate_key = state.duplicate_key(
         &parts.method,
         path,
