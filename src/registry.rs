@@ -623,7 +623,10 @@ impl RegistryStore {
                 return Arc::clone(&guard.1);
             }
         }
-        let _reload = self.reload_lock.lock().expect("registry reload lock poisoned");
+        let _reload = self
+            .reload_lock
+            .lock()
+            .expect("registry reload lock poisoned");
         let latest_stamp = file_stamp(path);
         {
             let guard = self.state.lock().expect("registry lock poisoned");
@@ -943,9 +946,7 @@ fn verify_opened_lock_file(lock_path: &Path, file: &fs::File) -> io::Result<()> 
             || path_meta.dev() != fd_meta.dev()
             || path_meta.ino() != fd_meta.ino()
         {
-            return Err(io::Error::other(
-                "refusing symlink or replaced lock file",
-            ));
+            return Err(io::Error::other("refusing symlink or replaced lock file"));
         }
     }
     #[cfg(not(unix))]

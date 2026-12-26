@@ -1390,10 +1390,7 @@ fn inspect_json_object(bytes: &[u8]) -> Result<RawObjectIndex, RawJsonError> {
         }
     }
 
-    let first = bytes
-        .iter()
-        .copied()
-        .find(|b| !b.is_ascii_whitespace());
+    let first = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
     if first != Some(b'{') {
         return match serde_json::from_slice::<&RawValue>(bytes) {
             Ok(_) => Err(RawJsonError::NotObject),
@@ -1520,8 +1517,8 @@ pub(crate) fn rewrite_model_from(
     if let Some(val) = parsed_json {
         let obj = val.as_object_mut()?;
         let want_model_override = new_model != "*" && new_model != "passthrough";
-        let need_model_write = want_model_override
-            && obj.get("model").and_then(Value::as_str) != Some(new_model);
+        let need_model_write =
+            want_model_override && obj.get("model").and_then(Value::as_str) != Some(new_model);
         let need_stream_opts_write = ensure_chat_stream_usage
             && obj.get("stream").and_then(Value::as_bool) == Some(true)
             && obj.get("stream_options").is_none_or(Value::is_null);
@@ -1674,13 +1671,7 @@ fn prepare_candidates_for_target(
     let shared_target = first.target.clone();
     out.push(first);
     for (idx, key) in keys_iter {
-        let headers = build_api_key_headers(
-            route,
-            cand,
-            client_headers,
-            idem,
-            &key,
-        )?;
+        let headers = build_api_key_headers(route, cand, client_headers, idem, &key)?;
         out.push(PreparedCandidate {
             provider_name: cand.provider.name.clone(),
             group_name: cand.group.clone(),
@@ -1788,16 +1779,12 @@ fn prepare_candidate_with_key(
                     anthropic_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
                 };
                 let translated = match parsed_json.as_deref() {
-                    Some(v) => gemini::to_anthropic_request_from_value(
-                        v,
-                        &cand.model,
-                        gemini_streaming,
-                    ),
-                    None => gemini::to_anthropic_request(
-                        original_body,
-                        &cand.model,
-                        gemini_streaming,
-                    ),
+                    Some(v) => {
+                        gemini::to_anthropic_request_from_value(v, &cand.model, gemini_streaming)
+                    }
+                    None => {
+                        gemini::to_anthropic_request(original_body, &cand.model, gemini_streaming)
+                    }
                 }
                 .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
                 Ok(PreparedCandidate {
@@ -1836,16 +1823,12 @@ fn prepare_candidate_with_key(
                     return Err(PrepError::Auth("missing_provider_credential"));
                 };
                 let translated = match parsed_json.as_deref() {
-                    Some(v) => gemini::to_openai_chat_request_from_value(
-                        v,
-                        &cand.model,
-                        gemini_streaming,
-                    ),
-                    None => gemini::to_openai_chat_request(
-                        original_body,
-                        &cand.model,
-                        gemini_streaming,
-                    ),
+                    Some(v) => {
+                        gemini::to_openai_chat_request_from_value(v, &cand.model, gemini_streaming)
+                    }
+                    None => {
+                        gemini::to_openai_chat_request(original_body, &cand.model, gemini_streaming)
+                    }
                 }
                 .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
                 Ok(PreparedCandidate {
@@ -2134,9 +2117,8 @@ fn prepare_candidate_with_key(
                 ensure_chat_stream_usage,
             )
             .ok_or(PrepError::Translate)?;
-            let (translated, streaming, include_usage) =
-                bridge::chat_request_from_value(&val)
-                    .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+            let (translated, streaming, include_usage) = bridge::chat_request_from_value(&val)
+                .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             Ok(PreparedCandidate {
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
@@ -5579,7 +5561,11 @@ mod bool_flag_tests {
         // Earliest 500 keys were evicted; newest key is still tracked and blocked on 3rd hit.
         assert!(!tracker.entries.contains_key(&keys[0]));
         let newest = *keys.last().unwrap();
-        assert!(tracker.check(newest, base + Duration::from_millis(10), window, 2).is_ok());
+        assert!(
+            tracker
+                .check(newest, base + Duration::from_millis(10), window, 2)
+                .is_ok()
+        );
         let err = tracker
             .check(newest, base + Duration::from_millis(11), window, 2)
             .unwrap_err();
@@ -5611,7 +5597,8 @@ mod bool_flag_tests {
         // Zero-copy passthrough when model already matches and no stream_options needed.
         let clean = Bytes::from_static(br#"{"model":"gpt-4o","messages":[]}"#);
         let clean_idx = inspect_json_object(&clean).ok().unwrap();
-        let passthrough = rewrite_model_from(&clean, None, Some(&clean_idx), "gpt-4o", true).unwrap();
+        let passthrough =
+            rewrite_model_from(&clean, None, Some(&clean_idx), "gpt-4o", true).unwrap();
         assert_eq!(passthrough, clean);
         assert_eq!(passthrough.as_ptr(), clean.as_ptr());
     }

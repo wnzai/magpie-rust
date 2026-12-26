@@ -93,9 +93,7 @@ impl LiveGateway {
         })
         .await
         .unwrap();
-        tokio::spawn(async move {
-            while let Ok(Some(_)) = stderr.next_line().await {}
-        });
+        tokio::spawn(async move { while let Ok(Some(_)) = stderr.next_line().await {} });
         Self {
             child,
             base: format!("http://{addr}"),
@@ -372,7 +370,11 @@ async fn d03_upstream_body_idle_read_timeout_and_slow_steady_stream() {
         .unwrap();
     assert_eq!(steady.status(), StatusCode::OK);
     let steady_text = steady.text().await.unwrap();
-    assert!(steady_text.contains("tok0") && steady_text.contains("tok4") && steady_text.contains("[DONE]"));
+    assert!(
+        steady_text.contains("tok0")
+            && steady_text.contains("tok4")
+            && steady_text.contains("[DONE]")
+    );
 
     // 4. Subsequent normal request succeeds (permits released cleanly).
     let recovered = client
@@ -475,8 +477,14 @@ async fn d04_gzip_bombs_blocked_on_non_2xx_and_200_sse_without_fake_cost() {
             }
         }
     }
-    assert!(err_500, "500 gzip bomb stream must abort, got {got_500} bytes");
-    assert!(got_500 < 4 * 1024 * 1024, "500 gzip bomb leaked {got_500} bytes");
+    assert!(
+        err_500,
+        "500 gzip bomb stream must abort, got {got_500} bytes"
+    );
+    assert!(
+        got_500 < 4 * 1024 * 1024,
+        "500 gzip bomb leaked {got_500} bytes"
+    );
 
     // 2. 200 SSE + gzip bomb must abort well below 12 MiB AND record 0 output tokens / $0 cost.
     let resp_sse = client
@@ -499,7 +507,10 @@ async fn d04_gzip_bombs_blocked_on_non_2xx_and_200_sse_without_fake_cost() {
         }
     }
     assert!(err_sse, "200 SSE gzip bomb must abort, got {got_sse} bytes");
-    assert!(got_sse < 4 * 1024 * 1024, "200 SSE gzip bomb leaked {got_sse} bytes");
+    assert!(
+        got_sse < 4 * 1024 * 1024,
+        "200 SSE gzip bomb leaked {got_sse} bytes"
+    );
 
     // Give usage::Report::drop a brief moment to record to ledger.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -718,7 +729,8 @@ async fn d08_duplicate_tracker_evicts_oldest_under_high_unique_concurrency() {
     assert_eq!(succeeded, total);
 
     // Identical retry loop is still blocked on the 4th attempt (default max_identical_requests = 3).
-    let dup_payload = json!({"model": "m", "messages": [{"role": "user", "content": "stuck-loop"}]});
+    let dup_payload =
+        json!({"model": "m", "messages": [{"role": "user", "content": "stuck-loop"}]});
     for _ in 0..3 {
         assert_eq!(
             client
@@ -872,7 +884,10 @@ async fn d09_and_d10_plugin_redirect_accounting_isolated_cooldown_and_caller_403
     assert_eq!(redir_body["error"]["code"], "plugin_redirect");
 
     let jsonl_path = home.path().join(".config/magpie-rust/usage.jsonl");
-    assert!(jsonl_path.exists(), "usage.jsonl must be written on 502 plugin_redirect");
+    assert!(
+        jsonl_path.exists(),
+        "usage.jsonl must be written on 502 plugin_redirect"
+    );
     let jsonl = fs::read_to_string(&jsonl_path).unwrap();
     let ev: Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
     assert_eq!(ev["status"], 502);

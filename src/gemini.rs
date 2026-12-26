@@ -985,14 +985,14 @@ mod tests {
             })
             .to_string(),
         );
-        let ant: V =
-            serde_json::from_slice(&to_anthropic_request(&req, "claude-sonnet-4-5", false).unwrap())
-                .unwrap();
+        let ant: V = serde_json::from_slice(
+            &to_anthropic_request(&req, "claude-sonnet-4-5", false).unwrap(),
+        )
+        .unwrap();
         assert_eq!(ant["system"], json!("visible system prompt"));
 
-        let oa: V =
-            serde_json::from_slice(&to_openai_chat_request(&req, "gpt-4o", false).unwrap())
-                .unwrap();
+        let oa: V = serde_json::from_slice(&to_openai_chat_request(&req, "gpt-4o", false).unwrap())
+            .unwrap();
         assert_eq!(oa["messages"][0]["role"], json!("system"));
         assert_eq!(oa["messages"][0]["content"], json!("visible system prompt"));
 

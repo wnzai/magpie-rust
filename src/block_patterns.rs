@@ -566,12 +566,14 @@ impl Guard {
     fn matches(&self, protocol: Protocol, body: &Value) -> bool {
         match protocol {
             Protocol::Gemini => {
-                items(&body["contents"]).any(|turn| {
-                    turn["role"].as_str() != Some("model") && self.gemini_content(turn)
-                }) || self.system
-                    && ["systemInstruction", "system_instruction"]
-                        .iter()
-                        .any(|key| self.text(&body[key]) || self.gemini_system_content(&body[key]))
+                items(&body["contents"])
+                    .any(|turn| turn["role"].as_str() != Some("model") && self.gemini_content(turn))
+                    || self.system
+                        && ["systemInstruction", "system_instruction"]
+                            .iter()
+                            .any(|key| {
+                                self.text(&body[key]) || self.gemini_system_content(&body[key])
+                            })
             }
             Protocol::Responses => {
                 if self.system
