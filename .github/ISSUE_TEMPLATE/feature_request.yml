@@ -1,11 +1,24 @@
 name: Feature request
-description: Suggest an improvement, new provider protocol, or coding-agent wiring adapter.
+description: Suggest an improvement, provider protocol, client adapter, or documentation update.
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Note: Magpie-Rust focuses on API-key, key-based coding plans (e.g. GLM, Kimi, DeepSeek), and local-model workflows—it intentionally does not implement OAuth subscription sign-in.
+        Magpie-Rust is a lightweight pure-Rust local gateway for API keys, local models, subscription passthrough, and supported Codex/Claude/Gemini OAuth imports. It intentionally omits a Bun/JS plugin host, MCP Hub, and remote config sync (see `docs/migration.md`).
+        Please do not paste real API keys, tokens, or private prompts.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area
+      options:
+        - CLI / Gateway
+        - Desktop app
+        - Android Companion
+        - Client adapter / Protocol bridge
+        - Docs / Templates
+    validations:
+      required: true
   - type: textarea
     id: problem
     attributes:
@@ -17,13 +30,13 @@ body:
     id: proposal
     attributes:
       label: Proposed behavior
-      description: Describe the CLI flag, gateway behavior, or UI change you have in mind.
+      description: Describe the CLI flag, gateway behavior, UI change, or doc update you have in mind.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
-      description: Any workarounds or trade-offs worth noting.
+      label: Alternatives or workarounds (optional)
+      description: Current workarounds, trade-offs, or scope boundaries to keep in mind.
     validations:
       required: false

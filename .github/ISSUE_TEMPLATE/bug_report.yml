@@ -5,13 +5,27 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting an issue! Please make sure you redact any API keys or private prompts before submitting.
+        Thanks for reporting a bug! For security vulnerabilities, use a [private Security Advisory](https://github.com/wnzai/magpie-rust/security/advisories/new) instead of a public issue.
+        Redact API keys, OAuth tokens, caller keys (`mgp_...`), private prompts, and personal paths before submitting.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Magpie-Rust is affected?
+      options:
+        - CLI / Gateway
+        - Desktop app
+        - Android Companion
+        - Migration (`import-magpie` / `auth import`)
+        - Docs / Templates
+    validations:
+      required: true
   - type: input
     id: version
     attributes:
-      label: magpie-rust --version
-      description: Output of `magpie-rust --version` (and Desktop/APK version if applicable).
-      placeholder: "magpie-rust 0.12.7"
+      label: Version / Build
+      description: Output of `magpie-rust --version` (plus Desktop/APK version, or commit SHA if built from `main`).
+      placeholder: "magpie-rust 0.12.7 (released) / main <sha>"
     validations:
       required: true
   - type: input
@@ -19,28 +33,35 @@ body:
     attributes:
       label: OS & Architecture
       description: Operating system, version, and CPU architecture.
-      placeholder: "macOS 15.4 arm64 / Ubuntu 22.04 x86_64 / Windows 11 x64"
-    validations:
-      required: true
-  - type: textarea
-    id: doctor
-    attributes:
-      label: Output of `magpie-rust doctor`
-      description: Paste the output of `magpie-rust doctor` (never include API keys).
-      render: shell
+      placeholder: "macOS 15.4 arm64 / Ubuntu 24.04 x86_64 / Windows 11 x64"
     validations:
       required: true
   - type: textarea
     id: description
     attributes:
-      label: What happened?
-      description: Describe the bug clearly, including the client used (Claude Code, Codex, OpenCode, Gemini CLI) and expected vs. actual behavior.
+      label: Expected vs. actual behavior
+      description: What client was used (Claude Code, Codex, OpenCode, Gemini CLI, or none), what you expected, and what happened instead.
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
-      description: Minimal commands or config (with API keys redacted) to reproduce the issue.
+      label: Minimal reproduction
+      description: Commands or redacted config to reproduce (ideally with `--home <tmp-dir>` and dummy keys).
     validations:
       required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics (optional)
+      description: Output of `magpie-rust doctor`, `magpie-rust status`, or relevant stderr lines—remove any secrets or personal paths first.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I redacted API keys, OAuth tokens, caller keys (`mgp_...`), `magpie.json` secrets, private prompts, and personal file paths.
+          required: true
