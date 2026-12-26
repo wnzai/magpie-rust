@@ -437,6 +437,8 @@ pub struct Registry {
     pub schema_version: u32,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_routes: BTreeMap<String, crate::plugin::Route>,
     #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
@@ -460,6 +462,7 @@ impl Default for Registry {
         Self {
             schema_version: SCHEMA_VERSION,
             providers: BTreeMap::new(),
+            plugin_routes: BTreeMap::new(),
             groups: BTreeMap::new(),
             agent_routes: BTreeMap::new(),
             profiles: BTreeMap::new(),
@@ -964,9 +967,45 @@ pub fn update_at<T, F>(path: &Path, mutate: F) -> Result<T, String>
 where
     F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
 {
+    update_with(path, load_unlocked, mutate)
+}
+
+fn load_unlocked(path: &Path) -> Result<Registry, String> {
+    load_with_stamp_unlocked(path).map(|(_, reg)| reg)
+}
+
+/// Reject a plugin edit if the current schema would lose existing fields on save.
+pub(crate) fn load_checked(path: &Path) -> Result<Registry, String> {
+    let (stamp, reg) = load_with_stamp_unlocked(path)?;
+    if stamp.is_some() {
+        let original = fs::read(path).map_err(|_| "cannot read registry")?;
+        let before: Value = serde_json::from_slice(&original).map_err(|_| "invalid registry")?;
+        let after = serde_json::to_value(&reg).map_err(|_| "invalid registry")?;
+        if reg.schema_version != SCHEMA_VERSION || !crate::plugin::preserved(&before, &after) {
+            return Err("unsupported registry fields or version".into());
+        }
+    }
+    Ok(reg)
+}
+
+pub(crate) fn update_checked<T, F>(path: &Path, mutate: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
+{
+    update_with(path, load_checked, mutate)
+}
+
+fn update_with<T, F>(
+    path: &Path,
+    load: fn(&Path) -> Result<Registry, String>,
+    mutate: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
+{
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, path)?;
-    let (_, mut reg) = load_with_stamp_unlocked(path)?;
+    let mut reg = load(path)?;
     crate::paths::resolve_for_write(path)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     let (dirty, out) = mutate(&mut reg)?;
@@ -998,6 +1037,9 @@ pub fn save(reg: &Registry) -> Result<PathBuf, String> {
 }
 
 pub fn save_to_path(path: &Path, reg: &Registry) -> Result<PathBuf, String> {
+    if !reg.plugin_routes.is_empty() && reg.providers.contains_key("plugin") {
+        return Err("provider 'plugin' conflicts with registered plugin routes".into());
+    }
     let mut data = serde_json::to_vec_pretty(reg).map_err(|e| e.to_string())?;
     data.push(b'\n');
     let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
