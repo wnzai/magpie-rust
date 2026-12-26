@@ -20,6 +20,8 @@ use serde_json::{Value, json, value::RawValue};
 
 use crate::{setup, upstream_url};
 
+mod edit;
+
 const SCHEMA_VERSION: u32 = 1;
 const AGENTS: &[&str] = &["claude", "codex", "opencode", "gemini"];
 
@@ -889,7 +891,7 @@ fn try_lock_shared_registry_dir(dir: &Path) -> Option<RegistryLockGuard> {
     Some(RegistryLockGuard(file))
 }
 
-fn read_document(path: &Path) -> Result<Option<String>, String> {
+fn read_registry_text(path: &Path) -> Result<Option<String>, String> {
     let read_res = retry_read_loop(
         WINDOWS_FS_MAX_RETRIES,
         |err| cfg!(windows) && is_transient_windows_fs_error(err),
@@ -908,7 +910,7 @@ fn read_document(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn load_with_stamp_unlocked(path: &Path) -> Result<(Option<FileStamp>, Registry), String> {
-    let Some(text) = read_document(path)? else {
+    let Some(text) = read_registry_text(path)? else {
         return Ok((None, Registry::default()));
     };
     let stamp = file_stamp(path);
@@ -984,6 +986,18 @@ where
     Ok(out)
 }
 
+/// Both partial editors must compute their changes from the same locked snapshot.
+type RegistryDocument = BTreeMap<String, Box<RawValue>>;
+
+fn read_registry_document(path: &Path) -> Result<(Registry, RegistryDocument), String> {
+    let Some(text) = read_registry_text(path)? else {
+        return Ok((Registry::default(), RegistryDocument::new()));
+    };
+    let registry = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let document = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok((registry, document))
+}
+
 /// Validate the typed registry, but replace only plugin_routes. Preserve raw
 /// provider JSON, including explicit empty fields and editor revision bytes.
 pub(crate) fn update_plugin_routes(
@@ -997,10 +1011,7 @@ pub(crate) fn update_plugin_routes(
     } else {
         Some(lock_registry_dir(dir, path)?)
     };
-    let text = read_document(path)?.unwrap_or_else(|| "{}".into());
-    let mut reg: Registry = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let mut document: BTreeMap<String, Box<RawValue>> =
-        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let (mut reg, mut document) = read_registry_document(path)?;
     if reg.schema_version != SCHEMA_VERSION
         || document.keys().any(|key| {
             !matches!(
@@ -1234,6 +1245,10 @@ fn now_ms() -> u128 {
 pub enum ProviderCmd {
     /// Add or update a named provider account/endpoint.
     Add(Box<ProviderAddArgs>),
+    /// Change only the specified fields of an existing provider.
+    Update(Box<edit::UpdateArgs>),
+    #[command(hide = true)]
+    Editor,
     /// List configured providers (API keys are always redacted).
     List {
         #[arg(long)]
@@ -1375,6 +1390,8 @@ pub struct SaveShortcutArgs {
 
 pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
     match cmd {
+        ProviderCmd::Update(args) => edit::run(*args),
+        ProviderCmd::Editor => edit::editor(),
         ProviderCmd::Add(args) => {
             let args = *args;
             validate_name("provider", &args.name)?;

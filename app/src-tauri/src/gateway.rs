@@ -2,7 +2,7 @@
 //! `magpie-rust serve` process the app starts and stops.
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -59,6 +59,40 @@ fn command(binary: &Path) -> Command {
 #[cfg(not(windows))]
 fn command(binary: &Path) -> Command {
     Command::new(binary)
+}
+
+/// Use the CLI's registry lock and validation. Keep new keys out of process
+/// arguments and never forward raw sidecar errors or malformed output.
+pub fn provider_editor(
+    binary: &Path,
+    config: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut child = command(binary)
+        .env_remove("MAGPIE_RUST_HOME")
+        .env("MAGPIE_RUST_CONFIG", config)
+        .args(["provider", "editor"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "providerUnavailable")?;
+    let sent = child
+        .stdin
+        .take()
+        .is_some_and(|mut input| input.write_all(request.to_string().as_bytes()).is_ok());
+    let output = child
+        .wait_with_output()
+        .map_err(|_| "providerUnavailable")?;
+    if !sent || !output.status.success() {
+        return Err("providerUnavailable".into());
+    }
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "providerUnavailable")?;
+    if let Some(error) = response["error"].as_str() {
+        return Err(error.to_owned());
+    }
+    Ok(response)
 }
 
 /// Runs `magpie-rust init`, overwriting earlier files. Returns the config path.

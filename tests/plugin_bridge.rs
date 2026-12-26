@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     process::Command,
 };
@@ -76,6 +76,31 @@ async fn plugin(home: &Path, args: &[&str], success: bool) -> Value {
     let result: Value = serde_json::from_slice(&bytes).unwrap();
     assert!(!result.to_string().contains(KEY));
     result
+}
+
+async fn provider_editor(home: &Path, request: Value) -> Value {
+    let mut child = command(home)
+        .args(["provider", "editor"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .await
+        .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[tokio::test]
@@ -288,6 +313,19 @@ async fn plugin_routes_only_forward_post_and_never_fall_back() {
         true,
     )
     .await;
+    let rules = root.join("rules.json");
+    fs::write(&rules, r#"{"words":["blocked-demo"]}"#).unwrap();
+    let guard = command(root)
+        .args(["guard", "on"])
+        .arg(&rules)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        guard.status.success(),
+        "{}",
+        String::from_utf8_lossy(&guard.stderr)
+    );
     let (_child, _stderr, base) = start_gateway(root, &["--upstream", &default]).await;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -317,6 +355,25 @@ async fn plugin_routes_only_forward_post_and_never_fall_back() {
             "{method} reached default"
         );
     }
+    for stream in [false, true] {
+        let response = client
+            .post(&url)
+            .json(&json!({
+                "model": format!("plugin/{MODEL}"),
+                "messages": [{"role": "user", "content": "blocked-demo"}],
+                "stream": stream,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "block_patterns"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(defaults.load(Ordering::SeqCst), 0);
+    }
     assert_eq!(send(reqwest::Method::POST).await.unwrap().status(), 200);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(defaults.load(Ordering::SeqCst), 0);
@@ -332,7 +389,7 @@ async fn plugin_edits_preserve_existing_provider_fields_and_bytes() {
     let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let registry = root.join(".config/magpie-rust/magpie.json");
     fs::create_dir_all(registry.parent().unwrap()).unwrap();
-    let providers = r#"{"existing": {"name":"existing", "protocol":"openai", "base_url":"http://127.0.0.1:1", "api_keys": [], "api_key": null, "api_key_env":null, "oauth":null, "quota_groups":[]}}"#;
+    let providers = r#"{"existing": {"name":"existing", "protocol":"openai", "base_url":"http://127.0.0.1:1", "api_keys": [], "api_key": null, "api_key_env":null, "oauth":null, "quota_groups":[], "extension":{"value":9}}}"#;
     let original = format!(
         r#"{{"schema_version":1,"providers":{providers},"privacy_enabled":true,"active_profile":null,"caller_keys":{{}},"pricing_overrides":{{}}}}"#
     );
@@ -392,6 +449,39 @@ async fn plugin_edits_preserve_existing_provider_fields_and_bytes() {
     let restored = fs::read_to_string(&registry).unwrap();
     assert!(restored.contains(providers));
     assert_eq!(serde_json::from_str::<Value>(&restored).unwrap(), actual);
+    for (action, priority) in [("add", 1), ("remove", 2)] {
+        let read = json!({"action":"read", "name":"existing"});
+        let before = provider_editor(root, read.clone()).await;
+        if action == "add" {
+            plugin(root, &add, true).await;
+        } else {
+            plugin(
+                root,
+                &["remove", "--gateway", &origin, "--model", MODEL],
+                true,
+            )
+            .await;
+        }
+        assert_eq!(
+            provider_editor(root, read).await["revision"],
+            before["revision"]
+        );
+        let result = provider_editor(
+            root,
+            json!({
+                "action":"update", "name":"existing", "revision":before["revision"],
+                "patch":{"priority":priority},
+            }),
+        )
+        .await;
+        assert_eq!(result["restart"], false);
+        let after: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+        assert_eq!(after["plugin_routes"][MODEL].is_object(), action == "add");
+        actual["providers"]["existing"]["priority"] = json!(priority);
+        let mut other = after;
+        other.as_object_mut().unwrap().remove("plugin_routes");
+        assert_eq!(other, actual);
+    }
 }
 
 #[tokio::test]

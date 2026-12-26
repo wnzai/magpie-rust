@@ -100,6 +100,35 @@ impl SessionStore {
         }
     }
 
+    /// Inspect stored turns before routing without cloning or refreshing their TTL.
+    /// The normal bridge still handles missing, expired or invalid references.
+    pub fn history_matches(
+        &self,
+        previous: Option<&str>,
+        conversation: Option<&str>,
+        mut matches: impl FnMut(&Value) -> bool,
+    ) -> bool {
+        let mut data = self.inner.lock().expect("session store poisoned");
+        prune_expired(&mut data, now_ms(), self.ttl_ms);
+        if let Some(id) = conversation {
+            return data
+                .conversations
+                .get(id)
+                .is_some_and(|entry| entry.items.iter().any(matches));
+        }
+        let mut cursor = previous;
+        for _ in 0..MAX_CHAIN_DEPTH {
+            let Some(entry) = cursor.and_then(|id| data.responses.get(id)) else {
+                break;
+            };
+            if entry.input_items.iter().any(&mut matches) {
+                return true;
+            }
+            cursor = entry.previous_response_id.as_deref();
+        }
+        false
+    }
+
     /// Expands historical items for a `previous_response_id` or `conversation`.
     /// Returns `Err("unsupported_stateful_responses")` if `previous_response_id`
     /// is unknown or expired so callers fail closed rather than silently dropping context.
