@@ -115,12 +115,7 @@ impl Error {
 type Result<T> = std::result::Result<T, Error>;
 
 fn read(path: &Path) -> Result<(Registry, Object)> {
-    let Some(text) = read_registry_text(path).map_err(|_| Error::Read)? else {
-        return Ok((Registry::default(), Object::new()));
-    };
-    let registry = serde_json::from_str(&text).map_err(|_| Error::Read)?;
-    let document = serde_json::from_str(&text).map_err(|_| Error::Read)?;
-    Ok((registry, document))
+    read_registry_document(path).map_err(|_| Error::Read)
 }
 
 fn providers(document: &Object) -> Result<Object> {

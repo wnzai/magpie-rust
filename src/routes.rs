@@ -54,8 +54,8 @@ impl Config {
             Some(p) if p.starts_with("/v1/responses/") => r.openai_upstream.as_ref(),
             _ => None,
         }
-        .unwrap_or(&self.upstream);
-        let mut urls = vec![primary];
+        .or(self.upstream.as_ref());
+        let mut urls: Vec<_> = primary.into_iter().collect();
         let overrides = [r.anthropic_upstream.as_ref(), r.openai_upstream.as_ref()];
         for url in overrides
             .into_iter()

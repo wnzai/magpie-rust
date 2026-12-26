@@ -16,7 +16,7 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::{setup, upstream_url};
 
@@ -439,6 +439,8 @@ pub struct Registry {
     pub schema_version: u32,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_routes: BTreeMap<String, crate::plugin::Route>,
     #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
@@ -462,6 +464,7 @@ impl Default for Registry {
         Self {
             schema_version: SCHEMA_VERSION,
             providers: BTreeMap::new(),
+            plugin_routes: BTreeMap::new(),
             groups: BTreeMap::new(),
             agent_routes: BTreeMap::new(),
             profiles: BTreeMap::new(),
@@ -983,6 +986,67 @@ where
     Ok(out)
 }
 
+/// Both partial editors must compute their changes from the same locked snapshot.
+type RegistryDocument = BTreeMap<String, Box<RawValue>>;
+
+fn read_registry_document(path: &Path) -> Result<(Registry, RegistryDocument), String> {
+    let Some(text) = read_registry_text(path)? else {
+        return Ok((Registry::default(), RegistryDocument::new()));
+    };
+    let registry = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let document = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok((registry, document))
+}
+
+/// Validate the typed registry, but replace only plugin_routes. Preserve raw
+/// provider JSON, including explicit empty fields and editor revision bytes.
+pub(crate) fn update_plugin_routes(
+    path: &Path,
+    dry_run: bool,
+    mutate: impl FnOnce(&mut Registry) -> Result<(), &'static str>,
+) -> Result<Result<(), &'static str>, String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _guard = if dry_run {
+        try_lock_shared_registry_dir(dir)
+    } else {
+        Some(lock_registry_dir(dir, path)?)
+    };
+    let (mut reg, mut document) = read_registry_document(path)?;
+    if reg.schema_version != SCHEMA_VERSION
+        || document.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "schema_version"
+                    | "providers"
+                    | "plugin_routes"
+                    | "groups"
+                    | "agent_routes"
+                    | "profiles"
+                    | "active_profile"
+                    | "privacy_enabled"
+                    | "pricing_overrides"
+                    | "share"
+                    | "caller_keys"
+            )
+        })
+    {
+        return Err("unsupported registry fields or version".into());
+    }
+    let result = mutate(&mut reg);
+    if dry_run || result.is_err() {
+        return Ok(result);
+    }
+    if reg.plugin_routes.is_empty() {
+        document.remove("plugin_routes");
+    } else {
+        let routes =
+            serde_json::value::to_raw_value(&reg.plugin_routes).map_err(|e| e.to_string())?;
+        document.insert("plugin_routes".into(), routes);
+    }
+    write_document(path, &document)?;
+    Ok(result)
+}
+
 /// Runs a locked read-modify-write update on the active `magpie.json`.
 pub fn update<T, F>(mutate: F) -> Result<(PathBuf, T), String>
 where
@@ -1005,6 +1069,9 @@ pub fn save(reg: &Registry) -> Result<PathBuf, String> {
 }
 
 pub fn save_to_path(path: &Path, reg: &Registry) -> Result<PathBuf, String> {
+    if !reg.plugin_routes.is_empty() && reg.providers.contains_key("plugin") {
+        return Err("provider 'plugin' conflicts with registered plugin routes".into());
+    }
     write_document(path, reg)
 }
 
