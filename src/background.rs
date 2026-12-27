@@ -100,6 +100,189 @@ fn reject_symlink_or_non_file(path: &Path, label: &str) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    volume_serial: u32,
+    index_high: u32,
+    index_low: u32,
+    nlink: u32,
+}
+
+impl FileIdentity {
+    fn same_file(self, other: Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.volume_serial == other.volume_serial
+                && self.index_high == other.index_high
+                && self.index_low == other.index_low
+        }
+    }
+
+    fn is_hardlinked(self) -> bool {
+        self.nlink > 1
+    }
+}
+
+#[cfg(unix)]
+fn file_identity_from_meta(meta: &fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        nlink: meta.nlink(),
+    }
+}
+
+#[cfg(windows)]
+fn file_identity_from_file(file: &fs::File) -> io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a valid Windows file handle for the duration of this call.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        index_high: info.nFileIndexHigh,
+        index_low: info.nFileIndexLow,
+        nlink: info.nNumberOfLinks,
+    })
+}
+
+fn file_identity_of_path(path: &Path) -> io::Result<Option<FileIdentity>> {
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(Some(file_identity_from_meta(&meta))),
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(windows)]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Ok(None),
+            Ok(_) => {
+                let file = fs::File::open(path)?;
+                Ok(Some(file_identity_from_file(&file)?))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn file_identity_of_open_file(file: &fs::File) -> io::Result<FileIdentity> {
+    #[cfg(unix)]
+    {
+        Ok(file_identity_from_meta(&file.metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        file_identity_from_file(file)
+    }
+}
+
+fn reject_hardlink_or_protected_identity(
+    path: &Path,
+    protected_ids: &[(PathBuf, FileIdentity)],
+    label: &str,
+) -> io::Result<()> {
+    let Some(id) = file_identity_of_path(path)? else {
+        return Ok(());
+    };
+    if id.is_hardlinked() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing hardlinked {label}: {}", path.display()),
+        ));
+    }
+    for (prot_path, prot_id) in protected_ids {
+        if id.same_file(*prot_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} path {} shares file identity with protected file {}",
+                    path.display(),
+                    prot_path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_opened_file_identity(
+    file: &fs::File,
+    path: &Path,
+    protected_ids: &[(PathBuf, FileIdentity)],
+    label: &str,
+) -> io::Result<()> {
+    let id = file_identity_of_open_file(file)?;
+    if id.is_hardlinked() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing hardlinked {label}: {}", path.display()),
+        ));
+    }
+    for (prot_path, prot_id) in protected_ids {
+        if id.same_file(*prot_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} path {} shares file identity with protected file {}",
+                    path.display(),
+                    prot_path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_protected_paths(config_path: &Path, parent: &Path) -> Vec<PathBuf> {
+    let mut protected = vec![
+        config_path.to_path_buf(),
+        parent.join("magpie.json"),
+        parent.join("usage.jsonl"),
+        parent.join("usage-state.json"),
+        parent.join("usage-reset.epoch"),
+        parent.join("usage.lock"),
+    ];
+    if let Some(reg_path) = crate::registry::registry_path() {
+        protected.push(reg_path);
+    }
+    protected
+}
+
+fn collect_protected_identities(protected: &[PathBuf]) -> Vec<(PathBuf, FileIdentity)> {
+    let mut ids = Vec::new();
+    for p in protected {
+        if let Ok(Some(id)) = file_identity_of_path(p) {
+            ids.push((p.clone(), id));
+        }
+    }
+    ids
+}
+
 fn reject_symlink_dir(dir: &Path, label: &str) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
@@ -177,17 +360,8 @@ fn derive_lease_paths_from_config(config_path: &Path) -> io::Result<LeasePaths> 
         log: config_path.with_extension("log"),
     };
 
-    let mut protected = vec![
-        config_path.to_path_buf(),
-        parent.join("magpie.json"),
-        parent.join("usage.jsonl"),
-        parent.join("usage-state.json"),
-        parent.join("usage-reset.epoch"),
-        parent.join("usage.lock"),
-    ];
-    if let Some(reg_path) = crate::registry::registry_path() {
-        protected.push(reg_path);
-    }
+    let protected = collect_protected_paths(config_path, parent);
+    let protected_ids = collect_protected_identities(&protected);
     let config_canon = fs::canonicalize(config_path).ok();
 
     for (label, candidate) in [
@@ -209,6 +383,7 @@ fn derive_lease_paths_from_config(config_path: &Path) -> io::Result<LeasePaths> 
             ));
         }
         reject_symlink_or_non_file(candidate, label)?;
+        reject_hardlink_or_protected_identity(candidate, &protected_ids, label)?;
         if let (Some(cfg_c), Ok(cand_c)) = (&config_canon, fs::canonicalize(candidate))
             && paths_equal(&cand_c, cfg_c)
         {
@@ -291,11 +466,30 @@ fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
         reject_symlink_dir(parent, "lock directory")?;
     }
     reject_symlink_or_non_file(path, "lock file")?;
-    fs::File::options()
+    reject_hardlink_or_protected_identity(path, &[], "lock file")?;
+    let file = fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)
+        .open(path)?;
+    verify_opened_file_identity(&file, path, &[], "lock file")?;
+    Ok(file)
+}
+
+fn open_log_file(log_path: &Path, config_path: &Path) -> io::Result<fs::File> {
+    reject_relative_or_traversal(log_path, "background log")?;
+    let parent = log_path.parent().unwrap_or(Path::new("."));
+    reject_symlink_dir(parent, "background log directory")?;
+    let protected = collect_protected_paths(config_path, parent);
+    let protected_ids = collect_protected_identities(&protected);
+    reject_symlink_or_non_file(log_path, "background log")?;
+    reject_hardlink_or_protected_identity(log_path, &protected_ids, "background log")?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    verify_opened_file_identity(&file, log_path, &protected_ids, "background log")?;
+    Ok(file)
 }
 
 /// Atomically writes an ephemeral runtime lease file (`.pid`, `.listen`, `.version`)
@@ -306,6 +500,7 @@ fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     reject_symlink_dir(dir, "lease directory")?;
     reject_symlink_or_non_file(path, "lease file")?;
+    reject_hardlink_or_protected_identity(path, &[], "lease file")?;
     fs::create_dir_all(dir)?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(dir).map_err(|e| crate::paths::strip_temp_path(&e))?;
@@ -536,9 +731,42 @@ pub fn active_managed_listen() -> Option<SocketAddr> {
     fs::read_to_string(&lease.listen).ok()?.trim().parse().ok()
 }
 
+fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        SocketAddr::from(([127, 0, 0, 1], addr.port()))
+    } else {
+        addr
+    }
+}
+
+fn is_recognized_gateway_status(lease: &LeasePaths, data: &Value) -> bool {
+    let live_pid = data["pid"].as_u64();
+    let own_managed = is_running_lock_held(&lease.pid)
+        && fs::read_to_string(&lease.pid)
+            .ok()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            .is_some_and(|mp| live_pid == Some(u64::from(mp)));
+    if own_managed {
+        return true;
+    }
+    let Some(ul) = data.get("usage_ledger").and_then(Value::as_object) else {
+        return false;
+    };
+    if !ul.get("totals").is_some_and(Value::is_object) {
+        return false;
+    }
+    let expected_state = lease.pid.parent().map(|d| d.join("usage-state.json"));
+    match (ul.get("state_path"), expected_state) {
+        (Some(Value::String(actual)), Some(expected)) => paths_equal(Path::new(actual), &expected),
+        (Some(Value::Null), _) => true,
+        _ => false,
+    }
+}
+
 /// Returns PID and version metadata for the gateway managed by this home if it
 /// is currently serving `addr` (verified via PID file + `/api/status` PID match,
-/// or `/healthz` + active `.running` lease lock when local status requires a key).
+/// or `/healthz` + verified `.listen` address + active `.running` lease lock when
+/// local status requires a key).
 pub async fn managed_gateway_info(
     addr: SocketAddr,
     share_enabled: bool,
@@ -549,11 +777,7 @@ pub async fn managed_gateway_info(
         return None;
     }
     let managed_pid: u32 = fs::read_to_string(&pid_path).ok()?.trim().parse().ok()?;
-    let probe_addr = if addr.ip().is_unspecified() {
-        SocketAddr::from(([127, 0, 0, 1], addr.port()))
-    } else {
-        addr
-    };
+    let probe_addr = normalize_probe_addr(addr);
     if !probe_addr.ip().is_loopback() && !share_enabled {
         return None;
     }
@@ -583,6 +807,17 @@ pub async fn managed_gateway_info(
         });
     }
     if status_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        // Restrict 401 fallback strictly to the verified `.listen` address recorded
+        // for this HOME's managed lease so a 401/healthz server on another port is
+        // never misidentified as this HOME's running gateway.
+        let recorded_listen: SocketAddr = fs::read_to_string(&lease.listen)
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        if normalize_probe_addr(recorded_listen) != probe_addr {
+            return None;
+        }
         let health_resp = http
             .get(format!("http://{probe_addr}/healthz"))
             .send()
@@ -786,6 +1021,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
     let status = inspect();
     match cmd {
         Command::Status { json, .. } => {
+            let status = status.filter(|s| is_recognized_gateway_status(&lease, s));
             let managed_fallback = if status.is_none() {
                 rt.block_on(managed_gateway_info(addr, effective_share))
             } else {
@@ -1244,11 +1480,8 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 let _ = fs::remove_file(&lease.running);
             }
             let log_path = lease.log.clone();
-            reject_symlink_or_non_file(&log_path, "background log")?;
-            let log = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)?;
+            let config_path = setup::config_path().ok_or("missing config path")?;
+            let log = open_log_file(&log_path, &config_path)?;
             let log_start = log.metadata().map(|m| m.len()).unwrap_or(0);
             if let Err(e) = write_lease_file(&lease.listen, addr.to_string().as_bytes()) {
                 return Err(e.into());
@@ -1420,6 +1653,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(lease.pid, expected_pid);
+
+        // Hardlinked log or pid file targeting magpie-rust.env must be rejected.
+        fs::write(&cfg, "MAGPIE_RUST_MAX_ATTEMPTS=3\n").unwrap();
+        let log_hardlink = dir.path().join("magpie-rust.log");
+        fs::hard_link(&cfg, &log_hardlink).unwrap();
+        assert!(derive_lease_paths_from_config(&cfg).is_err());
+        fs::remove_file(&log_hardlink).unwrap();
     }
 
     #[test]

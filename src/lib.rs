@@ -323,27 +323,126 @@ struct Config {
     require_key_local: bool,
 }
 
-fn normalize_home_path(raw: &std::path::Path) -> std::path::PathBuf {
+fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\")
+            && !rest.starts_with("UNC\\")
+        {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// Resolves a directory path physically (following OS symlink semantics for `..`
+/// such as `H/a/..` where `a -> b/nested` resolves to `H/b` rather than `H`).
+/// Canonicalizes the deepest existing prefix and re-appends any non-existing tail.
+fn resolve_physical_dir_path(raw: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
-    let joined = if raw.is_absolute() {
+    let has_rel_comp = raw
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
+    if raw.is_absolute() && !has_rel_comp {
+        return raw.to_path_buf();
+    }
+
+    let abs = if raw.is_absolute() {
         raw.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
         cwd.join(raw)
     } else {
         return raw.to_path_buf();
     };
-    let mut out = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return strip_windows_verbatim(canon);
+    }
+
+    let mut cur = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        cur = parent;
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = strip_windows_verbatim(canon);
+            for part in tail.into_iter().rev() {
+                let p = std::path::Path::new(&part);
+                if p.components().all(|c| matches!(c, Component::CurDir)) {
+                    continue;
+                }
+                out.push(part);
             }
-            other => out.push(other.as_os_str()),
+            return out;
+        }
+    }
+
+    // Fallback when no existing prefix can be canonicalized: clean only `.` segments
+    // without lexically popping `..` across potential symlinks.
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        if !matches!(comp, Component::CurDir) {
+            out.push(comp.as_os_str());
         }
     }
     out
+}
+
+/// Normalizes a relative (or `.`/`..`-containing) `MAGPIE_RUST_CONFIG` path to an
+/// absolute path while preserving symlink detection on the final lease directory.
+fn normalize_config_path_env(raw: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+
+    let has_rel_comp = raw
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
+    if raw.is_absolute() && !has_rel_comp {
+        return raw.to_path_buf();
+    }
+    // Only normalize when the final segment is a normal file name (never `.` or `..`).
+    let Some(Component::Normal(file_name)) = raw.components().next_back() else {
+        return raw.to_path_buf();
+    };
+    let raw_parent = match raw.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let abs_parent = if raw_parent.is_absolute() {
+        raw_parent.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw_parent)
+    } else {
+        return raw.to_path_buf();
+    };
+
+    // If the final parent component is NOT `..` and is itself a symlink directory
+    // (e.g. `link-dir/custom.env`), keep that symlink segment intact so lease
+    // validation still refuses symlinked lease directories.
+    let parent_ends_in_dotdot = matches!(
+        raw_parent.components().next_back(),
+        Some(Component::ParentDir)
+    );
+    if !parent_ends_in_dotdot
+        && std::fs::symlink_metadata(&abs_parent).is_ok_and(|m| m.file_type().is_symlink())
+        && let Some(dir_name) = abs_parent.file_name()
+        && let Some(grand) = abs_parent.parent()
+    {
+        return resolve_physical_dir_path(grand)
+            .join(dir_name)
+            .join(file_name);
+    }
+
+    resolve_physical_dir_path(&abs_parent).join(file_name)
+}
+
+fn normalize_home_path(raw: &std::path::Path) -> std::path::PathBuf {
+    resolve_physical_dir_path(raw)
 }
 
 fn parse_bool_flag(raw: &str) -> Result<bool, String> {
@@ -524,8 +623,19 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             std::env::set_var("MAGPIE_RUST_HOME", &home_path);
             std::env::set_var("MAGPIE_RUST_CONFIG", &cfg);
         }
-    } else if !matches!(cmd, Some("plugin" | "mcp")) {
-        legacy::migrate_default_config_dir();
+    } else {
+        if let Some(raw_cfg) = std::env::var_os("MAGPIE_RUST_CONFIG").filter(|v| !v.is_empty()) {
+            let normalized = normalize_config_path_env(&std::path::PathBuf::from(&raw_cfg));
+            if normalized.as_os_str() != raw_cfg.as_os_str() {
+                // SAFETY: this runs before creating threads, as below.
+                unsafe {
+                    std::env::set_var("MAGPIE_RUST_CONFIG", &normalized);
+                }
+            }
+        }
+        if !matches!(cmd, Some("plugin" | "mcp")) {
+            legacy::migrate_default_config_dir();
+        }
     }
     let replace = cmd == Some("configure") || (cmd == Some("doctor") && preview);
     let config = if matches!(
@@ -608,10 +718,11 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         Ok(matches) => matches,
         Err(err) => err.exit(),
     };
-    let cli = match Cli::from_arg_matches(&matches) {
+    let mut cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => err.exit(),
     };
+    cli.home = cli.home.map(|h| normalize_home_path(&h));
     if let Command::Serve(config) = &cli.command
         && config.upstream.is_none()
         && !registry::load().is_ok_and(|reg| !reg.plugin_routes.is_empty())
