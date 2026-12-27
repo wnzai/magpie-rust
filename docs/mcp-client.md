@@ -38,6 +38,14 @@ magpie-rust mcp-client disconnect <client|all> (--project DIR | --home DIR | --g
 magpie-rust mcp-client deskdive-guide [client|all] [--json]
 ```
 
+### What does status verify?
+
+`configured` means the project or user file contains the expected command. For compatibility, JSON keeps `status: "connected"` and `connected: true`. The offline check reports `runtime_checked: false` and does not start a server or grant client approval.
+
+For an exact registration, `visible_servers` counts enabled servers available to that client in the current CLI configuration. A zero means you should check `magpie-rust mcp list` and each server's client scope. A null means the registry is busy or could not be read or verified. A positive count does not guarantee any tools. Use the same home as the client, and check project approval in Claude Code using `claude mcp list`. To start a reviewed server and inspect the per-client tool counts, run `magpie-rust mcp doctor --probe NAME --json --strict`.
+
+**中文**　`configured` 只表示配置已写好。状态查询不会启动后端，也不会替你批准工具。可见服务数为零时，请用 `magpie-rust mcp list` 核对服务是否启用、是否分配给当前客户端。服务可见也可能没有可用工具。Claude Code 项目还需在客户端里确认授权，可用 `claude mcp list` 查看。
+
 ### Integrated MCP Router Workflow
 
 1. **Register upstream MCP backends** (stored in `mcp.json` adjacent to `paths::config_path()`):

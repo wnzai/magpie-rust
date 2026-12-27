@@ -175,6 +175,17 @@ fn regular(path: &Path) -> Result<bool> {
 }
 
 pub(super) fn load(path: &Path) -> Result<Servers> {
+    read_config(path, fs2::FileExt::lock_shared)
+}
+
+pub(super) fn load_for_status(path: &Path) -> Result<Servers> {
+    read_config(path, fs2::FileExt::try_lock_shared)
+}
+
+fn read_config(
+    path: &Path,
+    acquire: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> Result<Servers> {
     if !regular(path)? {
         return Ok(Servers::new());
     }
@@ -183,7 +194,7 @@ pub(super) fn load(path: &Path) -> Result<Servers> {
         return Err("missing MCP lock");
     }
     let lock = fs::File::open(lock_path).map_err(|_| "cannot read mcp.lock")?;
-    fs2::FileExt::lock_shared(&lock).map_err(|_| "cannot lock mcp.lock")?;
+    acquire(&lock).map_err(|_| "cannot lock mcp.lock")?;
     load_locked(path)
 }
 

@@ -114,6 +114,14 @@ enum Command {
     },
 }
 
+/// Count visible routes once for a status report. Never start a backend or
+/// wait on a registry writer, and never export the registered commands.
+pub(crate) fn configured_visibility() -> Option<impl Fn(&str) -> usize> {
+    let path = crate::paths::config_path()?.with_file_name("mcp.json");
+    let servers = config::load_for_status(&path).ok()?;
+    Some(move |client: &str| servers.values().filter(|s| s.visible(client)).count())
+}
+
 pub(crate) fn run(args: McpArgs) -> std::result::Result<(), String> {
     let path = crate::paths::config_path()
         .ok_or("missing configuration path")?
