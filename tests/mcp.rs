@@ -22,6 +22,248 @@ fn cli(home: &TempDir, args: &[&str]) -> Command {
     cmd
 }
 
+#[test]
+fn plugin_shortcut_checks_approval_and_keeps_existing_policy() {
+    let home = TempDir::new().unwrap();
+    let source = home.path().join("tool.mjs");
+    let marker = home.path().join("executed");
+    let code = format!(
+        "import {{writeFileSync}} from 'node:fs'; writeFileSync({}, 'ran')",
+        json!(marker)
+    );
+    std::fs::write(&source, &code).unwrap();
+    let host = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+            .env_clear()
+            .arg("--home")
+            .arg(home.path())
+            .args(["plugin", "host", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let add = [
+        "add", "math", "--plugin", "calc", "--client", "openwork", "--client", "codex", "--client",
+        "openwork",
+    ];
+    let rejected = |args: &[&str]| assert!(!cli(&home, args).output().unwrap().status.success());
+    rejected(&add);
+    let path = source.to_str().unwrap();
+    let info = host(&["inspect", path]);
+    host(&[
+        "trust",
+        "--name",
+        "calc",
+        path,
+        "--sha256",
+        info["sha256"].as_str().unwrap(),
+    ]);
+    rejected(&add);
+    host(&["enable", "--name", "calc"]);
+    std::fs::write(&source, "throw Error('drift')").unwrap();
+    rejected(&add);
+    std::fs::write(&source, &code).unwrap();
+    rejected(&["add", "math", "--plugin", "calc"]);
+    rejected(&["add", "math", "--plugin", "calc", "--client", "unknown"]);
+    rejected(&[
+        "add",
+        "math",
+        "--plugin",
+        "calc",
+        "--client",
+        "openwork",
+        "--url",
+        "http://127.0.0.1/mcp",
+    ]);
+    rejected(&[
+        "add", "math", "--plugin", "calc", "--client", "openwork", "--", "other",
+    ]);
+    let dir = home.path().join(".config/magpie-rust");
+    let registry = dir.join("mcp.json");
+    assert!(!registry.exists());
+    let before = std::fs::read(dir.join("plugin-host.json")).unwrap();
+    #[cfg(not(unix))]
+    let mut register = cli(&home, &add);
+    #[cfg(unix)]
+    let (mut register, entry) = {
+        let link = home.path().join("magpie-rust");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_magpie-rust"), &link).unwrap();
+        let mut register = Command::new(&link);
+        register
+            .env_clear()
+            .arg("--home")
+            .arg(home.path())
+            .arg("mcp")
+            .args(add);
+        (
+            register,
+            home.path().canonicalize().unwrap().join("magpie-rust"),
+        )
+    };
+    let out = register.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hints = String::from_utf8(out.stdout).unwrap();
+    assert!(hints.contains("mcp doctor --probe math --json"));
+    assert!(hints.contains("Replace DIR with the original --home directory."));
+    assert!(!hints.contains(home.path().to_str().unwrap()));
+    let mut previews = hints
+        .lines()
+        .filter(|line| line.contains("mcp-client preview"));
+    for client in ["openwork", "codex"] {
+        assert!(
+            previews
+                .next()
+                .unwrap()
+                .contains(&format!("mcp-client preview {client} --project ."))
+        );
+    }
+    assert!(previews.next().is_none());
+    let config: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let server = &config["servers"]["math"];
+    assert_eq!(server["clients"], json!(["openwork", "codex"]));
+    assert_eq!(server["target"]["transport"], "stdio");
+    let argv = server["target"]["argv"].as_array().unwrap();
+    assert!(std::path::Path::new(argv[0].as_str().unwrap()).is_absolute());
+    #[cfg(unix)]
+    assert_eq!(argv[0], json!(entry));
+    assert_eq!(
+        argv[1..],
+        json!(["plugin", "host", "mcp", "--name", "calc"])
+            .as_array()
+            .unwrap()[..]
+    );
+    assert!(
+        cli(
+            &home,
+            &[
+                "policy",
+                "math",
+                "--client",
+                "openwork",
+                "--allow",
+                "calc_eval",
+                "--limit",
+                "1"
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let original = std::fs::read(&registry).unwrap();
+    rejected(&add);
+    assert_eq!(original, std::fs::read(&registry).unwrap());
+    assert_eq!(before, std::fs::read(dir.join("plugin-host.json")).unwrap());
+    assert!(!marker.exists());
+
+    let probe = |expected: &str| {
+        for strict in [false, true] {
+            let mut command = cli(&home, &["doctor", "--probe", "math", "--json"]);
+            if strict {
+                command.arg("--strict");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.success(), !strict);
+            let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(row[0]["state"], "error");
+            assert_eq!(row[0]["why"], "exited");
+            assert_eq!(row[0]["detail"], expected);
+            assert!(row[0]["hint"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(row[0]["tools"], 0);
+            for stream in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(path) && !text.contains("writeFileSync"));
+            }
+        }
+    };
+    probe("bun_unavailable");
+    std::fs::write(&source, "throw Error('drift')").unwrap();
+    probe("plugin_changed");
+    std::fs::write(&source, &code).unwrap();
+    host(&["disable", "--name", "calc"]);
+    probe("plugin_disabled");
+    host(&["uninstall", "--name", "calc"]);
+    probe("plugin_unregistered");
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_diagnostics_require_the_current_executable_and_standard_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let fake = home.path().join("magpie-rust");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho 'local plugin disabled, private stderr' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = env!("CARGO_BIN_EXE_magpie-rust");
+    for (name, exe) in [("foreign", fake.to_str().unwrap()), ("local", binary)] {
+        assert!(
+            cli(
+                &home,
+                &[
+                    "add",
+                    name,
+                    "--",
+                    exe,
+                    "plugin",
+                    "host",
+                    "mcp",
+                    "--name=calc",
+                    "--timeout",
+                    "1"
+                ]
+            )
+            .status()
+            .unwrap()
+            .success()
+        );
+    }
+    assert!(
+        cli(
+            &home,
+            &[
+                "add",
+                "invalid",
+                "--",
+                binary,
+                "plugin",
+                "host",
+                "mcp",
+                "--name",
+                "calc",
+                "--invalid"
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let output = cli(&home, &["doctor", "--probe", "--json", "--strict"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    for row in &rows.as_array().unwrap()[..2] {
+        assert_eq!(row["why"], "exited");
+        assert!(row["detail"].is_null() && row["hint"].is_null());
+    }
+    assert_eq!(rows[2]["detail"], "plugin_unregistered");
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("private stderr"));
+    }
+}
+
 #[cfg(unix)]
 fn run_fixture(script: &str) {
     let home = TempDir::new().unwrap();
@@ -225,7 +467,9 @@ async fn routed_local_plugin_uses_the_same_binary_and_home() {
     let Some(bun) = std::env::var_os("MAGPIE_TEST_BUN") else {
         return;
     };
-    for mode in ["explicit", "default", "xdg", "config"] {
+    for mode in [
+        "explicit", "default", "xdg", "config", "legacy", "claude", "openwork",
+    ] {
         check_routed_plugin(mode, &bun).await;
     }
 }
@@ -238,7 +482,7 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
         #[cfg(windows)]
         cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         match mode {
-            "explicit" => cmd.arg("--home").arg(home.path()),
+            "explicit" | "legacy" | "claude" | "openwork" => cmd.arg("--home").arg(home.path()),
             "default" => &mut cmd,
             "xdg" => cmd.env("XDG_CONFIG_HOME", home.path().join("test xdg")),
             "config" => cmd.env(
@@ -285,17 +529,68 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
         inspected["sha256"].as_str().unwrap(),
     ]);
     plugin(&["enable", "--name", "sample"]);
-    assert!(
+    let project_client = matches!(mode, "claude" | "openwork");
+    let client = if project_client { mode } else { "codex" };
+    let mut add = if mode == "legacy" {
         isolated(&[
             "mcp", "add", "local", "--client", "codex", "--", binary, "plugin", "host", "mcp",
-            "--name", "sample"
+            "--name", "sample",
         ])
-        .output()
-        .unwrap()
-        .status
-        .success()
-    );
-    let mut cmd = tokio::process::Command::from(isolated(&["mcp", "serve", "--client", "codex"]));
+    } else {
+        isolated(&[
+            "mcp", "add", "local", "--plugin", "sample", "--client", client,
+        ])
+    };
+    assert!(add.status().unwrap().success());
+    // Follow the project file as a client would. Building a fresh serve
+    // command here would hide a mismatch in the client name or --home.
+    let project = home.path().join("demo project");
+    let (file, key) = if mode == "openwork" {
+        ("opencode.jsonc", "mcp")
+    } else {
+        (".mcp.json", "mcpServers")
+    };
+    let config = project.join(file);
+    let original =
+        format!("{{\r\n  \"{key}\": {{\"existing\": {{\"command\":\"fixture\"}}}}\r\n}}\r\n");
+    let bind = |action| {
+        let out = isolated(&["mcp-client", action, client, "--project"])
+            .arg(&project)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let mut cmd = if project_client {
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(&config, &original).unwrap();
+        bind("preview");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        bind("connect");
+        let data: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let entry = &data[key]["magpie-rust"];
+        let argv = if mode == "openwork" {
+            serde_json::from_value::<Vec<String>>(entry["command"].clone()).unwrap()
+        } else {
+            let mut args = vec![entry["command"].as_str().unwrap().to_owned()];
+            args.extend(serde_json::from_value::<Vec<String>>(entry["args"].clone()).unwrap());
+            args
+        };
+        assert_eq!(
+            std::fs::canonicalize(&argv[0]).unwrap(),
+            std::fs::canonicalize(binary).unwrap()
+        );
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.env_clear().current_dir(&project).args(&argv[1..]);
+        #[cfg(windows)]
+        cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        cmd
+    } else {
+        tokio::process::Command::from(isolated(&["mcp", "serve", "--client", client]))
+    };
     let mut child = cmd
         .env("PATH", std::path::Path::new(bun).parent().unwrap())
         .stdin(Stdio::piped())
@@ -323,6 +618,10 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
             .contains("restart the host")
     );
     assert!(child.wait().await.unwrap().success());
+    if project_client {
+        bind("disconnect");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    }
 }
 
 #[tokio::test]

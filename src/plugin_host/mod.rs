@@ -25,7 +25,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Args)]
 pub(super) struct Named {
     #[arg(long)]
-    name: String,
+    pub(super) name: String,
 }
 
 #[derive(Subcommand)]
@@ -232,15 +232,44 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
+/// Validate the approval without loading or executing the plugin.
+pub(crate) fn check_mcp_plugin(name: &str) -> Result<()> {
+    registration(name)?.approval.check(None)
+}
+
+const UNKNOWN_PLUGIN: &str = "unknown local plugin, inspect and trust it first";
+const DISABLED_PLUGIN: &str = "local plugin disabled, use plugin host enable";
+
+/// Recheck local prerequisites after a host failure. Never forward child output.
+pub(super) fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)> {
+    match registration(name) {
+        Err(UNKNOWN_PLUGIN) => Some((
+            "plugin_unregistered",
+            "Review the plugin, then use plugin host inspect, trust and enable.",
+        )),
+        Err(DISABLED_PLUGIN) => Some((
+            "plugin_disabled",
+            "Review the approval, then use plugin host enable --name NAME.",
+        )),
+        Ok(entry) if entry.approval.check(None).is_err() => Some((
+            "plugin_changed",
+            "Check the source with plugin host inspect, review the new digest, then trust and enable it.",
+        )),
+        Ok(_) if worker::bun().is_err() => Some((
+            "bun_unavailable",
+            "Install Bun and put its directory on PATH, then retry the probe.",
+        )),
+        _ => None,
+    }
+}
+
 fn registration(name: &str) -> Result<Registration> {
     if !valid_name(name) {
         return Err("invalid local plugin name");
     }
-    let entry = load(&state_path()?)?
-        .remove(name)
-        .ok_or("unknown local plugin, inspect and trust it first")?;
+    let entry = load(&state_path()?)?.remove(name).ok_or(UNKNOWN_PLUGIN)?;
     if !entry.enabled {
-        return Err("local plugin disabled, use plugin host enable");
+        return Err(DISABLED_PLUGIN);
     }
     Ok(entry)
 }

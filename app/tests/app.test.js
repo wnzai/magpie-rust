@@ -1087,6 +1087,61 @@ describe("extensions panel", () => {
     app.stop();
   });
 
+  it("expires local diagnostics on plugin changes without re-probing or losing HTTP results", async () => {
+    const bridge = createBridge(runningMock);
+    const local = bridge.state.extensions.probes["docs-local"];
+    Object.assign(local, { state: "error", why: "exited", detail: "plugin_disabled" });
+    const spy = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    const result = (name) => root.querySelector(`[data-server="${name}"] [data-testid="ext-probe-result"]`);
+    const toggle = () => {
+      root.querySelector('[data-plugin="notes"] [data-ext-toggle-kind="plugin"]').click();
+      root.querySelector('[data-ext-confirm="yes"]').click();
+    };
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]")).not.toBeNull());
+    root.querySelector("[data-ext-probe-all]").click();
+    await vi.waitFor(() => expect(result("docs-local")?.textContent).toContain(messages.en.extProbeDetailPluginDisabled));
+    toggle();
+    await vi.waitFor(() => expect(result("docs-local")).toBeNull());
+    expect(result("search-http").textContent).toContain("Connection OK");
+    Object.assign(local, { state: "ok", why: null, detail: null });
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(result("docs-local")?.textContent).toContain("Connection OK"));
+    toggle();
+    await vi.waitFor(() => expect(result("docs-local")).toBeNull());
+    expect(result("search-http").textContent).toContain("Connection OK");
+    const filter = root.querySelector("[data-ext-filter]");
+    filter.value = "docs";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(result("docs-local")).not.toBeNull());
+    bridge.state.extensions.plugin_host.plugins.find((p) => p.name === "notes").status = "enabled";
+    root.querySelector('[data-ext-action="refresh"]').click();
+    await vi.waitFor(() => expect(result("docs-local")).toBeNull());
+    expect(root.querySelector("[data-ext-filter]").value).toBe("docs");
+    expect(spy.mock.calls.filter(([, args]) => args?.request?.action?.startsWith("mcp_probe"))).toHaveLength(3);
+    app.stop();
+  });
+
+  it.each(["all", "server"])("ignores a late local %s probe after plugin enable", async (scope) => {
+    const bridge = createBridge(runningMock);
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]")).not.toBeNull());
+    let finish;
+    vi.spyOn(bridge, "invoke").mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    root.querySelector(scope === "all" ? "[data-ext-probe-all]" : '[data-ext-probe-server="docs-local"]').click();
+    root.querySelector('[data-plugin="notes"] [data-ext-toggle-kind="plugin"]').click();
+    root.querySelector('[data-ext-confirm="yes"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-plugin="notes"]').textContent).toContain("Enabled"));
+    finish({ supported: true, results: Object.values(bridge.state.extensions.probes) });
+    await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]").disabled).toBe(false));
+    expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).toBeNull();
+    if (scope === "all") expect(root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]')).not.toBeNull();
+    app.stop();
+  });
+
   it("keeps MCP list, filter draft, and probe results visible when a localized plugin toggle fails", async () => {
     const bridge = createBridge(runningMock);
     const { app, root } = await mount(runningMock, ["en"], bridge);
@@ -1270,7 +1325,108 @@ describe("extensions panel", () => {
     // Quick-start client selector updates copyable mcp-client & plugin registration snippets cleanly.
     root.querySelector('[data-ext-guide-client="claude"]').click();
     expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("mcp-client connect claude --project");
-    expect(root.querySelector('[data-code="ext-plugin"]').textContent).toContain("mcp add calc --client claude");
+    expect(root.querySelector('[data-code="ext-plugin"]').textContent).toContain("mcp add calc --client claude -- /abs/path/to/magpie-rust plugin host mcp --name calc");
     app.stop();
+  });
+
+  it("renders actionable 8-language prompts only for the 4 plugin probe detail enums and ignores arbitrary hints/details", async () => {
+    const cases = [
+      ["plugin_disabled", "extProbeDetailPluginDisabled"],
+      ["plugin_unregistered", "extProbeDetailPluginUnregistered"],
+      ["plugin_changed", "extProbeDetailPluginChanged"],
+      ["bun_unavailable", "extProbeDetailBunUnavailable"],
+    ];
+    for (const locale of Object.keys(messages)) {
+      const mock = structuredClone(runningMock);
+      mock.extensions.mcp.servers = cases.map(([detail], idx) => ({
+        name: `plug${idx}`,
+        transport: "stdio",
+        enabled: true,
+        all_clients: false,
+        clients: ["codex"],
+        visible_clients: ["codex"],
+      }));
+      mock.extensions.mcp.servers.push({
+        name: "badraw",
+        transport: "stdio",
+        enabled: true,
+        all_clients: false,
+        clients: ["codex"],
+        visible_clients: ["codex"],
+      });
+      mock.extensions.probes = Object.fromEntries([
+        ...cases.map(([detail], idx) => [
+          `plug${idx}`,
+          {
+            name: `plug${idx}`,
+            state: "error",
+            why: "exited",
+            detail,
+            hint: "RAW_CLI_HINT_SECRET_/Users/owner/calc",
+            protocol: null,
+            list_ms: 12,
+            tools: 0,
+            clients: {},
+          },
+        ]),
+        [
+          "badraw",
+          {
+            name: "badraw",
+            state: "error",
+            why: "exited",
+            detail: "/Users/owner/untrusted_detail_error",
+            hint: "SECRET_HINT_NEVER_SHOW",
+            protocol: null,
+            list_ms: 8,
+            tools: 0,
+            clients: {},
+          },
+        ],
+      ]);
+      const { app, root } = await mount(mock, [locale]);
+      root.querySelector('[data-tab="extensions"]').click();
+      await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(5));
+      root.querySelector("[data-ext-probe-all]").click();
+      await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="ext-probe-result"]')).toHaveLength(5));
+
+      for (const [idx, [detail, key]] of cases.entries()) {
+        const el = root.querySelector(`[data-server="plug${idx}"] [data-testid="ext-probe-detail"]`);
+        expect(el).not.toBeNull();
+        expect(el.dataset.probeDetail).toBe(detail);
+        expect(el.textContent).toBe(messages[locale][key]);
+      }
+      expect(root.querySelector('[data-server="badraw"] [data-testid="ext-probe-detail"]')).toBeNull();
+      expect(root.innerHTML).not.toContain("RAW_CLI_HINT_SECRET");
+      expect(root.innerHTML).not.toContain("SECRET_HINT_NEVER_SHOW");
+      expect(root.innerHTML).not.toContain("untrusted_detail_error");
+      app.stop();
+    }
+  });
+
+  it("shows mcp add --plugin shorthand when supported and preserves absolute-path step on older CLIs", async () => {
+    const newMock = structuredClone(runningMock);
+    newMock.extensions.mcp.mcp_add_plugin_supported = true;
+    const { app: newApp, root: newRoot } = await mount(newMock, ["en"]);
+    newRoot.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(newRoot.querySelector('[data-code="ext-plugin"]')).not.toBeNull());
+    const shortSnippet = newRoot.querySelector('[data-code="ext-plugin"]').textContent;
+    expect(shortSnippet).toContain("magpie-rust mcp add math --plugin calc --client codex");
+    expect(shortSnippet).not.toContain("/abs/path/to/magpie-rust");
+    newRoot.querySelector('[data-ext-guide-client="openwork"]').click();
+    expect(newRoot.querySelector('[data-code="ext-plugin"]').textContent).toContain(
+      "magpie-rust mcp add math --plugin calc --client openwork",
+    );
+    newApp.stop();
+
+    const oldMock = structuredClone(runningMock);
+    oldMock.extensions.mcp.mcp_add_plugin_supported = false;
+    const { app: oldApp, root: oldRoot } = await mount(oldMock, ["en"]);
+    oldRoot.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(oldRoot.querySelector('[data-code="ext-plugin"]')).not.toBeNull());
+    expect(oldRoot.querySelector('[data-code="ext-plugin"]').textContent).toContain(
+      "magpie-rust mcp add calc --client codex -- /abs/path/to/magpie-rust plugin host mcp --name calc",
+    );
+    oldApp.stop();
   });
 });

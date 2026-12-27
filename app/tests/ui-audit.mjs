@@ -52,6 +52,7 @@ const SYNTHETIC_PII = [
   "sk-synthetic-inline-777",
   "sk-ext-argv-secret-666",
   "/Users/synthetic-private/plugin-dir",
+  "RAW_PROBE_HINT_SECRET_555",
 ];
 
 // 1. Static check: 100% i18n key parity on site/ across all 8 languages + forbidden palette check
@@ -220,6 +221,7 @@ const dashboardAuditMock = {
     ...structuredClone(runningMock.extensions),
     mcp: {
       ...structuredClone(runningMock.extensions.mcp),
+      mcp_add_plugin_supported: true,
       servers: runningMock.extensions.mcp.servers.map((s) => ({
         ...s,
         argv: ["/usr/local/bin/server", `--key=${SYNTHETIC_PII[5]}`],
@@ -231,6 +233,20 @@ const dashboardAuditMock = {
         ...p,
         path: SYNTHETIC_PII[6],
       })),
+    },
+    probes: {
+      ...structuredClone(runningMock.extensions.probes),
+      "search-http": {
+        name: "search-http",
+        state: "error",
+        why: "exited",
+        detail: "plugin_changed",
+        hint: SYNTHETIC_PII[7],
+        protocol: null,
+        list_ms: 19,
+        tools: 0,
+        clients: {},
+      },
     },
   },
 };
@@ -409,7 +425,9 @@ try {
         await page.goto(`${appUrl}?lang=${lang}&tab=extensions&static=1`, { waitUntil: "networkidle0" });
         await page.waitForSelector('[data-ext-probe-server="docs-local"]');
         await page.click('[data-ext-probe-server="docs-local"]');
-        await page.waitForSelector('[data-testid="ext-probe-result"]');
+        await page.waitForSelector('[data-server="docs-local"] [data-testid="ext-probe-result"]');
+        await page.click('[data-ext-probe-server="search-http"]');
+        await page.waitForSelector('[data-server="search-http"] [data-testid="ext-probe-detail"]');
         const res = await page.evaluate(IN_PAGE_AUDIT);
         dashMinContrast = Math.min(dashMinContrast, res.minContrast);
         const clipped = await page.evaluate((vw) => {
@@ -428,6 +446,9 @@ try {
         if (clipped.length) failures.push(`${label}: clipped buttons (${JSON.stringify(clipped[0])})`);
         if (res.contrastFailures.length) failures.push(`${label}: ${res.contrastFailures.length} contrast failures (e.g. ${JSON.stringify(res.contrastFailures[0])})`);
         if (errs.length) failures.push(`${label}: console errors: ${errs.join("; ")}`);
+        if (res.text.includes(SYNTHETIC_PII[7]) || res.html.includes(SYNTHETIC_PII[7])) {
+          failures.push(`${label}: leaked raw probe hint`);
+        }
         await page.close();
       }
     }

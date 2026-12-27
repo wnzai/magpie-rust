@@ -108,7 +108,7 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
       const clients = ["openwork", "opencode", "claude", "codex", "gemini", "cursor"];
       state.extensions ??= {
         clients,
-        mcp: { supported: true, probe_supported: false, mcp_client_supported: false, offline_ok: true, error: null, servers: [] },
+        mcp: { supported: true, probe_supported: false, mcp_client_supported: false, mcp_add_plugin_supported: false, offline_ok: true, error: null, servers: [] },
         plugin_host: { supported: false, error: null, plugins: [] },
         plugin_routes: { supported: true, error: null, routes: [] },
         probes: {},
@@ -162,6 +162,7 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
             name: s.name,
             state: "ok",
             why: null,
+            detail: null,
             protocol: "2025-06-18",
             list_ms: 18,
             tools: 1,

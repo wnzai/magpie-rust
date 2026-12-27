@@ -42,6 +42,12 @@ const SAFE_PROBE_WHY = new Set([
   "http",
   "protocol",
 ]);
+const PROBE_DETAIL_KEYS = {
+  plugin_disabled: "extProbeDetailPluginDisabled",
+  plugin_unregistered: "extProbeDetailPluginUnregistered",
+  plugin_changed: "extProbeDetailPluginChanged",
+  bun_unavailable: "extProbeDetailBunUnavailable",
+};
 const SAFE_PROTOCOL_RE = /^[0-9A-Za-z._-]{1,32}$/;
 const SAFE_DIGEST_PREFIX_RE = /^[0-9a-f]{6,16}$/i;
 const SAFE_LOOPBACK_RE = /^http:\/\/(127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}$/;
@@ -816,8 +822,13 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       } else if (row.drift === false) {
         parts.push(`<span class="tag ok">${escape(t("extProbePinnedOk"))}</span>`);
       }
-    } else if (typeof row.why === "string" && SAFE_PROBE_WHY.has(row.why)) {
-      parts.push(`<span class="mono bad">${escape(t("extProbeReason", { why: row.why }))}</span>`);
+    } else {
+      if (typeof row.why === "string" && SAFE_PROBE_WHY.has(row.why)) {
+        parts.push(`<span class="mono bad">${escape(t("extProbeReason", { why: row.why }))}</span>`);
+      }
+      if (typeof row.detail === "string" && Object.hasOwn(PROBE_DETAIL_KEYS, row.detail)) {
+        parts.push(`<span class="ext-probe-detail" data-testid="ext-probe-detail" data-probe-detail="${escape(row.detail)}">${escape(t(PROBE_DETAIL_KEYS[row.detail]))}</span>`);
+      }
     }
     return `<div class="ext-probe" data-testid="ext-probe-result">${parts.join("")}</div>`;
   }
@@ -828,7 +839,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const msgKey = kind === "mcp"
       ? (targetEnabled ? "extConfirmMcpEnable" : "extConfirmMcpDisable")
       : (targetEnabled ? "extConfirmPluginEnable" : "extConfirmPluginDisable");
-    const busy = app.ext.busyTarget === `${kind}:${name}`;
+    const busy = app.ext.loading || app.ext.busyTarget === `${kind}:${name}`;
     return `<div class="ext-confirm" data-testid="ext-confirm" role="alertdialog">
       <span>${escape(t(msgKey, { name }))}</span>
       <div class="ext-confirm-actions">
@@ -1049,12 +1060,17 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         code: JSON.stringify({ mcpServers: { "magpie-rust": { command: cmd, args } } }, null, 2),
       };
     })();
+    const mcpAddPluginSupported = Boolean(mcp?.mcp_add_plugin_supported);
+    const pluginRegisterCmd = mcpAddPluginSupported
+      ? `magpie-rust mcp add math --plugin calc --client ${guideClient}`
+      : `magpie-rust mcp add calc --client ${guideClient} -- /abs/path/to/magpie-rust plugin host mcp --name calc`;
     const pluginCmd = [
       "magpie-rust plugin host inspect /abs/path/to/plugin --json",
       "magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST",
       "magpie-rust plugin host enable --name calc",
-      `magpie-rust mcp add calc --client ${guideClient} -- /abs/path/to/magpie-rust plugin host mcp --name calc`,
+      pluginRegisterCmd,
     ].join("\n");
+    const pluginNoteKey = mcpAddPluginSupported ? "extQuickstartPluginShortNote" : "extQuickstartPluginNote";
     const guidePills = MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${guideClient === c ? "on" : ""}" data-ext-guide-client="${c}">${escape(clientLabel(c))}</button>`).join("");
 
     return `
@@ -1062,7 +1078,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <div class="card-head">
           <h2>${t("extTitle")}</h2>
           <div class="ext-head-actions">
-            <button type="button" data-ext-action="refresh" ${ext.loading ? "disabled" : ""}>${t("extRefresh")}</button>
+            <button type="button" data-ext-action="refresh" ${ext.loading || ext.busyTarget ? "disabled" : ""}>${t("extRefresh")}</button>
             ${probeSupported ? `<button type="button" class="primary" data-ext-probe-all ${enabledCount === 0 || ext.probing ? "disabled" : ""}>${ext.probing?.scope === "all" ? t("extProbing") : t("extProbeAll")}</button>` : ""}
           </div>
         </div>
@@ -1108,7 +1124,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           <div class="ext-guide-step" data-testid="ext-guide-plugin">
             <div class="ext-guide-head"><span>${escape(t("extQuickstartPlugin", { client: clientLabel(guideClient) }))}</span>${ph && !ph.supported ? `<span class="tag">${escape(t("extQuickstartPluginPrereq"))}</span>` : ""}<button type="button" data-copy="ext-plugin">${t("copy")}</button></div>
             <pre><code data-code="ext-plugin">${escape(pluginCmd)}</code></pre>
-            <span class="muted small">${escape(t("extQuickstartPluginNote"))}</span>
+            <span class="muted small">${escape(t(pluginNoteKey))}</span>
           </div>
         </div>
       </section>`;
@@ -1224,6 +1240,18 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     }
   }
 
+  function expireProbe(name) {
+    delete app.ext.probes[name];
+    app.ext.probing?.expired.add(name);
+  }
+
+  function expireLocalProbes() {
+    // A plugin can have several route aliases. The redacted list omits argv.
+    for (const server of app.ext.data?.mcp?.servers ?? []) {
+      if (server.transport === "stdio") expireProbe(server.name);
+    }
+  }
+
   async function loadExtensions({ preserveActionErrors = false } = {}) {
     if (app.ext.loading) return;
     app.ext.loading = true;
@@ -1236,13 +1264,18 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     render();
     try {
       const snap = await bridge.invoke("extensions", { request: { action: "snapshot" } });
+      const previous = app.ext.data;
+      if (previous && !preserveActionErrors &&
+          JSON.stringify(previous.plugin_host?.plugins) !== JSON.stringify(snap?.plugin_host?.plugins)) {
+        expireLocalProbes();
+      }
       app.ext.data = snap;
       app.ext.loaded = true;
       app.ext.probeUnsupported = !snap?.mcp?.probe_supported;
       const serverMap = new Map((snap?.mcp?.servers ?? []).map((s) => [s.name, s]));
-      for (const name of Object.keys(app.ext.probes)) {
-        const s = serverMap.get(name);
-        if (!s || !s.enabled) delete app.ext.probes[name];
+      for (const server of previous?.mcp?.servers ?? []) {
+        const current = serverMap.get(server.name);
+        if (!current?.enabled || current.transport !== server.transport) expireProbe(server.name);
       }
       if (app.ext.confirm) {
         const { kind, name, enabled } = app.ext.confirm;
@@ -1263,43 +1296,26 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     render();
   }
 
-  async function runMcpProbeAll() {
+  async function runMcpProbe(request) {
     if (app.ext.probing) return;
-    app.ext.probing = { scope: "all" };
+    const scope = request.action === "mcp_probe_all" ? "all" : "server";
+    const expired = new Set();
+    app.ext.probing = { scope, name: request.name, expired };
     app.ext.probeError = null;
     render();
     try {
-      const res = await bridge.invoke("extensions", { request: { action: "mcp_probe_all" } });
+      const res = await bridge.invoke("extensions", { request });
       if (res && res.supported === false) {
         app.ext.probeUnsupported = true;
       } else {
         for (const row of res?.results ?? []) {
-          if (row && typeof row.name === "string") app.ext.probes[row.name] = row;
+          if (typeof row?.name !== "string" || expired.has(row.name)) continue;
+          if (scope === "server" && row.name !== request.name) continue;
+          app.ext.probes[row.name] = row;
         }
       }
     } catch (err) {
-      app.ext.probeError = String(err?.message ?? err);
-    }
-    app.ext.probing = null;
-    render();
-  }
-
-  async function runMcpProbeServer(name) {
-    if (app.ext.probing || typeof name !== "string" || !name) return;
-    app.ext.probing = { scope: "server", name };
-    app.ext.probeError = null;
-    render();
-    try {
-      const res = await bridge.invoke("extensions", { request: { action: "mcp_probe_server", name } });
-      if (res && res.supported === false) {
-        app.ext.probeUnsupported = true;
-      } else {
-        for (const row of res?.results ?? []) {
-          if (row && typeof row.name === "string") app.ext.probes[row.name] = row;
-        }
-      }
-    } catch (err) {
-      app.ext.probeError = String(err?.message ?? err);
+      if (scope === "all" || !expired.has(request.name)) app.ext.probeError = String(err?.message ?? err);
     }
     app.ext.probing = null;
     render();
@@ -1307,7 +1323,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   async function confirmExtensionToggle() {
     const c = app.ext.confirm;
-    if (!c || app.ext.busyTarget) return;
+    if (!c || app.ext.busyTarget || app.ext.loading) return;
     const action = `${c.kind}_${c.enabled ? "enable" : "disable"}`;
     app.ext.busyTarget = `${c.kind}:${c.name}`;
     if (c.kind === "mcp") app.ext.mcpActionError = null;
@@ -1315,6 +1331,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     render();
     try {
       await bridge.invoke("extensions", { request: { action, name: c.name } });
+      if (c.kind === "plugin") expireLocalProbes();
+      else expireProbe(c.name);
       app.ext.confirm = null;
       app.ext.busyTarget = null;
       await loadExtensions();
@@ -1487,9 +1505,9 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.ext.guideClient = target.dataset.extGuideClient;
       render();
     } else if (target.dataset.extProbeAll !== undefined) {
-      await runMcpProbeAll();
+      await runMcpProbe({ action: "mcp_probe_all" });
     } else if (target.dataset.extProbeServer !== undefined) {
-      await runMcpProbeServer(target.dataset.extProbeServer);
+      await runMcpProbe({ action: "mcp_probe_server", name: target.dataset.extProbeServer });
     } else if (target.dataset.extToggleKind && target.dataset.extToggleName) {
       app.ext.confirm = {
         kind: target.dataset.extToggleKind,

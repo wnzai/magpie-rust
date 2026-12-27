@@ -81,8 +81,8 @@ Start:
 
 Routing:
   provider    Manage named upstream providers and multi-account pools
-  plugin      Inspect original Magpie plugins and select local gateway models
-  mcp         Manage MCP backends and serve a client over stdio
+  plugin      Manage trusted local plugins and original Magpie gateway routes
+  mcp         Register plugins or other MCP backends and serve clients
   mcp-client  Preview, connect, inspect, or disconnect client MCP configs
   group       Manage failover, round-robin, usage, and pace routing groups
   claude      Bind Claude Code to <provider/model | group/name | passthrough>
@@ -126,9 +126,9 @@ enum Command {
     Setup(wizard::SetupArgs),
     /// Import providers, multi-key pools, models, quotaGroups, and OAuth logins from original Magpie.
     ImportMagpie(import::ImportMagpieArgs),
-    /// Inspect original Magpie plugins and select local gateway models.
+    /// Manage trusted local plugins and original Magpie gateway routes.
     Plugin(plugin::PluginArgs),
-    /// Manage MCP backends and serve a client over stdio.
+    /// Register plugins or other MCP backends and serve clients.
     Mcp(mcp::McpArgs),
     /// Preview, connect, inspect, or disconnect MCP client configurations.
     McpClient(mcp_client::McpClientArgs),

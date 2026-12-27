@@ -3,7 +3,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     path::Path,
 };
@@ -261,6 +261,7 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
         }
         return Ok(());
     }
+    let mut hints = None;
     update(path, |servers| {
         match command {
             Command::Pin {
@@ -272,14 +273,40 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                 name,
                 argv,
                 url,
-                client,
+                plugin,
+                mut client,
                 timeout,
                 bearer_env,
                 share_stateless,
             } => {
-                let target = match url {
-                    Some(url) => Target::Http { url, bearer_env },
-                    None => Target::Stdio { argv },
+                if servers.contains_key(&name) {
+                    return Err("MCP server already exists");
+                }
+                let mut seen = BTreeSet::new();
+                client.retain(|name| seen.insert(name.clone()));
+                let target = match (url, plugin) {
+                    (Some(url), None) => Target::Http { url, bearer_env },
+                    (None, Some(plugin)) => {
+                        for client in &client {
+                            check_client(client)?;
+                        }
+                        crate::plugin::check_mcp_plugin(&plugin)?;
+                        let binary = crate::mcp_client::resolve_binary(None, false)
+                            .map_err(|_| "cannot resolve the current magpie-rust executable")?;
+                        hints = Some((name.clone(), client.clone()));
+                        Target::Stdio {
+                            argv: vec![
+                                binary,
+                                "plugin".into(),
+                                "host".into(),
+                                "mcp".into(),
+                                "--name".into(),
+                                plugin,
+                            ],
+                        }
+                    }
+                    (None, None) => Target::Stdio { argv },
+                    _ => return Err("conflicting MCP targets"),
                 };
                 let server = Server {
                     generation: None,
@@ -291,9 +318,7 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                     timeout,
                     target,
                 };
-                if servers.insert(name, server).is_some() {
-                    return Err("MCP server already exists");
-                }
+                servers.insert(name, server);
             }
             Command::Remove { name } => {
                 servers.remove(&name).ok_or("unknown MCP server")?;
@@ -317,7 +342,21 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
             _ => unreachable!(),
         }
         Ok(())
-    })
+    })?;
+    if let Some((name, clients)) = hints {
+        let home = if std::env::var_os("MAGPIE_RUST_HOME").is_some() {
+            println!("Replace DIR with the original --home directory.");
+            " --home DIR"
+        } else {
+            ""
+        };
+        println!("Registered {name}. Next steps (use the same configuration root)");
+        println!("  magpie-rust{home} mcp doctor --probe {name} --json");
+        for client in clients {
+            println!("  magpie-rust{home} mcp-client preview {client} --project .");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn update(path: &Path, change: impl FnOnce(&mut Servers) -> Result<()>) -> Result<()> {
