@@ -143,6 +143,12 @@ describe("format", () => {
 });
 
 describe("client snippets", () => {
+  it("quotes a literal config directory for both client commands", () => {
+    const [, codex, opencode] = snippets({ listen: "127.0.0.1:8787", model: "demo", configDir: "/Users/O'Brien/工作 $dir" });
+    expect(codex.code).toContain("cp -i '/Users/O'\\''Brien/工作 $dir'/codex.config.toml");
+    expect(opencode.code).toContain("OPENCODE_CONFIG='/Users/O'\\''Brien/工作 $dir'/opencode.json");
+  });
+
   it("match the README setup for each client", () => {
     const [claude, codex, opencode, gemini] = snippets({ listen: "127.0.0.1:9000", model: "m", configDir: "~/.config/magpie-rust" });
     expect(claude.code).toContain("ANTHROPIC_BASE_URL=http://127.0.0.1:9000");

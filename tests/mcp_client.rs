@@ -3394,3 +3394,103 @@ fn deskdive_guide_preserves_local_confirmation_and_matches_upstream_formats() {
             .is_none()
     );
 }
+
+#[test]
+fn status_separates_registration_from_visible_servers_and_runtime() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let h = home.path().to_str().unwrap();
+    let p = project.path().to_str().unwrap();
+    let report = |client: &str| {
+        run_json(
+            &[
+                "--home",
+                h,
+                "mcp-client",
+                "status",
+                client,
+                "--project",
+                p,
+                "--json",
+            ],
+            &[],
+        )["clients"][0]
+            .clone()
+    };
+    let human = |client: &str| {
+        let out = run_cli(
+            &["--home", h, "mcp-client", "status", client, "--project", p],
+            &[],
+        );
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for client in ["claude", "cursor"] {
+        run_json(
+            &[
+                "--home",
+                h,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                p,
+                "--json",
+            ],
+            &[],
+        );
+        let row = report(client);
+        assert_eq!(row["status"], "connected");
+        assert_eq!(row["connected"], true);
+        assert_eq!(row["runtime_checked"], false);
+        assert_eq!(row["visible_servers"], 0);
+    }
+    let config = home.path().join(".config/magpie-rust/mcp.json");
+    assert!(!config.exists());
+    let add = run_cli(
+        &[
+            "--home",
+            h,
+            "mcp",
+            "add",
+            "math",
+            "--client",
+            "claude",
+            "--",
+            "not-an-executable-for-status",
+            "PRIVATE_ARG",
+        ],
+        &[],
+    );
+    assert!(add.status.success(), "{:?}", add.stderr);
+    let original = fs::read(&config).unwrap();
+    assert_eq!(report("claude")["visible_servers"], 1);
+    assert_eq!(report("cursor")["visible_servers"], 0);
+    assert!(human("cursor").contains("No enabled MCP servers"));
+    let msg = human("claude");
+    assert!(msg.contains("configured") && msg.contains("approval") && msg.contains("not checked"));
+    assert!(!msg.contains("PRIVATE_ARG"));
+    assert_eq!(original, fs::read(&config).unwrap());
+    assert!(
+        run_cli(&["--home", h, "mcp", "disable", "math"], &[])
+            .status
+            .success()
+    );
+    assert_eq!(report("claude")["visible_servers"], 0);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(config.with_file_name("mcp.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    assert_eq!(report("claude")["visible_servers"], Value::Null);
+    drop(lock);
+    assert_eq!(report("claude")["visible_servers"], 0);
+    fs::write(&config, b"PRIVATE_DATA").unwrap();
+    let row = report("claude");
+    assert_eq!(row["visible_servers"], Value::Null);
+    assert_eq!(row["status"], "connected");
+    assert!(!row.to_string().contains("PRIVATE_DATA"));
+    assert!(human("claude").contains("visibility unknown"));
+    assert_eq!(fs::read(config).unwrap(), b"PRIVATE_DATA");
+}

@@ -122,7 +122,7 @@ pub enum McpClientCmd {
         #[command(flatten)]
         scope: ScopeFlags,
     },
-    /// Show MCP registration status, target paths, and conflict/proxy diagnostics.
+    /// Inspect client registration and visible servers offline. This does not test connections.
     Status {
         #[arg(value_enum, default_value_t = ClientArg::All)]
         client: ClientArg,
@@ -2444,6 +2444,7 @@ fn run_status(
     let binary = resolve_binary(scope_flags.binary.as_deref(), false)?;
     let clients = client_arg.expand();
 
+    let visibility = std::cell::LazyCell::new(crate::mcp::configured_visibility);
     let mut items = Vec::new();
     for client in clients {
         match resolve_target_path(client, &scope) {
@@ -2530,6 +2531,8 @@ fn run_status(
                                 notes.extend(extra);
                                 entry["connected"] = json!(true);
                                 entry["status"] = json!("connected");
+                                entry["visible_servers"] =
+                                    json!(visibility.as_ref().map(|count| count(client.as_str())));
                                 entry["command"] = json!(spec.binary);
                                 entry["args"] = json!(spec.args);
                             }
@@ -2564,6 +2567,9 @@ fn run_status(
         }
     }
 
+    for item in &mut items {
+        item["runtime_checked"] = json!(false);
+    }
     let report = json!({
         "action": "status",
         "scope": scope.label(),
@@ -2685,12 +2691,30 @@ fn format_status_human(report: &Value) -> String {
             let status = item["status"].as_str().unwrap_or("?");
             let path = item["path"].as_str().unwrap_or("-");
             let mark = match status {
-                "connected" => "✓",
+                "connected" if item["visible_servers"].as_u64().unwrap_or_default() == 0 => "!",
+                "connected" => "·",
                 "connected_outdated" | "conflict" | "error" | "invalid_config"
                 | "boundary_error" | "metadata_error" => "!",
                 _ => "·",
             };
-            out.push_str(&format!("  {mark} {name:<10} {status:<20} {path}\n"));
+            let label = if status == "connected" {
+                "configured"
+            } else {
+                status
+            };
+            out.push_str(&format!("  {mark} {name:<10} {label:<20} {path}\n"));
+            if status == "connected" {
+                match item["visible_servers"].as_u64() {
+                    Some(0) => out.push_str("    No enabled MCP servers visible to this client. Check `mcp list` and client scope.\n"),
+                    Some(n) => out.push_str(&format!("    Visible servers: {n}. Tool availability not checked.\n")),
+                    None => out.push_str("    Server visibility unknown. Check the local registry with `mcp list`.\n"),
+                }
+                if name == "claude" && scope == "project" {
+                    out.push_str(
+                        "    Check project approval in Claude Code with `claude mcp list`.\n",
+                    );
+                }
+            }
             if let Some(err) = item["error"].as_str().or_else(|| item["reason"].as_str()) {
                 out.push_str(&format!("    {err}\n"));
             }

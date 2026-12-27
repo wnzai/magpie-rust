@@ -2623,3 +2623,44 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
 
 #[path = "gateway/block_patterns.rs"]
 mod block_patterns;
+
+#[cfg(unix)]
+#[test]
+fn init_commands_are_copyable_in_a_fresh_home_with_spaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("O'Brien 工作 $dir");
+    std::fs::create_dir(&home).unwrap();
+    let init = run_cli(&home, &["init", "--upstream", "http://127.0.0.1:9"]);
+    assert!(init.status.success());
+    let text = String::from_utf8(init.stdout).unwrap();
+    let dir = home.join(".config/magpie-rust");
+    for client in ["Codex:", "OpenCode:"] {
+        let line = text
+            .lines()
+            .find_map(|s| s.trim().strip_prefix(client))
+            .unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .current_dir(&home)
+            .arg("-ec")
+            .arg(format!(
+                "opencode() {{ printf '%s' \"$OPENCODE_CONFIG\"; }}\n{line}"
+            ))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if client == "Codex:" {
+            assert_eq!(
+                std::fs::read(home.join(".codex/magpie-rust.config.toml")).unwrap(),
+                std::fs::read(dir.join("codex.config.toml")).unwrap()
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                dir.join("opencode.json").to_string_lossy()
+            );
+        }
+    }
+}
