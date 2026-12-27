@@ -84,6 +84,16 @@ fn preview_and_commit_revalidate_both_versions_and_never_execute() {
     run(home, &["disable", "--name", "calc"], true);
     run(home, &apply, false);
     run(home, &["enable", "--name", "calc"], true);
+    run(home, &apply, false);
+    let fresh = run(home, &["update", "--name", "calc", &second], true);
+    let apply = [
+        "update",
+        "--name",
+        "calc",
+        &second,
+        "--accept",
+        fresh["review"].as_str().unwrap(),
+    ];
     run(home, &apply, true);
     assert_eq!(row(home)["status"], "disabled");
     assert_eq!(row(home)["previous"]["version"], "1");
@@ -108,6 +118,8 @@ fn preview_and_commit_revalidate_both_versions_and_never_execute() {
     assert_eq!(restored["status"], "disabled");
     assert!(restored["previous"].is_null());
     run(home, &restore, false);
+    run(home, &["enable", "--name", "calc"], true);
+    run(home, &apply, false);
 }
 
 #[test]

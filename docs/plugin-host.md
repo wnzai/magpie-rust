@@ -16,7 +16,7 @@ Unpack verifies the compressed bytes before reading the archive. It strips the n
 
 The command accepts one gzip stream with regular files and directories, a package.json with a name and version, and a supported entry. It rejects links, special files, duplicate paths, traversal, PAX and GNU extension records. Limits are 64 MiB compressed, 80 MiB of tar data, 64 MiB of files, 8192 tree entries including implicit directories and the root, and 32 levels. Archive permissions and ownership are discarded.
 
-The report lists files, total bytes and manifest fields to review. Its `source` matches the inspect result. Integrity verifies the archive against your chosen value. Review every file and import, including bundled dependencies, before deciding whether to run the code. Unpack runs no scripts, installs no dependencies and writes no registration. After review, run inspect and compare the entry and SHA-256 to the report. To update an existing registration, use a fresh directory and repeat trust with the same name and the new reviewed SHA-256. The new approval starts disabled.
+The report lists files, total bytes and manifest fields to review. Its `source` matches the inspect result. Integrity verifies the archive against your chosen value. Review every file and import, including bundled dependencies, before deciding whether to run the code. Unpack runs no scripts, installs no dependencies and writes no registration. After review, run inspect and compare the entry and SHA-256 to the report. To update an existing registration, use a fresh directory and follow the version switch instructions below.
 
 ## Register and serve
 
@@ -78,7 +78,9 @@ magpie-rust plugin host enable --name calc
 
 Each switch leaves the plugin disabled. After enabling it, restart the affected host or reconnect the client. An update keeps one previous approval, with no file copies. Rollback still works if the new copy breaks, provided the old files remain unchanged. A further update replaces that history. Rollback, re-trusting or uninstalling clears it. No automatic downloads, version ordering, dependency installation or publisher verification. Already dispatched work can finish.
 
-更新只保留上一次的批准记录，不复制文件。新版损坏时，只要旧目录未变就能回退。再次更新会覆盖记录，回退、重新信任或卸载会清除记录。请自行核实来源及版本顺序，命令不会下载插件或安装依赖。已发出的请求仍可能完成。
+Disabling, replacing or rolling back an approval invalidates existing MCP plugin sessions and old switch previews, even if you return to the same files.
+
+更新只保留上一次的批准记录，不复制文件。新版损坏时，只要旧目录未变就能回退。再次更新会覆盖记录，回退、重新信任或卸载会清除记录。禁用或更换批准记录后，旧 MCP 插件会话及切换预览失效，即使回退到相同文件也需重新连接和预览。请自行核实来源及版本顺序，命令不会下载插件或安装依赖。已发出的请求仍可能完成。
 
 ## Reproducing the compatibility check
 

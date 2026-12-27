@@ -274,8 +274,17 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
     let result = request(&mut child, json!(2), "tools/call", call.clone()).await;
     assert_eq!(result["result"]["content"][0]["text"], "hello");
     plugin(&["disable", "--name", "sample"]);
-    let denied = request(&mut child, json!(3), "tools/call", call).await;
+    let denied = request(&mut child, json!(3), "tools/call", call.clone()).await;
     assert_eq!(denied["result"]["isError"], true);
+    plugin(&["enable", "--name", "sample"]);
+    let stale = request(&mut child, json!(4), "tools/call", call).await;
+    assert_eq!(stale["result"]["isError"], true);
+    assert!(
+        stale["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("restart the host")
+    );
     assert!(child.wait().await.unwrap().success());
 }
 

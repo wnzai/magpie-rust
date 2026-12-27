@@ -94,8 +94,14 @@ struct Approval {
 struct Registration {
     approval: Approval,
     enabled: bool,
+    #[serde(default)]
+    generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<Approval>,
+}
+
+fn generation() -> Result<Option<u64>> {
+    getrandom::u64().map(Some).map_err(|_| BAD_STATE)
 }
 
 type Registry = BTreeMap<String, Registration>;
@@ -162,6 +168,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
                 Registration {
                     approval,
                     enabled: false,
+                    generation: generation()?,
                     previous: None,
                 },
             );
@@ -176,10 +183,11 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             json!({"name":plugin.name,"action":"enabled"})
         }
         Command::Disable(plugin) => {
-            entries
+            let entry = entries
                 .get_mut(&plugin.name)
-                .ok_or("unknown local plugin")?
-                .enabled = false;
+                .ok_or("unknown local plugin")?;
+            entry.enabled = false;
+            entry.generation = generation()?;
             json!({"name":plugin.name,"action":"disabled"})
         }
         Command::Uninstall(plugin) => {
@@ -204,7 +212,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
-fn active(name: &str) -> Result<Approval> {
+fn registration(name: &str) -> Result<Registration> {
     if !valid_name(name) {
         return Err("invalid local plugin name");
     }
@@ -214,7 +222,7 @@ fn active(name: &str) -> Result<Approval> {
     if !entry.enabled {
         return Err("local plugin disabled, use plugin host enable");
     }
-    Ok(entry.approval)
+    Ok(entry)
 }
 
 impl Approval {

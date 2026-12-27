@@ -858,6 +858,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures-util",
+ "getrandom 0.4.4",
  "http-body-util",
  "regex",
  "reqwest",
