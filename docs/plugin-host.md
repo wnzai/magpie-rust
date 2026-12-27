@@ -29,7 +29,7 @@ magpie-rust mcp add math --client codex -- /absolute/path/to/magpie-rust plugin 
 magpie-rust mcp serve --client codex
 ~~~
 
-The router starts the backend on demand and exposes math__calc_eval, math__calc_convert and math__calc_date. The backend inherits the router's Magpie-Rust configuration path and PATH. If you used --home DIR, pass it to both router commands before mcp.
+The router starts the backend on demand and exposes math__calc_eval, math__calc_convert and math__calc_date. For the absolute path to the same executable followed by `plugin host mcp`, the router passes its resolved Magpie-Rust configuration path, including default and XDG locations. It keeps HOME and XDG_CONFIG_HOME out of the child environment. If you used --home DIR, pass it to both router commands before mcp.
 
 Each list or call starts a new Bun process with a private copy of the reviewed files. The digest covers relative paths, contents and the selected entry. Version changes and dependency edits require another inspection, trust and enable. Restart the server after changing an approval. A disabled or removed registration blocks subsequent calls, including in existing sessions. An already running invocation can finish. The default worker timeout is 30 seconds, adjustable with --timeout 1 through 600. Each input line and worker result is limited to 4 MiB. The host discards worker logs and reports generic failures to avoid printing private inputs.
 
