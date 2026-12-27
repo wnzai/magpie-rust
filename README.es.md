@@ -32,8 +32,9 @@ Tu pasarela local en Rust puede probar otro modelo. Pon límites por tarea, cons
 Usa claves API, modelos locales o cuentas OAuth compatibles con Claude Code, Codex, OpenCode y Gemini CLI.
 
 ```sh
-brew trust wnzai/tap
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
 ```
 
 Abre el asistente y consulta el consumo

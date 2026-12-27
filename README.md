@@ -32,8 +32,9 @@ Let a local Rust gateway try your backup model. Set a budget for the task, watch
 Use API keys, local models or supported OAuth accounts with Claude Code, Codex, OpenCode and Gemini CLI.
 
 ```sh
-brew trust wnzai/tap
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
 ```
 
 Run the interactive setup and check usage

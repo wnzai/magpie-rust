@@ -32,8 +32,9 @@
 为 Claude Code、Codex、OpenCode 和 Gemini CLI 配置 API Key、本地模型或支持的 OAuth 账号。
 
 ```sh
-brew trust wnzai/tap
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
 ```
 
 运行配置向导，再查看用量

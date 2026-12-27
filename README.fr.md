@@ -32,8 +32,9 @@ Votre passerelle locale en Rust peut essayer un modèle de secours. Fixez des li
 Utilisez des clés API, des modèles locaux ou des comptes OAuth compatibles avec Claude Code, Codex, OpenCode et Gemini CLI.
 
 ```sh
-brew trust wnzai/tap
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
 ```
 
 Lancez l’assistant et consultez la consommation

@@ -32,8 +32,9 @@
 Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 지원되는 OAuth 계정을 사용하세요.
 
 ```sh
-brew trust wnzai/tap
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
 ```
 
 설정 마법사를 실행하고 사용량 확인

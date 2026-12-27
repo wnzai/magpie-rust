@@ -32,8 +32,9 @@ Dein lokales Rust-Gateway kann ein Ersatzmodell anfragen. Setze Limits pro Aufga
 Nutze API-Schlüssel, lokale Modelle oder unterstützte OAuth-Konten für Claude Code, Codex, OpenCode und Gemini CLI.
 
 ```sh
-brew trust wnzai/tap
-brew install wnzai/tap/magpie-rust
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
 ```
 
 Einrichtung starten und Verbrauch prüfen
