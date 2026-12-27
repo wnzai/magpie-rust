@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-labelledby="title desc">
-  <title id="title">Magpie-Rust — 7.70 MiB seatbelt for coding agents</title>
-  <desc id="desc">Animated dark-mode banner showing Magpie-Rust routing requests from Claude Code and Codex through 127.0.0.1:8787, auto-failing over from Anthropic 429 to OpenAI 200 OK in a 7.70 MiB pure Rust binary with 5.6 MiB RAM and +65 microseconds p50 latency.</desc>
+  <title id="title">Magpie-Rust — 7.73 MiB seatbelt for coding agents</title>
+  <desc id="desc">Animated dark-mode banner showing Magpie-Rust routing requests from Claude Code and Codex through 127.0.0.1:8787, auto-failing over from Anthropic 429 to OpenAI 200 OK in a 7.73 MiB pure Rust binary with 5.5 MiB RAM and +67 microseconds p50 latency.</desc>
   <defs>
     <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
       <circle cx="1.5" cy="1.5" r="1" fill="#FFFFFF" opacity="0.09"/>
@@ -82,6 +82,11 @@
       .tag-429, .tag-200 { opacity: 1 !important; }
       .wire-ok { stroke-opacity: 1 !important; }
     }
+    .compact { display: none; }
+    @media (max-width: 620px) {
+      .wide { display: none; }
+      .compact { display: inline; }
+    }
   </style>
 
   <!-- Canvas -->
@@ -90,6 +95,7 @@
   <rect width="1200" height="340" rx="24" fill="url(#glowBlue)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="338.5" rx="23.25" fill="none" stroke="rgba(255,255,255,0.11)" stroke-width="1.5"/>
 
+  <g class="wide">
   <!-- Left Typography & Specs -->
   <g transform="translate(46, 46)">
     <!-- Eyebrow pill -->
@@ -99,22 +105,22 @@
     <text x="104" y="19.5" class="sans" font-size="11.5" font-weight="500" fill="#94A3B8">· macOS arm64 · local bench</text>
 
     <!-- Display Selling-Point Numbers (no duplicate H1) -->
-    <text x="0" y="96" class="sans" font-size="46" font-weight="800" fill="#F8FAFC" letter-spacing="-2.0">7.70 MiB · +65 µs</text>
+    <text x="0" y="96" class="sans" font-size="46" font-weight="800" fill="#F8FAFC" letter-spacing="-2.0">7.73 MiB · +67 µs</text>
     <text x="0" y="132" class="sans" font-size="18.5" font-weight="600" fill="#CBD5E1" letter-spacing="-0.3">A Rust seatbelt for coding agents.</text>
     <text x="0" y="159" class="sans" font-size="13.5" fill="#94A3B8">429 failover · task budgets · MCP · in-memory redaction · phone pause</text>
 
     <!-- Spec Metric Strip -->
     <g transform="translate(0, 188)">
       <rect x="0" y="0" width="124" height="58" rx="14" fill="#141419" stroke="rgba(255,255,255,0.1)"/>
-      <text x="14" y="23" class="mono" font-size="19" font-weight="700" fill="#F8FAFC">7.70 MiB</text>
+      <text x="14" y="23" class="mono" font-size="19" font-weight="700" fill="#F8FAFC">7.73 MiB</text>
       <text x="14" y="43" class="sans" font-size="11" font-weight="600" fill="#60A5FA">Single binary</text>
 
       <rect x="134" y="0" width="124" height="58" rx="14" fill="#141419" stroke="rgba(255,255,255,0.1)"/>
-      <text x="148" y="23" class="mono" font-size="19" font-weight="700" fill="#F8FAFC">5.6 MiB</text>
+      <text x="148" y="23" class="mono" font-size="19" font-weight="700" fill="#F8FAFC">5.5 MiB</text>
       <text x="148" y="43" class="sans" font-size="11" font-weight="600" fill="#94A3B8">Idle RAM</text>
 
       <rect x="268" y="0" width="124" height="58" rx="14" fill="#141419" stroke="rgba(255,255,255,0.1)"/>
-      <text x="282" y="23" class="mono" font-size="19" font-weight="700" fill="#F8FAFC">+65 µs</text>
+      <text x="282" y="23" class="mono" font-size="19" font-weight="700" fill="#F8FAFC">+67 µs</text>
       <text x="282" y="43" class="sans" font-size="11" font-weight="600" fill="#34D399">JSON p50</text>
 
       <rect x="402" y="0" width="124" height="58" rx="14" fill="#F8FAFC"/>
@@ -211,5 +217,19 @@
       </animateMotion>
       <animate attributeName="opacity" dur="4.8s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.45;0.47;0.73;0.79;1"/>
     </circle>
+  </g>
+  </g>
+  <g class="compact" text-anchor="middle" font-weight="700">
+    <path d="M320 170h110m340 0h110" stroke="#64748B" stroke-width="9"/>
+    <path d="m393 149 21 21-21 21m445-42 21 21-21 21" stroke="#F8FAFC" stroke-width="9" fill="none"/>
+    <rect x="36" y="57" width="290" height="226" rx="30" fill="#0B0B0E" stroke="#FCA5A5" stroke-width="4"/>
+    <text x="181" y="135" class="sans" font-size="44" fill="#F8FAFC">Anthropic</text>
+    <text x="181" y="236" class="mono" font-size="91" fill="#FCA5A5">429</text>
+    <rect x="430" y="57" width="340" height="226" rx="30" fill="#F8FAFC"/>
+    <text x="600" y="148" class="sans" font-size="50" fill="#0B0B0E">Magpie-Rust</text>
+    <text x="600" y="217" class="mono" font-size="45" fill="#0B0B0E">failover</text>
+    <rect x="874" y="57" width="290" height="226" rx="30" fill="#0B0B0E" stroke="#6EE7B7" stroke-width="4"/>
+    <text x="1019" y="135" class="sans" font-size="44" fill="#F8FAFC">OpenAI</text>
+    <text x="1019" y="236" class="mono" font-size="91" fill="#6EE7B7">200</text>
   </g>
 </svg>

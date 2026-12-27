@@ -24,15 +24,15 @@
 
 サブスクを優先し、API キーを予備に。レート制限時の切り替え、タスクごとの上限設定、スマホからの新規リクエストの一時停止に対応します。
 
-**CLI** `7.70 MiB` · **待機時**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
+**CLI** `7.73 MiB` · **待機時**&nbsp;`5.5 MiB` · **JSON**&nbsp;`+67 µs p50`
 
-<p><sub>ローカル計測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
+<p><sub>ローカル計測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.1 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
-**[▶ 429 をシミュレート](https://wnzai.github.io/magpie-rust/?lang=ja#live-demo)** · **[🌐 公式サイト](https://wnzai.github.io/magpie-rust/?lang=ja)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
+**[▶ 429 をシミュレート](https://wnzai.github.io/magpie-rust/?lang=ja#live-demo)** · **[🌐 公式サイト](https://wnzai.github.io/magpie-rust/?lang=ja)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-android-v0.14.1-vc49-release.apk)**
 
-**[インストール不要のデモ](https://wnzai.github.io/magpie-rust/?lang=ja#live-demo) · [初回起動と警告](docs/first-run.md)**
+**[Calc で MCP を試す](docs/calc-quickstart.md) · [初回起動と警告](docs/first-run.md)**
 
 
 ```sh
@@ -80,7 +80,7 @@ Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデ�
   <img src="assets/showcase-light.svg" alt="エージェント → 127.0.0.1:8787 の magpie-rust → 429 自動切替・OpenAI ↔ Anthropic ブリッジ・スマホ遮断を備えたプロバイダープール。" width="960" />
 </picture>
 
-## MCP とローカルプラグイン · v0.14.0
+## MCP とローカルプラグイン · v0.14.1
 
 6 種類のクライアントを Bun なしで MCP に接続。確認済みのツール、Chat プロバイダー、ミドルウェアの実行には Bun を別途インストールします。
 
@@ -107,20 +107,25 @@ Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデ�
   magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
   magpie-rust plugin host enable --name calc
   ```
+
+  ```sh
+  magpie-rust mcp add math --plugin calc --client openwork
+  magpie-rust mcp doctor --probe math --json --strict
+  ```
   [ローカル Bun プラグイン/ミドルウェア](docs/plugin-host.md) · [プロバイダーホスト](docs/plugin-provider-host.md) · [ワーカー再利用](docs/plugin-reuse-experiment.md)
 - **本家 Magpie ループバックブリッジ:** プラグイン OAuth ログイン、管理対象アカウント/自動更新、完全な `moejs`/`magpie.hooks`、GUI ページ、Library 同期が必要な場合のみ併用してください。[プラグインブリッジ](docs/plugin-bridge.md)
 
 </details>
 
-アップグレード・台帳検証・ダウングレード手順は [v0.14.0 リリースノート](docs/releases/v0.14.0.md) を参照してください。
+アップグレード・台帳検証・ダウングレード手順は [v0.14.1 リリースノート](docs/releases/v0.14.1.md) を参照してください。
 
 更新後に古いゲートウェイが稼働中なら、status、doctor、up がバージョンの不一致を通知します。`magpie-rust down && magpie-rust up` で再起動してください。Homebrew 7 ではインストール前に `brew trust wnzai/tap` を実行します。
 
 ### 移行できる機能
 
-Magpie-Rust v0.14.0 と yetone/magpie v0.1.7847 を比較します。純 Rust の MCP ルーター/Hub、OpenWork 対応 `mcp-client` 配線、デスクトップ拡張 UI、および任意のローカル Bun ツール/Chat プロバイダー/Chat ミドルウェアホストを利用できます。プラグイン OAuth ログイン、完全な JS/`magpie.hooks`、GUI ページ、Library 同期、意図ルーティングには Magpie を維持してください。
+Magpie-Rust v0.14.1 と yetone/magpie v0.1.7847 を比較します。純 Rust の MCP ルーター/Hub、OpenWork 対応 `mcp-client` 配線、デスクトップ拡張 UI、および任意のローカル Bun ツール/Chat プロバイダー/Chat ミドルウェアホストを利用できます。プラグイン OAuth ログイン、完全な JS/`magpie.hooks`、GUI ページ、Library 同期、意図ルーティングには Magpie を維持してください。
 
-Magpie-Rust v0.14.0 · yetone/magpie v0.1.7847 · [比較資料](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [テストの根拠](docs/migration.md)
+Magpie-Rust v0.14.1 · yetone/magpie v0.1.7847 · [比較資料](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [テストの根拠](docs/migration.md)
 
 | 機能 | 対応状況 | 移行の判断 |
 | --- | --- | --- |
@@ -182,7 +187,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 Windows x64 では CLI の ZIP またはデスクトップ版の MSI をダウンロードし、インストール前にチェックサムを照合します。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.1/scripts/install.sh | sh -s -- v0.14.1
 ```
 
 ```sh
@@ -204,26 +209,29 @@ macOS arm64 / x86_64 · Linux x86_64 対応。スクリプトが `.sha256` を�
 
 </details>
 
-[リリースノート](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [未解決の Issue](https://github.com/wnzai/magpie-rust/issues) · [未マージの PR](https://github.com/wnzai/magpie-rust/pulls) · [貢献ガイド](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+[リリースノート](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.1) · [未解決の Issue](https://github.com/wnzai/magpie-rust/issues) · [未マージの PR](https://github.com/wnzai/magpie-rust/pulls) · [貢献ガイド](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 AI エージェントに任せる
 
 > github.com/wnzai/magpie-rust から magpie-rust をインストールし（`brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` またはチェックサム検証スクリプト）、`magpie-rust provider add` でプロバイダーを追加、フェイルオーバーグループを作成、`magpie-rust claude group/<name>` でエージェントを割り当て、`magpie-rust up` と `magpie-rust doctor` を実行し、有料リクエストを送らずに `magpie-rust quota` を表示してください。
 
-### ダウンロード（v0.14.0）
+### ダウンロード（v0.14.1）
 
 | macOS | Windows | Linux | Android 遮断端末 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-android-v0.14.1-vc49-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-android-v0.14.1-vc49-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **macOS デスクトップ版** · macOS では、まず同じリリースの `SHA256SUMS.txt` と DMG の SHA-256 を照合してください。DMG は未署名です。マウント後、内部の `.app` に対して `codesign --verify --deep --strict` を実行します。アプリと 2 つの実行ファイルは ad-hoc 署名のみで、Apple Developer ID による署名も Apple の公証もありません。この署名は開発者の身元を証明できず、Gatekeeper が起動を許可する保証もありません。
 >
 > スクリプトはマウント前に DMG を `SHA256SUMS.txt` と照合し、既存の設定を保持します。[macOS の検証手順](docs/deployment.md#macos-desktop-dmg)をご覧ください。
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- --desktop v0.14.0
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.1/scripts/install.sh | sh -s -- --desktop v0.14.1
 > ```
+
+> [!TIP]
+> **更新の確認**　CLI では `magpie-rust update` を実行します。デスクトップでは **設定 → アップデート**、Android では **Check for updates** を選択します。自動確認は `magpie-rust update --auto off`、`MAGPIE_RUST_NO_UPDATE_CHECK=1` またはアプリの設定で無効にできます。
 
 > [!NOTE]
 > **注記：** サイトの対話デモ、GIF、スクリーンショットはシミュレーション／モックデータを使用しており、あなたのマシンへの接続や課金 API 呼び出しは行いません。実ゲートウェイとローカルモックの検証は [ローカル検証](docs/migration.md#try-it-locally) を参照してください。
@@ -254,7 +262,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 接続失敗、429、明示的なクォータ枯渇（402/422）で切り替えることがあります。POST の 5xx やタイムアウトで処理結果が不明な場合は --shared-idempotency と共通の Idempotency-Key を使うか、--failover-on-5xx を明示的に指定します。再送には費用がかかる場合があります。
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.0 リリースノート](docs/releases/v0.14.0.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.1 リリースノート](docs/releases/v0.14.1.md)
 
 
 - **利用上限** — 本文のバイト数をリクエストごとに、合計バイト数と回数を X-Magpie-Task-Id ごとに制限します。HTTP 400 の error.message に変更すべき引数を示し、reason、estimate、limit を返します。
@@ -274,11 +282,11 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 Linux x86_64 · macOS arm64 — 最新リリースを .sha256 で検証して ~/.local/bin にインストールします。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.1/scripts/install.sh | sh -s -- v0.14.1
 magpie-rust --version
 ```
 
-必要に応じて表示された `export PATH=...` で `~/.local/bin` を追加してください。バージョン指定は `... | sh -s -- v0.14.0`
+必要に応じて表示された `export PATH=...` で `~/.local/bin` を追加してください。バージョン指定は `... | sh -s -- v0.14.1`
 
 Windows x86_64 — ZIP と .sha256 をダウンロードし、Get-FileHash で検証します。 [デプロイ手順](docs/deployment.md#install-a-github-release)
 
@@ -414,7 +422,7 @@ Magpie-Rust は 3 つの実行層を明確に分離し、すべてオプトイ�
 
 <sub>Magpie-Rust Desktop v0.12.3 の実際の画面（モックのステータスで描画。実際の課金リクエストではありません）：可逆なクライアント接続、フェイルオーバー履歴、タスク別上限、ローカルで拒否したリクエスト。</sub>
 
-[Magpie-Rust Desktop v0.14.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.14.1](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.1) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 [macOS の検証手順](docs/deployment.md#macos-desktop-dmg)をご覧ください。 Windows のインストーラーは未署名で、SmartScreen が警告を表示する場合があります。
 
@@ -562,9 +570,9 @@ Claude Code・Codex・OpenCode は `429` を上流のレート制限と見なし
 
 | ドキュメント | 内容 |
 | --- | --- |
-| [リリースノート（`v0.14.0`）](docs/releases/v0.14.0.md) | ネイティブ MCP ルーター/Hub/オンデマンド/pin/probe、`mcp-client` と OpenWork、デスクトップ Extensions、任意 Bun ホスト、台帳確認とアップグレード/復元手順 |
+| [リリースノート（`v0.14.1`）](docs/releases/v0.14.1.md) | ネイティブ MCP ルーター/Hub/オンデマンド/pin/probe、`mcp-client` と OpenWork、デスクトップ Extensions、任意 Bun ホスト、台帳確認とアップグレード/復元手順 |
 | [変更履歴（CHANGELOG）](CHANGELOG.md) | バージョンごとの変更一覧 |
-| [移行・検証ガイド](docs/migration.md) | 実行モード、機能比較（`v0.14.0` vs `yetone/magpie v0.1.7847`）、ローカルテスト、復元手順、CLI サイズ検証 |
+| [移行・検証ガイド](docs/migration.md) | 実行モード、機能比較（`v0.14.1` vs `yetone/magpie v0.1.7847`）、ローカルテスト、復元手順、CLI サイズ検証 |
 | [MCP ルーティングと Hub](docs/mcp.md) | stdio ルーター、クライアント別ポリシー、`--probe`、`pin`、[ループバック Hub](docs/mcp-hub.md)、[オンデマンド発見](docs/mcp-on-demand.md) |
 | [MCP クライアント配線と OpenWork](docs/mcp-client.md) | OpenWork を含む 6 クライアントの競合回避 `mcp-client` 配線・解除と任意の読み取り専用 DeskDive 例 |
 | [ローカル Bun プラグインとミドルウェア](docs/plugin-host.md) | 任意の Bun ツールホスト、独立 `unpack`/`update`/`rollback`、Chat ミドルウェア、[プロバイダーホスト](docs/plugin-provider-host.md)、[ワーカー再利用](docs/plugin-reuse-experiment.md)、[本家ブリッジ](docs/plugin-bridge.md) |

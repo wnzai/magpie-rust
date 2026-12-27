@@ -5,6 +5,13 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-27
+
+- Register a reviewed, enabled plugin using `mcp add NAME --plugin PLUGIN --client CLIENT`. See the [Calc walkthrough](docs/calc-quickstart.md).
+- Diagnose missing Bun and missing, disabled or changed plugins in the CLI and Desktop. Add `--strict` to fail a script after printing all probe results.
+- Preserve inline JSONC, comments and empty objects when disconnecting MCP clients. Stage the model registry before binding a client and roll back failed saves.
+- Restore the illustrated README and interactive demo links in eight languages.
+
 ## [0.14.0] - 2026-12-27
 
 ### Added

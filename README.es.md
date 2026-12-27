@@ -24,15 +24,15 @@
 
 Usa tu suscripción primero y una clave API de reserva. Limita las solicitudes por tarea y pausa las nuevas desde el móvil.
 
-**CLI** `7.70 MiB` · **En reposo**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
+**CLI** `7.73 MiB` · **En reposo**&nbsp;`5.5 MiB` · **JSON**&nbsp;`+67 µs p50`
 
-<p><sub>Medición local · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
+<p><sub>Medición local · macOS arm64 · <a href="docs/benchmarks.json">v0.14.1 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
-**[▶ Simular un 429](https://wnzai.github.io/magpie-rust/?lang=es#live-demo)** · **[🌐 Sitio web](https://wnzai.github.io/magpie-rust/?lang=es)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
+**[▶ Simular un 429](https://wnzai.github.io/magpie-rust/?lang=es#live-demo)** · **[🌐 Sitio web](https://wnzai.github.io/magpie-rust/?lang=es)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-android-v0.14.1-vc49-release.apk)**
 
-**[Probar sin instalar](https://wnzai.github.io/magpie-rust/?lang=es#live-demo) · [Primer inicio y avisos](docs/first-run.md)**
+**[Probar MCP con Calc](docs/calc-quickstart.md) · [Primer inicio y avisos](docs/first-run.md)**
 
 
 ```sh
@@ -80,7 +80,7 @@ Un grupo puede probar un proveedor de reserva tras un HTTP 429. Por defecto, un 
   <img src="assets/showcase-light.svg" alt="Agentes → magpie-rust en 127.0.0.1:8787 → pool de proveedores con failover en 429, puente OpenAI ↔ Anthropic y parada móvil." width="960" />
 </picture>
 
-## MCP y complementos locales · v0.14.0
+## MCP y complementos locales · v0.14.1
 
 Conecta seis clientes MCP sin Bun. Instala Bun por separado para ejecutar herramientas, proveedores de Chat o middleware que hayas revisado.
 
@@ -107,20 +107,25 @@ Conecta seis clientes MCP sin Bun. Instala Bun por separado para ejecutar herram
   magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
   magpie-rust plugin host enable --name calc
   ```
+
+  ```sh
+  magpie-rust mcp add math --plugin calc --client openwork
+  magpie-rust mcp doctor --probe math --json --strict
+  ```
   [Plugins y middleware Bun](docs/plugin-host.md) · [Host de proveedores](docs/plugin-provider-host.md) · [Reutilización de workers](docs/plugin-reuse-experiment.md)
 - **Puente loopback de Magpie original:** conserva Magpie original solo si necesitas OAuth de plugins, cuentas/actualizaciones gestionadas, hooks completos `moejs`/`magpie.hooks`, páginas GUI o sincronización de Library. [Puente de plugins](docs/plugin-bridge.md)
 
 </details>
 
-Pasos de actualización, verificación de registro y reversión: [notas de v0.14.0](docs/releases/v0.14.0.md).
+Pasos de actualización, verificación de registro y reversión: [notas de v0.14.1](docs/releases/v0.14.1.md).
 
 Tras actualizar, status, doctor y up avisan si sigue activa una versión anterior. Reiníciala con `magpie-rust down && magpie-rust up`. En Homebrew 7 ejecuta `brew trust wnzai/tap` antes de instalar.
 
 ### ¿Qué se puede migrar?
 
-Compara Magpie-Rust v0.14.0 con yetone/magpie v0.1.7847. Magpie-Rust incluye enrutador/Hub MCP en Rust puro, enlace `mcp-client` (con OpenWork), panel Desktop Extensions y un host local opcional de Bun para herramientas, proveedores Chat y middleware Chat revisados; conserva Magpie para OAuth de plugins, hooks JS completos/`magpie.hooks`, páginas GUI, sincronización de Library y enrutamiento por intención.
+Compara Magpie-Rust v0.14.1 con yetone/magpie v0.1.7847. Magpie-Rust incluye enrutador/Hub MCP en Rust puro, enlace `mcp-client` (con OpenWork), panel Desktop Extensions y un host local opcional de Bun para herramientas, proveedores Chat y middleware Chat revisados; conserva Magpie para OAuth de plugins, hooks JS completos/`magpie.hooks`, páginas GUI, sincronización de Library y enrutamiento por intención.
 
-Magpie-Rust v0.14.0 · yetone/magpie v0.1.7847 · [Fuentes](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Pruebas](docs/migration.md)
+Magpie-Rust v0.14.1 · yetone/magpie v0.1.7847 · [Fuentes](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Pruebas](docs/migration.md)
 
 | Función | Cobertura | Decisión de migración |
 | --- | --- | --- |
@@ -182,7 +187,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 En Windows x64 descarga el ZIP de la CLI o el MSI de escritorio y verifica la suma de comprobación antes de instalar.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.1/scripts/install.sh | sh -s -- v0.14.1
 ```
 
 ```sh
@@ -204,26 +209,29 @@ macOS arm64 / x86_64 · Linux x86_64. El script verifica el `.sha256` e instala 
 
 </details>
 
-[Notas de versión](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [Incidencias abiertas](https://github.com/wnzai/magpie-rust/issues) · [PR abiertas](https://github.com/wnzai/magpie-rust/pulls) · [Contribuir](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+[Notas de versión](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.1) · [Incidencias abiertas](https://github.com/wnzai/magpie-rust/issues) · [PR abiertas](https://github.com/wnzai/magpie-rust/pulls) · [Contribuir](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 O deja que tu agente lo haga
 
 > Instala magpie-rust desde github.com/wnzai/magpie-rust (con `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` o el instalador verificado), añade mis proveedores con `magpie-rust provider add`, crea un grupo de failover, asigna mi agente con `magpie-rust claude group/<name>`, ejecuta `magpie-rust up` y `magpie-rust doctor` y muestra `magpie-rust quota` sin hacer ninguna petición de pago.
 
-### Descargas (v0.14.0)
+### Descargas (v0.14.1)
 
 | macOS | Windows | Linux | Interruptor Android |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-android-v0.14.1-vc49-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-android-v0.14.1-vc49-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.1/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **Escritorio en macOS** · En macOS, compara primero el SHA-256 del DMG con `SHA256SUMS.txt` de la misma versión. El DMG no está firmado. Tras montarlo, ejecuta `codesign --verify --deep --strict` sobre la `.app` que contiene. La app y sus dos ejecutables solo tienen firmas ad-hoc, sin firma de Apple Developer ID ni notarización de Apple. Estas firmas no acreditan la identidad del desarrollador ni garantizan que Gatekeeper permita la ejecución.
 >
 > El script comprueba el DMG con `SHA256SUMS.txt` antes de montarlo y conserva tu configuración. Consulta la [verificación en macOS](docs/deployment.md#macos-desktop-dmg).
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- --desktop v0.14.0
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.1/scripts/install.sh | sh -s -- --desktop v0.14.1
 > ```
+
+> [!TIP]
+> **Buscar actualizaciones** — Ejecuta `magpie-rust update` en la terminal. En la aplicación de escritorio, abre **Ajustes → Actualizaciones**. En Android, pulsa **Check for updates**. Desactiva la comprobación automática con `magpie-rust update --auto off`, con `MAGPIE_RUST_NO_UPDATE_CHECK=1` o desde la aplicación.
 
 > [!NOTE]
 > **Nota:** la demo interactiva del sitio, los GIF y las capturas de escritorio usan datos simulados o de prueba y nunca tocan tu equipo ni envían solicitudes de pago. Para probar la pasarela real contra servidores HTTP simulados locales, consulta [Pruebas locales](docs/migration.md#try-it-locally).
@@ -274,11 +282,11 @@ Un fallo de conexión, 429 o agotamiento explícito de cuota (402/422) puede act
 Linux x86_64 · macOS arm64 — El instalador verifica la última versión con .sha256 y la instala en ~/.local/bin.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.1/scripts/install.sh | sh -s -- v0.14.1
 magpie-rust --version
 ```
 
-Si hace falta, añade `~/.local/bin` con el `export PATH=...` indicado. Para fijar la versión usa `... | sh -s -- v0.14.0`
+Si hace falta, añade `~/.local/bin` con el `export PATH=...` indicado. Para fijar la versión usa `... | sh -s -- v0.14.1`
 
 Windows x86_64 — Descarga el ZIP y .sha256 y verifica con Get-FileHash. [Despliegue](docs/deployment.md#install-a-github-release)
 
@@ -414,7 +422,7 @@ Magpie-Rust separa claramente tres modos de ejecución, todos opcionales bajo de
 
 <sub>Magpie-Rust Desktop v0.12.3, interfaz real renderizada con datos de estado simulados (no es una ejecución de pago): conexión reversible de clientes, historial de conmutación, presupuestos por tarea y solicitudes bloqueadas en local.</sub>
 
-[Magpie-Rust Desktop v0.14.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.14.1](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.1) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 Consulta la [verificación en macOS](docs/deployment.md#macos-desktop-dmg). Los instaladores de Windows no están firmados y SmartScreen puede mostrar advertencias.
 
@@ -562,9 +570,9 @@ Claude Code, Codex y OpenCode interpretan `429` como una limitación temporal de
 
 | Documento | Contenido |
 | --- | --- |
-| [Notas de la versión (`v0.14.0`)](docs/releases/v0.14.0.md) | Enrutador/Hub MCP nativo, `--on-demand`/`pin`/`probe`, `mcp-client` + OpenWork, Desktop Extensions, host Bun opcional, verificación de uso y reversión |
+| [Notas de la versión (`v0.14.1`)](docs/releases/v0.14.1.md) | Enrutador/Hub MCP nativo, `--on-demand`/`pin`/`probe`, `mcp-client` + OpenWork, Desktop Extensions, host Bun opcional, verificación de uso y reversión |
 | [Registro de cambios (`CHANGELOG`)](CHANGELOG.md) | Historial completo versión por versión |
-| [Guía de migración](docs/migration.md) | Modos de ejecución, comparación (`v0.14.0` vs `yetone/magpie v0.1.7847`), pruebas locales, reversión y tamaño de la CLI |
+| [Guía de migración](docs/migration.md) | Modos de ejecución, comparación (`v0.14.1` vs `yetone/magpie v0.1.7847`), pruebas locales, reversión y tamaño de la CLI |
 | [Enrutamiento MCP y Hub](docs/mcp.md) | Enrutador stdio, políticas por cliente, `--probe`, `pin`, [Hub loopback](docs/mcp-hub.md) y [descubrimiento bajo demanda](docs/mcp-on-demand.md) |
 | [Enlace de clientes MCP y OpenWork](docs/mcp-client.md) | Enlace/reversión sin conflictos `mcp-client` para 6 clientes (incluido OpenWork) y ejemplos opcionales de DeskDive |
 | [Plugins y middleware locales con Bun](docs/plugin-host.md) | Host Bun opcional de herramientas, `unpack`/`update`/`rollback`, middleware Chat, [host de proveedores](docs/plugin-provider-host.md), [reutilización de workers](docs/plugin-reuse-experiment.md) y [puente original](docs/plugin-bridge.md) |
