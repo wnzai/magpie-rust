@@ -2855,6 +2855,218 @@ fn preview_all_detects_shared_file_and_shadowing_conflicts_and_allows_separate_d
 }
 
 #[test]
+fn inline_non_empty_jsonc_objects_roundtrip_byte_exact_and_preserve_user_edits_across_clients() {
+    let cases: &[(&str, &str, &[u8])] = &[
+        // Exact project-inline.py OpenWork regression (CRLF + comment + single-line non-empty mcp)
+        (
+            "openwork",
+            "opencode.jsonc",
+            b"{\r\n  // workspace header\r\n  \"mcp\": {\"pinned\": {\"type\":\"local\",\"command\":[\"test\"]}},\r\n  \"custom\": {\"keep\":true}\r\n}\r\n",
+        ),
+        // OpenWork with LF, trailing comma, and block comment inside single-line mcp
+        (
+            "openwork",
+            "opencode.jsonc",
+            b"{\n  \"mcp\": { \"pinned\": {\"type\":\"local\",\"command\":[\"test\"]}, /* keep */ },\n  \"custom\": {\"keep\":true}\n}\n",
+        ),
+        // OpenCode v2 inline `mcp.servers` with CRLF
+        (
+            "opencode",
+            "opencode.jsonc",
+            b"{\r\n  // opencode header\r\n  \"mcp\": {\"servers\": {\"pinned\": {\"type\":\"local\",\"command\":[\"test\"]}}},\r\n  \"custom\": {\"keep\":true}\r\n}\r\n",
+        ),
+        // Claude project `.mcp.json` single-line non-empty `mcpServers` with CRLF
+        (
+            "claude",
+            ".mcp.json",
+            b"{\r\n  \"mcpServers\": {\"pinned\": {\"command\":\"test\",\"args\":[]}}\r\n}\r\n",
+        ),
+        // Gemini project `.gemini/settings.json` single-line non-empty `mcpServers` with LF
+        (
+            "gemini",
+            ".gemini/settings.json",
+            b"{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\"pinned\": {\"command\":\"test\",\"args\":[]}}\n}\n",
+        ),
+        // Cursor project `.cursor/mcp.json` single-line non-empty `mcpServers` with no trailing LF
+        (
+            "cursor",
+            ".cursor/mcp.json",
+            b"{\"mcpServers\": {\"pinned\": {\"command\":\"test\",\"args\":[]}}}",
+        ),
+    ];
+
+    for (idx, (client, rel_path, original)) in cases.iter().enumerate() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let home2 = base.path().join("home2");
+        let project = base.path().join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&home2).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        let cfg = project.join(rel_path);
+        if let Some(parent) = cfg.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&cfg, original).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let home_str = home.to_str().unwrap();
+        let home2_str = home2.to_str().unwrap();
+        let proj_str = project.to_str().unwrap();
+
+        // Preview leaves original bytes completely untouched.
+        let prev = run_json(
+            &[
+                "--home",
+                home_str,
+                "mcp-client",
+                "preview",
+                client,
+                "--project",
+                proj_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(prev["clients"][0]["status"], "added", "case {idx} {client}");
+        assert_eq!(fs::read(&cfg).unwrap(), *original, "case {idx} {client}");
+
+        // Connect -> verify status -> immediate disconnect restores EXACT bytes and mode!
+        let conn = run_json(
+            &[
+                "--home",
+                home_str,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                proj_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(conn["clients"][0]["status"], "added", "case {idx} {client}");
+
+        let st = run_json(
+            &[
+                "--home",
+                home_str,
+                "mcp-client",
+                "status",
+                client,
+                "--project",
+                proj_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            st["clients"][0]["status"], "connected",
+            "case {idx} {client}"
+        );
+
+        let disc = run_json(
+            &[
+                "--home",
+                home_str,
+                "mcp-client",
+                "disconnect",
+                client,
+                "--project",
+                proj_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            disc["clients"][0]["status"], "removed",
+            "case {idx} {client}"
+        );
+        assert_eq!(
+            fs::read(&cfg).unwrap(),
+            *original,
+            "byte-exact immediate roundtrip failed on case {idx} ({client})"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&cfg).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "mode changed on case {idx} ({client})"
+            );
+        }
+
+        // Connect -> update --home -> user edits sibling field -> disconnect preserves user edit!
+        let _ = run_json(
+            &[
+                "--home",
+                home_str,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                proj_str,
+                "--json",
+            ],
+            &[],
+        );
+        let upd = run_json(
+            &[
+                "--home",
+                home2_str,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                proj_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            upd["clients"][0]["status"], "updated",
+            "case {idx} {client}"
+        );
+        let edited = fs::read_to_string(&cfg)
+            .unwrap()
+            .replace("\"pinned\"", "\"pinned_edited\"");
+        fs::write(&cfg, edited).unwrap();
+
+        let disc2 = run_json(
+            &[
+                "--home",
+                home2_str,
+                "mcp-client",
+                "disconnect",
+                client,
+                "--project",
+                proj_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            disc2["clients"][0]["status"], "removed",
+            "case {idx} {client}"
+        );
+        let expected_after_edit = String::from_utf8(original.to_vec())
+            .unwrap()
+            .replace("\"pinned\"", "\"pinned_edited\"");
+        assert_eq!(
+            fs::read_to_string(&cfg).unwrap(),
+            expected_after_edit,
+            "user edit not preserved byte-exact on case {idx} ({client})"
+        );
+    }
+}
+
+#[test]
 fn deskdive_guide_preserves_local_confirmation_and_matches_upstream_formats() {
     let guide = run_json(&["mcp-client", "deskdive-guide", "--json"], &[]);
     assert_eq!(

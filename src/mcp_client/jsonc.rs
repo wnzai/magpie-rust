@@ -209,24 +209,48 @@ pub(crate) fn set_path(raw: &str, path: &[&str], value: &Value) -> Result<String
         };
         if let Some(existing) = members.iter().rfind(|m| m.key == key) {
             // Replace only the existing value span, preserving any JSONC comments the user
-            // added inside the managed object (e.g. across `--home` updates).
+            // added inside the managed object (e.g. across `--home` updates) and keeping
+            // single-line entries inline when possible.
+            let existing_multiline =
+                normalized[existing.value.span.start..existing.value.span.end].contains('\n');
             let member_indent = line_indent_at(&normalized, existing.key_span.start);
             let inner_comments = extract_comments(&normalized, existing.value.span);
-            let mut formatted = format_json_value(value, &member_indent, &meta.indent_unit)?;
-            if !inner_comments.is_empty()
-                && let Some(rest) = formatted.strip_prefix("{\n")
-            {
-                let child_indent = format!("{member_indent}{}", meta.indent_unit);
-                let mut rebuilt = String::with_capacity(formatted.len() + 64);
-                rebuilt.push_str("{\n");
-                for comment in &inner_comments {
-                    rebuilt.push_str(&child_indent);
-                    rebuilt.push_str(comment);
-                    rebuilt.push('\n');
-                }
-                rebuilt.push_str(rest);
-                formatted = rebuilt;
-            }
+            let formatted =
+                if !existing_multiline && inner_comments.iter().all(|c| c.starts_with("/*")) {
+                    let compact = serde_json::to_string(value).map_err(|e| e.to_string())?;
+                    if !inner_comments.is_empty()
+                        && let Some(rest) = compact.strip_prefix('{')
+                    {
+                        let mut rebuilt = String::with_capacity(compact.len() + 64);
+                        rebuilt.push('{');
+                        for comment in &inner_comments {
+                            rebuilt.push(' ');
+                            rebuilt.push_str(comment);
+                        }
+                        rebuilt.push(' ');
+                        rebuilt.push_str(rest);
+                        rebuilt
+                    } else {
+                        compact
+                    }
+                } else {
+                    let mut pretty = format_json_value(value, &member_indent, &meta.indent_unit)?;
+                    if !inner_comments.is_empty()
+                        && let Some(rest) = pretty.strip_prefix("{\n")
+                    {
+                        let child_indent = format!("{member_indent}{}", meta.indent_unit);
+                        let mut rebuilt = String::with_capacity(pretty.len() + 64);
+                        rebuilt.push_str("{\n");
+                        for comment in &inner_comments {
+                            rebuilt.push_str(&child_indent);
+                            rebuilt.push_str(comment);
+                            rebuilt.push('\n');
+                        }
+                        rebuilt.push_str(rest);
+                        pretty = rebuilt;
+                    }
+                    pretty
+                };
             let mut out = String::with_capacity(normalized.len() + formatted.len());
             out.push_str(&normalized[..existing.value.span.start]);
             out.push_str(&formatted);
@@ -448,8 +472,8 @@ fn insert_object_member(
 
     if members.is_empty() {
         let child_indent = format!("{obj_indent}{indent_unit}");
-        let formatted_val = format_json_value(value, &child_indent, indent_unit)?;
         if !has_comments_inside(src, obj.span) {
+            let formatted_val = format_json_value(value, &child_indent, indent_unit)?;
             let mut out = String::with_capacity(src.len() + formatted_val.len() + 32);
             out.push_str(&src[..obj.span.start + 1]);
             out.push('\n');
@@ -462,26 +486,62 @@ fn insert_object_member(
             out.push_str(&src[close_brace..]);
             return Ok(out);
         }
-        // Empty object with comments inside: insert before closing brace.
-        let (insert_pos, prefix_nl) = insertion_point_before_close(src, close_brace);
+        // Empty object with comments inside: if `}` is on its own line, insert as a clean
+        // indented line; if `}` shares a line with a block comment (e.g. `{ /* keep */ }`),
+        // insert inline right before `}` so disconnect restores the exact original bytes.
+        let (insert_pos, inline_close) = insertion_point_before_close(src, close_brace);
+        if inline_close {
+            let compact_val = serde_json::to_string(value).map_err(|e| e.to_string())?;
+            let mut out = String::with_capacity(src.len() + compact_val.len() + 32);
+            out.push_str(&src[..insert_pos]);
+            out.push_str(&key_json);
+            out.push_str(": ");
+            out.push_str(&compact_val);
+            out.push_str(&src[insert_pos..]);
+            return Ok(out);
+        }
+        let formatted_val = format_json_value(value, &child_indent, indent_unit)?;
         let mut out = String::with_capacity(src.len() + formatted_val.len() + 32);
         out.push_str(&src[..insert_pos]);
-        if prefix_nl {
-            out.push('\n');
-        }
         out.push_str(&child_indent);
         out.push_str(&key_json);
         out.push_str(": ");
         out.push_str(&formatted_val);
         out.push('\n');
-        if prefix_nl {
-            out.push_str(&obj_indent);
-        }
         out.push_str(&src[insert_pos..]);
         return Ok(out);
     }
 
     let last = members.last().expect("members non-empty");
+    let keep_trailing_comma = last.comma_span.is_some();
+    let (insert_pos, inline_close) = insertion_point_before_close(src, close_brace);
+
+    if inline_close {
+        // Closing `}` shares a line with prior content (e.g. single-line `"mcp": {"a": {...}}`
+        // or multiline `"mcp": {\n  "a": {...}}`). Insert inline immediately after the last
+        // member (or its trailing comma) without injecting newlines/indentation before `}`,
+        // preserving trailing whitespace/comments before `}` and allowing byte-exact removal.
+        let compact_val = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        let mut out = String::with_capacity(src.len() + compact_val.len() + 32);
+        if let Some(comma) = last.comma_span {
+            out.push_str(&src[..comma.end]);
+            out.push_str(&key_json);
+            out.push_str(": ");
+            out.push_str(&compact_val);
+            out.push(',');
+            out.push_str(&src[comma.end..]);
+        } else {
+            let comma_pos = last.value.span.end;
+            out.push_str(&src[..comma_pos]);
+            out.push_str(", ");
+            out.push_str(&key_json);
+            out.push_str(": ");
+            out.push_str(&compact_val);
+            out.push_str(&src[comma_pos..]);
+        }
+        return Ok(out);
+    }
+
     let multiline = src[obj.span.start..obj.span.end].contains('\n');
     let child_indent = if multiline {
         line_indent_at(src, last.key_span.start)
@@ -494,10 +554,8 @@ fn insert_object_member(
     // then insert the new property before `close_brace`. If the existing last member already
     // uses a JSONC trailing comma, keep trailing-comma style on the inserted member so
     // disconnect can restore the pre-existing trailing comma byte-for-byte.
-    let keep_trailing_comma = last.comma_span.is_some();
     let needs_comma = !keep_trailing_comma;
     let comma_pos = last.value.span.end;
-    let (insert_pos, prefix_nl) = insertion_point_before_close(src, close_brace);
 
     let mut out = String::with_capacity(src.len() + formatted_val.len() + 32);
     if needs_comma {
@@ -507,9 +565,6 @@ fn insert_object_member(
     } else {
         out.push_str(&src[..insert_pos]);
     }
-    if prefix_nl {
-        out.push('\n');
-    }
     out.push_str(&child_indent);
     out.push_str(&key_json);
     out.push_str(": ");
@@ -518,16 +573,14 @@ fn insert_object_member(
         out.push(',');
     }
     out.push('\n');
-    if prefix_nl {
-        out.push_str(&obj_indent);
-    }
     out.push_str(&src[insert_pos..]);
     Ok(out)
 }
 
-/// Returns `(insert_pos, need_leading_and_closing_indent)`.
+/// Returns `(insert_pos, inline_close)`.
 /// If `close_brace` sits on a line with only leading horizontal whitespace before it,
-/// inserts at the start of that line so `close_brace` keeps its exact indentation.
+/// inserts at the start of that line so `close_brace` keeps its exact indentation (`inline_close = false`).
+/// Otherwise `close_brace` shares a line with prior content (`inline_close = true`).
 fn insertion_point_before_close(src: &str, close_brace: usize) -> (usize, bool) {
     let line_start = src[..close_brace].rfind('\n').map_or(0, |i| i + 1);
     let prefix = &src[line_start..close_brace];
@@ -551,10 +604,25 @@ fn remove_object_member(src: &str, obj: &JsonNode, key: &str) -> Result<String, 
     let member_end = member.comma_span.map_or(member.value.span.end, |c| c.end);
     let inner_comments = extract_comments(src, member.value.span);
     let member_indent = line_indent_at(src, member_start);
+    let obj_indent = line_indent_at(src, obj.span.start);
 
     // Expand removal to the whole line(s) ONLY when there is no other content (e.g. comments
     // or another member) sharing the start or end line.
-    let (del_start, del_end) = expand_clean_line_span(src, member_start, member_end);
+    let (del_start, mut del_end) = expand_clean_line_span(src, member_start, member_end);
+    let inline_removal = del_start == member_start && del_end == member_end;
+
+    // For inline removal of a non-last member (`{"magpie-rust": ..., "later": ...}`),
+    // consume horizontal spacing after the removed comma if another token follows on the same line.
+    if inline_removal && idx + 1 < members.len() {
+        let bytes = src.as_bytes();
+        let mut scan = del_end;
+        while scan < bytes.len() && matches!(bytes[scan], b' ' | b'\t') {
+            scan += 1;
+        }
+        if scan < bytes.len() && !matches!(bytes[scan], b'\n' | b'}') {
+            del_end = scan;
+        }
+    }
 
     // Preserve a pre-existing trailing comma when the removed last member itself had a
     // trailing comma (JSONC trailing-comma style). Otherwise remove the separator comma
@@ -566,16 +634,37 @@ fn remove_object_member(src: &str, obj: &JsonNode, key: &str) -> Result<String, 
     };
 
     let mut preserved = String::new();
-    for comment in inner_comments {
-        preserved.push_str(&member_indent);
-        preserved.push_str(&comment);
-        preserved.push('\n');
+    if !inner_comments.is_empty() {
+        if inline_removal && inner_comments.iter().all(|c| c.starts_with("/*")) {
+            for comment in &inner_comments {
+                preserved.push(' ');
+                preserved.push_str(comment);
+            }
+        } else if inline_removal {
+            preserved.push('\n');
+            for comment in &inner_comments {
+                preserved.push_str(&member_indent);
+                preserved.push_str(comment);
+                preserved.push('\n');
+            }
+            preserved.push_str(&obj_indent);
+        } else {
+            for comment in &inner_comments {
+                preserved.push_str(&member_indent);
+                preserved.push_str(comment);
+                preserved.push('\n');
+            }
+        }
     }
 
     let mut out = String::with_capacity(src.len() + preserved.len());
     if let Some(comma) = prev_comma {
         out.push_str(&src[..comma.start]);
-        out.push_str(&src[comma.end..del_start]);
+        let between = &src[comma.end..del_start];
+        let drop_inline_sep_ws = inline_removal && between.bytes().all(|b| b == b' ' || b == b'\t');
+        if !drop_inline_sep_ws {
+            out.push_str(between);
+        }
         out.push_str(&preserved);
         out.push_str(&src[del_end..]);
     } else {
@@ -1091,5 +1180,155 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(removed, raw);
+    }
+
+    #[test]
+    fn inline_non_empty_object_roundtrips_byte_exact_across_crlf_lf_comments_and_trailing_commas() {
+        let val_v1 = json!({"type": "local", "command": ["magpie-rust", "mcp", "serve", "--client", "openwork"]});
+        let val_v2 = json!({"type": "local", "command": ["magpie-rust", "--home", "/tmp/h2", "mcp", "serve", "--client", "openwork"]});
+
+        let cases: &[(&str, &[&str], bool)] = &[
+            // Exact project-inline.py regression (CRLF, header comment, inline non-empty mcp)
+            (
+                "{\r\n  // workspace header\r\n  \"mcp\": {\"pinned\": {\"type\":\"local\",\"command\":[\"test\"]}},\r\n  \"custom\": {\"keep\":true}\r\n}\r\n",
+                &["mcp", "magpie-rust"],
+                true,
+            ),
+            // Same with LF and no trailing newline
+            (
+                "{\n  // workspace header\n  \"mcp\": {\"pinned\": {\"type\":\"local\",\"command\":[\"test\"]}},\n  \"custom\": {\"keep\":true}\n}",
+                &["mcp", "magpie-rust"],
+                true,
+            ),
+            // Inline with inner padding spaces and block comment before `}`
+            (
+                "{\r\n  \"mcp\": { \"pinned\": {\"type\":\"local\"} /* keep */ },\r\n}\r\n",
+                &["mcp", "magpie-rust"],
+                true,
+            ),
+            // Inline with pre-existing trailing comma (with and without space/comment)
+            (
+                "{\n  \"mcp\": {\"pinned\": {\"type\":\"local\"},},\n}\n",
+                &["mcp", "magpie-rust"],
+                true,
+            ),
+            (
+                "{\r\n  \"mcp\": { \"pinned\": {\"type\":\"local\"}, /* note */ },\r\n}\r\n",
+                &["mcp", "magpie-rust"],
+                true,
+            ),
+            // Inline empty object containing a block comment
+            (
+                "{\r\n  \"mcp\": { /* keep me */ },\r\n  \"custom\": true\r\n}\r\n",
+                &["mcp", "magpie-rust"],
+                true,
+            ),
+            // Multiline object whose closing `}` shares the line with the last member
+            (
+                "{\r\n  \"mcp\": {\r\n    \"pinned\": {\"type\": \"local\"}},\r\n  \"custom\": true\r\n}\r\n",
+                &["mcp", "magpie-rust"],
+                true,
+            ),
+            // OpenCode v2 nested inline `mcp.servers`
+            (
+                "{\n  \"mcp\": {\"servers\": {\"own\": {\"type\":\"local\",\"command\":[\"x\"]}}}\n}\n",
+                &["mcp", "servers", "magpie-rust"],
+                true,
+            ),
+            // Claude/Cursor/Gemini inline `mcpServers` (both prune=false and prune=true)
+            (
+                "{\"mcpServers\": {\"own\": {\"command\": \"x\", \"args\": []}}}\r\n",
+                &["mcpServers", "magpie-rust"],
+                false,
+            ),
+            (
+                "{\"theme\":\"dark\",\"mcpServers\":{\"own\":{\"command\":\"x\",\"args\":[]}}}",
+                &["mcpServers", "magpie-rust"],
+                true,
+            ),
+            // Single-line root without `mcp` or `mcpServers` yet (nested container creation + prune)
+            (
+                "{\"custom\": {\"keep\": true}}\r\n",
+                &["mcp", "servers", "magpie-rust"],
+                true,
+            ),
+            (
+                "{\"theme\": \"dark\"}",
+                &["mcpServers", "magpie-rust"],
+                true,
+            ),
+        ];
+
+        for (raw, path, prune) in cases {
+            let added = set_path(raw, path, &val_v1).unwrap();
+            let parsed = parse_value(&added).unwrap();
+            let mut cur = &parsed;
+            for seg in *path {
+                cur = &cur[*seg];
+            }
+            assert_eq!(cur, &val_v1, "case={raw:?}\nadded={added:?}");
+
+            // Immediate disconnect must restore EXACT original bytes.
+            let removed = remove_path(&added, path, *prune).unwrap().unwrap();
+            assert_eq!(&removed, raw, "immediate roundtrip failed for {raw:?}");
+
+            // Connect -> Update in place -> Disconnect must ALSO restore EXACT original bytes.
+            let updated = set_path(&added, path, &val_v2).unwrap();
+            let removed_after_update = remove_path(&updated, path, *prune).unwrap().unwrap();
+            assert_eq!(
+                &removed_after_update, raw,
+                "update+disconnect roundtrip failed for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_removal_preserves_user_edits_at_first_middle_and_last_positions() {
+        // 1. User edits a sibling field after connect -> edit survives inline disconnect.
+        let raw = "{\r\n  // header\r\n  \"mcp\": {\"pinned\": {\"type\":\"local\",\"command\":[\"test\"]}},\r\n  \"custom\": {\"keep\":1}\r\n}\r\n";
+        let added = set_path(
+            raw,
+            &["mcp", "magpie-rust"],
+            &json!({"type": "local", "command": ["magpie-rust"]}),
+        )
+        .unwrap();
+        let user_edited = added.replace("\"keep\":1", "\"keep\":2");
+        let removed = remove_path(&user_edited, &["mcp", "magpie-rust"], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            removed,
+            "{\r\n  // header\r\n  \"mcp\": {\"pinned\": {\"type\":\"local\",\"command\":[\"test\"]}},\r\n  \"custom\": {\"keep\":2}\r\n}\r\n"
+        );
+
+        // 2. First position in inline object (`magpie-rust` followed by user-added entry).
+        let first_pos = "{\"mcpServers\": {\"magpie-rust\": {\"command\": \"m\", \"args\": []}, \"later\": {\"command\": \"l\", \"args\": []}}}\n";
+        let rem_first = remove_path(first_pos, &["mcpServers", "magpie-rust"], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rem_first,
+            "{\"mcpServers\": {\"later\": {\"command\": \"l\", \"args\": []}}}\n"
+        );
+
+        // 3. Middle position in inline object (`pinned`, `magpie-rust`, `later`).
+        let mid_pos = "{\"mcp\": {\"pinned\": {\"type\":\"local\"}, \"magpie-rust\": {\"type\":\"local\"}, \"later\": {\"type\":\"local\"}}}\n";
+        let rem_mid = remove_path(mid_pos, &["mcp", "magpie-rust"], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rem_mid,
+            "{\"mcp\": {\"pinned\": {\"type\":\"local\"}, \"later\": {\"type\":\"local\"}}}\n"
+        );
+
+        // 4. Inline entry with user block comment added inside AND between comma and entry.
+        let with_comments = "{\"mcp\": {\"pinned\": {\"type\":\"local\"}, /* between */ \"magpie-rust\": {/* inner */ \"type\":\"local\"}}}\n";
+        let rem_comments = remove_path(with_comments, &["mcp", "magpie-rust"], true)
+            .unwrap()
+            .unwrap();
+        assert!(rem_comments.contains("/* between */"), "{rem_comments}");
+        assert!(rem_comments.contains("/* inner */"), "{rem_comments}");
+        assert!(!rem_comments.contains("magpie-rust"), "{rem_comments}");
+        assert!(parse_value(&rem_comments).unwrap()["mcp"]["pinned"].is_object());
     }
 }
