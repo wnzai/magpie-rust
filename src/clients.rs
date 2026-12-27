@@ -884,6 +884,9 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                 } else {
                     out.push_str(&format!("  ✗ Port {listen} is already in use\n"));
                 }
+                if let Some(notice) = data["stale_cleanup_notice"].as_str() {
+                    out.push_str(&format!("  · {notice}\n"));
+                }
                 let configured = data["configured"].as_bool().unwrap_or(false);
                 let registry_error = data["registry_error"].as_str();
                 if configured {
@@ -1449,6 +1452,12 @@ pub fn report(
         }
     }
     if action.is_none() && !clients_only {
+        if !preview {
+            let stale_cleanup = crate::background::cleanup_stale_runtime_state();
+            if let Some(notice) = stale_cleanup.notice() {
+                report["stale_cleanup_notice"] = json!(notice);
+            }
+        }
         let registry_result = crate::registry::load();
         let (share_enabled, registry_error) = match &registry_result {
             Ok(reg) => (reg.share.enabled, None),

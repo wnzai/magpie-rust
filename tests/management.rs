@@ -5825,3 +5825,337 @@ fn opencode_config_resolution_covers_jsonc_only_json_only_both_and_neither() {
         assert!(!jsonc_path.exists());
     }
 }
+
+#[test]
+fn kill9_cleans_stale_live_gateways_and_leases_while_preserving_live_and_concurrent_up() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_for = |home: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("MAGPIE_RUST_HOME", home)
+            .env("MOCK_KEY", "sk-test")
+            .args(args)
+            .output()
+            .expect("run magpie-rust")
+    };
+    let force_kill = |pid: u64, listen: &str| {
+        #[cfg(unix)]
+        let status = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap();
+        #[cfg(windows)]
+        let status = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to force-kill PID {pid}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if TcpListener::bind(listen).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let list_names = |dir: &std::path::Path| -> Vec<String> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // 1. Exact kill -9 repro: up -> kill -9 -> up -> down leaves live-gateways/ empty,
+    //    and after the second up only the live gateway's entry remains.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        let listen = addr.to_string();
+        drop(probe);
+
+        let add = run_for(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                "p1",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                "http://127.0.0.1:18421",
+                "--api-key-env",
+                "MOCK_KEY",
+                "--models",
+                "m1",
+            ],
+        );
+        assert!(
+            add.status.success(),
+            "{}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+
+        let up1 = run_for(home.path(), &["up", "--listen", &listen]);
+        assert!(
+            up1.status.success(),
+            "{}",
+            String::from_utf8_lossy(&up1.stderr)
+        );
+        let cfg_dir = home.path().join(".config/magpie-rust");
+        let live_dir = cfg_dir.join("live-gateways");
+        let pid1: u64 = fs::read_to_string(cfg_dir.join("magpie-rust.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            live_dir
+                .join(format!("{pid1}-{}.json", addr.port()))
+                .exists()
+        );
+        assert!(
+            live_dir
+                .join(format!("{pid1}-{}.lock", addr.port()))
+                .exists()
+        );
+
+        force_kill(pid1, &listen);
+        assert!(
+            live_dir
+                .join(format!("{pid1}-{}.json", addr.port()))
+                .exists(),
+            "orphan json should exist right after kill -9 before cleanup"
+        );
+
+        let up2 = run_for(home.path(), &["up", "--listen", &listen]);
+        assert!(
+            up2.status.success(),
+            "{}",
+            String::from_utf8_lossy(&up2.stderr)
+        );
+        let pid2: u64 = fs::read_to_string(cfg_dir.join("magpie-rust.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(pid1, pid2);
+        assert_eq!(
+            list_names(&live_dir),
+            vec![
+                format!("{pid2}-{}.json", addr.port()),
+                format!("{pid2}-{}.lock", addr.port()),
+            ],
+            "only the live gateway entry should remain after recovery up"
+        );
+
+        let down = run_for(home.path(), &["down"]);
+        assert!(
+            down.status.success(),
+            "{}",
+            String::from_utf8_lossy(&down.stderr)
+        );
+        assert!(
+            list_names(&live_dir).is_empty(),
+            "live-gateways/ must be empty after down, found: {:?}",
+            list_names(&live_dir)
+        );
+    }
+
+    // 2. After kill -9: `status --offline`, `doctor --offline`, and direct `down` each clean
+    //    stale live-gateways/ entries and stale lease files while leaving unrelated files alone.
+    for cmd_args in [
+        vec!["status", "--offline"],
+        vec!["doctor", "--offline"],
+        vec!["down"],
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        let listen = addr.to_string();
+        drop(probe);
+
+        assert!(
+            run_for(
+                home.path(),
+                &[
+                    "init",
+                    "--upstream",
+                    "http://127.0.0.1:9",
+                    "--listen",
+                    &listen,
+                ],
+            )
+            .status
+            .success()
+        );
+        let up = run_for(home.path(), &["up", "--listen", &listen]);
+        assert!(
+            up.status.success(),
+            "{}",
+            String::from_utf8_lossy(&up.stderr)
+        );
+        let cfg_dir = home.path().join(".config/magpie-rust");
+        let live_dir = cfg_dir.join("live-gateways");
+        let pid: u64 = fs::read_to_string(cfg_dir.join("magpie-rust.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let keep_file = live_dir.join("keep.txt");
+        fs::write(&keep_file, "do-not-delete").unwrap();
+
+        force_kill(pid, &listen);
+
+        let out = run_for(home.path(), &cmd_args);
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed: stdout={} stderr={}",
+            cmd_args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            list_names(&live_dir),
+            vec!["keep.txt".to_owned()],
+            "cmd {:?} must remove stale live-gateway files and keep unrelated files",
+            cmd_args
+        );
+        assert!(!cfg_dir.join("magpie-rust.pid").exists());
+        assert!(!cfg_dir.join("magpie-rust.listen").exists());
+        assert!(!cfg_dir.join("magpie-rust.version").exists());
+        if cmd_args[0] == "status" || cmd_args[0] == "doctor" {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("Cleaned 1 stale live-gateway entry"),
+                "expected cleanup notice in `{}` output:\n{stdout}",
+                cmd_args[0]
+            );
+        }
+    }
+
+    // 3. Live gateway entry is never removed by concurrent `up`, `status`, and `doctor`
+    //    even while stale entries are present and cleaned simultaneously.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        let listen = addr.to_string();
+        drop(probe);
+
+        assert!(
+            run_for(
+                home.path(),
+                &[
+                    "init",
+                    "--upstream",
+                    "http://127.0.0.1:9",
+                    "--listen",
+                    &listen,
+                ],
+            )
+            .status
+            .success()
+        );
+        let cfg_dir = home.path().join(".config/magpie-rust");
+        let live_dir = cfg_dir.join("live-gateways");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::write(
+            live_dir.join("999999990-18999.json"),
+            r#"{"pid":999999990,"address":"127.0.0.1:18999","token":"mgp_stale_concurrent"}"#,
+        )
+        .unwrap();
+        fs::write(live_dir.join("999999990-18999.lock"), b"").unwrap();
+
+        // Race 3 concurrent cold `up` calls + `status` + `doctor`.
+        let mut handles = Vec::new();
+        for kind in ["up", "up", "up", "status", "doctor"] {
+            let home_dir = home.path().to_path_buf();
+            let listen_arg = listen.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+                for (k, _) in std::env::vars() {
+                    if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                        cmd.env_remove(k);
+                    }
+                }
+                cmd.env("HOME", &home_dir)
+                    .env("USERPROFILE", &home_dir)
+                    .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+                    .env("XDG_DATA_HOME", home_dir.join(".local/share"))
+                    .env("MAGPIE_RUST_HOME", &home_dir);
+                match kind {
+                    "up" => {
+                        cmd.args(["up", "--listen", &listen_arg]);
+                    }
+                    "status" => {
+                        cmd.args(["status", "--offline"]);
+                    }
+                    _ => {
+                        cmd.args(["doctor", "--offline"]);
+                    }
+                }
+                (kind, cmd.output().expect("run concurrent magpie-rust"))
+            }));
+        }
+        let mut up_succeeded = 0usize;
+        for h in handles {
+            let (kind, out) = h.join().unwrap();
+            if kind == "up" && out.status.success() {
+                up_succeeded += 1;
+            }
+        }
+        // Ensure the gateway is up (in case `status` momentarily held `magpie-rust.lock`).
+        if up_succeeded == 0 {
+            let up = run_for(home.path(), &["up", "--listen", &listen]);
+            assert!(
+                up.status.success(),
+                "{}",
+                String::from_utf8_lossy(&up.stderr)
+            );
+        }
+
+        let live_pid: u64 = fs::read_to_string(cfg_dir.join("magpie-rust.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            list_names(&live_dir),
+            vec![
+                format!("{live_pid}-{}.json", addr.port()),
+                format!("{live_pid}-{}.lock", addr.port()),
+            ],
+            "stale entry must be cleaned and live gateway entry must survive concurrent up/status/doctor"
+        );
+
+        let st_json: serde_json::Value = serde_json::from_slice(
+            &run_for(home.path(), &["status", "--offline", "--json"]).stdout,
+        )
+        .unwrap();
+        assert_eq!(st_json["running"], true);
+        assert_eq!(st_json["pid"], live_pid);
+
+        let down = run_for(home.path(), &["down"]);
+        assert!(
+            down.status.success(),
+            "{}",
+            String::from_utf8_lossy(&down.stderr)
+        );
+        assert!(list_names(&live_dir).is_empty());
+    }
+}

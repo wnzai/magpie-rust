@@ -2512,7 +2512,17 @@ impl LiveEndpointGuard {
                 _lock_file: None,
             };
         };
-        if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
+        let mut locked = false;
+        for attempt in 0..10 {
+            if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+                locked = true;
+                break;
+            }
+            if attempt < 9 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if !locked {
             return Self {
                 json_path: None,
                 lock_path: None,
@@ -2585,6 +2595,7 @@ impl Drop for LiveEndpointGuard {
 }
 
 fn discover_live_endpoints(dir: &Path) -> Vec<(SocketAddr, Option<String>)> {
+    let _ = crate::background::cleanup_stale_live_gateways_in(dir);
     let live_dir = dir.join("live-gateways");
     let Ok(entries) = fs::read_dir(&live_dir) else {
         return Vec::new();
@@ -2602,9 +2613,6 @@ fn discover_live_endpoints(dir: &Path) -> Vec<(SocketAddr, Option<String>)> {
             .ok()
             .is_some_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err());
         if !is_alive {
-            // Stale entry from a SIGKILL'd/crashed process; best-effort cleanup.
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(&lock_path);
             continue;
         }
         if let Ok(text) = fs::read_to_string(&path)
