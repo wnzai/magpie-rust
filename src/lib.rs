@@ -9,6 +9,7 @@ mod gemini;
 mod import;
 mod ledger;
 mod legacy;
+mod mcp_client;
 mod oauth;
 mod observability;
 mod paths;
@@ -80,6 +81,7 @@ Start:
 Routing:
   provider    Manage named upstream providers and multi-account pools
   plugin      Inspect original Magpie plugins and select local gateway models
+  mcp-client  Preview, connect, inspect, or disconnect client MCP configs
   group       Manage failover, round-robin, usage, and pace routing groups
   claude      Bind Claude Code to <provider/model | group/name | passthrough>
   codex       Bind Codex CLI to <provider/model | group/name | passthrough>
@@ -124,6 +126,8 @@ enum Command {
     ImportMagpie(import::ImportMagpieArgs),
     /// Inspect original Magpie plugins and select local gateway models.
     Plugin(plugin::PluginArgs),
+    /// Preview, connect, inspect, or disconnect MCP client configurations.
+    McpClient(mcp_client::McpClientArgs),
     /// Import, inspect, and refresh official subscription OAuth accounts (pure Rust, zero browser runtime).
     Auth {
         #[command(subcommand)]
@@ -484,7 +488,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             return fatal(bin_name, "empty --home");
         }
         let cfg_base = std::path::PathBuf::from(&home).join(".config");
-        if cmd != Some("plugin") {
+        if !matches!(cmd, Some("plugin" | "mcp-client")) {
             legacy::migrate_config_dir(&cfg_base);
         }
         let cfg = paths::config_path_in_config_dir(&cfg_base);
@@ -493,7 +497,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             std::env::set_var("MAGPIE_RUST_HOME", &home);
             std::env::set_var("MAGPIE_RUST_CONFIG", &cfg);
         }
-    } else if cmd != Some("plugin") {
+    } else if !matches!(cmd, Some("plugin" | "mcp-client")) {
         legacy::migrate_default_config_dir();
     }
     let replace = cmd == Some("configure") || (cmd == Some("doctor") && preview);
@@ -508,6 +512,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 | "import-magpie"
                 | "auth"
                 | "plugin"
+                | "mcp-client"
                 | "guard"
         )
     ) {
@@ -616,6 +621,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         }
         Command::ImportMagpie(args) => done(import::run(args, cli.home)),
         Command::Plugin(args) => plugin::run(args, cli.home),
+        Command::McpClient(args) => done(mcp_client::run(args, cli.home)),
         Command::Auth { command } => done(oauth::run_auth(command, cli.home)),
         Command::Up { listen } => {
             let code =
