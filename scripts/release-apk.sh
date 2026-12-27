@@ -52,7 +52,10 @@ awk -v f="$apk" '$2 != f && $2 != ("*" f) && $2 !~ /\.sha256$/' \
 printf '%s\n' "$apk_sum" >> "$work/sums/SHA256SUMS.new"
 mv -- "$work/sums/SHA256SUMS.new" "$work/sums/SHA256SUMS.txt"
 
-gh release upload "$tag" "$work/dist/$apk" "$work/dist/$apk.sha256" "$work/sums/SHA256SUMS.txt" --repo "$repo" --clobber
+# Upload the APK and updated SHA256SUMS.txt before $apk.sha256 so CI's
+# android-apk job never observes $apk + $apk.sha256 alongside a stale SHA256SUMS.txt.
+gh release upload "$tag" "$work/dist/$apk" "$work/sums/SHA256SUMS.txt" --repo "$repo" --clobber
+gh release upload "$tag" "$work/dist/$apk.sha256" --repo "$repo" --clobber
 
 # Round trip: download what GitHub now serves and verify checksum + SHA256SUMS.txt + pinned signer.
 mkdir "$work/check"

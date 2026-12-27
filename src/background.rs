@@ -1556,6 +1556,18 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             data["version_mismatch"] = json!(version_mismatch);
             let mut client_report = clients::report(home, None, true, false)?;
             data["clients"] = client_report["clients"].take();
+            if let Some(paths) = client_report
+                .get("client_paths")
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            {
+                data["client_paths"] = paths.clone();
+            }
+            if let Some(notices) = client_report
+                .get("client_notices")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                data["client_notices"] = notices.clone();
+            }
             if let Some(mismatches) = client_report
                 .get("client_port_mismatches")
                 .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
@@ -1882,21 +1894,32 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 let mismatches = data
                     .get("client_port_mismatches")
                     .and_then(Value::as_object);
+                let paths = data.get("client_paths").and_then(Value::as_object);
                 if let Some(clients) = data["clients"].as_object() {
                     for name in ["claude", "codex", "opencode", "gemini"] {
                         if let Some(active) = clients.get(name).and_then(Value::as_bool) {
+                            let path_suffix = paths
+                                .and_then(|p| p.get(name))
+                                .and_then(Value::as_str)
+                                .map(|p| format!(" ({p})"))
+                                .unwrap_or_default();
                             if active {
-                                println!("  ✓ {name:<9} connected");
+                                println!("  ✓ {name:<9} connected{path_suffix}");
                             } else if let Some(wired) =
                                 mismatches.and_then(|m| m.get(name)).and_then(Value::as_str)
                             {
                                 println!(
-                                    "  ! {name:<9} points to http://{wired} (gateway is on http://{addr})"
+                                    "  ! {name:<9} points to http://{wired} (gateway is on http://{addr}){path_suffix}"
                                 );
                             } else {
                                 println!("  ✗ {name:<9} not connected");
                             }
                         }
+                    }
+                }
+                if let Some(notices) = data.get("client_notices").and_then(Value::as_array) {
+                    for notice in notices.iter().filter_map(Value::as_str) {
+                        println!("  {notice}");
                     }
                 }
                 if mismatches.is_some_and(|m| !m.is_empty()) {
