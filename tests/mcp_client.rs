@@ -4142,6 +4142,22 @@ fn legacy_tmp_project_metadata_read_only_status_migration_and_security() {
     );
     assert_eq!(st["clients"][0]["status"], "connected", "{st}");
     assert_eq!(st["clients"][0]["connected"], true, "{st}");
+    let human = run_cli(
+        &[
+            "mcp-client",
+            "status",
+            "claude",
+            "--project",
+            proj_mig.to_str().unwrap(),
+        ],
+        &env_t1,
+    );
+    assert!(human.status.success());
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        text.contains("Temporary registration record")
+            && text.contains("mcp-client connect claude --project")
+    );
     let prev = run_json(
         &[
             "mcp-client",
@@ -5535,5 +5551,39 @@ fn opencode_protects_dot_opencode_configs_allows_safe_undo_and_keeps_normal_proj
                 "{action} stderr: {stderr}"
             );
         }
+    }
+}
+
+#[test]
+fn opencode_distinguishes_nested_server_names_from_flat_properties() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("opencode.jsonc");
+    let p = project.path().to_str().unwrap();
+    let call = |action| {
+        run_json(
+            &["mcp-client", action, "opencode", "--project", p, "--json"],
+            &[],
+        )["clients"][0]
+            .clone()
+    };
+    for name in ["type", "command", "url", "enabled"] {
+        let nested =
+            json!({"mcp":{"servers":{name:{"type":"local","command":["example"]}}}}).to_string();
+        fs::write(&path, &nested).unwrap();
+        assert_eq!(call("preview")["status"], "added", "{name}");
+        assert_eq!(call("connect")["status"], "added");
+        assert_eq!(call("status")["status"], "connected");
+        assert_eq!(call("disconnect")["status"], "removed");
+        assert_eq!(fs::read_to_string(&path).unwrap(), nested);
+    }
+    for server in [
+        json!({"type":"local","command":["example"]}),
+        json!({"type":"remote","url":"https://example.org"}),
+        json!({"enabled":false}),
+    ] {
+        let flat = json!({"mcp":{"servers":server}}).to_string();
+        fs::write(&path, &flat).unwrap();
+        assert_eq!(call("preview")["status"], "conflict");
+        assert_eq!(fs::read_to_string(&path).unwrap(), flat);
     }
 }

@@ -823,10 +823,11 @@ fn classify_opencode_entry(
 
 fn is_nested_servers_map(value: &Value) -> bool {
     value.as_object().is_some_and(|obj| {
-        !obj.contains_key("type")
-            && !obj.contains_key("command")
-            && !obj.contains_key("url")
-            && !obj.get("enabled").is_some_and(Value::is_boolean)
+        // In a nested map even "type" or "url" may name a server.
+        // A flat server instead has a scalar type/url or array command.
+        ["type", "command", "url", "enabled"]
+            .iter()
+            .all(|field| obj.get(*field).is_none_or(Value::is_object))
     })
 }
 

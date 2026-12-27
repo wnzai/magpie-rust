@@ -98,11 +98,15 @@ Expect three tools and the intended project path. For `exited`, check Bun is on 
 v0.14.1 的 `detail` 可区分未登记、已禁用、源码改变和找不到 Bun。自动化脚本可以使用 `mcp doctor --probe math --json --strict`，探测失败时输出完整结果并返回 1。工具数为零时还需检查客户端范围。
 In v0.14.1, `detail` distinguishes missing registrations, disabled plugins, changed files and unavailable Bun. Add `--strict` for a nonzero exit after a failed probe. Check client visibility separately if the tool count is zero.
 
+v0.14.2 起，`plugin_host_missing` 表示原安装路径已失效，`plugin_host_mismatch` 表示使用了另一套程序。先尝试原程序。若确实要切换，检查目标安装并参阅[迁移已有路由](mcp.md#迁移已有路由)。
+
+From v0.14.2, `plugin_host_missing` or `plugin_host_mismatch` means the original executable is missing or differs from the current one. Use the original program or [review the migration steps](mcp.md#move-an-existing-route).
+
 ### 5 · 连接与调用 / Connect and call
 
-本例还把接线记录放进临时目录。接入、查询与撤销时请保留相同的 `XDG_CONFIG_HOME`。该设置只对单条命令生效。
+v0.14.2 起，本例用独立的配置目录保存接线记录。保持相同的临时目录环境，旧版仍将记录存放在系统临时目录。接入、查询与撤销时请保留相同的 `XDG_CONFIG_HOME`。该设置只对单条命令生效。
 
-These commands keep the project registration record in the temporary directory. Use the same `XDG_CONFIG_HOME` through disconnect. Each assignment applies to just one command.
+From v0.14.2, these commands keep the project registration record under `$DEMO/metadata`. Older releases rely on the same system temporary directory. Use the same `XDG_CONFIG_HOME` through disconnect. Each assignment applies to just one command.
 
 ```sh
 XDG_CONFIG_HOME="$DEMO/metadata" "$MP" --home "$DEMO/state" mcp-client connect "$CLIENT" --project "$DEMO/project"

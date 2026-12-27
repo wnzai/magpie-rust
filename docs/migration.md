@@ -1,6 +1,6 @@
 # Moving one client from Magpie to Magpie-Rust
 
-This comparison covers **[Magpie-Rust v0.14.1](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.1)**
+This comparison covers **[Magpie-Rust v0.14.2](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.2)**
 and **[yetone/magpie v0.1.7847](https://github.com/yetone/magpie/blob/v0.1.7847/README.md)**
 (commit `ac8cbed42a9537d38486bcfb0d8495394f7ecb28`).
 Magpie-Rust is an independent open-source Rust project with no affiliation with
@@ -8,7 +8,7 @@ or endorsement from `yetone/magpie`.
 
 The tables compare workflows. Check provider, MCP, and plugin boundaries before
 routing live traffic. For upgrade, ledger verification, and downgrade steps,
-see the [v0.14.1 notes](releases/v0.14.1.md).
+see the [v0.14.2 notes](releases/v0.14.2.md).
 
 ## Try it locally
 
@@ -254,14 +254,14 @@ archive against an uncompressed binary):
 | [Magpie-Rust v0.12.7](https://github.com/wnzai/magpie-rust/releases/tag/v0.12.7) `magpie-rust` (extracted from `magpie-rust-macos-arm64.tar.gz`) | Standalone macOS arm64 CLI executable | 7,045,040 | 6.7 | Archive: `e3e427f6af0100a001354c6fcb55f936927be749e7cced44217f347f42a55e4c` (`3,044,837 B` compressed) |
 | [yetone/magpie v0.1.7254](https://github.com/yetone/magpie/releases/tag/v0.1.7254) `magpie-cli-darwin-arm64` (published ratio baseline) | Standalone macOS arm64 CLI executable | 116,520,098 | 111.1 | `ab7ee8dcee60358262ffe8e93f99ca78d349e74858265aa00f0c55e99d22dcc1` |
 | [yetone/magpie v0.1.7769](https://github.com/yetone/magpie/releases/tag/v0.1.7769) `magpie-cli-darwin-arm64` (v0.13.5 feature table pin) | Standalone macOS arm64 CLI executable | 123,446,978 | 117.7 | `1f72d66b1d49efce3babc8beb4be148bdc8d76834f624696fe3873f74052d2af` |
-| [yetone/magpie v0.1.7847](https://github.com/yetone/magpie/releases/tag/v0.1.7847) `magpie-cli-darwin-arm64` (v0.14.1 feature table pin) | Standalone macOS arm64 CLI executable | 122,601,138 | 116.9 | `c444bfae0583bceead52641c85d7773ee675ecf602fd3665ef079e18841711d8` |
+| [yetone/magpie v0.1.7847](https://github.com/yetone/magpie/releases/tag/v0.1.7847) `magpie-cli-darwin-arm64` (v0.14.2 feature table pin) | Standalone macOS arm64 CLI executable | 122,601,138 | 116.9 | `c444bfae0583bceead52641c85d7773ee675ecf602fd3665ef079e18841711d8` |
 
 Notes on exactness and scope:
 
 - `Magpie-Rust v0.12.6` extracted to `7,028,304 B` (`6.7 MiB`), while
   `v0.12.7` extracts to `7,045,040 B` (`6.7 MiB`, `+16,736 B`). The README size comparison
-  uses the fixed `v0.12.7` release. For the separate local `v0.14.1` build
-  record, see [benchmarks.json](benchmarks.json). Published `v0.14.1` release
+  uses the fixed `v0.12.7` release. For the separate local `v0.14.2` build
+  record, see [benchmarks.json](benchmarks.json). Published `v0.14.2` release
   archive checksums appear in that release's `SHA256SUMS.txt`; new binary sizes
   are not estimated here before release artifacts are built.
 - Against the pinned `v0.1.7254` baseline (`docs/benchmarks.json`),
