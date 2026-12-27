@@ -1046,8 +1046,8 @@ describe("extensions panel", () => {
     await vi.waitFor(() => expect(root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]')).not.toBeNull());
     expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe", name: "search-http" } });
     const searchProbe = root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]').textContent;
-    expect(searchProbe).toContain("Discovery OK");
-    expect(searchProbe).toContain("Discovery only · no tool calls");
+    expect(searchProbe).toContain("Connection OK");
+    expect(searchProbe).toContain("Starts approved servers to read tool lists only · no tool calls, no auto-approval");
     expect(searchProbe).toContain("MCP 2025-11-25");
     expect(searchProbe).toContain("3 tools");
     expect(searchProbe).toContain("Tool pin drift detected");
@@ -1060,11 +1060,11 @@ describe("extensions panel", () => {
     app.stop();
   });
 
-  it("degrades gracefully on older CLIs without MCP, probe, or plugin host", async () => {
+  it("degrades gracefully on older CLIs without MCP, probe, mcp-client, or plugin host", async () => {
     const oldMock = structuredClone(runningMock);
     oldMock.extensions = {
       clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
-      mcp: { supported: false, probe_supported: false, offline_ok: null, error: null, servers: [] },
+      mcp: { supported: false, probe_supported: false, mcp_client_supported: false, offline_ok: null, error: null, servers: [] },
       plugin_host: { supported: false, error: null, plugins: [] },
       plugin_routes: { supported: false, error: null, routes: [] },
     };
@@ -1073,6 +1073,44 @@ describe("extensions panel", () => {
     await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-mcp-unsupported"]')).not.toBeNull());
     expect(root.querySelector('[data-testid="ext-plugin-unsupported"]')).not.toBeNull();
     expect(root.querySelector('[data-ext-probe="all"]')).toBeNull();
+    expect(root.querySelector('[data-testid="ext-mcp-client-prereq"]')).not.toBeNull();
+    // Codex manual fallback uses TOML, never generic JSON.
+    expect(root.querySelector('[data-code="ext-manual"]').textContent).toContain("[mcp_servers.magpie-rust]");
+    // OpenWork manual fallback uses flat mcp map and requires --project workspace.
+    root.querySelector('[data-ext-guide-client="openwork"]').click();
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("mcp-client preview openwork --project /abs/path/to/workspace");
+    expect(root.querySelector('[data-testid="ext-guide-scope"]').textContent).toContain("--home and --global are unsupported");
+    expect(root.querySelector('[data-code="ext-manual"]').textContent).toContain('"mcp"');
+    expect(root.querySelector('[data-code="ext-manual"]').textContent).not.toContain('"servers"');
+    // Claude scope mentions .mcp.json Pending approval and --global ~/.claude.json.
+    root.querySelector('[data-ext-guide-client="claude"]').click();
+    expect(root.querySelector('[data-testid="ext-guide-scope"]').textContent).toContain(".mcp.json");
+    expect(root.querySelector('[data-testid="ext-guide-scope"]').textContent).toContain("Pending approval");
+    app.stop();
+  });
+
+  it("deduplicates header refresh, uses clear Chinese connection copy, and connects full plugin flow", async () => {
+    const { app, root } = await mount(runningMock, ["zh-CN"]);
+    expect(root.querySelector('[data-action="refresh"]')).not.toBeNull();
+
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+
+    // Top-bar gateway refresh is hidden on Extensions tab to avoid duplicate refresh controls.
+    expect(root.querySelector('[data-action="refresh"]')).toBeNull();
+    expect(root.querySelector('[data-ext-action="refresh"]').textContent).toBe("刷新扩展状态");
+    expect(root.textContent).toContain("检查连接");
+    expect(root.textContent).toContain("仅启动已批准服务并读取工具列表，不调用工具、不自动授权");
+    expect(root.textContent).not.toContain("发现诊断");
+
+    // Step 2 prioritizes mcp-client preview/connect and Step 3 connects full plugin flow.
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("magpie-rust mcp-client preview codex --project /abs/path/to/project");
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("magpie-rust mcp-client connect codex --project /abs/path/to/project");
+    const pluginFlow = root.querySelector('[data-code="ext-plugin"]').textContent;
+    expect(pluginFlow).toContain("magpie-rust plugin host inspect /abs/path/to/plugin --json");
+    expect(pluginFlow).toContain("magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST");
+    expect(pluginFlow).toContain("magpie-rust plugin host enable --name calc");
+    expect(pluginFlow).toContain("magpie-rust mcp add calc --client codex -- /abs/path/to/magpie-rust plugin host mcp --name calc");
     app.stop();
   });
 
@@ -1142,9 +1180,10 @@ describe("extensions panel", () => {
       expect(root.textContent).not.toContain(s);
     }
 
-    // Quick-start client selector updates copyable snippet cleanly.
+    // Quick-start client selector updates copyable mcp-client & plugin registration snippets cleanly.
     root.querySelector('[data-ext-guide-client="claude"]').click();
-    expect(root.querySelector('[data-code="ext-serve"]').textContent).toContain('"claude"');
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("mcp-client connect claude --project");
+    expect(root.querySelector('[data-code="ext-plugin"]').textContent).toContain("mcp add calc --client claude");
     app.stop();
   });
 });

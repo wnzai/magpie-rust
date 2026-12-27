@@ -121,6 +121,7 @@ export const mockExtensions = {
   mcp: {
     supported: true,
     probe_supported: true,
+    mcp_client_supported: true,
     offline_ok: true,
     error: null,
     servers: [
@@ -213,3 +214,105 @@ export const mockExtensions = {
 
 export const runningMock = { clients: {claude:true, codex:true, opencode:true}, setup: mockSetup, running: true, status: mockStatus, extensions: mockExtensions };
 export const firstRunMock = { setup: { ...mockSetup, configured: false, upstream: "" }, running: false, status: null, extensions: mockExtensions };
+
+export const emptyExtensionsMock = {
+  clients: {},
+  setup: { ...mockSetup, configured: false, upstream: "" },
+  running: false,
+  status: null,
+  extensions: {
+    clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
+    mcp: { supported: true, probe_supported: true, mcp_client_supported: true, offline_ok: true, error: null, servers: [] },
+    plugin_host: { supported: true, error: null, plugins: [] },
+    plugin_routes: { supported: true, error: null, routes: [] },
+    probes: {},
+  },
+};
+
+export const legacyExtensionsMock = {
+  ...runningMock,
+  extensions: {
+    clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
+    mcp: { supported: false, probe_supported: false, mcp_client_supported: false, offline_ok: null, error: null, servers: [] },
+    plugin_host: { supported: false, error: null, plugins: [] },
+    plugin_routes: { supported: false, error: null, routes: [] },
+    probes: {},
+  },
+};
+
+export const recoveryExtensionsMock = {
+  ...runningMock,
+  extensions: {
+    clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
+    mcp: {
+      supported: true,
+      probe_supported: true,
+      mcp_client_supported: false,
+      offline_ok: true,
+      error: null,
+      servers: [
+        {
+          name: "auth-http",
+          transport: "http",
+          enabled: true,
+          all_clients: false,
+          clients: ["claude", "codex"],
+          visible_clients: ["claude", "codex"],
+        },
+        {
+          name: "missing-bin",
+          transport: "stdio",
+          enabled: true,
+          all_clients: true,
+          clients: [],
+          visible_clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
+        },
+      ],
+    },
+    plugin_host: {
+      supported: true,
+      error: null,
+      plugins: [
+        {
+          name: "formatter",
+          status: "changed",
+          package: "fmt-plugin",
+          version: "0.4.1",
+          entry: "main.js",
+          digest_prefix: "998877665544",
+        },
+        {
+          name: "removed-src",
+          status: "unavailable",
+          package: "old-tool",
+          version: "0.2.0",
+          entry: "index.js",
+          digest_prefix: "abcdef012345",
+        },
+      ],
+    },
+    plugin_routes: { supported: true, error: null, routes: [] },
+    probes: {
+      "auth-http": {
+        name: "auth-http",
+        state: "auth",
+        why: "auth",
+        protocol: null,
+        list_ms: 21,
+        tools: 0,
+        clients: {},
+        drift: null,
+      },
+      "missing-bin": {
+        name: "missing-bin",
+        state: "error",
+        why: "notfound",
+        protocol: null,
+        list_ms: 4,
+        tools: 0,
+        clients: {},
+        drift: null,
+      },
+    },
+  },
+};

@@ -398,6 +398,7 @@ fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
     assert_eq!(snap["mcp"]["supported"], true);
     assert_eq!(snap["mcp"]["offline_ok"], true);
     assert_eq!(snap["mcp"]["probe_supported"], false);
+    assert_eq!(snap["mcp"]["mcp_client_supported"], false);
     assert_eq!(snap["plugin_host"]["supported"], false);
     assert_eq!(snap["mcp"]["servers"].as_array().unwrap().len(), 2);
     assert_eq!(snap["mcp"]["servers"][0]["name"], "local");
@@ -479,6 +480,10 @@ case "$1 $2 $3" in
     echo "Usage: magpie-rust mcp doctor [--probe [<PROBE>]] [--json]"
     exit 0
     ;;
+  "mcp-client --help ")
+    echo "Usage: magpie-rust mcp-client <COMMAND> (preview, connect, status, disconnect)"
+    exit 0
+    ;;
   "mcp doctor ")
     echo "MCP configuration OK, 2 registered servers"
     exit 0
@@ -516,6 +521,7 @@ esac
 
     let snap = extensions::handle(&future_bin, &cfg, &json!({"action": "snapshot"})).unwrap();
     assert_eq!(snap["mcp"]["probe_supported"], true);
+    assert_eq!(snap["mcp"]["mcp_client_supported"], true);
     assert_eq!(snap["plugin_host"]["supported"], true);
     assert_eq!(snap["plugin_host"]["plugins"].as_array().unwrap().len(), 2);
     assert_eq!(snap["plugin_host"]["plugins"][0]["digest_prefix"], "0123456789ab");
@@ -572,6 +578,7 @@ esac
 
     let old_snap = extensions::handle(&old_bin, &cfg, &json!({"action": "snapshot"})).unwrap();
     assert_eq!(old_snap["mcp"]["supported"], false);
+    assert_eq!(old_snap["mcp"]["mcp_client_supported"], false);
     assert_eq!(old_snap["plugin_host"]["supported"], false);
     assert_eq!(old_snap["plugin_routes"]["supported"], false);
     assert_eq!(

@@ -43,6 +43,7 @@ pub struct McpServerRow {
 pub struct McpSnapshot {
     pub supported: bool,
     pub probe_supported: bool,
+    pub mcp_client_supported: bool,
     pub offline_ok: Option<bool>,
     pub error: Option<String>,
     pub servers: Vec<McpServerRow>,
@@ -463,14 +464,27 @@ fn detect_probe_support(binary: &Path, config: &Path) -> bool {
     text.contains("--probe")
 }
 
+fn detect_mcp_client_support(binary: &Path, config: &Path) -> bool {
+    let Ok(output) = run_cli(binary, config, &["mcp-client", "--help"]) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.contains("preview") && text.contains("connect")
+}
+
 /// Reads an offline snapshot of MCP backends, local plugin host trust state,
 /// and saved original-plugin bridge routes. Never launches backends or plugins.
 pub fn snapshot(binary: &Path, config: &Path) -> Result<ExtensionsSnapshot, String> {
+    let mcp_client_supported = detect_mcp_client_support(binary, config);
     let list_out = run_cli(binary, config, &["mcp", "list"])?;
     let mcp = if is_cli_unsupported(&list_out) {
         McpSnapshot {
             supported: false,
             probe_supported: false,
+            mcp_client_supported,
             offline_ok: None,
             error: None,
             servers: Vec::new(),
@@ -479,6 +493,7 @@ pub fn snapshot(binary: &Path, config: &Path) -> Result<ExtensionsSnapshot, Stri
         McpSnapshot {
             supported: true,
             probe_supported: detect_probe_support(binary, config),
+            mcp_client_supported,
             offline_ok: Some(false),
             error: Some(map_cli_error(&list_out.stderr)),
             servers: Vec::new(),
@@ -496,6 +511,7 @@ pub fn snapshot(binary: &Path, config: &Path) -> Result<ExtensionsSnapshot, Stri
         McpSnapshot {
             supported: true,
             probe_supported: detect_probe_support(binary, config),
+            mcp_client_supported,
             offline_ok,
             error,
             servers,

@@ -197,7 +197,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         </nav>
         <div class="controls">
           <span class="pill ${g.running ? "ok" : "off"}" data-testid="gateway-state">${escape(state)}</span>
-          ${g.running ? `<button type="button" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
+          ${g.running && app.tab !== "extensions" ? `<button type="button" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
           <button class="primary" data-action="toggle" ${app.busy || !app.setup?.configured ? "disabled" : ""}>${g.running ? t("stop") : t("start")}</button>
           <button type="button" class="theme-btn" data-action="theme" aria-label="${escape(t("themeToggle"))}" aria-pressed="${dark}"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
           <label class="lang">${t("language")}
@@ -969,9 +969,54 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       : "";
 
     const guideClient = MCP_CLIENTS.includes(ext.guideClient) ? ext.guideClient : "codex";
+    const mcpClientSupported = Boolean(mcp?.mcp_client_supported);
+    const projectPath = guideClient === "openwork" ? "/abs/path/to/workspace" : "/abs/path/to/project";
     const addCmd = `magpie-rust mcp add local --client ${guideClient} -- /abs/path/to/server`;
-    const serveSnippet = JSON.stringify({ command: "magpie-rust", args: ["mcp", "serve", "--client", guideClient] });
-    const pluginCmd = `magpie-rust plugin host inspect /abs/path/to/plugin --json\nmagpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST`;
+    const mcpClientCmd = [
+      `magpie-rust mcp-client preview ${guideClient} --project ${projectPath}`,
+      `magpie-rust mcp-client connect ${guideClient} --project ${projectPath}`,
+    ].join("\n");
+    const scopeKey = {
+      claude: "extQuickstartScopeClaude",
+      openwork: "extQuickstartScopeOpenwork",
+      codex: "extQuickstartScopeCodex",
+      opencode: "extQuickstartScopeOpencode",
+      gemini: "extQuickstartScopeGemini",
+      cursor: "extQuickstartScopeCursor",
+    }[guideClient];
+    const manualSnippet = (() => {
+      const cmd = "/abs/path/to/magpie-rust";
+      const args = ["mcp", "serve", "--client", guideClient];
+      if (guideClient === "codex") {
+        return {
+          file: ".codex/config.toml",
+          code: `[mcp_servers.magpie-rust]\ncommand = "${cmd}"\nargs = ["mcp", "serve", "--client", "codex"]`,
+        };
+      }
+      if (guideClient === "openwork") {
+        return {
+          file: "<workspace>/opencode.jsonc",
+          code: JSON.stringify({ mcp: { "magpie-rust": { type: "local", command: [cmd, ...args] } } }, null, 2),
+        };
+      }
+      if (guideClient === "opencode") {
+        return {
+          file: "opencode.jsonc",
+          code: JSON.stringify({ mcp: { servers: { "magpie-rust": { type: "local", command: [cmd, ...args] } } } }, null, 2),
+        };
+      }
+      const file = guideClient === "claude" ? ".mcp.json" : guideClient === "gemini" ? ".gemini/settings.json" : ".cursor/mcp.json";
+      return {
+        file,
+        code: JSON.stringify({ mcpServers: { "magpie-rust": { command: cmd, args } } }, null, 2),
+      };
+    })();
+    const pluginCmd = [
+      "magpie-rust plugin host inspect /abs/path/to/plugin --json",
+      "magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST",
+      "magpie-rust plugin host enable --name calc",
+      `magpie-rust mcp add calc --client ${guideClient} -- /abs/path/to/magpie-rust plugin host mcp --name calc`,
+    ].join("\n");
     const guidePills = MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${guideClient === c ? "on" : ""}" data-ext-guide-client="${c}">${escape(clientLabel(c))}</button>`).join("");
 
     return `
@@ -1011,14 +1056,20 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           <div class="ext-guide-step">
             <div class="ext-guide-head"><span>${escape(t("extQuickstartAdd"))}</span><button type="button" data-copy="ext-add">${t("copy")}</button></div>
             <pre><code data-code="ext-add">${escape(addCmd)}</code></pre>
+            <span class="muted small">${escape(t("extQuickstartReplaceHint"))}</span>
           </div>
-          <div class="ext-guide-step">
-            <div class="ext-guide-head"><span>${escape(t("extQuickstartClient", { client: clientLabel(guideClient) }))}</span><button type="button" data-copy="ext-serve">${t("copy")}</button></div>
-            <pre><code data-code="ext-serve">${escape(serveSnippet)}</code></pre>
+          <div class="ext-guide-step" data-testid="ext-guide-client">
+            <div class="ext-guide-head"><span>${escape(t("extQuickstartClient", { client: clientLabel(guideClient) }))}</span><button type="button" data-copy="ext-connect">${t("copy")}</button></div>
+            ${!mcpClientSupported ? `<div class="ext-banner" data-testid="ext-mcp-client-prereq">${escape(t("extQuickstartMcpClientPrereq"))}</div>` : ""}
+            <pre><code data-code="ext-connect">${escape(mcpClientCmd)}</code></pre>
+            <span class="muted small" data-testid="ext-guide-scope">${escape(t(scopeKey))}</span>
+            ${!mcpClientSupported ? `<div class="ext-guide-head"><span>${escape(t("extQuickstartManual", { client: clientLabel(guideClient), file: manualSnippet.file }))}</span><button type="button" data-copy="ext-manual">${t("copy")}</button></div>
+            <pre><code data-code="ext-manual">${escape(manualSnippet.code)}</code></pre>` : ""}
           </div>
-          <div class="ext-guide-step">
-            <div class="ext-guide-head"><span>${escape(t("extQuickstartPlugin"))}</span><button type="button" data-copy="ext-plugin">${t("copy")}</button></div>
+          <div class="ext-guide-step" data-testid="ext-guide-plugin">
+            <div class="ext-guide-head"><span>${escape(t("extQuickstartPlugin", { client: clientLabel(guideClient) }))}</span>${ph && !ph.supported ? `<span class="tag">${escape(t("extQuickstartPluginPrereq"))}</span>` : ""}<button type="button" data-copy="ext-plugin">${t("copy")}</button></div>
             <pre><code data-code="ext-plugin">${escape(pluginCmd)}</code></pre>
+            <span class="muted small">${escape(t("extQuickstartPluginNote"))}</span>
           </div>
         </div>
       </section>`;
