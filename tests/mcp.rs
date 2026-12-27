@@ -188,7 +188,31 @@ async fn routed_local_plugin_uses_the_same_binary_and_home() {
     let Some(bun) = std::env::var_os("MAGPIE_TEST_BUN") else {
         return;
     };
+    for mode in ["explicit", "default", "xdg", "config"] {
+        check_routed_plugin(mode, &bun).await;
+    }
+}
+
+async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
     let home = TempDir::new().unwrap();
+    let isolated = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        cmd.env_clear().env("HOME", home.path());
+        #[cfg(windows)]
+        cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        match mode {
+            "explicit" => cmd.arg("--home").arg(home.path()),
+            "default" => &mut cmd,
+            "xdg" => cmd.env("XDG_CONFIG_HOME", home.path().join("test xdg")),
+            "config" => cmd.env(
+                "MAGPIE_RUST_CONFIG",
+                home.path().join("alt/magpie-rust/test.env"),
+            ),
+            _ => unreachable!(),
+        };
+        cmd.args(args);
+        cmd
+    };
     let source = home.path().join("tool.mjs");
     std::fs::write(
         &source,
@@ -202,11 +226,7 @@ async fn routed_local_plugin_uses_the_same_binary_and_home() {
     .unwrap();
     let binary = env!("CARGO_BIN_EXE_magpie-rust");
     let plugin = |args: &[&str]| {
-        let out = Command::new(binary)
-            .env_clear()
-            .arg("--home")
-            .arg(home.path())
-            .args(["plugin", "host", "--json"])
+        let out = isolated(&["plugin", "host", "--json"])
             .args(args)
             .output()
             .unwrap();
@@ -229,21 +249,18 @@ async fn routed_local_plugin_uses_the_same_binary_and_home() {
     ]);
     plugin(&["enable", "--name", "sample"]);
     assert!(
-        cli(
-            &home,
-            &[
-                "add", "local", "--client", "codex", "--", binary, "plugin", "host", "mcp",
-                "--name", "sample"
-            ]
-        )
+        isolated(&[
+            "mcp", "add", "local", "--client", "codex", "--", binary, "plugin", "host", "mcp",
+            "--name", "sample"
+        ])
         .output()
         .unwrap()
         .status
         .success()
     );
-    let mut cmd = tokio::process::Command::from(cli(&home, &["serve", "--client", "codex"]));
+    let mut cmd = tokio::process::Command::from(isolated(&["mcp", "serve", "--client", "codex"]));
     let mut child = cmd
-        .env("PATH", std::path::Path::new(&bun).parent().unwrap())
+        .env("PATH", std::path::Path::new(bun).parent().unwrap())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -257,8 +274,17 @@ async fn routed_local_plugin_uses_the_same_binary_and_home() {
     let result = request(&mut child, json!(2), "tools/call", call.clone()).await;
     assert_eq!(result["result"]["content"][0]["text"], "hello");
     plugin(&["disable", "--name", "sample"]);
-    let denied = request(&mut child, json!(3), "tools/call", call).await;
+    let denied = request(&mut child, json!(3), "tools/call", call.clone()).await;
     assert_eq!(denied["result"]["isError"], true);
+    plugin(&["enable", "--name", "sample"]);
+    let stale = request(&mut child, json!(4), "tools/call", call).await;
+    assert_eq!(stale["result"]["isError"], true);
+    assert!(
+        stale["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("restart the host")
+    );
     assert!(child.wait().await.unwrap().success());
 }
 

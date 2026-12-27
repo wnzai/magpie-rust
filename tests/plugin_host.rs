@@ -1,4 +1,7 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
+use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
 use std::{
     fs,
     io::Write,
@@ -6,17 +9,20 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn cli(home: &Path, args: &[&str], ok: bool) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+fn command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    command
         .env_clear()
         .env("HOME", home)
         .env("PATH", home)
         .arg("--home")
         .arg(home)
-        .args(["plugin", "host", "--json"])
-        .args(args)
-        .output()
-        .unwrap();
+        .args(["plugin", "host", "--json"]);
+    command
+}
+
+fn cli(home: &Path, args: &[&str], ok: bool) -> Value {
+    let out = command(home).args(args).output().unwrap();
     assert_eq!(
         out.status.success(),
         ok,
@@ -29,6 +35,162 @@ fn cli(home: &Path, args: &[&str], ok: bool) -> Value {
         assert!(out.stdout.is_empty());
         serde_json::from_slice(&out.stderr).unwrap()
     }
+}
+
+fn archive(home: &Path, entries: &[(&str, u8)]) -> String {
+    let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (name, kind) in entries {
+        let data = match *name {
+            "package/package.json" => {
+                r#"{"name":"test","version":"1.0.0","scripts":{"postinstall":"touch ran"},"dependencies":{"fake":"1"}}"#
+            }
+            "package/index.js" => "throw Error('must never execute')",
+            _ => "",
+        };
+        let mut header = tar::Header::new_ustar();
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(tar::EntryType::new(*kind));
+        header.set_size(data.len() as u64);
+        header.set_mode(0o777);
+        header.set_cksum();
+        tar.append(&header, data.as_bytes()).unwrap();
+    }
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    fs::write(home.join("test.tgz"), &bytes).unwrap();
+    format!("sha512-{}", STANDARD.encode(Sha512::digest(bytes)))
+}
+
+const PACKAGE: &[(&str, u8)] = &[("package/package.json", b'0'), ("package/index.js", b'0')];
+
+#[test]
+fn unpack_requires_integrity_and_separate_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let file = home.join("test.tgz");
+    let path = home.join("review");
+    let integrity = archive(home, PACKAGE);
+    let args = [
+        "unpack",
+        file.to_str().unwrap(),
+        "--dir",
+        path.to_str().unwrap(),
+        "--integrity",
+    ];
+    assert!(
+        !command(home)
+            .args(&args[..4])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for invalid in [
+        "sha256-abc",
+        "sha512-abc",
+        &format!("{integrity} {integrity}"),
+        &format!("sha512-{}", STANDARD.encode([0; 64])),
+    ] {
+        cli(home, &[&args[..], &[invalid]].concat(), false);
+        assert!(!path.exists());
+    }
+    let report = cli(home, &[&args[..], &[integrity.as_str()]].concat(), true);
+    assert_eq!(
+        report["source"],
+        cli(home, &["inspect", path.to_str().unwrap()], true)
+    );
+    assert_eq!(report["source"]["package"], "test");
+    assert_eq!(report["source"]["version"], "1.0.0");
+    assert_eq!(
+        report["manifest_fields_to_review"],
+        json!(["scripts", "dependencies"])
+    );
+    assert_eq!(report["files"], json!(["index.js", "package.json"]));
+    assert_eq!(cli(home, &["list"], true)["plugins"], json!([]));
+    assert!(!home.join(".config").exists());
+    assert!(!path.join("ran").exists());
+    assert!(!path.join("node_modules").exists());
+    cli(home, &[&args[..], &[integrity.as_str()]].concat(), false);
+    assert_eq!(trust(home, &path), report["source"]["sha256"]);
+    assert_eq!(
+        cli(home, &["list"], true)["plugins"][0]["status"],
+        "disabled"
+    );
+}
+
+#[test]
+fn unpack_rejects_unsafe_entries_and_removes_partial_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let file = home.join("test.tgz");
+    let path = home.join("review");
+    for bad in [
+        ("package/index.js", b'0'),
+        ("package/a", b'1'),
+        ("package/a", b'2'),
+        ("package/a", b'3'),
+        ("package/a", b'4'),
+        ("package/a", b'6'),
+        ("package/a", b'x'),
+        ("package/a", b'L'),
+        ("package/a", b'S'),
+        ("package/../../outside", b'0'),
+        ("package/./x", b'0'),
+        ("package//x", b'0'),
+        ("package/C:/x", b'0'),
+        ("package/a\\b", b'0'),
+        ("package/NUL.js", b'0'),
+        ("package/index.js/sub", b'0'),
+        ("package/bunfig.toml", b'0'),
+        ("/absolute", b'0'),
+        ("package/a\0hidden", b'0'),
+        ("other/x", b'0'),
+    ] {
+        let integrity = archive(home, &[PACKAGE, &[bad]].concat());
+        cli(
+            home,
+            &[
+                "unpack",
+                file.to_str().unwrap(),
+                "--dir",
+                path.to_str().unwrap(),
+                "--integrity",
+                &integrity,
+            ],
+            false,
+        );
+        assert_eq!(fs::read_dir(home).unwrap().count(), 1, "{bad:?}");
+    }
+}
+
+#[test]
+fn unpack_concurrent_publish_has_one_winner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let integrity = archive(home, PACKAGE);
+    let children: Vec<_> = (0..8)
+        .map(|_| {
+            command(home)
+                .arg("unpack")
+                .arg(home.join("test.tgz"))
+                .arg("--dir")
+                .arg(home.join("review"))
+                .args(["--integrity", &integrity])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let results: Vec<_> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    assert_eq!(results.iter().filter(|out| out.status.success()).count(), 1);
+    assert_eq!(fs::read_dir(home).unwrap().count(), 2);
+    assert_eq!(
+        fs::read_to_string(home.join("review/index.js")).unwrap(),
+        "throw Error('must never execute')"
+    );
 }
 
 fn trust(home: &Path, source: &Path) -> String {
