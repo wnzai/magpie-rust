@@ -1,4 +1,4 @@
-use super::{Approval, Named, Result, active, worker};
+use super::{Approval, Named, Registration, Result, registration, worker};
 use crate::share::{constant_time_eq, hash_key};
 use axum::{
     Json, Router,
@@ -39,7 +39,7 @@ pub(in crate::plugin) struct Options {
 
 struct Host {
     options: Options,
-    approval: Approval,
+    registration: Registration,
     gateway_hash: [u8; 32],
     api_key: Option<String>,
 }
@@ -54,7 +54,7 @@ impl Host {
     }
 
     fn request(&self) -> Result<Value> {
-        if active(&self.options.plugin.name)? != self.approval {
+        if registration(&self.options.plugin.name)? != self.registration {
             return Err("plugin approval changed, restart the provider host");
         }
         Ok(
@@ -63,7 +63,12 @@ impl Host {
     }
 
     async fn catalog(&self) -> Result<Value> {
-        let data = worker::invoke(&self.approval, self.request()?, self.options.timeout).await?;
+        let data = worker::invoke(
+            &self.registration.approval,
+            self.request()?,
+            self.options.timeout,
+        )
+        .await?;
         let models = data["models"].as_array().ok_or("invalid provider models")?;
         let unsupported = data["unsupported"]
             .as_u64()
@@ -133,7 +138,7 @@ async fn chat(
     };
     request["chat"] = body;
     let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
-    match forward(&host.approval, request, stream, deadline).await {
+    match forward(&host.registration.approval, request, stream, deadline).await {
         Ok(response) => response,
         Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
@@ -301,7 +306,7 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
     if !options.listen.ip().is_loopback() || !super::super::safe_name(&options.provider) {
         return Err("expected a loopback listener and a valid provider ID");
     }
-    let approval = active(&options.plugin.name)?;
+    let registration = registration(&options.plugin.name)?;
     let gateway = super::super::bearer(options.gateway_key_env.as_deref())?;
     let api_key = upstream_key(&options)?;
     if api_key.as_deref() == Some(&gateway) {
@@ -309,7 +314,7 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
     }
     let host = Arc::new(Host {
         options,
-        approval,
+        registration,
         gateway_hash: hash_key(&gateway),
         api_key,
     });

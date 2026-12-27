@@ -46,7 +46,7 @@ impl Worker {
     }
 }
 
-fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
+pub(super) fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
     let bun = bun()?;
     let temp = tempfile::tempdir().map_err(|_| IO)?;
     let root = temp.path().canonicalize().map_err(|_| IO)?;
@@ -105,8 +105,18 @@ pub(super) async fn start(
     deadline: Instant,
 ) -> Result<Worker> {
     let (mut worker, mut stdin) = spawn(approval)?;
+    send(&mut worker, &mut stdin, request, deadline).await?;
+    Ok(worker)
+}
+
+pub(super) async fn send(
+    worker: &mut Worker,
+    stdin: &mut ChildStdin,
+    request: Value,
+    deadline: Instant,
+) -> Result<()> {
     match timeout_at(deadline, stdin.write_all(request.to_string().as_bytes())).await {
-        Ok(Ok(())) => Ok(worker),
+        Ok(Ok(())) => Ok(()),
         result => {
             worker.stop().await;
             Err(if result.is_err() {
@@ -121,10 +131,14 @@ pub(super) async fn start(
 pub(super) async fn invoke(approval: &Approval, request: Value, timeout: u64) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut worker = start(approval, request, deadline).await?;
+    finish(&mut worker, deadline).await
+}
+
+pub(super) async fn finish(worker: &mut Worker, deadline: Instant) -> Result<Value> {
     let (status, temp) = match timeout_at(deadline, worker.wait()).await {
         Ok(result) => result?,
         Err(_) => {
-            // MCP blocks on stdin after replying. Finish reaping before then.
+            // Reap before the next request or a timeout reply.
             worker.stop().await;
             return Err("Bun plugin timed out");
         }

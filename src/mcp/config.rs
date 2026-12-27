@@ -1,0 +1,309 @@
+use super::{Command, Result};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    path::Path,
+};
+
+const CLIENTS: &[&str] = &[
+    "openwork", "opencode", "claude", "codex", "gemini", "cursor",
+];
+pub fn check_client(client: &str) -> Result<()> {
+    if CLIENTS.contains(&client) {
+        Ok(())
+    } else {
+        Err("unknown MCP client")
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Policy {
+    pub allow: Vec<String>,
+    pub limit: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields, tag = "transport", rename_all = "lowercase")]
+pub(super) enum Target {
+    Stdio {
+        argv: Vec<String>,
+    },
+    Http {
+        url: String,
+        bearer_env: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Server {
+    pub enabled: bool,
+    pub clients: Vec<String>,
+    pub policies: BTreeMap<String, Policy>,
+    pub timeout: u64,
+    pub target: Target,
+}
+
+impl Server {
+    pub fn visible(&self, client: &str) -> bool {
+        self.enabled && (self.clients.is_empty() || self.clients.iter().any(|c| c == client))
+    }
+    pub fn allowed(&self, client: &str, tool: &str) -> bool {
+        self.policies
+            .get(client)
+            .is_none_or(|p| p.allow.is_empty() || p.allow.iter().any(|n| n == tool))
+    }
+
+    fn validate(&self) -> Result<()> {
+        for client in &self.clients {
+            check_client(client)?;
+        }
+        for (client, policy) in &self.policies {
+            check_client(client)?;
+            if policy.allow.iter().any(|name| name.is_empty()) {
+                return Err("empty MCP tool name");
+            }
+        }
+        if !(1..=600).contains(&self.timeout) {
+            return Err("MCP timeout must be 1..=600 seconds");
+        }
+        match &self.target {
+            Target::Stdio { argv } => {
+                if argv.first().is_none_or(|s| s.trim().is_empty())
+                    || argv.iter().any(|s| s.contains('\0'))
+                {
+                    return Err("invalid MCP argv");
+                }
+                #[cfg(windows)]
+                if matches!(
+                    Path::new(&argv[0])
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("bat" | "cmd")
+                ) {
+                    return Err("use an executable for MCP stdio");
+                }
+            }
+            Target::Http { url, bearer_env } => {
+                let url = Url::parse(url).map_err(|_| "invalid MCP URL")?;
+                let local = match url.host() {
+                    Some(url_host) => url_host
+                        .to_string()
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback()),
+                    None => false,
+                };
+                if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.fragment().is_some()
+                    || url.query().is_some()
+                {
+                    return Err(
+                        "use an HTTPS or loopback HTTP MCP URL without credentials, query or fragment",
+                    );
+                }
+                if let Some(key) = bearer_env
+                    && (key.is_empty()
+                        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                {
+                    return Err("invalid MCP bearer environment name");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) type Servers = BTreeMap<String, Server>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    version: u32,
+    servers: Servers,
+}
+
+fn validate(servers: &Servers) -> Result<()> {
+    for (name, server) in servers {
+        if name.is_empty()
+            || name.len() > 64
+            || name.contains("__")
+            || name.ends_with('_')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("invalid MCP server name");
+        }
+        server.validate()?;
+    }
+    Ok(())
+}
+
+fn regular(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => Err("expected a regular MCP file"),
+    }
+}
+
+pub(super) fn load(path: &Path) -> Result<Servers> {
+    if !regular(path)? {
+        return Ok(Servers::new());
+    }
+    let lock_path = path.with_file_name("mcp.lock");
+    if !regular(&lock_path)? {
+        return Err("missing MCP lock");
+    }
+    let lock = fs::File::open(lock_path).map_err(|_| "cannot read mcp.lock")?;
+    fs2::FileExt::lock_shared(&lock).map_err(|_| "cannot lock mcp.lock")?;
+    load_locked(path)
+}
+
+fn load_locked(path: &Path) -> Result<Servers> {
+    if !regular(path)? {
+        return Ok(Servers::new());
+    }
+    let bytes = fs::read(path).map_err(|_| "cannot read mcp.json")?;
+    let approval = path.with_file_name("mcp.approved");
+    if !regular(&approval)? {
+        return Err("MCP configuration lacks local registration");
+    }
+    let digest = fs::read(approval).map_err(|_| "cannot read MCP registration")?;
+    if digest.as_slice() != Sha256::digest(&bytes).as_slice() {
+        return Err("MCP configuration differs from local registration");
+    }
+    let config: Config = serde_json::from_slice(&bytes).map_err(|_| "invalid mcp.json")?;
+    if config.version != 1 {
+        return Err("unsupported mcp.json version");
+    }
+    validate(&config.servers)?;
+    Ok(config.servers)
+}
+
+fn save(path: &Path, servers: Servers) -> Result<()> {
+    validate(&servers)?;
+    let bytes = serde_json::to_vec_pretty(&Config {
+        version: 1,
+        servers,
+    })
+    .map_err(|_| "cannot encode mcp.json")?;
+    let approval = path.with_file_name("mcp.approved");
+    regular(&approval)?;
+    let previous = if regular(path)? {
+        Some(fs::read(path).map_err(|_| "cannot read mcp.json")?)
+    } else {
+        None
+    };
+    let digest = Sha256::digest(&bytes);
+    crate::paths::write_atomic(&approval, &digest, false, Some(0o600))
+        .map_err(|_| "cannot save MCP registration")?;
+    if crate::paths::write_atomic(path, &bytes, false, Some(0o600)).is_err() {
+        if let Some(previous) = previous {
+            let _ = crate::paths::write_atomic(
+                &approval,
+                &Sha256::digest(previous),
+                false,
+                Some(0o600),
+            );
+        }
+        return Err("cannot save mcp.json");
+    }
+    Ok(())
+}
+
+pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
+    if matches!(command, Command::List | Command::Doctor) {
+        let servers = load(path)?;
+        if matches!(command, Command::Doctor) {
+            println!("MCP configuration OK, {} registered servers", servers.len());
+        } else {
+            for (name, s) in servers {
+                let transport = match s.target {
+                    Target::Stdio { .. } => "stdio",
+                    Target::Http { .. } => "http",
+                };
+                let status = if s.enabled { "enabled" } else { "disabled" };
+                let clients = if s.clients.is_empty() {
+                    "all".into()
+                } else {
+                    s.clients.join(",")
+                };
+                println!("{name}\t{transport}\t{status}\t{clients}");
+            }
+        }
+        return Ok(());
+    }
+    let dir = path.parent().ok_or("missing MCP directory")?;
+    fs::create_dir_all(dir).map_err(|_| "cannot create MCP directory")?;
+    let lock_path = dir.join("mcp.lock");
+    regular(&lock_path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(lock_path)
+        .map_err(|_| "cannot open mcp.lock")?;
+    fs2::FileExt::lock_exclusive(&lock).map_err(|_| "cannot lock mcp.lock")?;
+    let mut servers = load_locked(path)?;
+    match command {
+        Command::Add {
+            name,
+            argv,
+            url,
+            client,
+            timeout,
+            bearer_env,
+        } => {
+            let target = match url {
+                Some(url) => Target::Http { url, bearer_env },
+                None => Target::Stdio { argv },
+            };
+            let server = Server {
+                enabled: true,
+                clients: client,
+                policies: BTreeMap::new(),
+                timeout,
+                target,
+            };
+            if servers.insert(name, server).is_some() {
+                return Err("MCP server already exists");
+            }
+        }
+        Command::Remove { name } => {
+            servers.remove(&name).ok_or("unknown MCP server")?;
+        }
+        Command::Enable { ref name } | Command::Disable { ref name } => {
+            servers.get_mut(name).ok_or("unknown MCP server")?.enabled =
+                matches!(command, Command::Enable { .. });
+        }
+        Command::Policy {
+            name,
+            client,
+            allow,
+            limit,
+        } => {
+            let server = servers.get_mut(&name).ok_or("unknown MCP server")?;
+            if !server.clients.is_empty() && !server.clients.contains(&client) {
+                return Err("client outside MCP server scope");
+            }
+            server.policies.insert(client, Policy { allow, limit });
+        }
+        _ => unreachable!(),
+    }
+    save(path, servers)
+}

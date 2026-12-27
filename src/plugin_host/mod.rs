@@ -1,5 +1,6 @@
 mod mcp;
 mod provider;
+mod queue;
 mod source;
 mod worker;
 
@@ -64,7 +65,7 @@ struct Approval {
     sha256: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
     approval: Approval,
@@ -169,7 +170,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
-fn active(name: &str) -> Result<Approval> {
+fn registration(name: &str) -> Result<Registration> {
     if !valid_name(name) {
         return Err("invalid local plugin name");
     }
@@ -179,7 +180,7 @@ fn active(name: &str) -> Result<Approval> {
     if !entry.enabled {
         return Err("local plugin disabled, use plugin host enable");
     }
-    Ok(entry.approval)
+    Ok(entry)
 }
 
 impl Approval {

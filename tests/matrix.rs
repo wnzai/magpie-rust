@@ -884,6 +884,10 @@ async fn matrix_b_fault_storm_idempotency_truncation_timeout_and_hot_switch() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        r.headers()["x-magpie-failover-skipped"],
+        "header_timeout:requires_idempotency_or_failover_on_5xx"
+    );
     assert_eq!(oai_b1.hits.load(Ordering::Relaxed), oai_before);
 
     // 6. Config hot-switch while gateway is running (zero restart).
