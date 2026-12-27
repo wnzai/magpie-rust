@@ -1,0 +1,146 @@
+import { readFileSync, writeFileSync } from "node:fs"
+import { pathToFileURL } from "node:url"
+
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value)
+const definition = z => z?._zod?.def ?? z?._def
+const kind = z => z?._zod?.def?.type ?? z?._def?.typeName?.replace(/^Zod/, "").toLowerCase()
+
+function shape(fields, depth) {
+  const properties = Object.create(null)
+  const required = []
+  for (const [key, z] of Object.entries(fields)) {
+    properties[key] = schema(z, depth + 1)
+    if (z?._zod?.optin !== "optional" && !["optional", "default", "prefault", "catch"].includes(kind(z))) {
+      required.push(key)
+    }
+  }
+  return { type: "object", properties, ...(required.length ? { required } : {}) }
+}
+
+// Map the public argument shape and use the plugin's own parser for refinements.
+function schema(z, depth = 0) {
+  if (depth > 16 || !definition(z)) throw Error("unsupported schema")
+  const d = definition(z)
+  const inner = value => schema(value, depth + 1)
+  let result
+  switch (kind(z)) {
+    case "string": case "boolean": case "null": case "number": case "int":
+      result = { type: kind(z) }
+      if (kind(z) === "int" || d.checks?.some(c => c.kind === "int" || c._zod?.def?.format === "safeint")) {
+        result.type = "integer"
+      }
+      break
+    case "enum": result = { type: "string", enum: d.values ?? Object.values(d.entries) }; break
+    case "literal": {
+      const values = d.values ?? [d.value]
+      result = values.length === 1 ? { const: values[0] } : { enum: values }
+      break
+    }
+    case "array": result = { type: "array", items: inner(d.element ?? d.type) }; break
+    case "object": result = shape(typeof d.shape === "function" ? d.shape() : d.shape, depth); break
+    case "union": result = { anyOf: d.options.map(inner) }; break
+    case "record": result = { type: "object", additionalProperties: inner(d.valueType) }; break
+    case "nullable": result = { anyOf: [inner(d.innerType), { type: "null" }] }; break
+    case "optional": case "readonly": case "catch": case "prefault": case "default":
+      result = inner(d.innerType)
+      if (kind(z) === "default") result.default = typeof d.defaultValue === "function" ? d.defaultValue() : d.defaultValue
+      break
+    default: throw Error("unsupported schema")
+  }
+  const description = z.description ?? d.description
+  if (typeof description === "string") result.description = description
+  return result
+}
+
+function inputSchema(args) {
+  if (!record(args)) throw Error("missing args")
+  if (definition(args)) return schema(args)
+  if (typeof args.type === "string" || (record(args.properties) && !definition(args.properties))) {
+    return { type: "object", ...args }
+  }
+  return shape(args, 0)
+}
+
+function parse(args, input, spec) {
+  if (typeof args.safeParse === "function") {
+    const parsed = args.safeParse(input)
+    if (!parsed.success) throw Error("invalid arguments")
+    return parsed.data
+  }
+  if (Object.values(args).every(z => typeof z?.safeParse === "function")) {
+    const out = { ...input }
+    for (const [key, z] of Object.entries(args)) {
+      const parsed = z.safeParse(input[key])
+      if (!parsed.success) throw Error("invalid arguments")
+      if (parsed.data !== undefined) out[key] = parsed.data
+    }
+    return out
+  }
+  // JSON Schema plugins own their full validation. Reject missing required fields here.
+  if (spec.required?.some(k => !Object.hasOwn(input, k))) throw Error("missing argument")
+  return input
+}
+
+async function load(entry, directory) {
+  const mod = await import(pathToFileURL(entry).href)
+  const d = mod.default
+  const exports = record(d) && ("server" in d || "id" in d || "tui" in d) ? [d] : Object.values(mod)
+  const factories = new Set(exports.map(value => typeof value === "function" ? value : value?.server))
+  const hooks = []
+  for (const init of factories) {
+    if (typeof init === "function") {
+      hooks.push(await init({ directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }))
+    }
+  }
+  return hooks
+}
+
+function content(output) {
+  if (Array.isArray(output?.content) && output.content.length && output.content.every(p => p?.type === "text" && typeof p.text === "string")) {
+    return output.content
+  }
+  const text = typeof output === "string" ? output : typeof output?.output === "string" ? output.output : JSON.stringify(output) ?? ""
+  return [{ type: "text", text }]
+}
+
+async function tools(hooks, request, directory) {
+  const definitions = new Map()
+  for (const hook of hooks) {
+    for (const [key, def] of Object.entries(hook?.tool ?? {})) {
+      if (!/^[A-Za-z0-9_-]{1,48}$/.test(key) || typeof def?.execute !== "function") continue
+      const name = (request.name + "_" + key).slice(0, 64)
+      if (definitions.has(name) && definitions.get(name).key !== key) throw Error("ambiguous tool name")
+      definitions.set(name, { key, def })
+    }
+  }
+  if (!definitions.size) throw Error("no tools")
+  const list = []
+  for (const [name, { def }] of definitions) {
+    const spec = inputSchema(def.args)
+    if (spec.type !== "object") throw Error("expected object arguments")
+    list.push({ name, description: String(def.description ?? "").slice(0, 2000), inputSchema: spec })
+  }
+  if (!request.call) return { tools: list }
+  const selected = definitions.get(request.call.name)
+  if (!selected) return { unknown: true }
+  const spec = list.find(tool => tool.name === request.call.name).inputSchema
+  const args = parse(selected.def.args, request.call.arguments, spec)
+  const output = await selected.def.execute(args, {
+    sessionID: "", messageID: "", callID: "", agent: "", directory, worktree: directory,
+    abort: AbortSignal.timeout(request.timeout * 1000), metadata() {},
+  })
+  return { content: content(output) }
+}
+
+const [entry, requestPath, outputPath] = process.argv.slice(2)
+try {
+  const request = JSON.parse(readFileSync(requestPath, "utf8"))
+  const directory = process.cwd()
+  const hooks = await load(entry, directory)
+  const output = await tools(hooks, request, directory)
+  writeFileSync(outputPath, JSON.stringify(output))
+  process.exit(0)
+} catch {
+  // Plugin exceptions may contain credentials or client inputs.
+  process.exit(1)
+}
