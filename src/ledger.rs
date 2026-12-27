@@ -10,8 +10,12 @@ use std::{
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use clap::{Args, ValueEnum};
@@ -225,6 +229,44 @@ impl Bucket {
         }
         self.last_seen_unix_ms = Some(ev.time_unix_ms);
     }
+
+    fn merge_from(&mut self, other: &Bucket) {
+        self.requests = self.requests.saturating_add(other.requests);
+        self.success = self.success.saturating_add(other.success);
+        self.errors = self.errors.saturating_add(other.errors);
+        self.status_429 = self.status_429.saturating_add(other.status_429);
+        self.status_503 = self.status_503.saturating_add(other.status_503);
+        self.failovers = self.failovers.saturating_add(other.failovers);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.estimated_input_tokens = self
+            .estimated_input_tokens
+            .saturating_add(other.estimated_input_tokens);
+        self.estimated_output_tokens = self
+            .estimated_output_tokens
+            .saturating_add(other.estimated_output_tokens);
+        self.estimated_requests = self
+            .estimated_requests
+            .saturating_add(other.estimated_requests);
+        self.estimated |= other.estimated;
+        self.input_bytes = self.input_bytes.saturating_add(other.input_bytes);
+        self.output_bytes = self.output_bytes.saturating_add(other.output_bytes);
+        self.cost_usd += other.cost_usd;
+        self.cache_saved_usd += other.cache_saved_usd;
+        self.unpriced_requests = self
+            .unpriced_requests
+            .saturating_add(other.unpriced_requests);
+        self.last_seen_unix_ms = match (self.last_seen_unix_ms, other.last_seen_unix_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -249,22 +291,31 @@ pub struct LedgerSnapshot {
     pub(crate) jsonl_bytes: Option<u64>,
 }
 
+fn apply_to_map(map: &mut BTreeMap<String, Bucket>, key: &str, ev: &UsageEvent) {
+    if let Some(bucket) = map.get_mut(key) {
+        bucket.apply_event(ev);
+    } else {
+        let mut bucket = Bucket::default();
+        bucket.apply_event(ev);
+        map.insert(key.to_owned(), bucket);
+    }
+}
+
 impl LedgerSnapshot {
     pub fn apply(&mut self, ev: &UsageEvent) {
         self.totals.apply_event(ev);
         if !ev.provider.is_empty() {
-            self.by_provider
-                .entry(ev.provider.clone())
-                .or_default()
-                .apply_event(ev);
-            let account_key = match ev.account.as_deref().filter(|s| !s.is_empty()) {
-                Some(acct) => format!("{} ({acct})", ev.provider),
-                None => ev.provider.clone(),
-            };
-            self.by_account
-                .entry(account_key)
-                .or_default()
-                .apply_event(ev);
+            apply_to_map(&mut self.by_provider, &ev.provider, ev);
+            match ev.account.as_deref().filter(|s| !s.is_empty()) {
+                Some(acct) => {
+                    let account_key = format!("{} ({acct})", ev.provider);
+                    self.by_account
+                        .entry(account_key)
+                        .or_default()
+                        .apply_event(ev);
+                }
+                None => apply_to_map(&mut self.by_account, &ev.provider, ev),
+            }
             if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
                 let target_key = format!("{}/{model}", ev.provider);
                 self.by_target
@@ -274,37 +325,22 @@ impl LedgerSnapshot {
             }
         }
         if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
-            self.by_model
-                .entry(model.to_owned())
-                .or_default()
-                .apply_event(ev);
+            apply_to_map(&mut self.by_model, model, ev);
         }
         if let Some(group) = ev.group.as_deref().filter(|s| !s.is_empty()) {
-            self.by_group
-                .entry(group.to_owned())
-                .or_default()
-                .apply_event(ev);
+            apply_to_map(&mut self.by_group, group, ev);
         }
         if !ev.agent.is_empty() {
-            self.by_agent
-                .entry(ev.agent.clone())
-                .or_default()
-                .apply_event(ev);
+            apply_to_map(&mut self.by_agent, &ev.agent, ev);
         }
         let client_label = if ev.client.is_empty() {
-            observability::normalize_client(&ev.agent, None).to_owned()
+            observability::normalize_client(&ev.agent, None)
         } else {
-            ev.client.clone()
+            ev.client.as_str()
         };
-        self.by_client
-            .entry(client_label)
-            .or_default()
-            .apply_event(ev);
+        apply_to_map(&mut self.by_client, client_label, ev);
         if let Some(caller) = ev.caller.as_deref().filter(|s| !s.is_empty()) {
-            self.by_caller
-                .entry(caller.to_owned())
-                .or_default()
-                .apply_event(ev);
+            apply_to_map(&mut self.by_caller, caller, ev);
         }
     }
 }
@@ -431,12 +467,54 @@ pub fn estimate_tokens(bytes: u64) -> u64 {
     if bytes == 0 { 0 } else { bytes.div_ceil(4) }
 }
 
-const MAX_PENDING_JSONL: usize = 4_096;
+const MAX_PENDING_JSONL: usize = 8_192;
+const FLUSHER_CHANNEL_CAPACITY: usize = 8_192;
+const FLUSHER_MAX_BATCH_DRAIN: usize = 1_024;
 const MAX_WINDOW_EVENTS: usize = 8_192;
-/// Coalesce atomic `usage-state.json` rewrites under burst load while keeping
-/// `usage.jsonl` immediately durable on every event and flushing `usage-state.json`
-/// immediately on first write, post-reset, status/quota reads, and shutdown.
+/// Coalesce atomic `usage-state.json` rewrites under burst load while batching
+/// `usage.jsonl` appends on the background group-commit thread, and flushing both
+/// immediately on explicit `flush()` and graceful shutdown / `Drop`.
 const STATE_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+const RETRY_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EpochStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn stat_epoch_file(path: &Path) -> Option<EpochStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(EpochStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        ino,
+    })
+}
+
+fn sync_jsonl_data(file: &fs::File) -> io::Result<()> {
+    match file.sync_data() {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
 
 struct FileLockGuard<'a>(&'a fs::File);
 
@@ -450,31 +528,6 @@ impl<'a> FileLockGuard<'a> {
 impl Drop for FileLockGuard<'_> {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(self.0);
-    }
-}
-
-struct LazyFileLockGuard<'a>(MutexGuard<'a, Option<fs::File>>);
-
-impl<'a> LazyFileLockGuard<'a> {
-    fn acquire(slot: &'a Mutex<Option<fs::File>>, lock_path: Option<&Path>) -> Option<Self> {
-        let mut guard = slot.lock().ok()?;
-        if guard.is_none()
-            && let Some(path) = lock_path
-            && let Ok(file) = open_lock_file(path)
-        {
-            *guard = Some(file);
-        }
-        let file = guard.as_ref()?;
-        fs2::FileExt::lock_exclusive(file).ok()?;
-        Some(Self(guard))
-    }
-}
-
-impl Drop for LazyFileLockGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(file) = self.0.as_ref() {
-            let _ = fs2::FileExt::unlock(file);
-        }
     }
 }
 
@@ -595,20 +648,347 @@ struct LedgerState {
     snapshot: LedgerSnapshot,
     window_events: VecDeque<UsageEvent>,
     seen_epoch: u64,
-    pending_jsonl: VecDeque<String>,
-    state_dirty: bool,
-    last_state_flush: Option<Instant>,
-    jsonl_bytes_on_disk: Option<u64>,
+    epoch_stamp: Option<EpochStamp>,
+    overflow_jsonl: VecDeque<(u64, String)>,
+}
+
+enum FlusherCmd {
+    Event { epoch: u64, line: String },
+    Poke,
+    Flush { reply: mpsc::SyncSender<()> },
+    Shutdown { reply: mpsc::SyncSender<()> },
+}
+
+struct LedgerFlusher {
+    jsonl_path: PathBuf,
+    state_path: PathBuf,
+    epoch_path: PathBuf,
+    lock_path: PathBuf,
+    state: Arc<Mutex<LedgerState>>,
+    has_pending_io: Arc<AtomicBool>,
+    pending_jsonl: VecDeque<(u64, String)>,
+    seen_epoch: u64,
+    last_written_jsonl_len: Option<u64>,
     tail_newline_verified: bool,
+    state_dirty: bool,
+    external_writers_seen: bool,
+    last_state_flush: Option<Instant>,
+    last_err_logged: Option<Instant>,
+    last_write_failed: bool,
+}
+
+fn acquire_flusher_lock<'a>(
+    lock_file: &'a mut Option<fs::File>,
+    lock_path: &Path,
+) -> Option<FileLockGuard<'a>> {
+    if lock_file.is_none()
+        && let Ok(file) = open_lock_file(lock_path)
+    {
+        *lock_file = Some(file);
+    }
+    let file = lock_file.as_ref()?;
+    FileLockGuard::lock_exclusive(file).ok()
+}
+
+impl LedgerFlusher {
+    fn push_pending(&mut self, epoch: u64, line: String) {
+        if self.pending_jsonl.len() >= MAX_PENDING_JSONL {
+            self.pending_jsonl.pop_front();
+        }
+        self.pending_jsonl.push_back((epoch, line));
+    }
+
+    fn drain_overflow(&mut self) {
+        let drained = self
+            .state
+            .lock()
+            .ok()
+            .map(|mut state| std::mem::take(&mut state.overflow_jsonl));
+        if let Some(items) = drained {
+            for (epoch, line) in items {
+                self.push_pending(epoch, line);
+            }
+        }
+    }
+
+    fn should_log_error(&mut self, force_log: bool) -> bool {
+        if !force_log {
+            return false;
+        }
+        let now = Instant::now();
+        let allow = self
+            .last_err_logged
+            .is_none_or(|prev| now.duration_since(prev) >= ERROR_LOG_INTERVAL);
+        if allow {
+            self.last_err_logged = Some(now);
+        }
+        allow
+    }
+
+    fn sync_epoch_under_lock(&mut self) {
+        let disk_epoch = read_reset_epoch(Some(&self.epoch_path));
+        if disk_epoch > self.seen_epoch {
+            self.pending_jsonl.retain(|(ep, _)| *ep >= disk_epoch);
+            self.seen_epoch = disk_epoch;
+            self.last_written_jsonl_len = Some(0);
+            self.tail_newline_verified = false;
+            self.external_writers_seen = false;
+            if self.pending_jsonl.is_empty() {
+                self.state_dirty = false;
+                self.last_state_flush = None;
+            }
+            let stamp = stat_epoch_file(&self.epoch_path);
+            if let Ok(mut state) = self.state.lock()
+                && disk_epoch > state.seen_epoch
+            {
+                state.snapshot = LedgerSnapshot::default();
+                state.window_events.clear();
+                state.overflow_jsonl.retain(|(ep, _)| *ep >= disk_epoch);
+                state.seen_epoch = disk_epoch;
+                state.epoch_stamp = stamp;
+            }
+        }
+    }
+
+    fn flush_batch(
+        &mut self,
+        lock_file: &mut Option<fs::File>,
+        force_state: bool,
+        log_errors: bool,
+    ) {
+        self.drain_overflow();
+        let _lock = acquire_flusher_lock(lock_file, &self.lock_path);
+        self.sync_epoch_under_lock();
+
+        if !self.pending_jsonl.is_empty() {
+            match open_jsonl_for_append(&self.jsonl_path) {
+                Ok(mut file) => {
+                    let orig_len = file.metadata().map(|m| m.len()).ok();
+                    let external_modified =
+                        orig_len.unwrap_or(0) != self.last_written_jsonl_len.unwrap_or(0);
+                    if external_modified {
+                        self.tail_newline_verified = false;
+                        self.external_writers_seen = true;
+                    }
+                    let need_leading_nl = !self.tail_newline_verified
+                        && file_missing_trailing_newline(&mut file, orig_len);
+                    let total_bytes: usize = usize::from(need_leading_nl)
+                        + self
+                            .pending_jsonl
+                            .iter()
+                            .map(|(_, line)| line.len() + 1)
+                            .sum::<usize>();
+                    let mut buf = Vec::with_capacity(total_bytes);
+                    if need_leading_nl {
+                        buf.push(b'\n');
+                    }
+                    for (_, line) in &self.pending_jsonl {
+                        buf.extend_from_slice(line.as_bytes());
+                        buf.push(b'\n');
+                    }
+                    match file
+                        .write_all(&buf)
+                        .and_then(|()| file.flush())
+                        .and_then(|()| sync_jsonl_data(&file))
+                    {
+                        Ok(()) => {
+                            self.pending_jsonl.clear();
+                            self.tail_newline_verified = true;
+                            self.last_write_failed = false;
+                            self.last_err_logged = None;
+                            self.state_dirty = true;
+                            if external_modified {
+                                self.external_writers_seen = true;
+                            }
+                            if let Some(len) = orig_len {
+                                self.last_written_jsonl_len =
+                                    Some(len.saturating_add(buf.len() as u64));
+                            }
+                        }
+                        Err(err) => {
+                            // Roll back any partial write (e.g. ENOSPC crossing a block
+                            // boundary) so `usage.jsonl` never ends with a truncated line.
+                            if let Some(len) = orig_len {
+                                let _ = file.set_len(len);
+                                self.last_written_jsonl_len = Some(len);
+                            }
+                            self.tail_newline_verified = false;
+                            self.state_dirty = true;
+                            self.last_write_failed = true;
+                            if self.should_log_error(log_errors) {
+                                crate::paths::write_stderr_line(json!({
+                                    "event": "usage_ledger_write_failed",
+                                    "file": "usage.jsonl",
+                                    "path": self.jsonl_path.display().to_string(),
+                                    "error": err.to_string(),
+                                    "pending_events": self.pending_jsonl.len(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.state_dirty = true;
+                    self.last_write_failed = true;
+                    if self.should_log_error(log_errors) {
+                        crate::paths::write_stderr_line(json!({
+                            "event": "usage_ledger_write_failed",
+                            "file": "usage.jsonl",
+                            "path": self.jsonl_path.display().to_string(),
+                            "error": err.to_string(),
+                            "pending_events": self.pending_jsonl.len(),
+                        }));
+                    }
+                }
+            }
+        }
+
+        let due_for_flush = force_state
+            || self
+                .last_state_flush
+                .is_none_or(|last| last.elapsed() >= STATE_FLUSH_INTERVAL);
+        if self.state_dirty && self.pending_jsonl.is_empty() && due_for_flush {
+            let current_jsonl_len = fs::metadata(&self.jsonl_path).ok().map(|m| m.len());
+            if current_jsonl_len.unwrap_or(0) != self.last_written_jsonl_len.unwrap_or(0) {
+                self.external_writers_seen = true;
+                self.tail_newline_verified = false;
+                self.last_written_jsonl_len = current_jsonl_len;
+            }
+            let maybe_snap = if self.external_writers_seen {
+                replay_jsonl(&self.jsonl_path)
+            } else {
+                self.state.lock().ok().and_then(|state| {
+                    (state.seen_epoch == self.seen_epoch).then(|| state.snapshot.clone())
+                })
+            };
+            if let Some(mut snap) = maybe_snap {
+                snap.jsonl_bytes = self.last_written_jsonl_len;
+                match write_snapshot(&self.state_path, &snap) {
+                    Ok(()) => {
+                        self.state_dirty = false;
+                        self.last_write_failed = false;
+                        self.last_state_flush = Some(Instant::now());
+                    }
+                    Err(err) => {
+                        self.state_dirty = true;
+                        self.last_write_failed = true;
+                        if self.should_log_error(log_errors) {
+                            crate::paths::write_stderr_line(json!({
+                                "event": "usage_ledger_write_failed",
+                                "file": "usage-state.json",
+                                "path": self.state_path.display().to_string(),
+                                "error": err.to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let still_pending = !self.pending_jsonl.is_empty() || self.state_dirty;
+        self.has_pending_io.store(still_pending, Ordering::Release);
+    }
+
+    fn run(mut self, mut lock_file: Option<fs::File>, rx: mpsc::Receiver<FlusherCmd>) {
+        loop {
+            let first = if !self.pending_jsonl.is_empty() || self.state_dirty {
+                let wait = if self.last_write_failed {
+                    RETRY_FLUSH_INTERVAL
+                } else {
+                    STATE_FLUSH_INTERVAL
+                };
+                match rx.recv_timeout(wait) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        self.flush_batch(&mut lock_file, true, false);
+                        break;
+                    }
+                }
+            } else {
+                match rx.recv() {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvError) => {
+                        self.flush_batch(&mut lock_file, true, false);
+                        break;
+                    }
+                }
+            };
+
+            let mut flush_replies: Vec<mpsc::SyncSender<()>> = Vec::new();
+            let mut shutdown_reply: Option<mpsc::SyncSender<()>> = None;
+            let mut got_new_events = false;
+
+            if let Some(cmd) = first {
+                match cmd {
+                    FlusherCmd::Event { epoch, line } => {
+                        self.push_pending(epoch, line);
+                        got_new_events = true;
+                    }
+                    FlusherCmd::Poke => {}
+                    FlusherCmd::Flush { reply } => flush_replies.push(reply),
+                    FlusherCmd::Shutdown { reply } => shutdown_reply = Some(reply),
+                }
+            }
+
+            let mut drained = 0usize;
+            while drained < FLUSHER_MAX_BATCH_DRAIN
+                || shutdown_reply.is_some()
+                || !flush_replies.is_empty()
+            {
+                match rx.try_recv() {
+                    Ok(cmd) => {
+                        match cmd {
+                            FlusherCmd::Event { epoch, line } => {
+                                self.push_pending(epoch, line);
+                                got_new_events = true;
+                            }
+                            FlusherCmd::Poke => {}
+                            FlusherCmd::Flush { reply } => flush_replies.push(reply),
+                            FlusherCmd::Shutdown { reply } => shutdown_reply = Some(reply),
+                        }
+                        drained += 1;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.flush_batch(&mut lock_file, true, false);
+                        for r in flush_replies.drain(..) {
+                            let _ = r.send(());
+                        }
+                        if let Some(r) = shutdown_reply.take() {
+                            let _ = r.send(());
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let force_state = !flush_replies.is_empty() || shutdown_reply.is_some();
+            if got_new_events || !self.pending_jsonl.is_empty() || self.state_dirty || force_state {
+                // Only emit stderr write errors on new events (not silent retries/shutdown),
+                // matching existing error reporting expectations without spamming stderr.
+                self.flush_batch(&mut lock_file, force_state, got_new_events);
+            }
+
+            for r in flush_replies {
+                let _ = r.send(());
+            }
+            if let Some(r) = shutdown_reply {
+                let _ = r.send(());
+                break;
+            }
+        }
+    }
 }
 
 pub struct UsageLedger {
     jsonl_path: Option<PathBuf>,
     state_path: Option<PathBuf>,
     epoch_path: Option<PathBuf>,
-    lock_path: Option<PathBuf>,
-    lock_file: Mutex<Option<fs::File>>,
-    state: Mutex<LedgerState>,
+    state: Arc<Mutex<LedgerState>>,
+    has_pending_io: Arc<AtomicBool>,
+    flusher_tx: Option<mpsc::SyncSender<FlusherCmd>>,
+    flusher_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl UsageLedger {
@@ -627,9 +1007,11 @@ impl UsageLedger {
             }
             _ => (None, None, None, None, None),
         };
-        let lock_file = Mutex::new(lock_file);
-        let _guard = LazyFileLockGuard::acquire(&lock_file, lock_path.as_deref());
+        let _guard = lock_file
+            .as_ref()
+            .and_then(|f| FileLockGuard::lock_exclusive(f).ok());
         let seen_epoch = read_reset_epoch(epoch_path.as_deref());
+        let epoch_stamp = epoch_path.as_deref().and_then(stat_epoch_file);
         let snapshot = load_snapshot(state_path.as_deref(), jsonl_path.as_deref());
         let window_events = load_window_events(jsonl_path.as_deref());
         let jsonl_bytes_on_disk = jsonl_path
@@ -637,168 +1019,114 @@ impl UsageLedger {
             .and_then(|p| fs::metadata(p).ok())
             .map(|m| m.len());
         drop(_guard);
+
+        let state = Arc::new(Mutex::new(LedgerState {
+            snapshot,
+            window_events,
+            seen_epoch,
+            epoch_stamp,
+            overflow_jsonl: VecDeque::new(),
+        }));
+        let has_pending_io = Arc::new(AtomicBool::new(false));
+
+        let (flusher_tx, flusher_handle) = if let (Some(jp), Some(sp), Some(ep), Some(lp)) = (
+            jsonl_path.clone(),
+            state_path.clone(),
+            epoch_path.clone(),
+            lock_path,
+        ) {
+            let (tx, rx) = mpsc::sync_channel(FLUSHER_CHANNEL_CAPACITY);
+            let flusher = LedgerFlusher {
+                jsonl_path: jp,
+                state_path: sp,
+                epoch_path: ep,
+                lock_path: lp,
+                state: Arc::clone(&state),
+                has_pending_io: Arc::clone(&has_pending_io),
+                pending_jsonl: VecDeque::new(),
+                seen_epoch,
+                last_written_jsonl_len: jsonl_bytes_on_disk,
+                tail_newline_verified: false,
+                state_dirty: false,
+                external_writers_seen: false,
+                last_state_flush: None,
+                last_err_logged: None,
+                last_write_failed: false,
+            };
+            let handle = std::thread::Builder::new()
+                .name("magpie-ledger".into())
+                .spawn(move || flusher.run(lock_file, rx))
+                .ok();
+            (Some(tx), handle)
+        } else {
+            (None, None)
+        };
+
         Self {
             jsonl_path,
             state_path,
             epoch_path,
-            lock_path,
-            lock_file,
-            state: Mutex::new(LedgerState {
-                snapshot,
-                window_events,
-                seen_epoch,
-                pending_jsonl: VecDeque::new(),
-                state_dirty: false,
-                last_state_flush: None,
-                jsonl_bytes_on_disk,
-                tail_newline_verified: false,
-            }),
+            state,
+            has_pending_io,
+            flusher_tx,
+            flusher_handle: Mutex::new(flusher_handle),
         }
     }
 
-    fn apply_reset_if_epoch_changed(&self, state: &mut LedgerState) {
-        let disk_epoch = read_reset_epoch(self.epoch_path.as_deref());
-        if disk_epoch != state.seen_epoch {
+    /// Checks `usage-reset.epoch` using stat-before-read on Unix so unchanged or absent
+    /// epoch files never open/read disk on the hot path, with a single `state` lock acquisition.
+    fn lock_synced(&self, poke_flusher: bool) -> std::sync::MutexGuard<'_, LedgerState> {
+        let current_stamp = self.epoch_path.as_deref().and_then(stat_epoch_file);
+        #[cfg(not(unix))]
+        let prefetched_epoch = current_stamp
+            .is_some()
+            .then(|| read_reset_epoch(self.epoch_path.as_deref()));
+
+        let mut state = self.state.lock().expect("usage ledger poisoned");
+        #[cfg(unix)]
+        if current_stamp != state.epoch_stamp {
+            let disk_epoch = if current_stamp.is_some() {
+                read_reset_epoch(self.epoch_path.as_deref())
+            } else {
+                0
+            };
+            Self::apply_epoch_reset(&mut state, current_stamp, disk_epoch);
+        }
+        #[cfg(not(unix))]
+        {
+            let disk_epoch = prefetched_epoch.unwrap_or(0);
+            if current_stamp != state.epoch_stamp || disk_epoch > state.seen_epoch {
+                Self::apply_epoch_reset(&mut state, current_stamp, disk_epoch);
+            }
+        }
+        if poke_flusher
+            && self.has_pending_io.load(Ordering::Acquire)
+            && let Some(tx) = &self.flusher_tx
+        {
+            let _ = tx.try_send(FlusherCmd::Poke);
+        }
+        state
+    }
+
+    fn apply_epoch_reset(state: &mut LedgerState, stamp: Option<EpochStamp>, disk_epoch: u64) {
+        if disk_epoch > state.seen_epoch {
             state.snapshot = LedgerSnapshot::default();
             state.window_events.clear();
-            state.pending_jsonl.clear();
-            state.state_dirty = false;
-            state.last_state_flush = None;
-            state.jsonl_bytes_on_disk = Some(0);
-            state.tail_newline_verified = false;
+            state.overflow_jsonl.retain(|(ep, _)| *ep >= disk_epoch);
             state.seen_epoch = disk_epoch;
         }
+        state.epoch_stamp = stamp;
     }
 
-    fn persist_state(
-        &self,
-        state: &mut LedgerState,
-        new_line: Option<String>,
-        log_errors: bool,
-        force_state_flush: bool,
-    ) {
-        let had_new = new_line.is_some();
-        if let Some(jsonl) = &self.jsonl_path {
-            if let Some(line) = new_line {
-                if state.pending_jsonl.len() >= MAX_PENDING_JSONL {
-                    state.pending_jsonl.pop_front();
-                }
-                state.pending_jsonl.push_back(line);
-            }
-            if !state.pending_jsonl.is_empty() {
-                match open_jsonl_for_append(jsonl) {
-                    Ok(mut file) => {
-                        let orig_len = file.metadata().map(|m| m.len()).ok();
-                        let need_leading_nl = !state.tail_newline_verified
-                            && file_missing_trailing_newline(&mut file, orig_len);
-                        let total_bytes: usize = usize::from(need_leading_nl)
-                            + state
-                                .pending_jsonl
-                                .iter()
-                                .map(|line| line.len() + 1)
-                                .sum::<usize>();
-                        let mut buf = Vec::with_capacity(total_bytes);
-                        if need_leading_nl {
-                            buf.push(b'\n');
-                        }
-                        for line in &state.pending_jsonl {
-                            buf.extend_from_slice(line.as_bytes());
-                            buf.push(b'\n');
-                        }
-                        match file.write_all(&buf).and_then(|()| file.flush()) {
-                            Ok(()) => {
-                                state.pending_jsonl.clear();
-                                state.tail_newline_verified = true;
-                                if let Some(len) = orig_len {
-                                    state.jsonl_bytes_on_disk =
-                                        Some(len.saturating_add(buf.len() as u64));
-                                }
-                            }
-                            Err(err) => {
-                                // Roll back any partial write (e.g. ENOSPC crossing a block
-                                // boundary) so `usage.jsonl` never ends with a truncated line.
-                                if let Some(len) = orig_len {
-                                    let _ = file.set_len(len);
-                                    state.jsonl_bytes_on_disk = Some(len);
-                                }
-                                state.tail_newline_verified = false;
-                                state.state_dirty = true;
-                                if log_errors {
-                                    crate::paths::write_stderr_line(json!({
-                                        "event": "usage_ledger_write_failed",
-                                        "file": "usage.jsonl",
-                                        "path": jsonl.display().to_string(),
-                                        "error": err.to_string(),
-                                        "pending_events": state.pending_jsonl.len(),
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        state.state_dirty = true;
-                        if log_errors {
-                            crate::paths::write_stderr_line(json!({
-                                "event": "usage_ledger_write_failed",
-                                "file": "usage.jsonl",
-                                "path": jsonl.display().to_string(),
-                                "error": err.to_string(),
-                                "pending_events": state.pending_jsonl.len(),
-                            }));
-                        }
-                    }
-                }
-            }
-        }
-        if had_new {
-            state.state_dirty = true;
-        }
-        let due_for_flush = force_state_flush
-            || state
-                .last_state_flush
-                .is_none_or(|last| last.elapsed() >= STATE_FLUSH_INTERVAL);
-        if let Some(state_path) = &self.state_path
-            && state.state_dirty
-            && due_for_flush
-        {
-            state.snapshot.jsonl_bytes = state.jsonl_bytes_on_disk;
-            match write_snapshot(state_path, &state.snapshot) {
-                Ok(()) => {
-                    state.state_dirty = false;
-                    state.last_state_flush = Some(Instant::now());
-                }
-                Err(err) => {
-                    state.state_dirty = true;
-                    if log_errors {
-                        crate::paths::write_stderr_line(json!({
-                            "event": "usage_ledger_write_failed",
-                            "file": "usage-state.json",
-                            "path": state_path.display().to_string(),
-                            "error": err.to_string(),
-                        }));
-                    }
-                }
-            }
-        }
-    }
-
-    fn sync_epoch_only(&self, state: &mut LedgerState) {
-        let disk_epoch = read_reset_epoch(self.epoch_path.as_deref());
-        if disk_epoch != state.seen_epoch {
-            let _guard = LazyFileLockGuard::acquire(&self.lock_file, self.lock_path.as_deref());
-            self.apply_reset_if_epoch_changed(state);
-        }
-    }
-
-    fn sync_for_read(&self, state: &mut LedgerState) {
-        let disk_epoch = read_reset_epoch(self.epoch_path.as_deref());
-        let needs_flush = !state.pending_jsonl.is_empty() || state.state_dirty;
-        if disk_epoch != state.seen_epoch || needs_flush {
-            let _guard = LazyFileLockGuard::acquire(&self.lock_file, self.lock_path.as_deref());
-            self.apply_reset_if_epoch_changed(state);
-            if !state.pending_jsonl.is_empty() || state.state_dirty {
-                self.persist_state(state, None, false, true);
-            }
+    /// Blocks until the background group-commit flusher has drained all pending
+    /// JSONL events and persisted both `usage.jsonl` and `usage-state.json`.
+    pub fn flush(&self) {
+        let Some(tx) = &self.flusher_tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx.send(FlusherCmd::Flush { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv();
         }
     }
 
@@ -980,8 +1308,7 @@ impl UsageLedger {
 
     /// Returns `(total_tokens, total_requests)` for `<provider>/<model>` (used by `usage` routing).
     pub fn target_usage(&self, provider: &str, model: &str) -> (u64, u64) {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_epoch_only(&mut state);
+        let state = self.lock_synced(false);
         let key = format!("{provider}/{model}");
         if let Some(b) = state.snapshot.by_target.get(&key) {
             return (b.total_tokens(), b.requests);
@@ -991,8 +1318,7 @@ impl UsageLedger {
 
     /// Returns total tokens consumed by `provider` since `window_start_ms` (used by `pace` routing).
     pub fn provider_window_usage(&self, provider: &str, window_start_ms: u128) -> u64 {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_epoch_only(&mut state);
+        let state = self.lock_synced(false);
         state
             .window_events
             .iter()
@@ -1004,8 +1330,7 @@ impl UsageLedger {
 
     /// Returns `(total_tokens, total_cost_usd)` consumed by `caller` since `window_start_ms`.
     pub fn caller_window_usage(&self, caller: &str, window_start_ms: u128) -> (u64, f64) {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_epoch_only(&mut state);
+        let state = self.lock_synced(false);
         let mut tokens = 0u64;
         let mut cost = 0.0f64;
         for e in &state.window_events {
@@ -1018,9 +1343,13 @@ impl UsageLedger {
     }
 
     fn record_event(&self, ev: UsageEvent) {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        let _file_guard = LazyFileLockGuard::acquire(&self.lock_file, self.lock_path.as_deref());
-        self.apply_reset_if_epoch_changed(&mut state);
+        // Serialize JSONL line outside the in-memory mutex to minimize critical section time.
+        let new_line = self
+            .flusher_tx
+            .is_some()
+            .then(|| serde_json::to_string(&ev).ok())
+            .flatten();
+        let mut state = self.lock_synced(false);
 
         // Retain current month + 5-day buffer in bounded memory so today/7d/30d/burn-rate
         // queries stay instant without scanning disk on every poll.
@@ -1035,22 +1364,33 @@ impl UsageLedger {
         if state.window_events.len() >= MAX_WINDOW_EVENTS {
             state.window_events.pop_front();
         }
-        state.window_events.push_back(ev.clone());
         state.snapshot.apply(&ev);
-        let new_line = serde_json::to_string(&ev).ok();
-        self.persist_state(&mut state, new_line, true, false);
+        state.window_events.push_back(ev);
+        let epoch = state.seen_epoch;
+
+        if let (Some(line), Some(tx)) = (new_line, &self.flusher_tx) {
+            self.has_pending_io.store(true, Ordering::Release);
+            match tx.try_send(FlusherCmd::Event { epoch, line }) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(FlusherCmd::Event { epoch, line })) => {
+                    if state.overflow_jsonl.len() >= MAX_PENDING_JSONL {
+                        state.overflow_jsonl.pop_front();
+                    }
+                    state.overflow_jsonl.push_back((epoch, line));
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     #[allow(dead_code)]
     pub fn snapshot(&self) -> LedgerSnapshot {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_for_read(&mut state);
+        let state = self.lock_synced(true);
         state.snapshot.clone()
     }
 
     pub fn window_snapshot(&self, window: TimeWindow, now_ms: u128) -> LedgerSnapshot {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_for_read(&mut state);
+        let state = self.lock_synced(true);
         let Some(since) = window.since_ms(now_ms) else {
             return state.snapshot.clone();
         };
@@ -1064,31 +1404,107 @@ impl UsageLedger {
     }
 
     fn build_windows_summary(state: &LedgerState, now_ms: u128) -> Value {
-        let summarize = |since: Option<u128>| -> Value {
-            let Some(cutoff) = since else {
-                let mut v = bucket_with_cache_metrics(&state.snapshot.totals);
-                v["by_provider"] = buckets_with_metrics(&state.snapshot.by_provider);
-                v["by_model"] = buckets_with_metrics(&state.snapshot.by_model);
-                v["by_client"] = buckets_with_metrics(&state.snapshot.by_client);
-                return v;
-            };
-            let mut snap = LedgerSnapshot::default();
-            for ev in &state.window_events {
-                if ev.time_unix_ms >= cutoff {
-                    snap.apply(ev);
+        #[derive(Default)]
+        struct WindowBuckets<'a> {
+            totals: Bucket,
+            by_provider: BTreeMap<&'a str, Bucket>,
+            by_model: BTreeMap<&'a str, Bucket>,
+            by_client: BTreeMap<&'a str, Bucket>,
+        }
+        impl<'a> WindowBuckets<'a> {
+            fn apply(&mut self, ev: &'a UsageEvent) {
+                self.totals.apply_event(ev);
+                if !ev.provider.is_empty() {
+                    self.by_provider
+                        .entry(ev.provider.as_str())
+                        .or_default()
+                        .apply_event(ev);
+                }
+                if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
+                    self.by_model.entry(model).or_default().apply_event(ev);
+                }
+                let client_label = if ev.client.is_empty() {
+                    observability::normalize_client(&ev.agent, None)
+                } else {
+                    ev.client.as_str()
+                };
+                self.by_client
+                    .entry(client_label)
+                    .or_default()
+                    .apply_event(ev);
+            }
+
+            fn merge_from(&mut self, other: &WindowBuckets<'a>) {
+                self.totals.merge_from(&other.totals);
+                for (k, v) in &other.by_provider {
+                    self.by_provider.entry(*k).or_default().merge_from(v);
+                }
+                for (k, v) in &other.by_model {
+                    self.by_model.entry(*k).or_default().merge_from(v);
+                }
+                for (k, v) in &other.by_client {
+                    self.by_client.entry(*k).or_default().merge_from(v);
                 }
             }
-            let mut v = bucket_with_cache_metrics(&snap.totals);
-            v["by_provider"] = buckets_with_metrics(&snap.by_provider);
-            v["by_model"] = buckets_with_metrics(&snap.by_model);
-            v["by_client"] = buckets_with_metrics(&snap.by_client);
-            v
+
+            fn to_json(&self) -> Value {
+                let map_json = |m: &BTreeMap<&'a str, Bucket>| {
+                    let mut obj = serde_json::Map::with_capacity(m.len());
+                    for (k, v) in m {
+                        obj.insert((*k).to_owned(), bucket_with_cache_metrics(v));
+                    }
+                    Value::Object(obj)
+                };
+                let mut v = bucket_with_cache_metrics(&self.totals);
+                v["by_provider"] = map_json(&self.by_provider);
+                v["by_model"] = map_json(&self.by_model);
+                v["by_client"] = map_json(&self.by_client);
+                v
+            }
+        }
+
+        let today_since = TimeWindow::Today.since_ms(now_ms).unwrap_or(0);
+        let d7_since = TimeWindow::Days7.since_ms(now_ms).unwrap_or(0);
+        let d30_since = TimeWindow::Days30.since_ms(now_ms).unwrap_or(0);
+
+        let mut today = WindowBuckets::default();
+        let mut d7_only = WindowBuckets::default();
+        let mut d30_only = WindowBuckets::default();
+
+        // Single zero-allocation pass over `window_events` into disjoint time buckets.
+        for ev in &state.window_events {
+            if ev.time_unix_ms >= today_since {
+                today.apply(ev);
+            } else if ev.time_unix_ms >= d7_since {
+                d7_only.apply(ev);
+            } else if ev.time_unix_ms >= d30_since {
+                d30_only.apply(ev);
+            }
+        }
+
+        let today_json = today.to_json();
+        let d7_json = if d7_only.totals.requests == 0 {
+            today_json.clone()
+        } else {
+            today.merge_from(&d7_only);
+            today.to_json()
         };
+        let d30_json = if d30_only.totals.requests == 0 {
+            d7_json.clone()
+        } else {
+            today.merge_from(&d30_only);
+            today.to_json()
+        };
+        let mut all_json = bucket_with_cache_metrics(&state.snapshot.totals);
+        all_json["by_provider"] = buckets_with_metrics(&state.snapshot.by_provider);
+        all_json["by_model"] = buckets_with_metrics(&state.snapshot.by_model);
+        all_json["by_client"] = buckets_with_metrics(&state.snapshot.by_client);
+
         json!({
-            "today": summarize(TimeWindow::Today.since_ms(now_ms)),
-            "7d": summarize(TimeWindow::Days7.since_ms(now_ms)),
-            "30d": summarize(TimeWindow::Days30.since_ms(now_ms)),
-            "all": summarize(None),
+            "today": today_json,
+            "7d": d7_json,
+            "30d": d30_json,
+            "all": all_json,
         })
     }
 
@@ -1110,22 +1526,19 @@ impl UsageLedger {
     }
 
     pub fn windows_summary_json(&self, now_ms: u128) -> Value {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_for_read(&mut state);
+        let state = self.lock_synced(true);
         Self::build_windows_summary(&state, now_ms)
     }
 
     /// Computes `(usage_ledger, usage_windows, burn_rate)` in a single lock acquisition
-    /// and a single epoch/flush check, avoiding redundant locks and snapshot clones on
-    /// high-frequency `/api/status` polls.
+    /// and a single epoch check without blocking on disk I/O.
     pub fn status_bundle(
         &self,
         reg: &crate::registry::Registry,
         upstream_quotas: &[UpstreamQuotaResult],
         now_ms: u128,
     ) -> (Value, Value, BurnRate) {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_for_read(&mut state);
+        let state = self.lock_synced(true);
         let usage_ledger = self.build_status_json(&state.snapshot);
         let usage_windows = Self::build_windows_summary(&state, now_ms);
         let burn_rate = compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms);
@@ -1138,29 +1551,30 @@ impl UsageLedger {
         upstream_quotas: &[UpstreamQuotaResult],
         now_ms: u128,
     ) -> BurnRate {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_for_read(&mut state);
+        let state = self.lock_synced(true);
         compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms)
     }
 
     #[allow(dead_code)]
     pub fn status_json(&self) -> Value {
-        let mut state = self.state.lock().expect("usage ledger poisoned");
-        self.sync_for_read(&mut state);
+        let state = self.lock_synced(true);
         self.build_status_json(&state.snapshot)
     }
 }
 
 impl Drop for UsageLedger {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.state.lock()
-            && (!state.pending_jsonl.is_empty() || state.state_dirty)
-        {
-            let _guard = LazyFileLockGuard::acquire(&self.lock_file, self.lock_path.as_deref());
-            self.apply_reset_if_epoch_changed(&mut state);
-            if !state.pending_jsonl.is_empty() || state.state_dirty {
-                self.persist_state(&mut state, None, false, true);
+        if let Some(tx) = self.flusher_tx.take() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if tx.send(FlusherCmd::Shutdown { reply: reply_tx }).is_ok() {
+                let _ = reply_rx.recv();
             }
+            drop(tx);
+        }
+        if let Ok(mut slot) = self.flusher_handle.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -1447,7 +1861,7 @@ pub fn query_live_status() -> Option<Value> {
         .ok()?;
     rt.block_on(async {
         let resp = client
-            .get(format!("http://{probe_addr}/api/status"))
+            .get(format!("http://{probe_addr}/api/status?flush=true"))
             .send()
             .await
             .ok()?
@@ -1539,7 +1953,7 @@ fn load_snapshot(state_path: Option<&Path>, jsonl_path: Option<&Path>) -> Ledger
         {
             let bytes_behind = snap
                 .jsonl_bytes
-                .is_some_and(|recorded| jsonl_meta.len() > recorded);
+                .is_some_and(|recorded| jsonl_meta.len() != recorded);
             let mtime_newer = state_meta
                 .modified()
                 .ok()
@@ -2466,6 +2880,7 @@ mod tests {
             pricing::resolve_price(&BTreeMap::new(), "openai", Some("gpt-5.2")),
         );
         ledger.record_completion(&ok_ctx, 200, false, 400, Some(50), Some(120));
+        ledger.flush();
 
         // Reopen from disk to prove persistence.
         let reloaded = UsageLedger::open(Some(dir.path().to_path_buf())).snapshot();
@@ -2562,6 +2977,7 @@ mod tests {
         let ledger = UsageLedger::open(Some(root.to_path_buf()));
         let ctx = test_ctx("mock", None, "claude", None, Some("m"), None);
         ledger.record_completion(&ctx, 200, false, 32, Some(10), Some(5));
+        ledger.flush();
         assert_eq!(
             fs::read_to_string(targets.join("usage.jsonl"))
                 .unwrap()
@@ -2695,6 +3111,7 @@ mod tests {
 
         // Next event must start cleanly from 1 without resurrecting old errors.
         ledger.record_completion(&ctx, 200, false, 80, Some(10), Some(5));
+        ledger.flush();
         let snap = ledger.snapshot();
         assert_eq!(snap.totals.requests, 1);
         assert_eq!(snap.totals.success, 1);
@@ -2739,6 +3156,7 @@ mod tests {
         }
 
         // Snapshot, usage-state.json, and usage.jsonl must all agree exactly.
+        ledger.flush();
         let mem = ledger.snapshot();
         let disk = load_snapshot(
             Some(&dir.path().join("usage-state.json")),
@@ -2771,6 +3189,7 @@ mod tests {
         // Restore write permission; next read or record must lazily acquire usage.lock and flush pending JSONL + state.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         ledger.record_completion(&ctx, 200, false, 32, Some(10), Some(5));
+        ledger.flush();
         assert!(dir.path().join("usage.lock").exists());
         assert_eq!(
             fs::read_to_string(dir.path().join("usage.jsonl"))
@@ -2788,6 +3207,7 @@ mod tests {
         // External reset must now coordinate cleanly through the lazily-acquired lock.
         reset_ledger_dir(dir.path()).unwrap();
         ledger.record_completion(&ctx, 200, false, 32, Some(10), Some(5));
+        ledger.flush();
         assert_eq!(ledger.snapshot().totals.requests, 1);
         assert_eq!(
             fs::read_to_string(dir.path().join("usage.jsonl"))
@@ -2808,6 +3228,7 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
 
         ledger.record_completion(&ctx, 200, false, 32, Some(10), Some(5));
+        ledger.flush();
         assert_eq!(fs::read(&state_path).unwrap(), state_before);
         assert_eq!(fs::read(&jsonl_path).unwrap(), jsonl_before);
 
@@ -2815,7 +3236,8 @@ mod tests {
         fs::set_permissions(&jsonl_path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
 
-        // Even a read (`snapshot()`) heals pending disk writes immediately.
+        // Explicit flush / read heals pending disk writes immediately without blocking hot path.
+        ledger.flush();
         let healed = ledger.snapshot();
         assert_eq!(healed.totals.requests, 2);
         assert_eq!(fs::read_to_string(&jsonl_path).unwrap().lines().count(), 2);
@@ -2842,8 +3264,10 @@ mod tests {
             for _ in 0..50 {
                 ledger.record_completion(&ctx, 200, false, 64, Some(10), Some(5));
             }
-            // Even before `snapshot()` or `Drop`, `usage.jsonl` has all 50 events and
-            // `load_snapshot` detects the byte-length delta and replays exact counts.
+            // In-memory state is immediately consistent before flush.
+            assert_eq!(ledger.snapshot().totals.requests, 50);
+            ledger.flush();
+            // After flush, `usage.jsonl` has all 50 events and `load_snapshot` matches exactly.
             assert_eq!(fs::read_to_string(&jsonl_path).unwrap().lines().count(), 50);
             let crash_recovered = load_snapshot(Some(&state_path), Some(&jsonl_path));
             assert_eq!(crash_recovered.totals.requests, 50);
@@ -3027,5 +3451,59 @@ mod tests {
         assert_eq!(replayed.totals.requests, 3);
         assert_eq!(replayed.totals.input_tokens, 600);
         assert_eq!(replayed.totals.output_tokens, 90);
+    }
+
+    #[test]
+    fn concurrent_writers_and_mid_run_truncated_tail_preserve_all_valid_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl_path = dir.path().join("usage.jsonl");
+        let state_path = dir.path().join("usage-state.json");
+        let ctx_a = test_ctx("prov-a", None, "claude", None, Some("m-a"), None);
+        let ctx_b = test_ctx("prov-b", None, "codex", None, Some("m-b"), None);
+
+        let ledger_a = UsageLedger::open(Some(dir.path().to_path_buf()));
+        let ledger_b = UsageLedger::open(Some(dir.path().to_path_buf()));
+
+        // Writer A records and flushes first (sets tail_newline_verified = true).
+        ledger_a.record_completion(&ctx_a, 200, false, 100, Some(10), Some(5));
+        ledger_a.flush();
+
+        // Simulate an external process crashing mid-write leaving a truncated line with NO '\n'.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&jsonl_path)
+                .unwrap();
+            f.write_all(br#"{"time_unix_ms":999,"provider":"sigkill-partial"#)
+                .unwrap();
+        }
+
+        // Writer A and Writer B both continue writing concurrently.
+        // Writer A must notice the external file length delta, re-check trailing newline,
+        // insert '\n' before its batch, and merge multi-process totals into usage-state.json.
+        for _ in 0..10 {
+            ledger_a.record_completion(&ctx_a, 200, false, 100, Some(10), Some(5));
+            ledger_b.record_completion(&ctx_b, 200, false, 100, Some(20), Some(7));
+        }
+        ledger_a.flush();
+        ledger_b.flush();
+        drop(ledger_a);
+        drop(ledger_b);
+
+        // Both cached usage-state.json and full JSONL replay must agree on ALL 21 valid events!
+        let from_state = load_snapshot(Some(&state_path), Some(&jsonl_path));
+        assert_eq!(from_state.totals.requests, 21);
+        assert_eq!(from_state.by_provider["prov-a"].requests, 11);
+        assert_eq!(from_state.by_provider["prov-b"].requests, 10);
+        assert_eq!(from_state.totals.input_tokens, 11 * 10 + 10 * 20);
+        assert_eq!(from_state.totals.output_tokens, 11 * 5 + 10 * 7);
+
+        let replayed = replay_jsonl(&jsonl_path).unwrap();
+        assert_eq!(replayed.totals.requests, 21);
+        assert_eq!(replayed.totals.input_tokens, from_state.totals.input_tokens);
+        assert_eq!(
+            replayed.totals.output_tokens,
+            from_state.totals.output_tokens
+        );
     }
 }

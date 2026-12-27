@@ -2093,17 +2093,34 @@ async fn twenty_concurrent_brotli_bombs_are_bounded_and_release_permits() {
         (0..20).map(|_| send("bomb"))
     ));
     #[cfg(unix)]
-    let mut peak = 0;
+    let sample_rss = |pid: u32| -> u64 {
+        let output = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    #[cfg(unix)]
+    let gw_pid = gw.child.id().unwrap();
+    #[cfg(unix)]
+    let mut peak = sample_rss(gw_pid);
     #[cfg(unix)]
     let responses = loop {
         tokio::select! {
             responses = &mut requests => break responses,
             _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                let output = Command::new("ps").args(["-o", "rss=", "-p", &gw.child.id().unwrap().to_string()]).output().unwrap();
-                peak = peak.max(String::from_utf8(output.stdout).unwrap().trim().parse::<u64>().unwrap());
+                peak = peak.max(sample_rss(gw_pid));
             }
         }
     };
+    #[cfg(unix)]
+    {
+        peak = peak.max(sample_rss(gw_pid));
+    }
     #[cfg(not(unix))]
     let responses = requests.await;
     assert_eq!(hits.load(Ordering::SeqCst), 20);

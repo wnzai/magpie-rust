@@ -883,6 +883,12 @@ async fn d09_and_d10_plugin_redirect_accounting_isolated_cooldown_and_caller_403
     let redir_body: Value = redir.json().await.unwrap();
     assert_eq!(redir_body["error"]["code"], "plugin_redirect");
 
+    // Trigger explicit ledger flush before inspecting raw usage.jsonl on disk.
+    let _ = client
+        .get(gw.url("/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap();
     let jsonl_path = home.path().join(".config/magpie-rust/usage.jsonl");
     assert!(
         jsonl_path.exists(),

@@ -41,12 +41,48 @@ fn read(dir: &Path) -> Gate {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GateStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn stat_stamp(path: &Path) -> Option<GateStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(GateStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        ino,
+    })
+}
+
+fn gate_stamp(dir: &Path) -> (Option<GateStamp>, Option<GateStamp>) {
+    (
+        stat_stamp(&dir.join("magpie-rust.gate")),
+        stat_stamp(&dir.join("kestrel.gate")),
+    )
+}
+
 pub fn watch(dir: &Path) -> watch::Receiver<Gate> {
+    let mut last_stamp = gate_stamp(dir);
     let (tx, rx) = watch::channel(read(dir));
     let dir = dir.to_owned();
     tokio::spawn(async move {
         while !tx.is_closed() {
             tokio::time::sleep(Duration::from_millis(100)).await;
+            let current_stamp = gate_stamp(&dir);
+            if current_stamp == last_stamp {
+                continue;
+            }
+            last_stamp = current_stamp;
             let current = read(&dir);
             tx.send_if_modified(|state| {
                 if *state == current {

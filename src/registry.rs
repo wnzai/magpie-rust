@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -574,8 +574,7 @@ struct FileStamp {
     ino: u64,
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
+fn stamp_from_metadata(meta: &fs::Metadata) -> FileStamp {
     #[cfg(unix)]
     let ino = {
         use std::os::unix::fs::MetadataExt;
@@ -583,11 +582,16 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     };
     #[cfg(not(unix))]
     let ino = 0;
-    Some(FileStamp {
+    FileStamp {
         modified: meta.modified().ok(),
         len: meta.len(),
         ino,
-    })
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(stamp_from_metadata(&meta))
 }
 
 /// Live-reloading registry store used by the running gateway.
@@ -627,21 +631,22 @@ impl RegistryStore {
             .reload_lock
             .lock()
             .expect("registry reload lock poisoned");
-        let latest_stamp = file_stamp(path);
-        {
+        let cached_stamp = {
             let guard = self.state.lock().expect("registry lock poisoned");
-            if latest_stamp == guard.0 {
+            if file_stamp(path) == guard.0 {
                 return Arc::clone(&guard.1);
             }
-        }
-        match load_with_stamp(path) {
-            Ok((new_stamp, reg)) => {
+            guard.0
+        };
+        match load_with_stamp_if_changed(path, cached_stamp) {
+            Ok(Some((new_stamp, reg))) => {
                 let reg = Arc::new(reg);
                 let mut guard = self.state.lock().expect("registry lock poisoned");
                 *guard = (new_stamp, Arc::clone(&reg));
                 reg
             }
-            Err(_) if latest_stamp.is_none() => {
+            Ok(None) => Arc::clone(&self.state.lock().expect("registry lock poisoned").1),
+            Err(_) if file_stamp(path).is_none() => {
                 let reg = Arc::new(Registry::default());
                 let mut guard = self.state.lock().expect("registry lock poisoned");
                 *guard = (None, Arc::clone(&reg));
@@ -988,18 +993,91 @@ fn read_registry_text(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn load_with_stamp_unlocked(path: &Path) -> Result<(Option<FileStamp>, Registry), String> {
-    let Some(text) = read_registry_text(path)? else {
-        return Ok((None, Registry::default()));
+type StampedRegistryText = (Option<FileStamp>, Option<String>);
+
+/// Reads `path` only when its metadata stamp differs from `expected_stamp`.
+/// Captures `FileStamp` from the opened file descriptor before reading bytes so
+/// the returned stamp always matches the exact parsed contents (no TOCTOU race).
+fn read_registry_if_changed(
+    path: &Path,
+    expected_stamp: Option<FileStamp>,
+) -> Result<Option<StampedRegistryText>, String> {
+    if let Some(prev) = expected_stamp
+        && file_stamp(path) == Some(prev)
+    {
+        return Ok(None);
+    }
+    let mut attempt = 0;
+    let mut file = loop {
+        match fs::File::open(path) {
+            Ok(file) => break file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                crate::paths::resolve_file(path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                if expected_stamp.is_none() {
+                    return Ok(None);
+                }
+                return Ok(Some((None, None)));
+            }
+            Err(err)
+                if attempt < WINDOWS_FS_MAX_RETRIES
+                    && cfg!(windows)
+                    && is_transient_windows_fs_error(&err) =>
+            {
+                std::thread::sleep(windows_retry_delay(attempt));
+                attempt += 1;
+            }
+            Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+        }
     };
-    let stamp = file_stamp(path);
+    let stamp = file.metadata().ok().map(|m| stamp_from_metadata(&m));
+    if expected_stamp.is_some() && stamp == expected_stamp {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(Some((stamp, Some(text))))
+}
+
+fn load_with_stamp_if_changed_unlocked(
+    path: &Path,
+    expected_stamp: Option<FileStamp>,
+) -> Result<Option<(Option<FileStamp>, Registry)>, String> {
+    let Some((stamp, maybe_text)) = read_registry_if_changed(path, expected_stamp)? else {
+        return Ok(None);
+    };
+    let Some(text) = maybe_text else {
+        return Ok(Some((None, Registry::default())));
+    };
     let reg = serde_json::from_str(&text).map_err(|e| {
         format!(
             "invalid {}: {e}. Fix this file or restore magpie.json from a backup.",
             path.display()
         )
     })?;
-    Ok((stamp, reg))
+    Ok(Some((stamp, reg)))
+}
+
+fn load_with_stamp_unlocked(path: &Path) -> Result<(Option<FileStamp>, Registry), String> {
+    match load_with_stamp_if_changed_unlocked(path, None)? {
+        Some(loaded) => Ok(loaded),
+        None => Ok((None, Registry::default())),
+    }
+}
+
+fn load_with_stamp_if_changed(
+    path: &Path,
+    expected_stamp: Option<FileStamp>,
+) -> Result<Option<(Option<FileStamp>, Registry)>, String> {
+    // Check stat before even acquiring magpie.lock when caller already holds a stamp.
+    if let Some(prev) = expected_stamp
+        && file_stamp(path) == Some(prev)
+    {
+        return Ok(None);
+    }
+    let _shared = path.parent().and_then(try_lock_shared_registry_dir);
+    load_with_stamp_if_changed_unlocked(path, expected_stamp)
 }
 
 fn load_with_stamp(path: &Path) -> Result<(Option<FileStamp>, Registry), String> {
@@ -2533,5 +2611,42 @@ mod tests {
 
             fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn stat_before_read_skips_unchanged_registry_file_and_reloads_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("magpie.json");
+        save_to_path(&path, &Registry::default()).unwrap();
+
+        let (stamp, reg) = load_with_stamp_unlocked(&path).unwrap();
+        assert!(stamp.is_some());
+        assert!(reg.providers.is_empty());
+
+        // Passing the same stamp must short-circuit via stat before reading/parsing bytes.
+        assert!(
+            load_with_stamp_if_changed_unlocked(&path, stamp)
+                .unwrap()
+                .is_none()
+        );
+
+        // Even if the file is updated atomically, the new stamp is detected and reloaded.
+        update_at(&path, |r| {
+            r.privacy_enabled = true;
+            Ok((true, ()))
+        })
+        .unwrap();
+        let reloaded = load_with_stamp_if_changed_unlocked(&path, stamp)
+            .unwrap()
+            .expect("changed registry must reload");
+        assert_ne!(reloaded.0, stamp);
+        assert!(reloaded.1.privacy_enabled);
+
+        // Subsequent check with the new stamp short-circuits again.
+        assert!(
+            load_with_stamp_if_changed_unlocked(&path, reloaded.0)
+                .unwrap()
+                .is_none()
+        );
     }
 }

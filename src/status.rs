@@ -499,10 +499,16 @@ pub fn status_providers_live(
     providers
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct StatusQuery {
+    pub flush: Option<String>,
+}
+
 pub async fn handler(
     State(state): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
 ) -> Response {
     let registry = state.registry.snapshot();
     let (share_active, require_local) =
@@ -510,6 +516,14 @@ pub async fn handler(
             Ok(flags) => flags,
             Err(resp) => return resp,
         };
+    if query
+        .flush
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        let ledger = Arc::clone(&state.usage_ledger);
+        let _ = tokio::task::spawn_blocking(move || ledger.flush()).await;
+    }
     let config = &state.config;
     let now = crate::share::now_unix_ms();
     let (requests, latency) = state.requests.json();

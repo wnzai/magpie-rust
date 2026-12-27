@@ -824,6 +824,7 @@ async fn serve(
     for (health, url) in state.health.iter().zip(state.config.targets(None)) {
         tokio::spawn(Arc::clone(health).watch(url.clone()));
     }
+    let shutdown_ledger = Arc::clone(&state.usage_ledger);
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route(legacy::LEGACY_STATUS_ROUTE, get(status::handler))
@@ -841,6 +842,7 @@ async fn serve(
     )
     .with_graceful_shutdown(background::shutdown())
     .await?;
+    shutdown_ledger.flush();
     Ok(())
 }
 
