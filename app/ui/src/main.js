@@ -6,6 +6,69 @@ import { snippets } from "./snippets.js";
 const THEME_STORAGE_KEY = "magpie-rust.theme";
 const SAFE_PLAN_RE = /^[a-z0-9][a-z0-9_-]{0,15}$/i;
 const SAFE_OAUTH_PROVIDER_RE = /^(codex|claude|gemini)$/i;
+const MCP_CLIENTS = ["claude", "codex", "opencode", "gemini", "cursor", "openwork"];
+const MCP_CLIENT_LABELS = {
+  claude: "Claude",
+  codex: "Codex",
+  opencode: "OpenCode",
+  gemini: "Gemini",
+  cursor: "Cursor",
+  openwork: "OpenWork",
+};
+const SAFE_EXT_ERROR_KEYS = new Set([
+  "extCliUnavailable",
+  "extConfigError",
+  "extMcpIntegrityError",
+  "extMcpLockError",
+  "extMcpReadError",
+  "extMcpUnknown",
+  "extMcpChanged",
+  "extPluginChanged",
+  "extPluginUnknown",
+  "extPluginStateError",
+  "extInvalidName",
+  "extInvalidRequest",
+  "extUnsupported",
+  "extParseError",
+  "extActionFailed",
+]);
+const SAFE_PROBE_WHY = new Set([
+  "notfound",
+  "start",
+  "exited",
+  "timeout",
+  "refused",
+  "auth",
+  "http",
+  "protocol",
+]);
+const SAFE_PROTOCOL_RE = /^[0-9A-Za-z._-]{1,32}$/;
+const SAFE_DIGEST_PREFIX_RE = /^[0-9a-f]{6,16}$/i;
+const SAFE_LOOPBACK_RE = /^http:\/\/(127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}$/;
+const SAFE_PACKAGE_RE = /^(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,31}\/)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
+const SAFE_ENTRY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function safePackage(val) {
+  if (typeof val !== "string") return null;
+  const s = val.trim();
+  if (!s || s.length > 64 || s.includes("..") || s.startsWith("sk-") || s.startsWith("mgp_") || !SAFE_PACKAGE_RE.test(s)) return null;
+  return s;
+}
+
+function safeVersion(val) {
+  if (typeof val !== "string") return null;
+  const s = val.trim();
+  if (!s || s.includes("..") || s.startsWith("sk-") || s.startsWith("mgp_") || !SAFE_VERSION_RE.test(s)) return null;
+  return s;
+}
+
+function safeEntry(val) {
+  if (typeof val !== "string") return null;
+  const s = val.trim();
+  if (!s || s.includes("..") || s.startsWith("sk-") || s.startsWith("mgp_") || !SAFE_ENTRY_RE.test(s)) return null;
+  return s;
+}
 
 const CHANNEL_KEYS = {
   homebrew: "channelHomebrew",
@@ -74,10 +137,39 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     quotaDim: "provider",
     errorsOnly: false,
     traceFilter: "all",
+    ext: {
+      loaded: false,
+      loading: false,
+      data: null,
+      snapshotError: null,
+      mcpActionError: null,
+      pluginActionError: null,
+      clientFilter: "all",
+      query: "",
+      guideClient: "codex",
+      guideOpen: false,
+      confirm: null,
+      probing: null,
+      probes: {},
+      probeError: null,
+      probeUnsupported: false,
+      busyTarget: null,
+    },
+    settingsDraft: null,
+    skipDraftCapture: false,
     busy: false,
     timer: null,
   };
   const t = (key, vars) => translate(app.locale, key, vars);
+
+  function extErrorText(err) {
+    const key = String(err ?? "");
+    return SAFE_EXT_ERROR_KEYS.has(key) ? t(key) : t("extActionFailed");
+  }
+
+  function clientLabel(id) {
+    return MCP_CLIENT_LABELS[id] ?? id;
+  }
 
   function applyTheme() {
     const docEl = globalThis.document?.documentElement;
@@ -125,11 +217,14 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       <header class="bar">
         <div class="brand">${brandIcon}<span>${t("appName")}</span></div>
         <nav class="tabs" role="tablist">
-          ${["dashboard", "setup", "settings"].map((tab) => `<button role="tab" data-tab="${tab}" aria-selected="${app.tab === tab}">${t(tab === "dashboard" ? "tabDashboard" : tab === "setup" ? "tabSetup" : "tabSettings")}</button>`).join("")}
+          ${["dashboard", "setup", "extensions", "settings"].map((tab) => {
+            const labelKey = tab === "dashboard" ? "tabDashboard" : tab === "setup" ? "tabSetup" : tab === "extensions" ? "tabExtensions" : "tabSettings";
+            return `<button role="tab" data-tab="${tab}" aria-selected="${app.tab === tab}">${t(labelKey)}</button>`;
+          }).join("")}
         </nav>
         <div class="controls">
           <span class="pill ${g.running ? "ok" : "off"}" data-testid="gateway-state">${escape(state)}</span>
-          ${g.running ? `<button type="button" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
+          ${g.running && app.tab !== "extensions" ? `<button type="button" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
           <button class="primary" data-action="toggle" ${app.busy || !app.setup?.configured ? "disabled" : ""}>${g.running ? t("stop") : t("start")}</button>
           <button type="button" class="theme-btn" data-action="theme" aria-label="${escape(t("themeToggle"))}" aria-pressed="${dark}"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
           <label class="lang">${t("language")}
@@ -694,6 +789,331 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       </section>${updatesCard()}`;
   }
 
+  function probeSummary(row) {
+    if (!row) return "";
+    const state = row.state === "ok" ? "ok" : row.state === "auth" ? "auth" : "error";
+    const stateCls = state === "ok" ? "ok" : state === "auth" ? "amber" : "warn";
+    const stateLabel = state === "ok" ? t("extProbeStateOk") : state === "auth" ? t("extProbeStateAuth") : t("extProbeStateError");
+    const parts = [`<span class="tag ${stateCls}" data-testid="ext-probe-state">${escape(stateLabel)}</span>`];
+    parts.push(`<span class="tag">${escape(t("extProbeNote"))}</span>`);
+    if (typeof row.protocol === "string" && SAFE_PROTOCOL_RE.test(row.protocol)) {
+      parts.push(`<span class="mono muted">MCP ${escape(row.protocol)}</span>`);
+    }
+    if (Number.isFinite(Number(row.list_ms))) {
+      parts.push(`<span class="mono muted">${escape(Math.max(0, Math.round(Number(row.list_ms))))} ms</span>`);
+    }
+    if (state === "ok") {
+      const toolsCount = Number.isFinite(Number(row.tools)) ? Math.max(0, Math.floor(Number(row.tools))) : 0;
+      parts.push(`<span class="mono">${escape(t("extProbeTools", { n: toolsCount }))}</span>`);
+      const visibleEntries = Object.entries(row.clients ?? {})
+        .filter(([k, v]) => MCP_CLIENTS.includes(k) && Number.isFinite(Number(v)))
+        .map(([k, v]) => `${clientLabel(k)}: ${Math.max(0, Math.floor(Number(v)))}`);
+      if (visibleEntries.length) {
+        parts.push(`<span class="mono muted">${escape(visibleEntries.join(" · "))}</span>`);
+      }
+      if (row.drift === true) {
+        parts.push(`<span class="tag amber" data-testid="ext-probe-drift">${escape(t("extProbeDrift"))}</span>`);
+      } else if (row.drift === false) {
+        parts.push(`<span class="tag ok">${escape(t("extProbePinnedOk"))}</span>`);
+      }
+    } else if (typeof row.why === "string" && SAFE_PROBE_WHY.has(row.why)) {
+      parts.push(`<span class="mono bad">${escape(t("extProbeReason", { why: row.why }))}</span>`);
+    }
+    return `<div class="ext-probe" data-testid="ext-probe-result">${parts.join("")}</div>`;
+  }
+
+  function confirmBar(kind, name, targetEnabled) {
+    const c = app.ext.confirm;
+    if (!c || c.kind !== kind || c.name !== name || c.enabled !== targetEnabled) return "";
+    const msgKey = kind === "mcp"
+      ? (targetEnabled ? "extConfirmMcpEnable" : "extConfirmMcpDisable")
+      : (targetEnabled ? "extConfirmPluginEnable" : "extConfirmPluginDisable");
+    const busy = app.ext.busyTarget === `${kind}:${name}`;
+    return `<div class="ext-confirm" data-testid="ext-confirm" role="alertdialog">
+      <span>${escape(t(msgKey, { name }))}</span>
+      <div class="ext-confirm-actions">
+        <button type="button" class="primary" data-ext-confirm="yes" ${busy ? "disabled" : ""}>${t("extConfirm")}</button>
+        <button type="button" data-ext-confirm="no" ${busy ? "disabled" : ""}>${t("extCancel")}</button>
+      </div>
+    </div>`;
+  }
+
+  function extensionsView() {
+    const ext = app.ext;
+    const snap = ext.data;
+    const mcp = snap?.mcp ?? null;
+    const ph = snap?.plugin_host ?? null;
+    const pr = snap?.plugin_routes ?? null;
+    const servers = mcp?.servers ?? [];
+    const enabledCount = servers.filter((s) => s.enabled).length;
+    const probeSupported = Boolean(mcp?.probe_supported) && !ext.probeUnsupported;
+    const filterClient = ext.clientFilter;
+    const queryLower = ext.query.trim().toLowerCase();
+    const filteredServers = servers.filter((s) => !queryLower || String(s.name ?? "").toLowerCase().includes(queryLower));
+    const visibleForFilter = filterClient === "all"
+      ? enabledCount
+      : servers.filter((s) => Array.isArray(s.visible_clients) && s.visible_clients.includes(filterClient)).length;
+
+    const mcpHeaderMeta = mcp?.supported
+      ? `${mcp.offline_ok === true ? `<span class="tag ok">${escape(t("extMcpOk"))}</span>` : ""}<span class="tag">${escape(t("extMcpCount", { n: servers.length }))}</span>`
+      : "";
+
+    let mcpBody = "";
+    if (!snap && ext.loading) {
+      mcpBody = `<p class="muted">${escape(t("unknown"))}</p>`;
+    } else if (!snap && ext.snapshotError) {
+      mcpBody = `<div class="ext-banner err" role="status">${escape(extErrorText(ext.snapshotError))}</div>`;
+    } else if (mcp && !mcp.supported) {
+      mcpBody = `<div class="ext-banner" data-testid="ext-mcp-unsupported">${escape(t("extMcpUnsupported"))}</div>`;
+    } else {
+      const banners = [];
+      if (mcp?.error) {
+        banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(mcp.error))}</div>`);
+      }
+      if (ext.mcpActionError) {
+        banners.push(`<div class="ext-banner err" data-testid="ext-mcp-error" role="status">${escape(extErrorText(ext.mcpActionError))}</div>`);
+      }
+      if (mcp?.supported && !probeSupported) {
+        banners.push(`<div class="ext-banner" data-testid="ext-probe-unsupported">${escape(t("extProbeUnsupported"))}</div>`);
+      }
+      if (ext.probeError) {
+        banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(ext.probeError))}</div>`);
+      }
+      const clientPills = [
+        `<button type="button" class="seg-btn ${filterClient === "all" ? "on" : ""}" data-ext-client="all">${escape(t("extClientAll"))}</button>`,
+        ...MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${filterClient === c ? "on" : ""}" data-ext-client="${c}">${escape(clientLabel(c))}</button>`),
+      ].join("");
+      const toolbar = `<div class="ext-toolbar">
+        <div class="seg" role="group" aria-label="${escape(t("extClientFilter"))}">${clientPills}</div>
+        ${filterClient !== "all" ? `<span class="tag live" data-testid="ext-visible-count">${escape(t("extVisibleCount", { shown: visibleForFilter, total: servers.length, client: clientLabel(filterClient) }))}</span>` : ""}
+        <input type="search" class="ext-filter" data-ext-filter aria-label="${escape(t("extFilterPlaceholder"))}" placeholder="${escape(t("extFilterPlaceholder"))}" value="${escape(ext.query)}">
+      </div>`;
+      const rowsHtml = filteredServers.length
+        ? `<div class="ext-list">${filteredServers.map((s) => {
+            const name = String(s.name ?? "");
+            const transport = s.transport === "http" ? "http" : "stdio";
+            const enabled = Boolean(s.enabled);
+            const visibleList = Array.isArray(s.visible_clients)
+              ? s.visible_clients.filter((c) => MCP_CLIENTS.includes(c))
+              : [];
+            const scopeClients = Array.isArray(s.clients)
+              ? s.clients.filter((c) => MCP_CLIENTS.includes(c))
+              : [];
+            const visibleNow = filterClient === "all" ? enabled : visibleList.includes(filterClient);
+            const scopeHtml = s.all_clients
+              ? `<span class="tag">${escape(t("extScopeAll"))}</span>`
+              : scopeClients.map((c) => `<span class="tag ${filterClient === c ? "live" : ""}">${escape(clientLabel(c))}</span>`).join("");
+            const filterTag = filterClient !== "all"
+              ? `<span class="tag ${visibleNow ? "ok" : ""}" data-testid="ext-visibility-badge">${escape(t(visibleNow ? "extVisibleTo" : "extHiddenFrom", { client: clientLabel(filterClient) }))}</span>`
+              : "";
+            const targetEnabled = !enabled;
+            const busy = ext.busyTarget === `mcp:${name}`;
+            const probingThis = ext.probing?.scope === "all" || (ext.probing?.scope === "server" && ext.probing.name === name);
+            const probeRow = ext.probes[name];
+            return `<div class="ext-row" data-testid="mcp-server" data-server="${escape(name)}">
+              <div class="ext-row-top">
+                <span class="dot ${enabled ? "on" : ""}"></span>
+                <strong class="mono">${escape(name)}</strong>
+                <span class="tag">${escape(transport)}</span>
+                <span class="tag ${enabled ? "ok" : ""}">${escape(t(enabled ? "extStatusEnabled" : "extStatusDisabled"))}</span>
+                ${filterTag}
+                <div class="ext-row-actions">
+                  ${probeSupported ? `<button type="button" data-ext-probe-server="${escape(name)}" ${!enabled || ext.probing ? "disabled" : ""}>${probingThis ? t("extProbing") : t("extProbeOne")}</button>` : ""}
+                  <button type="button" data-ext-toggle-kind="mcp" data-ext-toggle-name="${escape(name)}" data-ext-toggle-next="${targetEnabled ? "1" : "0"}" ${busy ? "disabled" : ""}>${t(enabled ? "extDisable" : "extEnable")}</button>
+                </div>
+              </div>
+              <div class="ext-meta"><span>${escape(t("extClientFilter"))}:</span>${scopeHtml}</div>
+              ${confirmBar("mcp", name, targetEnabled)}
+              ${probeSummary(probeRow)}
+            </div>`;
+          }).join("")}</div>`
+        : `<p class="muted">${escape(t("extMcpEmpty"))}</p>`;
+      mcpBody = `${banners.join("")}${toolbar}${rowsHtml}`;
+    }
+
+    let pluginBody = "";
+    const pluginActionBanner = ext.pluginActionError
+      ? `<div class="ext-banner err" data-testid="ext-plugin-error" role="status">${escape(extErrorText(ext.pluginActionError))}</div>`
+      : "";
+    if (!snap && ext.loading) {
+      pluginBody = `<p class="muted">${escape(t("unknown"))}</p>`;
+    } else if (ph && !ph.supported) {
+      pluginBody = `${pluginActionBanner}<div class="ext-banner" data-testid="ext-plugin-unsupported">${escape(t("extPluginUnsupported"))}</div>`;
+    } else if (ph?.error) {
+      pluginBody = `${pluginActionBanner}<div class="ext-banner err" role="status">${escape(extErrorText(ph.error))}</div>`;
+    } else {
+      const plugins = ph?.plugins ?? [];
+      const listHtml = plugins.length
+        ? `<div class="ext-list">${plugins.map((p) => {
+            const name = String(p.name ?? "");
+            const status = ["enabled", "disabled", "changed", "unavailable"].includes(p.status) ? p.status : "unavailable";
+            const dotCls = status === "enabled" ? "on" : status === "changed" ? "warn" : status === "unavailable" ? "err" : "";
+            const statusBadge = status === "enabled"
+              ? `<span class="tag ok">${escape(t("extStatusEnabled"))}</span>`
+              : status === "disabled"
+                ? `<span class="tag">${escape(t("extStatusDisabled"))}</span>`
+                : status === "changed"
+                  ? `<span class="tag amber" data-testid="plugin-trust-changed">${escape(t("extPluginStatusChanged"))}</span>`
+                  : `<span class="tag warn" data-testid="plugin-unavailable">${escape(t("extPluginStatusUnavailable"))}</span>`;
+            const metaParts = [];
+            const pkg = safePackage(p.package);
+            const ver = safeVersion(p.version);
+            const entry = safeEntry(p.entry);
+            if (pkg) metaParts.push(`<span class="mono">${escape(pkg)}${ver ? `@${escape(ver)}` : ""}</span>`);
+            else if (ver) metaParts.push(`<span class="mono">v${escape(ver)}</span>`);
+            if (entry) metaParts.push(`<span class="mono">${escape(entry)}</span>`);
+            if (typeof p.digest_prefix === "string" && SAFE_DIGEST_PREFIX_RE.test(p.digest_prefix)) {
+              metaParts.push(`<span class="mono">sha256:${escape(p.digest_prefix)}…</span>`);
+            }
+            const blocked = status === "changed" || status === "unavailable";
+            const targetEnabled = status !== "enabled";
+            const busy = ext.busyTarget === `plugin:${name}`;
+            const actionBtn = blocked
+              ? ""
+              : `<button type="button" data-ext-toggle-kind="plugin" data-ext-toggle-name="${escape(name)}" data-ext-toggle-next="${targetEnabled ? "1" : "0"}" ${busy ? "disabled" : ""}>${t(status === "enabled" ? "extDisable" : "extEnable")}</button>`;
+            const warningHtml = status === "changed"
+              ? `<div class="ext-banner warn">${escape(t("extPluginChangedHelp"))}</div>`
+              : status === "unavailable"
+                ? `<div class="ext-banner err">${escape(t("extPluginUnavailableHelp"))}</div>`
+                : "";
+            return `<div class="ext-row" data-testid="plugin-item" data-plugin="${escape(name)}">
+              <div class="ext-row-top">
+                <span class="dot ${dotCls}"></span>
+                <strong class="mono">${escape(name)}</strong>
+                ${statusBadge}
+                <div class="ext-row-actions">${actionBtn}</div>
+              </div>
+              ${metaParts.length ? `<div class="ext-meta">${metaParts.join(" · ")}</div>` : ""}
+              ${warningHtml}
+              ${!blocked ? confirmBar("plugin", name, targetEnabled) : ""}
+            </div>`;
+          }).join("")}</div>`
+        : `<p class="muted">${escape(t("extPluginEmpty"))}</p>`;
+      pluginBody = `${pluginActionBanner}${listHtml}`;
+    }
+
+    const routes = (pr?.routes ?? []).filter(
+      (r) => typeof r.model === "string" && r.model.startsWith("plugin/") && typeof r.gateway === "string" && SAFE_LOOPBACK_RE.test(r.gateway),
+    );
+    const routesSection = routes.length
+      ? `<h3 class="sub">${escape(t("extRoutesTitle"))}</h3><div class="ext-list">${routes.map((r) => `
+          <div class="ext-row" data-testid="plugin-route">
+            <div class="ext-row-top">
+              <strong class="mono">${escape(r.model)}</strong>
+              <span class="muted mono small">${escape(r.gateway)}</span>
+              ${r.key_required ? `<span class="tag">${escape(t("extRoutesKeyRequired"))}</span>` : ""}
+            </div>
+          </div>`).join("")}</div>`
+      : "";
+
+    const guideClient = MCP_CLIENTS.includes(ext.guideClient) ? ext.guideClient : "codex";
+    const mcpClientSupported = Boolean(mcp?.mcp_client_supported);
+    const projectPath = guideClient === "openwork" ? "/abs/path/to/workspace" : "/abs/path/to/project";
+    const addCmd = `magpie-rust mcp add local --client ${guideClient} -- /abs/path/to/server`;
+    const mcpClientCmd = [
+      `magpie-rust mcp-client preview ${guideClient} --project ${projectPath}`,
+      `magpie-rust mcp-client connect ${guideClient} --project ${projectPath}`,
+    ].join("\n");
+    const scopeKey = {
+      claude: "extQuickstartScopeClaude",
+      openwork: "extQuickstartScopeOpenwork",
+      codex: "extQuickstartScopeCodex",
+      opencode: "extQuickstartScopeOpencode",
+      gemini: "extQuickstartScopeGemini",
+      cursor: "extQuickstartScopeCursor",
+    }[guideClient];
+    const manualSnippet = (() => {
+      const cmd = "/abs/path/to/magpie-rust";
+      const args = ["mcp", "serve", "--client", guideClient];
+      if (guideClient === "codex") {
+        return {
+          file: ".codex/config.toml",
+          code: `[mcp_servers.magpie-rust]\ncommand = "${cmd}"\nargs = ["mcp", "serve", "--client", "codex"]`,
+        };
+      }
+      if (guideClient === "openwork") {
+        return {
+          file: "<workspace>/opencode.jsonc",
+          code: JSON.stringify({ mcp: { "magpie-rust": { type: "local", command: [cmd, ...args] } } }, null, 2),
+        };
+      }
+      if (guideClient === "opencode") {
+        return {
+          file: "opencode.jsonc",
+          code: JSON.stringify({ mcp: { servers: { "magpie-rust": { type: "local", command: [cmd, ...args] } } } }, null, 2),
+        };
+      }
+      const file = guideClient === "claude" ? ".mcp.json" : guideClient === "gemini" ? ".gemini/settings.json" : ".cursor/mcp.json";
+      return {
+        file,
+        code: JSON.stringify({ mcpServers: { "magpie-rust": { command: cmd, args } } }, null, 2),
+      };
+    })();
+    const pluginCmd = [
+      "magpie-rust plugin host inspect /abs/path/to/plugin --json",
+      "magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST",
+      "magpie-rust plugin host enable --name calc",
+      `magpie-rust mcp add calc --client ${guideClient} -- /abs/path/to/magpie-rust plugin host mcp --name calc`,
+    ].join("\n");
+    const guidePills = MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${guideClient === c ? "on" : ""}" data-ext-guide-client="${c}">${escape(clientLabel(c))}</button>`).join("");
+
+    return `
+      <section class="card" data-testid="extensions">
+        <div class="card-head">
+          <h2>${t("extTitle")}</h2>
+          <div class="ext-head-actions">
+            <button type="button" data-ext-action="refresh" ${ext.loading ? "disabled" : ""}>${t("extRefresh")}</button>
+            ${probeSupported ? `<button type="button" class="primary" data-ext-probe-all ${enabledCount === 0 || ext.probing ? "disabled" : ""}>${ext.probing?.scope === "all" ? t("extProbing") : t("extProbeAll")}</button>` : ""}
+          </div>
+        </div>
+        <p class="muted">${t("extIntro")}</p>
+        ${snap && ext.snapshotError ? `<div class="ext-banner err" role="status">${escape(extErrorText(ext.snapshotError))}</div>` : ""}
+      </section>
+      <section class="card" data-testid="mcp-backends">
+        <div class="card-head">
+          <h2>${t("extMcpTitle")}</h2>
+          ${mcpHeaderMeta}
+          <span class="hint">${escape(t("extProbeNote"))}</span>
+        </div>
+        ${mcpBody}
+      </section>
+      <section class="card" data-testid="plugin-host">
+        <div class="card-head">
+          <h2>${t("extPluginTitle")}</h2>
+          <span class="hint">${escape(t("extPluginHint"))}</span>
+        </div>
+        ${pluginBody}
+        ${routesSection}
+      </section>
+      <section class="card" data-testid="ext-quickstart">
+        <div class="card-head">
+          <h2>${t("extQuickstartTitle")}</h2>
+          <div class="seg" role="group">${guidePills}</div>
+        </div>
+        <p class="muted small">${t("extQuickstartIntro")}</p>
+        <div class="ext-guide">
+          <div class="ext-guide-step">
+            <div class="ext-guide-head"><span>${escape(t("extQuickstartAdd"))}</span><button type="button" data-copy="ext-add">${t("copy")}</button></div>
+            <pre><code data-code="ext-add">${escape(addCmd)}</code></pre>
+            <span class="muted small">${escape(t("extQuickstartReplaceHint"))}</span>
+          </div>
+          <div class="ext-guide-step" data-testid="ext-guide-client">
+            <div class="ext-guide-head"><span>${escape(t("extQuickstartClient", { client: clientLabel(guideClient) }))}</span><button type="button" data-copy="ext-connect">${t("copy")}</button></div>
+            ${!mcpClientSupported ? `<div class="ext-banner" data-testid="ext-mcp-client-prereq">${escape(t("extQuickstartMcpClientPrereq"))}</div>` : ""}
+            <pre><code data-code="ext-connect">${escape(mcpClientCmd)}</code></pre>
+            <span class="muted small" data-testid="ext-guide-scope">${escape(t(scopeKey))}</span>
+            ${!mcpClientSupported ? `<div class="ext-guide-head"><span>${escape(t("extQuickstartManual", { client: clientLabel(guideClient), file: manualSnippet.file }))}</span><button type="button" data-copy="ext-manual">${t("copy")}</button></div>
+            <pre><code data-code="ext-manual">${escape(manualSnippet.code)}</code></pre>` : ""}
+          </div>
+          <div class="ext-guide-step" data-testid="ext-guide-plugin">
+            <div class="ext-guide-head"><span>${escape(t("extQuickstartPlugin", { client: clientLabel(guideClient) }))}</span>${ph && !ph.supported ? `<span class="tag">${escape(t("extQuickstartPluginPrereq"))}</span>` : ""}<button type="button" data-copy="ext-plugin">${t("copy")}</button></div>
+            <pre><code data-code="ext-plugin">${escape(pluginCmd)}</code></pre>
+            <span class="muted small">${escape(t("extQuickstartPluginNote"))}</span>
+          </div>
+        </div>
+      </section>`;
+  }
+
   // Keep the provider list attached while telemetry changes around it. A
   // full innerHTML replacement can invalidate a click between pointer events.
   function updateSiblings(current, incoming) {
@@ -735,28 +1155,183 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     return true;
   }
 
+  function captureFormDrafts() {
+    const provForm = root.querySelector('[data-form="provider"]');
+    if (provForm && app.editor) {
+      const draft = {};
+      for (const field of provForm.querySelectorAll("[name]")) {
+        draft[field.name] = field.type === "checkbox" ? Boolean(field.checked) : field.value;
+      }
+      app.editor.draft = draft;
+    }
+    const settingsForm = root.querySelector('[data-form="settings"]');
+    if (settingsForm) {
+      app.settingsDraft = Object.fromEntries(new FormData(settingsForm));
+    }
+  }
+
   function render(refreshing = false) {
-    const draft = root.querySelector('[data-form="provider"]');
+    if (!app.skipDraftCapture) captureFormDrafts();
+    app.skipDraftCapture = false;
+    const activeEl = globalThis.document?.activeElement;
+    const extFilterFocused = Boolean(activeEl?.matches?.("[data-ext-filter]"));
+    const extSelStart = extFilterFocused ? activeEl.selectionStart : null;
+    const extSelEnd = extFilterFocused ? activeEl.selectionEnd : null;
     document.documentElement.lang = app.locale;
     document.title = t("appName");
-    const body = !app.setup?.configured ? offlinePool() + wizard() : app.tab === "setup" ? connect() : app.tab === "settings" ? settings() : dashboard();
+    const body = app.tab === "extensions"
+      ? extensionsView()
+      : !app.setup?.configured
+        ? offlinePool() + wizard()
+        : app.tab === "setup"
+          ? connect()
+          : app.tab === "settings"
+            ? settings()
+            : dashboard();
     const noticeKind = app.notice?.kind === "error" ? "error" : app.notice?.kind === "ok" ? "ok" : "";
     const notice = app.notice ? `<div class="notice ${noticeKind}" role="status">${escape(app.notice.kind === "error" ? t("errorPrefix", { message: errorText(app.notice.text) }) : app.notice.text)}</div>` : "";
     const html = `${header()}<main>${updateBanner()}${notice}${body}</main>`;
     if (refreshing && refreshDashboard(html)) return;
     root.innerHTML = html;
     const form = root.querySelector('[data-form="provider"]');
-    if (draft && form) {
-      for (const field of draft.querySelectorAll("[name]")) {
-        const next = form.elements.namedItem(field.name);
-        if (field.type === "checkbox") next.checked = field.checked;
-        else next.value = field.value;
+    if (form && app.editor?.draft) {
+      for (const [name, value] of Object.entries(app.editor.draft)) {
+        const next = form.elements.namedItem(name);
+        if (!next) continue;
+        if (next.type === "checkbox") next.checked = Boolean(value);
+        else next.value = value;
       }
     }
     if (form) {
       form.querySelector("fieldset").disabled = app.editor.saving;
       form.querySelector('[role="alert"]').textContent = app.editor.error ? t(app.editor.error) : "";
     }
+    const nextSettings = root.querySelector('[data-form="settings"]');
+    if (app.settingsDraft && nextSettings) {
+      for (const [k, v] of Object.entries(app.settingsDraft)) {
+        const next = nextSettings.elements.namedItem(k);
+        if (next && "value" in next) next.value = v;
+      }
+    }
+    if (extFilterFocused) {
+      const filterEl = root.querySelector("[data-ext-filter]");
+      if (filterEl) {
+        filterEl.focus();
+        if (extSelStart != null && extSelEnd != null) {
+          try { filterEl.setSelectionRange(extSelStart, extSelEnd); } catch {}
+        }
+      }
+    }
+  }
+
+  async function loadExtensions({ preserveActionErrors = false } = {}) {
+    if (app.ext.loading) return;
+    app.ext.loading = true;
+    app.ext.snapshotError = null;
+    if (!preserveActionErrors) {
+      app.ext.mcpActionError = null;
+      app.ext.pluginActionError = null;
+      app.ext.probeError = null;
+    }
+    render();
+    try {
+      const snap = await bridge.invoke("extensions", { request: { action: "snapshot" } });
+      app.ext.data = snap;
+      app.ext.loaded = true;
+      app.ext.probeUnsupported = !snap?.mcp?.probe_supported;
+      const serverMap = new Map((snap?.mcp?.servers ?? []).map((s) => [s.name, s]));
+      for (const name of Object.keys(app.ext.probes)) {
+        const s = serverMap.get(name);
+        if (!s || !s.enabled) delete app.ext.probes[name];
+      }
+      if (app.ext.confirm) {
+        const { kind, name, enabled } = app.ext.confirm;
+        if (kind === "mcp") {
+          const s = serverMap.get(name);
+          if (!s || Boolean(s.enabled) === enabled) app.ext.confirm = null;
+        } else if (kind === "plugin") {
+          const p = (snap?.plugin_host?.plugins ?? []).find((item) => item.name === name);
+          if (!p || p.status === "changed" || p.status === "unavailable" || (p.status === "enabled") === enabled) {
+            app.ext.confirm = null;
+          }
+        }
+      }
+    } catch (err) {
+      app.ext.snapshotError = String(err?.message ?? err);
+    }
+    app.ext.loading = false;
+    render();
+  }
+
+  async function runMcpProbeAll() {
+    if (app.ext.probing) return;
+    app.ext.probing = { scope: "all" };
+    app.ext.probeError = null;
+    render();
+    try {
+      const res = await bridge.invoke("extensions", { request: { action: "mcp_probe_all" } });
+      if (res && res.supported === false) {
+        app.ext.probeUnsupported = true;
+      } else {
+        for (const row of res?.results ?? []) {
+          if (row && typeof row.name === "string") app.ext.probes[row.name] = row;
+        }
+      }
+    } catch (err) {
+      app.ext.probeError = String(err?.message ?? err);
+    }
+    app.ext.probing = null;
+    render();
+  }
+
+  async function runMcpProbeServer(name) {
+    if (app.ext.probing || typeof name !== "string" || !name) return;
+    app.ext.probing = { scope: "server", name };
+    app.ext.probeError = null;
+    render();
+    try {
+      const res = await bridge.invoke("extensions", { request: { action: "mcp_probe_server", name } });
+      if (res && res.supported === false) {
+        app.ext.probeUnsupported = true;
+      } else {
+        for (const row of res?.results ?? []) {
+          if (row && typeof row.name === "string") app.ext.probes[row.name] = row;
+        }
+      }
+    } catch (err) {
+      app.ext.probeError = String(err?.message ?? err);
+    }
+    app.ext.probing = null;
+    render();
+  }
+
+  async function confirmExtensionToggle() {
+    const c = app.ext.confirm;
+    if (!c || app.ext.busyTarget) return;
+    const action = `${c.kind}_${c.enabled ? "enable" : "disable"}`;
+    app.ext.busyTarget = `${c.kind}:${c.name}`;
+    if (c.kind === "mcp") app.ext.mcpActionError = null;
+    else app.ext.pluginActionError = null;
+    render();
+    try {
+      await bridge.invoke("extensions", { request: { action, name: c.name } });
+      app.ext.confirm = null;
+      app.ext.busyTarget = null;
+      await loadExtensions();
+      return;
+    } catch (err) {
+      const code = String(err?.message ?? err);
+      if (c.kind === "mcp") app.ext.mcpActionError = code;
+      else app.ext.pluginActionError = code;
+      app.ext.busyTarget = null;
+      if (code === "extPluginChanged" || code === "extPluginUnknown" || code === "extMcpUnknown") {
+        app.ext.confirm = null;
+        await loadExtensions({ preserveActionErrors: true });
+        return;
+      }
+    }
+    app.ext.busyTarget = null;
+    render();
   }
 
   async function runUpdateCheck(manual = false) {
@@ -894,11 +1469,38 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       }
     } else if (target.dataset.tab) {
       if (app.editor?.saving) return;
-      app.editor = null;
+      captureFormDrafts();
       app.tab = target.dataset.tab;
       app.manual = false;
       app.diagnostics = null;
       app.notice = null;
+      render();
+      if (app.tab === "extensions" && !app.ext.loaded && !app.ext.loading) {
+        void loadExtensions();
+      }
+    } else if (target.dataset.extAction === "refresh") {
+      await loadExtensions();
+    } else if (target.dataset.extClient) {
+      app.ext.clientFilter = target.dataset.extClient;
+      render();
+    } else if (target.dataset.extGuideClient) {
+      app.ext.guideClient = target.dataset.extGuideClient;
+      render();
+    } else if (target.dataset.extProbeAll !== undefined) {
+      await runMcpProbeAll();
+    } else if (target.dataset.extProbeServer !== undefined) {
+      await runMcpProbeServer(target.dataset.extProbeServer);
+    } else if (target.dataset.extToggleKind && target.dataset.extToggleName) {
+      app.ext.confirm = {
+        kind: target.dataset.extToggleKind,
+        name: target.dataset.extToggleName,
+        enabled: target.dataset.extToggleNext === "1",
+      };
+      render();
+    } else if (target.dataset.extConfirm === "yes") {
+      await confirmExtensionToggle();
+    } else if (target.dataset.extConfirm === "no") {
+      app.ext.confirm = null;
       render();
     } else if (target.dataset.action === "refresh") {
       await refresh();
@@ -992,6 +1594,14 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     }
   });
 
+  root.addEventListener("input", (event) => {
+    if (event.target.matches("[data-ext-filter]")) {
+      app.ext.query = event.target.value;
+      render();
+    } else if (event.target.closest('[data-form="settings"], [data-form="provider"]')) {
+      captureFormDrafts();
+    }
+  });
   root.addEventListener("toggle", event => {
     if (event.target.matches("details") && event.target.isConnected) app.manual = event.target.open;
   }, true);
@@ -1013,6 +1623,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         app.notice = { kind: "error", text: err.message ?? err };
       }
       render();
+    } else if (event.target.closest('[data-form="settings"], [data-form="provider"]')) {
+      captureFormDrafts();
     }
   });
 
@@ -1032,6 +1644,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         const routes = Object.fromEntries(Object.entries(data).filter(([k]) => !(k in settings)));
         await bridge.invoke("save_settings", { settings, routes });
         app.diagnostics = null;
+        app.settingsDraft = null;
+        app.skipDraftCapture = true;
         app.setup = await bridge.invoke("load_setup");
         app.notice = { kind: "ok", text: t("restartToApply") };
       }
@@ -1048,13 +1662,16 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.notice = { kind: "error", text: err.message ?? err };
     }
     await refresh();
+    if (app.tab === "extensions" && !app.ext.loaded) {
+      await loadExtensions();
+    }
     if (autoCheckUpdates) {
       // Non-blocking background check using 24 h cache; never delays startup or gateway.
       void runUpdateCheck(false);
     }
     app.cooldownTimer = setInterval(updateCooldowns, 1000);
     if (pollMs) app.timer = setInterval(() => {
-      if (app.setup?.configured && app.tab !== "settings" && !app.busy && !app.manual && !app.editor) refresh();
+      if (app.setup?.configured && app.tab !== "settings" && app.tab !== "extensions" && !app.busy && !app.manual && !app.editor) refresh();
     }, pollMs);
   };
   app.stop = () => {
@@ -1063,6 +1680,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   };
   app.render = render;
   app.refresh = refresh;
+  app.loadExtensions = loadExtensions;
   app.checkUpdate = runUpdateCheck;
   return app;
 }

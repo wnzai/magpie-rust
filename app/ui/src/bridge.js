@@ -104,6 +104,86 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
       state.openedUrls.push(url);
       return null;
     },
+    extensions: ({ request = {} } = {}) => {
+      const clients = ["openwork", "opencode", "claude", "codex", "gemini", "cursor"];
+      state.extensions ??= {
+        clients,
+        mcp: { supported: true, probe_supported: false, mcp_client_supported: false, offline_ok: true, error: null, servers: [] },
+        plugin_host: { supported: false, error: null, plugins: [] },
+        plugin_routes: { supported: true, error: null, routes: [] },
+        probes: {},
+      };
+      const ext = state.extensions;
+      const action = request.action;
+      if (action === "snapshot") {
+        return structuredClone({
+          clients: ext.clients ?? clients,
+          mcp: ext.mcp,
+          plugin_host: ext.plugin_host,
+          plugin_routes: ext.plugin_routes,
+        });
+      }
+      if (action === "mcp_enable" || action === "mcp_disable") {
+        if (!ext.mcp?.supported) throw "extUnsupported";
+        const server = (ext.mcp.servers ?? []).find((s) => s.name === request.name);
+        if (!server) throw "extMcpUnknown";
+        const enabled = action === "mcp_enable";
+        server.enabled = enabled;
+        server.visible_clients = !enabled
+          ? []
+          : server.all_clients
+            ? [...(ext.clients ?? clients)]
+            : (ext.clients ?? clients).filter((c) => (server.clients ?? []).includes(c));
+        return { ok: true, name: server.name, enabled };
+      }
+      if (action === "mcp_probe" || action === "mcp_probe_all" || action === "mcp_probe_server") {
+        if (!ext.mcp?.supported || !ext.mcp?.probe_supported) {
+          return { supported: false, results: [] };
+        }
+        const servers = ext.mcp.servers ?? [];
+        let target = null;
+        if (action === "mcp_probe_server") {
+          if (typeof request.name !== "string" || !request.name) throw "extInvalidName";
+          target = request.name;
+        } else if (action === "mcp_probe" && typeof request.name === "string" && request.name) {
+          target = request.name;
+        }
+        if (target !== null) {
+          const found = servers.find((s) => s.name === target && s.enabled);
+          if (!found) throw "extMcpUnknown";
+        }
+        const enabledServers = servers.filter((s) => s.enabled && (target === null || s.name === target));
+        const probeMap = ext.probes ?? {};
+        const results = enabledServers.map((s) => {
+          if (probeMap[s.name]) return structuredClone(probeMap[s.name]);
+          const counts = {};
+          for (const c of s.visible_clients ?? []) counts[c] = 1;
+          return {
+            name: s.name,
+            state: "ok",
+            why: null,
+            protocol: "2025-06-18",
+            list_ms: 18,
+            tools: 1,
+            clients: counts,
+            drift: null,
+          };
+        });
+        return { supported: true, results };
+      }
+      if (action === "plugin_enable" || action === "plugin_disable") {
+        if (!ext.plugin_host?.supported) throw "extUnsupported";
+        const plugin = (ext.plugin_host.plugins ?? []).find((p) => p.name === request.name);
+        if (!plugin) throw "extPluginUnknown";
+        const enabled = action === "plugin_enable";
+        if (enabled && (plugin.status === "changed" || plugin.status === "unavailable")) {
+          throw "extPluginChanged";
+        }
+        plugin.status = enabled ? "enabled" : "disabled";
+        return { ok: true, name: plugin.name, enabled };
+      }
+      throw "extInvalidRequest";
+    },
   };
   return {
     mock: true,

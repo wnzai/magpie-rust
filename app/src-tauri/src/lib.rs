@@ -2,6 +2,7 @@
 //! gateway, writes its config, and shows `/api/status`.
 
 pub mod config;
+pub mod extensions;
 pub mod gateway;
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
@@ -177,6 +178,16 @@ async fn provider_editor(request: Value) -> Result<Value, String> {
     })
     .await
     .map_err(|_| "providerUnavailable")?
+}
+
+#[tauri::command]
+async fn extensions(request: Value) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = config_path().map_err(|_| "extConfigError".to_owned())?;
+        extensions::handle(&gateway::magpie_binary(), &path, &request)
+    })
+    .await
+    .map_err(|_| "extActionFailed".to_owned())?
 }
 
 #[tauri::command]
@@ -405,6 +416,7 @@ pub fn run() {
             save_setup,
             wiring,
             provider_editor,
+            extensions,
             save_settings,
             gateway_state,
             start_gateway,

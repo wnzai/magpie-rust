@@ -48,7 +48,7 @@ pub fn magpie_binary() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn command(binary: &Path) -> Command {
+pub(crate) fn command(binary: &Path) -> Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = Command::new(binary);
@@ -57,7 +57,7 @@ fn command(binary: &Path) -> Command {
 }
 
 #[cfg(not(windows))]
-fn command(binary: &Path) -> Command {
+pub(crate) fn command(binary: &Path) -> Command {
     Command::new(binary)
 }
 

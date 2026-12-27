@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import puppeteer from "puppeteer-core";
-import { firstRunMock, runningMock } from "./mock-status.js";
+import { emptyExtensionsMock, firstRunMock, legacyExtensionsMock, recoveryExtensionsMock, runningMock } from "./mock-status.js";
 
 const dist = resolve("ui/dist");
 const out = resolve(process.env.MAGPIE_RUST_SHOTS ?? "../docs/screenshots");
@@ -52,7 +52,9 @@ async function frame(file, scheme, title) {
   await page.close();
 }
 
-async function shot({ name, mock, scheme, lang, tab, width = 1120, height = 780, framed = false }) {
+const filter = process.env.MAGPIE_RUST_SHOT_FILTER || "";
+async function shot({ name, mock, scheme, lang, tab, width = 1120, height = 780, framed = false, afterLoad }) {
+  if (filter && !name.includes(filter)) return;
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
@@ -67,6 +69,7 @@ async function shot({ name, mock, scheme, lang, tab, width = 1120, height = 780,
     await page.click('[data-action="toggle"]');
   }
   await page.waitForSelector("main > *");
+  if (afterLoad) await afterLoad(page);
   const text = await page.evaluate(() => document.body.innerText);
   if (errors.length) failures.push(`${name}: ${errors.join("; ")}`);
   if (name.startsWith("app-dashboard") && !/blocked|已拦截|拒否/.test(text)) failures.push(`${name}: no blocked row`);
@@ -91,6 +94,32 @@ for (const scheme of ["light", "dark"]) {
 await shot({ name: "app-wizard-light", mock: firstRunMock, scheme: "light", lang: "en", height: 620 });
 await shot({ name: "app-connect-dark", mock: shotRunningMock, scheme: "dark", lang: "en", tab: "setup", height: 620 });
 await shot({ name: "app-settings-light", mock: shotRunningMock, scheme: "light", lang: "zh-CN", tab: "settings", height: 520 });
+const shotEmptyExtMock = { ...emptyExtensionsMock };
+const shotLegacyExtMock = { ...legacyExtensionsMock, status: { ...legacyExtensionsMock.status, version: "" } };
+const shotRecoveryExtMock = { ...recoveryExtensionsMock, status: { ...recoveryExtensionsMock.status, version: "" } };
+
+await shot({ name: "app-extensions-light", mock: shotRunningMock, scheme: "light", lang: "en", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({ name: "app-extensions-dark", mock: shotRunningMock, scheme: "dark", lang: "en", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({ name: "app-extensions-zh-light", mock: shotRunningMock, scheme: "light", lang: "zh-CN", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({ name: "app-extensions-empty-light", mock: shotEmptyExtMock, scheme: "light", lang: "zh-CN", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({ name: "app-extensions-legacy-light", mock: shotLegacyExtMock, scheme: "light", lang: "zh-CN", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({
+  name: "app-extensions-recovery-light",
+  mock: shotRecoveryExtMock,
+  scheme: "light",
+  lang: "zh-CN",
+  tab: "extensions",
+  width: 1280,
+  height: 900,
+  framed: true,
+  afterLoad: async (page) => {
+    await page.click("[data-ext-probe-all]");
+    await page.waitForSelector('[data-testid="ext-probe-result"]');
+    await page.click('[data-server="auth-http"] [data-ext-toggle-kind="mcp"]');
+    await page.waitForSelector('[data-testid="ext-confirm"]');
+  },
+});
+await shot({ name: "app-extensions-mobile-light", mock: shotRunningMock, scheme: "light", lang: "en", tab: "extensions", width: 390, height: 844 });
 await browser.close();
 server.close();
 if (failures.length) {

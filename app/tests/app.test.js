@@ -217,6 +217,9 @@ describe("app", () => {
     expect(root.textContent).toContain(strings.reachable);
     root.querySelector('[data-tab="setup"]').click();
     expect(root.textContent).toContain(strings.connectIntro);
+    root.querySelector('[data-tab="extensions"]').click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(root.textContent).toContain(strings.extIntro);
     root.querySelector('[data-tab="settings"]').click();
     expect(root.textContent).toContain(strings.duplicateWindowMs);
     app.notice = { kind: "error", text: "Magpie-Rust Desktop only listens on 127.0.0.1 or ::1" };
@@ -953,5 +956,321 @@ describe("dashboard attribution and cooldowns", () => {
       globalThis.EventSource = origEventSource;
       window.matchMedia = origMatchMedia;
     }
+  });
+});
+
+describe("extensions panel", () => {
+  it("loads offline snapshot once on tab open, never auto-probes or polls extensions", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    document.body.innerHTML = '<div id="root"></div>';
+    const root = document.getElementById("root");
+    const app = createApp(root, { bridge, storage: memoryStorage(), languages: ["en"], pollMs: 25, autoCheckUpdates: false });
+    await app.start();
+    expect(invoke).not.toHaveBeenCalledWith("extensions", expect.anything());
+
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+
+    await new Promise((r) => setTimeout(r, 90));
+    const extCalls = invoke.mock.calls.filter(([cmd]) => cmd === "extensions");
+    expect(extCalls).toHaveLength(1);
+    expect(extCalls[0][1]).toEqual({ request: { action: "snapshot" } });
+    expect(root.querySelector('[data-testid="ext-probe-result"]')).toBeNull();
+    app.stop();
+  });
+
+  it("shows per-client visibility, requires confirmation before enable/disable, and blocks changed plugins", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+
+    // Filter visibility by Codex: 2 of 3 visible (docs-local + search-http).
+    root.querySelector('[data-ext-client="codex"]').click();
+    expect(root.querySelector('[data-testid="ext-visible-count"]').textContent).toContain("2 of 3 visible to Codex");
+    const archiveRow = root.querySelector('[data-server="archive-off"]');
+    expect(archiveRow.textContent).toContain("Hidden from Codex");
+
+    // Clicking Disable opens confirmation and does NOT invoke CLI yet.
+    const docsRow = root.querySelector('[data-server="docs-local"]');
+    docsRow.querySelector('[data-ext-toggle-kind="mcp"]').click();
+    expect(root.querySelector('[data-testid="ext-confirm"]').textContent).toContain("Disable MCP backend docs-local?");
+    expect(invoke).not.toHaveBeenCalledWith("extensions", { request: { action: "mcp_disable", name: "docs-local" } });
+
+    // Cancel closes confirmation without invoking CLI.
+    root.querySelector('[data-ext-confirm="no"]').click();
+    expect(root.querySelector('[data-testid="ext-confirm"]')).toBeNull();
+
+    // Confirm executes mcp_disable and updates client visibility count.
+    root.querySelector('[data-server="docs-local"] [data-ext-toggle-kind="mcp"]').click();
+    root.querySelector('[data-ext-confirm="yes"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-visible-count"]').textContent).toContain("1 of 3 visible to Codex"));
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_disable", name: "docs-local" } });
+
+    // Local plugin trust change (`formatter`) shows warning and offers NO Enable button.
+    const changedPlugin = root.querySelector('[data-plugin="formatter"]');
+    expect(changedPlugin.querySelector('[data-testid="plugin-trust-changed"]')).not.toBeNull();
+    expect(changedPlugin.querySelector('[data-ext-toggle-kind="plugin"]')).toBeNull();
+
+    // Disabled unchanged plugin (`notes`) requires confirmation before enabling.
+    const notesPlugin = root.querySelector('[data-plugin="notes"]');
+    notesPlugin.querySelector('[data-ext-toggle-kind="plugin"]').click();
+    expect(root.querySelector('[data-testid="ext-confirm"]').textContent).toContain("OS user privileges");
+    root.querySelector('[data-ext-confirm="yes"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-plugin="notes"]').textContent).toContain("Enabled"));
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "plugin_enable", name: "notes" } });
+    app.stop();
+  });
+
+  it("runs discovery-only probe only on explicit click and renders protocol, tools, drift, and auth errors", async () => {
+    const mock = structuredClone(runningMock);
+    mock.extensions.probes["docs-local"] = {
+      name: "docs-local",
+      state: "auth",
+      why: "auth",
+      protocol: null,
+      list_ms: 19,
+      tools: 0,
+      clients: {},
+      drift: null,
+    };
+    const bridge = createBridge(mock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(mock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+
+    root.querySelector('[data-ext-probe-server="search-http"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_server", name: "search-http" } });
+    const searchProbe = root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]').textContent;
+    expect(searchProbe).toContain("Connection OK");
+    expect(searchProbe).toContain("Starts approved servers to read tool lists only · no tool calls, no auto-approval");
+    expect(searchProbe).toContain("MCP 2025-11-25");
+    expect(searchProbe).toContain("3 tools");
+    expect(searchProbe).toContain("Tool pin drift detected");
+
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).not.toBeNull());
+    const authProbe = root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]').textContent;
+    expect(authProbe).toContain("Auth required");
+    expect(authProbe).toContain("Reason: auth");
+    app.stop();
+  });
+
+  it("distinguishes single-row server named 'all' from probe-all action without starting unrelated servers", async () => {
+    const mock = structuredClone(runningMock);
+    mock.extensions.mcp.servers = [
+      { name: "all", transport: "stdio", enabled: true, all_clients: false, clients: ["codex"], visible_clients: ["codex"] },
+      { name: "other", transport: "stdio", enabled: true, all_clients: false, clients: ["claude"], visible_clients: ["claude"] },
+    ];
+    mock.extensions.probes = {};
+    const bridge = createBridge(mock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(mock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(2));
+
+    // Clicking single-row `all` dispatches `mcp_probe_server` with name `"all"` and never probes `other`.
+    root.querySelector('[data-server="all"] [data-ext-probe-server="all"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="all"] [data-testid="ext-probe-result"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_server", name: "all" } });
+    expect(invoke).not.toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_all" } });
+    expect(root.querySelector('[data-server="other"] [data-testid="ext-probe-result"]')).toBeNull();
+
+    // Clicking full-probe button dispatches distinct `mcp_probe_all` action and probes both.
+    root.querySelector("[data-ext-probe-all]").click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="other"] [data-testid="ext-probe-result"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_all" } });
+    app.stop();
+  });
+
+  it("keeps MCP list, filter draft, and probe results visible when a localized plugin toggle fails", async () => {
+    const bridge = createBridge(runningMock);
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+
+    const filter = root.querySelector("[data-ext-filter]");
+    filter.value = "docs";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).not.toBeNull());
+
+    // Open Enable confirmation on `notes`, then mutate plugin status to `changed` before confirming.
+    root.querySelector('[data-plugin="notes"] [data-ext-toggle-kind="plugin"]').click();
+    expect(root.querySelector('[data-testid="ext-confirm"]')).not.toBeNull();
+    bridge.state.extensions.plugin_host.plugins.find((p) => p.name === "notes").status = "changed";
+    root.querySelector('[data-ext-confirm="yes"]').click();
+
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-plugin-error"]')).not.toBeNull());
+    // MCP filter, backend row, and probe result remain visible while plugin error renders locally.
+    expect(root.querySelector("[data-ext-filter]").value).toBe("docs");
+    expect(root.querySelector('[data-server="docs-local"]')).not.toBeNull();
+    expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).not.toBeNull();
+    expect(root.querySelector('[data-plugin="notes"] [data-testid="plugin-trust-changed"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="ext-confirm"]')).toBeNull();
+    app.stop();
+  });
+
+  it("preserves Settings draft and Dashboard provider editor draft across tab switches", async () => {
+    const { app, root } = await mount(runningMock, ["en"]);
+
+    // 1. Settings form draft survives Settings -> Extensions -> Settings.
+    root.querySelector('[data-tab="settings"]').click();
+    const upstreamInput = root.querySelector('[data-form="settings"] [name="upstream"]');
+    upstreamInput.value = "http://127.0.0.1:41414/draft";
+    upstreamInput.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="extensions"]')).not.toBeNull());
+    root.querySelector('[data-tab="settings"]').click();
+    expect(root.querySelector('[data-form="settings"] [name="upstream"]').value).toBe("http://127.0.0.1:41414/draft");
+
+    // 2. Dashboard provider editor draft survives Dashboard -> Extensions -> Dashboard.
+    root.querySelector('[data-tab="dashboard"]').click();
+    root.querySelector('[data-edit-provider="openai"]').click();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).not.toBeNull());
+    const prio = root.querySelector('.provider-editor [name="priority"]');
+    prio.value = "17";
+    prio.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-tab="extensions"]').click();
+    expect(root.querySelector('[data-testid="extensions"]')).not.toBeNull();
+    root.querySelector('[data-tab="dashboard"]').click();
+    expect(root.querySelector('.provider-editor [name="priority"]').value).toBe("17");
+    app.stop();
+  });
+
+  it("degrades gracefully on older CLIs without MCP, probe, mcp-client, or plugin host", async () => {
+    const oldMock = structuredClone(runningMock);
+    oldMock.extensions = {
+      clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
+      mcp: { supported: false, probe_supported: false, mcp_client_supported: false, offline_ok: null, error: null, servers: [] },
+      plugin_host: { supported: false, error: null, plugins: [] },
+      plugin_routes: { supported: false, error: null, routes: [] },
+    };
+    const { app, root } = await mount(oldMock, ["en"]);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-mcp-unsupported"]')).not.toBeNull());
+    expect(root.querySelector('[data-testid="ext-plugin-unsupported"]')).not.toBeNull();
+    expect(root.querySelector("[data-ext-probe-all]")).toBeNull();
+    expect(root.querySelector('[data-testid="ext-mcp-client-prereq"]')).not.toBeNull();
+    // Codex manual fallback uses TOML, never generic JSON.
+    expect(root.querySelector('[data-code="ext-manual"]').textContent).toContain("[mcp_servers.magpie-rust]");
+    // OpenWork manual fallback uses flat mcp map and requires --project workspace.
+    root.querySelector('[data-ext-guide-client="openwork"]').click();
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("mcp-client preview openwork --project /abs/path/to/workspace");
+    expect(root.querySelector('[data-testid="ext-guide-scope"]').textContent).toContain("--home and --global are unsupported");
+    expect(root.querySelector('[data-code="ext-manual"]').textContent).toContain('"mcp"');
+    expect(root.querySelector('[data-code="ext-manual"]').textContent).not.toContain('"servers"');
+    // Claude scope mentions .mcp.json Pending approval and --global ~/.claude.json.
+    root.querySelector('[data-ext-guide-client="claude"]').click();
+    expect(root.querySelector('[data-testid="ext-guide-scope"]').textContent).toContain(".mcp.json");
+    expect(root.querySelector('[data-testid="ext-guide-scope"]').textContent).toContain("Pending approval");
+    app.stop();
+  });
+
+  it("deduplicates header refresh, uses clear Chinese connection copy, and connects full plugin flow", async () => {
+    const { app, root } = await mount(runningMock, ["zh-CN"]);
+    expect(root.querySelector('[data-action="refresh"]')).not.toBeNull();
+
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+
+    // Top-bar gateway refresh is hidden on Extensions tab to avoid duplicate refresh controls.
+    expect(root.querySelector('[data-action="refresh"]')).toBeNull();
+    expect(root.querySelector('[data-ext-action="refresh"]').textContent).toBe("刷新扩展状态");
+    expect(root.textContent).toContain("检查连接");
+    expect(root.textContent).toContain("仅启动已批准服务并读取工具列表，不调用工具、不自动授权");
+    expect(root.textContent).not.toContain("发现诊断");
+
+    // Step 2 prioritizes mcp-client preview/connect and Step 3 connects full plugin flow.
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("magpie-rust mcp-client preview codex --project /abs/path/to/project");
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("magpie-rust mcp-client connect codex --project /abs/path/to/project");
+    const pluginFlow = root.querySelector('[data-code="ext-plugin"]').textContent;
+    expect(pluginFlow).toContain("magpie-rust plugin host inspect /abs/path/to/plugin --json");
+    expect(pluginFlow).toContain("magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST");
+    expect(pluginFlow).toContain("magpie-rust plugin host enable --name calc");
+    expect(pluginFlow).toContain("magpie-rust mcp add calc --client codex -- /abs/path/to/magpie-rust plugin host mcp --name calc");
+    app.stop();
+  });
+
+  it("preserves extension filter draft, pending confirmation, and settings draft across background update checks", async () => {
+    const updateMock = structuredClone(runningMock);
+    updateMock.update = {
+      current_version: "0.13.5",
+      latest_version: "0.13.6",
+      update_available: true,
+      status: "update_available",
+      cached: true,
+      auto_check: true,
+      skipped_version: null,
+      dismissed_version: null,
+      release_url: "https://github.com/wnzai/magpie-rust/releases/tag/v0.13.6",
+      install_method: "desktop-macos",
+      upgrade_command: "magpie-rust update",
+    };
+    const { app, root } = await mount(updateMock, ["en"]);
+
+    // 1. Extensions tab draft & pending confirmation preserved across background update check.
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+    const filter = root.querySelector("[data-ext-filter]");
+    filter.value = "docs";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(1);
+    root.querySelector('[data-server="docs-local"] [data-ext-toggle-kind="mcp"]').click();
+    expect(root.querySelector('[data-testid="ext-confirm"]')).not.toBeNull();
+
+    await app.checkUpdate(false);
+    expect(root.querySelector('[data-testid="update-banner"]')).not.toBeNull();
+    expect(root.querySelector("[data-ext-filter]").value).toBe("docs");
+    expect(root.querySelector('[data-testid="ext-confirm"]')).not.toBeNull();
+
+    // 2. Settings form unsaved draft preserved across background update check.
+    root.querySelector('[data-tab="settings"]').click();
+    root.querySelector('[name="fallback"]').value = "http://127.0.0.1:9123";
+    await app.checkUpdate(false);
+    expect(root.querySelector('[name="fallback"]').value).toBe("http://127.0.0.1:9123");
+    app.stop();
+  });
+
+  it("never renders poisoned secrets, full argv, host paths, or HTML payloads in Extensions", async () => {
+    const secrets = [
+      "sk-poisoned-mcp-secret",
+      "/Users/private-owner/secret-plugin",
+      "--token=SUPER_SECRET_ARG",
+      "PRIVATE_TOOL_DESCRIPTION",
+      "/tmp/FAKE_PRIVATE_PATH",
+      "../../etc/passwd",
+    ];
+    const poisoned = structuredClone(runningMock);
+    poisoned.extensions.mcp.servers[0].argv = ["/bin/tool", secrets[2]];
+    poisoned.extensions.mcp.servers[0].bearer_env = secrets[0];
+    poisoned.extensions.plugin_host.plugins[0].path = secrets[1];
+    poisoned.extensions.plugin_host.plugins[0].package = secrets[4];
+    poisoned.extensions.plugin_host.plugins[0].entry = secrets[5];
+    poisoned.extensions.plugin_host.plugins[0].version = "../1.0.0";
+    poisoned.extensions.plugin_host.plugins[0].name = `calc"><img src=x onerror=1>`;
+    poisoned.extensions.probes["docs-local"].description = secrets[3];
+
+    const { app, root } = await mount(poisoned, ["en"]);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-probe-result"]')).not.toBeNull());
+
+    expect(root.querySelector("img[src='x']")).toBeNull();
+    for (const s of secrets) {
+      expect(root.innerHTML).not.toContain(s);
+      expect(root.textContent).not.toContain(s);
+    }
+
+    // Quick-start client selector updates copyable mcp-client & plugin registration snippets cleanly.
+    root.querySelector('[data-ext-guide-client="claude"]').click();
+    expect(root.querySelector('[data-code="ext-connect"]').textContent).toContain("mcp-client connect claude --project");
+    expect(root.querySelector('[data-code="ext-plugin"]').textContent).toContain("mcp add calc --client claude");
+    app.stop();
   });
 });

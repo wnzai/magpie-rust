@@ -50,6 +50,8 @@ const SYNTHETIC_PII = [
   "acct_secret_org_444",
   "secret-owner@example.invalid",
   "sk-synthetic-inline-777",
+  "sk-ext-argv-secret-666",
+  "/Users/synthetic-private/plugin-dir",
 ];
 
 // 1. Static check: 100% i18n key parity on site/ across all 8 languages + forbidden palette check
@@ -214,6 +216,23 @@ const dashboardAuditMock = {
     install_method: "homebrew",
     upgrade_command: "brew update && brew upgrade wnzai/tap/magpie-rust",
   },
+  extensions: {
+    ...structuredClone(runningMock.extensions),
+    mcp: {
+      ...structuredClone(runningMock.extensions.mcp),
+      servers: runningMock.extensions.mcp.servers.map((s) => ({
+        ...s,
+        argv: ["/usr/local/bin/server", `--key=${SYNTHETIC_PII[5]}`],
+      })),
+    },
+    plugin_host: {
+      ...structuredClone(runningMock.extensions.plugin_host),
+      plugins: runningMock.extensions.plugin_host.plugins.map((p) => ({
+        ...p,
+        path: SYNTHETIC_PII[6],
+      })),
+    },
+  },
 };
 
 const staticCheck = checkSiteStaticGuards();
@@ -321,11 +340,11 @@ try {
     }
   }
 
-  // Audit Web Dashboard (Dashboard + Settings tabs)
+  // Audit Web Dashboard (Dashboard + Extensions + Settings tabs)
   for (const vp of VIEWPORTS) {
     for (const theme of ["light", "dark"]) {
       for (const lang of ["en", "zh-CN"]) {
-        for (const tab of ["dashboard", "settings"]) {
+        for (const tab of ["dashboard", "extensions", "settings"]) {
           totalChecks += 1;
           const page = await browser.newPage();
           const errs = [];
@@ -363,6 +382,53 @@ try {
           }
           await page.close();
         }
+      }
+    }
+  }
+  // Audit Extensions post-probe operability across ALL 8 languages × light/dark × narrow/min viewports
+  const EXT_PROBE_VIEWPORTS = [
+    { name: "760x560", width: 760, height: 560 },
+    { name: "390x844", width: 390, height: 844 },
+    { name: "320x568", width: 320, height: 568 },
+  ];
+  const ALL_LANGS = ["en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr"];
+  for (const vp of EXT_PROBE_VIEWPORTS) {
+    for (const theme of ["light", "dark"]) {
+      for (const lang of ALL_LANGS) {
+        totalChecks += 1;
+        const page = await browser.newPage();
+        const errs = [];
+        page.on("pageerror", (e) => errs.push(e.message));
+        page.on("console", (m) => m.type() === "error" && errs.push(m.text()));
+        await page.setViewport({ width: vp.width, height: vp.height });
+        await page.emulateMediaFeatures([
+          { name: "prefers-color-scheme", value: theme },
+          { name: "prefers-reduced-motion", value: "reduce" },
+        ]);
+        await page.evaluateOnNewDocument((m) => { window.__MAGPIE_RUST_MOCK__ = m; }, dashboardAuditMock);
+        await page.goto(`${appUrl}?lang=${lang}&tab=extensions&static=1`, { waitUntil: "networkidle0" });
+        await page.waitForSelector('[data-ext-probe-server="docs-local"]');
+        await page.click('[data-ext-probe-server="docs-local"]');
+        await page.waitForSelector('[data-testid="ext-probe-result"]');
+        const res = await page.evaluate(IN_PAGE_AUDIT);
+        dashMinContrast = Math.min(dashMinContrast, res.minContrast);
+        const clipped = await page.evaluate((vw) => {
+          const bad = [];
+          for (const btn of document.querySelectorAll('[data-testid="mcp-backends"] button, [data-testid="plugin-host"] button')) {
+            const r = btn.getBoundingClientRect();
+            if (r.width === 0 && r.height === 0) continue;
+            if (r.left < -1 || r.right > vw + 1) {
+              bad.push({ text: btn.textContent?.trim(), left: Math.round(r.left), right: Math.round(r.right), vw });
+            }
+          }
+          return bad;
+        }, vp.width);
+        const label = `extensions-probed[${vp.name} ${theme} ${lang}]`;
+        if (res.docOverflow) failures.push(`${label}: horizontal overflow (+${res.overflowPx}px)`);
+        if (clipped.length) failures.push(`${label}: clipped buttons (${JSON.stringify(clipped[0])})`);
+        if (res.contrastFailures.length) failures.push(`${label}: ${res.contrastFailures.length} contrast failures (e.g. ${JSON.stringify(res.contrastFailures[0])})`);
+        if (errs.length) failures.push(`${label}: console errors: ${errs.join("; ")}`);
+        await page.close();
       }
     }
   }
