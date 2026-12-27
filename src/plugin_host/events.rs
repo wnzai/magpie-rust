@@ -97,17 +97,7 @@ impl Worker {
     }
 
     async fn edit(&mut self, chunk: &mut Chunk) -> Result<()> {
-        let Some(body) = &mut chunk.parsed else {
-            // The native scanner leaves comments, [DONE] and malformed data unparsed.
-            for line in chunk.bytes.split(|b| matches!(b, b'\r' | b'\n')) {
-                let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
-                if let Some(data) = line.strip_prefix(b"data:") {
-                    let data = data.strip_prefix(b" ").unwrap_or(data);
-                    if !data.is_empty() && data != b"[DONE]" {
-                        return Err(INVALID);
-                    }
-                }
-            }
+        let Some(body) = event_body(chunk)? else {
             return Ok(());
         };
         if body.get("error").is_some_and(|e| !e.is_null())
@@ -174,10 +164,42 @@ impl Worker {
             changed = true;
         }
         if changed {
-            chunk.bytes = replace_data(&chunk.bytes, body)?;
+            chunk.bytes = replace_data(&chunk.bytes, chunk.parsed.as_ref().ok_or(INVALID)?)?;
         }
         Ok(())
     }
+}
+
+// A streaming validator can return token counts without retaining a JSON
+// tree. Materialize it only for an enabled event hook, preserving raw bytes
+// and the original usage accounting when the hook leaves the event alone.
+fn event_body(chunk: &mut Chunk) -> Result<Option<&mut Value>> {
+    if chunk.parsed.is_none() {
+        let raw = chunk
+            .bytes
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(&chunk.bytes);
+        let mut lines = raw
+            .split(|b| matches!(b, b'\r' | b'\n'))
+            .filter_map(|line| {
+                let value = line.strip_prefix(b"data:")?;
+                Some(value.strip_prefix(b" ").unwrap_or(value))
+            });
+        let Some(first) = lines.next() else {
+            return Ok(None);
+        };
+        let mut data = std::borrow::Cow::Borrowed(first);
+        for line in lines {
+            let buf = data.to_mut();
+            buf.push(b'\n');
+            buf.extend_from_slice(line);
+        }
+        if data.is_empty() || data.as_ref() == b"[DONE]" {
+            return Ok(None);
+        }
+        chunk.parsed = Some(serde_json::from_slice(&data).map_err(|_| INVALID)?);
+    }
+    Ok(chunk.parsed.as_mut())
 }
 
 // Keep comments, event names, IDs, BOM and the original terminator. A changed
@@ -215,4 +237,46 @@ fn replace_data(raw: &[u8], body: &Value) -> Result<axum::body::Bytes> {
         return Err(INVALID);
     }
     Ok(out.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+
+    #[test]
+    fn event_hook_accepts_scanner_only_chunks_and_preserves_framing() {
+        let raw = Bytes::from_static(
+            b"\xef\xbb\xbfid: 42\r\n: beat\r\ndata: {\"choices\":\r\ndata: []}\r\n\r\n",
+        );
+        let mut chunk = Chunk::from(raw.clone());
+        assert_eq!(
+            *event_body(&mut chunk).unwrap().unwrap(),
+            json!({"choices":[]})
+        );
+        assert_eq!(chunk.bytes, raw);
+        let replacement = json!({"choices":[{}]});
+        assert_eq!(
+            replace_data(&chunk.bytes, &replacement).unwrap().as_ref(),
+            b"\xef\xbb\xbfid: 42\r\n: beat\r\ndata: {\"choices\":[{}]}\r\n\r\n"
+        );
+        chunk.parsed = Some(replacement.clone());
+        assert_eq!(*event_body(&mut chunk).unwrap().unwrap(), replacement);
+    }
+
+    #[test]
+    fn event_hook_skips_control_frames_but_rejects_malformed_payloads() {
+        for line in [": ping\n\n", "data:\r\r", "data: [DONE]\n\n"] {
+            let mut chunk = Chunk::from(Bytes::from_static(line.as_bytes()));
+            assert!(event_body(&mut chunk).unwrap().is_none());
+        }
+        for line in [
+            "data: {\n\n",
+            "data: [DONE]\ndata: {}\n\n",
+            "data: hello\n\n",
+        ] {
+            let mut chunk = Chunk::from(Bytes::from_static(line.as_bytes()));
+            assert_eq!(event_body(&mut chunk).unwrap_err(), INVALID);
+        }
+    }
 }
