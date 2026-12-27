@@ -529,21 +529,29 @@ pub async fn handler(
             Ok(flags) => flags,
             Err(resp) => return resp,
         };
-    if query
+    let flush_outcome = if query
         .flush
         .as_deref()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
     {
         let ledger = Arc::clone(&state.usage_ledger);
-        let _ = tokio::task::spawn_blocking(move || ledger.flush()).await;
-    }
+        let outcome = tokio::task::spawn_blocking(move || ledger.flush())
+            .await
+            .unwrap_or_else(|_| crate::ledger::FlushOutcome::unavailable(true));
+        Some(outcome)
+    } else {
+        None
+    };
     let config = &state.config;
     let now = crate::share::now_unix_ms();
     let (requests, latency) = state.requests.json();
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
-    let (usage_ledger, usage_windows, burn_rate) =
+    let (mut usage_ledger, usage_windows, burn_rate) =
         state.usage_ledger.status_bundle(&registry, &[], now);
+    if let (Some(outcome), Some(obj)) = (flush_outcome, usage_ledger.as_object_mut()) {
+        obj.insert("flush".to_owned(), outcome.to_json());
+    }
     let alerts = observability::evaluate_alerts(
         &registry,
         Some(&state.usage_ledger),

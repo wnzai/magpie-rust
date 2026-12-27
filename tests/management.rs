@@ -3022,3 +3022,411 @@ fn managed_serve_claims_own_pid_lease_without_premature_shutdown() {
     };
     assert!(status.success(), "expected clean shutdown, got {status}");
 }
+
+#[test]
+fn serve_rejects_mismatched_relative_and_symlinked_background_lease_without_mutating_config() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let env_cfg = cfg_dir.join("magpie-rust.env");
+    let original_cfg = "MAGPIE_RUST_MAX_ATTEMPTS=3\n";
+    fs::write(&env_cfg, original_cfg).unwrap();
+
+    let free_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free_guard.local_addr().unwrap().to_string();
+    drop(free_guard);
+
+    let run_serve = |lease_val: &std::ffi::OsStr, extra_cfg: Option<&std::path::Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("MAGPIE_RUST_HOME", home.path())
+            .env("MAGPIE_RUST_BACKGROUND_LEASE", lease_val);
+        if let Some(cfg) = extra_cfg {
+            cmd.env("MAGPIE_RUST_CONFIG", cfg);
+        }
+        cmd.args([
+            "serve",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--listen",
+            &listen,
+        ])
+        .output()
+        .unwrap()
+    };
+
+    // 1. Mismatched lease pointing directly at `magpie-rust.env` must fail BEFORE any side effects.
+    let mismatch = run_serve(env_cfg.as_os_str(), None);
+    assert!(
+        !mismatch.status.success(),
+        "serve must reject MAGPIE_RUST_BACKGROUND_LEASE pointing at magpie-rust.env"
+    );
+    assert_eq!(
+        fs::read_to_string(&env_cfg).unwrap(),
+        original_cfg,
+        "magpie-rust.env must not be overwritten with PID"
+    );
+    assert!(
+        !cfg_dir.join("magpie-rust.running").exists(),
+        "no .running lock should be created on rejected lease"
+    );
+    assert!(
+        !cfg_dir.join("magpie-rust.pid").exists(),
+        "no .pid file should be created on rejected lease"
+    );
+
+    // 2. Relative lease path must be rejected without side effects.
+    let relative = run_serve(std::ffi::OsStr::new("magpie-rust.pid"), None);
+    assert!(
+        !relative.status.success(),
+        "serve must reject relative MAGPIE_RUST_BACKGROUND_LEASE"
+    );
+    assert_eq!(fs::read_to_string(&env_cfg).unwrap(), original_cfg);
+
+    // 3. Custom config file with reserved lease extension (e.g. `.pid`) must be rejected by `up`.
+    let custom_pid_cfg = cfg_dir.join("custom.pid");
+    fs::write(&custom_pid_cfg, original_cfg).unwrap();
+    let mut up_cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+            up_cmd.env_remove(k);
+        }
+    }
+    let bad_up = up_cmd
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("MAGPIE_RUST_CONFIG", &custom_pid_cfg)
+        .args(["up", "--listen", &listen])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_up.status.success(),
+        "up must reject custom config ending in .pid"
+    );
+    assert_eq!(
+        fs::read_to_string(&custom_pid_cfg).unwrap(),
+        original_cfg,
+        "custom.pid config must remain untouched"
+    );
+    fs::remove_file(&custom_pid_cfg).unwrap();
+
+    // 4. Symlinked `.pid` targeting `magpie-rust.env` must be rejected before any write.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let pid_link = cfg_dir.join("magpie-rust.pid");
+        symlink(&env_cfg, &pid_link).unwrap();
+        let sym_out = run_serve(pid_link.as_os_str(), None);
+        assert!(
+            !sym_out.status.success(),
+            "serve must reject symlinked .pid lease"
+        );
+        assert_eq!(
+            fs::read_to_string(&env_cfg).unwrap(),
+            original_cfg,
+            "symlink target magpie-rust.env must remain untouched"
+        );
+        fs::remove_file(&pid_link).unwrap();
+    }
+}
+
+#[test]
+fn up_respects_env_only_share_and_require_key_local_without_downgrading_auth() {
+    struct DownGuard(std::path::PathBuf);
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .arg("--home")
+                .arg(&self.0)
+                .arg("down")
+                .output();
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let free_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free_guard.local_addr().unwrap().to_string();
+    drop(free_guard);
+
+    let run_in_home = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("MAGPIE_RUST_HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(
+        run_in_home(&[
+            "init",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--listen",
+            &listen
+        ])
+        .status
+        .success()
+    );
+    let env_cfg = home.path().join(".config/magpie-rust/magpie-rust.env");
+    let mut cfg = fs::read_to_string(&env_cfg).unwrap();
+    cfg.push_str("MAGPIE_RUST_SHARE=true\nMAGPIE_RUST_REQUIRE_KEY_LOCAL=true\n");
+    fs::write(&env_cfg, cfg).unwrap();
+
+    let _guard = DownGuard(home.path().to_path_buf());
+    let up_out = run_in_home(&["up"]);
+    assert!(
+        up_out.status.success(),
+        "up must succeed when SHARE and REQUIRE_KEY_LOCAL come only from magpie-rust.env; stdout={} stderr={}",
+        String::from_utf8_lossy(&up_out.stdout),
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+
+    // Unauthenticated /api/status must still return 401 (zero auth downgrade).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let st_code = rt
+        .block_on(client.get(format!("http://{listen}/api/status")).send())
+        .unwrap()
+        .status();
+    assert_eq!(st_code, reqwest::StatusCode::UNAUTHORIZED);
+
+    // Repeated `up` must recognize this home's managed instance as already running.
+    let up_again = run_in_home(&["up"]);
+    assert!(
+        up_again.status.success(),
+        "repeated up failed: stderr={}",
+        String::from_utf8_lossy(&up_again.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&up_again.stdout).contains("Already running"),
+        "{}",
+        String::from_utf8_lossy(&up_again.stdout)
+    );
+
+    assert!(run_in_home(&["down"]).status.success());
+}
+
+#[test]
+fn up_rejects_external_service_and_other_home_gateway_without_claiming_or_stopping_them() {
+    struct DownGuard(std::path::PathBuf);
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .arg("--home")
+                .arg(&self.0)
+                .arg("down")
+                .output();
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_for = |home: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. External non-Magpie service returning `{"pid":42,"upstreams":[]}` on /api/status.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let ext_addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let ext_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let app = axum::Router::new().route(
+                "/api/status",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"pid":42,"upstreams":[]}"#,
+                    )
+                }),
+            );
+            let _ = ready_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let home_ext = tempfile::tempdir().unwrap();
+    let ext_out = run_for(home_ext.path(), &["up", "--listen", &ext_addr.to_string()]);
+    assert!(
+        !ext_out.status.success(),
+        "up must reject external service on port; stdout={} stderr={}",
+        String::from_utf8_lossy(&ext_out.stdout),
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&ext_out.stdout).contains("Already running"),
+        "must not claim external service is Already running"
+    );
+    assert!(
+        !home_ext
+            .path()
+            .join(".config/magpie-rust/magpie-rust.pid")
+            .exists()
+    );
+    let _ = stop_tx.send(());
+    let _ = ext_thread.join();
+
+    // 2. Another HOME's real Magpie-Rust gateway running on the same port.
+    let home_a = tempfile::tempdir().unwrap();
+    let home_b = tempfile::tempdir().unwrap();
+    let free_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let shared_addr = free_guard.local_addr().unwrap().to_string();
+    drop(free_guard);
+
+    assert!(
+        run_for(
+            home_a.path(),
+            &[
+                "init",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--listen",
+                &shared_addr
+            ],
+        )
+        .status
+        .success()
+    );
+    let _guard_a = DownGuard(home_a.path().to_path_buf());
+    assert!(run_for(home_a.path(), &["up"]).status.success());
+    let pid_a = fs::read_to_string(home_a.path().join(".config/magpie-rust/magpie-rust.pid"))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let up_b = run_for(home_b.path(), &["up", "--listen", &shared_addr]);
+    assert!(
+        !up_b.status.success(),
+        "second HOME must not accept first HOME's gateway as Already running; stdout={} stderr={}",
+        String::from_utf8_lossy(&up_b.stdout),
+        String::from_utf8_lossy(&up_b.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&up_b.stdout).contains("Already running"),
+        "second HOME must not print Already running"
+    );
+    assert!(
+        !home_b
+            .path()
+            .join(".config/magpie-rust/magpie-rust.pid")
+            .exists(),
+        "second HOME must not create lease files on conflict"
+    );
+    // First HOME's gateway must remain healthy and untouched.
+    let status_a = run_for(home_a.path(), &["status", "--json"]);
+    assert!(status_a.status.success());
+    let status_a_json: serde_json::Value = serde_json::from_slice(&status_a.stdout).unwrap();
+    assert_eq!(status_a_json["running"], true);
+    assert_eq!(status_a_json["pid"].to_string(), pid_a);
+    assert!(run_for(home_a.path(), &["down"]).status.success());
+}
+
+#[test]
+fn up_and_down_support_relative_home_flag() {
+    struct DownGuard(std::path::PathBuf);
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .arg("--home")
+                .arg(&self.0)
+                .arg("down")
+                .output();
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let parent = tempfile::tempdir().unwrap();
+    let rel_home = "./rel-home";
+    let abs_home = parent.path().join("rel-home");
+    fs::create_dir_all(&abs_home).unwrap();
+    let _guard = DownGuard(abs_home);
+
+    let free_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free_guard.local_addr().unwrap().to_string();
+    drop(free_guard);
+
+    let run_rel = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.current_dir(parent.path())
+            .arg("--home")
+            .arg(rel_home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(
+        run_rel(&[
+            "init",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--listen",
+            &listen
+        ])
+        .status
+        .success()
+    );
+    let up = run_rel(&["up"]);
+    assert!(
+        up.status.success(),
+        "relative --home up failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up.stdout),
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let st = run_rel(&["status", "--json"]);
+    assert!(st.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_json["running"], true, "{st_json}");
+    let down = run_rel(&["down"]);
+    assert!(
+        down.status.success(),
+        "relative --home down failed: stderr={}",
+        String::from_utf8_lossy(&down.stderr)
+    );
+}

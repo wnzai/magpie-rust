@@ -441,6 +441,10 @@ async fn track_d1_multiprocess_concurrent_ledger_and_sigkill_truncated_jsonl_rec
             st["usage_ledger"]["totals"]["requests"], 30,
             "{name} must record and flush all 30 baseline requests before SIGKILL: {st}"
         );
+        assert_eq!(
+            st["usage_ledger"]["flush"]["status"], "persisted",
+            "{name} flush barrier must confirm durable persistence before SIGKILL: {st}"
+        );
     }
     let gw2_pid = gw2.child.id().expect("gw2 pid");
     let kill_status = std::process::Command::new("kill")
@@ -582,6 +586,10 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
         pre_flush["usage_ledger"]["totals"]["requests"], 2,
         "baseline requests must be flushed to usage.jsonl and usage-state.json before chmod: {pre_flush}"
     );
+    assert_eq!(
+        pre_flush["usage_ledger"]["flush"]["status"], "persisted",
+        "baseline flush must confirm durable persistence before chmod: {pre_flush}"
+    );
 
     let cfg_dir = home.path().join(".config/magpie-rust");
     let jsonl_path = cfg_dir.join("usage.jsonl");
@@ -616,9 +624,10 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
         f.await.unwrap();
     }
 
-    // In-memory /api/status must immediately show all 12 requests without blocking or crashing.
+    // In-memory /api/status must immediately show all 12 requests without blocking or crashing,
+    // and `?flush=true` while read-only MUST report `pending_retry` (never `persisted`)!
     let st_ro: Value = client
-        .get(gw.url("/api/status"))
+        .get(gw.url("/api/status?flush=true"))
         .send()
         .await
         .unwrap()
@@ -626,6 +635,13 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
         .await
         .unwrap();
     assert_eq!(st_ro["usage_ledger"]["totals"]["requests"], 12);
+    assert_eq!(
+        st_ro["usage_ledger"]["flush"]["status"], "pending_retry",
+        "read-only flush must report pending_retry, not persisted: {st_ro}"
+    );
+    assert_eq!(st_ro["usage_ledger"]["flush"]["persisted"], false);
+    assert_eq!(st_ro["usage_ledger"]["flush"]["pending_events"], 10);
+    assert_eq!(st_ro["usage_ledger"]["persistence_status"], "pending_retry");
 
     // Structured write failure event emitted cleanly without exposing `.tmp*`.
     let mut saw_warn = false;
@@ -661,7 +677,29 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
     fs::set_permissions(&jsonl_path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let _ = client.get(gw.url("/api/status")).send().await.unwrap();
+    let recovered_flush: Value = client
+        .get(gw.url("/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_flush["usage_ledger"]["flush"]["status"], "persisted",
+        "flush after restoring write permissions must report persisted: {recovered_flush}"
+    );
+    assert_eq!(recovered_flush["usage_ledger"]["flush"]["persisted"], true);
+    assert_eq!(
+        recovered_flush["usage_ledger"]["flush"]["pending_events"],
+        0
+    );
+    assert_eq!(
+        recovered_flush["usage_ledger"]["persistence_status"],
+        "active"
+    );
     let pid = gw.child.id().unwrap();
     let _ = std::process::Command::new("kill")
         .args(["-TERM", &pid.to_string()])

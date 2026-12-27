@@ -2,10 +2,12 @@
 use crate::{Command, clients, setup};
 use serde_json::{Value, json};
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{self, Read, Seek, SeekFrom, Write},
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command as Process, ExitStatus, Stdio},
     time::Duration,
 };
@@ -51,8 +53,244 @@ fn read_startup_error(log_path: &std::path::Path, start_offset: u64) -> Option<S
 
 const LEASE: &str = "MAGPIE_RUST_BACKGROUND_LEASE";
 const MAX_TRANSIENT_LEASE_READ_ERRORS: u8 = 4;
+const RESERVED_LEASE_EXTENSIONS: &[&str] = &["pid", "running", "listen", "version", "lock", "log"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeasePaths {
+    pid: PathBuf,
+    running: PathBuf,
+    listen: PathBuf,
+    version: PathBuf,
+    lock: PathBuf,
+    log: PathBuf,
+}
+
+fn reject_relative_or_traversal(path: &Path, label: &str) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} must be an absolute path"),
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} must not contain relative path components"),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_symlink_or_non_file(path: &Path, label: &str) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink for {label}: {}", path.display()),
+        )),
+        Ok(meta) if !meta.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-file for {label}: {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn reject_symlink_dir(dir: &Path, label: &str) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing symlink directory for {label}: {}", dir.display()),
+        )),
+        Ok(meta) if !meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-directory for {label}: {}", dir.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn normalized_path_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            #[cfg(windows)]
+            {
+                let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+                stripped.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                s.into_owned()
+            }
+        })
+        .collect()
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    normalized_path_components(a) == normalized_path_components(b)
+}
+
+fn derive_lease_paths_from_config(config_path: &Path) -> io::Result<LeasePaths> {
+    reject_relative_or_traversal(config_path, "config path")?;
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "config path must have a parent directory",
+            )
+        })?;
+    if config_path.file_stem().filter(|s| !s.is_empty()).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "config path must have a file name",
+        ));
+    }
+    if let Some(ext) = config_path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if RESERVED_LEASE_EXTENSIONS.contains(&lower.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "config path {} cannot use reserved lease extension '.{lower}'",
+                    config_path.display()
+                ),
+            ));
+        }
+    }
+    reject_symlink_dir(parent, "lease directory")?;
+
+    let paths = LeasePaths {
+        pid: config_path.with_extension("pid"),
+        running: config_path.with_extension("running"),
+        listen: config_path.with_extension("listen"),
+        version: config_path.with_extension("version"),
+        lock: config_path.with_extension("lock"),
+        log: config_path.with_extension("log"),
+    };
+
+    let mut protected = vec![
+        config_path.to_path_buf(),
+        parent.join("magpie.json"),
+        parent.join("usage.jsonl"),
+        parent.join("usage-state.json"),
+        parent.join("usage-reset.epoch"),
+        parent.join("usage.lock"),
+    ];
+    if let Some(reg_path) = crate::registry::registry_path() {
+        protected.push(reg_path);
+    }
+    let config_canon = fs::canonicalize(config_path).ok();
+
+    for (label, candidate) in [
+        ("pid lease", &paths.pid),
+        ("running lock", &paths.running),
+        ("listen lease", &paths.listen),
+        ("version lease", &paths.version),
+        ("background lock", &paths.lock),
+        ("background log", &paths.log),
+    ] {
+        reject_relative_or_traversal(candidate, label)?;
+        if protected.iter().any(|p| paths_equal(candidate, p)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} path {} collides with protected config/data path",
+                    candidate.display()
+                ),
+            ));
+        }
+        reject_symlink_or_non_file(candidate, label)?;
+        if let (Some(cfg_c), Ok(cand_c)) = (&config_canon, fs::canonicalize(candidate))
+            && paths_equal(&cand_c, cfg_c)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} path {} resolves to config file {}",
+                    candidate.display(),
+                    config_path.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(paths)
+}
+
+fn resolve_lease_paths() -> io::Result<LeasePaths> {
+    let config_path = setup::config_path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing config path"))?;
+    derive_lease_paths_from_config(&config_path)
+}
+
+fn resolve_active_lease_from(
+    raw_env: Option<&OsStr>,
+    config_path: Option<&Path>,
+) -> io::Result<Option<LeasePaths>> {
+    let Some(raw) = raw_env else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{LEASE} must not be empty"),
+        ));
+    }
+    let raw_path = Path::new(raw);
+    reject_relative_or_traversal(raw_path, LEASE)?;
+    reject_symlink_or_non_file(raw_path, LEASE)?;
+    if let Some(parent) = raw_path.parent() {
+        reject_symlink_dir(parent, LEASE)?;
+    }
+
+    let config_path = config_path.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{LEASE} requires an active config path"),
+        )
+    })?;
+    let expected = derive_lease_paths_from_config(config_path)?;
+    if !paths_equal(raw_path, &expected.pid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid {LEASE}: path {} does not match derived PID lease {}",
+                raw_path.display(),
+                expected.pid.display()
+            ),
+        ));
+    }
+    Ok(Some(expected))
+}
+
+fn resolve_active_lease() -> io::Result<Option<LeasePaths>> {
+    let raw = env::var_os(LEASE);
+    let cfg = raw.as_ref().and_then(|_| setup::config_path());
+    resolve_active_lease_from(raw.as_deref(), cfg.as_deref())
+}
+
+/// Validates `MAGPIE_RUST_BACKGROUND_LEASE` before `serve` performs any side effects
+/// (creating locks, binding sockets, opening ledgers, or writing lease files).
+pub fn validate_lease_env() -> io::Result<()> {
+    let _ = resolve_active_lease()?;
+    Ok(())
+}
 
 fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
+    reject_relative_or_traversal(path, "lock file")?;
+    if let Some(parent) = path.parent() {
+        reject_symlink_dir(parent, "lock directory")?;
+    }
+    reject_symlink_or_non_file(path, "lock file")?;
     fs::File::options()
         .create(true)
         .truncate(false)
@@ -64,7 +302,10 @@ fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
 /// without stalling on `sync_all()` — OS `.running` flock already validates liveness
 /// across crashes. Retries transient Windows sharing errors on replace.
 fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    reject_relative_or_traversal(path, "lease file")?;
     let dir = path.parent().unwrap_or(Path::new("."));
+    reject_symlink_dir(dir, "lease directory")?;
+    reject_symlink_or_non_file(path, "lease file")?;
     fs::create_dir_all(dir)?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(dir).map_err(|e| crate::paths::strip_temp_path(&e))?;
@@ -109,24 +350,26 @@ fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 pub fn running_lock() -> io::Result<Option<fs::File>> {
-    let Some(path) = env::var_os(LEASE) else {
+    let Some(lease) = resolve_active_lease()? else {
         return Ok(None);
     };
-    let file = open_lock(&PathBuf::from(path).with_extension("running"))?;
+    if let Some(dir) = lease.running.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = open_lock(&lease.running)?;
     fs2::FileExt::try_lock_exclusive(&file)?;
     Ok(Some(file))
 }
 
 /// Writes the managed daemon's own PID lease file after `running_lock()` and
 /// `TcpListener::bind()` succeed, before starting `axum::serve` and
-/// `background::shutdown()`. Eliminates the parent-write vs `lease_watcher`
-/// startup race where a slow parent `sync_all()` caused the child to exit cleanly.
+/// `background::shutdown()`. Target path is strictly derived from the active
+/// config path via `resolve_active_lease()`.
 pub fn claim_lease() -> io::Result<()> {
-    let Some(path) = env::var_os(LEASE) else {
+    let Some(lease) = resolve_active_lease()? else {
         return Ok(());
     };
-    let path = PathBuf::from(path);
-    write_lease_file(&path, std::process::id().to_string().as_bytes())
+    write_lease_file(&lease.pid, std::process::id().to_string().as_bytes())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +383,14 @@ fn check_lease_state(read_result: io::Result<String>, expected_pid: &str) -> Lea
     match read_result {
         Ok(content) if content.trim() == expected_pid => LeaseCheck::Active,
         Ok(_) => LeaseCheck::Released,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => LeaseCheck::Released,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            LeaseCheck::Released
+        }
         Err(_) => LeaseCheck::TransientError,
     }
 }
@@ -247,6 +497,9 @@ fn resolve_running_daemon_version(
 
 fn is_running_lock_held(pid_path: &std::path::Path) -> bool {
     let running_path = pid_path.with_extension("running");
+    if reject_symlink_or_non_file(&running_path, "running lock").is_err() {
+        return false;
+    }
     let Ok(file) = fs::File::options().write(true).open(&running_path) else {
         return false;
     };
@@ -255,16 +508,32 @@ fn is_running_lock_held(pid_path: &std::path::Path) -> bool {
 
 /// Returns the listen address of the currently running managed gateway for this
 /// config home, if its `.pid` lease exists and its `.running` lock is held.
+fn env_bool_flag(key: &str) -> bool {
+    env::var(key)
+        .ok()
+        .and_then(|v| crate::parse_bool_flag(&v).ok())
+        .unwrap_or(false)
+}
+
+fn effective_share_flags(
+    reg: Option<&crate::registry::Registry>,
+    addr: SocketAddr,
+) -> (bool, bool) {
+    let share_enabled = env_bool_flag("MAGPIE_RUST_SHARE")
+        || reg.is_some_and(|r| r.share.enabled)
+        || !addr.ip().is_loopback();
+    let require_local = share_enabled
+        && (env_bool_flag("MAGPIE_RUST_REQUIRE_KEY_LOCAL")
+            || reg.is_some_and(|r| r.share.require_key_local));
+    (share_enabled, require_local)
+}
+
 pub fn active_managed_listen() -> Option<SocketAddr> {
-    let pid_path = setup::config_path()?.with_extension("pid");
-    if !pid_path.exists() || !is_running_lock_held(&pid_path) {
+    let lease = resolve_lease_paths().ok()?;
+    if !lease.pid.exists() || !is_running_lock_held(&lease.pid) {
         return None;
     }
-    fs::read_to_string(listen_path(&pid_path))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    fs::read_to_string(&lease.listen).ok()?.trim().parse().ok()
 }
 
 /// Returns PID and version metadata for the gateway managed by this home if it
@@ -274,7 +543,11 @@ pub async fn managed_gateway_info(
     addr: SocketAddr,
     share_enabled: bool,
 ) -> Option<ManagedGatewayInfo> {
-    let pid_path = setup::config_path()?.with_extension("pid");
+    let lease = resolve_lease_paths().ok()?;
+    let pid_path = lease.pid;
+    if !is_running_lock_held(&pid_path) {
+        return None;
+    }
     let managed_pid: u32 = fs::read_to_string(&pid_path).ok()?.trim().parse().ok()?;
     let probe_addr = if addr.ip().is_unspecified() {
         SocketAddr::from(([127, 0, 0, 1], addr.port()))
@@ -358,16 +631,22 @@ async fn termination_signal() {
 }
 
 pub async fn shutdown() {
-    let Some(path) = env::var_os(LEASE) else {
-        termination_signal().await;
-        return;
+    let lease = match resolve_active_lease() {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            termination_signal().await;
+            return;
+        }
+        Err(_) => return,
     };
     let pid = std::process::id().to_string();
     let lease_watcher = async {
         let mut transient_errors = 0u8;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            match check_lease_state(fs::read_to_string(&path), &pid) {
+            let read_res = reject_symlink_or_non_file(&lease.pid, "pid lease")
+                .and_then(|()| fs::read_to_string(&lease.pid));
+            match check_lease_state(read_res, &pid) {
                 LeaseCheck::Active => transient_errors = 0,
                 LeaseCheck::Released => return,
                 LeaseCheck::TransientError => {
@@ -419,12 +698,12 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
     } else {
         None
     };
-    let share_enabled = reg_for_share.as_ref().is_some_and(|r| r.share.enabled);
-    let path = setup::config_path()
-        .ok_or("missing config path")?
-        .with_extension("pid");
+    let share_enabled = env_bool_flag("MAGPIE_RUST_SHARE")
+        || reg_for_share.as_ref().is_some_and(|r| r.share.enabled);
+    let lease = resolve_lease_paths()?;
+    let path = lease.pid.clone();
     fs::create_dir_all(path.parent().unwrap())?;
-    let lock = open_lock(&path.with_extension("lock"))?;
+    let lock = open_lock(&lease.lock)?;
     fs2::FileExt::try_lock_exclusive(&lock)?;
     let pid = fs::read_to_string(&path)
         .ok()
@@ -471,6 +750,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             .unwrap_or_else(|| "127.0.0.1:8787".into())
             .parse()?
     };
+    let (effective_share, require_local) = effective_share_flags(reg_for_share.as_ref(), addr);
     let probe_addr = if addr.ip().is_unspecified() {
         SocketAddr::from(([127, 0, 0, 1], addr.port()))
     } else {
@@ -507,7 +787,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
     match cmd {
         Command::Status { json, .. } => {
             let managed_fallback = if status.is_none() {
-                rt.block_on(managed_gateway_info(addr, share_enabled))
+                rt.block_on(managed_gateway_info(addr, effective_share))
             } else {
                 None
             };
@@ -889,18 +1169,47 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                         .into(),
                 );
             }
+            let managed_pid = fs::read_to_string(&path)
+                .ok()
+                .and_then(|p| p.trim().parse::<u32>().ok());
+            let own_lock_held = is_running_lock_held(&path);
             if let Some(data) = status {
-                println!("Already running http://{addr} PID {}", data["pid"]);
-                let daemon_ver = resolve_running_daemon_version(&path, Some(&data));
-                if is_version_mismatch(daemon_ver.as_deref(), CLI_VERSION) {
-                    println!(
-                        "⚠ {}",
-                        format_version_mismatch_warning(daemon_ver.as_deref(), CLI_VERSION)
-                    );
+                let live_pid = data["pid"].as_u64();
+                let is_own_managed =
+                    own_lock_held && managed_pid.is_some_and(|mp| live_pid == Some(u64::from(mp)));
+                if is_own_managed {
+                    println!("Already running http://{addr} PID {}", data["pid"]);
+                    let daemon_ver = resolve_running_daemon_version(&path, Some(&data));
+                    if is_version_mismatch(daemon_ver.as_deref(), CLI_VERSION) {
+                        println!(
+                            "⚠ {}",
+                            format_version_mismatch_warning(daemon_ver.as_deref(), CLI_VERSION)
+                        );
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                let alt_port = if addr.port() < u16::MAX {
+                    addr.port() + 1
+                } else {
+                    8788
+                };
+                let is_magpie_instance = data
+                    .get("usage_ledger")
+                    .and_then(|u| u.get("state_path"))
+                    .is_some();
+                let msg = if is_magpie_instance {
+                    format!(
+                        "{addr} is already in use by another Magpie-Rust gateway (PID {}, not managed by this home's lease). Stop it in its own home/terminal, or start this home on another port with `magpie-rust up --listen 127.0.0.1:{alt_port}`.",
+                        data["pid"]
+                    )
+                } else {
+                    format!(
+                        "{addr} is already in use by an external service (not a Magpie-Rust instance managed by this home). Free the port or start on another port with `magpie-rust up --listen 127.0.0.1:{alt_port}`."
+                    )
+                };
+                return Err(msg.into());
             }
-            if let Some(info) = rt.block_on(managed_gateway_info(addr, share_enabled)) {
+            if let Some(info) = rt.block_on(managed_gateway_info(addr, effective_share)) {
                 println!("Already running http://{addr} PID {}", info.pid);
                 if info.version_mismatch {
                     println!(
@@ -914,7 +1223,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 return Ok(());
             }
             if path.exists() {
-                if is_running_lock_held(&path) {
+                if own_lock_held {
                     let detail = managed_listen.map_or_else(
                         || {
                             "existing gateway lease found. Run `magpie-rust down` before restarting with `magpie-rust up`.".to_owned()
@@ -930,21 +1239,22 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 // Previous gateway died abruptly (e.g. SIGKILL / crash) and released its OS
                 // `.running` lock, leaving a stale `.pid` lease behind. Clean it up so `up` recovers.
                 let _ = fs::remove_file(&path);
-                let _ = fs::remove_file(listen_path(&path));
-                let _ = fs::remove_file(version_path(&path));
-                let _ = fs::remove_file(path.with_extension("running"));
+                let _ = fs::remove_file(&lease.listen);
+                let _ = fs::remove_file(&lease.version);
+                let _ = fs::remove_file(&lease.running);
             }
-            let log_path = path.with_extension("log");
+            let log_path = lease.log.clone();
+            reject_symlink_or_non_file(&log_path, "background log")?;
             let log = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)?;
             let log_start = log.metadata().map(|m| m.len()).unwrap_or(0);
-            if let Err(e) = write_lease_file(&listen_path(&path), addr.to_string().as_bytes()) {
+            if let Err(e) = write_lease_file(&lease.listen, addr.to_string().as_bytes()) {
                 return Err(e.into());
             }
-            if let Err(e) = write_lease_file(&version_path(&path), CLI_VERSION.as_bytes()) {
-                let _ = fs::remove_file(listen_path(&path));
+            if let Err(e) = write_lease_file(&lease.version, CLI_VERSION.as_bytes()) {
+                let _ = fs::remove_file(&lease.listen);
                 return Err(e.into());
             }
             let mut child = Process::new(env::current_exe()?);
@@ -972,8 +1282,8 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             {
                 Ok(child) => child,
                 Err(e) => {
-                    let _ = fs::remove_file(listen_path(&path));
-                    let _ = fs::remove_file(version_path(&path));
+                    let _ = fs::remove_file(&lease.listen);
+                    let _ = fs::remove_file(&lease.version);
                     return Err(e.into());
                 }
             };
@@ -985,9 +1295,6 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 .connect_timeout(Duration::from_millis(200))
                 .timeout(Duration::from_millis(500))
                 .build()?;
-            let require_local = reg_for_share
-                .as_ref()
-                .is_some_and(|r| r.share.require_key_local);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut child_exit: Option<ExitStatus> = None;
             let mut saw_healthz_200 = false;
@@ -1005,9 +1312,10 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                     .is_ok_and(|r| r.status() == 200);
                 if health_ok {
                     saw_healthz_200 = true;
-                    let lease_ready = fs::read_to_string(&path)
-                        .ok()
-                        .is_some_and(|s| s.trim() == pid_str);
+                    let lease_ready = is_running_lock_held(&path)
+                        && fs::read_to_string(&path)
+                            .ok()
+                            .is_some_and(|s| s.trim() == pid_str);
                     if lease_ready && (require_local || inspect().is_some_and(|s| s["pid"] == id)) {
                         println!("Running http://{addr} PID {id}");
                         return Ok(());
@@ -1016,8 +1324,8 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 std::thread::sleep(Duration::from_millis(30));
             }
             let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(listen_path(&path));
-            let _ = fs::remove_file(version_path(&path));
+            let _ = fs::remove_file(&lease.listen);
+            let _ = fs::remove_file(&lease.version);
             if child_exit.is_none() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1039,10 +1347,80 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::{
-        LeaseCheck, check_lease_state, extract_startup_error, format_startup_failure_detail,
-        format_version_mismatch_warning, is_version_mismatch,
+        LeaseCheck, check_lease_state, derive_lease_paths_from_config, extract_startup_error,
+        format_startup_failure_detail, format_version_mismatch_warning, is_version_mismatch,
+        resolve_active_lease_from,
     };
-    use std::{io, net::SocketAddr, path::Path};
+    use std::{ffi::OsStr, fs, io, net::SocketAddr, path::Path};
+
+    #[test]
+    fn derive_lease_paths_rejects_relative_traversal_reserved_extensions_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("magpie-rust.env");
+        let ok = derive_lease_paths_from_config(&cfg).unwrap();
+        assert_eq!(ok.pid, dir.path().join("magpie-rust.pid"));
+        assert_eq!(ok.running, dir.path().join("magpie-rust.running"));
+        assert_eq!(ok.listen, dir.path().join("magpie-rust.listen"));
+        assert_eq!(ok.version, dir.path().join("magpie-rust.version"));
+
+        // Relative and traversal paths must be rejected.
+        assert!(derive_lease_paths_from_config(Path::new("magpie-rust.env")).is_err());
+        assert!(
+            derive_lease_paths_from_config(&dir.path().join("..").join("magpie-rust.env")).is_err()
+        );
+
+        // Custom config files whose extension collides with any lease file must be rejected.
+        for ext in ["pid", "PID", "running", "listen", "version", "lock", "log"] {
+            let colliding = dir.path().join(format!("custom.{ext}"));
+            assert!(
+                derive_lease_paths_from_config(&colliding).is_err(),
+                "expected collision error for .{ext}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(&cfg, "MAGPIE_RUST_MAX_ATTEMPTS=3\n").unwrap();
+            let pid_link = dir.path().join("magpie-rust.pid");
+            symlink(&cfg, &pid_link).unwrap();
+            assert!(derive_lease_paths_from_config(&cfg).is_err());
+            fs::remove_file(&pid_link).unwrap();
+
+            let link_dir = dir.path().join("link-dir");
+            let real_dir = dir.path().join("real-dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            symlink(&real_dir, &link_dir).unwrap();
+            assert!(derive_lease_paths_from_config(&link_dir.join("magpie-rust.env")).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_active_lease_rejects_mismatched_config_overwrite_and_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("magpie-rust.env");
+        let expected_pid = dir.path().join("magpie-rust.pid");
+
+        // Unset lease env -> standalone serve (Ok(None)).
+        assert_eq!(resolve_active_lease_from(None, Some(&cfg)).unwrap(), None);
+
+        // Pointing lease env at magpie-rust.env must be rejected before any write.
+        assert!(resolve_active_lease_from(Some(cfg.as_os_str()), Some(&cfg)).is_err());
+
+        // Empty, relative, and traversal lease paths must be rejected.
+        assert!(resolve_active_lease_from(Some(OsStr::new("")), Some(&cfg)).is_err());
+        assert!(
+            resolve_active_lease_from(Some(OsStr::new("magpie-rust.pid")), Some(&cfg)).is_err()
+        );
+        let traversal = dir.path().join("..").join("magpie-rust.pid");
+        assert!(resolve_active_lease_from(Some(traversal.as_os_str()), Some(&cfg)).is_err());
+
+        // Exact matching derived PID lease succeeds and returns derived LeasePaths.
+        let lease = resolve_active_lease_from(Some(expected_pid.as_os_str()), Some(&cfg))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.pid, expected_pid);
+    }
 
     #[test]
     fn extract_startup_error_surfaces_clap_error_instead_of_help_hint() {

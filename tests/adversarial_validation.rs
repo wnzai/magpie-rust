@@ -597,6 +597,14 @@ async fn scenario1_oauth_thundering_herd_20_concurrent_rotating_refresh() {
         flushed_status["usage_ledger"]["totals"]["requests"], 60,
         "all 60 herd requests must be recorded before flushing: {flushed_status}"
     );
+    assert_eq!(
+        flushed_status["usage_ledger"]["flush"]["status"], "persisted",
+        "flush barrier must confirm durable persistence: {flushed_status}"
+    );
+    assert_eq!(
+        flushed_status["usage_ledger"]["flush"]["persisted"], true,
+        "flush barrier must confirm persisted=true: {flushed_status}"
+    );
 
     // Verify magpie.json integrity, rotated tokens, 0600 mode, flushed usage-state.json, and zero leftover temp files.
     let cfg_dir = home.join(".config").join("magpie-rust");

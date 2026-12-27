@@ -727,7 +727,60 @@ struct QueuedRecord {
     line: String,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushStatus {
+    /// All queued events and `usage-state.json` were durably persisted on disk.
+    Persisted,
+    /// A flush attempt ran, but disk writes failed or pending/dirty state remains
+    /// queued in memory for retry (for example, a read-only config directory).
+    PendingRetry,
+    /// Disk persistence is unavailable (intentional in-memory ledger or degraded worker).
+    Unavailable,
+}
+
+impl FlushStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Persisted => "persisted",
+            Self::PendingRetry => "pending_retry",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlushOutcome {
+    pub status: FlushStatus,
+    pub pending_events: usize,
+    pub state_dirty: bool,
+    pub degraded: bool,
+}
+
+impl FlushOutcome {
+    pub fn unavailable(degraded: bool) -> Self {
+        Self {
+            status: FlushStatus::Unavailable,
+            pending_events: 0,
+            state_dirty: false,
+            degraded,
+        }
+    }
+
+    pub fn is_persisted(self) -> bool {
+        self.status == FlushStatus::Persisted
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "status": self.status.as_str(),
+            "persisted": self.is_persisted(),
+            "pending_events": self.pending_events,
+            "state_dirty": self.state_dirty,
+            "degraded": self.degraded,
+        })
+    }
+}
+
 struct FlusherQueueState {
     /// Single strict-FIFO queue of unflushed records.
     pending: VecDeque<QueuedRecord>,
@@ -736,10 +789,32 @@ struct FlusherQueueState {
     dropped_since_reset: bool,
     flush_gen: u64,
     completed_flush_gen: u64,
+    last_flush_outcome: FlushOutcome,
     force_state_flush: bool,
     poke: bool,
     shutdown: bool,
     exited: bool,
+}
+
+impl Default for FlusherQueueState {
+    fn default() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            dropped_since_reset: false,
+            flush_gen: 0,
+            completed_flush_gen: 0,
+            last_flush_outcome: FlushOutcome {
+                status: FlushStatus::Persisted,
+                pending_events: 0,
+                state_dirty: false,
+                degraded: false,
+            },
+            force_state_flush: false,
+            poke: false,
+            shutdown: false,
+            exited: false,
+        }
+    }
 }
 
 struct FlusherQueue {
@@ -766,6 +841,7 @@ struct LedgerFlusher {
     state: Arc<Mutex<LedgerState>>,
     queue: Arc<FlusherQueue>,
     has_pending_io: Arc<AtomicBool>,
+    last_flush_failed: Arc<AtomicBool>,
     /// Unflushed records held locally across write failures (drained strictly BEFORE `queue.pending`).
     retry_buf: VecDeque<QueuedRecord>,
     /// Snapshot tracking ONLY events actually committed to `usage.jsonl` (exact prefix match).
@@ -1062,6 +1138,8 @@ impl LedgerFlusher {
 
         let still_pending = self.has_queued_events() || self.state_dirty;
         self.has_pending_io.store(still_pending, Ordering::Release);
+        self.last_flush_failed
+            .store(self.last_write_failed, Ordering::Release);
         io_ok
     }
 
@@ -1107,13 +1185,34 @@ impl LedgerFlusher {
             };
 
             let drain_all = force_state || shutdown;
-            if had_new_events || !self.retry_buf.is_empty() || self.state_dirty || drain_all {
-                self.flush_cycle(&mut lock_file, force_state, drain_all, had_new_events);
-            }
+            let io_ok =
+                if had_new_events || !self.retry_buf.is_empty() || self.state_dirty || drain_all {
+                    self.flush_cycle(&mut lock_file, force_state, drain_all, had_new_events)
+                } else {
+                    true
+                };
 
             {
                 let mut q = self.queue.mu.lock().expect("flusher queue poisoned");
+                let pending_events = self.retry_buf.len() + q.pending.len();
+                let state_dirty = self.state_dirty;
+                let outcome = if io_ok && pending_events == 0 && !state_dirty {
+                    FlushOutcome {
+                        status: FlushStatus::Persisted,
+                        pending_events: 0,
+                        state_dirty: false,
+                        degraded: false,
+                    }
+                } else {
+                    FlushOutcome {
+                        status: FlushStatus::PendingRetry,
+                        pending_events,
+                        state_dirty,
+                        degraded: false,
+                    }
+                };
                 if target_flush_gen > q.completed_flush_gen {
+                    q.last_flush_outcome = outcome;
                     q.completed_flush_gen = target_flush_gen;
                     self.queue.done_cv.notify_all();
                 }
@@ -1133,12 +1232,44 @@ pub struct UsageLedger {
     epoch_path: Option<PathBuf>,
     state: Arc<Mutex<LedgerState>>,
     has_pending_io: Arc<AtomicBool>,
+    last_flush_failed: Arc<AtomicBool>,
     queue: Option<Arc<FlusherQueue>>,
     flusher_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    persistence_degraded: bool,
 }
 
 impl UsageLedger {
+    /// Opens the usage ledger and returns an actionable error if disk persistence
+    /// was configured (`Some(dir)` and usable) but the background flusher thread
+    /// could not be started. Intentional in-memory configurations (`None` or
+    /// unusable paths such as `/nonexistent`) succeed without spawning a thread.
+    pub fn try_open(config_dir: Option<PathBuf>) -> Result<Self, String> {
+        Self::try_open_with_spawner(config_dir, |task| {
+            std::thread::Builder::new()
+                .name("magpie-ledger".into())
+                .spawn(task)
+        })
+    }
+
+    /// Opens the usage ledger for non-critical/read-only callers. If disk
+    /// persistence was configured but the flusher thread fails to start, clears
+    /// persisted paths, marks `persistence_degraded = true`, and emits a
+    /// structured secret-free warning instead of silently claiming persistence.
     pub fn open(config_dir: Option<PathBuf>) -> Self {
+        Self::open_with_spawner(config_dir, |task| {
+            std::thread::Builder::new()
+                .name("magpie-ledger".into())
+                .spawn(task)
+        })
+    }
+
+    fn try_open_with_spawner<F>(
+        config_dir: Option<PathBuf>,
+        spawn_flusher: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>>,
+    {
         let (jsonl_path, state_path, epoch_path, lock_path, lock_file) = match config_dir {
             Some(dir) if dir_usable(&dir) => {
                 let lock_path = dir.join("usage.lock");
@@ -1174,6 +1305,7 @@ impl UsageLedger {
             epoch_stamp,
         }));
         let has_pending_io = Arc::new(AtomicBool::new(false));
+        let last_flush_failed = Arc::new(AtomicBool::new(false));
 
         let (queue, flusher_handle) = if let (Some(jp), Some(sp), Some(ep), Some(lp)) = (
             jsonl_path.clone(),
@@ -1190,6 +1322,7 @@ impl UsageLedger {
                 state: Arc::clone(&state),
                 queue: Arc::clone(&queue),
                 has_pending_io: Arc::clone(&has_pending_io),
+                last_flush_failed: Arc::clone(&last_flush_failed),
                 retry_buf: VecDeque::new(),
                 flushed_snapshot,
                 seen_epoch,
@@ -1201,25 +1334,71 @@ impl UsageLedger {
                 last_err_logged: None,
                 last_write_failed: false,
             };
-            match std::thread::Builder::new()
-                .name("magpie-ledger".into())
-                .spawn(move || flusher.run(lock_file))
-            {
+            match spawn_flusher(Box::new(move || flusher.run(lock_file))) {
                 Ok(handle) => (Some(queue), Some(handle)),
-                Err(_) => (None, None),
+                Err(err) => {
+                    let clean = crate::paths::strip_temp_path(&err);
+                    return Err(format!(
+                        "cannot start usage ledger persistence worker (thread spawn failed: {clean}). Check OS thread/ulimit limits and retry; refusing to start silently without durable usage accounting."
+                    ));
+                }
             }
         } else {
             (None, None)
         };
 
-        Self {
+        Ok(Self {
             jsonl_path,
             state_path,
             epoch_path,
             state,
             has_pending_io,
+            last_flush_failed,
             queue,
             flusher_handle: Mutex::new(flusher_handle),
+            persistence_degraded: false,
+        })
+    }
+
+    fn open_with_spawner<F>(config_dir: Option<PathBuf>, spawn_flusher: F) -> Self
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>>,
+    {
+        match Self::try_open_with_spawner(config_dir.clone(), spawn_flusher) {
+            Ok(ledger) => ledger,
+            Err(reason) => {
+                crate::paths::write_stderr_line(json!({
+                    "event": "usage_ledger_persistence_degraded",
+                    "reason": "flusher_thread_spawn_failed",
+                    "error": reason,
+                }));
+                let (snapshot, window_events) = match config_dir {
+                    Some(dir) if dir.is_dir() => (
+                        load_snapshot(
+                            Some(&dir.join("usage-state.json")),
+                            Some(&dir.join("usage.jsonl")),
+                        ),
+                        load_window_events(Some(&dir.join("usage.jsonl"))),
+                    ),
+                    _ => (LedgerSnapshot::default(), VecDeque::new()),
+                };
+                Self {
+                    jsonl_path: None,
+                    state_path: None,
+                    epoch_path: None,
+                    state: Arc::new(Mutex::new(LedgerState {
+                        snapshot,
+                        window_events,
+                        seen_epoch: 0,
+                        epoch_stamp: None,
+                    })),
+                    has_pending_io: Arc::new(AtomicBool::new(false)),
+                    last_flush_failed: Arc::new(AtomicBool::new(false)),
+                    queue: None,
+                    flusher_handle: Mutex::new(None),
+                    persistence_degraded: true,
+                }
+            }
         }
     }
 
@@ -1259,16 +1438,17 @@ impl UsageLedger {
         state.epoch_stamp = stamp;
     }
 
-    /// Blocks until the background group-commit flusher has drained all pending
-    /// JSONL events and persisted both `usage.jsonl` and `usage-state.json`
-    /// (or attempted one full cycle if disk is currently unwritable).
-    pub fn flush(&self) {
+    /// Requests a flush cycle on the background group-commit flusher and blocks
+    /// until that cycle completes, returning a `FlushOutcome` that explicitly
+    /// distinguishes durable persistence (`Persisted`), buffered/failed writes
+    /// awaiting retry (`PendingRetry`), and non-persistent/degraded mode (`Unavailable`).
+    pub fn flush(&self) -> FlushOutcome {
         let Some(queue) = &self.queue else {
-            return;
+            return FlushOutcome::unavailable(self.persistence_degraded);
         };
         let mut q = queue.mu.lock().expect("flusher queue poisoned");
         if q.exited {
-            return;
+            return FlushOutcome::unavailable(true);
         }
         q.flush_gen += 1;
         let target_gen = q.flush_gen;
@@ -1276,6 +1456,11 @@ impl UsageLedger {
         queue.cv.notify_one();
         while q.completed_flush_gen < target_gen && !q.exited {
             q = queue.done_cv.wait(q).expect("flusher condvar poisoned");
+        }
+        if q.completed_flush_gen < target_gen {
+            FlushOutcome::unavailable(true)
+        } else {
+            q.last_flush_outcome
         }
     }
 
@@ -1659,7 +1844,16 @@ impl UsageLedger {
     }
 
     fn build_status_json(&self, snap: &LedgerSnapshot) -> Value {
-        json!({
+        let persistence_status = if self.persistence_degraded {
+            "degraded"
+        } else if self.queue.is_none() {
+            "in_memory"
+        } else if self.last_flush_failed.load(Ordering::Acquire) {
+            "pending_retry"
+        } else {
+            "active"
+        };
+        let mut out = json!({
             "totals": bucket_with_cache_metrics(&snap.totals),
             "by_provider": buckets_with_metrics(&snap.by_provider),
             "by_group": buckets_with_metrics(&snap.by_group),
@@ -1672,7 +1866,12 @@ impl UsageLedger {
             "cache": cache_summary_json(&snap.totals),
             "jsonl_path": self.jsonl_path.as_ref().map(|p| p.display().to_string()),
             "state_path": self.state_path.as_ref().map(|p| p.display().to_string()),
-        })
+            "persistence_status": persistence_status,
+        });
+        if self.persistence_degraded {
+            out["persistence_degraded"] = json!(true);
+        }
+        out
     }
 
     pub fn windows_summary_json(&self, now_ms: u128) -> Value {
@@ -3986,9 +4185,16 @@ mod tests {
         for _ in 0..60 {
             ledger.record_completion(&ctx, 200, false, 128, Some(6), Some(3));
         }
-        ledger.flush();
+        let outcome = ledger.flush();
+        assert_eq!(outcome.status, FlushStatus::Persisted);
+        assert!(outcome.is_persisted());
+        assert_eq!(outcome.pending_events, 0);
+        assert!(!outcome.state_dirty);
+        assert!(!outcome.degraded);
 
         assert!(!ledger.has_pending_io.load(Ordering::Acquire));
+        let status = ledger.status_json();
+        assert_eq!(status["persistence_status"], "active");
         let state_disk: LedgerSnapshot =
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(state_disk.totals.requests, 60);
@@ -4001,5 +4207,109 @@ mod tests {
                 "unexpected leftover temp file after flush barrier: {name}"
             );
         }
+    }
+
+    #[test]
+    fn try_open_fails_fast_on_spawn_failure_while_intentional_in_memory_unaffected() {
+        // 1. Intentional in-memory (None) succeeds without invoking spawner.
+        let mem = UsageLedger::try_open_with_spawner(None, |_| {
+            panic!("in-memory ledger must not spawn flusher thread")
+        })
+        .unwrap();
+        let mem_flush = mem.flush();
+        assert_eq!(mem_flush.status, FlushStatus::Unavailable);
+        assert!(!mem_flush.degraded);
+        assert_eq!(mem.status_json()["persistence_status"], "in_memory");
+        assert!(mem.status_json()["jsonl_path"].is_null());
+        assert!(mem.status_json()["state_path"].is_null());
+
+        // 2. Unusable `/nonexistent` dir stays intentional in-memory without spawning.
+        let nonexist =
+            UsageLedger::try_open_with_spawner(Some(PathBuf::from("/nonexistent")), |_| {
+                panic!("nonexistent dir must not spawn flusher thread")
+            })
+            .unwrap();
+        assert_eq!(nonexist.status_json()["persistence_status"], "in_memory");
+
+        // 3. Configured persistent dir with injected spawn failure refuses silent start.
+        let dir = tempfile::tempdir().unwrap();
+        let err = UsageLedger::try_open_with_spawner(Some(dir.path().to_path_buf()), |_| {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "simulated thread spawn failure",
+            ))
+        })
+        .err()
+        .expect("try_open must fail when flusher thread cannot start");
+        assert!(
+            err.contains("thread spawn failed") && err.contains("refusing to start silently"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Non-fallible open() fallback clears persisted paths and marks degraded explicitly.
+        let degraded = UsageLedger::open_with_spawner(Some(dir.path().to_path_buf()), |_| {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "simulated thread spawn failure",
+            ))
+        });
+        let st = degraded.status_json();
+        assert_eq!(st["persistence_status"], "degraded");
+        assert_eq!(st["persistence_degraded"], true);
+        assert!(st["jsonl_path"].is_null(), "must not advertise jsonl_path");
+        assert!(st["state_path"].is_null(), "must not advertise state_path");
+        let deg_flush = degraded.flush();
+        assert_eq!(deg_flush.status, FlushStatus::Unavailable);
+        assert!(deg_flush.degraded);
+        assert!(!deg_flush.is_persisted());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_distinguishes_pending_retry_under_readonly_dir_and_recovers_to_persisted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx("prov-ro", None, "claude", None, Some("m-ro"), None);
+        let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+
+        // Establish baseline on writable disk.
+        ledger.record_completion(&ctx, 200, false, 64, Some(10), Some(5));
+        let ok1 = ledger.flush();
+        assert_eq!(ok1.status, FlushStatus::Persisted);
+        assert_eq!(ledger.status_json()["persistence_status"], "active");
+
+        let jsonl_path = dir.path().join("usage.jsonl");
+        let state_path = dir.path().join("usage-state.json");
+        fs::set_permissions(&jsonl_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Record while read-only: flush MUST report PendingRetry, NOT Persisted!
+        for _ in 0..3 {
+            ledger.record_completion(&ctx, 200, false, 64, Some(10), Some(5));
+        }
+        let ro_outcome = ledger.flush();
+        assert_eq!(ro_outcome.status, FlushStatus::PendingRetry);
+        assert!(!ro_outcome.is_persisted());
+        assert_eq!(ro_outcome.pending_events, 3);
+        assert!(ro_outcome.state_dirty);
+        assert_eq!(ledger.status_json()["persistence_status"], "pending_retry");
+
+        // Restore write permissions and verify recovery returns Persisted with all 4 records.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&jsonl_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let healed = ledger.flush();
+        assert_eq!(healed.status, FlushStatus::Persisted);
+        assert!(healed.is_persisted());
+        assert_eq!(healed.pending_events, 0);
+        assert!(!healed.state_dirty);
+        assert_eq!(ledger.status_json()["persistence_status"], "active");
+
+        let state_disk: LedgerSnapshot =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_disk.totals.requests, 4);
     }
 }

@@ -323,6 +323,29 @@ struct Config {
     require_key_local: bool,
 }
 
+fn normalize_home_path(raw: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        return raw.to_path_buf();
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn parse_bool_flag(raw: &str) -> Result<bool, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -490,14 +513,15 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         if home.is_empty() {
             return fatal(bin_name, "empty --home");
         }
-        let cfg_base = std::path::PathBuf::from(&home).join(".config");
+        let home_path = normalize_home_path(&std::path::PathBuf::from(&home));
+        let cfg_base = home_path.join(".config");
         if !matches!(cmd, Some("plugin" | "mcp")) {
             legacy::migrate_config_dir(&cfg_base);
         }
         let cfg = paths::config_path_in_config_dir(&cfg_base);
         // SAFETY: this runs before creating threads, as below.
         unsafe {
-            std::env::set_var("MAGPIE_RUST_HOME", &home);
+            std::env::set_var("MAGPIE_RUST_HOME", &home_path);
             std::env::set_var("MAGPIE_RUST_CONFIG", &cfg);
         }
     } else if !matches!(cmd, Some("plugin" | "mcp")) {
@@ -747,6 +771,8 @@ async fn serve(
     config: Config,
     config_file: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
+    // Reject invalid/mismatched/symlinked MAGPIE_RUST_BACKGROUND_LEASE before any side effects.
+    background::validate_lease_env()?;
     let guard = block_patterns::load()?;
     let registry_path = registry::registry_path();
     let registry = Arc::new(registry::RegistryStore::open(registry_path.clone())?);
@@ -757,6 +783,7 @@ async fn serve(
     }
     let oauth = Arc::new(oauth::OAuthManager::new(registry_path));
     let _managed = background::running_lock()?;
+    let usage_ledger = Arc::new(ledger::UsageLedger::try_open(ledger::ledger_dir())?);
     let alt_port = if config.listen.port() < u16::MAX {
         config.listen.port() + 1
     } else {
@@ -792,7 +819,6 @@ async fn serve(
     let local_control_token_hash = share::hash_key(&local_control_token);
     let _live_endpoint =
         ledger::LiveEndpointGuard::register(ledger::ledger_dir(), address, &local_control_token);
-    let usage_ledger = Arc::new(ledger::UsageLedger::open(ledger::ledger_dir()));
     let persist_path = config.session_store_path.clone().or_else(|| {
         config
             .persist_sessions
