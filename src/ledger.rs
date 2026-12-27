@@ -2824,7 +2824,7 @@ impl DiskReadHealth {
     }
 }
 
-fn same_usage(a: &LedgerSnapshot, b: &LedgerSnapshot) -> bool {
+fn same_usage(a: &LedgerSnapshot, b: &LedgerSnapshot, legacy_dimensions: bool) -> bool {
     // JSON conversion and summing individual prices can round the last few bits.
     // Never apply that tolerance to integer counters, timestamps or labels.
     fn matches(a: &Bucket, b: &Bucket) -> bool {
@@ -2841,25 +2841,23 @@ fn same_usage(a: &LedgerSnapshot, b: &LedgerSnapshot) -> bool {
                     ..b.clone()
                 }
     }
+    fn same_map(left: &BTreeMap<String, Bucket>, right: &BTreeMap<String, Bucket>) -> bool {
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|((k, x), (l, y))| k == l && matches(x, y))
+    }
     matches(&a.totals, &b.totals)
-        && [
-            (&a.by_provider, &b.by_provider),
-            (&a.by_group, &b.by_group),
-            (&a.by_agent, &b.by_agent),
-            (&a.by_model, &b.by_model),
-            (&a.by_client, &b.by_client),
-            (&a.by_account, &b.by_account),
-            (&a.by_target, &b.by_target),
-            (&a.by_caller, &b.by_caller),
-        ]
-        .into_iter()
-        .all(|(left, right)| {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|((k, x), (l, y))| k == l && matches(x, y))
-        })
+        && same_map(&a.by_provider, &b.by_provider)
+        && same_map(&a.by_group, &b.by_group)
+        && same_map(&a.by_agent, &b.by_agent)
+        && same_map(&a.by_target, &b.by_target)
+        && same_map(&a.by_caller, &b.by_caller)
+        && (legacy_dimensions
+            || (same_map(&a.by_model, &b.by_model)
+                && same_map(&a.by_client, &b.by_client)
+                && same_map(&a.by_account, &b.by_account)))
 }
 
 fn scan_jsonl_events(jsonl_path: &Path, mut visit: impl FnMut(UsageEvent)) -> JsonlReadStats {
@@ -2943,7 +2941,10 @@ pub fn load_recent_usage_events(jsonl_path: &Path, limit: usize) -> Vec<UsageEve
 
 enum SnapshotLoad {
     Missing,
-    Valid(Box<LedgerSnapshot>),
+    Valid {
+        saved: Box<LedgerSnapshot>,
+        legacy_dimensions: bool,
+    },
     Invalid,
 }
 
@@ -2953,7 +2954,26 @@ fn read_snapshot_file(state_path: Option<&Path>) -> SnapshotLoad {
     };
     match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<LedgerSnapshot>(&text) {
-            Ok(snap) => SnapshotLoad::Valid(Box::new(snap)),
+            Ok(snap) => {
+                // All three dimensions were added together after v0.11.0.
+                // Serde defaults missing maps to empty, so check key presence
+                // only for a possible legacy snapshot. Explicit {} is evidence
+                // and must still be compared with the log prefix.
+                let legacy_dimensions = snap.totals.requests > 0
+                    && snap.by_model.is_empty()
+                    && snap.by_client.is_empty()
+                    && snap.by_account.is_empty()
+                    && serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(&text)
+                        .is_ok_and(|keys| {
+                            ["by_model", "by_client", "by_account"]
+                                .iter()
+                                .all(|key| !keys.contains_key(*key))
+                        });
+                SnapshotLoad::Valid {
+                    saved: Box::new(snap),
+                    legacy_dimensions,
+                }
+            }
             Err(_) => SnapshotLoad::Invalid,
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => SnapshotLoad::Missing,
@@ -2982,8 +3002,8 @@ fn scan_ledger_for_quota(
     // Compare at the snapshot boundary. A legitimately appended tail can
     // increase totals, but cannot account for a changed historical breakdown.
     let matches_prefix = |prefix: &LedgerSnapshot| {
-        matches!(&snapshot, SnapshotLoad::Valid(saved)
-            if saved.totals.requests == prefix.totals.requests && same_usage(saved, prefix))
+        matches!(&snapshot, SnapshotLoad::Valid { saved, legacy_dimensions }
+            if saved.totals.requests == prefix.totals.requests && same_usage(saved, prefix, *legacy_dimensions))
     };
     let mut prefix_matches = matches_prefix(&all_replayed);
     let window_since = window.since_ms(now);
@@ -3048,7 +3068,7 @@ fn resolve_quota_snapshot_and_health(
         }
     } else {
         match &state_load {
-            SnapshotLoad::Valid(snap) => {
+            SnapshotLoad::Valid { saved: snap, .. } => {
                 if !stats.exists {
                     if snap.totals.requests > 0 {
                         DiskReadHealth::LogMissing {
@@ -3081,7 +3101,7 @@ fn resolve_quota_snapshot_and_health(
         ws
     } else {
         match state_load {
-            SnapshotLoad::Valid(snap) => {
+            SnapshotLoad::Valid { saved: snap, .. } => {
                 let replay_supersedes = !stats.unreadable
                     && stats.exists
                     && (scan.all_replayed.totals.requests > snap.totals.requests
@@ -5231,6 +5251,67 @@ mod tests {
             assert_eq!(st_recovered["disk_synced"], true);
             assert!(ro_ledger.shutdown().is_persisted());
         }
+    }
+
+    #[test]
+    fn quota_replays_legacy_dimensions_but_checks_explicit_empty_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("usage.jsonl");
+        let state = dir.path().join("usage-state.json");
+        let ledger = UsageLedger::try_open(Some(dir.path().to_path_buf())).unwrap();
+        let ctx = test_ctx("prov-a", None, "opencode", None, Some("m-a"), None);
+        ledger.record_completion(&ctx, 200, false, 32, Some(11), Some(7));
+        assert!(ledger.shutdown().is_persisted());
+        let log = fs::read_to_string(&jsonl).unwrap();
+        let current: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        let mut legacy = current.clone();
+        let fields = ["by_model", "by_client", "by_account"];
+        for key in fields {
+            assert!(
+                !legacy
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let now = now_ms();
+        let check = |saved: &serde_json::Value, valid: bool, requests: u64| {
+            let bytes = serde_json::to_vec(saved).unwrap();
+            fs::write(&state, &bytes).unwrap();
+            for win in [
+                TimeWindow::All,
+                TimeWindow::Today,
+                TimeWindow::Days7,
+                TimeWindow::Days30,
+            ] {
+                let scan = scan_ledger_for_quota(Some(&state), Some(&jsonl), win, now);
+                let (result, _, _, health) = resolve_quota_snapshot_and_health(scan);
+                if valid {
+                    assert_eq!(health, DiskReadHealth::Healthy);
+                } else {
+                    assert!(matches!(health, DiskReadHealth::SnapshotMismatch { .. }));
+                }
+                assert_eq!(result.by_model["m-a"].requests, requests);
+                assert!(!result.by_client.is_empty() && !result.by_account.is_empty());
+            }
+            assert_eq!(fs::read(&state).unwrap(), bytes);
+        };
+        check(&current, true, 1);
+        check(&legacy, true, 1);
+        let mut empty = legacy.clone();
+        for key in fields {
+            empty[key] = serde_json::json!({});
+            check(&empty, false, 1);
+        }
+        fs::write(&jsonl, log.repeat(2)).unwrap();
+        check(&legacy, true, 2);
+        legacy["by_provider"] = serde_json::json!({});
+        check(&legacy, false, 2);
     }
 
     #[test]
