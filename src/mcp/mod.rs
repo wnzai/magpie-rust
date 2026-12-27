@@ -46,6 +46,13 @@ enum Command {
         #[arg(long, requires_all = ["argv", "client"])]
         share_stateless: bool,
     },
+    /// Update an existing standard local plugin route to use this executable without changing its settings.
+    Relink {
+        name: String,
+        /// Trusted, enabled local plugin already referenced by this route.
+        #[arg(long)]
+        plugin: String,
+    },
     /// Replace one client's tool policy for this server.
     Policy {
         name: String,

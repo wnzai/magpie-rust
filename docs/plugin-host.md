@@ -4,7 +4,19 @@
 
 [Gateway middleware](#gateway-middleware) · [Offline middleware checks](#offline-middleware-checks) · [中文说明](plugin-host.zh-CN.md)
 
-The optional host exposes a single local OpenCode plugin over MCP stdio. It needs a separately installed Bun on an absolute PATH entry. Gateway middleware is off by default. The original Magpie inventory and loopback routes remain available under [plugin bridge](plugin-bridge.md).
+The optional host exposes a single local OpenCode plugin over MCP stdio. It needs a separately installed Bun executable on an absolute `PATH` entry (with a verified macOS GUI fallback described below). Gateway middleware is off by default. The original Magpie inventory and loopback routes remain available under [plugin bridge](plugin-bridge.md).
+
+### Bun executable lookup and recovery
+
+The host always searches absolute entries on `PATH` first and never modifies `PATH` globally or exposes `HOME` to plugin workers or ordinary stdio MCP backends.
+
+On macOS, GUI apps launched through LaunchServices inherit a minimal system `PATH` (such as `/usr/bin:/bin:/usr/sbin:/sbin`) that omits Bun. When `PATH` contains `/usr/bin` and `/bin` and has no `bun`, the host checks three standard locations in order:
+
+1. `~/.bun/bin/bun` under the current OS user's system account home directory (queried from the OS user database rather than `$HOME`, so probes and `mcp serve` work even though the MCP router clears `HOME` in child processes)
+2. `/opt/homebrew/bin/bun`
+3. `/usr/local/bin/bun`
+
+The host never searches the project working directory, `--home` / `MAGPIE_RUST_HOME`, `MAGPIE_RUST_CONFIG`, relative `PATH` entries, or plugin files. Every macOS fallback candidate must be a regular, non-setuid/setgid executable owned by the current user or `root`, not world-writable, with non-world-writable directories owned by the current user or `root` and any symlinks staying inside its install prefix (`~/.bun`, `/opt/homebrew`, or `/usr/local`). If no safe binary can be verified, the host refuses to launch it and reports `bun_unavailable`: install Bun in a standard location with safe ownership/permissions or put a trusted Bun directory on `PATH`, then retry.
 
 **Trust the whole package before using it.** Bun runs with your OS privileges. The host clears the inherited environment, sets a temporary home and working directory, and disables automatic package installation and dotenv loading. These measures do not sandbox code. A plugin can access your files, network and subprocesses. Its descendants can outlive it. Review the source, imports and dependencies, and give the resulting MCP server only to callers you trust.
 

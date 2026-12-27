@@ -255,10 +255,7 @@ pub(super) fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)
             "plugin_changed",
             "Check the source with plugin host inspect, review the new digest, then trust and enable it.",
         )),
-        Ok(_) if worker::bun().is_err() => Some((
-            "bun_unavailable",
-            "Install Bun and put its directory on PATH, then retry the probe.",
-        )),
+        Ok(_) => worker::bun_issue().map(|hint| ("bun_unavailable", hint)),
         _ => None,
     }
 }

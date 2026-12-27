@@ -100,9 +100,13 @@ In v0.14.1, `detail` distinguishes missing registrations, disabled plugins, chan
 
 ### 5 · 连接与调用 / Connect and call
 
+本例还把接线记录放进临时目录。接入、查询与撤销时请保留相同的 `XDG_CONFIG_HOME`。该设置只对单条命令生效。
+
+These commands keep the project registration record in the temporary directory. Use the same `XDG_CONFIG_HOME` through disconnect. Each assignment applies to just one command.
+
 ```sh
-"$MP" --home "$DEMO/state" mcp-client connect "$CLIENT" --project "$DEMO/project"
-"$MP" --home "$DEMO/state" mcp-client status "$CLIENT" --project "$DEMO/project"
+XDG_CONFIG_HOME="$DEMO/metadata" "$MP" --home "$DEMO/state" mcp-client connect "$CLIENT" --project "$DEMO/project"
+XDG_CONFIG_HOME="$DEMO/metadata" "$MP" --home "$DEMO/state" mcp-client status "$CLIENT" --project "$DEMO/project"
 printf '%s\n' "$DEMO/project"
 ```
 
@@ -127,7 +131,7 @@ Ask the client to **use Calc** and inspect the tool result. The client may prefi
 Close the test project, disconnect the client, remove the route and unregister the plugin. The temporary directory stays available for inspection. See [version switching](plugin-host.md#switch-versions-without-updating-magpie-rust--单独更新与回退) for updates and rollback.
 
 ```sh
-"$MP" --home "$DEMO/state" mcp-client disconnect "$CLIENT" --project "$DEMO/project"
+XDG_CONFIG_HOME="$DEMO/metadata" "$MP" --home "$DEMO/state" mcp-client disconnect "$CLIENT" --project "$DEMO/project"
 "$MP" --home "$DEMO/state" mcp remove math
 "$MP" --home "$DEMO/state" plugin host disable --name calc
 "$MP" --home "$DEMO/state" plugin host uninstall --name calc

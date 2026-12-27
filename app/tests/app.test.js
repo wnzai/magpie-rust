@@ -1335,12 +1335,14 @@ describe("extensions panel", () => {
     app.stop();
   });
 
-  it("renders actionable 8-language prompts only for the 4 plugin probe detail enums and ignores arbitrary hints/details", async () => {
+  it("renders actionable 8-language prompts only for known plugin probe details and ignores arbitrary hints/details", async () => {
     const cases = [
       ["plugin_disabled", "extProbeDetailPluginDisabled"],
       ["plugin_unregistered", "extProbeDetailPluginUnregistered"],
       ["plugin_changed", "extProbeDetailPluginChanged"],
       ["bun_unavailable", "extProbeDetailBunUnavailable"],
+      ["plugin_host_missing", "extHostMissing"],
+      ["plugin_host_mismatch", "extHostMismatch"],
     ];
     for (const locale of Object.keys(messages)) {
       const mock = structuredClone(runningMock);
@@ -1392,9 +1394,9 @@ describe("extensions panel", () => {
       ]);
       const { app, root } = await mount(mock, [locale]);
       root.querySelector('[data-tab="extensions"]').click();
-      await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(5));
+      await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(cases.length + 1));
       root.querySelector("[data-ext-probe-all]").click();
-      await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="ext-probe-result"]')).toHaveLength(5));
+      await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="ext-probe-result"]')).toHaveLength(cases.length + 1));
 
       for (const [idx, [detail, key]] of cases.entries()) {
         const el = root.querySelector(`[data-server="plug${idx}"] [data-testid="ext-probe-detail"]`);

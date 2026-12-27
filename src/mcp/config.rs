@@ -11,6 +11,33 @@ use std::{
 pub(super) const CLIENTS: &[&str] = &[
     "openwork", "opencode", "claude", "codex", "gemini", "cursor",
 ];
+
+fn valid_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 24
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+/// Match only the exact standard local plugin host argv (`[abs_exe, "plugin", "host", "mcp", "--name", plugin]`).
+pub(super) fn standard_plugin_route(argv: &[String]) -> Option<&str> {
+    let [exe, plugin, host, mcp, flag, name] = argv else {
+        return None;
+    };
+    if plugin == "plugin"
+        && host == "host"
+        && mcp == "mcp"
+        && flag == "--name"
+        && Path::new(exe).is_absolute()
+        && valid_plugin_name(name)
+    {
+        Some(name.as_str())
+    } else {
+        None
+    }
+}
+
 pub fn check_client(client: &str) -> Result<()> {
     if CLIENTS.contains(&client) {
         Ok(())
@@ -255,6 +282,39 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
         let servers = load(path)?;
         if matches!(command, Command::Doctor { .. }) {
             println!("MCP configuration OK, {} registered servers", servers.len());
+            let mut printed_home_note = false;
+            let home_flag = if std::env::var_os("MAGPIE_RUST_HOME").is_some() {
+                " --home DIR"
+            } else {
+                ""
+            };
+            for (name, server) in &servers {
+                let Target::Stdio { argv } = &server.target else {
+                    continue;
+                };
+                if super::stdio::local_host(argv) {
+                    continue;
+                }
+                let Some(plugin) = standard_plugin_route(argv) else {
+                    continue;
+                };
+                if !home_flag.is_empty() && !printed_home_note {
+                    println!("Replace DIR with the original --home directory.");
+                    printed_home_note = true;
+                }
+                match fs::metadata(&argv[0]) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        println!(
+                            "Warning: {name} points to a missing plugin host executable. Run: magpie-rust{home_flag} mcp relink {name} --plugin {plugin}"
+                        );
+                    }
+                    _ => {
+                        println!(
+                            "Note: {name} points to a different executable than this magpie-rust binary. Use the original binary or run: magpie-rust{home_flag} mcp relink {name} --plugin {plugin}"
+                        );
+                    }
+                }
+            }
         } else {
             for (name, s) in servers {
                 let transport = match s.target {
@@ -272,7 +332,8 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
         }
         return Ok(());
     }
-    let mut hints = None;
+    let mut add_hints = None;
+    let mut relink_hint = None;
     update(path, |servers| {
         match command {
             Command::Pin {
@@ -290,7 +351,15 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                 bearer_env,
                 share_stateless,
             } => {
-                if servers.contains_key(&name) {
+                if let Some(existing) = servers.get(&name) {
+                    if let Some(plugin) = plugin.as_deref()
+                        && let Target::Stdio { argv } = &existing.target
+                        && standard_plugin_route(argv) == Some(plugin)
+                    {
+                        return Err(
+                            "MCP server already exists; use mcp relink NAME --plugin PLUGIN to update its host executable",
+                        );
+                    }
                     return Err("MCP server already exists");
                 }
                 let mut seen = BTreeSet::new();
@@ -304,7 +373,7 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                         crate::plugin::check_mcp_plugin(&plugin)?;
                         let binary = crate::mcp_client::resolve_binary(None, false)
                             .map_err(|_| "cannot resolve the current magpie-rust executable")?;
-                        hints = Some((name.clone(), client.clone()));
+                        add_hints = Some((name.clone(), client.clone()));
                         Target::Stdio {
                             argv: vec![
                                 binary,
@@ -331,6 +400,27 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                 };
                 servers.insert(name, server);
             }
+            Command::Relink { name, plugin } => {
+                let server = servers.get_mut(&name).ok_or("unknown MCP server")?;
+                let Target::Stdio { argv } = &mut server.target else {
+                    return Err("MCP server is not a standard local plugin route");
+                };
+                let existing_plugin = standard_plugin_route(argv)
+                    .ok_or("MCP server is not a standard local plugin route")?;
+                if existing_plugin != plugin {
+                    return Err("MCP server is registered for a different local plugin");
+                }
+                crate::plugin::check_mcp_plugin(&plugin)?;
+                let binary = crate::mcp_client::resolve_binary(None, false)
+                    .map_err(|_| "cannot resolve the current magpie-rust executable")?;
+                if !Path::new(&binary).is_absolute() {
+                    return Err("cannot resolve the current magpie-rust executable");
+                }
+                argv[0] = binary;
+                // Even a same-path replacement invalidates old sessions.
+                server.generation = Some(next_generation(server.generation)?);
+                relink_hint = Some((name, server.enabled));
+            }
             Command::Remove { name } => {
                 servers.remove(&name).ok_or("unknown MCP server")?;
             }
@@ -354,7 +444,7 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
         }
         Ok(())
     })?;
-    if let Some((name, clients)) = hints {
+    if let Some((name, clients)) = add_hints {
         let home = if std::env::var_os("MAGPIE_RUST_HOME").is_some() {
             println!("Replace DIR with the original --home directory.");
             " --home DIR"
@@ -367,7 +457,34 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
             println!("  magpie-rust{home} mcp-client preview {client} --project .");
         }
     }
+    if let Some((name, enabled)) = relink_hint {
+        let home = if std::env::var_os("MAGPIE_RUST_HOME").is_some() {
+            println!("Replace DIR with the original --home directory.");
+            " --home DIR"
+        } else {
+            ""
+        };
+        if enabled {
+            println!("Relinked {name}. Next steps (use the same configuration root)");
+            println!("  magpie-rust{home} mcp doctor --probe {name} --json");
+        } else {
+            println!(
+                "Relinked {name} (kept disabled). Next steps (use the same configuration root)"
+            );
+            println!("  magpie-rust{home} mcp enable {name}");
+            println!("  magpie-rust{home} mcp doctor --probe {name} --json");
+        }
+    }
     Ok(())
+}
+
+fn next_generation(previous: Option<u64>) -> Result<u64> {
+    let next = getrandom::u64().map_err(|_| "cannot identify MCP registration")?;
+    Ok(if Some(next) == previous {
+        next.wrapping_add(1)
+    } else {
+        next
+    })
 }
 
 pub(super) fn update(path: &Path, change: impl FnOnce(&mut Servers) -> Result<()>) -> Result<()> {
@@ -391,8 +508,10 @@ pub(super) fn update(path: &Path, change: impl FnOnce(&mut Servers) -> Result<()
     change(&mut servers)?;
     for (name, server) in &mut servers {
         if previous.get(name) != Some(server) {
-            server.generation =
-                Some(getrandom::u64().map_err(|_| "cannot identify MCP registration")?);
+            let prev_gen = previous.get(name).and_then(|s| s.generation);
+            if server.generation.is_none() || server.generation == prev_gen {
+                server.generation = Some(next_generation(prev_gen)?);
+            }
         }
     }
     save(path, servers)

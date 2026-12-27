@@ -23,8 +23,10 @@ pub(crate) mod formats;
 pub(crate) mod jsonc;
 
 use std::{
-    env, fs, io,
-    io::Write,
+    env,
+    ffi::OsStr,
+    fs, io,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -37,8 +39,9 @@ use sha2::{Digest, Sha256};
 
 use self::formats::{
     ClientKind, EditOutcome, EntryState, PathResolution, Scope, ServerSpec, VerifiedOrigin,
-    existing_container_flags, has_no_user_content, inspect_entry, keep_empty_container_for,
-    plan_connect, plan_disconnect, resolve_target_path, restore_updated_entry,
+    existing_container_flags, has_no_user_content, inspect_entry, inspect_entry_for_disconnect,
+    keep_empty_container_for, opencode_dot_opencode_candidates, plan_connect, plan_disconnect,
+    resolve_target_path, restore_updated_entry,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -399,12 +402,119 @@ fn ensure_within_boundary(scope: &Scope, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a base path from environment variables (`XDG_CONFIG_HOME`, `HOME`,
+/// `APPDATA`, `USERPROFILE`, or `MAGPIE_RUST_CONFIG` parent) used to anchor
+/// Magpie-Rust's persistent user state directory.
+fn validate_state_base_path(label: &str, path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("refusing empty {label} path"));
+    }
+    if !path.is_absolute() {
+        return Err(format!(
+            "refusing unsafe {label} path `{}`: must be an absolute path",
+            path.display()
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "refusing unsafe {label} path `{}`: must not contain `..`",
+            path.display()
+        ));
+    }
+    ensure_existing_dir_or_missing(path, label)
+}
+
+fn ensure_existing_dir_or_missing(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(format!(
+                "refusing non-directory at {label} {}",
+                path.display()
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!(
+                "refusing dangling symlink at {label} {}",
+                path.display()
+            )),
+            Err(e) => Err(format!("cannot inspect {label} {}: {e}", path.display())),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {label} {}: {e}", path.display())),
+    }
+}
+
+fn ensure_non_symlink_dir_or_missing(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink at {label} {}", path.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "refusing non-directory at {label} {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {label} {}: {e}", path.display())),
+    }
+}
+
+fn ensure_safe_state_dir(scope: &Scope, state_dir: &Path) -> Result<(), String> {
+    if let Scope::IsolatedHome(_) = scope {
+        ensure_within_boundary(scope, &state_dir.join("probe.lock"))?;
+    }
+    if let Some(app_dir) = state_dir.parent() {
+        if let Some(base_dir) = app_dir.parent()
+            && app_dir.file_name() == Some(OsStr::new("magpie-rust"))
+        {
+            ensure_existing_dir_or_missing(base_dir, "Magpie-Rust user config directory")?;
+            ensure_non_symlink_dir_or_missing(app_dir, "Magpie-Rust state directory")?;
+        } else {
+            ensure_existing_dir_or_missing(app_dir, "Magpie-Rust state parent directory")?;
+        }
+    }
+    ensure_non_symlink_dir_or_missing(state_dir, "Magpie-Rust lock directory")?;
+    Ok(())
+}
+
+fn ensure_state_dir_created(scope: &Scope, state_dir: &Path) -> Result<(), String> {
+    ensure_safe_state_dir(scope, state_dir)?;
+    let existed = state_dir.symlink_metadata().is_ok();
+    fs::create_dir_all(state_dir).map_err(|e| {
+        format!(
+            "failed to create metadata directory {}: {e}",
+            state_dir.display()
+        )
+    })?;
+    ensure_safe_state_dir(scope, state_dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "failed to set permissions on metadata directory {}: {e}",
+                state_dir.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
+}
+
 /// Validates a Magpie-Rust metadata file (lock file or binding-state file):
-/// - All parent directories must obey any isolated `--home` boundary.
+/// - All parent directories must obey any isolated `--home` boundary and Magpie-Rust's own
+///   state/lock directories must never be symlinks or non-directories.
 /// - The metadata file itself MUST NEVER be a symlink or non-regular file.
 fn ensure_safe_metadata_file(scope: &Scope, meta_path: &Path) -> Result<(), String> {
     if let Scope::IsolatedHome(_) = scope {
         ensure_within_boundary(scope, meta_path)?;
+    }
+    if let Some(dir) = meta_path.parent() {
+        ensure_safe_state_dir(scope, dir)?;
     }
     match fs::symlink_metadata(meta_path) {
         Ok(meta) => {
@@ -666,21 +776,63 @@ struct FileLockGuard {
     _file: fs::File,
 }
 
+fn resolve_user_project_state_dir(
+    get: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let base = if let Some(xdg) = get("XDG_CONFIG_HOME") {
+        validate_state_base_path("XDG_CONFIG_HOME", &xdg)?;
+        xdg
+    } else if let Some(home) = get("HOME") {
+        validate_state_base_path("HOME", &home)?;
+        let cfg = home.join(".config");
+        ensure_existing_dir_or_missing(&cfg, "user config directory")?;
+        cfg
+    } else if cfg!(windows)
+        && let Some(appdata) = get("APPDATA")
+    {
+        validate_state_base_path("APPDATA", &appdata)?;
+        appdata
+    } else if let Some(profile) = get("USERPROFILE") {
+        validate_state_base_path("USERPROFILE", &profile)?;
+        let cfg = profile.join(".config");
+        ensure_existing_dir_or_missing(&cfg, "user config directory")?;
+        cfg
+    } else {
+        return Err(
+            "cannot resolve stable user state directory for project-scoped MCP bindings: set HOME or XDG_CONFIG_HOME (or APPDATA / USERPROFILE on Windows)"
+                .to_owned(),
+        );
+    };
+    Ok(base.join("magpie-rust").join("locks"))
+}
+
 fn state_dir_for(scope: &Scope) -> Result<PathBuf, String> {
-    match scope {
-        Scope::IsolatedHome(h) => {
-            let lock_dir = h.join(".config").join("magpie-rust").join("locks");
-            ensure_within_boundary(scope, &lock_dir.join("probe.lock"))?;
-            Ok(lock_dir)
-        }
-        Scope::Project(_) => Ok(env::temp_dir().join("magpie-rust-mcp-locks")),
-        Scope::RealGlobal(_) => {
+    let lock_dir = match scope {
+        Scope::IsolatedHome(h) => h.join(".config").join("magpie-rust").join("locks"),
+        // Project-scoped locks and ownership records live in the current OS user's stable
+        // state directory (independent of `--home` / `MAGPIE_RUST_CONFIG` and never in
+        // `--project` or `$TMPDIR`) so switching `--home`, rebooting, or changing `TMPDIR`
+        // preserves cross-command locking and verified project ownership.
+        Scope::Project(_) => resolve_user_project_state_dir(|key| {
+            env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })?,
+        Scope::RealGlobal(real_home) => {
             if let Some(cfg) = crate::paths::config_path() {
-                return Ok(cfg.parent().unwrap_or(Path::new(".")).join("locks"));
+                let parent = cfg.parent().unwrap_or(Path::new("."));
+                validate_state_base_path("MAGPIE_RUST_CONFIG", parent)?;
+                parent.join("locks")
+            } else {
+                validate_state_base_path("HOME", real_home)?;
+                let base = real_home.join(".config");
+                ensure_existing_dir_or_missing(&base, "user config directory")?;
+                base.join("magpie-rust").join("locks")
             }
-            Ok(env::temp_dir().join("magpie-rust-mcp-locks"))
         }
-    }
+    };
+    ensure_safe_state_dir(scope, &lock_dir)?;
+    Ok(lock_dir)
 }
 
 /// Opens a regular non-symlink lock file safely without ever following symlinks or
@@ -770,12 +922,7 @@ fn lock_target_path(scope: &Scope, target_path: &Path) -> Result<FileLockGuard, 
     let digest = sha256_hex(key.as_os_str().as_encoded_bytes());
     let lock_path = lock_dir.join(format!("mcp-client-{digest}.lock"));
     ensure_safe_metadata_file(scope, &lock_path)?;
-    fs::create_dir_all(&lock_dir).map_err(|e| {
-        format!(
-            "failed to create lock directory {}: {e}",
-            lock_dir.display()
-        )
-    })?;
+    ensure_state_dir_created(scope, &lock_dir)?;
     let file = open_safe_lock_file(scope, &lock_path)?;
     fs2::FileExt::lock_exclusive(&file)
         .map_err(|e| format!("failed to acquire file lock {}: {e}", lock_path.display()))?;
@@ -809,29 +956,251 @@ impl BindingState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingStateSource {
+    Primary,
+    LegacyTmp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadedBindingState {
+    state: BindingState,
+    source: BindingStateSource,
+}
+
+const MAX_METADATA_BYTES: u64 = 1024 * 1024;
+const LEGACY_TMP_NOTE: &str = "Project ownership record is currently stored in the legacy temporary directory; run `connect` to migrate it to the stable user state directory (read-only commands do not modify disk).";
+
+fn binding_state_digest(target_path: &Path) -> String {
+    let key = normalize_for_lock(target_path);
+    sha256_hex(key.as_os_str().as_encoded_bytes())
+}
+
 fn binding_state_path(scope: &Scope, target_path: &Path) -> Result<PathBuf, String> {
     let dir = state_dir_for(scope)?;
-    let key = normalize_for_lock(target_path);
-    let digest = sha256_hex(key.as_os_str().as_encoded_bytes());
+    let digest = binding_state_digest(target_path);
     Ok(dir.join(format!("mcp-created-{digest}.json")))
 }
 
-fn read_binding_state(scope: &Scope, target_path: &Path) -> Result<Option<BindingState>, String> {
+fn legacy_tmp_state_dir() -> PathBuf {
+    env::temp_dir().join("magpie-rust-mcp-locks")
+}
+
+fn legacy_tmp_binding_state_path(target_path: &Path) -> PathBuf {
+    let digest = binding_state_digest(target_path);
+    legacy_tmp_state_dir().join(format!("mcp-created-{digest}.json"))
+}
+
+fn read_regular_metadata_bytes(
+    path: &Path,
+    label: &str,
+    enforce_owner_and_perms: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let lstat_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect {label} {}: {e}", path.display())),
+    };
+    if lstat_meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink at {label} {}", path.display()));
+    }
+    if !lstat_meta.is_file() {
+        return Err(format!("refusing non-file at {label} {}", path.display()));
+    }
+    #[cfg(unix)]
+    if enforce_owner_and_perms {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if lstat_meta.uid() != euid {
+            return Err(format!(
+                "refusing {label} {} owned by another user",
+                path.display()
+            ));
+        }
+        if (lstat_meta.mode() & 0o002) != 0 {
+            return Err(format!(
+                "refusing world-writable {label} {}",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = enforce_owner_and_perms;
+
+    let file = fs::File::open(path)
+        .map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect {label} {}: {e}", path.display()))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "refusing non-file descriptor at {label} {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != lstat_meta.dev() || fd_meta.ino() != lstat_meta.ino() {
+            return Err(format!(
+                "{label} {} changed concurrently during read",
+                path.display()
+            ));
+        }
+        if enforce_owner_and_perms {
+            let euid = unsafe { libc::geteuid() };
+            if fd_meta.uid() != euid {
+                return Err(format!(
+                    "refusing {label} {} owned by another user",
+                    path.display()
+                ));
+            }
+            if (fd_meta.mode() & 0o002) != 0 {
+                return Err(format!(
+                    "refusing world-writable {label} {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if fd_meta.len() > MAX_METADATA_BYTES {
+        return Err(format!(
+            "refusing oversized {label} {} ({} bytes)",
+            path.display(),
+            fd_meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_METADATA_BYTES {
+        return Err(format!("refusing oversized {label} {}", path.display()));
+    }
+    Ok(Some(bytes))
+}
+
+fn read_legacy_tmp_binding_state(target_path: &Path) -> Result<Option<BindingState>, String> {
+    let legacy_dir = legacy_tmp_state_dir();
+    let dir_meta = match fs::symlink_metadata(&legacy_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect legacy Magpie-Rust metadata directory {}: {e}",
+                legacy_dir.display()
+            ));
+        }
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink at legacy Magpie-Rust metadata directory {}",
+            legacy_dir.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Err(format!(
+            "refusing non-directory at legacy Magpie-Rust metadata directory {}",
+            legacy_dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        // On multi-user systems with a shared /tmp, ignore a legacy directory owned by
+        // another user instead of trusting it or failing unrelated projects.
+        if dir_meta.uid() != euid {
+            return Ok(None);
+        }
+        if (dir_meta.mode() & 0o002) != 0 {
+            return Err(format!(
+                "refusing world-writable legacy Magpie-Rust metadata directory {}",
+                legacy_dir.display()
+            ));
+        }
+    }
+
+    let legacy_path = legacy_tmp_binding_state_path(target_path);
+    let Some(bytes) =
+        read_regular_metadata_bytes(&legacy_path, "legacy Magpie-Rust metadata file", true)?
+    else {
+        return Ok(None);
+    };
+    let state = serde_json::from_slice::<BindingState>(&bytes).map_err(|e| {
+        format!(
+            "corrupt legacy Magpie-Rust metadata file {}: {e}",
+            legacy_path.display()
+        )
+    })?;
+    Ok(Some(state))
+}
+
+fn remove_legacy_tmp_binding_state(scope: &Scope, target_path: &Path) {
+    if !matches!(scope, Scope::Project(_)) {
+        return;
+    }
+    let legacy_dir = legacy_tmp_state_dir();
+    let Ok(dir_meta) = fs::symlink_metadata(&legacy_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if dir_meta.uid() != euid || (dir_meta.mode() & 0o002) != 0 {
+            return;
+        }
+    }
+    let legacy_path = legacy_tmp_binding_state_path(target_path);
+    let Ok(file_meta) = fs::symlink_metadata(&legacy_path) else {
+        return;
+    };
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if file_meta.uid() != euid || (file_meta.mode() & 0o002) != 0 {
+            return;
+        }
+    }
+    let _ = fs::remove_file(&legacy_path);
+}
+
+fn read_binding_state_with_source(
+    scope: &Scope,
+    target_path: &Path,
+) -> Result<Option<LoadedBindingState>, String> {
     let path = binding_state_path(scope, target_path)?;
     ensure_safe_metadata_file(scope, &path)?;
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let state = serde_json::from_slice::<BindingState>(&bytes).map_err(|e| {
-                format!("corrupt Magpie-Rust metadata file {}: {e}", path.display())
-            })?;
-            Ok(Some(state))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!(
-            "failed to read Magpie-Rust metadata file {}: {e}",
-            path.display()
-        )),
+    if let Some(bytes) = read_regular_metadata_bytes(&path, "Magpie-Rust metadata file", false)? {
+        let state = serde_json::from_slice::<BindingState>(&bytes)
+            .map_err(|e| format!("corrupt Magpie-Rust metadata file {}: {e}", path.display()))?;
+        return Ok(Some(LoadedBindingState {
+            state,
+            source: BindingStateSource::Primary,
+        }));
     }
+    if matches!(scope, Scope::Project(_))
+        && let Some(state) = read_legacy_tmp_binding_state(target_path)?
+    {
+        return Ok(Some(LoadedBindingState {
+            state,
+            source: BindingStateSource::LegacyTmp,
+        }));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+fn read_binding_state(scope: &Scope, target_path: &Path) -> Result<Option<BindingState>, String> {
+    Ok(read_binding_state_with_source(scope, target_path)?.map(|loaded| loaded.state))
 }
 
 fn write_binding_state(
@@ -842,8 +1211,7 @@ fn write_binding_state(
     let path = binding_state_path(scope, target_path)?;
     ensure_safe_metadata_file(scope, &path)?;
     let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create metadata directory {}: {e}", dir.display()))?;
+    ensure_state_dir_created(scope, dir)?;
     let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| format!("{}: {}", path.display(), crate::paths::strip_temp_path(&e)))?;
@@ -961,6 +1329,80 @@ fn build_conflict_resolutions(
     ]
 }
 
+/// Guard single-client and batch `opencode --project <DIR>` operations when
+/// `<DIR>/.opencode/opencode.json(c)` already exists:
+/// - Upstream OpenWork v0.18.83 prioritizes root `opencode.json(c)` over `.opencode/opencode.json(c)`,
+///   so creating root `opencode.json(c)` shadows the existing `.opencode` workspace config.
+/// - Real OpenCode (verified on `opencode-ai@1.19.6`) loads and merges both root `opencode.json(c)`
+///   and `.opencode/opencode.json(c)` with `.opencode/` overriding root on same-name servers, making
+///   root writes ambiguous when `.opencode/opencode.json(c)` exists.
+///
+/// Only checks `.opencode/opencode.json(c)` (ignoring unrelated metadata such as `.opencode/openwork.json`)
+/// and enforces `--project` symlink boundaries before inspecting `.opencode`.
+fn detect_opencode_dot_config_conflict(
+    client: ClientKind,
+    scope: &Scope,
+    target_path: &Path,
+) -> Result<Option<String>, String> {
+    let candidates = opencode_dot_opencode_candidates(client, scope);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let Scope::Project(project_dir) = scope else {
+        return Ok(None);
+    };
+    let dot_dir = project_dir.join(".opencode");
+    match fs::symlink_metadata(&dot_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!("cannot inspect {}: {e}", dot_dir.display()));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                ensure_within_boundary(scope, &candidates[0])?;
+            } else if !meta.is_dir() {
+                return Ok(None);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    for candidate in &candidates {
+        match fs::symlink_metadata(candidate) {
+            Ok(_) => {
+                ensure_within_boundary(scope, candidate)?;
+                found.push(candidate.clone());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("cannot inspect {}: {e}", candidate.display()));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let found_list = found
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let root_exists = target_path.symlink_metadata().is_ok();
+    let reason = if root_exists {
+        format!(
+            "found existing `.opencode` config ({found_list}) alongside root {}; writing to root {} shadows `.opencode/opencode.json(c)` in OpenWork v0.18.83 and creates ambiguous multi-file precedence in OpenCode (where `.opencode/opencode.json(c)` overrides root). Use `openwork --project <DIR>`, bind `opencode --home <DIR>`, or run `disconnect opencode --project <DIR>` to safely remove an existing managed root binding.",
+            target_path.display(),
+            target_path.display(),
+        )
+    } else {
+        format!(
+            "found existing `.opencode` config ({found_list}); refusing to create root {} because upstream OpenWork v0.18.83 prioritizes root `opencode.json(c)` over `.opencode/opencode.json(c)` (shadowing your `.opencode` config) and OpenCode merges both files with `.opencode/opencode.json(c)` taking precedence over root. Use `openwork --project <DIR>`, bind `opencode --home <DIR>`, or use a separate directory.",
+            target_path.display(),
+        )
+    };
+    Ok(Some(reason))
+}
+
 /// Shared batch path-conflict detector reused by both `preview` and `connect`.
 /// Detects both identical target files (e.g. OpenWork + OpenCode sharing `opencode.jsonc`)
 /// and OpenWork candidate-priority shadowing (OpenCode creating root `opencode.json(c)`
@@ -1055,18 +1497,11 @@ fn detect_batch_path_conflicts(
                 && oc_r < ow_r
             {
                 let reason = format!(
-                    "cannot connect both 'openwork' ({}) and 'opencode' ({}) in the same project directory because upstream OpenWork prioritizes {} over {}, so creating OpenCode's v2 config would shadow OpenWork's flat workspace config. Connect either 'openwork' or 'opencode' individually, or use separate directories.",
+                    "cannot connect both 'openwork' ({}) and 'opencode' ({}) in the same project directory because upstream OpenWork prioritizes {} over {}, so creating OpenCode's v2 config would shadow OpenWork's flat workspace config (and OpenCode merges both files with `.opencode/` taking precedence over root). Connect 'openwork' individually, or bind 'opencode' under `--home <DIR>` or in a separate directory.",
                     ow_path.display(),
                     oc_path.display(),
                     oc_path.display(),
                     ow_path.display(),
-                );
-                let resolutions = build_conflict_resolutions(
-                    ClientKind::Openwork,
-                    ClientKind::Opencode,
-                    scope,
-                    cli_home,
-                    explicit_binary,
                 );
                 let ow_cmd = build_individual_connect_command(
                     ClientKind::Openwork,
@@ -1074,12 +1509,11 @@ fn detect_batch_path_conflicts(
                     cli_home,
                     explicit_binary,
                 );
-                let oc_cmd = build_individual_connect_command(
-                    ClientKind::Opencode,
-                    scope,
-                    cli_home,
-                    explicit_binary,
-                );
+                let resolutions = vec![
+                    format!("Connect 'openwork' individually: {ow_cmd}"),
+                    "Bind 'opencode' under `--home <DIR>` or in a separate project directory without `.opencode/opencode.json(c)` (single-client `connect opencode --project <DIR>` also refuses to shadow `.opencode/opencode.json(c)`).".to_owned(),
+                    "Connect non-conflicting project clients individually (`claude`, `codex`, `gemini`, `cursor`).".to_owned(),
+                ];
                 by_client.insert(
                     ClientKind::Openwork,
                     ClientPathConflict {
@@ -1093,7 +1527,7 @@ fn detect_batch_path_conflicts(
                     ClientPathConflict {
                         reason: reason.clone(),
                         conflicting_clients: vec!["openwork".to_owned()],
-                        resolution: oc_cmd,
+                        resolution: "Bind `opencode` under `--home <DIR>` or use a separate directory without `.opencode/opencode.json(c)`.".to_owned(),
                     },
                 );
                 conflicts.push(BatchPathConflict {
@@ -1177,10 +1611,35 @@ fn run_preview(
                     }));
                     continue;
                 }
-                let binding_state = read_binding_state(&scope, &path)?;
-                let verified_origin = binding_state
+                let dot_opencode_conflict =
+                    match detect_opencode_dot_config_conflict(client, &scope, &path) {
+                        Ok(conflict) => conflict,
+                        Err(err) => {
+                            if client_arg != ClientArg::All {
+                                return Err(err);
+                            }
+                            any_client_blocked = true;
+                            items.push(json!({
+                                "client": client.as_str(),
+                                "display_name": client.display_name(),
+                                "path": path.display().to_string(),
+                                "status": "boundary_error",
+                                "would_write": false,
+                                "error": err,
+                            }));
+                            continue;
+                        }
+                    };
+                let loaded_binding = read_binding_state_with_source(&scope, &path)?;
+                if loaded_binding
                     .as_ref()
-                    .and_then(BindingState::verified_origin);
+                    .is_some_and(|b| b.source == BindingStateSource::LegacyTmp)
+                {
+                    notes.push(LEGACY_TMP_NOTE.to_owned());
+                }
+                let verified_origin = loaded_binding
+                    .as_ref()
+                    .and_then(|b| b.state.verified_origin());
                 let proxy = detect_proxy_marker(&scope, &path)?;
                 let existing = read_existing_utf8(&scope, &path)?;
                 let mut entry = json!({
@@ -1201,6 +1660,11 @@ fn run_preview(
                     entry["error"] = json!(conflict.reason);
                     entry["conflicting_clients"] = json!(conflict.conflicting_clients);
                     entry["resolution"] = json!(conflict.resolution);
+                } else if let Some(reason) = dot_opencode_conflict {
+                    any_client_blocked = true;
+                    entry["status"] = json!("conflict");
+                    entry["would_write"] = json!(false);
+                    entry["error"] = json!(reason);
                 } else if let Some(p) = &proxy {
                     any_client_blocked = true;
                     notes.push(proxy_conflict_message(client, &path, p));
@@ -1287,6 +1751,9 @@ fn run_preview(
 
 enum StagedAction {
     NoOp,
+    MigrateBindingState {
+        state: BindingState,
+    },
     Write {
         tmp: tempfile::NamedTempFile,
         target: PathBuf,
@@ -1308,6 +1775,7 @@ struct StagedPlan {
     original_bytes: Option<Vec<u8>>,
     original_mode: Option<u32>,
     original_binding_state: Option<BindingState>,
+    original_binding_from_legacy: bool,
     action: StagedAction,
 }
 
@@ -1344,7 +1812,9 @@ struct CommittedOp {
     original_mode: Option<u32>,
     post_commit_mode: Option<u32>,
     original_binding_state: Option<BindingState>,
+    original_binding_from_legacy: bool,
     written_bytes: Option<Vec<u8>>,
+    migrated_legacy_state_only: bool,
 }
 
 /// Probes that a file can be removed (file is writable and parent directory allows unlink/rename)
@@ -1547,6 +2017,11 @@ fn run_connect(
     if let Some(conflict) = batch_conflicts.first() {
         return Err(conflict.reason.clone());
     }
+    for (client, path, _) in &resolved_targets {
+        if let Some(reason) = detect_opencode_dot_config_conflict(*client, &scope, path)? {
+            return Err(format!("conflict in {} config: {reason}", client.as_str()));
+        }
+    }
 
     let mut staged = Vec::new();
     let mut _locks = Vec::new();
@@ -1580,7 +2055,7 @@ fn run_connect(
             cleanup_empty_dirs(&created_dirs);
             return Err(proxy_conflict_message(client, &path, &marker));
         }
-        let original_binding_state = match read_binding_state(&scope, &path) {
+        let loaded_binding = match read_binding_state_with_source(&scope, &path) {
             Ok(st) => st,
             Err(e) => {
                 return Err(emit_stage_failure(
@@ -1593,6 +2068,10 @@ fn run_connect(
                 ));
             }
         };
+        let original_binding_from_legacy = loaded_binding
+            .as_ref()
+            .is_some_and(|b| b.source == BindingStateSource::LegacyTmp);
+        let original_binding_state = loaded_binding.map(|b| b.state);
         let verified_origin = original_binding_state
             .as_ref()
             .and_then(BindingState::verified_origin);
@@ -1676,6 +2155,12 @@ fn run_connect(
                 written_bytes,
                 next_binding_state,
             }
+        } else if original_binding_from_legacy && let Some(st) = original_binding_state.clone() {
+            notes.push(
+                "Migrated project ownership record from legacy temporary directory to the stable user state directory."
+                    .to_owned(),
+            );
+            StagedAction::MigrateBindingState { state: st }
         } else {
             StagedAction::NoOp
         };
@@ -1690,6 +2175,7 @@ fn run_connect(
             original_bytes: existing.map(|(_, b)| b),
             original_mode,
             original_binding_state,
+            original_binding_from_legacy,
             action,
         });
     }
@@ -1799,11 +2285,12 @@ fn run_disconnect(
                 original_bytes: None,
                 original_mode: None,
                 original_binding_state: None,
+                original_binding_from_legacy: false,
                 action: StagedAction::NoOp,
             });
             continue;
         }
-        let original_binding_state = match read_binding_state(&scope, &path) {
+        let loaded_binding = match read_binding_state_with_source(&scope, &path) {
             Ok(st) => st,
             Err(e) => {
                 return Err(emit_stage_failure(
@@ -1816,6 +2303,10 @@ fn run_disconnect(
                 ));
             }
         };
+        let original_binding_from_legacy = loaded_binding
+            .as_ref()
+            .is_some_and(|b| b.source == BindingStateSource::LegacyTmp);
+        let original_binding_state = loaded_binding.map(|b| b.state);
         let verified_origin = original_binding_state
             .as_ref()
             .and_then(BindingState::verified_origin);
@@ -1844,7 +2335,7 @@ fn run_disconnect(
                 };
                 let sibling_spec = ServerSpec::new(sibling, binary.clone(), home_arg.as_deref());
                 if matches!(
-                    inspect_entry(
+                    inspect_entry_for_disconnect(
                         &sibling_spec,
                         existing.as_ref().map(|(s, _)| s.as_str()),
                         verified_origin.as_ref(),
@@ -1864,6 +2355,7 @@ fn run_disconnect(
                         original_bytes: existing.map(|(_, b)| b),
                         original_mode,
                         original_binding_state,
+                        original_binding_from_legacy,
                         action: StagedAction::NoOp,
                     });
                     continue;
@@ -1941,6 +2433,7 @@ fn run_disconnect(
             original_bytes: existing.map(|(_, b)| b),
             original_mode,
             original_binding_state,
+            original_binding_from_legacy,
             action,
         });
     }
@@ -2007,11 +2500,34 @@ where
 {
     let mut committed: Vec<CommittedOp> = Vec::new();
     let mut results: Vec<Value> = Vec::new();
+    let mut legacy_cleanup_paths: Vec<PathBuf> = Vec::new();
     let mut iter = plans.into_iter();
 
     while let Some(plan) = iter.next() {
         let commit_res: Result<bool, String> = (|| match plan.action {
             StagedAction::NoOp => Ok(false),
+            StagedAction::MigrateBindingState { state } => {
+                ensure_within_boundary(ctx.scope, &plan.path)?;
+                before_commit(plan.client)?;
+                write_binding_state(ctx.scope, &plan.path, &state)?;
+                committed.push(CommittedOp {
+                    client: plan.client,
+                    path: plan.path.clone(),
+                    spec: plan.spec.clone(),
+                    is_connect: ctx.is_connect,
+                    outcome: plan.outcome,
+                    previous_spec: None,
+                    original_bytes: None,
+                    original_mode: None,
+                    post_commit_mode: None,
+                    original_binding_state: plan.original_binding_state,
+                    original_binding_from_legacy: true,
+                    written_bytes: None,
+                    migrated_legacy_state_only: true,
+                });
+                legacy_cleanup_paths.push(plan.path.clone());
+                Ok(false)
+            }
             StagedAction::Write {
                 tmp,
                 target,
@@ -2034,7 +2550,9 @@ where
                     original_mode: plan.original_mode,
                     post_commit_mode,
                     original_binding_state: plan.original_binding_state,
+                    original_binding_from_legacy: plan.original_binding_from_legacy,
                     written_bytes: Some(written_bytes),
+                    migrated_legacy_state_only: false,
                 };
                 let state_res = if ctx.is_connect {
                     if let Some(st) = &next_binding_state {
@@ -2047,6 +2565,7 @@ where
                 };
                 committed.push(op);
                 state_res?;
+                legacy_cleanup_paths.push(plan.path.clone());
                 Ok(false)
             }
             StagedAction::DeleteFile { target } => {
@@ -2065,10 +2584,13 @@ where
                     original_mode: plan.original_mode,
                     post_commit_mode: None,
                     original_binding_state: plan.original_binding_state,
+                    original_binding_from_legacy: plan.original_binding_from_legacy,
                     written_bytes: None,
+                    migrated_legacy_state_only: false,
                 };
                 committed.push(op);
                 remove_binding_state(ctx.scope, &plan.path)?;
+                legacy_cleanup_paths.push(plan.path.clone());
                 Ok(true)
             }
         })();
@@ -2132,6 +2654,10 @@ where
         }
     }
 
+    for path in legacy_cleanup_paths {
+        remove_legacy_tmp_binding_state(ctx.scope, &path);
+    }
+
     Ok(results)
 }
 
@@ -2147,6 +2673,21 @@ fn restore_binding_state(
     }
 }
 
+fn restore_original_binding_state(
+    scope: &Scope,
+    path: &Path,
+    state: &Option<BindingState>,
+    from_legacy: bool,
+) -> Result<(), String> {
+    if from_legacy {
+        // Legacy tmp record was not removed until after full batch commit, so removing
+        // the newly written primary record restores exact pre-operation state.
+        remove_binding_state(scope, path)
+    } else {
+        restore_binding_state(scope, path, state)
+    }
+}
+
 fn rollback_committed(
     committed: Vec<CommittedOp>,
     scope: &Scope,
@@ -2155,6 +2696,23 @@ fn rollback_committed(
     let mut remaining = Vec::new();
 
     for op in committed.into_iter().rev() {
+        if op.migrated_legacy_state_only {
+            match remove_binding_state(scope, &op.path) {
+                Ok(()) => rolled_back.push(RollbackRecord {
+                    client: op.client.as_str().to_owned(),
+                    path: op.path.display().to_string(),
+                    status: "rolled_back".to_owned(),
+                    detail: "removed migrated metadata file (legacy record preserved)".to_owned(),
+                }),
+                Err(e) => remaining.push(RollbackRecord {
+                    client: op.client.as_str().to_owned(),
+                    path: op.path.display().to_string(),
+                    status: "rollback_failed".to_owned(),
+                    detail: e,
+                }),
+            }
+            continue;
+        }
         if let Err(err) = ensure_within_boundary(scope, &op.path) {
             remaining.push(RollbackRecord {
                 client: op.client.as_str().to_owned(),
@@ -2183,7 +2741,12 @@ fn rollback_committed(
                             None => fs::remove_file(&op.path)
                                 .map_err(|e| format!("failed to remove newly created file: {e}"))?,
                         }
-                        restore_binding_state(scope, &op.path, &op.original_binding_state)
+                        restore_original_binding_state(
+                            scope,
+                            &op.path,
+                            &op.original_binding_state,
+                            op.original_binding_from_legacy,
+                        )
                     })();
                     match rb_res {
                         Ok(()) => rolled_back.push(RollbackRecord {
@@ -2360,7 +2923,12 @@ fn rollback_committed(
                     let rb_res: Result<(), String> = (|| {
                         crate::paths::write_atomic(&op.path, orig, true, op.original_mode)
                             .map_err(|e| format!("failed to restore deleted file: {e}"))?;
-                        restore_binding_state(scope, &op.path, &op.original_binding_state)
+                        restore_original_binding_state(
+                            scope,
+                            &op.path,
+                            &op.original_binding_state,
+                            op.original_binding_from_legacy,
+                        )
                     })();
                     match rb_res {
                         Ok(()) => rolled_back.push(RollbackRecord {
@@ -2475,7 +3043,25 @@ fn run_status(
                     }));
                     continue;
                 }
-                let binding_state = match read_binding_state(&scope, &path) {
+                let dot_opencode_conflict =
+                    match detect_opencode_dot_config_conflict(client, &scope, &path) {
+                        Ok(conflict) => conflict,
+                        Err(err) => {
+                            if client_arg != ClientArg::All {
+                                return Err(err);
+                            }
+                            items.push(json!({
+                                "client": client.as_str(),
+                                "display_name": client.display_name(),
+                                "path": path.display().to_string(),
+                                "connected": false,
+                                "status": "boundary_error",
+                                "error": err,
+                            }));
+                            continue;
+                        }
+                    };
+                let loaded_binding = match read_binding_state_with_source(&scope, &path) {
                     Ok(st) => st,
                     Err(err) => {
                         if client_arg != ClientArg::All {
@@ -2492,9 +3078,15 @@ fn run_status(
                         continue;
                     }
                 };
-                let verified_origin = binding_state
+                if loaded_binding
                     .as_ref()
-                    .and_then(BindingState::verified_origin);
+                    .is_some_and(|b| b.source == BindingStateSource::LegacyTmp)
+                {
+                    notes.push(LEGACY_TMP_NOTE.to_owned());
+                }
+                let verified_origin = loaded_binding
+                    .as_ref()
+                    .and_then(|b| b.state.verified_origin());
                 let proxy = detect_proxy_marker(&scope, &path)?;
                 let read_res = read_existing_utf8(&scope, &path);
                 let mut entry = json!({
@@ -2508,55 +3100,63 @@ fn run_status(
                     entry["proxy_marker"] = serde_json::to_value(p).expect("serializable");
                     notes.push(proxy_conflict_message(client, &path, p));
                 }
-                match read_res {
-                    Err(err) => {
-                        entry["exists"] = json!(true);
-                        entry["connected"] = json!(false);
-                        entry["status"] = json!("error");
-                        entry["error"] = json!(err);
-                    }
-                    Ok(existing) => {
-                        entry["exists"] = json!(existing.is_some());
-                        match inspect_entry(
-                            &spec,
-                            existing.as_ref().map(|(s, _)| s.as_str()),
-                            verified_origin.as_ref(),
-                        ) {
-                            Ok((EntryState::Absent, extra)) => {
-                                notes.extend(extra);
-                                entry["connected"] = json!(false);
-                                entry["status"] = json!("not_connected");
-                            }
-                            Ok((EntryState::ManagedExact, extra)) => {
-                                notes.extend(extra);
-                                entry["connected"] = json!(true);
-                                entry["status"] = json!("connected");
-                                entry["visible_servers"] =
-                                    json!(visibility.as_ref().map(|count| count(client.as_str())));
-                                entry["command"] = json!(spec.binary);
-                                entry["args"] = json!(spec.args);
-                            }
-                            Ok((
-                                EntryState::ManagedUpdateable {
-                                    existing_command, ..
-                                },
-                                extra,
-                            )) => {
-                                notes.extend(extra);
-                                entry["connected"] = json!(true);
-                                entry["status"] = json!("connected_outdated");
-                                entry["existing_command"] = json!(existing_command);
-                            }
-                            Ok((EntryState::Conflict { reason }, extra)) => {
-                                notes.extend(extra);
-                                entry["connected"] = json!(false);
-                                entry["status"] = json!("conflict");
-                                entry["error"] = json!(reason);
-                            }
-                            Err(err) => {
-                                entry["connected"] = json!(false);
-                                entry["status"] = json!("invalid_config");
-                                entry["error"] = json!(err);
+                if let Some(reason) = dot_opencode_conflict {
+                    entry["exists"] = json!(read_res.as_ref().ok().is_some_and(Option::is_some));
+                    entry["connected"] = json!(false);
+                    entry["status"] = json!("conflict");
+                    entry["error"] = json!(reason);
+                } else {
+                    match read_res {
+                        Err(err) => {
+                            entry["exists"] = json!(true);
+                            entry["connected"] = json!(false);
+                            entry["status"] = json!("error");
+                            entry["error"] = json!(err);
+                        }
+                        Ok(existing) => {
+                            entry["exists"] = json!(existing.is_some());
+                            match inspect_entry(
+                                &spec,
+                                existing.as_ref().map(|(s, _)| s.as_str()),
+                                verified_origin.as_ref(),
+                            ) {
+                                Ok((EntryState::Absent, extra)) => {
+                                    notes.extend(extra);
+                                    entry["connected"] = json!(false);
+                                    entry["status"] = json!("not_connected");
+                                }
+                                Ok((EntryState::ManagedExact, extra)) => {
+                                    notes.extend(extra);
+                                    entry["connected"] = json!(true);
+                                    entry["status"] = json!("connected");
+                                    entry["visible_servers"] = json!(
+                                        visibility.as_ref().map(|count| count(client.as_str()))
+                                    );
+                                    entry["command"] = json!(spec.binary);
+                                    entry["args"] = json!(spec.args);
+                                }
+                                Ok((
+                                    EntryState::ManagedUpdateable {
+                                        existing_command, ..
+                                    },
+                                    extra,
+                                )) => {
+                                    notes.extend(extra);
+                                    entry["connected"] = json!(true);
+                                    entry["status"] = json!("connected_outdated");
+                                    entry["existing_command"] = json!(existing_command);
+                                }
+                                Ok((EntryState::Conflict { reason }, extra)) => {
+                                    notes.extend(extra);
+                                    entry["connected"] = json!(false);
+                                    entry["status"] = json!("conflict");
+                                    entry["error"] = json!(reason);
+                                }
+                                Err(err) => {
+                                    entry["connected"] = json!(false);
+                                    entry["status"] = json!("invalid_config");
+                                    entry["error"] = json!(err);
+                                }
                             }
                         }
                     }
@@ -2579,7 +3179,7 @@ fn run_status(
     if scope_flags.json {
         println!("{report}");
     } else {
-        print!("{}", format_status_human(&report));
+        print!("{}", format_status_human(&report, home_arg.is_some()));
     }
     Ok(())
 }
@@ -2681,7 +3281,12 @@ fn format_action_human(report: &Value, is_connect: bool) -> String {
     out
 }
 
-fn format_status_human(report: &Value) -> String {
+fn format_status_human(report: &Value, explicit_home: bool) -> String {
+    let cli = if explicit_home {
+        "magpie-rust --home DIR"
+    } else {
+        "magpie-rust"
+    };
     let mut out = String::new();
     let scope = report["scope"].as_str().unwrap_or("project");
     out.push_str(&format!("Magpie-Rust MCP Client Status (scope: {scope})\n"));
@@ -2703,16 +3308,22 @@ fn format_status_human(report: &Value) -> String {
                 status
             };
             out.push_str(&format!("  {mark} {name:<10} {label:<20} {path}\n"));
+            if status == "connected_outdated" {
+                out.push_str("    The registered command or home differs. Review the new command with mcp-client preview before reconnecting.\n");
+            }
             if status == "connected" {
                 match item["visible_servers"].as_u64() {
-                    Some(0) => out.push_str("    No enabled MCP servers visible to this client. Check `mcp list` and client scope.\n"),
+                    Some(0) => out.push_str(&format!("    No enabled MCP servers visible to this client. Check `{cli} mcp list` and client scope.\n")),
                     Some(n) => out.push_str(&format!("    Visible servers: {n}. Tool availability not checked.\n")),
-                    None => out.push_str("    Server visibility unknown. Check the local registry with `mcp list`.\n"),
+                    None => out.push_str(&format!("    Server visibility unknown. Check the local registry with `{cli} mcp list`.\n")),
                 }
-                if name == "claude" && scope == "project" {
-                    out.push_str(
-                        "    Check project approval in Claude Code with `claude mcp list`.\n",
-                    );
+            }
+            if item["connected"] == true && scope == "project" {
+                match name {
+                    "claude" => out.push_str("    Check project approval in Claude Code with `claude mcp list`.\n"),
+                    "codex" => out.push_str("    Codex loads the project configuration only after you trust this project.\n"),
+                    "openwork" => out.push_str("    Reload the OpenWork engine after changing the workspace configuration.\n"),
+                    _ => {}
                 }
             }
             if let Some(err) = item["error"].as_str().or_else(|| item["reason"].as_str()) {
@@ -2721,6 +3332,15 @@ fn format_status_human(report: &Value) -> String {
             if item["proxy_managed"] == true {
                 out.push_str("    proxy-managed file (.magpie-rust.json active)\n");
             }
+        }
+        if clients
+            .iter()
+            .any(|row| row["visible_servers"].as_u64().is_some_and(|n| n > 0))
+        {
+            out.push_str(&format!("To start a reviewed server and list its tools, run `{cli} mcp doctor --probe NAME --json --strict`.\n"));
+        }
+        if explicit_home && clients.iter().any(|row| row["status"] == "connected") {
+            out.push_str("Replace DIR with the same --home directory.\n");
         }
     }
     out
@@ -2784,6 +3404,7 @@ mod tests {
             original_bytes: existing.map(|(_, b)| b),
             original_mode,
             original_binding_state,
+            original_binding_from_legacy: false,
             action: StagedAction::Write {
                 tmp,
                 target,
@@ -3126,5 +3747,155 @@ mod tests {
         let origin = parsed.verified_origin().unwrap();
         assert_eq!(origin.command, "/opt/bin/magpie-rust");
         assert_eq!(origin.args, vec!["mcp", "serve", "--client", "openwork"]);
+    }
+
+    #[test]
+    fn resolve_user_project_state_dir_respects_priority_and_rejects_unsafe_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdg = absolutize_path(&dir.path().join("xdg")).unwrap();
+        let home = absolutize_path(&dir.path().join("home")).unwrap();
+        let profile = absolutize_path(&dir.path().join("profile")).unwrap();
+        let regular_file = dir.path().join("not-a-dir");
+        fs::write(&regular_file, b"file").unwrap();
+        let regular_file = absolutize_path(&regular_file).unwrap();
+
+        // XDG_CONFIG_HOME takes precedence over HOME and USERPROFILE.
+        let got = resolve_user_project_state_dir(|k| match k {
+            "XDG_CONFIG_HOME" => Some(xdg.clone()),
+            "HOME" => Some(home.clone()),
+            "USERPROFILE" => Some(profile.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(got, xdg.join("magpie-rust").join("locks"));
+
+        // Falls back to HOME/.config/magpie-rust/locks when XDG_CONFIG_HOME is unset.
+        let got_home = resolve_user_project_state_dir(|k| match k {
+            "HOME" => Some(home.clone()),
+            "USERPROFILE" => Some(profile.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            got_home,
+            home.join(".config").join("magpie-rust").join("locks")
+        );
+
+        // Falls back to USERPROFILE/.config/magpie-rust/locks.
+        let got_profile = resolve_user_project_state_dir(|k| match k {
+            "USERPROFILE" => Some(profile.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            got_profile,
+            profile.join(".config").join("magpie-rust").join("locks")
+        );
+
+        // Missing all user base env vars errors instead of falling back to temp_dir.
+        let err_missing = resolve_user_project_state_dir(|_| None).unwrap_err();
+        assert!(
+            err_missing.contains("HOME or XDG_CONFIG_HOME"),
+            "{err_missing}"
+        );
+
+        // Rejects relative paths, `..`, and non-directory files.
+        let err_rel = resolve_user_project_state_dir(|k| match k {
+            "XDG_CONFIG_HOME" => Some(PathBuf::from("relative/xdg")),
+            "HOME" => Some(home.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err_rel.contains("must be an absolute path"), "{err_rel}");
+
+        let err_parent = resolve_user_project_state_dir(|k| match k {
+            "HOME" => Some(home.join("..").join("escape")),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err_parent.contains("must not contain `..`"), "{err_parent}");
+
+        let err_file = resolve_user_project_state_dir(|k| match k {
+            "XDG_CONFIG_HOME" => Some(regular_file.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err_file.contains("non-directory"), "{err_file}");
+    }
+
+    #[test]
+    fn mid_commit_failure_after_legacy_state_migration_rolls_back_primary_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize_path(dir.path()).unwrap();
+        let scope = Scope::IsolatedHome(root.clone());
+        let binary = "/opt/bin/magpie-rust";
+
+        let claude_path = root.join(".claude.json");
+        let cursor_path = root.join(".cursor").join("mcp.json");
+        let claude_spec = ServerSpec::new(ClientKind::Claude, binary.to_owned(), Some(&root));
+        let claude_content = plan_connect(&claude_spec, None, None)
+            .unwrap()
+            .next_content
+            .unwrap();
+        fs::write(&claude_path, &claude_content).unwrap();
+
+        let migrated_state = BindingState {
+            created: true,
+            installed_sha256: sha256_hex(claude_content.as_bytes()),
+            registered_command: Some(claude_spec.binary.clone()),
+            registered_args: Some(claude_spec.args.clone()),
+            preserve_empty_container: false,
+            preserve_empty_parent_mcp: false,
+        };
+        let plans = vec![
+            StagedPlan {
+                client: ClientKind::Claude,
+                path: claude_path.clone(),
+                spec: claude_spec,
+                outcome: EditOutcome::AlreadyConnected,
+                previous_spec: None,
+                notes: Vec::new(),
+                original_bytes: Some(claude_content.into_bytes()),
+                original_mode: read_unix_mode(&claude_path),
+                original_binding_state: Some(migrated_state.clone()),
+                original_binding_from_legacy: true,
+                action: StagedAction::MigrateBindingState {
+                    state: migrated_state,
+                },
+            },
+            build_stage_for_test(
+                ClientKind::Cursor,
+                cursor_path.clone(),
+                binary,
+                &scope,
+                Some(&root),
+            ),
+        ];
+
+        let recovery = build_recovery_commands(true, ClientArg::All, &scope, Some(&root), None);
+        let ctx = BatchCtx {
+            is_connect: true,
+            scope: &scope,
+            json_output: false,
+            recovery_commands: &recovery,
+        };
+
+        let err = commit_staged_plans(plans, &ctx, |c| {
+            if c == ClientKind::Cursor {
+                return Err("injected commit failure on cursor".to_owned());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(err.contains("Rolled back:"), "{err}");
+        assert!(err.contains("legacy record preserved"), "{err}");
+        assert!(!err.contains("Still committed"), "{err}");
+        let primary_meta = binding_state_path(&scope, &claude_path).unwrap();
+        assert!(
+            !primary_meta.exists(),
+            "migrated primary metadata must be removed on rollback"
+        );
+        assert!(!cursor_path.exists());
     }
 }

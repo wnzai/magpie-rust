@@ -32,6 +32,8 @@ const PROBE_DETAILS: &[&str] = &[
     "plugin_unregistered",
     "plugin_changed",
     "bun_unavailable",
+    "plugin_host_missing",
+    "plugin_host_mismatch",
 ];
 const PLUGIN_STATUSES: &[&str] = &["enabled", "disabled", "changed", "unavailable"];
 
@@ -889,6 +891,24 @@ mod tests {
         assert_eq!(rows[2].package.as_deref(), Some("@acme/safe-tool"));
         assert_eq!(rows[2].version.as_deref(), Some("2.0.1-rc.1"));
         assert_eq!(rows[2].entry.as_deref(), Some("server.mjs"));
+    }
+
+    #[test]
+    fn host_recovery_uses_categories_without_command_or_path() {
+        for category in ["plugin_host_missing", "plugin_host_mismatch"] {
+            let raw = json!([{
+                "name": "math", "state": "error", "why": "notfound",
+                "detail": category, "hint": "/private/example", "tools": 0,
+                "clients": {}, "list_ms": 3, "protocol": null
+            }]);
+            let rows = parse_mcp_probe(raw.to_string().as_bytes()).unwrap();
+            assert_eq!(rows[0].detail.as_deref(), Some(category));
+            assert!(
+                !serde_json::to_string(&rows)
+                    .unwrap()
+                    .contains("/private/example")
+            );
+        }
     }
 
     #[test]

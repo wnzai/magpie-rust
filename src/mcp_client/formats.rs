@@ -158,6 +158,22 @@ pub(crate) enum PathResolution {
     UnsupportedInScope { reason: String },
 }
 
+/// Returns `<project>/.opencode/opencode.jsonc` and `<project>/.opencode/opencode.json`
+/// when targeting `opencode` in `--project` scope, so callers can guard against shadowing
+/// OpenWork `.opencode` configs or creating ambiguous multi-file OpenCode precedence.
+pub(crate) fn opencode_dot_opencode_candidates(client: ClientKind, scope: &Scope) -> Vec<PathBuf> {
+    if client != ClientKind::Opencode {
+        return Vec::new();
+    }
+    let Scope::Project(project_dir) = scope else {
+        return Vec::new();
+    };
+    vec![
+        project_dir.join(".opencode").join("opencode.jsonc"),
+        project_dir.join(".opencode").join("opencode.json"),
+    ]
+}
+
 /// Resolve the target configuration file for `client` within `scope`.
 pub(crate) fn resolve_target_path(client: ClientKind, scope: &Scope) -> PathResolution {
     match scope {
@@ -476,6 +492,30 @@ pub(crate) fn restore_updated_entry(
     apply_connect(previous_spec, raw)
 }
 
+/// Inspect the `magpie-rust` entry specifically for `disconnect`, allowing safe surgical undo
+/// of a verified Magpie-Rust-managed entry even in a previously mixed flat/nested file, while
+/// continuing to refuse removal of any unmanaged entry or UTF-8 BOM OpenWork config.
+pub(crate) fn inspect_entry_for_disconnect(
+    spec: &ServerSpec,
+    raw: Option<&str>,
+    verified_origin: Option<&VerifiedOrigin>,
+) -> Result<(EntryState, Vec<String>), String> {
+    let Some(raw) = raw else {
+        return Ok((EntryState::Absent, Vec::new()));
+    };
+    if spec.client == ClientKind::Openwork && raw.starts_with('\u{feff}') {
+        return Err(openwork_bom_error());
+    }
+    if raw.trim().is_empty() {
+        return Ok((EntryState::Absent, Vec::new()));
+    }
+    match spec.client {
+        ClientKind::Opencode => inspect_opencode_for_disconnect(spec, raw, verified_origin),
+        ClientKind::Openwork => inspect_openwork_for_disconnect(spec, raw, verified_origin),
+        _ => inspect_entry(spec, Some(raw), verified_origin),
+    }
+}
+
 /// Plan a `disconnect` edit without writing to disk.
 pub(crate) fn plan_disconnect(
     spec: &ServerSpec,
@@ -500,7 +540,7 @@ pub(crate) fn plan_disconnect(
             notes: Vec::new(),
         });
     }
-    let (state, notes) = inspect_entry(spec, Some(raw), verified_origin)?;
+    let (state, notes) = inspect_entry_for_disconnect(spec, Some(raw), verified_origin)?;
     match state {
         EntryState::Absent => Ok(PlannedEdit {
             outcome: EditOutcome::AlreadyDisconnected,
@@ -513,7 +553,25 @@ pub(crate) fn plan_disconnect(
             SERVER_ENTRY_KEY,
             spec.client.as_str()
         )),
-        EntryState::ManagedExact | EntryState::ManagedUpdateable { .. } => {
+        EntryState::ManagedExact => {
+            let next = apply_disconnect(spec, raw, keep_empty_container, keep_empty_parent_mcp)?;
+            Ok(PlannedEdit {
+                outcome: EditOutcome::Removed,
+                next_content: next,
+                previous_spec: None,
+                notes,
+            })
+        }
+        EntryState::ManagedUpdateable { existing_args, .. } => {
+            let existing_home = extract_home_arg(&existing_args);
+            let requested_home = extract_home_arg(&spec.args);
+            if existing_home != requested_home {
+                return Err(home_mismatch_disconnect_error(
+                    spec.client,
+                    existing_home,
+                    requested_home,
+                ));
+            }
             let next = apply_disconnect(spec, raw, keep_empty_container, keep_empty_parent_mcp)?;
             Ok(PlannedEdit {
                 outcome: EditOutcome::Removed,
@@ -562,6 +620,46 @@ pub(crate) fn keep_empty_container_for(client: ClientKind, scope: &Scope) -> boo
         (client, scope),
         (ClientKind::Claude, Scope::Project(_)) | (ClientKind::Cursor, _)
     )
+}
+
+fn extract_home_arg(args: &[String]) -> Option<&str> {
+    match args {
+        [flag, dir, ..] if flag == "--home" && !dir.is_empty() => Some(dir.as_str()),
+        _ => None,
+    }
+}
+
+fn home_mismatch_disconnect_error(
+    client: ClientKind,
+    existing_home: Option<&str>,
+    requested_home: Option<&str>,
+) -> String {
+    match (existing_home, requested_home) {
+        (Some(orig), Some(req)) => format!(
+            "refusing to disconnect '{}' entry in {} config: it is bound to `--home {}`, not `--home {}`. Switch back to the original home by running disconnect with `--home {}` (or run `connect` with `--home {}` first to migrate this project).",
+            SERVER_ENTRY_KEY,
+            client.as_str(),
+            orig,
+            req,
+            super::shell_quote(orig),
+            super::shell_quote(req),
+        ),
+        (Some(orig), None) => format!(
+            "refusing to disconnect '{}' entry in {} config: it is bound to `--home {}`, not the default home (no `--home`). Switch back to the original home by running disconnect with `--home {}` (or run `connect` without `--home` first to migrate this project).",
+            SERVER_ENTRY_KEY,
+            client.as_str(),
+            orig,
+            super::shell_quote(orig),
+        ),
+        (None, Some(req)) => format!(
+            "refusing to disconnect '{}' entry in {} config: it is bound to the default home (no `--home`), not `--home {}`. Switch back by running disconnect without `--home` (or run `connect` with `--home {}` first to migrate this project).",
+            SERVER_ENTRY_KEY,
+            client.as_str(),
+            req,
+            super::shell_quote(req),
+        ),
+        (None, None) => unreachable!("called only when existing_home != requested_home"),
+    }
 }
 
 fn matches_managed_args(args: &[String], client: ClientKind) -> bool {
@@ -725,7 +823,10 @@ fn classify_opencode_entry(
 
 fn is_nested_servers_map(value: &Value) -> bool {
     value.as_object().is_some_and(|obj| {
-        !obj.contains_key("type") && !obj.contains_key("command") && !obj.contains_key("url")
+        !obj.contains_key("type")
+            && !obj.contains_key("command")
+            && !obj.contains_key("url")
+            && !obj.get("enabled").is_some_and(Value::is_boolean)
     })
 }
 
@@ -754,11 +855,54 @@ fn inspect_opencode_json(
             Vec::new(),
         ));
     }
+    let flat_keys: Vec<&str> = mcp
+        .keys()
+        .filter(|k| k.as_str() != "servers")
+        .map(String::as_str)
+        .collect();
+    if !flat_keys.is_empty() {
+        let listed = flat_keys
+            .iter()
+            .map(|k| format!("`mcp.{k}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let has_managed_nested = mcp
+            .get("servers")
+            .filter(|v| is_nested_servers_map(v))
+            .and_then(Value::as_object)
+            .and_then(|servers| servers.get(SERVER_ENTRY_KEY))
+            .is_some_and(|entry| {
+                matches!(
+                    classify_opencode_entry(spec, entry, verified_origin),
+                    EntryState::ManagedExact | EntryState::ManagedUpdateable { .. }
+                )
+            });
+        let reason = if has_managed_nested {
+            format!(
+                "found flat {listed} alongside nested `mcp.servers.{SERVER_ENTRY_KEY}` (mixed flat/nested layout breaks OpenWork v0.18.83); refusing to write or update in this mixed file. Run `magpie-rust mcp-client disconnect opencode` for this scope to safely remove only the managed `mcp.servers.{SERVER_ENTRY_KEY}` entry and restore the flat config."
+            )
+        } else {
+            format!(
+                "found flat {listed} (OpenWork / OpenCode flat `mcp.<name>` layout); refusing to mix OpenCode v2 nested `mcp.servers.{SERVER_ENTRY_KEY}` into the same file because upstream OpenWork v0.18.83 treats `servers` as a bogus MCP entry and mixing flat/nested layouts is ambiguous. Use `openwork --project <DIR>`, a dedicated OpenCode v2 config file, or `opencode --home <DIR>`."
+            )
+        };
+        return Ok((EntryState::Conflict { reason }, Vec::new()));
+    }
     let Some(servers_val) = mcp.get("servers") else {
         return Ok((EntryState::Absent, Vec::new()));
     };
-    if !is_nested_servers_map(servers_val) {
+    if !servers_val.is_object() {
         return Err("expected `mcp.servers` to be a JSON object map of servers".to_owned());
+    }
+    if !is_nested_servers_map(servers_val) {
+        return Ok((
+            EntryState::Conflict {
+                reason: format!(
+                    "found flat `mcp.servers` server entry (OpenWork / OpenCode flat `mcp.<name>` layout); refusing to mix OpenCode v2 nested `mcp.servers.{SERVER_ENTRY_KEY}` into the same file."
+                ),
+            },
+            Vec::new(),
+        ));
     }
     let servers = servers_val.as_object().expect("checked above");
     let Some(entry) = servers.get(SERVER_ENTRY_KEY) else {
@@ -768,6 +912,90 @@ fn inspect_opencode_json(
         classify_opencode_entry(spec, entry, verified_origin),
         Vec::new(),
     ))
+}
+
+fn inspect_opencode_for_disconnect(
+    spec: &ServerSpec,
+    raw: &str,
+    verified_origin: Option<&VerifiedOrigin>,
+) -> Result<(EntryState, Vec<String>), String> {
+    let root = jsonc::parse_value(raw)?;
+    let Some(obj) = root.as_object() else {
+        return Err("expected top-level JSON object".to_owned());
+    };
+    let Some(mcp_val) = obj.get("mcp") else {
+        return Ok((EntryState::Absent, Vec::new()));
+    };
+    let Some(mcp) = mcp_val.as_object() else {
+        return Err("expected `mcp` to be a JSON object".to_owned());
+    };
+    if let Some(servers_val) = mcp.get("servers") {
+        if !servers_val.is_object() {
+            return Err("expected `mcp.servers` to be a JSON object map of servers".to_owned());
+        }
+        if is_nested_servers_map(servers_val) {
+            let servers = servers_val.as_object().expect("checked above");
+            if let Some(entry) = servers.get(SERVER_ENTRY_KEY) {
+                return Ok((
+                    classify_opencode_entry(spec, entry, verified_origin),
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+    if let Some(flat_entry) = mcp.get(SERVER_ENTRY_KEY) {
+        return Ok((
+            EntryState::Conflict {
+                reason: format!(
+                    "found flat `mcp.{SERVER_ENTRY_KEY}` (OpenWork / legacy OpenCode v1 layout: {flat_entry}); refusing to remove flat OpenWork entry via `opencode`"
+                ),
+            },
+            Vec::new(),
+        ));
+    }
+    Ok((EntryState::Absent, Vec::new()))
+}
+
+fn inspect_openwork_for_disconnect(
+    spec: &ServerSpec,
+    raw: &str,
+    verified_origin: Option<&VerifiedOrigin>,
+) -> Result<(EntryState, Vec<String>), String> {
+    if raw.starts_with('\u{feff}') {
+        return Err(openwork_bom_error());
+    }
+    let root = jsonc::parse_value(raw)?;
+    let Some(obj) = root.as_object() else {
+        return Err("expected top-level JSON object".to_owned());
+    };
+    let Some(mcp_val) = obj.get("mcp") else {
+        return Ok((EntryState::Absent, Vec::new()));
+    };
+    let Some(mcp) = mcp_val.as_object() else {
+        return Err("expected `mcp` to be a JSON object".to_owned());
+    };
+    if let Some(entry) = mcp.get(SERVER_ENTRY_KEY) {
+        return Ok((
+            classify_opencode_entry(spec, entry, verified_origin),
+            Vec::new(),
+        ));
+    }
+    if let Some(servers_val) = mcp.get("servers")
+        && is_nested_servers_map(servers_val)
+        && servers_val
+            .as_object()
+            .is_some_and(|servers| servers.contains_key(SERVER_ENTRY_KEY))
+    {
+        return Ok((
+            EntryState::Conflict {
+                reason: format!(
+                    "found OpenCode v2 nested `mcp.servers.{SERVER_ENTRY_KEY}` in this workspace config; run `disconnect opencode` to remove the OpenCode entry"
+                ),
+            },
+            Vec::new(),
+        ));
+    }
+    Ok((EntryState::Absent, Vec::new()))
 }
 
 fn inspect_openwork_json(
@@ -1401,6 +1629,104 @@ mod tests {
     }
 
     #[test]
+    fn opencode_rejects_flat_mcp_entries_and_allows_verified_mixed_disconnect() {
+        let s = spec(ClientKind::Opencode);
+        let orig_s = origin_for(&s);
+
+        // 1. Flat local, remote, disabled, and literal `"servers"` flat entries must all be
+        //    rejected on inspect/connect while returning AlreadyDisconnected when magpie-rust is absent.
+        for flat_raw in [
+            "{\n  // flat local\n  \"mcp\": {\n    \"user-local\": {\n      \"type\": \"local\",\n      \"command\": [\"echo\", \"hello\"]\n    }\n  }\n}\n",
+            "{\n  \"mcp\": {\n    \"remote-srv\": {\n      \"type\": \"remote\",\n      \"url\": \"http://127.0.0.1:9999/mcp\"\n    }\n  }\n}\n",
+            "{\n  \"mcp\": {\n    \"disabled-srv\": {\n      \"enabled\": false\n    }\n  }\n}\n",
+            "{\n  \"mcp\": {\n    \"servers\": {\n      \"type\": \"local\",\n      \"command\": [\"echo\", \"literal-servers\"]\n    }\n  }\n}\n",
+            "{\n  \"mcp\": {\n    \"servers\": {\n      \"enabled\": false\n    }\n  }\n}\n",
+        ] {
+            let (state, _) = inspect_entry(&s, Some(flat_raw), None).unwrap();
+            assert!(
+                matches!(state, EntryState::Conflict { .. }),
+                "expected Conflict for flat layout: {flat_raw}\ngot: {state:?}"
+            );
+            assert!(
+                plan_connect(&s, Some(flat_raw), None).is_err(),
+                "connect must refuse flat layout: {flat_raw}"
+            );
+            let disc = plan_disconnect(&s, Some(flat_raw), false, false, None).unwrap();
+            assert_eq!(
+                disc.outcome,
+                EditOutcome::AlreadyDisconnected,
+                "disconnect without magpie-rust must be no-op: {flat_raw}"
+            );
+            assert!(disc.next_content.is_none());
+        }
+
+        // 2. Pre-existing mixed flat + managed nested `mcp.servers.magpie-rust`:
+        //    - inspect/connect MUST report Conflict and refuse writes/updates.
+        //    - disconnect WITH verified origin (exact OR outdated binary) MUST safely remove
+        //      only `mcp.servers.magpie-rust` and prune empty `servers`, preserving flat entries!
+        //    - disconnect WITHOUT verified origin MUST still refuse!
+        let mixed_raw = "{\n  // Existing flat OpenWork server\n  \"mcp\": {\n    \"user-local\": {\n      \"type\": \"local\",\n      \"command\": [\"echo\", \"hello\"]\n    },\n    \"servers\": {\n      \"magpie-rust\": {\n        \"type\": \"local\",\n        \"command\": [\"/opt/bin/magpie-rust\", \"mcp\", \"serve\", \"--client\", \"opencode\"]\n      }\n    }\n  }\n}\n";
+        let (state, _) = inspect_entry(&s, Some(mixed_raw), Some(&orig_s)).unwrap();
+        match state {
+            EntryState::Conflict { reason } => {
+                assert!(reason.contains("user-local"), "{reason}");
+                assert!(reason.contains("disconnect opencode"), "{reason}");
+            }
+            other => panic!("expected Conflict on mixed file, got {other:?}"),
+        }
+        assert!(plan_connect(&s, Some(mixed_raw), Some(&orig_s)).is_err());
+        let s_upgraded = ServerSpec::new(
+            ClientKind::Opencode,
+            "/opt/bin/magpie-rust-new".to_owned(),
+            None,
+        );
+        assert!(plan_connect(&s_upgraded, Some(mixed_raw), Some(&orig_s)).is_err());
+        assert!(
+            plan_disconnect(&s, Some(mixed_raw), false, true, None).is_err(),
+            "unmanaged mixed entry must never be deleted"
+        );
+
+        let disc_exact = plan_disconnect(&s, Some(mixed_raw), false, true, Some(&orig_s)).unwrap();
+        assert_eq!(disc_exact.outcome, EditOutcome::Removed);
+        let cleaned = disc_exact.next_content.unwrap();
+        let cleaned_val = jsonc::parse_value(&cleaned).unwrap();
+        assert!(
+            cleaned.contains("// Existing flat OpenWork server"),
+            "{cleaned}"
+        );
+        assert_eq!(cleaned_val["mcp"]["user-local"]["type"], "local");
+        assert!(cleaned_val["mcp"].get("servers").is_none(), "{cleaned}");
+
+        // Upgraded binary with matching verified origin can also safely undo the mixed wiring.
+        let disc_upgraded =
+            plan_disconnect(&s_upgraded, Some(mixed_raw), false, true, Some(&orig_s)).unwrap();
+        assert_eq!(disc_upgraded.outcome, EditOutcome::Removed);
+
+        // 3. Mixed file containing BOTH flat `user-local` and nested `other-v2` + managed `magpie-rust`:
+        //    disconnect removes ONLY `magpie-rust` and keeps both `user-local` and `other-v2`.
+        let mixed_with_v2 = "{\n  \"mcp\": {\n    \"user-local\": {\"type\": \"local\", \"command\": [\"echo\", \"flat\"]},\n    \"servers\": {\n      \"other-v2\": {\"type\": \"local\", \"command\": [\"echo\", \"v2\"]},\n      \"magpie-rust\": {\"type\": \"local\", \"command\": [\"/opt/bin/magpie-rust\", \"mcp\", \"serve\", \"--client\", \"opencode\"]}\n    }\n  }\n}\n";
+        let disc_keep_v2 =
+            plan_disconnect(&s, Some(mixed_with_v2), false, true, Some(&orig_s)).unwrap();
+        assert_eq!(disc_keep_v2.outcome, EditOutcome::Removed);
+        let cleaned_v2 = jsonc::parse_value(&disc_keep_v2.next_content.unwrap()).unwrap();
+        assert_eq!(cleaned_v2["mcp"]["user-local"]["type"], "local");
+        assert_eq!(cleaned_v2["mcp"]["servers"]["other-v2"]["type"], "local");
+        assert!(cleaned_v2["mcp"]["servers"].get("magpie-rust").is_none());
+
+        // 4. Clean OpenCode v2 files (`mcp: {}`, `mcp: { servers: {} }`, `mcp.servers.user-v2`) still connect cleanly.
+        for clean_raw in [
+            "{\"mcp\":{}}\n",
+            "{\"mcp\":{\"servers\":{}}}\n",
+            "{\"mcp\":{\"servers\":{\"user-v2\":{\"type\":\"local\",\"command\":[\"echo\",\"ok\"]}}}}\n",
+        ] {
+            let (st, _) = inspect_entry(&s, Some(clean_raw), None).unwrap();
+            assert_eq!(st, EntryState::Absent, "{clean_raw}");
+            let plan = plan_connect(&s, Some(clean_raw), None).unwrap();
+            assert_eq!(plan.outcome, EditOutcome::Added, "{clean_raw}");
+        }
+    }
+
+    #[test]
     fn windows_backslash_paths_roundtrip_and_update_across_all_clients() {
         let win_bin = r"C:\Users\Alice Smith\AppData\Local\Magpie Rust\magpie-rust.exe";
         let win_home_a = Path::new(r"C:\Users\Alice Smith\.magpie-home-a");
@@ -1492,5 +1818,81 @@ mod tests {
                 plan_disconnect(&spec_b, Some(&content_b), false, false, Some(&origin_b)).unwrap();
             assert_eq!(disc.outcome, EditOutcome::Removed, "{client:?}");
         }
+    }
+
+    #[test]
+    fn plan_disconnect_blocks_wrong_home_but_allows_same_home_binary_upgrade() {
+        let home_a = PathBuf::from("/tmp/home A");
+        let home_b = PathBuf::from("/tmp/home B");
+        let old_bin = "/opt/v1/magpie-rust".to_owned();
+        let new_bin = "/opt/v2/magpie-rust".to_owned();
+
+        let spec_a_old = ServerSpec::new(ClientKind::Claude, old_bin.clone(), Some(&home_a));
+        let spec_a_new = ServerSpec::new(ClientKind::Claude, new_bin.clone(), Some(&home_a));
+        let spec_b_new = ServerSpec::new(ClientKind::Claude, new_bin.clone(), Some(&home_b));
+        let spec_default_new = ServerSpec::new(ClientKind::Claude, new_bin.clone(), None);
+
+        let content_a = plan_connect(&spec_a_old, None, None)
+            .unwrap()
+            .next_content
+            .unwrap();
+        let origin_a = origin_for(&spec_a_old);
+
+        // 1. Wrong --home B must be blocked and explain how to switch back to --home A.
+        let err_b = plan_disconnect(&spec_b_new, Some(&content_a), false, false, Some(&origin_a))
+            .unwrap_err();
+        assert!(err_b.contains("bound to `--home /tmp/home A`"), "{err_b}");
+        assert!(err_b.contains("--home '/tmp/home A'"), "{err_b}");
+
+        // 2. Omitting --home on a --home A binding must be blocked and explain how to pass --home A.
+        let err_none = plan_disconnect(
+            &spec_default_new,
+            Some(&content_a),
+            false,
+            false,
+            Some(&origin_a),
+        )
+        .unwrap_err();
+        assert!(
+            err_none.contains("bound to `--home /tmp/home A`"),
+            "{err_none}"
+        );
+        assert!(err_none.contains("--home '/tmp/home A'"), "{err_none}");
+
+        // 3. Same --home A with upgraded binary path MUST still succeed.
+        let ok_same_home =
+            plan_disconnect(&spec_a_new, Some(&content_a), false, false, Some(&origin_a)).unwrap();
+        assert_eq!(ok_same_home.outcome, EditOutcome::Removed);
+
+        // 4. Default (no --home) binding must refuse --home B disconnect, and allow default binary upgrade.
+        let spec_default_old = ServerSpec::new(ClientKind::Claude, old_bin, None);
+        let content_default = plan_connect(&spec_default_old, None, None)
+            .unwrap()
+            .next_content
+            .unwrap();
+        let origin_default = origin_for(&spec_default_old);
+
+        let err_default_with_b = plan_disconnect(
+            &spec_b_new,
+            Some(&content_default),
+            false,
+            false,
+            Some(&origin_default),
+        )
+        .unwrap_err();
+        assert!(
+            err_default_with_b.contains("without `--home`"),
+            "{err_default_with_b}"
+        );
+
+        let ok_default_upgrade = plan_disconnect(
+            &spec_default_new,
+            Some(&content_default),
+            false,
+            false,
+            Some(&origin_default),
+        )
+        .unwrap();
+        assert_eq!(ok_default_upgrade.outcome, EditOutcome::Removed);
     }
 }

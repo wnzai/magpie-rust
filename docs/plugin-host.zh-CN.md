@@ -4,6 +4,18 @@
 
 [English](plugin-host.md#gateway-middleware)
 
+## Bun 可执行文件查找与恢复
+
+插件宿主始终优先查找 `PATH` 中的绝对路径目录，不会全局修改 `PATH`，也不会向插件工作进程或普通 stdio MCP 子进程披露 `HOME`。
+
+在 macOS 上，从图形界面（LaunchServices）启动的进程通常只有精简系统 `PATH`（例如 `/usr/bin:/bin:/usr/sbin:/sbin`），不包含 Bun。当 `PATH` 包含 `/usr/bin` 和 `/bin` 且未找到 `bun` 时，宿主仅按顺序回退检查三个标准安装点：
+
+1. 当前系统用户的 `~/.bun/bin/bun`（通过操作系统用户数据库获取账号主目录，不依赖环境变量 `$HOME`，因此经 `mcp serve` 清空子进程 `HOME` 后探测与实际调用均可一致生效）
+2. `/opt/homebrew/bin/bun`
+3. `/usr/local/bin/bun`
+
+宿主绝不会从项目当前目录、`--home` / `MAGPIE_RUST_HOME`、`MAGPIE_RUST_CONFIG`、相对 `PATH` 项或插件目录声明中查找 Bun。每个 macOS 回退候选都会校验归属与权限：须由当前用户或 `root` 拥有、非全局可写、非 setuid/setgid 的常规可执行文件，且相关目录非全局可写、符号链接不得跳出对应安装前缀（`~/.bun`、`/opt/homebrew` 或 `/usr/local`）。若无法安全确认，宿主不会自动启动，并返回 `bun_unavailable` 提示：请修复对应目录与文件的归属、权限或外部符号链接，或将可信 Bun 目录加入 `PATH` 后重试。
+
 ## 网关中间件
 
 默认关闭。先按下文审阅并注册插件，再用同一个隔离目录启动前台网关。将 REVIEWED_DIGEST 换成已批准的完整摘要，示例使用回环假上游。
