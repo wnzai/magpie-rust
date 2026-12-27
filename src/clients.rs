@@ -894,6 +894,42 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                 if let Some(err) = registry_error {
                     out.push_str(&format!("  ✗ {err}\n"));
                 }
+                if data["registry_permissions_insecure"].as_bool() == Some(true) {
+                    let mode = data["registry_mode"].as_str().unwrap_or("non-0600");
+                    out.push_str(&format!(
+                        "  ! magpie.json has insecure permissions ({mode}); expected 0600\n"
+                    ));
+                }
+                if let Some(oauth_list) = data["oauth_providers"].as_array()
+                    && !oauth_list.is_empty()
+                {
+                    out.push_str("\nOAuth Subscriptions:\n");
+                    for p in oauth_list {
+                        let name = p["name"].as_str().unwrap_or("-");
+                        let oa = &p["oauth"];
+                        let kind = oa["provider"].as_str().unwrap_or("oauth");
+                        let st = oa["status"].as_str().unwrap_or("unknown");
+                        let exp =
+                            crate::oauth::format_expires_in(oa["expires_in_seconds"].as_i64());
+                        let health = oa["refresh_health"]["state"].as_str().unwrap_or("ready");
+                        let err_suffix = oa["refresh_health"]["last_error_code"]
+                            .as_str()
+                            .map(|c| format!(" ({c})"))
+                            .unwrap_or_default();
+                        let needs_attn = matches!(st, "expired" | "missing" | "refresh_required")
+                            || matches!(health, "relogin_required" | "degraded" | "missing");
+                        let icon = if p["enabled"].as_bool() == Some(false) {
+                            "·"
+                        } else if needs_attn {
+                            "!"
+                        } else {
+                            "✓"
+                        };
+                        out.push_str(&format!(
+                            "  {icon} {name:<16} {kind:<8} status:{st:<15} exp:{exp:<12} refresh:{health}{err_suffix}\n"
+                        ));
+                    }
+                }
                 if let Some(upstreams) = data["upstreams"].as_array()
                     && !upstreams.is_empty()
                 {
@@ -1457,6 +1493,117 @@ pub fn report(
                 |p| format!("Fix {} or restore magpie.json from a backup", p.display()),
             );
             report["fixes"].as_array_mut().unwrap().push(json!(fix));
+        }
+        #[cfg(unix)]
+        if !preview
+            && let Some(reg_path) = crate::registry::registry_path()
+            && let Ok(meta) = fs::metadata(&reg_path)
+            && meta.is_file()
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                report["registry_permissions_insecure"] = json!(true);
+                report["registry_mode"] = json!(format!("{mode:04o}"));
+                report["fixes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(format!("chmod 600 {}", reg_path.display())));
+            }
+        }
+        if !preview
+            && let Ok(reg) = &registry_result
+            && reg
+                .providers
+                .values()
+                .any(|p| p.auth == crate::registry::AuthMode::Oauth)
+        {
+            let live_providers: std::collections::BTreeMap<String, Value> =
+                crate::ledger::query_live_status()
+                    .and_then(|st| {
+                        let expected_state = crate::ledger::ledger_dir()
+                            .map(|d| d.join("usage-state.json").display().to_string());
+                        let matches_home = expected_state.is_some()
+                            && st
+                                .get("usage_ledger")
+                                .and_then(|ul| ul.get("state_path"))
+                                .and_then(Value::as_str)
+                                == expected_state.as_deref();
+                        if !matches_home {
+                            return None;
+                        }
+                        st.get("providers")?.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|p| {
+                                    Some((p.get("name")?.as_str()?.to_owned(), p.clone()))
+                                })
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default();
+            let now_s = crate::oauth::now_unix_s();
+            let mut oauth_reports = Vec::new();
+            let mut oauth_provs: Vec<&crate::registry::Provider> = reg
+                .providers
+                .values()
+                .filter(|p| p.auth == crate::registry::AuthMode::Oauth)
+                .collect();
+            oauth_provs.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            for p in oauth_provs {
+                let mut pub_p = p.public_json();
+                if let Some(live_oa) = live_providers
+                    .get(&p.name)
+                    .and_then(|lp| lp.get("oauth"))
+                    .filter(|v| v.is_object())
+                {
+                    pub_p["oauth"] = live_oa.clone();
+                } else if let Some(cfg) = p.oauth.as_ref() {
+                    pub_p["oauth"]["refresh_health"] =
+                        crate::oauth::OAuthRefreshHealth::default().to_json(cfg, now_s);
+                }
+                if p.enabled {
+                    let st = pub_p["oauth"]["status"].as_str().unwrap_or("missing");
+                    let h_state = pub_p["oauth"]["refresh_health"]["state"]
+                        .as_str()
+                        .unwrap_or("ready");
+                    let relogin_hint = p
+                        .oauth
+                        .as_ref()
+                        .map(|c| c.provider.relogin_hint())
+                        .unwrap_or("Re-import OAuth credentials with `magpie-rust auth import`.");
+                    if h_state == "relogin_required"
+                        || st == "missing"
+                        || (st == "expired"
+                            && pub_p["oauth"]["has_refresh_token"].as_bool() != Some(true))
+                    {
+                        report["fixes"].as_array_mut().unwrap().push(json!(format!(
+                            "OAuth provider '{}' requires re-authentication: {relogin_hint}",
+                            p.name
+                        )));
+                    } else if h_state == "degraded" {
+                        let code = pub_p["oauth"]["refresh_health"]["last_error_code"]
+                            .as_str()
+                            .unwrap_or("refresh_failed");
+                        report["fixes"].as_array_mut().unwrap().push(json!(format!(
+                            "OAuth provider '{}' refresh degraded ({code}); verify with `magpie-rust auth refresh {}`",
+                            p.name, p.name
+                        )));
+                    } else if st == "expired" {
+                        report["fixes"].as_array_mut().unwrap().push(json!(format!(
+                            "OAuth provider '{}' access token is expired; refresh with `magpie-rust auth refresh {}`",
+                            p.name, p.name
+                        )));
+                    }
+                }
+                oauth_reports.push(pub_p);
+            }
+            if !oauth_reports.is_empty() {
+                report["oauth_providers"] = json!(oauth_reports);
+            }
         }
         if !port_available && managed_pid.is_none() {
             let alt_port = if addr.port() < u16::MAX {

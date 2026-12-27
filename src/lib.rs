@@ -1413,7 +1413,7 @@ struct PreparedCandidate {
     group_name: Option<String>,
     model: String,
     key_slot: Option<(usize, usize)>,
-    oauth_cfg: Option<oauth::OAuthConfig>,
+    oauth_cfg: Option<Arc<oauth::CachedOAuthEntry>>,
     codex_collect_sse: bool,
     target: Url,
     path: String,
@@ -1447,32 +1447,55 @@ impl PrepError {
     }
 }
 
-fn apply_oauth_headers(headers: &mut HeaderMap, cfg: &oauth::OAuthConfig) -> Result<(), PrepError> {
-    let token = cfg
-        .effective_access_token()
-        .ok_or(PrepError::Auth("missing_provider_credential"))?;
-    let auth_val: HeaderValue = format!("Bearer {token}")
-        .parse()
-        .map_err(|_| PrepError::Translate)?;
+fn apply_oauth_headers(
+    headers: &mut HeaderMap,
+    entry: &oauth::CachedOAuthEntry,
+) -> Result<(), PrepError> {
+    let auth_val = match entry.auth_header.as_ref() {
+        Some(v) => v.clone(),
+        None => {
+            let token = entry
+                .config
+                .effective_access_token()
+                .ok_or(PrepError::Auth("missing_provider_credential"))?;
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| PrepError::Translate)?
+        }
+    };
     headers.insert(header::AUTHORIZATION, auth_val);
     headers.remove("x-api-key");
-    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(header::ACCEPT_ENCODING, "identity".parse().unwrap());
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
 
-    match cfg.provider {
+    match entry.config.provider {
         oauth::OAuthProviderKind::Codex => {
             headers.remove("chatgpt-account-id");
-            if let Some(account_id) = cfg.effective_account_id() {
+            if let Some(acct_val) = entry.account_id_header.as_ref() {
+                headers.insert("chatgpt-account-id", acct_val.clone());
+            } else if let Some(account_id) = entry.config.effective_account_id() {
                 let acct_val: HeaderValue = account_id.parse().map_err(|_| PrepError::Translate)?;
                 headers.insert("chatgpt-account-id", acct_val);
             }
-            headers.insert("openai-beta", "responses=experimental".parse().unwrap());
-            headers.insert("originator", "codex_cli_rs".parse().unwrap());
-            headers.insert(header::ACCEPT, "text/event-stream".parse().unwrap());
+            headers.insert(
+                "openai-beta",
+                HeaderValue::from_static("responses=experimental"),
+            );
+            headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
+            headers.insert(
+                header::ACCEPT,
+                HeaderValue::from_static("text/event-stream"),
+            );
         }
         oauth::OAuthProviderKind::Claude => {
             if !headers.contains_key("anthropic-version") {
-                headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+                headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
             }
             let merged_beta = match headers
                 .get("anthropic-beta")
@@ -1789,7 +1812,7 @@ fn prepare_candidates_for_target(
             .as_ref()
             .filter(|o| o.has_credentials())
             .ok_or(PrepError::Auth("missing_provider_credential"))?;
-        let current_oauth = oauth_mgr.current_config(&cand.provider.name, raw_oauth);
+        let current_oauth = oauth_mgr.current_entry(&cand.provider.name, raw_oauth);
         let single = prepare_candidate_with_key(
             route,
             path,
@@ -1941,12 +1964,12 @@ fn prepare_candidate_with_key(
     sessions: &sessions::SessionStore,
     provider_key: Option<String>,
     key_slot: Option<(usize, usize)>,
-    oauth_cfg: Option<oauth::OAuthConfig>,
+    oauth_cfg: Option<Arc<oauth::CachedOAuthEntry>>,
 ) -> Result<PreparedCandidate, PrepError> {
     let target = cand.provider.parsed_url().ok_or(PrepError::Translate)?;
     let is_codex_oauth = oauth_cfg
         .as_ref()
-        .is_some_and(|o| o.provider == oauth::OAuthProviderKind::Codex);
+        .is_some_and(|o| o.config.provider == oauth::OAuthProviderKind::Codex);
     if let Some((_, gemini_streaming)) = gemini::parse_route(route) {
         return match cand.provider.protocol {
             registry::Protocol::Anthropic => {
@@ -3583,7 +3606,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let first_group = prepared[0].group_name.clone();
             let first_model = prepared[0].model.clone();
             let first_account = if let Some(ref ocfg) = prepared[0].oauth_cfg {
-                Some(format!("oauth:{}", ocfg.provider.as_str()))
+                Some(format!("oauth:{}", ocfg.config.provider.as_str()))
             } else {
                 prepared[0]
                     .key_slot
@@ -3653,7 +3676,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let cand_model = prepared[idx].model.clone();
             let cand_key_slot = prepared[idx].key_slot;
             let cand_account = if let Some(ref ocfg) = prepared[idx].oauth_cfg {
-                Some(format!("oauth:{}", ocfg.provider.as_str()))
+                Some(format!("oauth:{}", ocfg.config.provider.as_str()))
             } else {
                 cand_key_slot.map(|(slot, total)| format!("key{slot}/{total}"))
             };
@@ -3687,7 +3710,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if !oauth_ready_for_idx && let Some(raw_ocfg) = prepared[idx].oauth_cfg.clone() {
                 match state
                     .oauth
-                    .ensure_fresh_with_status(
+                    .ensure_fresh_entry_with_status(
                         &state.client,
                         &cand_provider_name,
                         &raw_ocfg,
@@ -3705,6 +3728,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             failover_diag_headers
                                 .push(("x-magpie-oauth-refreshed", "1".to_owned()));
                             did_oauth_refresh = true;
+                            // At most one OAuth refresh per candidate per request: if upstream
+                            // still rejects a freshly minted token with 401, fail over directly.
+                            oauth_refreshed_for_idx = true;
                         }
                         if let Err(err) =
                             apply_oauth_headers(&mut prepared[idx].headers, &fresh_cfg)
@@ -3968,19 +3994,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         }
                         plugin::filter_response(response.headers_mut());
                     }
-                    // Reactive pure-Rust OAuth token refresh on HTTP 401 (serialized per provider).
+                    // Reactive pure-Rust OAuth token refresh on HTTP 401 (singleflight per provider).
                     if response.status() == StatusCode::UNAUTHORIZED
                         && !oauth_refreshed_for_idx
                         && let Some(ref ocfg) = cand_oauth
                     {
                         oauth_refreshed_for_idx = true;
-                        let failed_tok = ocfg.access_token.clone();
+                        let failed_tok = ocfg.config.access_token.clone();
                         match state
                             .oauth
-                            .refresh_provider_with_timeout(
+                            .refresh_entry_with_timeout(
                                 &state.client,
                                 &cand_provider_name,
-                                ocfg,
+                                &ocfg.config,
                                 failed_tok.as_deref(),
                                 false,
                                 refresh_timeout,
@@ -4008,6 +4034,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     "provider": cand_provider_name,
                                     "detail": refresh_err,
                                 }));
+                                skipped_targets
+                                    .push(format!("{cand_provider_name}:oauth_refresh_failed"));
                                 if let Some((ref next_provider, _, ref next_target)) = next_meta {
                                     did_failover = true;
                                     last_failover_from = Some(cand_provider_name.clone());
@@ -4199,7 +4227,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     let cand_is_codex_oauth = prepared[idx]
                         .oauth_cfg
                         .as_ref()
-                        .is_some_and(|o| o.provider == oauth::OAuthProviderKind::Codex);
+                        .is_some_and(|o| o.config.provider == oauth::OAuthProviderKind::Codex);
                     let resp_is_sse = resp_media == "text/event-stream"
                         || (cand_is_codex_oauth
                             && resp_status == StatusCode::OK
@@ -4599,7 +4627,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         let is_codex_oauth = chosen
             .oauth_cfg
             .as_ref()
-            .is_some_and(|o| o.provider == oauth::OAuthProviderKind::Codex);
+            .is_some_and(|o| o.config.provider == oauth::OAuthProviderKind::Codex);
         (
             resp,
             chosen.mode,

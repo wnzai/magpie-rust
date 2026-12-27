@@ -299,7 +299,7 @@ function renderStatusPanels(){
       const cdUntil=p.enabled?providerCooldownUntil(p.name,now):null;
       const cdSec=cdUntil?Math.max(1,Math.ceil((cdUntil-now)/1000)):0;
       const isServing=Boolean(p.enabled&&(hasCurrentProv?st.current_provider===p.name:fallbackName===p.name));
-      const dotCls=!p.enabled?"":cdUntil?"warn":oa?(oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):p.api_key_configured?"ok":"warn";
+      const dotCls=!p.enabled?"":cdUntil?"warn":oa?(oa.hState==="relogin_required"?"err":oa.hState==="degraded"?"warn":oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):p.api_key_configured?"ok":"warn";
       const totTok=u.total_tokens??((u.input_tokens||0)+(u.output_tokens||0));
       const meta=[];
       if(oa){

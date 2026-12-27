@@ -2148,7 +2148,11 @@ impl UsageLedger {
         now_ms: u128,
     ) -> (Value, Value, BurnRate) {
         let state = self.lock_synced(true);
-        let usage_ledger = self.build_status_json(&state);
+        let mut usage_ledger = self.build_status_json(&state);
+        if let Some(obj) = usage_ledger.as_object_mut() {
+            let by_auth = by_auth_breakdown(reg, &state.snapshot);
+            obj.insert("by_auth".to_owned(), buckets_with_metrics(&by_auth));
+        }
         let usage_windows = Self::build_windows_summary(&state, now_ms);
         let burn_rate = compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms);
         (usage_ledger, usage_windows, burn_rate)
@@ -3181,9 +3185,44 @@ fn now_ms() -> u128 {
     crate::share::now_unix_ms()
 }
 
+/// Aggregates usage by authentication mode (`subscription`, `api_key`, `passthrough`)
+/// from per-account buckets and the active provider registry.
+pub fn by_auth_breakdown(
+    reg: &crate::registry::Registry,
+    snap: &LedgerSnapshot,
+) -> BTreeMap<String, Bucket> {
+    let mut out: BTreeMap<String, Bucket> = BTreeMap::new();
+    for (account_key, bucket) in &snap.by_account {
+        let provider_name = account_key
+            .split_once(" (")
+            .map_or(account_key.as_str(), |(p, _)| p);
+        let auth_class = if account_key.contains("(oauth:")
+            || reg
+                .providers
+                .get(provider_name)
+                .is_some_and(|p| p.auth == crate::registry::AuthMode::Oauth)
+        {
+            "subscription"
+        } else if reg
+            .providers
+            .get(provider_name)
+            .is_some_and(|p| p.auth == crate::registry::AuthMode::Passthrough)
+        {
+            "passthrough"
+        } else {
+            "api_key"
+        };
+        out.entry(auth_class.to_owned())
+            .or_default()
+            .merge_from(bucket);
+    }
+    out
+}
+
 struct QuotaReport {
     window: TimeWindow,
     snap: LedgerSnapshot,
+    by_auth: BTreeMap<String, Bucket>,
     today_totals: Bucket,
     burn_rate: BurnRate,
     upstream_quotas: Vec<UpstreamQuotaResult>,
@@ -3475,9 +3514,12 @@ fn collect_quota_report(
         })
         .collect();
 
+    let by_auth = by_auth_breakdown(reg, &snap);
+
     Ok(QuotaReport {
         window,
         snap,
+        by_auth,
         today_totals,
         burn_rate,
         upstream_quotas,
@@ -3555,6 +3597,7 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             "by_model": buckets_with_metrics(&report.snap.by_model),
             "by_client": buckets_with_metrics(&report.snap.by_client),
             "by_account": buckets_with_metrics(&report.snap.by_account),
+            "by_auth": buckets_with_metrics(&report.by_auth),
             "by_target": buckets_with_metrics(&report.snap.by_target),
             "by_caller": buckets_with_metrics(&report.snap.by_caller),
             "cache": cache_summary_json(&report.snap.totals),
@@ -3819,6 +3862,19 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
         );
     }
     if !explicit_dim {
+        if !report.by_auth.is_empty()
+            && (report.by_auth.contains_key("subscription") || !report.oauth_providers.is_empty())
+        {
+            println!();
+            print_section(
+                "By Auth Mode (subscription vs api_key):",
+                report
+                    .by_auth
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v))
+                    .collect(),
+            );
+        }
         println!();
         print_section(
             "By Provider:",
