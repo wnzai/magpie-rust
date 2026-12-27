@@ -6,9 +6,10 @@ use std::{
 
 use axum::body::Bytes;
 use futures_util::{Stream, StreamExt, pin_mut};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
-use crate::usage::{Chunk, Tokens};
+use crate::usage::{Chunk, RawGeminiUsage, RawUsage, RawUsageDetails, Tokens};
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSES_ITEMS: usize = 1024;
@@ -365,6 +366,16 @@ pub fn validated(
                         }
                         Mode::Default => {
                             if !event.is_empty() {
+                                if std::str::from_utf8(&event).is_err() {
+                                    let reason = "invalid_sse_utf8";
+                                    report_error(reason);
+                                    Err(io::Error::other(reason))?;
+                                }
+                                if has_truncated_json_data(&event) {
+                                    let reason = "incomplete_sse_stream";
+                                    report_error(reason);
+                                    Err(io::Error::other(reason))?;
+                                }
                                 yield Chunk::from(Bytes::from(event));
                             }
                         }
@@ -531,6 +542,1017 @@ pub fn validated(
     }
 }
 
+fn has_truncated_json_data(event: &[u8]) -> bool {
+    let fields = event.strip_prefix(b"\xef\xbb\xbf").unwrap_or(event);
+    let mut data: Option<Cow<'_, [u8]>> = None;
+    for line in fields.split(|byte| matches!(byte, b'\r' | b'\n')) {
+        if let Some(value) = line.strip_prefix(b"data:") {
+            let trimmed = value.strip_prefix(b" ").unwrap_or(value);
+            match &mut data {
+                None => data = Some(Cow::Borrowed(trimmed)),
+                Some(existing) => {
+                    let buf = existing.to_mut();
+                    buf.push(b'\n');
+                    buf.extend_from_slice(trimmed);
+                }
+            }
+        }
+    }
+    let Some(data) = data.as_deref() else {
+        return false;
+    };
+    let trimmed = data.trim_ascii();
+    if trimmed.is_empty() || trimmed == b"[DONE]" {
+        return false;
+    }
+    trimmed.first().is_some_and(|&b| b == b'{' || b == b'[')
+        && serde_json::from_slice::<IgnoredAny>(trimmed).is_err()
+}
+
+// ---------- Zero-allocation SSE JSON scanners ----------
+
+struct LenientU64(Option<u64>);
+
+impl<'de> de::Deserialize<'de> for LenientU64 {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientU64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LenientU64(Some(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(LenientU64(u64::try_from(v).ok()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientU64(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientU64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct NonEmptyStrFlag(bool);
+
+impl<'de> de::Deserialize<'de> for NonEmptyStrFlag {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NonEmptyStrFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(NonEmptyStrFlag(!v.is_empty()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonEmptyStrFlag(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonEmptyStrFlag(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonEmptyStrFlag(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonEmptyStrFlag(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyStrFlag(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyStrFlag(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NonEmptyStrFlag(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(NonEmptyStrFlag(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct NonNullFlag(bool);
+
+impl<'de> de::Deserialize<'de> for NonNullFlag {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NonNullFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NonNullFlag(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NonNullFlag(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonNullFlag(true))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonNullFlag(true))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonNullFlag(true))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonNullFlag(true))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NonNullFlag(true))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NonNullFlag(true))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(NonNullFlag(true))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientUsageDetails(Option<RawUsageDetails>);
+
+impl<'de> de::Deserialize<'de> for LenientUsageDetails {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientUsageDetails;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientUsageDetails(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut cached_tokens = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == "cached_tokens" {
+                        cached_tokens = map.next_value::<LenientU64>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(LenientUsageDetails(Some(RawUsageDetails { cached_tokens })))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientRawUsage(Option<RawUsage>);
+
+impl<'de> de::Deserialize<'de> for LenientRawUsage {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientRawUsage;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientRawUsage(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut u = RawUsage::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "input_tokens" => u.input_tokens = map.next_value::<LenientU64>()?.0,
+                        "prompt_tokens" => u.prompt_tokens = map.next_value::<LenientU64>()?.0,
+                        "output_tokens" => u.output_tokens = map.next_value::<LenientU64>()?.0,
+                        "completion_tokens" => {
+                            u.completion_tokens = map.next_value::<LenientU64>()?.0;
+                        }
+                        "total_tokens" => u.total_tokens = map.next_value::<LenientU64>()?.0,
+                        "cache_creation_input_tokens" => {
+                            u.cache_creation_input_tokens = map.next_value::<LenientU64>()?.0;
+                        }
+                        "cache_read_input_tokens" => {
+                            u.cache_read_input_tokens = map.next_value::<LenientU64>()?.0;
+                        }
+                        "prompt_tokens_details" => {
+                            u.prompt_tokens_details = map.next_value::<LenientUsageDetails>()?.0;
+                        }
+                        "input_tokens_details" => {
+                            u.input_tokens_details = map.next_value::<LenientUsageDetails>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LenientRawUsage(Some(u)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientNestedUsage(Option<RawUsage>);
+
+impl<'de> de::Deserialize<'de> for LenientNestedUsage {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientNestedUsage;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientNestedUsage(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut usage = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == "usage" {
+                        usage = map.next_value::<LenientRawUsage>()?.0;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(LenientNestedUsage(usage))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct LenientGeminiUsage(Option<RawGeminiUsage>);
+
+impl<'de> de::Deserialize<'de> for LenientGeminiUsage {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientGeminiUsage;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientGeminiUsage(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut g = RawGeminiUsage::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "promptTokenCount" => {
+                            g.prompt_token_count = map.next_value::<LenientU64>()?.0;
+                        }
+                        "candidatesTokenCount" => {
+                            g.candidates_token_count = map.next_value::<LenientU64>()?.0;
+                        }
+                        "totalTokenCount" => {
+                            g.total_token_count = map.next_value::<LenientU64>()?.0;
+                        }
+                        "cachedContentTokenCount" => {
+                            g.cached_content_token_count = map.next_value::<LenientU64>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LenientGeminiUsage(Some(g)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct MessagesStopOrError(bool);
+
+impl<'de> de::Deserialize<'de> for MessagesStopOrError {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = MessagesStopOrError;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(MessagesStopOrError(matches!(v, "message_stop" | "error")))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MessagesStopOrError(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(MessagesStopOrError(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MessagesStopOrError(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MessagesStopOrError(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MessagesStopOrError(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MessagesStopOrError(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MessagesStopOrError(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(MessagesStopOrError(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct MessagesChunkScan {
+    terminated: bool,
+    usage: Option<RawUsage>,
+    response_usage: Option<RawUsage>,
+    message_usage: Option<RawUsage>,
+    gemini_usage: Option<RawGeminiUsage>,
+}
+
+impl MessagesChunkScan {
+    fn tokens(self) -> Tokens {
+        if let Some(u) = self.usage.or(self.response_usage).or(self.message_usage) {
+            u.into_tokens()
+        } else if let Some(g) = self.gemini_usage {
+            g.into_tokens()
+        } else {
+            Tokens::default()
+        }
+    }
+}
+
+impl<'de> de::Deserialize<'de> for MessagesChunkScan {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = MessagesChunkScan;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MessagesChunkScan::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MessagesChunkScan::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MessagesChunkScan::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MessagesChunkScan::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MessagesChunkScan::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MessagesChunkScan::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MessagesChunkScan::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = MessagesChunkScan::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => {
+                            if map.next_value::<MessagesStopOrError>()?.0 {
+                                out.terminated = true;
+                            }
+                        }
+                        "usage" => out.usage = map.next_value::<LenientRawUsage>()?.0,
+                        "response" => {
+                            out.response_usage = map.next_value::<LenientNestedUsage>()?.0;
+                        }
+                        "message" => {
+                            out.message_usage = map.next_value::<LenientNestedUsage>()?.0;
+                        }
+                        "usageMetadata" => {
+                            out.gemini_usage = map.next_value::<LenientGeminiUsage>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FinishKind {
+    #[default]
+    None,
+    ToolCalls,
+    OtherNonEmpty,
+}
+
+impl<'de> de::Deserialize<'de> for FinishKind {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FinishKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v == "tool_calls" {
+                    FinishKind::ToolCalls
+                } else if !v.is_empty() {
+                    FinishKind::OtherNonEmpty
+                } else {
+                    FinishKind::None
+                })
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FinishKind::None)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(FinishKind::None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FinishKind::None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FinishKind::None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FinishKind::None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FinishKind::None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(FinishKind::None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(FinishKind::None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ToolFunctionHasData(bool);
+
+impl<'de> de::Deserialize<'de> for ToolFunctionHasData {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolFunctionHasData;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ToolFunctionHasData(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = false;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "name" | "arguments" => {
+                            if map.next_value::<NonEmptyStrFlag>()?.0 {
+                                seen = true;
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ToolFunctionHasData(seen))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ToolCallHasData(bool);
+
+impl<'de> de::Deserialize<'de> for ToolCallHasData {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolCallHasData;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ToolCallHasData(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = false;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            if map.next_value::<NonEmptyStrFlag>()?.0 {
+                                seen = true;
+                            }
+                        }
+                        "function" => {
+                            if map.next_value::<ToolFunctionHasData>()?.0 {
+                                seen = true;
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ToolCallHasData(seen))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ToolCallsHasData(bool);
+
+impl<'de> de::Deserialize<'de> for ToolCallsHasData {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolCallsHasData;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ToolCallsHasData(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut seen = false;
+                while let Some(item) = seq.next_element::<ToolCallHasData>()? {
+                    seen |= item.0;
+                }
+                Ok(ToolCallsHasData(seen))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct DeltaHasTools(bool);
+
+impl<'de> de::Deserialize<'de> for DeltaHasTools {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = DeltaHasTools;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(DeltaHasTools(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut seen = false;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == "tool_calls" {
+                        if map.next_value::<ToolCallsHasData>()?.0 {
+                            seen = true;
+                        }
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(DeltaHasTools(seen))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ChoiceSummary {
+    index: u64,
+    saw_tool: bool,
+    finish: FinishKind,
+}
+
+impl<'de> de::Deserialize<'de> for ChoiceSummary {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ChoiceSummary;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ChoiceSummary::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut c = ChoiceSummary::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "index" => c.index = map.next_value::<LenientU64>()?.0.unwrap_or(0),
+                        "delta" => c.saw_tool |= map.next_value::<DeltaHasTools>()?.0,
+                        "finish_reason" => c.finish = map.next_value::<FinishKind>()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(c)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct SmallChoices {
+    inline: [ChoiceSummary; 4],
+    inline_len: usize,
+    overflow: Option<Vec<ChoiceSummary>>,
+}
+
+impl SmallChoices {
+    fn push(&mut self, item: ChoiceSummary) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = item;
+            self.inline_len += 1;
+        } else {
+            self.overflow.get_or_insert_with(Vec::new).push(item);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ChoiceSummary> {
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter().flatten())
+    }
+}
+
+struct SmallChoicesSeed<'a>(&'a mut SmallChoices);
+
+impl<'de> DeserializeSeed<'de> for SmallChoicesSeed<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct V<'a>(&'a mut SmallChoices);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_none<E>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while let Some(item) = seq.next_element::<ChoiceSummary>()? {
+                    self.0.push(item);
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_any(V(self.0))
+    }
+}
+
+#[derive(Default)]
+struct ChatChunkScan {
+    has_error: bool,
+    choices: SmallChoices,
+    usage: Option<RawUsage>,
+    response_usage: Option<RawUsage>,
+    message_usage: Option<RawUsage>,
+    gemini_usage: Option<RawGeminiUsage>,
+}
+
+impl ChatChunkScan {
+    fn tokens(self) -> Tokens {
+        if let Some(u) = self.usage.or(self.response_usage).or(self.message_usage) {
+            u.into_tokens()
+        } else if let Some(g) = self.gemini_usage {
+            g.into_tokens()
+        } else {
+            Tokens::default()
+        }
+    }
+}
+
+impl<'de> de::Deserialize<'de> for ChatChunkScan {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ChatChunkScan;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ChatChunkScan::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ChatChunkScan::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ChatChunkScan::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ChatChunkScan::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ChatChunkScan::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ChatChunkScan::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ChatChunkScan::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = ChatChunkScan::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "error" => {
+                            if map.next_value::<NonNullFlag>()?.0 {
+                                out.has_error = true;
+                            }
+                        }
+                        "choices" => {
+                            map.next_value_seed(SmallChoicesSeed(&mut out.choices))?;
+                        }
+                        "usage" => out.usage = map.next_value::<LenientRawUsage>()?.0,
+                        "response" => {
+                            out.response_usage = map.next_value::<LenientNestedUsage>()?.0;
+                        }
+                        "message" => {
+                            out.message_usage = map.next_value::<LenientNestedUsage>()?.0;
+                        }
+                        "usageMetadata" => {
+                            out.gemini_usage = map.next_value::<LenientGeminiUsage>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn finish_event(
     event: Bytes,
     mode: Mode,
@@ -549,12 +1571,15 @@ fn finish_event(
             let trimmed = value.strip_prefix(b" ").unwrap_or(value);
             match std::str::from_utf8(trimmed) {
                 Ok(name) => event_name = Some(name),
-                Err(_) if mode == Mode::Responses => {
-                    let reason = "invalid_responses_sse";
+                Err(_) => {
+                    let reason = if mode == Mode::Responses {
+                        "invalid_responses_sse"
+                    } else {
+                        "invalid_sse_utf8"
+                    };
                     report_error(reason);
                     return Err(io::Error::other(reason));
                 }
-                Err(_) => {}
             }
         } else if let Some(value) = line.strip_prefix(b"data:") {
             let trimmed = value.strip_prefix(b" ").unwrap_or(value);
@@ -569,6 +1594,15 @@ fn finish_event(
         }
     }
     let data = data.as_deref().unwrap_or(&[]);
+    if !data.is_empty() && std::str::from_utf8(data).is_err() {
+        let reason = if mode == Mode::Responses {
+            "invalid_responses_sse"
+        } else {
+            "invalid_sse_utf8"
+        };
+        report_error(reason);
+        return Err(io::Error::other(reason));
+    }
     if mode == Mode::Responses {
         if data.is_empty() || (responses.terminated && data == b"[DONE]") {
             return Ok(event.into());
@@ -600,21 +1634,21 @@ fn finish_event(
         if matches!(event_name, Some("message_stop" | "error")) {
             messages.terminated = true;
         }
-        let Ok(chunk) = serde_json::from_slice::<Value>(data) else {
+        if data.is_empty() {
+            return Ok(event.into());
+        }
+        let Ok(scan) = serde_json::from_slice::<MessagesChunkScan>(data) else {
             return Ok(event.into());
         };
-        if matches!(
-            chunk.get("type").and_then(Value::as_str),
-            Some("message_stop" | "error")
-        ) {
+        if scan.terminated {
             messages.terminated = true;
         }
-        let tokens = Tokens::from_json(&chunk);
+        let tokens = scan.tokens();
         return Ok(Chunk {
             bytes: event,
             tokens,
             completed_response: None,
-            parsed: Some(chunk),
+            parsed: None,
         });
     }
     if mode == Mode::ChatCompletions {
@@ -626,52 +1660,34 @@ fn finish_event(
             chat.terminated = true;
         }
     }
-    let Ok(chunk) = serde_json::from_slice::<Value>(data) else {
+    if data.is_empty() {
+        return Ok(event.into());
+    }
+    let Ok(scan) = serde_json::from_slice::<ChatChunkScan>(data) else {
         return Ok(event.into());
     };
-    if mode == Mode::ChatCompletions && chunk.get("error").is_some_and(|v| !v.is_null()) {
+    if mode == Mode::ChatCompletions && scan.has_error {
         chat.terminated = true;
     }
-    if let Some(choices) = chunk["choices"].as_array() {
-        for choice in choices {
-            let index = choice["index"].as_u64().unwrap_or(0);
-            if choice["delta"]["tool_calls"]
-                .as_array()
-                .is_some_and(|calls| {
-                    calls.iter().any(|call| {
-                        [
-                            &call["id"],
-                            &call["function"]["name"],
-                            &call["function"]["arguments"],
-                        ]
-                        .iter()
-                        .any(|field| field.as_str().is_some_and(|text| !text.is_empty()))
-                    })
-                })
-            {
-                tools_seen.insert(index);
-            }
-            if choice["finish_reason"] == "tool_calls" && !tools_seen.remove(&index) {
-                let reason = "empty_tool_calls";
-                report_error(reason);
-                return Err(io::Error::other(reason));
-            }
-            if mode == Mode::ChatCompletions
-                && choice
-                    .get("finish_reason")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-            {
-                chat.terminated = true;
-            }
+    for choice in scan.choices.iter() {
+        if choice.saw_tool {
+            tools_seen.insert(choice.index);
+        }
+        if choice.finish == FinishKind::ToolCalls && !tools_seen.remove(&choice.index) {
+            let reason = "empty_tool_calls";
+            report_error(reason);
+            return Err(io::Error::other(reason));
+        }
+        if mode == Mode::ChatCompletions && choice.finish != FinishKind::None {
+            chat.terminated = true;
         }
     }
-    let tokens = Tokens::from_json(&chunk);
+    let tokens = scan.tokens();
     Ok(Chunk {
         bytes: event,
         tokens,
         completed_response: None,
-        parsed: Some(chunk),
+        parsed: None,
     })
 }
 
@@ -965,5 +1981,45 @@ mod tests {
         too_big.extend_from_slice(suffix);
         let (_, err) = run_chat(vec![Ok(Bytes::from(too_big))]).await;
         assert_eq!(err, Some("sse_event_too_large"));
+    }
+
+    #[tokio::test]
+    async fn zero_alloc_scanner_extracts_tokens_rejects_bad_utf8_and_handles_lenient_shapes() {
+        // Invalid UTF-8 in data: or event: is rejected across modes.
+        let bad_utf8 =
+            Bytes::from_static(b"data: {\"choices\":[{\"delta\":{\"content\":\"\xff\xfe\"}}]}\n\n");
+        let (_, err) = run_chat(vec![Ok(bad_utf8.clone())]).await;
+        assert_eq!(err, Some("invalid_sse_utf8"));
+
+        let (_, err) = run_messages(vec![Ok(bad_utf8)]).await;
+        assert_eq!(err, Some("invalid_sse_utf8"));
+
+        // Lenient JSON shapes (nulls, wrong field types, cache tokens, escaped strings) extract tokens accurately.
+        let reported = Arc::new(Mutex::new(None));
+        let reported_c = Arc::clone(&reported);
+        let chunks = vec![
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"index\":\"bad\",\"delta\":{\"tool_calls\":[{\"id\":\"\",\"function\":{\"name\":\"fn_1\",\"arguments\":\"{\\\"k\\\":\\\"v\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":null,\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"total_tokens\":125,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n",
+            )),
+            Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+        ];
+        let stream = validated(
+            futures_util::stream::iter(chunks),
+            Mode::ChatCompletions,
+            move |r| *reported_c.lock().unwrap() = Some(r),
+        );
+        let mut collected = Vec::new();
+        pin_mut!(stream);
+        while let Some(item) = stream.next().await {
+            collected.push(item.unwrap());
+        }
+        assert!(reported.lock().unwrap().is_none());
+        assert_eq!(collected.len(), 3);
+        assert_eq!(collected[1].tokens.input(), Some(100));
+        assert_eq!(collected[1].tokens.output(), Some(25));
+        assert_eq!(collected[1].tokens.cache_read(), Some(40));
     }
 }

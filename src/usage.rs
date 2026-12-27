@@ -15,6 +15,95 @@ use crate::{
 
 const MAX_JSON_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct RawUsageDetails {
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct RawUsage {
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub prompt_tokens_details: Option<RawUsageDetails>,
+    #[serde(default)]
+    pub input_tokens_details: Option<RawUsageDetails>,
+}
+
+impl RawUsage {
+    pub(crate) fn into_tokens(self) -> Tokens {
+        let base_input = self.input_tokens.or(self.prompt_tokens);
+        let anthropic_cache_create = self.cache_creation_input_tokens;
+        let anthropic_cache_read = self.cache_read_input_tokens;
+        let openai_cached = self
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .or_else(|| self.input_tokens_details.and_then(|d| d.cached_tokens));
+        let cache_read = anthropic_cache_read.or(openai_cached);
+        let cache_write = anthropic_cache_create;
+
+        let input = match (base_input, anthropic_cache_create, anthropic_cache_read) {
+            (None, None, None) => None,
+            (b, c, r) => Some(
+                b.unwrap_or(0)
+                    .saturating_add(c.unwrap_or(0))
+                    .saturating_add(r.unwrap_or(0)),
+            ),
+        };
+        let output = self.output_tokens.or(self.completion_tokens);
+        let total = self.total_tokens;
+        let (input, output) = match (input, output, total) {
+            (Some(i), None, Some(t)) => (Some(i), Some(t.saturating_sub(i))),
+            (None, Some(o), Some(t)) => (Some(t.saturating_sub(o)), Some(o)),
+            (i, o, _) => (i, o),
+        };
+        Tokens {
+            input,
+            output,
+            total,
+            cache_read,
+            cache_write,
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct RawGeminiUsage {
+    #[serde(default, rename = "promptTokenCount")]
+    pub prompt_token_count: Option<u64>,
+    #[serde(default, rename = "candidatesTokenCount")]
+    pub candidates_token_count: Option<u64>,
+    #[serde(default, rename = "totalTokenCount")]
+    pub total_token_count: Option<u64>,
+    #[serde(default, rename = "cachedContentTokenCount")]
+    pub cached_content_token_count: Option<u64>,
+}
+
+impl RawGeminiUsage {
+    pub(crate) fn into_tokens(self) -> Tokens {
+        Tokens {
+            input: self.prompt_token_count,
+            output: self.candidates_token_count,
+            total: self.total_token_count,
+            cache_read: self.cached_content_token_count,
+            cache_write: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Tokens {
     input: Option<u64>,
@@ -93,7 +182,7 @@ impl Tokens {
         }
     }
 
-    fn update(&mut self, newer: Self) {
+    pub(crate) fn update(&mut self, newer: Self) {
         self.input = newer.input.or(self.input);
         self.output = newer.output.or(self.output);
         self.total = newer.total.or(self.total);

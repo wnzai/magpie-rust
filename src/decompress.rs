@@ -37,6 +37,7 @@ enum Encoding {
 
 pub struct Decoding {
     layers: Vec<Encoding>,
+    sse: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -149,6 +150,7 @@ pub fn prepare(
     }
     Ok(Decoding {
         layers,
+        sse,
         _permit: permit,
     })
 }
@@ -210,6 +212,108 @@ async fn decoder(
     })
 }
 
+struct SseProgressTracker {
+    enabled: bool,
+    pending_cr: bool,
+    line_is_empty: bool,
+    in_event: bool,
+    incomplete_event_since: Option<tokio::time::Instant>,
+}
+
+impl SseProgressTracker {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            pending_cr: false,
+            line_is_empty: true,
+            in_event: false,
+            incomplete_event_since: None,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8], now: tokio::time::Instant) {
+        if !self.enabled || bytes.is_empty() {
+            return;
+        }
+        // O(1) fast path: normal SSE chunks end on a complete blank-line boundary.
+        if !self.pending_cr
+            && ((bytes.len() >= 2 && (bytes.ends_with(b"\n\n") || bytes.ends_with(b"\r\r")))
+                || (bytes.len() >= 4 && bytes.ends_with(b"\r\n\r\n")))
+        {
+            self.pending_cr = false;
+            self.line_is_empty = true;
+            self.in_event = false;
+            self.incomplete_event_since = None;
+            return;
+        }
+        let mut i = 0;
+        if self.pending_cr {
+            self.pending_cr = false;
+            if bytes[0] == b'\n' {
+                i = 1;
+            }
+            if self.line_is_empty {
+                self.in_event = false;
+                self.incomplete_event_since = None;
+            }
+            self.line_is_empty = true;
+        }
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    if self.line_is_empty {
+                        self.in_event = false;
+                        self.incomplete_event_since = None;
+                    }
+                    self.line_is_empty = true;
+                    i += 1;
+                }
+                b'\r' => {
+                    if i + 1 < bytes.len() {
+                        if bytes[i + 1] == b'\n' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        if self.line_is_empty {
+                            self.in_event = false;
+                            self.incomplete_event_since = None;
+                        }
+                        self.line_is_empty = true;
+                    } else {
+                        if self.line_is_empty {
+                            self.in_event = false;
+                            self.incomplete_event_since = None;
+                        }
+                        self.pending_cr = true;
+                        i += 1;
+                    }
+                }
+                _ => {
+                    if !self.in_event {
+                        self.in_event = true;
+                        self.incomplete_event_since = Some(now);
+                    }
+                    self.line_is_empty = false;
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn deadline(
+        &self,
+        last_activity: tokio::time::Instant,
+        idle_timeout: Duration,
+    ) -> tokio::time::Instant {
+        let idle_deadline = last_activity + idle_timeout;
+        match self.incomplete_event_since {
+            Some(started) => idle_deadline.min(started + idle_timeout),
+            None => idle_deadline,
+        }
+    }
+}
+
 fn timed_wire_stream(
     response: reqwest::Response,
     idle_timeout: Duration,
@@ -217,19 +321,32 @@ fn timed_wire_stream(
 ) -> impl Stream<Item = io::Result<Bytes>> + Send {
     async_stream::try_stream! {
         let mut wire = response.bytes_stream().map_err(io::Error::other);
+        let mut last_activity = tokio::time::Instant::now();
+        let sleep = tokio::time::sleep(idle_timeout);
+        tokio::pin!(sleep);
         loop {
-            match tokio::time::timeout(idle_timeout, wire.next()).await {
-                Ok(Some(Ok(chunk))) => {
-                    wire_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    yield chunk;
+            let next: Option<io::Result<Bytes>> = tokio::select! {
+                biased;
+                item = wire.next() => item,
+                () = &mut sleep => {
+                    let deadline = last_activity + idle_timeout;
+                    if tokio::time::Instant::now() < deadline {
+                        sleep.as_mut().reset(deadline);
+                        continue;
+                    }
+                    Some(Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT)))
                 }
-                Ok(Some(Err(err))) => {
-                    Err::<(), io::Error>(err)?;
+            };
+            match next {
+                Some(chunk) => {
+                    let chunk = chunk?;
+                    if !chunk.is_empty() {
+                        last_activity = tokio::time::Instant::now();
+                        wire_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        yield chunk;
+                    }
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    Err::<(), io::Error>(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT))?;
-                }
+                None => break,
             }
         }
     }
@@ -247,6 +364,7 @@ impl Decoding {
         max_decoded_bytes: Option<usize>,
     ) -> impl Stream<Item = io::Result<Bytes>> + Send {
         async_stream::try_stream! {
+            let mut progress = SseProgressTracker::new(self.sse);
             if self.layers.is_empty() {
                 let mut wire = response.bytes_stream().map_err(io::Error::other);
                 let mut last_activity = tokio::time::Instant::now();
@@ -257,7 +375,7 @@ impl Decoding {
                         biased;
                         item = wire.next() => item,
                         () = &mut sleep => {
-                            let deadline = last_activity + idle_timeout;
+                            let deadline = progress.deadline(last_activity, idle_timeout);
                             if tokio::time::Instant::now() < deadline {
                                 sleep.as_mut().reset(deadline);
                                 continue;
@@ -268,8 +386,12 @@ impl Decoding {
                     match next {
                         Some(chunk) => {
                             let chunk = chunk?;
-                            last_activity = tokio::time::Instant::now();
-                            yield chunk;
+                            if !chunk.is_empty() {
+                                let now = tokio::time::Instant::now();
+                                last_activity = now;
+                                progress.observe(&chunk, now);
+                                yield chunk;
+                            }
                         }
                         None => break,
                     }
@@ -292,7 +414,7 @@ impl Decoding {
                         biased;
                         item = decoded.next() => item,
                         () = &mut sleep => {
-                            let deadline = last_activity + idle_timeout;
+                            let deadline = progress.deadline(last_activity, idle_timeout);
                             if tokio::time::Instant::now() < deadline {
                                 sleep.as_mut().reset(deadline);
                                 continue;
@@ -302,7 +424,12 @@ impl Decoding {
                     };
                     let Some(chunk) = next else { break };
                     let next = chunk?;
-                    last_activity = tokio::time::Instant::now();
+                    if next.is_empty() {
+                        continue;
+                    }
+                    let now = tokio::time::Instant::now();
+                    last_activity = now;
+                    progress.observe(&next, now);
                     total_decoded = total_decoded.saturating_add(next.len() as u64);
                     if max_decoded_bytes.is_some_and(|limit| total_decoded > limit as u64) {
                         Err::<(), io::Error>(io::Error::other(DecompressedLimitExceeded))?;

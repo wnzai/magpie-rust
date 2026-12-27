@@ -688,22 +688,45 @@ pub fn from_openai_chat_value(v: &V) -> Option<Bytes> {
     Some(Bytes::from(out.to_string()))
 }
 
+const MAX_GEMINI_TOOL_BYTES: usize = 1_048_576;
+const MAX_GEMINI_TOOLS: usize = 128;
+const GEMINI_STREAM_ERROR_SSE: &[u8] = b"data: {\"error\":{\"code\":502,\"message\":\"Invalid or interrupted upstream stream\",\"status\":\"INTERNAL\"}}\n\n";
+
 fn sse_data_json(event: &[u8]) -> Option<V> {
-    let text = std::str::from_utf8(event).ok()?;
-    let mut data = String::new();
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    let text = std::str::from_utf8(event)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    let mut data: Option<std::borrow::Cow<'_, str>> = None;
+    for line in text.split(['\r', '\n']) {
         if let Some(rest) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
+            let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
+            match &mut data {
+                None => data = Some(std::borrow::Cow::Borrowed(trimmed)),
+                Some(existing) => {
+                    let buf = existing.to_mut();
+                    buf.push('\n');
+                    buf.push_str(trimmed);
+                }
             }
-            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
         }
     }
-    if data.is_empty() || data == "[DONE]" {
+    let data = data?;
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
         return None;
     }
-    serde_json::from_str(&data).ok()
+    serde_json::from_str(trimmed).ok()
+}
+
+fn parse_tool_args_object(raw: &str) -> Result<V, io::Error> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let v: V = serde_json::from_str(raw).map_err(|_| io::Error::other("invalid_tool_arguments"))?;
+    if !v.is_object() {
+        return Err(io::Error::other("invalid_tool_arguments"));
+    }
+    Ok(v)
 }
 
 /// Translates a validated Anthropic Messages SSE stream into Gemini `alt=sse` chunks.
@@ -712,30 +735,39 @@ pub fn from_anthropic_stream(
 ) -> impl Stream<Item = Result<usage::Chunk, io::Error>> + Send + 'static {
     async_stream::stream! {
         pin_mut!(events);
+        let mut acc_tokens = usage::Tokens::default();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut stop_reason: Option<String> = None;
         let mut active_tool: Option<(String, String, String)> = None; // (id, name, json_buf)
+        let mut tool_bytes = 0usize;
+        let mut saw_message_stop = false;
 
         while let Some(item) = events.next().await {
             let mut chunk = match item {
                 Ok(c) => c,
                 Err(e) => {
+                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
                     yield Err(e);
                     return;
                 }
             };
-            let tokens = chunk.tokens;
-            if let Some(i) = tokens.input() {
+            acc_tokens.update(chunk.tokens);
+            if let Some(i) = chunk.tokens.input() {
                 input_tokens = i;
             }
-            if let Some(o) = tokens.output() {
+            if let Some(o) = chunk.tokens.output() {
                 output_tokens = o;
             }
             let Some(v) = chunk.parsed.take().or_else(|| sse_data_json(&chunk.bytes)) else {
                 continue;
             };
             match v.get("type").and_then(V::as_str) {
+                Some("error") => {
+                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                    yield Err(io::Error::other("upstream_anthropic_stream_error"));
+                    return;
+                }
                 Some("message_start") => {
                     if let Some(i) = v["message"]["usage"]["input_tokens"].as_u64() {
                         input_tokens = i;
@@ -750,6 +782,12 @@ pub fn from_anthropic_stream(
                         && let Some(name) = cb.get("name").and_then(V::as_str)
                     {
                         let id = cb.get("id").and_then(V::as_str).unwrap_or("").to_owned();
+                        tool_bytes = tool_bytes.saturating_add(id.len() + name.len());
+                        if tool_bytes > MAX_GEMINI_TOOL_BYTES {
+                            yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                            yield Err(io::Error::other("tool_arguments_too_large"));
+                            return;
+                        }
                         active_tool = Some((id, name.to_owned(), String::new()));
                     }
                 }
@@ -790,6 +828,12 @@ pub fn from_anthropic_stream(
                             if let Some((_, _, buf)) = active_tool.as_mut()
                                 && let Some(part) = delta.get("partial_json").and_then(V::as_str)
                             {
+                                tool_bytes = tool_bytes.saturating_add(part.len());
+                                if tool_bytes > MAX_GEMINI_TOOL_BYTES {
+                                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                                    yield Err(io::Error::other("tool_arguments_too_large"));
+                                    return;
+                                }
                                 buf.push_str(part);
                             }
                         }
@@ -798,10 +842,13 @@ pub fn from_anthropic_stream(
                 }
                 Some("content_block_stop") => {
                     if let Some((id, name, buf)) = active_tool.take() {
-                        let args: V = if buf.trim().is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_str(&buf).unwrap_or_else(|_| json!({}))
+                        let args = match parse_tool_args_object(&buf) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                                yield Err(err);
+                                return;
+                            }
                         };
                         let mut fc = json!({"name": name, "args": args});
                         if !id.is_empty() {
@@ -827,6 +874,7 @@ pub fn from_anthropic_stream(
                     }
                 }
                 Some("message_stop") => {
+                    saw_message_stop = true;
                     let finish = anthropic_stop_to_gemini(stop_reason.as_deref());
                     let payload = json!({
                         "candidates": [{
@@ -842,13 +890,17 @@ pub fn from_anthropic_stream(
                     });
                     yield Ok(usage::Chunk {
                         bytes: Bytes::from(format!("data: {payload}\n\n")),
-                        tokens,
+                        tokens: acc_tokens,
                         completed_response: None,
                         parsed: None,
                     });
                 }
                 _ => {}
             }
+        }
+        if !saw_message_stop {
+            yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+            yield Err(io::Error::other("incomplete messages stream"));
         }
     }
 }
@@ -859,30 +911,38 @@ pub fn from_openai_chat_stream(
 ) -> impl Stream<Item = Result<usage::Chunk, io::Error>> + Send + 'static {
     async_stream::stream! {
         pin_mut!(events);
+        let mut acc_tokens = usage::Tokens::default();
         let mut input_tokens = 0u64;
         let mut output_tokens = 0u64;
         let mut finish_reason: Option<String> = None;
         let mut tool_bufs: std::collections::BTreeMap<u64, (String, String, String)> =
             std::collections::BTreeMap::new();
+        let mut tool_bytes = 0usize;
 
         while let Some(item) = events.next().await {
             let mut chunk = match item {
                 Ok(c) => c,
                 Err(e) => {
+                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
                     yield Err(e);
                     return;
                 }
             };
-            let tokens = chunk.tokens;
-            if let Some(i) = tokens.input() {
+            acc_tokens.update(chunk.tokens);
+            if let Some(i) = chunk.tokens.input() {
                 input_tokens = i;
             }
-            if let Some(o) = tokens.output() {
+            if let Some(o) = chunk.tokens.output() {
                 output_tokens = o;
             }
             let Some(v) = chunk.parsed.take().or_else(|| sse_data_json(&chunk.bytes)) else {
                 continue;
             };
+            if v.get("error").is_some_and(|e| !e.is_null()) {
+                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                yield Err(io::Error::other("upstream_openai_stream_error"));
+                return;
+            }
             if let Some(u) = v.get("usage").filter(|x| x.is_object()) {
                 if let Some(i) = u["prompt_tokens"].as_u64() {
                     input_tokens = i;
@@ -909,14 +969,37 @@ pub fn from_openai_chat_stream(
                 if let Some(tcs) = delta.get("tool_calls").and_then(V::as_array) {
                     for tc in tcs {
                         let idx = tc.get("index").and_then(V::as_u64).unwrap_or(0);
+                        if !tool_bufs.contains_key(&idx) && tool_bufs.len() >= MAX_GEMINI_TOOLS {
+                            yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                            yield Err(io::Error::other("too_many_tool_calls"));
+                            return;
+                        }
                         let entry = tool_bufs.entry(idx).or_default();
                         if let Some(id) = tc.get("id").and_then(V::as_str) {
+                            tool_bytes = tool_bytes.saturating_add(id.len());
+                            if tool_bytes > MAX_GEMINI_TOOL_BYTES {
+                                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                                yield Err(io::Error::other("tool_arguments_too_large"));
+                                return;
+                            }
                             entry.0 = id.to_owned();
                         }
                         if let Some(name) = tc["function"]["name"].as_str() {
+                            tool_bytes = tool_bytes.saturating_add(name.len());
+                            if tool_bytes > MAX_GEMINI_TOOL_BYTES {
+                                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                                yield Err(io::Error::other("tool_arguments_too_large"));
+                                return;
+                            }
                             entry.1.push_str(name);
                         }
                         if let Some(args) = tc["function"]["arguments"].as_str() {
+                            tool_bytes = tool_bytes.saturating_add(args.len());
+                            if tool_bytes > MAX_GEMINI_TOOL_BYTES {
+                                yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                                yield Err(io::Error::other("tool_arguments_too_large"));
+                                return;
+                            }
                             entry.2.push_str(args);
                         }
                     }
@@ -931,7 +1014,14 @@ pub fn from_openai_chat_stream(
             if name.is_empty() {
                 continue;
             }
-            let args: V = serde_json::from_str(&buf).unwrap_or_else(|_| json!({}));
+            let args = match parse_tool_args_object(&buf) {
+                Ok(v) => v,
+                Err(err) => {
+                    yield Ok(usage::Chunk::from(Bytes::from_static(GEMINI_STREAM_ERROR_SSE)));
+                    yield Err(err);
+                    return;
+                }
+            };
             let mut fc = json!({"name": name, "args": args});
             if !id.is_empty() {
                 fc["id"] = json!(id);
@@ -959,9 +1049,12 @@ pub fn from_openai_chat_stream(
                 "totalTokenCount": input_tokens + output_tokens,
             },
         });
-        yield Ok(usage::Chunk::from(Bytes::from(format!(
-            "data: {payload}\n\n"
-        ))));
+        yield Ok(usage::Chunk {
+            bytes: Bytes::from(format!("data: {payload}\n\n")),
+            tokens: acc_tokens,
+            completed_response: None,
+            parsed: None,
+        });
     }
 }
 
