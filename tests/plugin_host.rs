@@ -620,3 +620,427 @@ fn bun_stdio_execution_and_failures() {
     assert_eq!(frames[7]["result"]["content"][0]["text"], r#"{"op":"ok"}"#);
     assert!(marker.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn bun_resolution_prefers_path_and_ignores_untrusted_sources() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let isolated_home = root.join("isolated-home");
+    let fake_env_home = root.join("fake-env-home");
+    let project_cwd = root.join("project-cwd");
+    let plugin_dir = root.join("plugin");
+    let empty_path_dir = root.join("empty-path");
+    let decoy_marker = root.join("decoy-ran");
+    for dir in [
+        &isolated_home,
+        &fake_env_home,
+        &project_cwd,
+        &plugin_dir,
+        &empty_path_dir,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let write_decoy = |path: &Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nexit 0\n",
+                decoy_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for decoy in [
+        project_cwd.join("bun"),
+        project_cwd.join(".bun/bin/bun"),
+        isolated_home.join("bun"),
+        isolated_home.join(".bun/bin/bun"),
+        isolated_home.join(".config/magpie-rust/bun"),
+        fake_env_home.join(".bun/bin/bun"),
+        plugin_dir.join("bun"),
+    ] {
+        write_decoy(&decoy);
+    }
+
+    let plugin_entry = plugin_dir.join("index.mjs");
+    fs::write(
+        &plugin_entry,
+        format!(
+            r#"
+            export default {{
+              server: async () => ({{
+                tool: {{
+                  check: {{
+                    args: {{ type: "object", properties: {{}} }},
+                    execute() {{
+                      return {{
+                        home_is_cwd: process.env.HOME === process.cwd(),
+                        home_not_fake: process.env.HOME !== {fake},
+                        has_secret: Boolean(process.env.MAGPIE_PLUGIN_TEST_KEY),
+                        has_path: Boolean(process.env.PATH),
+                      }}
+                    }}
+                  }}
+                }}
+              }})
+            }}
+            "#,
+            fake = json!(fake_env_home),
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_magpie-rust");
+    let cfg = isolated_home.join(".config/magpie-rust/magpie-rust.env");
+
+    // Inspect, trust, enable, and register MCP route with minimal isolated env.
+    let inspect = Command::new(bin)
+        .env_clear()
+        .env("MAGPIE_RUST_CONFIG", &cfg)
+        .args([
+            "plugin",
+            "host",
+            "--json",
+            "inspect",
+            plugin_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let digest = serde_json::from_slice::<Value>(&inspect.stdout).unwrap()["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for args in [
+        vec![
+            "plugin",
+            "host",
+            "--json",
+            "trust",
+            "--name",
+            "calc",
+            plugin_dir.to_str().unwrap(),
+            "--sha256",
+            &digest,
+        ],
+        vec!["plugin", "host", "--json", "enable", "--name", "calc"],
+        vec![
+            "mcp", "add", "math", "--plugin", "calc", "--client", "claude",
+        ],
+    ] {
+        let out = Command::new(bin)
+            .env_clear()
+            .env("MAGPIE_RUST_CONFIG", &cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 1. Unset PATH and relative/isolated PATH must report Bun unavailable and never run decoys.
+    for path_opt in [
+        None,
+        Some(empty_path_dir.as_os_str().to_os_string()),
+        Some(std::ffi::OsString::from(".:./bin")),
+    ] {
+        let mut direct = Command::new(bin);
+        direct
+            .env_clear()
+            .env("HOME", &fake_env_home)
+            .env("MAGPIE_RUST_HOME", &isolated_home)
+            .env("MAGPIE_RUST_CONFIG", &cfg)
+            .current_dir(&project_cwd)
+            .args(["plugin", "host", "--json", "mcp", "--name", "calc"]);
+        if let Some(p) = &path_opt {
+            direct.env("PATH", p);
+        }
+        let out = direct.output().unwrap();
+        assert!(!out.status.success());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(err["error"].as_str().unwrap().contains("Bun unavailable"));
+
+        let mut probe = Command::new(bin);
+        probe
+            .env_clear()
+            .env("HOME", &fake_env_home)
+            .env("MAGPIE_RUST_HOME", &isolated_home)
+            .env("MAGPIE_RUST_CONFIG", &cfg)
+            .current_dir(&project_cwd)
+            .args(["mcp", "doctor", "--probe", "math", "--json", "--strict"]);
+        if let Some(p) = &path_opt {
+            probe.env("PATH", p);
+        }
+        let out = probe.output().unwrap();
+        assert!(!out.status.success());
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rows[0]["state"], "error");
+        assert_eq!(rows[0]["detail"], "bun_unavailable");
+        let hint = rows[0]["hint"].as_str().unwrap();
+        assert!(hint.contains("PATH"));
+        for secret in [&isolated_home, &fake_env_home, &project_cwd, &plugin_dir] {
+            assert!(!hint.contains(secret.to_str().unwrap()));
+        }
+        assert!(!decoy_marker.exists());
+    }
+
+    // 2. macOS GUI LaunchServices PATH must never execute decoys from cwd, --home, temp HOME, or plugin dir.
+    let gui_probe = Command::new(bin)
+        .env_clear()
+        .env("HOME", &fake_env_home)
+        .env("TMPDIR", &root)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("MAGPIE_RUST_CONFIG", &cfg)
+        .current_dir(&project_cwd)
+        .args(["mcp", "doctor", "--probe", "math", "--json"])
+        .output()
+        .unwrap();
+    assert!(gui_probe.status.success());
+    assert!(!decoy_marker.exists());
+    let rows: Value = serde_json::from_slice(&gui_probe.stdout).unwrap();
+    if rows[0]["state"] == "error" {
+        assert_eq!(rows[0]["detail"], "bun_unavailable");
+        let hint = rows[0]["hint"].as_str().unwrap();
+        assert!(hint.contains("PATH"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(hint.contains("~/.bun/bin/bun"));
+            assert!(hint.contains("/opt/homebrew/bin/bun"));
+            assert!(hint.contains("/usr/local/bin/bun"));
+        }
+    }
+
+    // 3. When Bun is on PATH (before or after GUI system dirs), PATH wins across probe and mcp serve.
+    let Some(real_bun) = std::env::var_os("MAGPIE_TEST_BUN") else {
+        return;
+    };
+    let trusted_bin = root.join("trusted-bin");
+    fs::create_dir_all(&trusted_bin).unwrap();
+    symlink(Path::new(&real_bun), trusted_bin.join("bun")).unwrap();
+    for path_val in [
+        format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", trusted_bin.display()),
+        format!("/usr/bin:/bin:/usr/sbin:/sbin:{}", trusted_bin.display()),
+    ] {
+        let probe = Command::new(bin)
+            .env_clear()
+            .env("HOME", &fake_env_home)
+            .env("TMPDIR", &root)
+            .env("PATH", &path_val)
+            .env("MAGPIE_RUST_CONFIG", &cfg)
+            .env("MAGPIE_PLUGIN_TEST_KEY", "sensitive")
+            .current_dir(&project_cwd)
+            .args(["mcp", "doctor", "--probe", "math", "--json", "--strict"])
+            .output()
+            .unwrap();
+        assert!(
+            probe.status.success(),
+            "probe failed for PATH={path_val}: {}",
+            String::from_utf8_lossy(&probe.stdout)
+        );
+        let rows: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(rows[0]["state"], "ok");
+        assert_eq!(rows[0]["tools"], 1);
+
+        let mut serve = Command::new(bin)
+            .env_clear()
+            .env("HOME", &fake_env_home)
+            .env("TMPDIR", &root)
+            .env("PATH", &path_val)
+            .env("MAGPIE_RUST_CONFIG", &cfg)
+            .env("MAGPIE_PLUGIN_TEST_KEY", "sensitive")
+            .current_dir(&project_cwd)
+            .args(["mcp", "serve", "--client", "claude"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = serve.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(serve.stdout.take().unwrap());
+        let mut read_frame = || {
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
+        )
+        .unwrap();
+        let _ = read_frame();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        let list = read_frame();
+        assert_eq!(list["result"]["tools"][0]["name"], "math__calc_check");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"math__calc_check","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        let call = read_frame();
+        drop(stdin);
+        let out = serve.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload: Value =
+            serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["home_is_cwd"], true);
+        assert_eq!(payload["home_not_fake"], true);
+        assert_eq!(payload["has_secret"], false);
+        assert_eq!(payload["has_path"], false);
+        assert!(!decoy_marker.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_stdio_mcp_works_under_gui_path_without_home_or_path_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let fake_home = root.join("fake-home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let cfg = fake_home.join(".config/magpie-rust/magpie-rust.env");
+
+    let script = root.join("plain_mcp.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"plain","version":"1.0"}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"env_check","description":"check","inputSchema":{"type":"object","properties":{}}}]}}'
+      ;;
+    *'"method":"tools/call"'*)
+      if [ -n "${HOME+x}" ]; then has_home=true; else has_home=false; fi
+      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\\"has_home\\":%s,\\"path\\":\\"%s\\"}"}]}}\n' "$has_home" "${PATH:-}"
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_magpie-rust");
+    let gui_path = "/usr/bin:/bin:/usr/sbin:/sbin";
+    let add = Command::new(bin)
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("TMPDIR", &root)
+        .env("PATH", gui_path)
+        .env("MAGPIE_RUST_CONFIG", &cfg)
+        .args([
+            "mcp",
+            "add",
+            "plain",
+            "--client",
+            "claude",
+            "--",
+            "/bin/sh",
+            script.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let probe = Command::new(bin)
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("TMPDIR", &root)
+        .env("PATH", gui_path)
+        .env("MAGPIE_RUST_CONFIG", &cfg)
+        .args(["mcp", "doctor", "--probe", "plain", "--json", "--strict"])
+        .output()
+        .unwrap();
+    assert!(
+        probe.status.success(),
+        "{}",
+        String::from_utf8_lossy(&probe.stdout)
+    );
+    let rows: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(rows[0]["state"], "ok");
+    assert_eq!(rows[0]["tools"], 1);
+
+    let mut serve = Command::new(bin)
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("TMPDIR", &root)
+        .env("PATH", gui_path)
+        .env("MAGPIE_RUST_CONFIG", &cfg)
+        .args(["mcp", "serve", "--client", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = serve.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(serve.stdout.take().unwrap());
+    let mut read_frame = || {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"test","version":"1"}}}}}}"#
+    )
+    .unwrap();
+    let _ = read_frame();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+    )
+    .unwrap();
+    let _ = read_frame();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"plain__env_check","arguments":{{}}}}}}"#
+    )
+    .unwrap();
+    let call = read_frame();
+    drop(stdin);
+    let out = serve.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value =
+        serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["has_home"], false);
+    assert_eq!(payload["path"], gui_path);
+}

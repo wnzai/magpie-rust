@@ -47,6 +47,8 @@ const PROBE_DETAIL_KEYS = {
   plugin_unregistered: "extProbeDetailPluginUnregistered",
   plugin_changed: "extProbeDetailPluginChanged",
   bun_unavailable: "extProbeDetailBunUnavailable",
+  plugin_host_missing: "extHostMissing",
+  plugin_host_mismatch: "extHostMismatch",
 };
 const SAFE_PROTOCOL_RE = /^[0-9A-Za-z._-]{1,32}$/;
 const SAFE_DIGEST_PREFIX_RE = /^[0-9a-f]{6,16}$/i;

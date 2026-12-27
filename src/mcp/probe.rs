@@ -52,6 +52,30 @@ fn category(message: &str) -> &'static str {
 }
 
 async fn check(name: &str, server: &Server) -> Value {
+    // A second installation may successfully read the same registry. Running
+    // it would validate the wrong executable, even if discovery succeeded.
+    if let Target::Stdio { argv } = &server.target
+        && let Some(plugin) = config::standard_plugin_route(argv)
+        && !stdio::local_host(argv)
+    {
+        let (why, detail, reason) = match std::fs::metadata(&argv[0]) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                "notfound",
+                "plugin_host_missing",
+                "Registered plugin host executable was not found.",
+            ),
+            _ => (
+                "refused",
+                "plugin_host_mismatch",
+                "Use the original executable or switch to the intended installation.",
+            ),
+        };
+        let hint = format!(
+            "{reason} With the same configuration root, run: mcp relink {name} --plugin {plugin}"
+        );
+        return json!({"name": name, "state": "error", "why": why, "detail": detail, "hint": hint,
+            "protocol": null, "list_ms": 0, "tools": 0, "clients": {}});
+    }
     let started = Instant::now();
     let mut version = None;
     let result = inspect(server, &mut version)
@@ -64,8 +88,8 @@ async fn check(name: &str, server: &Server) -> Value {
             let why = category(message);
             row["why"] = json!(why);
             row["state"] = json!(if why == "auth" { "auth" } else { "error" });
-            if matches!(why, "exited" | "protocol")
-                && let Target::Stdio { argv } = &server.target
+            if let Target::Stdio { argv } = &server.target
+                && matches!(why, "exited" | "protocol")
                 && stdio::local_host(argv)
                 && let Some((detail, hint)) = crate::plugin::mcp_start_issue(argv)
             {

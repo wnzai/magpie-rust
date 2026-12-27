@@ -67,7 +67,7 @@ For an exact registration, `visible_servers` counts enabled servers available to
 
 ## Scope & Isolation Boundaries (`--project` vs `--home` vs `--global`)
 
-`magpie-rust mcp-client` **never writes to your real global home directory by default**.
+Global client configuration is changed only with explicit `--global`. Project connections keep a lock and an ownership record in the current OS user's Magpie-Rust state directory. This also applies when you pass `--home` alongside `--project`. In the table below, “ignored” describes how client files are selected. See [project state storage](#project-state-storage-legacy-migration--recovery) for record locations.
 
 | Scope flag(s) | Config files touched | Command registered | Host env overrides (`CODEX_HOME`, `XDG_CONFIG_HOME`, etc.) |
 | --- | --- | --- | --- |
@@ -78,7 +78,7 @@ For an exact registration, `visible_servers` counts enabled servers available to
 | `--global` *(explicit opt-in)* | Real user-global files under `$HOME` | `/abs/magpie-rust mcp serve --client <NAME>` | Respected per upstream client |
 
 - `--global` is mutually exclusive with both `--project` and `--home`.
-- **Symlink boundary enforcement:** In `--project` and `--home` modes, `mcp-client` inspects every existing parent directory, symlink, and final target path — including `.magpie-rust.json` proxy markers, lock files (`mcp-client-*.lock`), and binding-state metadata (`mcp-created-*.json`). Metadata files never follow symlinks, and any symlink resolving outside the isolated root — or any dangling symlink — is rejected on both reads (`preview`/`status`) and writes (`connect`/`disconnect`).
+- **Symlink & state-path boundary enforcement:** In `--project` and `--home` modes, `mcp-client` inspects every existing parent directory, symlink, and final target path — including `.magpie-rust.json` proxy markers, lock files (`mcp-client-*.lock`), and binding-state metadata (`mcp-created-*.json`). Metadata directories (`magpie-rust`, `locks`) and metadata files never follow symlinks, unsafe environment paths (relative paths, `..`, non-directories, or missing `HOME`/`XDG_CONFIG_HOME` in `--project` mode) are rejected, and any symlink resolving outside an isolated root — or any dangling symlink — is rejected on both reads (`preview`/`status`) and writes (`connect`/`disconnect`).
 
 ---
 
@@ -117,10 +117,12 @@ Verified directly against upstream `different-ai/openwork` (`v0.18.83` and pre-P
    - Upstream OpenWork `v0.18.83` (`apps/server/src/jsonc.ts` `readJsoncFile`) passes raw file text directly to `jsonc-parser` without stripping a leading UTF-8 BOM (`EF BB BF`), causing BOM-prefixed `opencode.json(c)` files to be marked `invalid` with an empty MCP inventory.
    - `mcp-client` **explicitly refuses** UTF-8 BOM OpenWork workspace configs in `connect`, `disconnect`, `preview`, and `status` (never false-reporting `connected`), and prints a lossless BOM-removal command so you can fix the file safely without losing comments or formatting.
 
-4. **Flat `mcp.<name>` (OpenWork) vs nested `mcp.servers.<name>` (OpenCode v2):**
+4. **Flat `mcp.<name>` (OpenWork) vs nested `mcp.servers.<name>` (OpenCode v2) and `.opencode/opencode.json(c)` protection:**
    - In `different-ai/openwork` `v0.18.83` (`apps/server/src/mcp.ts`), `getMcpConfig()` enumerates every object-valued key directly under `config.mcp` without unpacking `mcp.servers`, while `validateMcpConfig()` validates entries on write/toggle paths (`addMcp`, `setMcpEnabled`). Pre-`v0.18` OpenWork (`1e74bee9`) used the same flat layout.
-   - In OpenCode v2 (`opencode.ai/docs/mcp-servers`, `opencode.ai/config.json`, OpenCode `v2.4.6`), servers live under `mcp.servers.<name>`.
-   - Mixing flat `mcp.magpie-rust` into a file that already has an OpenCode v2 `mcp.servers` map causes OpenWork's inventory to list `"servers"` as a server entry alongside `"magpie-rust"`. `mcp-client` rejects flat/nested layout mixing in the same file, and both `preview all --project <DIR>` and `connect all --project <DIR>` detect and reject OpenWork/OpenCode target-file collisions (including when OpenCode creating root `opencode.json(c)` would shadow `.opencode/opencode.json(c)`). Use `connect openwork --project <DIR>` or `connect opencode --project <DIR>` individually, or keep OpenWork and OpenCode in separate directories (or bind `opencode` under `--home <DIR>`).
+   - In OpenCode v2 (`opencode.ai/docs/mcp-servers`, `opencode.ai/config.json`, OpenCode `v2.4.6`), servers live under `mcp.servers.<name>`. Verified against real `opencode-ai@1.19.6`, OpenCode also reads flat `mcp.<name>` entries (unpacking `mcp.servers` into flat entries at load time) and loads both root `<project>/opencode.json(c)` and `<project>/.opencode/opencode.json(c)`, merging them with `.opencode/opencode.json(c)` taking precedence over root on same-name servers.
+   - **Symmetric flat/nested layout guard:** `mcp-client` rejects flat/nested layout mixing in **both** directions across `--project`, `--home`, and `--global` — `openwork` rejects files containing a nested `mcp.servers` map, and `opencode` rejects files containing any flat `mcp.<name>` entry (including other user servers such as `mcp.user-local` or a flat server literally named `mcp.servers`), never mutating the file on refusal.
+   - **Single-client and batch `.opencode/opencode.json(c)` shadowing guard:** When `<DIR>/.opencode/opencode.jsonc` or `<DIR>/.opencode/opencode.json` exists, both single-client (`preview`/`connect`/`status opencode --project <DIR>`) and batch (`preview`/`connect all --project <DIR>`) refuse to create or update root `<DIR>/opencode.json(c)` so OpenWork's `.opencode` workspace config is never shadowed and OpenCode's multi-file precedence is never made ambiguous. Unrelated metadata such as `.opencode/openwork.json` does not trigger this guard. Use `connect openwork --project <DIR>`, bind `opencode` under `--home <DIR>`, or use a separate project directory.
+   - **Safe undo of pre-existing wrong wiring:** If an earlier version already wrote a verified Magpie-Rust-managed `mcp.servers.magpie-rust` entry into a flat `opencode.json(c)` or created a shadowing root `opencode.json(c)` alongside `.opencode/opencode.json(c)`, `disconnect opencode` (and `disconnect all`) still allows surgically removing only the managed `mcp.servers.magpie-rust` entry (pruning empty `"servers"`, or removing an untouched shadowing root file) while preserving existing flat servers, comments, and `.opencode/opencode.json(c)`. Unmanaged entries remain strictly protected.
 
 5. **Known OpenWork `v0.18.83` operational limits:**
    - In static inventory inspection (`listMcpFromRuntimeSnapshot` / `inspectMcpLayersFromRuntimeSnapshot`), when a same-name entry exists in both `runtime.sqlite` (`config.remote`) and the static workspace file (`config.project`), `listMcpFromRuntimeSnapshot` returns `config.remote` and `inspectMcpLayersFromRuntimeSnapshot` reports a `config.remote`/`config.project` collision. (Full OpenWork runtime engine precedence when org policies like `isolateProjectConfig` are active depends on deployment configuration.)
@@ -141,14 +143,55 @@ Verified directly against upstream `different-ai/openwork` (`v0.18.83` and pre-P
 - **Newly created vs pre-existing/user-modified files on `disconnect`:**
   - If `connect` created a brand-new config file and you have not modified it since, `disconnect` removes that file cleanly (no leftover empty `{}` or empty container).
   - If the file already existed before `connect`, or if you added comments, keys, or other MCP servers after `connect`, `disconnect` keeps the file, surgically removes only `"magpie-rust"`, preserves all subsequent edits (including comments added inside the managed entry in JSONC and Codex TOML), and retains `"mcpServers": {}` in dedicated MCP files (`.mcp.json` / `.cursor/mcp.json`) so strict client schemas (such as Claude Code) remain valid.
-- **Exact binary ownership & package upgrade resilience:**
+- **Exact binary ownership, `--home` disconnect protection & package upgrade resilience:**
   - Invoking via a stable symlink (such as Homebrew `bin/magpie-rust`) records the stable symlink path rather than a versioned Cellar path.
-  - When a previously registered versioned path (recorded in Magpie-Rust's verified binding metadata) is replaced by an upgrade, `status` reports `connected_outdated` and `connect` migrates it cleanly.
+  - When a previously registered versioned path (recorded in Magpie-Rust's verified binding metadata) is replaced by an upgrade, `status` reports `connected_outdated`, `connect` migrates it cleanly, and `disconnect` still removes it when the `--home` matches.
+  - **Switching `--home` vs accidental `disconnect`:** For the same OS user, `connect` explicitly migrates a project binding from `--home A` to `--home B` (or between default home and `--home`). By contrast, `disconnect` (both single-client and `all`) refuses to remove a project binding if the requested `--home` does not match the bound `--home`, leaving all files untouched and printing the exact `--home` flag needed to switch back to the original home (or migrate via `connect` first).
   - Any pre-existing `"magpie-rust"` entry without a matching Magpie-Rust binding record — including a hand-written entry with the exact binary and arguments, or a different binary sharing the `magpie-rust` basename — is always reported as `conflict` and never auto-claimed, overwritten, or deleted.
 - **Coexistence with v0.13.4 HTTP proxy wiring (`src/clients.rs`):**
   - Project-scoped MCP wiring (`--project <DIR>`) and Claude/Cursor home MCP files (`~/.claude.json`, `~/.cursor/mcp.json`) are separate from `src/clients.rs` proxy files and coexist with zero conflict.
   - If a home/global file (`~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.config/opencode/opencode.json`) has an active `src/clients.rs` proxy marker (`<file>.magpie-rust.json`), `mcp-client` detects it and refuses in-place edits so `magpie-rust doctor` and `magpie-rust disconnect` remain 100% intact. Use `--project <DIR>` or disconnect the proxy before wiring global MCP.
   - Manual/unmanaged proxy fields (without a `.magpie-rust.json` marker) are preserved losslessly.
+
+---
+
+## Project State Storage, Legacy Migration & Recovery
+
+### Where Project Locks & Ownership Records Live
+
+Project-scoped (`--project <DIR>`) lock files (`mcp-client-<sha256>.lock`) and secret-free ownership records (`mcp-created-<sha256>.json`) are **never stored inside the project directory and never stored in `$TMPDIR`**. Instead, they live in the current OS user's stable state directory (with `0700` directory and `0600` file permissions on Unix):
+
+1. `$XDG_CONFIG_HOME/magpie-rust/locks/` (when `XDG_CONFIG_HOME` is set to an absolute, `..`-free path)
+2. `$HOME/.config/magpie-rust/locks/` (default on macOS and Linux)
+3. `%APPDATA%\magpie-rust\locks\` or `%USERPROFILE%\.config\magpie-rust\locks\` (Windows)
+
+Because this directory belongs to the current OS user rather than `--home` or `$TMPDIR`:
+- Rebooting, opening a new shell session, or clearing `$TMPDIR` no longer breaks `status`, binary-upgrade migration (`connect`), or `disconnect`.
+- Running commands for the same project with different `--home` flags (or without `--home`) shares the exact same cross-command file lock and ownership record, allowing explicit `connect` migration (`--home A` -> `--home B`) while blocking accidental `disconnect` from a mismatched `--home`.
+- Standalone `--home <DIR>` (without `--project`) continues storing its metadata strictly inside `<DIR>/.config/magpie-rust/locks/`.
+
+### Automatic Migration from Legacy `$TMPDIR` Records (`v0.14.1`)
+
+Earlier `v0.14.1` builds stored `--project` ownership records under `$TMPDIR/magpie-rust-mcp-locks/`. When no primary record exists yet in the stable user state directory:
+
+- **Read-only commands (`status`, `preview`)** inspect a valid, current-user-owned, non-symlink, non-world-writable legacy record in `$TMPDIR/magpie-rust-mcp-locks/` **without writing or migrating any files** and note that the record is still in the legacy temporary directory.
+- **`connect`** migrates the verified ownership record into the stable user state directory (including when the project file is already up to date) and cleans up the legacy temporary file once the commit succeeds.
+- **`disconnect`** removes the managed entry, removes the primary record (if present), and cleans up the legacy temporary record after commit so stale metadata cannot resurface.
+- Symlinked, non-regular, world-writable, corrupt, or incomplete legacy files (missing `registered_command` / `registered_args`) are never trusted or followed and never claim hand-written entries.
+
+### Recovery If Legacy `$TMPDIR` Records Were Already Lost
+
+If a project was connected with an earlier build and `$TMPDIR` was cleared (for example, after a reboot or temp cleanup) before upgrading, Magpie-Rust will report `status: "conflict"` and refuse to overwrite or delete the entry because no verified ownership record exists and Magpie-Rust never auto-claims unrecorded `"magpie-rust"` entries.
+
+To recover safely:
+
+1. Inspect the reported client config file (`status <client> --project <DIR>`) and verify that the `"magpie-rust"` entry is your own previous Magpie-Rust binding.
+2. Remove **only** the `"magpie-rust"` entry from that config file (leaving all other MCP servers, comments, and settings intact):
+   - Claude Code / Gemini CLI / Cursor: remove `"magpie-rust"` under `"mcpServers"`.
+   - Codex: remove the `[mcp_servers.magpie-rust]` table in `.codex/config.toml`.
+   - OpenCode v2: remove `"magpie-rust"` under `"mcp"."servers"`.
+   - OpenWork: remove `"magpie-rust"` under flat `"mcp"`.
+3. Re-run `magpie-rust [--home <HOME>] mcp-client connect <client> --project <DIR>` to re-register the entry and create a persistent ownership record in your stable user state directory.
 
 ---
 

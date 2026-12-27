@@ -44,14 +44,31 @@ magpie-rust --home ./demo mcp-client connect openwork --project ./my-project
 magpie-rust --home ./demo mcp-client status openwork --project ./my-project
 ```
 
+快捷入口沿用 stdio 格式，自动解析当前程序的绝对路径并保留已验证的安装链接。`--plugin` 与 `--url` 和 `--` 后的命令互斥。同名登记会失败，原策略和锁定记录保留。禁用插件或修改源码后，插件宿主会拒绝调用。
+
+### 迁移已有路由
+
+只在保留了原路由的情况下执行。若已运行 `mcp remove math`，请重新登记。
+
+当同时存在多个安装路径（例如 CLI 与桌面版内置 CLI）或原可执行文件路径移动、删除后，当前程序不会静默替换宿主路径，也不会向其他二进制转发额外配置。请使用相同配置目录显式切换：
+
+```sh
+magpie-rust --home ./demo mcp relink math --plugin calc
+magpie-rust --home ./demo mcp doctor --probe math --json --strict
+```
+
+`mcp relink` 复用与 `mcp add --plugin` 相同的信任、启用和源码摘要检查，不会执行旧程序或插件代码。它只允许更新标准同插件 argv（`[绝对路径, "plugin", "host", "mcp", "--name", PLUGIN]`）的既有路由，仅替换宿主路径并刷新 `generation`，完整保留既有客户端范围、策略、超时、`pin` 和禁用状态；不同插件名、HTTP 服务、自定义 argv 或校验失败都会直接报错且不修改 `mcp.json` 与 `mcp.approved`。
+
+迁移后还要核对客户端启动命令。运行 `magpie-rust --home ./demo mcp-client status openwork --project ./my-project`。若显示 `connected_outdated`，用目标安装的可执行文件依次运行上面的 `preview` 和 `connect`，再重新加载引擎。仅运行 `relink` 不会改写客户端项目。
+
+### 撤销接入
+
 要撤销项目接入并移除这条路由，先关闭测试项目。以下命令保留插件本身。
 
 ```sh
 magpie-rust --home ./demo mcp-client disconnect openwork --project ./my-project
 magpie-rust --home ./demo mcp remove math
 ```
-
-快捷入口沿用 stdio 格式，自动解析当前程序的绝对路径并保留已验证的安装链接。`--plugin` 与 `--url` 和 `--` 后的命令互斥。同名登记会失败，原策略和锁定记录保留。禁用插件或修改源码后，插件宿主会拒绝调用。
 
 ### 主动探测与工具锁定
 
@@ -73,7 +90,12 @@ magpie-rust --home ./demo mcp pin local --revoke
 - `plugin_unregistered` 先审阅来源，再执行 `plugin host inspect`、`trust` 和 `enable`。
 - `plugin_disabled` 核对批准内容后执行 `plugin host enable --name NAME`。
 - `plugin_changed` 检查源码和新摘要，重新审阅后再批准并启用。
-- `bun_unavailable` 安装 Bun，将其目录加入运行探测的进程的 PATH。
+- `bun_unavailable` 安装 Bun，将其目录加入运行探测的进程的 PATH。macOS 用户还可以检查[标准安装位置](plugin-host.zh-CN.md)。
+
+对于指向缺失路径或另一可执行文件的标准本地插件路由，离线 `mcp doctor` 会给出安全提示（不启动任何进程、不泄露路径）。`doctor --probe` 会在启动前返回 `notfound` 或 `refused`，并附上对应的 `detail` 与 `hint`。
+
+- `plugin_host_missing` 原宿主路径已不存在；在同一配置目录使用目标程序运行 `mcp relink NAME --plugin PLUGIN`。
+- `plugin_host_mismatch` 路由指向其他可执行文件；继续使用原程序，或在同一配置目录使用当前程序显式运行 `mcp relink NAME --plugin PLUGIN`。
 
 首次 `pin` 直接锁定完整工具目录。再次执行只显示差异与审阅摘要，最多展示 20 条，`+`、`-`、`~` 分别表示新增、删除和字段变化。确认时用 `--accept` 加上完整摘要。后端目录或登记内容变化会使旧摘要失效。撤销后所有工具被拒绝，直至重新审阅和批准。禁用保留锁定，删除服务同时删除锁定。
 
@@ -117,14 +139,31 @@ magpie-rust --home ./demo mcp-client connect openwork --project ./my-project
 magpie-rust --home ./demo mcp-client status openwork --project ./my-project
 ```
 
+The shortcut saves the existing stdio format with the current executable's absolute path, preserving a verified installation symlink. Choose one of `--plugin`, `--url` or a command after `--`. A duplicate name fails and preserves existing policies and pins. The host rejects calls after disabling the plugin or changing its source.
+
+### Move an existing route
+
+Use this only while the route exists. If you already ran `mcp remove math`, register it again.
+
+If multiple installations exist (for example, a standalone CLI and the Desktop bundled CLI) or the original binary moved or was removed, the router never switches executables silently or forwards extra configuration to a different binary. Switch the host path explicitly under the same configuration root:
+
+```sh
+magpie-rust --home ./demo mcp relink math --plugin calc
+magpie-rust --home ./demo mcp doctor --probe math --json --strict
+```
+
+`mcp relink` reuses the same trust, enabled, and source-digest checks as `mcp add --plugin` without invoking the old executable or running plugin code. It only updates existing routes with the exact standard same-plugin argv (`[absolute_exe, "plugin", "host", "mcp", "--name", PLUGIN]`), replaces only the host path, refreshes `generation`, and preserves existing clients, policies, timeout, pin, and disabled state. Different plugins, HTTP servers, custom argvs, or failed checks abort without modifying `mcp.json` or `mcp.approved`.
+
+After relinking, check the client launch command with `magpie-rust --home ./demo mcp-client status openwork --project ./my-project`. For `connected_outdated`, repeat the preview and connect steps using the intended installation, then reload the engine. Relinking alone leaves client projects untouched.
+
+### Disconnect the project
+
 To undo this setup, close the project first. These commands remove the project binding and route while keeping the plugin itself.
 
 ```sh
 magpie-rust --home ./demo mcp-client disconnect openwork --project ./my-project
 magpie-rust --home ./demo mcp remove math
 ```
-
-The shortcut saves the existing stdio format with the current executable's absolute path, preserving a verified installation symlink. Choose one of `--plugin`, `--url` or a command after `--`. A duplicate name fails and preserves existing policies and pins. The host rejects calls after disabling the plugin or changing its source.
 
 ### Active checks and tool pins
 
@@ -146,7 +185,12 @@ For a standard `plugin host mcp` command pointing to the current executable, a f
 - `plugin_unregistered` Review the source, then inspect, trust and enable the plugin.
 - `plugin_disabled` Check the approval and run `plugin host enable --name NAME`.
 - `plugin_changed` Inspect the source and review its new digest before trusting and enabling it again.
-- `bun_unavailable` Install Bun and add its directory to the probe process's PATH.
+- `bun_unavailable` Install Bun and add its directory to the probe process's PATH. On macOS also check the [standard installation locations](plugin-host.md).
+
+For a standard local plugin route whose host binary is missing or differs from the current executable, offline `mcp doctor` prints a redacted relink note without starting any process, and `doctor --probe` returns `notfound` or `refused` before launching it. Check these details for recovery.
+
+- `plugin_host_missing` The registered host executable was not found; run `mcp relink NAME --plugin PLUGIN` with the intended binary under the same configuration root.
+- `plugin_host_mismatch` The route points to a different executable than the current binary; use the original binary or explicitly run `mcp relink NAME --plugin PLUGIN` with this binary under the same configuration root.
 
 The first `pin` records the entire catalog. Run it again to review up to 20 additions, removals and changed fields. Pass the full review digest to `--accept`. The CLI discovers again and checks the digest against the registration, prior pin and new catalog. A concurrent update invalidates the review. Revocation denies all tools until a new snapshot is approved. Disabling preserves the pin. Removing the server deletes it.
 
