@@ -726,4 +726,59 @@ describe("dashboard attribution and cooldowns", () => {
       expect(root.textContent).not.toContain("NaNs");
     },
   );
+
+  it("renders OAuth source/refresh health, window-scoped breakdowns, task tokens, and trace filters", async () => {
+    const mock = structuredClone(runningMock);
+    const st = mock.status;
+    st.current_provider = "openai";
+    st.providers[0].auth = "oauth";
+    st.providers[0].oauth = {
+      provider: "claude",
+      configured: true,
+      status: "valid",
+      has_refresh_token: true,
+      expires_in_seconds: 5400,
+      import_source: "claude",
+      plan: "max",
+      refresh_health: { state: "healthy", success_count: 2, failure_count: 0 },
+    };
+    st.usage_windows.today.by_provider = {
+      openai: { requests: 12, input_tokens: 50000, output_tokens: 2000, total_tokens: 52000, cost_usd: 0.42 },
+    };
+    st.tasks[0].total_tokens = 853200;
+    st.tasks[0].cache_read_tokens = 600000;
+    st.tasks[0].cost_usd = 1.25;
+    st.recent_requests[1].failover_from = "anthropic";
+    st.recent_requests[1].failover_reason = "http_429";
+
+    const { app, root } = await mount(mock, ["en"]);
+    app.stop();
+
+    // OAuth source & healthy refresh state rendered
+    const firstProv = root.querySelector('[data-testid="provider"]');
+    expect(firstProv.textContent).toContain("source: claude");
+    expect(firstProv.textContent).toContain("Refresh healthy");
+
+    // Task tokens & cost rendered
+    expect(root.querySelector('[data-testid="task"]').textContent).toContain("total 853.2k");
+    expect(root.querySelector('[data-testid="task"]').textContent).toContain("$1.25");
+
+    // Failover source & reason displayed in recent requests
+    expect(root.querySelector('[data-testid="recent-requests"]').textContent).toContain("failover:anthropic(http_429)");
+
+    // Window switching updates breakdown rows to Today's by_provider
+    root.querySelector('[data-quota-window="today"]').click();
+    const breakdown = root.querySelector('[data-testid="usage-breakdown"]').textContent;
+    expect(breakdown).toContain("openai");
+    expect(breakdown).toContain("52.0k");
+    expect(breakdown).not.toContain("deepseek");
+
+    // Trace filter pills work for Failovers and Blocked
+    root.querySelector('[data-trace-filter="failover"]').click();
+    expect(root.querySelectorAll('[data-testid="request-row"]')).toHaveLength(1);
+    root.querySelector('[data-trace-filter="blocked"]').click();
+    expect(root.querySelectorAll('[data-testid="request-row"]')).toHaveLength(2);
+    root.querySelector('[data-trace-filter="all"]').click();
+    expect(root.querySelectorAll('[data-testid="request-row"]')).toHaveLength(5);
+  });
 });

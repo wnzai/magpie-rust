@@ -73,6 +73,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     quotaWindow: "all",
     quotaDim: "provider",
     errorsOnly: false,
+    traceFilter: "all",
     busy: false,
     timer: null,
   };
@@ -128,6 +129,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         </nav>
         <div class="controls">
           <span class="pill ${g.running ? "ok" : "off"}" data-testid="gateway-state">${escape(state)}</span>
+          ${g.running ? `<button type="button" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
           <button class="primary" data-action="toggle" ${app.busy || !app.setup?.configured ? "disabled" : ""}>${g.running ? t("stop") : t("start")}</button>
           <button type="button" class="theme-btn" data-action="theme" aria-label="${escape(t("themeToggle"))}" aria-pressed="${dark}"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
           <label class="lang">${t("language")}
@@ -220,7 +222,11 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const provider = safeOAuthProvider(o.provider);
     const plan = safePlan(o.plan);
     const hasRefresh = Boolean(o.has_refresh_token);
-    const exp = relativeExpiry(o.expires_at_unix_s);
+    const exp = o.expires_in_seconds != null && Number.isFinite(Number(o.expires_in_seconds))
+      ? relativeExpiry(Math.floor(Date.now() / 1000) + Number(o.expires_in_seconds))
+      : relativeExpiry(o.expires_at_unix_s);
+    const importSource = safeOAuthProvider(o.import_source) || (o.import_source === "magpie" ? "magpie" : null);
+    const rh = o.refresh_health ?? {};
     const statusMeta = {
       valid: { dot: "on", cls: "ok", label: t("oauthStatusValid") },
       expiring_soon: { dot: "warn", cls: "amber", label: t("oauthStatusExpiring") },
@@ -229,10 +235,21 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       missing: { dot: "", cls: "warn", label: t("oauthStatusMissing") },
     }[status] ?? { dot: "", cls: "", label: status };
     const metaParts = [];
+    if (importSource) {
+      metaParts.push(escape(t("oauthSource", { source: importSource })));
+    }
     if (exp) {
       metaParts.push(escape(exp.state === "future" ? t("oauthExpiresIn", { time: exp.label }) : t("oauthExpiredAgo", { time: exp.label })));
     }
-    metaParts.push(escape(hasRefresh ? t("oauthAutoRefresh") : t("oauthManualReimport")));
+    if (rh.state === "healthy") {
+      metaParts.push(escape(t("oauthRefreshHealthy")));
+    } else if (rh.state === "relogin_required") {
+      metaParts.push(escape(t("oauthRefreshRelogin")));
+    } else if (rh.state === "degraded" && rh.last_error_code) {
+      metaParts.push(escape(t("oauthRefreshDegraded", { code: rh.last_error_code })));
+    } else {
+      metaParts.push(escape(hasRefresh ? t("oauthAutoRefresh") : t("oauthManualReimport")));
+    }
     let cmdHint = "";
     if (status === "expired" || status === "expiring_soon" || status === "refresh_required") {
       const cmd = hasRefresh
@@ -320,7 +337,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const hasAnyOAuth = providers.some((p) => p.auth === "oauth");
     const rows = providers.map((p) => {
       const u = used[p.name] ?? {};
-      const live = p.enabled && current.startsWith(p.base_url);
+      const live = p.enabled && (st.current_provider === p.name || (current && p.base_url && current.startsWith(p.base_url)));
       const configured = Boolean(p.api_key_configured || p.oauth?.configured);
       const oa = oauthPresentation(p);
       const dotClass = !p.enabled ? "" : oa ? oa.statusMeta.dot : configured ? "on" : "";
@@ -334,9 +351,15 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           : live
             ? `<span class="tag live">${t("current")}</span>`
             : "";
-      const metaLine = oa
-        ? `<div class="provider-meta" data-testid="oauth-meta"><span>${oa.metaParts.join(" · ")}</span>${oa.cmdHint}</div>`
+      const totTok = u.total_tokens ?? ((u.input_tokens ?? 0) + (u.output_tokens ?? 0));
+      const tokMeta = totTok > 0
+        ? `<span>${escape(t("tokensTotal", { n: num(totTok) }))} (${escape(num(u.input_tokens ?? 0))}/${escape(num(u.output_tokens ?? 0))}${u.cache_read_tokens ? ` · rd ${escape(num(u.cache_read_tokens))}` : ""}) · ${escape(cost(u))}</span>`
         : "";
+      const metaLine = oa
+        ? `<div class="provider-meta" data-testid="oauth-meta"><span>${oa.metaParts.join(" · ")}</span>${tokMeta}${oa.cmdHint}</div>`
+        : tokMeta
+          ? `<div class="provider-meta">${tokMeta}</div>`
+          : "";
       return providerRow(p.name, `<span class="dot ${dotClass}"></span>
           <strong class="mono">${escape(p.name)}</strong><span class="muted mono small">${escape(p.protocol)}</span>${oauthBadge}${state}
           <span class="muted mono small push">${escape(num(u.requests ?? 0))} ${t("attempts")}${u.status_429 || u.status_503 ? ` · <b class="bad">${escape(u.status_429 ?? 0)}×429 ${escape(u.status_503 ?? 0)}×503</b>` : ""}</span>`, metaLine);
@@ -359,7 +382,11 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         return `<li class="${i === 0 ? "first" : ""}${isExpired ? " is-expired" : ""}"><code>${roleTag}${escape(x.spec)}</code></li>`;
       }).join("")}</ol></div>`;
     }).join("");
-    const events = (st.failovers ?? []).slice(-3).reverse().map((e) => `<li><span class="mono muted">${escape(clock(e.time_unix_ms))}</span> <code>${escape(e.reason)}</code> <span class="mono">${escape(String(e.from ?? "").replace(/^https?:\/\//, ""))} → ${escape(String(e.to ?? "").replace(/^https?:\/\//, ""))}</span></li>`).join("");
+    const events = (st.failovers ?? []).slice(-3).reverse().map((e) => {
+      const from = e.provider_from || String(e.from ?? "").replace(/^https?:\/\//, "");
+      const to = e.provider_to || String(e.to ?? "").replace(/^https?:\/\//, "");
+      return `<li><span class="mono muted">${escape(clock(e.time_unix_ms))}</span> <code>${escape(e.reason)}</code> <span class="mono">${escape(from)} → ${escape(to)}${e.group ? ` [group/${escape(e.group)}]` : ""}</span></li>`;
+    }).join("");
     return `<section class="card" data-testid="routes"><div class="card-head"><h2>${t("providers")}</h2>${hasAnyOAuth ? `<span class="tag ok">${escape(t("oauthZeroPii"))}</span>` : ""}<span class="tag ${st.failover_count ? "live" : ""}">${t("failovers")} · ${escape(st.failover_count ?? 0)}</span></div>
       <div class="cooldowns">${cooldownBadges(st)}</div>
       <div class="providers">${rows || servers(st.upstreams)}</div>
@@ -396,7 +423,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const l = st.usage_ledger;
     if (!l) return "";
     const win = app.quotaWindow;
-    const tot = (win !== "all" && st.usage_windows?.[win]) ? st.usage_windows[win] : (l.totals ?? {});
+    const winObj = (win !== "all" && st.usage_windows?.[win]) ? st.usage_windows[win] : null;
+    const tot = winObj ?? (l.totals ?? {});
     const cacheRead = tot.cache_read_tokens ?? 0;
     const cacheWrite = tot.cache_write_tokens ?? 0;
     const hitPct = tot.cache_hit_rate_pct ?? (tot.input_tokens ? Math.min(100, Math.round((cacheRead / tot.input_tokens) * 1000) / 10) : 0);
@@ -410,13 +438,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const rate = burn.unpriced_requests && !burn.usd_per_hour
       ? t("unpriced")
       : usd(burn.usd_per_hour ?? 0) + "/h" + (burn.unpriced_requests ? " + " + t("unpriced") : "");
-    const dimMap = app.quotaDim === "model"
-      ? (l.by_model ?? {})
-      : app.quotaDim === "client"
-        ? (l.by_client ?? {})
-        : (l.by_provider ?? {});
-    const by = Object.entries(dimMap).sort((a, b) => ((b[1].input_tokens ?? 0) + (b[1].output_tokens ?? 0)) - ((a[1].input_tokens ?? 0) + (a[1].output_tokens ?? 0)));
-    const max = Math.max(1, ...by.map(([, b]) => (b.input_tokens ?? 0) + (b.output_tokens ?? 0)));
+    const dimKey = app.quotaDim === "model" ? "by_model" : app.quotaDim === "client" ? "by_client" : "by_provider";
+    const dimMap = winObj?.[dimKey] ?? l[dimKey] ?? {};
+    const by = Object.entries(dimMap).sort((a, b) => ((b[1].total_tokens ?? ((b[1].input_tokens ?? 0) + (b[1].output_tokens ?? 0))) - (a[1].total_tokens ?? ((a[1].input_tokens ?? 0) + (a[1].output_tokens ?? 0)))));
+    const max = Math.max(1, ...by.map(([, b]) => b.total_tokens ?? ((b.input_tokens ?? 0) + (b.output_tokens ?? 0))));
     const winTabs = [["today", "windowToday"], ["7d", "window7d"], ["all", "windowAll"]]
       .map(([w, key]) => `<button class="seg-btn ${win === w ? "on" : ""}" data-quota-window="${w}">${t(key)}</button>`).join("");
     const dimTabs = [["provider", "dimProvider"], ["model", "dimModel"], ["client", "dimClient"]]
@@ -458,10 +483,13 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       ...rl.map((w) => {
         const p = Math.min(100, Math.round(w.used_percent ?? 0));
         const cls = p >= 90 ? "full" : p >= 80 ? "warn" : "";
+        const remPart = w.remaining != null && w.limit != null && w.unit !== "%"
+          ? `${num(w.remaining)}/${num(w.limit)} · `
+          : "";
         const reset = w.reset_in_seconds != null ? ` · ${t("resetsIn", { time: countdown(w.reset_in_seconds) })}` : "";
         return `<div class="budget" data-testid="quota-window">
           <div class="budget-head"><span class="mono">${escape(w.provider)} · ${escape(w.window)}</span>
-            <span class="mono">${w.used_percent != null ? `${Number(w.used_percent).toFixed(1)}%` : "–"}${reset}</span></div>
+            <span class="mono">${remPart}${w.used_percent != null ? `${Number(w.used_percent).toFixed(1)}%` : "–"}${reset}</span></div>
           <div class="meter" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><span class="${cls}" style="width:${p}%"></span></div></div>`;
       }),
     ].join("");
@@ -496,13 +524,20 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             return `<div class="budget"><div class="budget-head"><span>${label}</span><span class="mono">${fmt(b.used)} / ${fmt(b.limit)} · ${t("remaining", { n: fmt(b.remaining) })}</span></div>
               <div class="meter" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><span class="${p >= 100 ? "full" : p >= 80 ? "warn" : ""}" style="width:${p}%"></span></div></div>`;
           };
+          const totTok = task.total_tokens ?? ((task.model_tokens?.input ?? 0) + (task.model_tokens?.output ?? 0));
+          const tokLine = totTok > 0
+            ? `<div class="budget-head"><span>${t("colTokens")}</span><span class="mono">${escape(num(task.model_tokens?.input ?? 0))}/${escape(num(task.model_tokens?.output ?? 0))}${task.cache_read_tokens ? ` · rd ${escape(num(task.cache_read_tokens))}` : ""} · ${escape(t("tokensTotal", { n: num(totTok) }))}${task.cost_usd ? ` · ${escape(usd(task.cost_usd))}` : ""}</span></div>`
+            : "";
           return `<article class="task" data-testid="task"><h3 class="mono">${escape(task.id)}</h3>
-            ${bar(task.requests, t("requests"), (n) => String(n))}${bar(task.input_bytes, t("inputBytes"), bytes)}</article>`;
+            ${bar(task.requests, t("requests"), (n) => String(n))}${bar(task.input_bytes, t("inputBytes"), bytes)}${tokLine}</article>`;
         }).join("")
       : `<p class="muted">${t("noTasks")}</p>`;
     const recentList = (st.recent_requests ?? []).slice().reverse().filter((r) => {
-      if (!app.errorsOnly) return true;
-      return r.blocked || r.status >= 400 || (r.flags ?? []).includes("incomplete_stream");
+      const isErr = r.blocked || r.status >= 400 || (r.flags ?? []).includes("incomplete_stream");
+      if (app.errorsOnly || app.traceFilter === "errors") return isErr;
+      if (app.traceFilter === "failover") return (r.flags ?? []).includes("failover") || Boolean(r.failover_from);
+      if (app.traceFilter === "blocked") return Boolean(r.blocked);
+      return true;
     });
     const rows = recentList.map((r) => {
       const target = r.provider ? (r.routed_model ? `${r.provider}/${r.routed_model}` : r.provider) : r.path;
@@ -513,7 +548,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const tokText = (r.input_tokens || r.output_tokens || r.cache_read_tokens)
         ? `${num(r.input_tokens ?? 0)}/${num(r.output_tokens ?? 0)}${r.cache_read_tokens ? ` (${num(r.cache_read_tokens)}c)` : ""}`
         : "–";
-      const flags = (r.flags ?? []).map((f) => `<span class="tag ${f.includes("blocked") || f === "incomplete_stream" ? "warn" : "live"}">${escape(f)}</span>`).join(" ");
+      const flags = (r.flags ?? []).map((f) => {
+        const label = f === "failover" && r.failover_from
+          ? `failover:${r.failover_from}${r.failover_reason ? `(${r.failover_reason})` : ""}`
+          : f;
+        return `<span class="tag ${f.includes("blocked") || f === "incomplete_stream" ? "warn" : f === "failover" ? "amber" : "live"}">${escape(label)}</span>`;
+      }).join(" ");
       const resultHtml = r.blocked
         ? `<span class="reason">${escape(t("blocked", { reason: r.reason }))}</span>${flags ? ` ${flags}` : ""}`
         : r.status >= 400
@@ -535,6 +575,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       <div class="split wide-right">
         <section class="card"><h2>${t("tasks")}</h2><div class="tasks">${tasks}</div></section>
         <section class="card" data-testid="recent-requests"><div class="card-head"><h2>${t("recent")}</h2>
+          <div class="seg" role="group">${[["all", "filterAll"], ["errors", "filterErrors"], ["failover", "filterFailover"], ["blocked", "filterBlocked"]].map(([f, key]) => `<button type="button" class="seg-btn ${(app.errorsOnly ? "errors" : app.traceFilter) === f ? "on" : ""}" data-trace-filter="${f}">${t(key)}</button>`).join("")}</div>
           <label class="toggle-inline small muted"><input type="checkbox" data-action="errors-only" ${app.errorsOnly ? "checked" : ""}> ${t("errorsOnly")}</label></div>
         ${rows ? `<div class="scroll"><table><thead><tr><th>${t("colTime")} · ${t("localTime")}</th><th>${t("colClient")}</th><th>${t("colRoute")}</th><th>${t("colStatus")}</th><th>${t("colDuration")}</th><th>${t("colTokens")}</th><th>${t("colCost")}</th><th>${t("colResult")}</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="muted">${t("noRequests")}</p>`}
         </section></div>
@@ -832,6 +873,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.diagnostics = null;
       app.notice = null;
       render();
+    } else if (target.dataset.action === "refresh") {
+      await refresh();
     } else if (target.dataset.action === "toggle") {
       if (app.editor?.saving) return;
       app.editor = null;
@@ -888,6 +931,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     } else if (target.dataset.quotaDim) {
       app.quotaDim = target.dataset.quotaDim;
       render();
+    } else if (target.dataset.traceFilter) {
+      app.traceFilter = target.dataset.traceFilter;
+      app.errorsOnly = app.traceFilter === "errors";
+      render();
     } else if (target.dataset.action === "export-csv") {
       let csvText = null;
       try {
@@ -929,6 +976,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       render();
     } else if (event.target.dataset.action === "errors-only") {
       app.errorsOnly = Boolean(event.target.checked);
+      app.traceFilter = app.errorsOnly ? "errors" : "all";
       render();
     } else if (event.target.dataset.action === "toggle-auto-update") {
       const enabled = Boolean(event.target.checked);

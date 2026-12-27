@@ -834,6 +834,8 @@ async fn hybrid_subscription_429_and_refresh_failure_failover_to_api_key_with_pr
     assert_eq!(r1.status(), StatusCode::OK);
     assert_eq!(r1.headers()["x-magpie-provider"], "openai-backup");
     assert_eq!(r1.headers()["x-magpie-group"], "hybrid-pool");
+    assert_eq!(r1.headers()["x-magpie-failover-from"], "codex-oauth");
+    assert_eq!(r1.headers()["x-magpie-failover-reason"], "http_429");
     // Upstream never saw the raw email; client received the restored email!
     assert!(
         !backup_seen_body.lock().unwrap().contains(secret_email),
@@ -859,6 +861,44 @@ async fn hybrid_subscription_429_and_refresh_failure_failover_to_api_key_with_pr
         .unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
     assert_eq!(r2.headers()["x-magpie-provider"], "openai-backup");
+    assert_eq!(r2.headers()["x-magpie-failover-from"], "codex-oauth");
+    assert_eq!(
+        r2.headers()["x-magpie-failover-reason"],
+        "oauth_refresh_failed"
+    );
+
+    // Verify /api/status surfaces OAuth import_source, expires_in_seconds, and refresh_health=relogin_required (invalid_grant)!
+    let st: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["current_provider"], "openai-backup");
+    let codex_p = st["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "codex-oauth")
+        .unwrap();
+    assert_eq!(codex_p["oauth"]["import_source"], "codex");
+    assert!(codex_p["oauth"]["expires_in_seconds"].as_i64().unwrap() > 0);
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["state"],
+        "relogin_required"
+    );
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["last_error_code"],
+        "invalid_grant"
+    );
+    assert!(
+        codex_p["oauth"]["refresh_health"]["failure_count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
 
     // 3. Task budget (max_task_requests=2) still blocks the 3rd request!
     let r3 = client
@@ -1040,4 +1080,91 @@ fn readmes_document_subscription_import_and_storage() {
         assert!(!readme.contains("does not implement OAuth subscription sign-in"));
         assert!(!readme.contains("不支持 OAuth 订阅登录"));
     }
+}
+
+#[tokio::test]
+async fn oauth_401_non_invalid_grant_refresh_failure_marks_relogin_required() {
+    let home = tempfile::tempdir().unwrap();
+    let expired_exp = now_unix_s().saturating_sub(60);
+    let expired_tok = mock_jwt(expired_exp, "acct-401-l1", "plus");
+
+    // Token endpoint returns HTTP 401 with {"error":"invalid_token"} (not invalid_grant).
+    let tok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tok_addr = tok_listener.local_addr().unwrap();
+    let tok_task = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid_token"})),
+            )
+        });
+        axum::serve(tok_listener, app).await.unwrap();
+    });
+
+    let auth_path = home.path().join("codex-auth.json");
+    fs::write(
+        &auth_path,
+        serde_json::to_string(&json!({
+            "tokens": {
+                "access_token": expired_tok,
+                "refresh_token": "rt-revoked-l1",
+                "account_id": "acct-401-l1"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    run_ok(
+        home.path(),
+        &[
+            "auth",
+            "import",
+            "codex",
+            "--from",
+            auth_path.to_str().unwrap(),
+            "--base-url",
+            "http://127.0.0.1:1/backend-api/codex",
+            "--token-url",
+            &format!("http://{tok_addr}/oauth/token"),
+        ],
+    );
+
+    let gw = RunningGateway::start(home.path(), &[]).await;
+    let client = http_client();
+    let r = client
+        .post(gw.url("/v1/responses"))
+        .json(&json!({
+            "model": "codex-oauth/gpt-5.3-codex",
+            "input": "trigger refresh"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let st: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_p = st["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "codex-oauth")
+        .unwrap();
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["state"],
+        "relogin_required"
+    );
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["last_error_code"],
+        "invalid_token"
+    );
+
+    tok_task.abort();
 }

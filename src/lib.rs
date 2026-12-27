@@ -2582,6 +2582,8 @@ fn record_upstream_body_failure(
     active_mode: Option<bridge::Mode>,
     reason: &'static str,
     did_failover: bool,
+    failover_from: Option<String>,
+    failover_reason: Option<String>,
     redacted_count: u64,
     did_oauth_refresh: bool,
     failover_diag_headers: &[(&'static str, String)],
@@ -2627,6 +2629,8 @@ fn record_upstream_body_failure(
             ttfb_ms: duration_ms,
             reason: Some(reason),
             task: task_id,
+            failover_from: failover_from.clone(),
+            failover_reason: failover_reason.clone(),
             flags,
         },
         true,
@@ -2649,6 +2653,18 @@ fn record_upstream_body_failure(
             "attempts",
         )
     };
+    if did_failover {
+        if let Some(ref from) = failover_from
+            && let Ok(val) = from.parse()
+        {
+            resp.headers_mut().insert("x-magpie-failover-from", val);
+        }
+        if let Some(ref reason) = failover_reason
+            && let Ok(val) = reason.parse()
+        {
+            resp.headers_mut().insert("x-magpie-failover-reason", val);
+        }
+    }
     for (name, value) in failover_diag_headers {
         if let Ok(val) = value.parse() {
             resp.headers_mut().insert(*name, val);
@@ -3275,6 +3291,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let allow_5xx_replay = replay || state.config.failover_on_5xx;
     let mut failover_diag_headers: Vec<(&'static str, String)> = Vec::new();
     let mut did_failover = false;
+    let mut last_failover_from: Option<String> = None;
+    let mut last_failover_reason: Option<String> = None;
     let mut did_oauth_refresh = false;
     let mut retry_after_override: Option<u64> = None;
 
@@ -3413,7 +3431,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if !oauth_ready_for_idx && let Some(raw_ocfg) = prepared[idx].oauth_cfg.clone() {
                 match state
                     .oauth
-                    .ensure_fresh_with_timeout(
+                    .ensure_fresh_with_status(
                         &state.client,
                         &cand_provider_name,
                         &raw_ocfg,
@@ -3421,7 +3439,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     )
                     .await
                 {
-                    Ok(fresh_cfg) => {
+                    Ok((fresh_cfg, refreshed_now)) => {
+                        if refreshed_now {
+                            paths::write_stderr_line(json!({
+                                "event": "oauth_token_refreshed",
+                                "provider": cand_provider_name,
+                                "proactive": true,
+                            }));
+                            failover_diag_headers
+                                .push(("x-magpie-oauth-refreshed", "1".to_owned()));
+                            did_oauth_refresh = true;
+                        }
                         if let Err(err) =
                             apply_oauth_headers(&mut prepared[idx].headers, &fresh_cfg)
                         {
@@ -3437,6 +3465,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             }));
                             skipped_targets.push(format!("{cand_provider_name}:{code}"));
                             if let Some((ref next_provider, _, ref next_target)) = next_meta {
+                                did_failover = true;
+                                last_failover_from = Some(cand_provider_name.clone());
+                                last_failover_reason = Some(code.to_owned());
                                 state.usage_ledger.record_failover(&cand_ctx, 401);
                                 state.history.lock().unwrap().change_named(
                                     &cand_target,
@@ -3480,6 +3511,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         }));
                         skipped_targets.push(format!("{cand_provider_name}:oauth_refresh_failed"));
                         if let Some((ref next_provider, _, ref next_target)) = next_meta {
+                            did_failover = true;
+                            last_failover_from = Some(cand_provider_name.clone());
+                            last_failover_reason = Some("oauth_refresh_failed".to_owned());
                             state.usage_ledger.record_failover(&cand_ctx, 401);
                             state.history.lock().unwrap().change_named(
                                 &cand_target,
@@ -3549,6 +3583,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if let Some((next_provider, _, next_target)) =
                         next_meta.as_ref().filter(|_| allow_5xx_replay)
                     {
+                        did_failover = true;
+                        last_failover_from = Some(cand_provider_name.clone());
+                        last_failover_reason = Some("header_timeout".to_owned());
                         state.usage_ledger.record_failover(&cand_ctx, 504);
                         state.history.lock().unwrap().change_named(
                             &cand_target,
@@ -3610,6 +3647,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 cand_mode,
                                 "plugin_redirect",
                                 did_failover,
+                                last_failover_from,
+                                last_failover_reason,
                                 redacted_count,
                                 did_oauth_refresh,
                                 &failover_diag_headers,
@@ -3658,6 +3697,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     "detail": refresh_err,
                                 }));
                                 if let Some((ref next_provider, _, ref next_target)) = next_meta {
+                                    did_failover = true;
+                                    last_failover_from = Some(cand_provider_name.clone());
+                                    last_failover_reason = Some("oauth_refresh_failed".to_owned());
                                     state.usage_ledger.record_failover(&cand_ctx, 401);
                                     state.history.lock().unwrap().change_named(
                                         &cand_target,
@@ -3774,6 +3816,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 _ => cand_provider_name.clone(),
                             };
+                            last_failover_from = Some(from_label.clone());
+                            last_failover_reason = Some(reason.to_owned());
                             let to_label = match next_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
                                     format!("{}#key{slot}/{total}", next_provider)
@@ -3871,6 +3915,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 _ => cand_provider_name.clone(),
                             };
+                            last_failover_from = Some(from_label.clone());
+                            last_failover_reason = Some(reason.to_owned());
                             let to_label = match next_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
                                     format!("{}#key{slot}/{total}", next_provider)
@@ -3918,6 +3964,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             cand_mode,
                             reason,
                             did_failover,
+                            last_failover_from,
+                            last_failover_reason,
                             redacted_count,
                             did_oauth_refresh,
                             &failover_diag_headers,
@@ -3964,8 +4012,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         } else {
                                             None
                                         };
-                                        state.history.lock().unwrap().current =
-                                            Some(cand_target.origin().ascii_serialization());
+                                        {
+                                            let mut hist = state.history.lock().unwrap();
+                                            hist.current =
+                                                Some(cand_target.origin().ascii_serialization());
+                                            hist.current_provider =
+                                                Some(cand_provider_name.clone());
+                                        }
                                         break (
                                             UpstreamOutcome::BufferedJson {
                                                 status: resp_status,
@@ -3991,6 +4044,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                             }
                                             _ => cand_provider_name.clone(),
                                         };
+                                        last_failover_from = Some(from_label.clone());
+                                        last_failover_reason = Some(reason.to_owned());
                                         let to_label = match next_key_slot {
                                             Some((slot, total)) if next_is_same_provider_key => {
                                                 format!("{}#key{slot}/{total}", next_provider)
@@ -4040,6 +4095,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         cand_mode,
                                         reason,
                                         did_failover,
+                                        last_failover_from,
+                                        last_failover_reason,
                                         redacted_count,
                                         did_oauth_refresh,
                                         &failover_diag_headers,
@@ -4053,8 +4110,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 } else {
                                     None
                                 };
-                                state.history.lock().unwrap().current =
-                                    Some(cand_target.origin().ascii_serialization());
+                                {
+                                    let mut hist = state.history.lock().unwrap();
+                                    hist.current = Some(cand_target.origin().ascii_serialization());
+                                    hist.current_provider = Some(cand_provider_name.clone());
+                                }
                                 break (
                                     UpstreamOutcome::BufferedJson {
                                         status: resp_status,
@@ -4080,6 +4140,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         }
                                         _ => cand_provider_name.clone(),
                                     };
+                                    last_failover_from = Some(from_label.clone());
+                                    last_failover_reason = Some(reason.to_owned());
                                     let to_label = match next_key_slot {
                                         Some((slot, total)) if next_is_same_provider_key => {
                                             format!("{}#key{slot}/{total}", next_provider)
@@ -4127,6 +4189,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     cand_mode,
                                     reason,
                                     did_failover,
+                                    last_failover_from,
+                                    last_failover_reason,
                                     redacted_count,
                                     did_oauth_refresh,
                                     &failover_diag_headers,
@@ -4134,8 +4198,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             }
                         }
                     }
-                    state.history.lock().unwrap().current =
-                        Some(cand_target.origin().ascii_serialization());
+                    {
+                        let mut hist = state.history.lock().unwrap();
+                        hist.current = Some(cand_target.origin().ascii_serialization());
+                        hist.current_provider = Some(cand_provider_name.clone());
+                    }
                     break (
                         UpstreamOutcome::Streaming(response, decoding),
                         idx,
@@ -4163,6 +4230,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         };
                         state.usage_ledger.record_failover(&cand_ctx, 502);
                         did_failover = true;
+                        last_failover_from = Some(cand_provider_name.clone());
+                        last_failover_reason = Some(reason.to_owned());
                         state.history.lock().unwrap().change_named(
                             &cand_target,
                             &next_cand.target,
@@ -4543,8 +4612,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 Err(_) => {
                     if let Some(next) = next.filter(|_| replay) {
                         did_failover = true;
+                        let origin = target.origin().ascii_serialization();
+                        last_failover_from = Some(origin.clone());
+                        last_failover_reason = Some("header_timeout".to_owned());
                         let ctx = ledger::RecordContext {
-                            provider: target.origin().ascii_serialization(),
+                            provider: origin,
                             group: None,
                             agent: resolved_agent.clone(),
                             client: client_name.clone(),
@@ -4610,8 +4682,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     };
                     if let (Some(next), Some(reason)) = (next, reason) {
                         did_failover = true;
+                        let origin = target.origin().ascii_serialization();
+                        last_failover_from = Some(origin.clone());
+                        last_failover_reason = Some(reason.to_owned());
                         let ctx = ledger::RecordContext {
-                            provider: target.origin().ascii_serialization(),
+                            provider: origin,
                             group: None,
                             agent: resolved_agent.clone(),
                             client: client_name.clone(),
@@ -4674,6 +4749,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         };
                         if let Some(next) = next.filter(|_| replay) {
                             did_failover = true;
+                            last_failover_from = Some(origin.clone());
+                            last_failover_reason = Some(reason.to_owned());
                             state.usage_ledger.record_failover(&legacy_ctx, 502);
                             state.history.lock().unwrap().change(target, next, reason);
                             if index + 1 < targets.len() {
@@ -4703,6 +4780,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             active_mode,
                             reason,
                             did_failover,
+                            last_failover_from,
+                            last_failover_reason,
                             redacted_count,
                             did_oauth_refresh,
                             &failover_diag_headers,
@@ -4783,6 +4862,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     let reason = "invalid_bridge_json";
                                     if let Some(next) = next.filter(|_| replay) {
                                         did_failover = true;
+                                        last_failover_from = Some(origin.clone());
+                                        last_failover_reason = Some(reason.to_owned());
                                         state.usage_ledger.record_failover(&legacy_ctx(), 502);
                                         state.history.lock().unwrap().change(target, next, reason);
                                         if index + 1 < targets.len() {
@@ -4812,6 +4893,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         active_mode,
                                         reason,
                                         did_failover,
+                                        last_failover_from,
+                                        last_failover_reason,
                                         redacted_count,
                                         did_oauth_refresh,
                                         &failover_diag_headers,
@@ -4841,6 +4924,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Err(reason) => {
                                 if let Some(next) = next.filter(|_| replay) {
                                     did_failover = true;
+                                    last_failover_from = Some(origin.clone());
+                                    last_failover_reason = Some(reason.to_owned());
                                     state.usage_ledger.record_failover(&legacy_ctx(), 502);
                                     state.history.lock().unwrap().change(target, next, reason);
                                     if index + 1 < targets.len() {
@@ -4870,6 +4955,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     active_mode,
                                     reason,
                                     did_failover,
+                                    last_failover_from,
+                                    last_failover_reason,
                                     redacted_count,
                                     did_oauth_refresh,
                                     &failover_diag_headers,
@@ -4890,8 +4977,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         && (err.is_connect() || (replay && err.is_timeout()))
                     {
                         did_failover = true;
+                        let reason = if err.is_timeout() {
+                            "timeout"
+                        } else {
+                            "connect_failed"
+                        };
+                        let origin = target.origin().ascii_serialization();
+                        last_failover_from = Some(origin.clone());
+                        last_failover_reason = Some(reason.to_owned());
                         let ctx = ledger::RecordContext {
-                            provider: target.origin().ascii_serialization(),
+                            provider: origin,
                             group: None,
                             agent: resolved_agent.clone(),
                             client: client_name.clone(),
@@ -4905,15 +5000,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ttfb_ms: None,
                         };
                         state.usage_ledger.record_failover(&ctx, 502);
-                        state.history.lock().unwrap().change(
-                            target,
-                            next,
-                            if err.is_timeout() {
-                                "timeout"
-                            } else {
-                                "connect_failed"
-                            },
-                        );
+                        state.history.lock().unwrap().change(target, next, reason);
                         if index + 1 < targets.len() {
                             index += 1;
                         } else if let Some(plan) = cross_plan.as_ref() {
@@ -5043,6 +5130,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     ttfb_ms,
                     reason: None,
                     task: task_id_str.clone(),
+                    failover_from: last_failover_from.clone(),
+                    failover_reason: last_failover_reason.clone(),
                     flags: trace_flags,
                 },
                 false,
@@ -5147,6 +5236,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         active_mode,
                         collected.unwrap_err(),
                         did_failover,
+                        last_failover_from,
+                        last_failover_reason,
                         redacted_count,
                         did_oauth_refresh,
                         &failover_diag_headers,
@@ -5173,6 +5264,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             active_mode,
                             "invalid_bridge_json",
                             did_failover,
+                            last_failover_from,
+                            last_failover_reason,
                             redacted_count,
                             did_oauth_refresh,
                             &failover_diag_headers,
@@ -5217,6 +5310,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         ttfb_ms,
                         reason: None,
                         task: task_id_str.clone(),
+                        failover_from: last_failover_from.clone(),
+                        failover_reason: last_failover_reason.clone(),
                         flags: trace_flags,
                     },
                     false,
@@ -5309,6 +5404,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         ttfb_ms,
                         reason: None,
                         task: task_id_str.clone(),
+                        failover_from: last_failover_from.clone(),
+                        failover_reason: last_failover_reason.clone(),
                         flags: trace_flags,
                     },
                     false,
@@ -5447,6 +5544,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             && let Ok(val) = g.parse()
         {
             headers.insert("x-magpie-group", val);
+        }
+    }
+    if did_failover {
+        if let Some(ref from) = last_failover_from
+            && let Ok(val) = from.parse()
+        {
+            headers.insert("x-magpie-failover-from", val);
+        }
+        if let Some(ref reason) = last_failover_reason
+            && let Ok(val) = reason.parse()
+        {
+            headers.insert("x-magpie-failover-reason", val);
         }
     }
     for (name, value) in failover_diag_headers {

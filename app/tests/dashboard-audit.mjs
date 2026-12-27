@@ -14,6 +14,9 @@ const chrome = [
   "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
 ].find(path => path && existsSync(path));
 const html = readFileSync("../src/dashboard_html.rs", "utf8").split('r##"')[1].split('"##;')[0];
+const cspMatch = readFileSync("../src/status.rs", "utf8").match(/pub const DASHBOARD_CSP: &str =\s*"([^"]+)"/);
+assert.ok(cspMatch, "DASHBOARD_CSP must be defined in src/status.rs");
+const dashboardCsp = cspMatch[1];
 const mock = structuredClone(runningMock);
 const status = mock.status;
 status.providers[1].auth = "oauth";
@@ -35,7 +38,14 @@ const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript
 const server = createServer((req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   if (path === "/favicon.ico") return res.writeHead(204).end();
-  if (path === "/dashboard") return res.writeHead(200, { "Content-Type": "text/html" }).end(html);
+  if (path === "/dashboard") return res.writeHead(200, {
+    "Content-Type": "text/html",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": dashboardCsp,
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+  }).end(html);
   if (path === "/api/events") {
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     for (const row of status.recent_requests) res.write(`event: request\ndata: ${JSON.stringify(row)}\n\n`);
@@ -153,6 +163,13 @@ try {
               await page.waitForSelector(".cooldown");
               assert.equal(await page.locator("html").getAttribute("lang"), "zh-CN");
               assert.equal(await page.evaluate(() => getComputedStyle(document.body).colorScheme), "dark");
+              if (builtin) {
+                await page.locator("#language").click();
+                await page.reload();
+                await page.waitForSelector(".cooldown");
+                assert.equal(await page.locator("html").getAttribute("lang"), "zh-TW");
+                assert.ok((await page.locator(".cooldown").innerText()).includes("429 冷卻"));
+              }
               await page.clock.fastForward(130000);
               await badge.waitFor({ state: "detached", timeout: 3000 });
             }

@@ -208,7 +208,17 @@ export const messages = {
     "colClient": "Client",
     "colRoute": "Route",
     "colTokens": "Tokens",
-    "colCost": "Cost"
+    "colCost": "Cost",
+    "refresh": "Refresh",
+    "filterAll": "All",
+    "filterErrors": "Errors",
+    "filterFailover": "Failovers",
+    "filterBlocked": "Blocked",
+    "oauthSource": "source: {source}",
+    "oauthRefreshHealthy": "Refresh healthy",
+    "oauthRefreshRelogin": "Relogin required",
+    "oauthRefreshDegraded": "Refresh error: {code}",
+    "tokensTotal": "total {n}"
   },
   "zh-CN": {
     "appName": "Magpie-Rust 桌面版",
@@ -391,13 +401,6 @@ export const messages = {
     "cacheSaved": "Cache 节省",
     "cacheHit": "命中 {pct}%",
     "burnRate": "消耗速率",
-    "cooldown": "429 冷卻",
-    "unpriced": "未定價",
-    "attempts": "次上游嘗試",
-    "clientRequests": "次用戶端請求",
-    "observed": "觀察時間",
-    "costNote": "費用僅供估算參考，實際帳單可能不同。",
-    "localTime": "本地時間",
     "cooldown": "429 冷却",
     "unpriced": "未定价",
     "attempts": "次上游尝试",
@@ -414,7 +417,17 @@ export const messages = {
     "colClient": "客户端",
     "colRoute": "路由",
     "colTokens": "Token",
-    "colCost": "费用"
+    "colCost": "费用",
+    "refresh": "刷新",
+    "filterAll": "全部",
+    "filterErrors": "错误",
+    "filterFailover": "故障转移",
+    "filterBlocked": "拦截",
+    "oauthSource": "来源：{source}",
+    "oauthRefreshHealthy": "刷新健康",
+    "oauthRefreshRelogin": "需重新登录",
+    "oauthRefreshDegraded": "刷新异常：{code}",
+    "tokensTotal": "总计 {n}"
   },
   "zh-TW": {
     "appName": "Magpie-Rust 桌面版",
@@ -604,13 +617,6 @@ export const messages = {
     "observed": "觀察時間",
     "costNote": "費用僅供估算參考，實際帳單可能不同。",
     "localTime": "本地時間",
-    "cooldown": "429 冷却",
-    "unpriced": "未定价",
-    "attempts": "次上游尝试",
-    "clientRequests": "次客户端请求",
-    "observed": "观察时长",
-    "costNote": "费用仅供估算参考，不等同于实际账单扣款。",
-    "localTime": "本地时间",
     "exportCsv": "匯出 CSV",
     "exportedCsv": "已匯出 CSV（{rows} 列）。",
     "quotaWindowsTitle": "上游額度與限流視窗",
@@ -620,7 +626,17 @@ export const messages = {
     "colClient": "用戶端",
     "colRoute": "路由",
     "colTokens": "Token",
-    "colCost": "費用"
+    "colCost": "費用",
+    "refresh": "重新整理",
+    "filterAll": "全部",
+    "filterErrors": "錯誤",
+    "filterFailover": "容錯移轉",
+    "filterBlocked": "攔截",
+    "oauthSource": "來源：{source}",
+    "oauthRefreshHealthy": "更新健康",
+    "oauthRefreshRelogin": "需重新登入",
+    "oauthRefreshDegraded": "更新異常：{code}",
+    "tokensTotal": "總計 {n}"
   },
   "ja": {
     "appName": "Magpie-Rust Desktop",
@@ -819,7 +835,17 @@ export const messages = {
     "colClient": "クライアント",
     "colRoute": "ルート",
     "colTokens": "トークン",
-    "colCost": "コスト"
+    "colCost": "コスト",
+    "refresh": "更新",
+    "filterAll": "すべて",
+    "filterErrors": "エラー",
+    "filterFailover": "フェイルオーバー",
+    "filterBlocked": "拒否",
+    "oauthSource": "取得元: {source}",
+    "oauthRefreshHealthy": "更新正常",
+    "oauthRefreshRelogin": "再ログインが必要",
+    "oauthRefreshDegraded": "更新エラー: {code}",
+    "tokensTotal": "合計 {n}"
   },
   "ko": {
     "appName": "Magpie-Rust 데스크톱",
@@ -1018,7 +1044,17 @@ export const messages = {
     "colClient": "클라이언트",
     "colRoute": "경로",
     "colTokens": "토큰",
-    "colCost": "비용"
+    "colCost": "비용",
+    "refresh": "새로고침",
+    "filterAll": "전체",
+    "filterErrors": "오류",
+    "filterFailover": "장애 조치",
+    "filterBlocked": "차단",
+    "oauthSource": "출처: {source}",
+    "oauthRefreshHealthy": "갱신 정상",
+    "oauthRefreshRelogin": "다시 로그인 필요",
+    "oauthRefreshDegraded": "갱신 오류: {code}",
+    "tokensTotal": "합계 {n}"
   },
   "es": {
     "appName": "Magpie-Rust Desktop",
@@ -1217,7 +1253,17 @@ export const messages = {
     "colClient": "Cliente",
     "colRoute": "Ruta",
     "colTokens": "Tokens",
-    "colCost": "Coste"
+    "colCost": "Coste",
+    "refresh": "Actualizar",
+    "filterAll": "Todo",
+    "filterErrors": "Errores",
+    "filterFailover": "Conmutaciones",
+    "filterBlocked": "Bloqueadas",
+    "oauthSource": "origen: {source}",
+    "oauthRefreshHealthy": "Renovación OK",
+    "oauthRefreshRelogin": "Reinicio de sesión requerido",
+    "oauthRefreshDegraded": "Error al renovar: {code}",
+    "tokensTotal": "total {n}"
   },
   "de": {
     "appName": "Magpie-Rust Desktop",
@@ -1416,7 +1462,17 @@ export const messages = {
     "colClient": "Client",
     "colRoute": "Route",
     "colTokens": "Tokens",
-    "colCost": "Kosten"
+    "colCost": "Kosten",
+    "refresh": "Aktualisieren",
+    "filterAll": "Alle",
+    "filterErrors": "Fehler",
+    "filterFailover": "Failover",
+    "filterBlocked": "Blockiert",
+    "oauthSource": "Quelle: {source}",
+    "oauthRefreshHealthy": "Refresh OK",
+    "oauthRefreshRelogin": "Erneuter Login nötig",
+    "oauthRefreshDegraded": "Refresh-Fehler: {code}",
+    "tokensTotal": "Gesamt {n}"
   },
   "fr": {
     "appName": "Magpie-Rust Desktop",
@@ -1615,7 +1671,17 @@ export const messages = {
     "colClient": "Client",
     "colRoute": "Route",
     "colTokens": "Tokens",
-    "colCost": "Coût"
+    "colCost": "Coût",
+    "refresh": "Actualiser",
+    "filterAll": "Tout",
+    "filterErrors": "Erreurs",
+    "filterFailover": "Basculements",
+    "filterBlocked": "Bloquées",
+    "oauthSource": "source : {source}",
+    "oauthRefreshHealthy": "Actualisation OK",
+    "oauthRefreshRelogin": "Reconnexion requise",
+    "oauthRefreshDegraded": "Erreur : {code}",
+    "tokensTotal": "total {n}"
   }
 };
 const STORAGE_KEY = "magpie-rust.locale";
