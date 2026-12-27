@@ -275,7 +275,12 @@ pub fn migrate_client_backup(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Path to legacy `kestrel.gate` when `magpie-rust.gate` does not yet exist.
+pub fn legacy_gate_path(dir: &Path) -> PathBuf {
+    dir.join("kestrel.gate")
+}
+
 /// Reads legacy `kestrel.gate` when `magpie-rust.gate` does not yet exist.
 pub fn read_legacy_gate(dir: &Path) -> Option<String> {
-    fs::read_to_string(dir.join("kestrel.gate")).ok()
+    fs::read_to_string(legacy_gate_path(dir)).ok()
 }

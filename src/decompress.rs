@@ -72,10 +72,22 @@ pub const MAX_ERROR_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_STREAM_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum total decompressed bytes allowed for 2xx compressed SSE streams.
 pub const MAX_SSE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
-/// Grace threshold before applying expansion-ratio bomb protection to compressed streams.
+/// Grace threshold before applying expansion-ratio bomb protection to non-SSE/error streams.
 const RATIO_GRACE_BYTES: u64 = 1024 * 1024;
-/// Maximum decompressed-to-compressed ratio permitted once output exceeds `RATIO_GRACE_BYTES`.
-const MAX_EXPANSION_RATIO: u64 = 100;
+/// Grace threshold before applying expansion-ratio bomb protection to 2xx SSE streams,
+/// allowing legitimate long repetitive SSE streams (e.g. 10k-token gzip/brotli SSE)
+/// while still aborting gzip/brotli bombs (e.g. 12 KiB -> 100+ MiB) near 3 MiB.
+const SSE_RATIO_GRACE_BYTES: u64 = 3 * 1024 * 1024;
+/// Maximum decompressed-to-compressed ratio permitted once output exceeds the grace threshold.
+const MAX_EXPANSION_RATIO: u64 = 128;
+
+fn ratio_grace_for(max_decoded_bytes: Option<usize>) -> u64 {
+    if max_decoded_bytes == Some(MAX_SSE_DECOMPRESSED_BYTES) {
+        SSE_RATIO_GRACE_BYTES
+    } else {
+        RATIO_GRACE_BYTES
+    }
+}
 
 pub fn error_reason(err: &io::Error) -> &'static str {
     if err.kind() == io::ErrorKind::TimedOut {
@@ -270,6 +282,7 @@ impl Decoding {
                     reader = decoder(reader, layer, &mut self._permit).await?;
                 }
                 let mut decoded = ReaderStream::with_capacity(reader, BLOCK);
+                let ratio_grace_bytes = ratio_grace_for(max_decoded_bytes);
                 let mut total_decoded: u64 = 0;
                 let mut last_activity = tokio::time::Instant::now();
                 let sleep = tokio::time::sleep(idle_timeout);
@@ -295,7 +308,7 @@ impl Decoding {
                         Err::<(), io::Error>(io::Error::other(DecompressedLimitExceeded))?;
                     }
                     let wire = wire_bytes.load(Ordering::Relaxed).max(1);
-                    if total_decoded > RATIO_GRACE_BYTES
+                    if total_decoded > ratio_grace_bytes
                         && total_decoded > wire.saturating_mul(MAX_EXPANSION_RATIO)
                     {
                         Err::<(), io::Error>(io::Error::other(DecompressedLimitExceeded))?;

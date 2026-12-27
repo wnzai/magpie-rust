@@ -442,9 +442,22 @@ fn authorize_management(
                 .into_response());
         }
     } else if !peer.ip().is_loopback() || require_local {
-        let authed = crate::share::extract_caller_key(headers)
-            .and_then(|(raw, _)| crate::share::verify_caller_key(&registry.caller_keys, &raw))
-            .is_some();
+        let local_token_ok = endpoint == "/api/status"
+            && peer.ip().is_loopback()
+            && loopback_host(headers)
+            && headers
+                .get(crate::ledger::LOCAL_CONTROL_TOKEN_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|raw| {
+                    crate::share::constant_time_eq(
+                        &crate::share::hash_key(raw),
+                        &state.local_control_token_hash,
+                    )
+                });
+        let authed = local_token_ok
+            || crate::share::extract_caller_key(headers)
+                .and_then(|(raw, _)| crate::share::verify_caller_key(&registry.caller_keys, &raw))
+                .is_some();
         if !authed {
             return Err((
                 StatusCode::UNAUTHORIZED,
@@ -499,10 +512,16 @@ pub fn status_providers_live(
     providers
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct StatusQuery {
+    pub flush: Option<String>,
+}
+
 pub async fn handler(
     State(state): State<Arc<Gateway>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    Query(query): Query<StatusQuery>,
 ) -> Response {
     let registry = state.registry.snapshot();
     let (share_active, require_local) =
@@ -510,6 +529,14 @@ pub async fn handler(
             Ok(flags) => flags,
             Err(resp) => return resp,
         };
+    if query
+        .flush
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        let ledger = Arc::clone(&state.usage_ledger);
+        let _ = tokio::task::spawn_blocking(move || ledger.flush()).await;
+    }
     let config = &state.config;
     let now = crate::share::now_unix_ms();
     let (requests, latency) = state.requests.json();

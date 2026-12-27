@@ -431,6 +431,7 @@ struct Gateway {
     usage_ledger: Arc<ledger::UsageLedger>,
     sessions: Arc<sessions::SessionStore>,
     privacy: Arc<privacy::PrivacyVault>,
+    local_control_token_hash: [u8; 32],
 }
 
 impl Gateway {
@@ -776,6 +777,11 @@ async fn serve(
         .connect_timeout(Duration::from_secs(10))
         .build()?;
     let address = listener.local_addr()?;
+    let local_control_token = share::generate_caller_key()
+        .unwrap_or_else(|_| format!("lcl_{}_{}", std::process::id(), share::now_unix_ms()));
+    let local_control_token_hash = share::hash_key(&local_control_token);
+    let _live_endpoint =
+        ledger::LiveEndpointGuard::register(ledger::ledger_dir(), address, &local_control_token);
     let usage_ledger = Arc::new(ledger::UsageLedger::open(ledger::ledger_dir()));
     let persist_path = config.session_store_path.clone().or_else(|| {
         config
@@ -811,6 +817,7 @@ async fn serve(
         usage_ledger,
         sessions,
         privacy: Arc::new(privacy::PrivacyVault::new()),
+        local_control_token_hash,
     });
     paths::write_stderr_line(json!({
         "event": "listening",
@@ -824,6 +831,7 @@ async fn serve(
     for (health, url) in state.health.iter().zip(state.config.targets(None)) {
         tokio::spawn(Arc::clone(health).watch(url.clone()));
     }
+    let shutdown_ledger = Arc::clone(&state.usage_ledger);
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route(legacy::LEGACY_STATUS_ROUTE, get(status::handler))
@@ -841,6 +849,7 @@ async fn serve(
     )
     .with_graceful_shutdown(background::shutdown())
     .await?;
+    shutdown_ledger.flush();
     Ok(())
 }
 

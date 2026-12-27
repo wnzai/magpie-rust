@@ -375,7 +375,9 @@ fn patch(
             set_path(&mut doc, &["model"], json!(format!("magpie-rust/{m}")))?;
         }
     }
-    Ok(serde_json::to_vec_pretty(&doc)?)
+    let crlf = original.is_some_and(|b| b.windows(2).any(|w| w == b"\r\n"));
+    let out = apply_line_endings(serde_json::to_string_pretty(&doc)?, crlf);
+    Ok(out.into_bytes())
 }
 
 struct File {

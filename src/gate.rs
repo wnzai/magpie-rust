@@ -41,12 +41,65 @@ fn read(dir: &Path) -> Gate {
     }
 }
 
+const RACILY_CLEAN_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GateStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn gate_stamp_is_settled(stamp: Option<GateStamp>) -> bool {
+    let Some(s) = stamp else {
+        return true;
+    };
+    let Some(mtime) = s.modified else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(mtime)
+        .is_ok_and(|age| age >= RACILY_CLEAN_WINDOW)
+}
+
+fn stat_stamp(path: &Path) -> Option<GateStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(GateStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        ino,
+    })
+}
+
+fn gate_stamp(dir: &Path) -> (Option<GateStamp>, Option<GateStamp>) {
+    (
+        stat_stamp(&dir.join("magpie-rust.gate")),
+        stat_stamp(&crate::legacy::legacy_gate_path(dir)),
+    )
+}
+
 pub fn watch(dir: &Path) -> watch::Receiver<Gate> {
+    let mut last_stamp = gate_stamp(dir);
     let (tx, rx) = watch::channel(read(dir));
     let dir = dir.to_owned();
     tokio::spawn(async move {
         while !tx.is_closed() {
             tokio::time::sleep(Duration::from_millis(100)).await;
+            let current_stamp = gate_stamp(&dir);
+            if current_stamp == last_stamp
+                && gate_stamp_is_settled(current_stamp.0)
+                && gate_stamp_is_settled(current_stamp.1)
+            {
+                continue;
+            }
+            last_stamp = current_stamp;
             let current = read(&dir);
             tx.send_if_modified(|state| {
                 if *state == current {
@@ -107,4 +160,44 @@ pub async fn forward(state: Arc<Gateway>, request: Request) -> Response {
             }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn watch_detects_same_tick_same_length_in_place_gate_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate_path = dir.path().join("magpie-rust.gate");
+        std::fs::write(&gate_path, b"active 0").unwrap();
+        let orig_mtime = std::fs::metadata(&gate_path).unwrap().modified().unwrap();
+
+        let mut rx = watch(dir.path());
+        assert_eq!(rx.borrow().mode, "active");
+
+        // In-place overwrite "active 0" -> "paused 0" (both 8 bytes) preserving exact mtime & ino!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&gate_path)
+                .unwrap();
+            f.write_all(b"paused 0").unwrap();
+            f.flush().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&gate_path).unwrap().modified().unwrap(),
+            orig_mtime
+        );
+        assert_eq!(std::fs::metadata(&gate_path).unwrap().len(), 8);
+
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .expect("gate::watch must observe same-tick same-length in-place edit")
+            .unwrap();
+        assert_eq!(rx.borrow().mode, "paused");
+    }
 }
