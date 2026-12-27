@@ -678,6 +678,11 @@ pub async fn quota_handler(
         &rate_limits,
         now,
     );
+    let by_auth = ledger::by_auth_breakdown(&registry, &snap);
+    let oauth_providers: Vec<Value> = status_providers_live(&registry, Some(&state.oauth))
+        .into_iter()
+        .filter(|p| p["auth"].as_str() == Some("oauth"))
+        .collect();
     let body = json!({
         "window": window.as_str(),
         "totals": ledger::bucket_with_cache_metrics(&snap.totals),
@@ -687,6 +692,7 @@ pub async fn quota_handler(
         "by_model": ledger::buckets_with_metrics(&snap.by_model),
         "by_client": ledger::buckets_with_metrics(&snap.by_client),
         "by_account": ledger::buckets_with_metrics(&snap.by_account),
+        "by_auth": ledger::buckets_with_metrics(&by_auth),
         "by_target": ledger::buckets_with_metrics(&snap.by_target),
         "by_caller": ledger::buckets_with_metrics(&snap.by_caller),
         "cache": ledger::cache_summary_json(&snap.totals),
@@ -695,6 +701,7 @@ pub async fn quota_handler(
         "upstream_quotas": upstream_quotas,
         "rate_limits": rate_limits,
         "cooldowns": cooldowns,
+        "oauth_providers": oauth_providers,
         "alerts": alerts,
     });
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()

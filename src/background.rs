@@ -1641,10 +1641,17 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                         let active_cd = cooldowns_arr.and_then(|list| {
                             list.iter().find(|cd| cd["provider"].as_str() == Some(name))
                         });
+                        let oauth_needs_attention = matches!(
+                            provider["oauth"]["status"].as_str(),
+                            Some("expired" | "missing" | "refresh_required")
+                        ) || matches!(
+                            provider["oauth"]["refresh_health"]["state"].as_str(),
+                            Some("relogin_required" | "degraded" | "missing")
+                        );
                         let icon = if !enabled {
                             "·"
                         } else if active_cd.is_some()
-                            || provider["oauth"]["status"].as_str() == Some("expired")
+                            || oauth_needs_attention
                             || provider["api_key_configured"] == false
                         {
                             "!"
