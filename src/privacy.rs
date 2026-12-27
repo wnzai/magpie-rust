@@ -1443,7 +1443,10 @@ fn split_sse_events(text: &str) -> Vec<&str> {
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
+        if i + 1 < bytes.len()
+            && ((bytes[i] == b'\n' && bytes[i + 1] == b'\n')
+                || (bytes[i] == b'\r' && bytes[i + 1] == b'\r'))
+        {
             events.push(&text[start..i + 2]);
             start = i + 2;
             i += 2;
@@ -1470,8 +1473,8 @@ fn parse_sse_event(raw: &str) -> Option<(Option<String>, String)> {
     let mut event_name = None;
     let mut data = String::new();
     let mut saw_data = false;
-    for line in raw.lines() {
-        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    for line in raw.split(['\r', '\n']) {
         if let Some(ev) = line.strip_prefix("event:") {
             event_name = Some(ev.trim().to_owned());
         } else if let Some(d) = line.strip_prefix("data:") {

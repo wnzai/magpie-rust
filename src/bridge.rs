@@ -1380,14 +1380,22 @@ pub fn stream(
     async_stream::stream! {
         pin_mut!(input);
         let mut state = Events::default();
-        while let Some(Ok(mut chunk)) = input.next().await {
+        let mut upstream_err: Option<io::Error> = None;
+        while let Some(item) = input.next().await {
+            let mut chunk = match item {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    upstream_err = Some(err);
+                    break;
+                }
+            };
             let Some(out) = state.push_chunk(&mut chunk) else { break };
             chunk.bytes = out.into();
             yield Ok(chunk);
             if state.done { return }
         }
         yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Invalid or interrupted upstream stream\"}}\n\n")));
-        yield Err(io::Error::other("incomplete chat stream"));
+        yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete chat stream")));
     }
 }
 
@@ -1901,6 +1909,8 @@ struct MessagesFromResponsesEvents {
     started: bool,
     next_block: usize,
     open: std::collections::HashMap<u64, OpenFromResponsesItem>,
+    tool_bytes: usize,
+    fragments: usize,
     has_tools: bool,
     has_output: bool,
     done: bool,
@@ -2006,6 +2016,10 @@ impl MessagesFromResponsesEvents {
                     "function_call" => {
                         let call_id = item["call_id"].as_str().filter(|s| !s.is_empty())?;
                         let name = item["name"].as_str().filter(|s| !s.is_empty())?;
+                        self.tool_bytes += call_id.len() + name.len();
+                        if self.tool_bytes > 1_048_576 {
+                            return None;
+                        }
                         let block_index = self.next_block;
                         self.next_block += 1;
                         emit(
@@ -2088,6 +2102,13 @@ impl MessagesFromResponsesEvents {
             "response.function_call_arguments.delta" => {
                 let out_idx = v["output_index"].as_u64()?;
                 let delta = v["delta"].as_str()?;
+                if !delta.is_empty() {
+                    self.tool_bytes += delta.len();
+                    self.fragments += 1;
+                    if self.tool_bytes > 1_048_576 || self.fragments > 16384 {
+                        return None;
+                    }
+                }
                 let Some(OpenFromResponsesItem::FunctionCall { block_index, args }) =
                     self.open.get_mut(&out_idx)
                 else {
@@ -2239,14 +2260,22 @@ pub fn messages_from_responses_stream(
     async_stream::stream! {
         pin_mut!(input);
         let mut state = MessagesFromResponsesEvents::default();
-        while let Some(Ok(mut chunk)) = input.next().await {
+        let mut upstream_err: Option<io::Error> = None;
+        while let Some(item) = input.next().await {
+            let mut chunk = match item {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    upstream_err = Some(err);
+                    break;
+                }
+            };
             let Some(out) = state.push_chunk(&mut chunk) else { break };
             chunk.bytes = out.into();
             yield Ok(chunk);
             if state.done { return }
         }
         yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Invalid or interrupted upstream stream\"}}\n\n")));
-        yield Err(io::Error::other("incomplete responses stream"));
+        yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete responses stream")));
     }
 }
 
@@ -3226,14 +3255,22 @@ pub fn chat_stream(
     async_stream::stream! {
         pin_mut!(input);
         let mut state = ChatEvents::new(include_usage);
-        while let Some(Ok(mut chunk)) = input.next().await {
+        let mut upstream_err: Option<io::Error> = None;
+        while let Some(item) = input.next().await {
+            let mut chunk = match item {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    upstream_err = Some(err);
+                    break;
+                }
+            };
             let Some(out) = state.push_chunk(&mut chunk) else { break };
             chunk.bytes = out.into();
             yield Ok(chunk);
             if state.done { return }
         }
         yield Ok(Chunk::from(Bytes::from_static(b"data: {\"error\":{\"message\":\"Invalid or interrupted upstream stream\",\"type\":\"server_error\",\"code\":\"upstream_stream_error\"}}\n\n")));
-        yield Err(io::Error::other("incomplete messages stream"));
+        yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete messages stream")));
     }
 }
 
@@ -4866,7 +4903,15 @@ pub fn responses_stream(
     async_stream::stream! {
         pin_mut!(input);
         let mut state = ResponsesEvents::default();
-        while let Some(Ok(mut chunk)) = input.next().await {
+        let mut upstream_err: Option<io::Error> = None;
+        while let Some(item) = input.next().await {
+            let mut chunk = match item {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    upstream_err = Some(err);
+                    break;
+                }
+            };
             let Some(out) = state.push_chunk(&mut chunk) else { break };
             chunk.bytes = out.into();
             if let Some(resp) = state.completed_response.take() {
@@ -4876,7 +4921,7 @@ pub fn responses_stream(
             if state.done { return }
         }
         yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_stream_error\",\"message\":\"Invalid or interrupted upstream stream\",\"param\":null}\n\n")));
-        yield Err(io::Error::other("incomplete messages stream"));
+        yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete messages stream")));
     }
 }
 
