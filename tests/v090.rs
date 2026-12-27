@@ -321,6 +321,112 @@ async fn setup_wizard_interactive_stdin_creates_group_and_smoke_tests() {
     assert_eq!(groups_json[0]["strategy"], "usage");
 }
 
+#[test]
+fn setup_wizard_eof_stdin_cancels_without_modifying_config_or_starting_gateway() {
+    let home = tempfile::tempdir().unwrap();
+    let listen = free_loopback_addr();
+    let listen_str = listen.to_string();
+
+    let out = Command::new(bin())
+        .args(["setup", "--listen", &listen_str])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env_remove("MAGPIE_RUST_CONFIG")
+        .env_remove("MAGPIE_RUST_HOME")
+        .env_remove("MAGPIE_RUST_UPSTREAM")
+        .env_remove("MAGPIE_RUST_LISTEN")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run setup with closed stdin");
+
+    // Ensure no gateway was leaked even if the assertion below were to fail.
+    let _ = run_cli(
+        home.path(),
+        &["down"],
+        &[("MAGPIE_RUST_LISTEN", &listen_str)],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "setup with closed stdin must exit non-zero; stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("setup cancelled") && stderr.contains("--yes"),
+        "expected cancellation hint with --yes, got stderr:\n{stderr}"
+    );
+    assert!(
+        !home.path().join(".config/magpie-rust/magpie.json").exists(),
+        "magpie.json must not be created on EOF cancel"
+    );
+    assert!(
+        !home.path().join(".claude/settings.json").exists(),
+        "client settings must not be modified on EOF cancel"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&listen, Duration::from_millis(150)).is_err(),
+        "gateway must not be started on EOF cancel"
+    );
+}
+
+#[test]
+fn setup_wizard_eof_midway_at_agent_prompt_leaves_no_config_written() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let listen = free_loopback_addr();
+    let listen_str = listen.to_string();
+
+    // Answer steps 1-3 (provider=1 anthropic, default env key, default model, routing=1 direct),
+    // then close stdin before step 4 (agent selection).
+    let mut child = Command::new(bin())
+        .args(["setup", "--listen", &listen_str])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env_remove("MAGPIE_RUST_CONFIG")
+        .env_remove("MAGPIE_RUST_HOME")
+        .env_remove("MAGPIE_RUST_UPSTREAM")
+        .env_remove("MAGPIE_RUST_LISTEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn setup");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"1\n\n\n1\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = run_cli(
+        home.path(),
+        &["down"],
+        &[("MAGPIE_RUST_LISTEN", &listen_str)],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "midway EOF must exit non-zero");
+    assert!(
+        stderr.contains("setup cancelled"),
+        "expected cancellation error, got stderr:\n{stderr}"
+    );
+    assert!(
+        !home.path().join(".config/magpie-rust/magpie.json").exists(),
+        "magpie.json must not be persisted before all prompts complete"
+    );
+    assert!(
+        !home.path().join(".claude/settings.json").exists(),
+        "client settings must not be modified on midway EOF"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&listen, Duration::from_millis(150)).is_err(),
+        "gateway must not be started on midway EOF"
+    );
+}
+
 #[tokio::test]
 async fn privacy_redacts_and_restores_json_sse_and_cross_protocol_without_disk_leaks() {
     let home = tempfile::tempdir().unwrap();
