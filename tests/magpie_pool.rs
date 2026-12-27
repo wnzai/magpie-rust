@@ -3417,6 +3417,13 @@ async fn slow_upstream_header_timeout_returns_readable_504_without_replay() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 504);
+    assert_eq!(resp.headers()["x-should-retry"], "false");
+    assert_eq!(resp.headers()["x-magpie-provider"], "slow1");
+    assert_eq!(resp.headers()["x-magpie-group"], "slow-pool");
+    assert_eq!(
+        resp.headers()["x-magpie-failover-skipped"],
+        "header_timeout:requires_idempotency_or_failover_on_5xx"
+    );
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "api_error", "{body}");
     assert_eq!(body["error"]["code"], "header_timeout", "{body}");
@@ -3430,6 +3437,68 @@ async fn slow_upstream_header_timeout_returns_readable_504_without_replay() {
         0,
         "header timeout must not replay POST without --failover-on-5xx"
     );
+
+    // Also verify cross-protocol bridge (OpenAI /v1/chat/completions -> Anthropic slow1/bak2)
+    // attaches x-magpie-failover-skipped and x-should-retry=false on 504.
+    let cross_resp = client
+        .post(gw.url("/v1/chat/completions"))
+        .header("authorization", "Bearer local")
+        .json(&json!({
+            "model": "group/slow-pool",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "slow-cross"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_resp.status(), 504);
+    assert_eq!(cross_resp.headers()["x-should-retry"], "false");
+    assert_eq!(cross_resp.headers()["x-magpie-provider"], "slow1");
+    assert_eq!(cross_resp.headers()["x-magpie-group"], "slow-pool");
+    assert_eq!(
+        cross_resp.headers()["x-magpie-failover-skipped"],
+        "header_timeout:requires_idempotency_or_failover_on_5xx"
+    );
+    assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 0);
+
+    // Verify legacy --upstream + --fallback header_timeout also exposes x-magpie-failover-skipped.
+    let legacy_home = tempfile::TempDir::new().unwrap();
+    let legacy_gw = RunningGateway::start(
+        legacy_home.path(),
+        &[
+            "--upstream",
+            &slow_url,
+            "--fallback",
+            &backup_url,
+            "--duplicate-window-ms",
+            "0",
+            "--upstream-timeout-secs",
+            "1",
+        ],
+        &[],
+    )
+    .await;
+    let legacy_resp = client
+        .post(legacy_gw.url("/v1/messages"))
+        .header("anthropic-version", "2023-06-01")
+        .header("x-api-key", "local")
+        .json(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "slow-legacy"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), 504);
+    assert_eq!(legacy_resp.headers()["x-should-retry"], "false");
+    assert_eq!(
+        legacy_resp.headers()["x-magpie-failover-skipped"],
+        "header_timeout:requires_idempotency_or_failover_on_5xx"
+    );
+    assert_eq!(slow_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 0);
 
     slow_srv.abort();
     backup_srv.abort();
