@@ -182,9 +182,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob globstar
           assets=(magpie-rust-linux-x86_64.tar.gz magpie-rust-macos-arm64.tar.gz magpie-rust-macos-x86_64.tar.gz magpie-rust-windows-x86_64.zip)
+          sidecars=()
           for archive in "${assets[@]}"; do
             sha256sum --strict --check "$archive.sha256"
-            assets+=("$archive.sha256")
+            sidecars+=("$archive.sha256")
           done
 
           # Accept both flat uploads and Tauri's platform subdirectories.
@@ -206,7 +207,7 @@ jobs:
 
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           sha256sum --strict --check SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS.txt \
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" "${sidecars[@]}" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Magpie-Rust $GITHUB_REF_NAME" \
             --notes-file "../docs/releases/$GITHUB_REF_NAME.md"
 
@@ -322,8 +323,15 @@ jobs:
             sleep 60
           done
           mkdir apk
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir apk --pattern "$apk" --pattern "$apk.sha256"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir apk --pattern "$apk" --pattern "$apk.sha256" --pattern SHA256SUMS.txt
           (cd apk && sha256sum --strict --check "$apk.sha256")
+          awk -v f="$apk" '$2 == f || $2 == ("*" f) { print; found=1 } END { exit !found }' \
+            apk/SHA256SUMS.txt > apk/apk-from-sums.sha256
+          (cd apk && sha256sum --strict --check apk-from-sums.sha256)
+          if grep -Eq '[[:space:]]\*?[^[:space:]]+\.sha256$' apk/SHA256SUMS.txt; then
+            echo "::error::SHA256SUMS.txt must not list .sha256 sidecar files"
+            exit 1
+          fi
           signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           if [[ ! -x "$signer" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.0' >/dev/null
