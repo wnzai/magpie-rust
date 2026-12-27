@@ -5,6 +5,26 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-27
+
+### Added
+
+- **MCP routing and review** — Route tools, prompts and resources over stdio or Streamable HTTP with per-client visibility, tool allowlists and call limits. Use `mcp doctor --probe` for explicit discovery and `mcp pin` to review and lock advertised tool definitions. Pins cannot guarantee backend behavior.
+- **MCP Hub and on-demand tools** — Run an authenticated loopback Hub with isolated sessions and optional sharing for explicitly trusted stateless stdio backends. Use `--on-demand` to start with `find_tools`, refresh the tool list and authorize selected tools. Hub clients can receive list changes over SSE.
+- **Client bindings and Desktop** — Preview, connect, inspect and disconnect the managed MCP entry for Claude Code, Codex, Gemini CLI, Cursor, OpenCode and OpenWork. Desktop Extensions shows offline inventory and trust changes, confirms toggles and probes enabled backends only on request.
+- **Optional local plugin hosting** — Review local source or unpack a verified npm archive, approve its digest and enable it explicitly. A separately installed Bun runs compatible MCP tools, loopback Chat providers and selected gateway middleware with the user's privileges. Fresh workers are the default. Experimental reuse is limited to trusted stateless tools within a session.
+- **Plugin version switches** — Preview and approve updates or one-step rollbacks using separate reviewed directories. Switching leaves the plugin disabled and invalidates old sessions and previews. Keep the previous source for rollback.
+
+### Changed
+
+- Updated the CLI, Desktop, installer and Android Companion to `0.14.0`. Android uses `versionCode` 48. The installer reminds users to preserve custom listen settings when restarting an older daemon.
+- Back up MCP registration and approval files together before upgrading. v0.13.5 rejects `generation`, `pin` and `share_stateless` in `mcp.json`. See the [upgrade and rollback instructions](docs/releases/v0.14.0.md).
+
+### Fixed
+
+- Coordinated ledger writes and quota reads through `usage.lock`. Quota reports pending, unsynchronized, in-memory, corrupt and partially recovered data instead of treating incomplete totals as synced.
+- Hardened managed gateway ownership checks and configuration path resolution. Shutdown reports final ledger flush failures and unknown outcomes when the running lease is missing or replaced.
+
 ## [0.13.5] - 2026-12-27
 
 ### Fixed

@@ -15,6 +15,10 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
+SITE_RELEASE_VERSION = "0.14.0"
+SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
+SITE_ANDROID_VC = "48"
+SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
 def _load_module(name: str, path: pathlib.Path):
@@ -74,6 +78,10 @@ class SiteRegressionTests(unittest.TestCase):
                 val = self.translations[lang][key]
                 self.assertNotIn("`", val, f"raw backtick in plain data-i18n {lang}.{key}: {val}")
                 self.assertNotIn("**", val, f"raw bold marker in plain data-i18n {lang}.{key}: {val}")
+            for key in sorted(rich_keys):
+                val = self.translations[lang][key]
+                for bold_match in re.findall(r"\*\*([^*]+)\*\*", val):
+                    self.assertNotIn("`", bold_match, f"nested backtick inside bold in {lang}.{key}: {val}")
 
     def test_core_sections_are_localized_in_all_non_english_languages(self) -> None:
         must_differ_from_en = [
@@ -100,6 +108,33 @@ class SiteRegressionTests(unittest.TestCase):
             "demoBadge",
             "cSim429",
             "cSim503",
+            "navExtensions",
+            "extTitle",
+            "extLead",
+            "extMcpTitle",
+            "extTargetOpenwork",
+            "extNoteOpenwork",
+            "extNoteOpencode",
+            "extPlugTitle",
+            "extCopyRegister",
+            "extCopyStatus",
+            "extCopyPreview",
+            "extCopyConnect",
+            "extCopyCheck",
+            "extCopyDisconnect",
+            "extCopyInspect",
+            "extCopyTrust",
+            "extCopyEnable",
+            "extCopyDisable",
+            "extMcpMoreSummary",
+            "extPlugMoreSummary",
+            "extBoundMoreSummary",
+            "extRuleConflict",
+            "extRuleConfirm",
+            "extRuleBun",
+            "extRuleCoexist",
+            "extRuleOpenworkScope",
+            "extRuleSseLimit",
         ]
         for lang in LANGS[1:]:
             for key in must_differ_from_en:
@@ -158,7 +193,7 @@ class SiteRegressionTests(unittest.TestCase):
                 for term in terms:
                     self.assertIn(term, strings[key], f"{lang}.{key}")
                     self.assertIn(term, strings["chg0130Body"], lang)
-            self.assertIn(f"v{self.cargo_version}", strings["chg0130Title"])
+            self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
             self.assertIn("v0.12.7", strings["chg0127Title"])
             self.assertIn("v0.12.7 macOS arm64 CLI", strings["verifiedDetail"])
             self.assertIn("v0.9.1 macOS DMG", strings["verifiedDetail"])
@@ -208,7 +243,9 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIsNone(match, f"forbidden pattern matched in site/: {pat} -> {match.group(0) if match else ''}")
 
     def test_version_changes_and_community_links(self) -> None:
-        tag = f"v{self.cargo_version}"
+        tag = SITE_RELEASE_TAG
+        self.assertNotIn("v0.13.5", self.html + "\n" + self.js)
+        self.assertNotIn("vc47", self.html + "\n" + self.js)
         for url in (
             f"https://github.com/wnzai/magpie-rust/releases/tag/{tag}",
             "https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.12.7.md",
@@ -282,26 +319,42 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(friend, self.html, f"missing friend link: {friend}")
 
         reqs = pages_gate.extract_requirements(SITE_DIR)
-        tag = f"v{self.cargo_version}"
-        self.assertEqual(list(reqs.keys()), [tag])
+        self.assertEqual(list(reqs.keys()), [SITE_RELEASE_TAG])
+        expected_site_assets = (
+            SITE_ANDROID_APK,
+            SITE_ANDROID_APK + ".sha256",
+            "magpie-rust-desktop-macos-arm64.dmg",
+            "magpie-rust-desktop-windows-x64.msi",
+            "magpie-rust-desktop-linux-x64.AppImage",
+            "magpie-rust-macos-arm64.tar.gz",
+            "magpie-rust-macos-arm64.tar.gz.sha256",
+            "magpie-rust-linux-x86_64.tar.gz",
+            "magpie-rust-linux-x86_64.tar.gz.sha256",
+            "magpie-rust-windows-x86_64.zip",
+            "magpie-rust-windows-x86_64.zip.sha256",
+            "SHA256SUMS.txt",
+        )
+        for asset in expected_site_assets:
+            self.assertIn(asset, reqs[SITE_RELEASE_TAG], f"missing release asset in site/: {asset}")
+
+        # Verify repo manifest & README consistency against the active Cargo.toml version
+        cargo_tag = f"v{self.cargo_version}"
         manifest = (ROOT / "mobile/android/AndroidManifest.xml").read_text()
         code = re.search(r'android:versionCode="(\d+)"', manifest).group(1)
         self.assertIn(f'android:versionName="{self.cargo_version}"', manifest)
-        apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
-        self.assertIn(apk, reqs[tag])
-        self.assertIn(apk + ".sha256", reqs[tag])
-        self.assertIn("magpie-rust-windows-x86_64.zip", reqs[tag])
-        self.assertIn("magpie-rust-windows-x86_64.zip.sha256", reqs[tag])
+        if self.cargo_version == SITE_RELEASE_VERSION:
+            self.assertEqual(code, SITE_ANDROID_VC)
+        repo_apk = f"magpie-rust-android-{cargo_tag}-vc{code}-release.apk"
         for lang in LANGS:
             readme = ROOT / ("README.md" if lang == "en" else f"README.{lang}.md")
             text = readme.read_text()
-            self.assertIn(apk, text)
+            self.assertIn(repo_apk, text)
             # A correct download URL can still have an outdated visible label.
             for line in text.splitlines():
-                if apk in line:
+                if repo_apk in line:
                     for label in re.findall(r"\bversionCode\s*=\s*(\d+)", line):
                         self.assertEqual(label, code, f"{readme.name}: stale APK versionCode")
-            self.assertIn(f"docs/releases/{tag}.md", text)
+            self.assertIn(f"docs/releases/{cargo_tag}.md", text)
             self.assertIn("7,045,040 B", text)
             self.assertIn("v0.12.7", next(line for line in text.splitlines() if "7,045,040 B" in line))
             for guide in ("provider-edit", "block-patterns", "plugin-bridge"):
@@ -434,6 +487,185 @@ for (const [nav, expected] of cases) {
                 self.assertTrue(self.translations[lang][key].strip(), f"missing {lang}.{key}")
         self.assertEqual(self.translations["en"]["demoTag"], "SIMULATED")
         self.assertNotEqual(self.translations["zh-CN"]["demoTag"], "演示")
+
+    def test_no_outdated_all_plugins_and_mcp_require_original_claims(self) -> None:
+        combined = self.html + "\n" + self.js
+        self.assertNotIn("v0.1.7769", combined, "stale yetone/magpie v0.1.7769 reference still present")
+        self.assertIn("https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md", self.html)
+        for lang in LANGS:
+            strings = self.translations[lang]
+            for key in ("whyLead", "cmpRefLink", "cmpColDecision"):
+                self.assertIn("v0.1.7847", strings[key], f"{lang}.{key} must pin yetone/magpie v0.1.7847")
+
+        outdated_patterns = [
+            r"leaves plugins,\s*MCP Hub",
+            r"No Bun host for",
+            r"no plugin tools or client plugin sync",
+            r"No plugin tool execution",
+            r"No MCP Hub,\s*server sync",
+            r"omitting a Bun plugin host",
+            r"No JavaScript `onRequest`",
+            r"JavaScript hooks still require Magpie",
+            r"JavaScript 钩子仍需原版 Magpie",
+            r"JavaScript 掛鉤仍需原版 Magpie",
+            r"JavaScript フックには引き続き Magpie",
+            r"JavaScript 훅에는 여전히 원본 Magpie",
+            r"Los hooks de JavaScript requieren Magpie",
+            r"JavaScript-Hooks benötigen weiterhin Magpie",
+            r"Les hooks JavaScript nécessitent toujours Magpie",
+            r"Bun プラグインホスト、JS ミドルウェア、MCP Hub、意図分類器は含みません",
+        ]
+        for pat in outdated_patterns:
+            m = re.search(pat, combined, re.IGNORECASE)
+            self.assertIsNone(m, f"outdated plugin/MCP claim still present: {pat} -> {m.group(0) if m else ''}")
+
+    def test_mcp_and_local_plugin_quickstart_coverage_and_client_switcher(self) -> None:
+        self.assertIn('id="mcp-plugins"', self.html)
+        self.assertIn('href="#mcp-plugins"', self.html)
+        for client in ("claude", "codex", "opencode", "openwork", "gemini", "cursor"):
+            self.assertIn(f'data-mcp-client="{client}"', self.html)
+        # Secondary actions & technical boundaries live inside collapsible <details>
+        for details_id in ("mcp-more-actions", "plugin-more-actions", "ext-more-boundaries"):
+            self.assertIn(f'<details class="ext-details" id="{details_id}">', self.html)
+        for doc_path in (
+            "docs/mcp-client.md",
+            "docs/mcp.md",
+            "docs/mcp-hub.md",
+            "docs/mcp-on-demand.md",
+            "docs/plugin-host.md",
+            "docs/desktop-extensions.md",
+            "docs/plugin-bridge.md",
+        ):
+            self.assertIn(f"https://github.com/wnzai/magpie-rust/blob/main/{doc_path}", self.html)
+        for needle in (
+            'id="mcp-cmd-register"',
+            'id="mcp-cmd-status"',
+            'id="mcp-cmd-preview"',
+            'id="mcp-cmd-connect"',
+            'id="mcp-cmd-check"',
+            'id="mcp-cmd-disconnect"',
+            'id="plugin-cmd-inspect"',
+            'id="plugin-cmd-trust"',
+            'id="plugin-cmd-enable"',
+            'id="plugin-cmd-update"',
+            'id="plugin-cmd-rollback"',
+            'id="plugin-cmd-disable"',
+            "mcp-client preview claude --project /abs/path/project",
+            "mcp-client connect claude --project /abs/path/project",
+            "mcp-client status claude --project /abs/path/project",
+            "mcp-client disconnect claude --project /abs/path/project",
+            "mcp doctor --probe local --json",
+            "plugin host inspect /abs/path/my-plugin --json",
+            "plugin host trust --name my-plugin /abs/path/my-plugin --sha256 REVIEWED_SHA256",
+            "plugin host enable --name my-plugin",
+            "plugin host update --name my-plugin /abs/path/my-plugin-v2 --json",
+            "plugin host rollback --name my-plugin --json",
+            "plugin host disable --name my-plugin",
+        ):
+            self.assertIn(needle, self.html)
+
+        for lang in LANGS:
+            strings = self.translations[lang]
+            self.assertIn("opencode.jsonc", strings["extRuleConflict"], lang)
+            self.assertIn("mcp.servers", strings["extRuleConflict"], lang)
+            self.assertIn("all --project", strings["extRuleConflict"], lang)
+            self.assertIn("enableAllProjectMcpServers", strings["extRuleConfirm"], lang)
+            self.assertIn("permission", strings["extRuleConfirm"], lang)
+            self.assertIn("notifications/tools/list_changed", strings["extRuleConfirm"], lang)
+            self.assertIn("Bun", strings["extRuleBun"], lang)
+            self.assertIn("choices[].delta.content", strings["extRuleBun"], lang)
+            self.assertIn("choices[].delta.content", strings["mRowMiddlewareDesc"], lang)
+            self.assertIn("--middleware-hook event", strings["extRuleSseLimit"], lang)
+            self.assertIn("yetone/magpie", strings["extRuleCoexist"], lang)
+            self.assertIn("plugin add", strings["extRuleCoexist"], lang)
+            # OpenWork --project target vs Magpie-Rust --home registry isolation must be explained without contradiction
+            self.assertIn("--project", strings["extNoteOpenwork"], lang)
+            self.assertIn("mcp.json", strings["extNoteOpenwork"], lang)
+            self.assertIn("runtime.sqlite", strings["extNoteOpenwork"], lang)
+            self.assertIn("--project", strings["extRuleOpenworkScope"], lang)
+            self.assertIn("mcp.json", strings["extRuleOpenworkScope"], lang)
+            self.assertIn("runtime.sqlite", strings["extRuleOpenworkScope"], lang)
+            self.assertIn("opencode.jsonc", strings["extNoteOpencode"], lang)
+
+        for action in ("register", "preview", "connect", "status", "check", "disconnect"):
+            button = f"copy-mcp-{action}"
+            command = f"mcp-cmd-{action}"
+            self.assertEqual(self.html.count(f'id="{button}"'), 1)
+            self.assertEqual(self.html.count(f'id="{command}"'), 1)
+            self.assertIn(f'["{button}", "{command}"]', self.js)
+
+        # Verify every single separated copy action in site/languages.js via Node (no dangerous chaining)
+        m_cfg = re.search(r"const MCP_CLIENT_CONFIGS\s*=\s*\{[\s\S]*?\n\};", self.js)
+        m_mcp = re.search(r"function buildMcpClientStepCommands\([^\)]*\)\s*\{[\s\S]*?\n\}", self.js)
+        m_plug = re.search(r"function buildPluginStepCommands\([^\)]*\)\s*\{[\s\S]*?\n\}", self.js)
+        self.assertIsNotNone(m_cfg)
+        self.assertIsNotNone(m_mcp)
+        self.assertIsNotNone(m_plug)
+        node_script = (
+            m_cfg.group(0)
+            + "\n"
+            + m_mcp.group(0)
+            + "\n"
+            + m_plug.group(0)
+            + """
+function assert(cond, msg) {
+  if (!cond) { console.error("ASSERT FAILED:", msg); process.exit(1); }
+}
+for (const id of ["claude", "codex", "opencode", "openwork", "gemini", "cursor"]) {
+  const m = buildMcpClientStepCommands(id);
+  const proj = id === "openwork" ? "/abs/path/workspace" : "/abs/path/project";
+  // Copying a preview must not register a backend.
+  const cli = "magpie-rust --home /abs/path/demo";
+  assert(m.register === `${cli} mcp add local --client ${id} -- /abs/path/mcp-server --stdio`, `${id} registration mismatch`);
+  assert(m.preview === `${cli} mcp-client preview ${id} --project ${proj}`, `${id} preview mismatch`);
+  // Connect: only connects, never disconnects
+  assert(m.connect === `magpie-rust --home /abs/path/demo mcp-client connect ${id} --project ${proj}`, `${id} connect mismatch: ${m.connect}`);
+  assert(!m.connect.includes("disconnect") && !m.connect.includes("--global"), `${id} connect unsafe`);
+  // Reading client status must not start a backend.
+  assert(m.status === `${cli} mcp-client status ${id} --project ${proj}`, `${id} status mismatch`);
+  assert(m.check === `${cli} mcp doctor --probe local --json`, `${id} probe mismatch`);
+  // Disconnect: only disconnects, never connects
+  assert(m.disconnect === `magpie-rust --home /abs/path/demo mcp-client disconnect ${id} --project ${proj}`, `${id} disconnect mismatch`);
+
+  const p = buildPluginStepCommands(id);
+  // Inspect: read-only, never trusts/enables/disables
+  assert(p.inspect.includes("plugin host inspect /abs/path/my-plugin --json"), "inspect mismatch");
+  assert(!p.inspect.includes("trust") && !p.inspect.includes("enable") && !p.inspect.includes("disable"), "inspect unsafe");
+  // Trust: manual review digest only, never inspects/enables/disables
+  assert(p.trust.includes("plugin host trust --name my-plugin /abs/path/my-plugin --sha256 REVIEWED_SHA256"), "trust mismatch");
+  assert(!p.trust.includes("inspect") && !p.trust.includes("enable") && !p.trust.includes("disable"), "trust unsafe");
+  // Enable: enables + registers to selected client, never trusts or disables
+  assert(p.enable.includes("plugin host enable --name my-plugin"), "enable missing enable");
+  assert(p.enable.includes(`mcp add my-plugin --client ${id} -- /abs/path/magpie-rust plugin host mcp --name my-plugin`), `${id} enable client mismatch`);
+  assert(!p.enable.includes("trust") && !p.enable.includes("disable"), "enable unsafe");
+  // Update & rollback: read-only --json previews, never auto-accept or enable/disable
+  assert(p.update.includes("plugin host update --name my-plugin /abs/path/my-plugin-v2 --json") && !p.update.includes("--accept"), "update mismatch");
+  assert(p.rollback.includes("plugin host rollback --name my-plugin --json") && !p.rollback.includes("--accept"), "rollback mismatch");
+  // Disable: only disables, never enables or trusts
+  assert(p.disable === "magpie-rust --home /abs/path/demo plugin host disable --name my-plugin", "disable mismatch");
+}
+"""
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_static_webpage_never_accesses_host_or_external_assets(self) -> None:
+        # Never fetch loopback/localhost or access host filesystem from the webpage.
+        self.assertNotRegex(self.js, r"fetch\s*\(\s*['\"]https?://(?:127\.0\.0\.1|localhost|\[::1\])")
+        self.assertNotRegex(self.html + "\n" + self.js, r"\b(?:showOpenFilePicker|showDirectoryPicker|showSaveFilePicker|webkitdirectory)\b")
+        # No external scripts, stylesheets, or remote images.
+        self.assertNotRegex(self.html, r'<script[^>]+src=["\']https?://', re.IGNORECASE)
+        self.assertNotRegex(self.html, r'<link[^>]+rel=["\']stylesheet["\'][^>]+href=["\']https?://', re.IGNORECASE)
+        self.assertNotRegex(self.html, r'<img[^>]+src=["\']https?://', re.IGNORECASE)
+
+    def test_check_metrics_historical_baselines_gate_passes(self) -> None:
+        proc = subprocess.run(
+            ["python3", str(ROOT / "scripts/check-metrics.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

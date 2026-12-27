@@ -2,34 +2,100 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · **日本語** · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
-<a href="https://wnzai.github.io/magpie-rust/?lang=ja">
+<h1><picture>  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />  <img src="assets/brand/mark.svg" width="46" height="46" align="absmiddle" alt="" /></picture> Magpie-Rust</h1>
+
+[![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases)
+
+### 午前 2 時、Claude Code が 429 で停止。起きて API キーを切り替えますか？
+
+ローカルで動く Rust ゲートウェイが予備のモデルを試します。タスクごとに上限を設け、トークン使用量を確認し、スマホから新規リクエストを一時停止できます。
+
+<p><a href="https://wnzai.github.io/magpie-rust/?lang=ja#live-demo">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />
-  <img src="assets/brand/mark.svg" width="88" height="88" alt="Magpie-Rust" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme-route-dark.svg" />
+  <img src="assets/readme-route-light.svg" width="100%" alt="429 の後に予備のサーバーが 200 を返すデモ。スマホで新規リクエストを一時停止できます。" />
 </picture>
-</a>
+</a></p>
 
-<h1>Magpie-Rust</h1>
+**CLI** `7.70 MiB` · **待機時**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
 
-**Magpie-Rust は独立した Rust プロジェクトです。[yetone/magpie](https://github.com/yetone/magpie) の公式プロジェクトではなく、提携や承認もありません。**
+<p><sub>ローカル計測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
 
-Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデル、対応する OAuth アカウントを使えます。
+**[▶ 429 をシミュレート](https://wnzai.github.io/magpie-rust/?lang=ja#live-demo)** · **[🌐 公式サイト](https://wnzai.github.io/magpie-rust/?lang=ja)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
 
-グループに予備の接続先があれば HTTP 429 で切り替えられます。既定では 503 を返した POST を別のプロバイダーに再送しません。
-
-**[🌐 公式サイト](https://wnzai.github.io/magpie-rust/?lang=ja)** · **[🕹️ 対話デモ（模擬）](https://wnzai.github.io/magpie-rust/?lang=ja#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
-
-[リリースノート](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) · [未解決の Issue](https://github.com/wnzai/magpie-rust/issues) · [未マージの PR](https://github.com/wnzai/magpie-rust/pulls) · [貢献ガイド](CONTRIBUTING.md)
+<p>Magpie-Rust は独立した Rust プロジェクトです。<a href="https://github.com/yetone/magpie">yetone/magpie</a> の公式プロジェクトではなく、提携や承認もありません。</p>
 
 </div>
 
-### 変更点 · v0.13.5
+### Homebrew でインストール
 
-デスクトップ版または `provider update` でプロバイダーを個別に編集できます。`guard on rules.json` でネイティブの `block-patterns` を有効にしてゲートウェイを再起動します。JavaScript フックには引き続き Magpie が必要です。プラグインの認証と実行には本家 Magpie の常時起動が必要です。ループバック経由で中継できるのは選択したモデルの Chat Completions と SSE のみです。
+Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデル、対応する OAuth アカウントを使えます。
 
-**[v0.12.7](docs/releases/v0.12.7.md)**
+```sh
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
+```
 
-更新後に古いゲートウェイが稼働中なら、status、doctor、up がバージョンの不一致を通知します。`magpie-rust down && magpie-rust up` で再起動してください。Homebrew 7 ではインストール前に `brew trust wnzai/tap` を実行します。
+設定ウィザードを実行して使用量を確認
+
+```sh
+magpie-rust setup
+magpie-rust quota
+```
+
+<details>
+<summary><strong>その他のインストール方法と 3 プロバイダーの設定例</strong></summary>
+
+### 1 行でインストール
+
+Windows x64 では CLI の ZIP またはデスクトップ版の MSI をダウンロードし、インストール前にチェックサムを照合します。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+```
+
+```sh
+# アカウントを追加（キーは環境変数のみ）
+magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
+magpie-rust provider add openai --api-key-env OPENAI_API_KEY
+magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
+# プランをまたぐフェイルオーバーグループ
+magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
+# エージェントを割り当てて保存
+magpie-rust claude group/opus-pool
+magpie-rust codex deepseek/deepseek-v4
+magpie-rust save work && magpie-rust use work
+# 起動、診断、使用量台帳を確認
+magpie-rust up && magpie-rust doctor && magpie-rust quota
+```
+
+macOS arm64 / x86_64 · Linux x86_64 対応。スクリプトが `.sha256` を検証し、`magpie-rust` を `~/.local/bin` にインストールします（`PATH` に未登録の場合は `export PATH="$HOME/.local/bin:$PATH"` を実行）。Windows は Releases から `.zip` を取得してください。
+
+</details>
+
+## 席を離れている間にできること
+
+- **サブスクのレート制限**　対応するサブスクを優先し、API キーをフェイルオーバー先に設定します。従量課金先の利用には料金が発生します。
+- **エージェントが同じ処理を繰り返す**　重複リクエストをブロック。`X-Magpie-Task-Id` でタスクごとにリクエスト数と入力バイト数を制限できます。
+- **スマホから一時停止**　同じ LAN にあるペアリング済みのスマホで新規リクエストを止められます。処理中のリクエストは完了できます。
+
+グループに予備の接続先があれば HTTP 429 で切り替えられます。既定では 503 を返した POST を別のプロバイダーに再送しません。
+
+<details>
+<summary><strong>フェイルオーバーと一時停止のデモを見る</strong></summary>
+
+<a href="https://wnzai.github.io/magpie-rust/?lang=ja#live-demo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
+  <img src="docs/screenshots/demo-light.gif" width="720" alt="429 の後に予備のサーバーが 200 を返すデモ。スマホで新規リクエストを一時停止できます。" />
+</picture>
+</a>
+
+</details>
+
+<details>
+<summary><strong>シミュレーターまたはローカルテストで確認</strong></summary>
 
 ### リクエストを試す · 実際のゲートウェイと模擬サーバー
 
@@ -39,24 +105,63 @@ Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデ�
 cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
 ```
 
+</details>
+
+## MCP とローカルプラグイン · v0.14.0
+
+6 種類のクライアントを Bun なしで MCP に接続。確認済みのツール、Chat プロバイダー、ミドルウェアの実行には Bun を別途インストールします。
+
+**[MCP](docs/mcp.md)** · [OpenWork](docs/mcp-client.md) · [Hub](docs/mcp-hub.md) · [Bun](docs/plugin-host.md) · [Desktop](docs/desktop-extensions.md)
+
+<details>
+<summary><strong>OpenWork と Calc の設定例</strong></summary>
+
+- **Rust/Tauri ネイティブ MCP・クライアント配線（Bun/Node 不要）:** 空の登録で起動する stdio ルーター（`mcp serve`）、任意のループバック HTTP セッション（`mcp hub`）、`--on-demand` 発見、読み取り専用 `mcp doctor --probe`、`mcp pin` 変化遮断、OpenWork を含む 6 クライアント向け競合回避 `mcp-client` 配線（自動承認フラグなし）、オフライン対応のデスクトップ **Extensions** タブ。
+  ```sh
+  magpie-rust mcp add local --client openwork -- /abs/path/to/server --stdio
+  magpie-rust mcp doctor --probe local --json
+  magpie-rust mcp-client preview openwork --project /abs/path/to/workspace
+  ```
+  [MCP ルーター](docs/mcp.md) · [Hub](docs/mcp-hub.md) · [オンデマンド発見](docs/mcp-on-demand.md) · [クライアント配線・OpenWork](docs/mcp-client.md) · [デスクトップ Extensions](docs/desktop-extensions.md)
+- **任意のローカル Bun ホスト（`plugin host`・既定で無効）:** 別途インストールした Bun が必要（OS ユーザー権限で実行、サンドボックスではない）。SHA-256 で精査・承認（`inspect` → `trust` → `enable`）し、Magpie-Rust 本体を更新せず `unpack`/`update`/`rollback` で独立切替・復元できます。OpenCode ツールプラグイン（`plugin host mcp`）、明示的 API キーの Chat/SSE プロバイダー（`plugin host serve`）、オフライン `cases.json` 検証（`check-middleware`）、フォアグラウンド `POST /v1/chat/completions` ミドルウェア（`serve --middleware`）に対応。
+  ```sh
+  magpie-rust plugin host inspect /abs/path/to/plugin --json
+  ```
+
+  ```sh
+  magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
+  magpie-rust plugin host enable --name calc
+  ```
+  [ローカル Bun プラグイン/ミドルウェア](docs/plugin-host.md) · [プロバイダーホスト](docs/plugin-provider-host.md) · [ワーカー再利用](docs/plugin-reuse-experiment.md)
+- **本家 Magpie ループバックブリッジ:** プラグイン OAuth ログイン、管理対象アカウント/自動更新、完全な `moejs`/`magpie.hooks`、GUI ページ、Library 同期が必要な場合のみ併用してください。[プラグインブリッジ](docs/plugin-bridge.md)
+
+</details>
+
+アップグレード・台帳検証・ダウングレード手順は [v0.14.0 リリースノート](docs/releases/v0.14.0.md) を参照してください。
+
+更新後に古いゲートウェイが稼働中なら、status、doctor、up がバージョンの不一致を通知します。`magpie-rust down && magpie-rust up` で再起動してください。Homebrew 7 ではインストール前に `brew trust wnzai/tap` を実行します。
+
+<details>
+<summary><strong>移行対応表とクライアントでの試用</strong></summary>
+
 ### 移行できる機能
 
-公開済みのバージョンを比較します。プラグインの実行環境、MCP ルーター、意図に基づく振り分けが必要なら Magpie を使い続けてください。
+Magpie-Rust v0.14.0 と yetone/magpie v0.1.7847 を比較します。純 Rust の MCP ルーター/Hub、OpenWork 対応 `mcp-client` 配線、デスクトップ拡張 UI、および任意のローカル Bun ツール/Chat プロバイダー/Chat ミドルウェアホストを利用できます。プラグイン OAuth ログイン、完全な JS/`magpie.hooks`、GUI ページ、Library 同期、意図ルーティングには Magpie を維持してください。
 
-Magpie-Rust v0.13.5 · yetone/magpie v0.1.7769 · [比較資料](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [テストの根拠](docs/migration.md)
+Magpie-Rust v0.14.0 · yetone/magpie v0.1.7847 · [比較資料](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [テストの根拠](docs/migration.md)
 
 | 機能 | 対応状況 | 移行の判断 |
 | --- | --- | --- |
 | API キーとモデル | 対応 | 対応する Anthropic Messages、OpenAI Chat と Responses のプロバイダー、キープール、モデル一覧、`quotaGroups` を取り込めます。除外された項目を確認してください。デスクトップ版または `provider update` でプロバイダーを個別に編集できます。 [↗](docs/provider-edit.md) |
-| クライアント設定 | 一部対応 | 上記の 4 種類の CLI 連携を使えます。Pi などの連携には Magpie を使い続けてください。 |
+| クライアント設定 | 一部対応 | HTTP ゲートウェイは上記 4 種類の CLI 連携に対応。`mcp-client` は OpenWork を含む 6 クライアント（`openwork`/`opencode`/`claude`/`codex`/`gemini`/`cursor`）の MCP 配線に競合回避・自動承認なしで対応します。Pi 等は Magpie を維持してください。 [↗](docs/mcp-client.md) |
 | グループルーティング | 一部対応 | 単層のグループを作り直します。`order` は `failover` に、`rotate` は `round-robin` に変更し、`usage` と `pace` の設定を確認します。`smart`、入れ子、意図分類は未対応です。 |
 | OAuth とサブスクリプション | 一部対応 | Codex、Claude、Gemini の認証情報を取り込めます。モデルとプロトコルを確認します。Copilot やプラグイン認証には Magpie を使います。 |
-| プロバイダープラグイン | 一部対応 | OpenCode 認証プラグインや pi パッケージを実行する Bun 環境はありません。対応エンドポイントを使うか Magpie を維持します。プラグインの認証と実行には本家 Magpie の常時起動が必要です。ループバック経由で中継できるのは選択したモデルの Chat Completions と SSE のみです。 [↗](docs/plugin-bridge.md) |
-| ゲートウェイのミドルウェア | 一部対応 | JavaScript の `onRequest`、`onEvent`、`onResponse` フックはありません。独自の書き換えを確認してください。`guard on rules.json` でネイティブの `block-patterns` を有効にしてゲートウェイを再起動します。JavaScript フックには引き続き Magpie が必要です。 [↗](docs/block-patterns.md) |
-| プラグインツールと拡張 | 未対応 | プラグインツールの実行、独自のエージェント連携、ランタイム拡張、プラグインページは未対応です。 |
+| プロバイダープラグイン | 一部対応 | 任意のローカル Bun `plugin host serve` で明示的 API キーの Chat/SSE プロバイダーに対応（OAuth・更新・使用量・SDK 変換は非対応）。プラグインログインや完全なプロバイダープラグインには本家 Magpie + ループバックブリッジを使います。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md) |
+| ゲートウェイのミドルウェア | 一部対応 | ネイティブ `block-patterns`、オフライン `cases.json` 検証（`check-middleware`）、および任意のフォアグラウンド Bun `serve --middleware`（ループバック直接 `POST /v1/chat/completions` のプレーンテキスト `request`/`response`/`both`/`event` のみ）。`moejs` 全体やツール引数書き換え・他プロトコル・`magpie.hooks` は Magpie が必要です。 [↗](docs/block-patterns.md) · [↗](docs/plugin-host.md#gateway-middleware) |
+| プラグインツールと拡張 | 一部対応 | 任意のローカル Bun `plugin host mcp` が精査済み OpenCode ツールプラグインを MCP stdio で実行し、SHA-256 承認と独立した `unpack`/`update`/`rollback` に対応します。`skills:read`、共有 JS セッション、独自エージェント連携、ランタイム拡張、プラグインページは非対応です。 [↗](docs/plugin-host.md) |
 | クライアントプラグイン | 未対応 | Library による Claude プラグインや Pi パッケージの同期はありません。クライアントの拡張は個別に管理します。 |
-| MCP とライブラリ | 未対応 | MCP Hub、サーバー同期、スキル共有はありません。クライアントの MCP 設定を維持し、プロトコル変換前にツールの対応を確認します。 |
-| 共有と同期 | 一部対応 | LAN の利用者キーに日単位のトークンと月単位の米ドル上限を設定できます。リモート設定と WebDAV や S3 の同期には Magpie を使います。 |
+| MCP とライブラリ | 一部対応 | 純 Rust の `mcp serve` stdio ルーター、任意ループバック `mcp hub`、`--on-demand`、`mcp doctor --probe`、`mcp pin`、6 クライアント `mcp-client`（OpenWork 含む）、デスクトップ Extensions タブを提供。MCP OAuth、SSE 転送、LAN/リモート MCP 共有、Library/スキル同期は非対応です。 [↗](docs/mcp.md) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
+| 共有と同期 | 一部対応 | LAN の利用者キーに日単位のトークンと月単位の米ドル上限を設定できます（`mcp hub` はループバック限定）。リモート設定と WebDAV や S3 の同期には Magpie を使います。 |
 
 ### クライアントを一つ試す
 
@@ -84,52 +189,33 @@ magpie-rust disconnect claude
 
 > ログイン済みの CLI から `magpie-rust auth import codex` で OAuth 認証情報を取り込めます（`claude`、`gemini` にも対応）。トークンは `~/.config/magpie-rust/magpie.json`（Unix では 0600）に保存されます。状態は `magpie-rust auth status` で確認し、アカウントで利用可能なモデルを選択してください。例 `magpie-rust codex codex-oauth/gpt-5.6-luna`。
 
-### 1 行でインストール
+</details>
 
-Windows x64 では CLI の ZIP またはデスクトップ版の MSI をダウンロードし、インストール前にチェックサムを照合します。
-
-```sh
-brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# または: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5
-# アカウントを追加（キーは環境変数のみ）
-magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
-magpie-rust provider add openai --api-key-env OPENAI_API_KEY
-magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
-# プランをまたぐフェイルオーバーグループ
-magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
-# エージェントを割り当てて保存
-magpie-rust claude group/opus-pool
-magpie-rust codex deepseek/deepseek-v4
-magpie-rust save work && magpie-rust use work
-# 起動、診断、使用量台帳を確認
-magpie-rust up && magpie-rust doctor && magpie-rust quota
-```
-
-macOS arm64 / x86_64 · Linux x86_64 対応。スクリプトが `.sha256` を検証し、`magpie-rust` を `~/.local/bin` にインストールします（`PATH` に未登録の場合は `export PATH="$HOME/.local/bin:$PATH"` を実行）。Windows は Releases から `.zip` を取得してください。
+[リリースノート](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [未解決の Issue](https://github.com/wnzai/magpie-rust/issues) · [未マージの PR](https://github.com/wnzai/magpie-rust/pulls) · [貢献ガイド](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 AI エージェントに任せる
 
 > github.com/wnzai/magpie-rust から magpie-rust をインストールし（`brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` またはチェックサム検証スクリプト）、`magpie-rust provider add` でプロバイダーを追加、フェイルオーバーグループを作成、`magpie-rust claude group/<name>` でエージェントを割り当て、`magpie-rust up` と `magpie-rust doctor` を実行し、有料リクエストを送らずに `magpie-rust quota` を表示してください。
 
-### ダウンロード（v0.13.5）
+### ダウンロード（v0.14.0）
 
 | macOS | Windows | Linux | Android 遮断端末 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **macOS デスクトップ版** · macOS では、まず同じリリースの `SHA256SUMS.txt` と DMG の SHA-256 を照合してください。DMG は未署名です。マウント後、内部の `.app` に対して `codesign --verify --deep --strict` を実行します。アプリと 2 つの実行ファイルは ad-hoc 署名のみで、Apple Developer ID による署名も Apple の公証もありません。この署名は開発者の身元を証明できず、Gatekeeper が起動を許可する保証もありません。
 >
 > スクリプトはマウント前に DMG を `SHA256SUMS.txt` と照合し、既存の設定を保持します。[macOS の検証手順](docs/deployment.md#macos-desktop-dmg)をご覧ください。
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- --desktop v0.13.5
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- --desktop v0.14.0
 > ```
 
 > [!NOTE]
 > **注記：** サイトの対話デモ、GIF、スクリーンショットはシミュレーション／モックデータを使用しており、あなたのマシンへの接続や課金 API 呼び出しは行いません。実ゲートウェイとローカルモックの検証は [ローカル検証](docs/migration.md#try-it-locally) を参照してください。
 
-## [Magpie](https://github.com/yetone/magpie) よりも機能を絞った理由
+## クライアントの接続と設定の復元
 
 設定済みのモデル一覧を提供し、グループ名を選択した接続先のモデル名に書き換えられます。
 
@@ -155,7 +241,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 接続失敗、429、明示的なクォータ枯渇（402/422）で切り替えることがあります。POST の 5xx やタイムアウトで処理結果が不明な場合は --shared-idempotency と共通の Idempotency-Key を使うか、--failover-on-5xx を明示的に指定します。再送には費用がかかる場合があります。
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.13.5 リリースノート](docs/releases/v0.13.5.md)（双方向 Chat ↔ Messages とステートレス Responses 変換、SSE 検証、503 安全切替、正式署名 Android APK）
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.0 リリースノート](docs/releases/v0.14.0.md)
 
 
 - **利用上限** — 本文のバイト数をリクエストごとに、合計バイト数と回数を X-Magpie-Task-Id ごとに制限します。HTTP 400 の error.message に変更すべき引数を示し、reason、estimate、limit を返します。
@@ -175,11 +261,11 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 Linux x86_64 · macOS arm64 — 最新リリースを .sha256 で検証して ~/.local/bin にインストールします。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
 magpie-rust --version
 ```
 
-必要に応じて表示された `export PATH=...` で `~/.local/bin` を追加してください。バージョン指定は `... | sh -s -- v0.13.5`
+必要に応じて表示された `export PATH=...` で `~/.local/bin` を追加してください。バージョン指定は `... | sh -s -- v0.14.0`
 
 Windows x86_64 — ZIP と .sha256 をダウンロードし、Get-FileHash で検証します。 [デプロイ手順](docs/deployment.md#install-a-github-release)
 
@@ -285,11 +371,22 @@ curl --fail http://127.0.0.1:8787/healthz
 
 [デプロイ手順](docs/deployment.md) · [対応環境](docs/support-matrix.md) · [仕組み](docs/architecture.md)
 
+## 拡張機能・MCP・任意のローカル Bun ホスト
+
+Magpie-Rust は 3 つの実行層を明確に分離し、すべてオプトインで提供します。
+
+- **Rust/Tauri ネイティブ層（既定・Bun/Node 不要）:** HTTP ゲートウェイ、ネイティブ [`block-patterns`](docs/block-patterns.md)、組み込み [`mcp serve`](docs/mcp.md) stdio ルーター（空の登録で起動、クライアント別 `--allow`/`--limit`、読み取り専用 `mcp doctor --probe`、`mcp pin` 変化遮断）、任意ループバック [`mcp hub`](docs/mcp-hub.md)（クライアント別トークン、`--idle` 回収、明示的 `--share-stateless`）、任意 [`--on-demand`](docs/mcp-on-demand.md) 発見（`find_tools` + `tools/list` 再取得）、6 クライアント対応 [`mcp-client`](docs/mcp-client.md)、デスクトップ **Extensions** タブ（[`desktop-extensions.md`](docs/desktop-extensions.md)）。
+- **任意のローカル Bun ホスト（`plugin host`・既定で無効）:** 別途インストールした Bun を使用（OS ユーザー権限で実行、サンドボックスではない、自動ダウンロードやオンライン市場なし）。`inspect` → `trust --sha256`（無効状態で登録）→ 明示的 `enable` が必要で、Magpie-Rust を更新せずに `unpack`/`update`/`rollback --accept` で独立切替・復元できます。OpenCode ツールプラグイン（`plugin host mcp`、任意のステートレス `--reuse-idle-ms`）、明示的 API キーの Chat/SSE プロバイダー（`plugin host serve`）、オフライン `cases.json` 検証（`check-middleware`）、フォアグラウンド `POST /v1/chat/completions` ミドルウェア（`serve --middleware`）を扱います。
+- **本家 Magpie ループバックブリッジ（`plugin discover`/`add`）:** プラグイン OAuth ログイン、管理対象アカウント/自動更新、完全な `moejs`/`magpie.hooks`、GUI ページ、Library 同期が必要な場合のみ併用します（[`plugin-bridge.md`](docs/plugin-bridge.md)）。
+- **承認境界と OpenWork:** `mcp-client` は自動承認フラグを一切書き込みません（Claude `.mcp.json` は承認待ち、Codex は信頼済みプロジェクト必須、Gemini は `trust` 省略、任意の `mcp-client deskdive-guide` も DeskDive のローカル HUD `Confirm` を保持）。OpenWork は `--project <WORKSPACE>` のフラット `mcp` 形式のみ対応し、`runtime.sqlite` を変更せず UTF-8 BOM や混在形式を拒否します（変更後は OpenWork で **Reload engine** を実行）。
+
+[MCP ルーター](docs/mcp.md) · [クライアント配線・OpenWork](docs/mcp-client.md) · [ループバック MCP Hub](docs/mcp-hub.md) · [オンデマンド発見](docs/mcp-on-demand.md) · [ローカル Bun プラグイン/ミドルウェア](docs/plugin-host.md) · [Bun プロバイダーホスト](docs/plugin-provider-host.md) · [ワーカー再利用](docs/plugin-reuse-experiment.md) · [本家 Magpie ブリッジ](docs/plugin-bridge.md) · [デスクトップ Extensions UI](docs/desktop-extensions.md)
+
 <a id="desktop"></a>
 
 ## Magpie-Rust Desktop
 
-[`app/`](app/) — Tauri 2 から同じ magpie-rust を起動・停止し、magpie-rust init と同じ設定を書き込めます。接続コマンドのコピーや上限と重複判定期間の変更も可能です。毎秒 GET /api/status でタスク別の利用状況、接続状態、p50/p99 レイテンシ、最近のリクエストを取得し、拒否したものは理由付きで赤く表示します。テーマは OS に連動し、上部で 8 言語を選べます。
+[`app/`](app/) — Tauri 2 から同じ magpie-rust を起動・停止し、magpie-rust init と同じ設定を書き込めます。接続コマンドのコピーや上限と重複判定期間の変更も可能です。新設の **Extensions** タブ（[`desktop-extensions.md`](docs/desktop-extensions.md)）は上流未設定でもオフラインで開け、6 クライアント別の MCP 可視性とローカルプラグインの信頼変化を表示（シークレット・`argv`・ローカルパスは非表示）、有効/無効切替時のインライン確認とクリック時のみの接続確認（`mcp doctor --probe`、ツール呼び出しなし）を備えます。毎秒 GET /api/status でタスク別の利用状況、接続状態、p50/p99 レイテンシ、最近のリクエストを取得し、拒否したものは理由付きで赤く表示します。テーマは OS に連動し、上部で 8 言語を選べます。
 
 <table><tr>
 <td width="78%"><picture>
@@ -304,7 +401,7 @@ curl --fail http://127.0.0.1:8787/healthz
 
 <sub>Magpie-Rust Desktop v0.12.3 の実際の画面（モックのステータスで描画。実際の課金リクエストではありません）：可逆なクライアント接続、フェイルオーバー履歴、タスク別上限、ローカルで拒否したリクエスト。</sub>
 
-[Magpie-Rust Desktop v0.13.5](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.14.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 [macOS の検証手順](docs/deployment.md#macos-desktop-dmg)をご覧ください。 Windows のインストーラーは未署名で、SmartScreen が警告を表示する場合があります。
 
@@ -452,9 +549,13 @@ Claude Code・Codex・OpenCode は `429` を上流のレート制限と見なし
 
 | ドキュメント | 内容 |
 | --- | --- |
-| [リリースノート（`v0.13.5`）](docs/releases/v0.13.5.md) | デスクトップ版または `provider update` でプロバイダーを個別に編集できます。`guard on rules.json` でネイティブの `block-patterns` を有効にしてゲートウェイを再起動します。JavaScript フックには引き続き Magpie が必要です。プラグインの認証と実行には本家 Magpie の常時起動が必要です。ループバック経由で中継できるのは選択したモデルの Chat Completions と SSE のみです。 |
+| [リリースノート（`v0.14.0`）](docs/releases/v0.14.0.md) | ネイティブ MCP ルーター/Hub/オンデマンド/pin/probe、`mcp-client` と OpenWork、デスクトップ Extensions、任意 Bun ホスト、台帳確認とアップグレード/復元手順 |
 | [変更履歴（CHANGELOG）](CHANGELOG.md) | バージョンごとの変更一覧 |
-| [移行・検証ガイド](docs/migration.md) | 機能比較（`v0.13.5` vs `yetone/magpie v0.1.7769`）、ローカル 429/503 テスト、復元手順、CLI サイズ検証 |
+| [移行・検証ガイド](docs/migration.md) | 実行モード、機能比較（`v0.14.0` vs `yetone/magpie v0.1.7847`）、ローカルテスト、復元手順、CLI サイズ検証 |
+| [MCP ルーティングと Hub](docs/mcp.md) | stdio ルーター、クライアント別ポリシー、`--probe`、`pin`、[ループバック Hub](docs/mcp-hub.md)、[オンデマンド発見](docs/mcp-on-demand.md) |
+| [MCP クライアント配線と OpenWork](docs/mcp-client.md) | OpenWork を含む 6 クライアントの競合回避 `mcp-client` 配線・解除と任意の読み取り専用 DeskDive 例 |
+| [ローカル Bun プラグインとミドルウェア](docs/plugin-host.md) | 任意の Bun ツールホスト、独立 `unpack`/`update`/`rollback`、Chat ミドルウェア、[プロバイダーホスト](docs/plugin-provider-host.md)、[ワーカー再利用](docs/plugin-reuse-experiment.md)、[本家ブリッジ](docs/plugin-bridge.md) |
+| [デスクトップ Extensions パネル](docs/desktop-extensions.md) | オフライン拡張 UI、インライン確認、クリック式接続チェック、CLI 契約 |
 | [アーキテクチャ](docs/architecture.md) | リクエスト経路、ガードレール、ブリッジ境界、一時停止ゲート |
 | [デプロイガイド](docs/deployment.md) | ビルド済みバイナリ、Docker Compose、ヘルスチェック、隔離オプション |
 | [サポートマトリクス](docs/support-matrix.md) | 検証済みプラットフォーム、クライアント版本、機能カバレッジ |

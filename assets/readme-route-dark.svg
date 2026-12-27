@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="344" viewBox="0 0 1200 344" role="img" aria-labelledby="title desc">
+  <title id="title">Magpie-Rust • 429 → 200</title>
+  <desc id="desc">Failover demo. The first provider rate-limits a request. The local gateway tries a configured backup. The phone can pause new requests.</desc>
+  <defs>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#B1BAC8" opacity=".19"/></pattern>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="7" stdDeviation="9" flood-color="#000" flood-opacity=".34"/></filter>
+    <style>
+      text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;fill:#FAFAFC}
+      .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:600;fill:#B1BAC8}
+      .small{font-size:14px;letter-spacing:1.2px}
+      .path{stroke-dasharray:5 15;stroke-linecap:round;animation:flow 3s linear infinite}
+      @keyframes flow{to{stroke-dashoffset:-80}}
+      @media(prefers-reduced-motion:reduce){.path{animation:none}}
+    </style>
+  </defs>
+  <rect x=".75" y=".75" width="1198.5" height="342.5" rx="24" fill="#0B0B0E" stroke="#343942" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1196" height="340" rx="24" fill="url(#grid)"/>
+  <g transform="translate(44 0)">
+    <circle cx="7" cy="63" r="6" fill="#45E5AD"/>
+    <text x="24" y="69" class="mono" font-size="17" letter-spacing="1.5">FAILOVER DEMO</text>
+    <text x="-5" y="185" font-size="99" font-weight="800" letter-spacing="-6">429</text>
+    <path d="M199 148h50m-21-21 21 21-21 21" fill="none" stroke="#8CB6FF" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="272" y="185" font-size="99" font-weight="800" letter-spacing="-6" style="fill:#45E5AD">200</text>
+    <text x="2" y="225" class="mono small">RATE LIMITED</text>
+    <text x="279" y="225" class="mono small">BACKUP OK</text>
+    <path d="M0 251H454" stroke="#343942"/>
+    <text x="0" y="289" font-size="19" class="mono"><tspan style="fill:#8CB6FF">POST</tspan> /v1/messages</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="532" y="42" width="549" height="258" rx="20" fill="#181A20" stroke="#343942" stroke-width="1.5"/>
+  </g>
+  <g transform="translate(555 70)">
+    <circle r="6" fill="#FF6158"/><circle r="6" cx="20" fill="#FFBD2F"/><circle r="6" cx="40" fill="#28C840"/>
+    <text x="102" y="5" class="mono" font-size="15">magpie-rust · 127.0.0.1:8787</text>
+  </g>
+  <path d="M533 96H1080" stroke="#343942"/>
+  <path d="M661 195H715M779 195C827 195 809 149 852 149" fill="none" stroke="#343942" stroke-width="4"/>
+  <path d="M779 195C827 195 809 241 852 241" fill="none" stroke="#45E5AD" stroke-opacity=".28" stroke-width="4"/>
+  <path d="M661 195H715" fill="none" stroke="#8CB6FF" stroke-width="4" class="path"/>
+  <path d="M779 195C827 195 809 241 852 241" fill="none" stroke="#45E5AD" stroke-width="4" class="path"/>
+  <g transform="translate(551 166)">
+    <rect width="115" height="58" rx="11" fill="#0B0B0E" stroke="#343942"/>
+    <text x="57" y="24" text-anchor="middle" font-size="16" font-weight="650">Claude Code</text>
+    <text x="57" y="44" text-anchor="middle" class="mono" font-size="12">group/safe-g</text>
+  </g>
+  <rect x="707" y="155" width="80" height="80" rx="21" fill="#FFFFFF" stroke="#343942" stroke-width="2"/>
+  <g transform="translate(707 155) scale(.3125)"><g transform="translate(4.71 7.90) scale(0.7967)"><g transform="rotate(10 128 128)"><path d="M154.7 119.5 L219.4 180.2 L211.2 191.5 L133.5 148.7 Z" fill="#0B0B0E"/><path d="M158.8 113.9 L255.6 191.6 L247.4 202.9 L143.5 134.9 Z" fill="#0B0B0E"/><path d="M178.8 154.4 L214.4 180.2" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"/><path d="M251.5 197.3 L287.3 201.0" stroke="#0B0B0E" stroke-width="8" stroke-linecap="round"/><path d="M251.5 197.3 L283.9 220.8" stroke="#F74C00" stroke-width="8" stroke-linecap="round"/><path d="M251.5 197.3 L266.1 230.2" stroke="#0B0B0E" stroke-width="8" stroke-linecap="round"/><path d="M76 56 C104 56 128 72 142 94 C146 101 150 106 169.6 122.9 L145.7 155.7 C146 150 128 156 108 156 C82 156 60 142 50 120 C44 106 46 90 52 80 Z" fill="#0B0B0E"/><circle cx="70" cy="80" r="26" fill="#0B0B0E"/><path d="M47 70 L24 83 L48 94 Z" fill="#0B0B0E"/><path d="M60 122 C84 130 118 132 152 124 C144 140 128 148 106 148 C84 148 68 138 60 122 Z" fill="#FFFFFF"/><path d="M98 86 C114 86 128 96 136 110 C120 108 106 100 98 86 Z" fill="#FFFFFF"/><circle cx="64" cy="75" r="4.5" fill="#FFFFFF"/></g></g></g>
+  <text x="747" y="259" text-anchor="middle" class="mono" font-size="13">Magpie-Rust</text>
+  <g transform="translate(852 119)">
+    <rect width="157" height="60" rx="13" fill="#0B0B0E" stroke="#343942"/>
+    <text x="13" y="36" class="mono" font-size="16">p1/m1</text>
+    <rect x="87" y="13" width="57" height="34" rx="8" fill="#FF897A" opacity=".11"/>
+    <text x="115" y="37" text-anchor="middle" font-size="20" font-weight="700" style="fill:#FF897A">429</text>
+  </g>
+  <g transform="translate(852 211)">
+    <rect width="157" height="60" rx="13" fill="#0B0B0E" stroke="#343942"/>
+    <text x="13" y="36" class="mono" font-size="16">p2/m2</text>
+    <rect x="87" y="13" width="57" height="34" rx="8" fill="#45E5AD" opacity=".11"/>
+    <text x="115" y="37" text-anchor="middle" font-size="20" font-weight="700" style="fill:#45E5AD">200</text>
+  </g>
+  <g transform="translate(1031 88)" filter="url(#shadow)">
+    <rect width="133" height="229" rx="27" fill="#101116" stroke="#4A4C55" stroke-width="2"/>
+    <rect x="6" y="6" width="121" height="217" rx="22" fill="#181A20"/>
+    <rect x="45" y="11" width="43" height="10" rx="5" fill="#090A0C"/>
+    <text x="67" y="50" text-anchor="middle" font-size="14" font-weight="700">Magpie-Rust</text>
+    <circle cx="67" cy="115" r="46" fill="#F5504F" opacity=".14"/>
+    <circle cx="67" cy="115" r="38" fill="#D93435"/>
+    <path d="M62 104V126M72 104V126" stroke="#FFF" stroke-width="6" stroke-linecap="round"/>
+    <text x="67" y="184" text-anchor="middle" class="mono small">PAUSE</text>
+    <path d="M48 213h38" stroke="#FAFAFC" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

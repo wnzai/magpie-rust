@@ -2,34 +2,100 @@
 
 **English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
-<a href="https://wnzai.github.io/magpie-rust/?lang=en">
+<h1><picture>  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />  <img src="assets/brand/mark.svg" width="46" height="46" align="absmiddle" alt="" /></picture> Magpie-Rust</h1>
+
+[![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases)
+
+### It’s 2 AM. Claude Code just hit a 429. Getting up to switch API keys?
+
+Let a local Rust gateway try your backup model. Set a budget for the task, watch token usage and pause new requests from your phone.
+
+<p><a href="https://wnzai.github.io/magpie-rust/?lang=en#live-demo">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />
-  <img src="assets/brand/mark.svg" width="88" height="88" alt="Magpie-Rust" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme-route-dark.svg" />
+  <img src="assets/readme-route-light.svg" width="100%" alt="A configured backup returns 200 after a 429. The phone can pause new requests." />
 </picture>
-</a>
+</a></p>
 
-<h1>Magpie-Rust</h1>
+**CLI** `7.70 MiB` · **Idle**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
 
-**Magpie-Rust is an independent Rust project. It is not affiliated with or endorsed by [yetone/magpie](https://github.com/yetone/magpie).**
+<p><sub>Local build · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
 
-Use API keys, local models or supported OAuth accounts with Claude Code, Codex, OpenCode and Gemini CLI.
+**[▶ Try a 429 in the simulator](https://wnzai.github.io/magpie-rust/?lang=en#live-demo)** · **[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=en)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
 
-A failover group can try a backup on HTTP 429. By default, a POST that returns 503 is not replayed on another provider.
-
-**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=en)** · **[🕹️ Interactive Demo (Simulated)](https://wnzai.github.io/magpie-rust/?lang=en#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
-
-[Release notes](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) · [Open issues](https://github.com/wnzai/magpie-rust/issues) · [Open PRs](https://github.com/wnzai/magpie-rust/pulls) · [Contribute](CONTRIBUTING.md)
+<p>Magpie-Rust is an independent Rust project. It is not affiliated with or endorsed by <a href="https://github.com/yetone/magpie">yetone/magpie</a>.</p>
 
 </div>
 
-### What changed · v0.13.5
+### Get started with Homebrew
 
-Edit one provider in Desktop or with `provider update`. Enable the native `block-patterns` guard with `guard on rules.json` and restart. JavaScript hooks still require Magpie. Keep original Magpie running for plugin sign-in and execution. Only Chat Completions and SSE for selected models can use the loopback bridge.
+Use API keys, local models or supported OAuth accounts with Claude Code, Codex, OpenCode and Gemini CLI.
 
-**[v0.12.7](docs/releases/v0.12.7.md)**
+```sh
+brew trust wnzai/tap &&
+  brew install \
+    wnzai/tap/magpie-rust
+```
 
-After an upgrade, status, doctor and up warn if an older gateway is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 uses `brew trust wnzai/tap` before installation.
+Run the interactive setup and check usage
+
+```sh
+magpie-rust setup
+magpie-rust quota
+```
+
+<details>
+<summary><strong>Other installers and an example with three providers</strong></summary>
+
+### Install in one line
+
+Windows x64 uses the CLI ZIP or Desktop MSI. Verify the checksum before installation.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+```
+
+```sh
+# add accounts (keys stay in env vars)
+magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
+magpie-rust provider add openai --api-key-env OPENAI_API_KEY
+magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
+# one failover group across plans
+magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
+# bind agents, then save the scene
+magpie-rust claude group/opus-pool
+magpie-rust codex deepseek/deepseek-v4
+magpie-rust save work && magpie-rust use work
+# start, check, read the ledger
+magpie-rust up && magpie-rust doctor && magpie-rust quota
+```
+
+macOS arm64 / x86_64 · Linux x86_64. The script verifies the `.sha256` and installs `magpie-rust` to `~/.local/bin` (if not on `PATH`, run `export PATH="$HOME/.local/bin:$PATH"`). Windows: grab the `.zip` from Releases.
+
+</details>
+
+## What happens when a request fails?
+
+- **A subscription runs out**　Put a supported subscription first and a paid API key second in a failover group. The backup can incur charges.
+- **An agent keeps retrying**　Block repeated requests and cap calls or input bytes per task with `X-Magpie-Task-Id`.
+- **You’re away from your desk**　Use the paired phone on your LAN to pause new requests. In-flight requests can finish.
+
+A failover group can try a backup on HTTP 429. By default, a POST that returns 503 is not replayed on another provider.
+
+<details>
+<summary><strong>Watch the routing demo</strong></summary>
+
+<a href="https://wnzai.github.io/magpie-rust/?lang=en#live-demo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
+  <img src="docs/screenshots/demo-light.gif" width="720" alt="A configured backup returns 200 after a 429. The phone can pause new requests." />
+</picture>
+</a>
+
+</details>
+
+<details>
+<summary><strong>Try the live simulation or inspect the test</strong></summary>
 
 ### Try one request · Real gateway, local mock providers
 
@@ -39,24 +105,63 @@ In the test, `POST /v1/messages` with model `group/safe-g` goes to `p1/m1`. On 4
 cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
 ```
 
+</details>
+
+## MCP and local plugins · v0.14.0
+
+Connect six MCP clients without Bun. Install Bun separately to run reviewed tools, Chat providers or middleware.
+
+**[MCP](docs/mcp.md)** · [OpenWork](docs/mcp-client.md) · [Hub](docs/mcp-hub.md) · [Bun](docs/plugin-host.md) · [Desktop](docs/desktop-extensions.md)
+
+<details>
+<summary><strong>OpenWork and Calc walkthrough</strong></summary>
+
+- **Connect an MCP server.** Manage servers in the Desktop Extensions tab or use the CLI with OpenWork, OpenCode, Claude Code, Codex, Gemini CLI and Cursor. Replace the paths with a trusted server and your workspace. This example starts that server for tool discovery and previews the OpenWork configuration change.
+  ```sh
+  magpie-rust mcp add local --client openwork -- /abs/path/to/server --stdio
+  magpie-rust mcp doctor --probe local --json
+  magpie-rust mcp-client preview openwork --project /abs/path/to/workspace
+  ```
+  [MCP router](docs/mcp.md) · [Hub](docs/mcp-hub.md) · [On-demand](docs/mcp-on-demand.md) · [Client wiring & OpenWork](docs/mcp-client.md) · [Desktop Extensions](docs/desktop-extensions.md)
+- **Run a local tool plugin.** Install Bun separately for plugins such as Calc. Review the package and dependencies before replacing `REVIEWED_DIGEST` with the inspected SHA-256. Plugins run with your OS privileges. The gateway and native MCP router work without Bun.
+  ```sh
+  magpie-rust plugin host inspect /abs/path/to/plugin --json
+  ```
+
+  ```sh
+  magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
+  magpie-rust plugin host enable --name calc
+  ```
+  [Local Bun plugins & middleware](docs/plugin-host.md) · [Provider host](docs/plugin-provider-host.md) · [Worker reuse](docs/plugin-reuse-experiment.md)
+- **Keep plugins that depend on the original host.** Use Magpie for plugin OAuth, full JavaScript hooks, plugin pages or Library sync. Connect compatible Chat models through the [loopback bridge](docs/plugin-bridge.md).
+
+</details>
+
+See the [v0.14.0 release notes](docs/releases/v0.14.0.md) for backups, usage checks and rollback.
+
+After an upgrade, status, doctor and up warn if an older gateway is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 uses `brew trust wnzai/tap` before installation.
+
+<details>
+<summary><strong>Migration table and one-client trial</strong></summary>
+
 ### What carries over?
 
-Compare the released versions. Keep Magpie for workflows that require its plugin host, MCP router or intent routing.
+Compare Magpie-Rust v0.14.0 with yetone/magpie v0.1.7847. Magpie-Rust includes a native Rust MCP router/hub, `mcp-client` binding (including OpenWork), Desktop Extensions UI, and an optional local Bun host for reviewed tool, Chat provider, and Chat middleware plugins; keep Magpie for plugin OAuth/sign-in, full JS/`magpie.hooks` middleware, GUI pages, Library sync, and intent routing.
 
-Magpie-Rust v0.13.5 · yetone/magpie v0.1.7769 · [Source comparison](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [Test evidence](docs/migration.md)
+Magpie-Rust v0.14.0 · yetone/magpie v0.1.7847 · [Source comparison](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Test evidence](docs/migration.md)
 
 | Workflow | Coverage | Migration decision |
 | --- | --- | --- |
 | API keys and models | Aligned | Import supported Anthropic Messages, OpenAI Chat and Responses providers, key pools, model lists and `quotaGroups`. Check skipped entries. Edit one provider in Desktop or with `provider update`. [↗](docs/provider-edit.md) |
-| Client setup | Partial | Use the four CLI adapters above. Keep other integrations such as Pi in Magpie. |
+| Client setup | Partial | HTTP gateway adapters for Claude Code, Codex, OpenCode and Gemini CLI; conflict-safe `mcp-client` MCP wiring for 6 clients (`openwork`, `opencode`, `claude`, `codex`, `gemini`, `cursor`, zero auto-approve). Keep other agents such as Pi in Magpie. [↗](docs/mcp-client.md) |
 | Group routing | Partial | Rebuild flat groups. Map `order` to `failover` and `rotate` to `round-robin`. Check `usage` and `pace` settings. No `smart`, nested groups or intent classifier. |
 | OAuth and subscriptions | Partial | Import Codex, Claude or Gemini credentials. Check the model and protocol. Keep Copilot and plugin-based sign-in in Magpie. |
-| Provider plugins | Partial | No Bun host for OpenCode auth plugins or pi packages. Keep original Magpie running for plugin sign-in and execution. Only Chat Completions and SSE for selected models can use the loopback bridge. [↗](docs/plugin-bridge.md) |
-| Gateway middleware | Partial | No JavaScript `onRequest`, `onEvent` or `onResponse` hooks. Check any custom rewrites before switching. Enable the native `block-patterns` guard with `guard on rules.json` and restart. JavaScript hooks still require Magpie. [↗](docs/block-patterns.md) |
-| Plugin tools and extensions | Missing | No plugin tool execution, custom agent adapters, runtime extensions or plugin pages. |
+| Provider plugins | Partial | Optional local Bun `plugin host serve` handles reviewed Chat/SSE providers with an explicit API key (no OAuth, refresh, usage or SDK conversion). Keep original Magpie + loopback bridge for plugin sign-in and full provider plugins. [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md) |
+| Gateway middleware | Partial | Native `block-patterns` guard, offline `cases.json` check (`check-middleware`), and opt-in foreground Bun `serve --middleware` (`request`/`response`/`both`/`event` on direct loopback `POST /v1/chat/completions`, plain text only). Keep Magpie for `moejs`/tool-arg rewrites, other protocols and `magpie.hooks`. [↗](docs/block-patterns.md) · [↗](docs/plugin-host.md#gateway-middleware) |
+| Plugin tools and extensions | Partial | Optional local Bun `plugin host mcp` runs reviewed OpenCode tool plugins over MCP stdio with SHA-256 trust and independent `unpack`/`update`/`rollback` version switching. No `skills:read`, shared JS session, custom agent adapters, runtime extensions or GUI pages. [↗](docs/plugin-host.md) |
 | Client plugins | Missing | No Library sync for Claude plugins or Pi packages. Manage client-side extensions separately. |
-| MCP and Library | Missing | No MCP Hub, server sync or shared skills. Keep client MCP settings. Test tool support before bridging. |
-| Sharing and sync | Partial | LAN caller keys support daily token and monthly USD caps. Keep Magpie for remote configuration and WebDAV or S3 sync. |
+| MCP and Library | Partial | Native Rust `mcp serve` stdio router, optional loopback `mcp hub`, `--on-demand`, `mcp doctor --probe`, `mcp pin`, `mcp-client` (6 clients including OpenWork) and Desktop Extensions tab. No MCP OAuth, SSE transport, remote/LAN MCP sharing or Library/shared skills sync. [↗](docs/mcp.md) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
+| Sharing and sync | Partial | LAN caller keys support daily token and monthly USD caps (`mcp hub` is loopback-only). Keep Magpie for remote configuration and WebDAV or S3 sync. |
 
 ### Try one client
 
@@ -84,48 +189,27 @@ Run `magpie-rust down` only if you started the gateway here and no other clients
 
 > Import credentials from a signed-in CLI with `magpie-rust auth import codex` (also `claude` or `gemini`). Import stores tokens in `~/.config/magpie-rust/magpie.json` (mode 0600 on Unix). Check with `magpie-rust auth status`. For Codex, try `magpie-rust codex codex-oauth/gpt-5.6-luna` or choose a model available to your account. For a custom Codex provider, launch with `codex --profile magpie-rust`. Existing managed inline profiles require `magpie-rust disconnect codex` before rebinding.
 
-### Install in one line
+</details>
 
-Windows x64 uses the CLI ZIP or Desktop MSI. Verify the checksum before installation.
-
-```sh
-brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# or via curl (macOS arm64 / x86_64 · Linux x86_64):
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5
-
-# add accounts (keys stay in env vars)
-magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
-magpie-rust provider add openai --api-key-env OPENAI_API_KEY
-magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
-# one failover group across plans
-magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
-# bind agents, then save the scene
-magpie-rust claude group/opus-pool
-magpie-rust codex deepseek/deepseek-v4
-magpie-rust save work && magpie-rust use work
-# start, check, read the ledger
-magpie-rust up && magpie-rust doctor && magpie-rust quota
-```
-
-macOS arm64 / x86_64 · Linux x86_64. The script verifies the `.sha256` and installs `magpie-rust` to `~/.local/bin` (if not on `PATH`, run `export PATH="$HOME/.local/bin:$PATH"`). Windows: grab the `.zip` from Releases.
+[Release notes](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [Open issues](https://github.com/wnzai/magpie-rust/issues) · [Open PRs](https://github.com/wnzai/magpie-rust/pulls) · [Contribute](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 Or let your AI agent do it
 
 > Install magpie-rust from github.com/wnzai/magpie-rust (via `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` or the verified release installer), add my providers with `magpie-rust provider add`, create a failover group, bind my agent with `magpie-rust claude group/<name>`, run `magpie-rust up` and `magpie-rust doctor`, then show `magpie-rust quota` without making a paid request.
 
-### Downloads (v0.13.5)
+### Downloads (v0.14.0)
 
 | macOS | Windows | Linux | Android breaker |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **macOS Desktop** · On macOS, first compare the DMG’s SHA-256 with `SHA256SUMS.txt` from the same release. The DMG is unsigned. After mounting it, run `codesign --verify --deep --strict` on the `.app` inside. The app and its two executables have ad-hoc signatures, with no Apple Developer ID signature or notarization. These signatures cannot prove developer identity or guarantee Gatekeeper approval.
 >
 > The installer checks the DMG against `SHA256SUMS.txt` before mounting and keeps your configuration. See [macOS verification](docs/deployment.md#macos-desktop-dmg) and [first run & OS warnings](docs/first-run.md).
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- --desktop v0.13.5
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- --desktop v0.14.0
 > ```
 
 > [!TIP]
@@ -167,7 +251,7 @@ magpie-rust provider add plan-b --api-key-env PLAN_B_KEY --quota-limit 2000000 -
 magpie-rust group add paced-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus-5-5 routing=pace
 ```
 
-## Why a smaller scope than [Magpie](https://github.com/yetone/magpie)?
+## Connect and restore client settings
 
 The gateway can serve a configured model list and rewrite a group name to the selected upstream model.
 
@@ -219,7 +303,7 @@ magpie-rust serve \
   --shared-idempotency
 ```
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.13.5 release notes](docs/releases/v0.13.5.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.0 release notes](docs/releases/v0.14.0.md)
 
 
 - **Local only by default.** It binds to `127.0.0.1:8787`, runs as a single binary, and needs no GUI. It never starts a model.
@@ -244,11 +328,11 @@ On macOS arm64 or x86_64 and Linux x86_64, install via Homebrew or download the 
 ```sh
 brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
 # or:
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
 magpie-rust --version
 ```
 
-If the script says `~/.local/bin` is not on your `PATH`, run the `export PATH=...` line it prints. To pin a version, pass the tag: `... | sh -s -- v0.13.5`. Windows: download the `.zip` from the release and follow [deployment](docs/deployment.md#install-a-github-release). From source: `cargo install --locked --git https://github.com/wnzai/magpie-rust`.
+If the script says `~/.local/bin` is not on your `PATH`, run the `export PATH=...` line it prints. To pin a version, pass the tag: `... | sh -s -- v0.14.0`. Windows: download the `.zip` from the release and follow [deployment](docs/deployment.md#install-a-github-release). From source: `cargo install --locked --git https://github.com/wnzai/magpie-rust`.
 
 ### 2. Configure and start
 
@@ -376,9 +460,20 @@ curl --fail http://127.0.0.1:8787/healthz
 
 See [deployment](docs/deployment.md) for release installation, containers, and health checks, [support matrix](docs/support-matrix.md) for platform coverage, and [architecture](docs/architecture.md) for the request path.
 
+## Extensions, MCP & optional local Bun host
+
+Magpie-Rust keeps three runtime modes cleanly separated and opt-in:
+
+- **Native Rust / Tauri (default, zero Bun/Node):** HTTP model gateway, native [`block-patterns`](docs/block-patterns.md) guard, built-in [`mcp serve`](docs/mcp.md) stdio router (empty on start, per-client `--allow`/`--limit` policy, read-only `mcp doctor --probe`, `mcp pin` drift blocking), optional loopback [`mcp hub`](docs/mcp-hub.md) (per-client bearer token files, `--idle` reaping, opt-in `--share-stateless`), opt-in [`--on-demand`](docs/mcp-on-demand.md) discovery (`find_tools` + `tools/list` refresh), conflict-safe [`mcp-client`](docs/mcp-client.md) wiring for 6 clients (`openwork`, `opencode`, `claude`, `codex`, `gemini`, `cursor`), and the Desktop **Extensions** tab ([`desktop-extensions.md`](docs/desktop-extensions.md)).
+- **Optional local Bun host (`plugin host`, off by default):** uses a separately installed Bun binary (runs with your OS privileges—not a sandbox; no auto-downloads or online marketplace). Requires `inspect` → `trust --sha256` (registered disabled) → `enable`, and supports independent version switching and rollback (`unpack` / `update` / `rollback` with `--accept DIGEST`) without updating Magpie-Rust. Covers reviewed OpenCode tool plugins over MCP stdio (`plugin host mcp`, opt-in stateless `--reuse-idle-ms`), Chat/SSE provider plugins with an explicit API key (`plugin host serve`), offline `cases.json` checks (`check-middleware`), and foreground `POST /v1/chat/completions` middleware (`serve --middleware`).
+- **Original Magpie loopback bridge (`plugin discover`/`add`):** keep original Magpie running only when you need plugin OAuth/sign-in, managed plugin accounts/auto-updates, full `moejs` hooks/`magpie.hooks`, GUI pages, or Library sync ([`plugin-bridge.md`](docs/plugin-bridge.md)).
+- **Approval & OpenWork boundaries:** `mcp-client` never writes auto-approve flags (Claude `.mcp.json` stays `Pending approval`, Codex requires a trusted project, Gemini omits `trust`, and optional `mcp-client deskdive-guide` keeps DeskDive's local HUD `Confirm`). OpenWork uses `--project <WORKSPACE>` flat `mcp` layout without touching `runtime.sqlite` (refuses UTF-8 BOM and flat/nested mixing; trigger **Reload engine** in OpenWork after edits).
+
+[MCP router](docs/mcp.md) · [Client binding & OpenWork](docs/mcp-client.md) · [Loopback MCP Hub](docs/mcp-hub.md) · [On-demand tools](docs/mcp-on-demand.md) · [Local Bun plugins & middleware](docs/plugin-host.md) · [Bun provider host](docs/plugin-provider-host.md) · [Worker reuse](docs/plugin-reuse-experiment.md) · [Original Magpie bridge](docs/plugin-bridge.md) · [Desktop Extensions UI](docs/desktop-extensions.md)
+
 ## Desktop app
 
-Magpie-Rust Desktop (`app/`, Tauri 2) wraps the same `magpie-rust` binary. It starts and stops the gateway, writes the config the way `magpie-rust init` does, shows copyable setup commands for Claude Code, Codex and OpenCode, and edits budgets and the duplicate window. The dashboard polls the gateway's local `GET /api/status` every second: which `provider/model` or group each agent (Claude Code, Codex, OpenCode, Gemini CLI) uses, the provider pool with 429/503 counts, failover groups and recent failovers, the active profile, the usage ledger, per-task budget bars, p50/p99 latency, and recent requests with blocked ones in red and their reason. It follows the system light/dark theme and language (eight languages, switchable in the header).
+Magpie-Rust Desktop (`app/`, Tauri 2) wraps the same `magpie-rust` binary. It starts and stops the gateway, writes the config the way `magpie-rust init` does, shows copyable setup commands for Claude Code, Codex and OpenCode, and edits budgets and the duplicate window. Its **Extensions** tab ([`desktop-extensions.md`](docs/desktop-extensions.md)) works offline without configuring an upstream first, lists registered MCP backends across all 6 clients and local plugin trust/drift status (without exposing secrets, `argv`, or host source paths), requires inline confirmation before enable/disable, and runs click-only connection checks (`mcp doctor --probe`, read-only tool lists, zero tool calls). The dashboard polls the gateway's local `GET /api/status` every second: which `provider/model` or group each agent (Claude Code, Codex, OpenCode, Gemini CLI) uses, the provider pool with 429/503 counts, failover groups and recent failovers, the active profile, the usage ledger, per-task budget bars, p50/p99 latency, and recent requests with blocked ones in red and their reason. It follows the system light/dark theme and language (eight languages, switchable in the header).
 
 <table><tr>
 <td width="78%"><picture>
@@ -393,7 +488,7 @@ Magpie-Rust Desktop (`app/`, Tauri 2) wraps the same `magpie-rust` binary. It st
 
 <sub>Magpie-Rust Desktop v0.12.3, real UI rendered with mock status data (not a live paid run): reversible client wiring, failover history, per-task budgets, and requests blocked locally.</sub>
 
-[Magpie-Rust Desktop v0.13.5](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) is available for macOS arm64 (`.dmg`), Windows x64 (`.msi` and setup `.exe`) and Linux x64 (`.AppImage` and `.deb`). See [macOS verification](docs/deployment.md#macos-desktop-dmg). Windows installers are unsigned (verify `SHA256SUMS.txt`; SmartScreen may warn). The [Android Companion APK (`v0.13.5`, `versionCode=47`)](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk) is offline release-signed with a pinned certificate (see [`mobile/android/SIGNING.md`](mobile/android/SIGNING.md)). To build Desktop locally:
+[Magpie-Rust Desktop v0.14.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) is available for macOS arm64 (`.dmg`), Windows x64 (`.msi` and setup `.exe`) and Linux x64 (`.AppImage` and `.deb`). See [macOS verification](docs/deployment.md#macos-desktop-dmg). Windows installers are unsigned (verify `SHA256SUMS.txt`; SmartScreen may warn). The [Android Companion APK (`v0.14.0`, `versionCode=48`)](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk) is offline release-signed with a pinned certificate (see [`mobile/android/SIGNING.md`](mobile/android/SIGNING.md)). To build Desktop locally:
 
 ```sh
 cargo build --release --locked
@@ -541,9 +636,13 @@ Claude Code, Codex, and OpenCode treat `429` as a transient upstream rate limit 
 
 | Document | What it covers |
 | --- | --- |
-| [Release notes (`v0.13.5`)](docs/releases/v0.13.5.md) | Edit one provider in Desktop or with `provider update`. Enable the native `block-patterns` guard with `guard on rules.json` and restart. JavaScript hooks still require Magpie. Keep original Magpie running for plugin sign-in and execution. Only Chat Completions and SSE for selected models can use the loopback bridge. |
+| [Release notes (`v0.14.0`)](docs/releases/v0.14.0.md) | Native MCP router/Hub/on-demand/pin/probe, `mcp-client` + OpenWork, Desktop Extensions, optional local Bun host, ledger checks, and upgrade/rollback steps |
 | [Changelog](CHANGELOG.md) | Full version-by-version history |
-| [Migration guide](docs/migration.md) | Scope comparison (`v0.13.5` vs `yetone/magpie v0.1.7769`), local 429/503 tests, rollback steps, and CLI size check |
+| [Migration guide](docs/migration.md) | Runtime modes, scope comparison (`v0.14.0` vs `yetone/magpie v0.1.7847`), local tests, rollback steps, and CLI size check |
+| [MCP routing & Hub](docs/mcp.md) | Stdio router, per-client policy, `--probe`, `pin`, [loopback Hub](docs/mcp-hub.md), and [`--on-demand`](docs/mcp-on-demand.md) |
+| [MCP client binding & OpenWork](docs/mcp-client.md) | Conflict-safe `mcp-client` wiring/rollback for 6 clients (including OpenWork) and optional read-only DeskDive snippets |
+| [Local Bun plugins & middleware](docs/plugin-host.md) | Opt-in Bun tool host, independent `unpack`/`update`/`rollback`, Chat middleware, [provider host](docs/plugin-provider-host.md), [worker reuse](docs/plugin-reuse-experiment.md), and [original bridge](docs/plugin-bridge.md) |
+| [Desktop Extensions panel](docs/desktop-extensions.md) | Offline Extensions UI, inline confirmation, click-only connection checks, and CLI contract |
 | [Architecture](docs/architecture.md) | Request flow, guardrails, bridge boundaries, and pause gate |
 | [Deployment guide](docs/deployment.md) | Prebuilt binaries, Docker Compose, health checks, and isolation flags |
 | [Support matrix](docs/support-matrix.md) | Verified platforms, client versions, and feature coverage |
