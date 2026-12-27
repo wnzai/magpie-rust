@@ -786,6 +786,7 @@ async fn serve(
         .connect_timeout(Duration::from_secs(10))
         .build()?;
     let address = listener.local_addr()?;
+    background::claim_lease()?;
     let local_control_token = share::generate_caller_key()
         .unwrap_or_else(|_| format!("lcl_{}_{}", std::process::id(), share::now_unix_ms()));
     let local_control_token_hash = share::hash_key(&local_control_token);
@@ -5177,10 +5178,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 completed_response,
                 parsed: None,
             };
-            let body = response_stream(
-                futures_util::stream::iter([Ok::<_, std::io::Error>(chunk)]),
-                report,
-            );
+            report.observe(&chunk);
+            report.eof();
+            drop(report);
+            let body = Body::from(chunk.bytes);
             (status, headers, body)
         }
         UpstreamOutcome::Streaming(upstream, decoding) => {
@@ -5353,15 +5354,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 let completed_response = parsed_collected
                     .filter(|v| v.get("object").and_then(Value::as_str) == Some("response"));
-                let body = response_stream(
-                    futures_util::stream::iter([Ok::<_, std::io::Error>(usage::Chunk {
-                        bytes,
-                        tokens: upstream_tokens,
-                        completed_response,
-                        parsed: None,
-                    })]),
-                    report,
-                );
+                let chunk = usage::Chunk {
+                    bytes,
+                    tokens: upstream_tokens,
+                    completed_response,
+                    parsed: None,
+                };
+                report.observe(&chunk);
+                report.eof();
+                drop(report);
+                let body = Body::from(chunk.bytes);
                 (status, headers, body)
             } else {
                 let translating = active_mode.is_some();

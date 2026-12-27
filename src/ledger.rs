@@ -1201,11 +1201,13 @@ impl UsageLedger {
                 last_err_logged: None,
                 last_write_failed: false,
             };
-            let handle = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("magpie-ledger".into())
                 .spawn(move || flusher.run(lock_file))
-                .ok();
-            (Some(queue), handle)
+            {
+                Ok(handle) => (Some(queue), Some(handle)),
+                Err(_) => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -1496,28 +1498,29 @@ impl UsageLedger {
             .is_some()
             .then(|| serde_json::to_string(&ev).ok())
             .flatten();
-        let (epoch, ev_for_flusher) = {
-            let mut state = self.lock_synced(false);
+        let mut state = self.lock_synced(false);
 
-            // Retain current month + 5-day buffer in bounded memory so today/7d/30d/burn-rate
-            // queries stay instant without scanning disk on every poll.
-            let cutoff = ev.time_unix_ms.saturating_sub(35 * 86_400 * 1_000);
-            while state
-                .window_events
-                .front()
-                .is_some_and(|e| e.time_unix_ms < cutoff)
-            {
-                state.window_events.pop_front();
-            }
-            if state.window_events.len() >= MAX_WINDOW_EVENTS {
-                state.window_events.pop_front();
-            }
-            state.snapshot.apply(&ev);
-            let ev_for_flusher = new_line.is_some().then(|| ev.clone());
-            state.window_events.push_back(ev);
-            (state.seen_epoch, ev_for_flusher)
-        };
+        // Retain current month + 5-day buffer in bounded memory so today/7d/30d/burn-rate
+        // queries stay instant without scanning disk on every poll.
+        let cutoff = ev.time_unix_ms.saturating_sub(35 * 86_400 * 1_000);
+        while state
+            .window_events
+            .front()
+            .is_some_and(|e| e.time_unix_ms < cutoff)
+        {
+            state.window_events.pop_front();
+        }
+        if state.window_events.len() >= MAX_WINDOW_EVENTS {
+            state.window_events.pop_front();
+        }
+        state.snapshot.apply(&ev);
+        let ev_for_flusher = new_line.is_some().then(|| ev.clone());
+        let epoch = state.seen_epoch;
+        state.window_events.push_back(ev);
 
+        // Enqueue while holding `state` (same lock order `state -> queue.mu` as
+        // `lock_synced`) so any event visible in `state.snapshot` / `/api/status`
+        // is already queued before a concurrent `flush()` barrier can complete.
         if let (Some(line), Some(event), Some(queue)) = (new_line, ev_for_flusher, &self.queue) {
             let mut q = queue.mu.lock().expect("flusher queue poisoned");
             if q.pending.len() >= FLUSHER_QUEUE_CAP {
@@ -3971,5 +3974,32 @@ mod tests {
             state_disk.jsonl_bytes,
             Some(fs::metadata(&jsonl_path).unwrap().len())
         );
+    }
+
+    #[test]
+    fn flush_barrier_leaves_zero_pending_io_and_zero_temp_files_after_burst() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("usage-state.json");
+        let ctx = test_ctx("prov-burst", None, "codex", None, Some("m-burst"), None);
+        let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+
+        for _ in 0..60 {
+            ledger.record_completion(&ctx, 200, false, 128, Some(6), Some(3));
+        }
+        ledger.flush();
+
+        assert!(!ledger.has_pending_io.load(Ordering::Acquire));
+        let state_disk: LedgerSnapshot =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_disk.totals.requests, 60);
+        assert_eq!(state_disk.totals.input_tokens, 360);
+        assert_eq!(state_disk.totals.output_tokens, 180);
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".tmp") && !name.contains(".tmp"),
+                "unexpected leftover temp file after flush barrier: {name}"
+            );
+        }
     }
 }

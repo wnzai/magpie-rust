@@ -421,9 +421,27 @@ async fn track_d1_multiprocess_concurrent_ledger_and_sigkill_truncated_jsonl_rec
         h.await.unwrap();
     }
 
-    // Give background flushers a moment so both processes have written to usage.jsonl,
-    // then abruptly SIGKILL gw2!
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Explicit completion barrier: flush both gateways' async group-commit ledgers
+    // so all 30+30 committed requests are durably persisted before abruptly SIGKILLing gw2.
+    for (name, url) in [
+        ("gw1", gw1.url("/api/status?flush=true")),
+        ("gw2", gw2.url("/api/status?flush=true")),
+    ] {
+        let st: Value = client
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            st["usage_ledger"]["totals"]["requests"], 30,
+            "{name} must record and flush all 30 baseline requests before SIGKILL: {st}"
+        );
+    }
     let gw2_pid = gw2.child.id().expect("gw2 pid");
     let kill_status = std::process::Command::new("kill")
         .args(["-KILL", &gw2_pid.to_string()])
@@ -550,7 +568,20 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
         assert_eq!(r.status(), StatusCode::OK);
         let _ = r.bytes().await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    let pre_flush: Value = client
+        .get(gw.url("/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        pre_flush["usage_ledger"]["totals"]["requests"], 2,
+        "baseline requests must be flushed to usage.jsonl and usage-state.json before chmod: {pre_flush}"
+    );
 
     let cfg_dir = home.path().join(".config/magpie-rust");
     let jsonl_path = cfg_dir.join("usage.jsonl");

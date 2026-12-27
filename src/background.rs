@@ -3,10 +3,10 @@ use crate::{Command, clients, setup};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::SocketAddr,
-    path::PathBuf,
-    process::{Command as Process, Stdio},
+    path::{Path, PathBuf},
+    process::{Command as Process, ExitStatus, Stdio},
     time::Duration,
 };
 
@@ -50,12 +50,62 @@ fn read_startup_error(log_path: &std::path::Path, start_offset: u64) -> Option<S
 }
 
 const LEASE: &str = "MAGPIE_RUST_BACKGROUND_LEASE";
+const MAX_TRANSIENT_LEASE_READ_ERRORS: u8 = 4;
+
 fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
     fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
+}
+
+/// Atomically writes an ephemeral runtime lease file (`.pid`, `.listen`, `.version`)
+/// without stalling on `sync_all()` — OS `.running` flock already validates liveness
+/// across crashes. Retries transient Windows sharing errors on replace.
+fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| crate::paths::strip_temp_path(&e))?;
+    tmp.write_all(data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        let mut tmp = tmp;
+        let mut attempt = 0usize;
+        loop {
+            match tmp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    let err = crate::paths::strip_temp_path(&e.error);
+                    let transient = err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32));
+                    let readonly = fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
+                    if attempt < 15 && transient && !readonly {
+                        tmp = e.file;
+                        let delay_ms = (((attempt + 1) as u64) * 5).min(20);
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        tmp.persist(path)
+            .map(|_| ())
+            .map_err(|e| crate::paths::strip_temp_path(&e.error))
+    }
 }
 
 pub fn running_lock() -> io::Result<Option<fs::File>> {
@@ -65,6 +115,59 @@ pub fn running_lock() -> io::Result<Option<fs::File>> {
     let file = open_lock(&PathBuf::from(path).with_extension("running"))?;
     fs2::FileExt::try_lock_exclusive(&file)?;
     Ok(Some(file))
+}
+
+/// Writes the managed daemon's own PID lease file after `running_lock()` and
+/// `TcpListener::bind()` succeed, before starting `axum::serve` and
+/// `background::shutdown()`. Eliminates the parent-write vs `lease_watcher`
+/// startup race where a slow parent `sync_all()` caused the child to exit cleanly.
+pub fn claim_lease() -> io::Result<()> {
+    let Some(path) = env::var_os(LEASE) else {
+        return Ok(());
+    };
+    let path = PathBuf::from(path);
+    write_lease_file(&path, std::process::id().to_string().as_bytes())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseCheck {
+    Active,
+    Released,
+    TransientError,
+}
+
+fn check_lease_state(read_result: io::Result<String>, expected_pid: &str) -> LeaseCheck {
+    match read_result {
+        Ok(content) if content.trim() == expected_pid => LeaseCheck::Active,
+        Ok(_) => LeaseCheck::Released,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => LeaseCheck::Released,
+        Err(_) => LeaseCheck::TransientError,
+    }
+}
+
+fn format_startup_failure_detail(
+    log_path: &Path,
+    log_error: Option<String>,
+    child_exit: Option<ExitStatus>,
+    probe_addr: SocketAddr,
+    saw_healthz_200: bool,
+) -> String {
+    if let Some(msg) = log_error {
+        return format!("{msg} (log: {})", log_path.display());
+    }
+    let cause = match child_exit {
+        Some(status) => match status.code() {
+            Some(code) => format!("child exited early with code {code}"),
+            None => format!("child exited early ({status})"),
+        },
+        None => format!(
+            "timed out waiting for readiness on http://{probe_addr}; healthz_ok={saw_healthz_200}"
+        ),
+    };
+    format!(
+        "gateway failed to start ({cause}). Check {} or run `magpie-rust doctor`.",
+        log_path.display()
+    )
 }
 
 pub const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -261,10 +364,18 @@ pub async fn shutdown() {
     };
     let pid = std::process::id().to_string();
     let lease_watcher = async {
+        let mut transient_errors = 0u8;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            if fs::read_to_string(&path).as_deref().ok() != Some(&pid) {
-                return;
+            match check_lease_state(fs::read_to_string(&path), &pid) {
+                LeaseCheck::Active => transient_errors = 0,
+                LeaseCheck::Released => return,
+                LeaseCheck::TransientError => {
+                    transient_errors = transient_errors.saturating_add(1);
+                    if transient_errors >= MAX_TRANSIENT_LEASE_READ_ERRORS {
+                        return;
+                    }
+                }
             }
         }
     };
@@ -829,6 +940,13 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 .append(true)
                 .open(&log_path)?;
             let log_start = log.metadata().map(|m| m.len()).unwrap_or(0);
+            if let Err(e) = write_lease_file(&listen_path(&path), addr.to_string().as_bytes()) {
+                return Err(e.into());
+            }
+            if let Err(e) = write_lease_file(&version_path(&path), CLI_VERSION.as_bytes()) {
+                let _ = fs::remove_file(listen_path(&path));
+                return Err(e.into());
+            }
             let mut child = Process::new(env::current_exe()?);
             #[cfg(unix)]
             {
@@ -845,62 +963,72 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             if let Some(listen_addr) = listen {
                 child.arg("--listen").arg(listen_addr.to_string());
             }
-            let mut child = child
+            let mut child = match child
                 .env(LEASE, &path)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log)
-                .spawn()?;
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    let _ = fs::remove_file(listen_path(&path));
+                    let _ = fs::remove_file(version_path(&path));
+                    return Err(e.into());
+                }
+            };
             let id = child.id();
-            if let Err(e) = clients::write(&path, id.to_string().as_bytes(), true) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
-            if let Err(e) = clients::write(&listen_path(&path), addr.to_string().as_bytes(), true) {
-                let _ = fs::remove_file(&path);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
-            if let Err(e) = clients::write(&version_path(&path), CLI_VERSION.as_bytes(), true) {
-                let _ = fs::remove_file(&path);
-                let _ = fs::remove_file(listen_path(&path));
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
+            let pid_str = id.to_string();
+            let probe_http = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_millis(200))
+                .timeout(Duration::from_millis(500))
+                .build()?;
             let require_local = reg_for_share
                 .as_ref()
                 .is_some_and(|r| r.share.require_key_local);
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut child_exit: Option<ExitStatus> = None;
+            let mut saw_healthz_200 = false;
             while std::time::Instant::now() < deadline {
-                if child.try_wait()?.is_some() {
+                if let Some(status) = child.try_wait()? {
+                    child_exit = Some(status);
                     break;
                 }
-                if rt
-                    .block_on(http.get(format!("http://{probe_addr}/healthz")).send())
-                    .is_ok_and(|r| r.status() == 200)
-                    && (require_local || inspect().is_some_and(|s| s["pid"] == id))
-                {
-                    println!("Running http://{addr} PID {id}");
-                    return Ok(());
+                let health_ok = rt
+                    .block_on(
+                        probe_http
+                            .get(format!("http://{probe_addr}/healthz"))
+                            .send(),
+                    )
+                    .is_ok_and(|r| r.status() == 200);
+                if health_ok {
+                    saw_healthz_200 = true;
+                    let lease_ready = fs::read_to_string(&path)
+                        .ok()
+                        .is_some_and(|s| s.trim() == pid_str);
+                    if lease_ready && (require_local || inspect().is_some_and(|s| s["pid"] == id)) {
+                        println!("Running http://{addr} PID {id}");
+                        return Ok(());
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(listen_path(&path));
             let _ = fs::remove_file(version_path(&path));
-            let _ = child.kill();
-            let _ = child.wait();
-            let detail = read_startup_error(&log_path, log_start)
-                .map(|msg| format!("{msg} (log: {})", log_path.display()))
-                .unwrap_or_else(|| {
-                    format!(
-                        "gateway failed to start. Check {} or run `magpie-rust doctor`.",
-                        log_path.display()
-                    )
-                });
+            if child_exit.is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let detail = format_startup_failure_detail(
+                &log_path,
+                read_startup_error(&log_path, log_start),
+                child_exit,
+                probe_addr,
+                saw_healthz_200,
+            );
             return Err(io::Error::other(detail).into());
         }
         _ => unreachable!(),
@@ -910,7 +1038,11 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_startup_error, format_version_mismatch_warning, is_version_mismatch};
+    use super::{
+        LeaseCheck, check_lease_state, extract_startup_error, format_startup_failure_detail,
+        format_version_mismatch_warning, is_version_mismatch,
+    };
+    use std::{io, net::SocketAddr, path::Path};
 
     #[test]
     fn extract_startup_error_surfaces_clap_error_instead_of_help_hint() {
@@ -927,6 +1059,63 @@ mod tests {
         assert_eq!(
             extract_startup_error(log).as_deref(),
             Some("127.0.0.1:8787 is already in use")
+        );
+    }
+
+    #[test]
+    fn check_lease_state_distinguishes_active_released_and_transient_errors() {
+        assert_eq!(
+            check_lease_state(Ok("12345\n".into()), "12345"),
+            LeaseCheck::Active
+        );
+        assert_eq!(
+            check_lease_state(Ok("99999".into()), "12345"),
+            LeaseCheck::Released
+        );
+        assert_eq!(
+            check_lease_state(Err(io::Error::from(io::ErrorKind::NotFound)), "12345"),
+            LeaseCheck::Released
+        );
+        assert_eq!(
+            check_lease_state(
+                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                "12345"
+            ),
+            LeaseCheck::TransientError
+        );
+    }
+
+    #[test]
+    fn format_startup_failure_detail_includes_sanitized_cause_when_log_empty() {
+        let log_path = Path::new("/tmp/magpie-rust.log");
+        let addr: SocketAddr = "127.0.0.1:18787".parse().unwrap();
+
+        let from_log = format_startup_failure_detail(
+            log_path,
+            Some("127.0.0.1:18787 is already in use".into()),
+            None,
+            addr,
+            false,
+        );
+        assert_eq!(
+            from_log,
+            "127.0.0.1:18787 is already in use (log: /tmp/magpie-rust.log)"
+        );
+
+        let timeout_detail = format_startup_failure_detail(log_path, None, None, addr, false);
+        assert!(
+            timeout_detail.contains("gateway failed to start"),
+            "{timeout_detail}"
+        );
+        assert!(
+            timeout_detail.contains(
+                "timed out waiting for readiness on http://127.0.0.1:18787; healthz_ok=false"
+            ),
+            "{timeout_detail}"
+        );
+        assert!(
+            timeout_detail.contains("/tmp/magpie-rust.log"),
+            "{timeout_detail}"
         );
     }
 

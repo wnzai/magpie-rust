@@ -98,6 +98,11 @@ impl Drop for RunningGateway {
     }
 }
 
+/// Serializes ephemeral port reservation -> `setup` -> `down` sequences across
+/// parallel tests in this binary so sibling tests cannot steal a just-freed port
+/// before the background gateway binds it.
+static PORT_ALLOC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn free_loopback_addr() -> SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap()
@@ -184,6 +189,7 @@ async fn setup_wizard_yes_mode_configures_starts_and_smoke_tests() {
         axum::serve(listener, mock_app).await.unwrap();
     });
 
+    let _port_lock = PORT_ALLOC_LOCK.lock().await;
     let listen = free_loopback_addr();
     let listen_str = listen.to_string();
     let base_url = format!("http://{mock_addr}");
@@ -260,6 +266,7 @@ async fn setup_wizard_interactive_stdin_creates_group_and_smoke_tests() {
         axum::serve(listener, mock_app).await.unwrap();
     });
 
+    let _port_lock = PORT_ALLOC_LOCK.lock().await;
     let listen = free_loopback_addr();
     let listen_str = listen.to_string();
     let base_url = format!("http://{mock_addr}");
@@ -324,6 +331,7 @@ async fn setup_wizard_interactive_stdin_creates_group_and_smoke_tests() {
 #[test]
 fn setup_wizard_eof_stdin_cancels_without_modifying_config_or_starting_gateway() {
     let home = tempfile::tempdir().unwrap();
+    let _port_lock = PORT_ALLOC_LOCK.blocking_lock();
     let listen = free_loopback_addr();
     let listen_str = listen.to_string();
 
@@ -375,6 +383,7 @@ fn setup_wizard_eof_stdin_cancels_without_modifying_config_or_starting_gateway()
 fn setup_wizard_eof_midway_at_agent_prompt_leaves_no_config_written() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();
+    let _port_lock = PORT_ALLOC_LOCK.blocking_lock();
     let listen = free_loopback_addr();
     let listen_str = listen.to_string();
 

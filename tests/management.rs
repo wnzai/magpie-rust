@@ -2933,3 +2933,92 @@ fn daemon_version_mismatch_same_old_and_legacy_lease_without_version() {
         drop(running_lock);
     }
 }
+
+#[test]
+fn managed_serve_claims_own_pid_lease_without_premature_shutdown() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let lease_path = cfg_dir.join("magpie-rust.pid");
+
+    let free_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = free_guard.local_addr().unwrap().to_string();
+    drop(free_guard);
+
+    // Launch `serve` with MAGPIE_RUST_BACKGROUND_LEASE pointing to a NOT-YET-EXISTING
+    // `.pid` file (simulating a parent whose post-spawn write stalls past 250ms).
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+            cmd.env_remove(k);
+        }
+    }
+    let mut child = cmd
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("MAGPIE_RUST_HOME", home.path())
+        .env("MAGPIE_RUST_BACKGROUND_LEASE", &lease_path)
+        .args([
+            "serve",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--listen",
+            &listen,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn managed serve");
+    let pid_str = child.id().to_string();
+
+    // Wait for `serve` to claim the lease file itself.
+    let claim_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < claim_deadline {
+        if child.try_wait().unwrap().is_some() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "serve exited prematurely before claiming lease; stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        if fs::read_to_string(&lease_path)
+            .ok()
+            .is_some_and(|s| s.trim() == pid_str)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        fs::read_to_string(&lease_path).unwrap().trim(),
+        pid_str,
+        "serve must claim its own PID lease file"
+    );
+
+    // Stay alive past the 250ms lease_watcher polling tick.
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "serve must remain alive after claiming its own PID lease"
+    );
+
+    // Removing the PID lease file must still trigger prompt graceful shutdown.
+    fs::remove_file(&lease_path).unwrap();
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut exited = None;
+    while std::time::Instant::now() < exit_deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            exited = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let Some(status) = exited else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("serve did not shut down after lease removal");
+    };
+    assert!(status.success(), "expected clean shutdown, got {status}");
+}
