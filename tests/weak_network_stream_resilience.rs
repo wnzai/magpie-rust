@@ -390,13 +390,20 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
                 let sse_hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
 
                 if body.contains("eof_before_first") {
+                    let _ = sock.set_nodelay(true);
                     let _ = sock.write_all(sse_hdr).await;
                     let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                     // Abrupt EOF before any chunk (no 0\r\n\r\n).
                     return;
                 }
                 if body.contains("rst_mid_utf8") {
+                    let _ = sock.set_nodelay(true);
                     let _ = sock.write_all(sse_hdr).await;
+                    let _ = sock.flush().await;
+                    // Wait briefly so the proxy reliably reads 200 headers (even on Windows Winsock)
+                    // before receiving the partial multi-byte UTF-8 chunk + TCP RST.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
                     // Truncate right inside 3-byte UTF-8 CJK char '你' (0xE4 0xBD 0xA0) -> only send 0xE4 0xBD.
                     let mut bad = b"data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"".to_vec();
                     bad.extend_from_slice(&[0xE4, 0xBD]);
@@ -405,6 +412,7 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
                     let _ = sock.write_all(&bad).await;
                     let _ = sock.write_all(b"\r\n").await;
                     let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
                     force_rst(sock);
                     return;
                 }
@@ -423,7 +431,10 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
                     return;
                 }
                 if body.contains("rst_mid_tool_json") {
+                    let _ = sock.set_nodelay(true);
                     let _ = sock.write_all(sse_hdr).await;
+                    let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
                     let payload = if head.starts_with("POST /v1/messages") {
                         concat!(
                             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
@@ -442,6 +453,7 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
                     let frame = format!("{:x}\r\n{payload}\r\n", payload.len());
                     let _ = sock.write_all(frame.as_bytes()).await;
                     let _ = sock.flush().await;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
                     force_rst(sock);
                     return;
                 }
@@ -1367,4 +1379,170 @@ async fn slow_trickle_402_failover_probe_respects_total_deadline() {
             && header_elapsed < Duration::from_millis(4500),
         "expected ~2s total probe deadline, got {header_elapsed:?}"
     );
+}
+
+// =========================================================================
+// 6. Single-line SSE keepalive comments (: ping\n, : OPENROUTER PROCESSING\r\n)
+//    pass when lasting > idle_timeout, while unterminated comment trickles
+//    and comments after an open event field still time out at idle_timeout.
+// =========================================================================
+
+#[tokio::test]
+async fn single_line_sse_keepalive_comments_pass_while_comment_trickles_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let _server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (_head, body) = read_http_request(&mut sock).await;
+                let _ = sock.set_nodelay(true);
+                let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+
+                if body.contains("keepalive-lf-ping") {
+                    let _ = sock.write_all(hdr).await;
+                    // 5 single-line `: ping\n` keepalives spaced 600ms apart = 3.0s (> 2s idle_timeout).
+                    for _ in 0..5 {
+                        let line = b": ping\n";
+                        let frame = format!("{:x}\r\n", line.len());
+                        if sock.write_all(frame.as_bytes()).await.is_err()
+                            || sock.write_all(line).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    let tail = concat!(
+                        "data: {\"id\":\"kp1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"thought-done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let frame = format!("{:x}\r\n{tail}\r\n0\r\n\r\n", tail.len());
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                } else if body.contains("keepalive-openrouter-crlf") {
+                    let _ = sock.write_all(hdr).await;
+                    // 5 single-line `: OPENROUTER PROCESSING\r\n` keepalives spaced 600ms apart = 3.0s (> 2s idle_timeout).
+                    for _ in 0..5 {
+                        let line = b": OPENROUTER PROCESSING\r\n";
+                        let frame = format!("{:x}\r\n", line.len());
+                        if sock.write_all(frame.as_bytes()).await.is_err()
+                            || sock.write_all(line).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    let tail = concat!(
+                        "data: {\"id\":\"kp2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"openrouter-ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\r\n\r\n",
+                        "data: [DONE]\r\n\r\n"
+                    );
+                    let frame = format!("{:x}\r\n{tail}\r\n0\r\n\r\n", tail.len());
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                } else if body.contains("unterminated-comment-trickle") {
+                    let _ = sock.write_all(hdr).await;
+                    // Trickle 1 byte every 250ms of an unterminated comment line (no \n or \r).
+                    for &b in b": aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                        let frame = [b'1', b'\r', b'\n', b, b'\r', b'\n'];
+                        if sock.write_all(&frame).await.is_err() {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                } else if body.contains("comment-after-open-field") {
+                    let _ = sock.write_all(hdr).await;
+                    // Start an event field (`data: partial\n`) with NO blank line, then send `: ping\n` every 400ms.
+                    let open = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\n";
+                    let first = format!("{:x}\r\n", open.len());
+                    if sock.write_all(first.as_bytes()).await.is_err()
+                        || sock.write_all(open).await.is_err()
+                        || sock.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                    let _ = sock.flush().await;
+                    for _ in 0..12 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let ping = b": ping\n";
+                        let frame = format!("{:x}\r\n", ping.len());
+                        if sock.write_all(frame.as_bytes()).await.is_err()
+                            || sock.write_all(ping).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                }
+            });
+        }
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let gw = LiveGateway::start(
+        home.path(),
+        &[
+            "--upstream",
+            &format!("http://{addr}"),
+            "--upstream-timeout-secs",
+            "2",
+            "--duplicate-window-ms",
+            "0",
+        ],
+    )
+    .await;
+    let client = http_client();
+    let url = gw.url("/v1/chat/completions");
+
+    // (a) Single-line `: ping\n` and `: OPENROUTER PROCESSING\r\n` lasting > 2s MUST succeed!
+    for (tag, needle) in [
+        ("keepalive-lf-ping", "thought-done"),
+        ("keepalive-openrouter-crlf", "openrouter-ok"),
+    ] {
+        let t0 = Instant::now();
+        let resp = client
+            .post(&url)
+            .json(&json!({"model": "gpt-4o", "stream": true, "messages": [{"role": "user", "content": tag}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{tag}");
+        let body = resp
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("{tag} falsely aborted: {e}"));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(2800),
+            "{tag} expected >2.8s slow-thinking stream, got {elapsed:?}"
+        );
+        assert!(body.contains(needle), "{tag} missing {needle}: {body}");
+        assert!(body.contains("data: [DONE]"), "{tag} missing [DONE]");
+    }
+
+    // (b) Unterminated 1-byte trickled comment AND (c) comment after an open event field
+    // MUST still abort around 2s idle_timeout!
+    for tag in ["unterminated-comment-trickle", "comment-after-open-field"] {
+        let t0 = Instant::now();
+        let resp = client
+            .post(&url)
+            .json(&json!({"model": "gpt-4o", "stream": true, "messages": [{"role": "user", "content": tag}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{tag}");
+        let (_body, errored) = drain_stream(resp).await;
+        let elapsed = t0.elapsed();
+        assert!(errored, "{tag} must abort with idle timeout");
+        assert!(
+            elapsed >= Duration::from_millis(1700) && elapsed < Duration::from_millis(4500),
+            "{tag} expected ~2s timeout, got {elapsed:?}"
+        );
+    }
 }

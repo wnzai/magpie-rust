@@ -212,27 +212,63 @@ async fn decoder(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Empty,
+    Comment,
+    Field,
+}
+
 struct SseProgressTracker {
     enabled: bool,
+    at_stream_start: bool,
     pending_cr: bool,
-    line_is_empty: bool,
-    in_event: bool,
-    incomplete_event_since: Option<tokio::time::Instant>,
+    line: LineKind,
+    has_event_field: bool,
+    incomplete_since: Option<tokio::time::Instant>,
 }
 
 impl SseProgressTracker {
     fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            at_stream_start: true,
             pending_cr: false,
-            line_is_empty: true,
-            in_event: false,
-            incomplete_event_since: None,
+            line: LineKind::Empty,
+            has_event_field: false,
+            incomplete_since: None,
         }
+    }
+
+    fn finish_line(&mut self) {
+        match self.line {
+            LineKind::Empty => {
+                self.has_event_field = false;
+                self.incomplete_since = None;
+            }
+            LineKind::Comment => {
+                // Single-line SSE keepalive comments (`: ping\n`, `: OPENROUTER PROCESSING\r\n`)
+                // count as valid progress ONLY when no event field is currently open.
+                if !self.has_event_field {
+                    self.incomplete_since = None;
+                }
+            }
+            LineKind::Field => {}
+        }
+        self.line = LineKind::Empty;
     }
 
     fn observe(&mut self, bytes: &[u8], now: tokio::time::Instant) {
         if !self.enabled || bytes.is_empty() {
+            return;
+        }
+        let bytes = if self.at_stream_start {
+            self.at_stream_start = false;
+            bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        if bytes.is_empty() {
             return;
         }
         // O(1) fast path: normal SSE chunks end on a complete blank-line boundary.
@@ -241,9 +277,9 @@ impl SseProgressTracker {
                 || (bytes.len() >= 4 && bytes.ends_with(b"\r\n\r\n")))
         {
             self.pending_cr = false;
-            self.line_is_empty = true;
-            self.in_event = false;
-            self.incomplete_event_since = None;
+            self.line = LineKind::Empty;
+            self.has_event_field = false;
+            self.incomplete_since = None;
             return;
         }
         let mut i = 0;
@@ -252,49 +288,37 @@ impl SseProgressTracker {
             if bytes[0] == b'\n' {
                 i = 1;
             }
-            if self.line_is_empty {
-                self.in_event = false;
-                self.incomplete_event_since = None;
-            }
-            self.line_is_empty = true;
         }
         while i < bytes.len() {
             match bytes[i] {
                 b'\n' => {
-                    if self.line_is_empty {
-                        self.in_event = false;
-                        self.incomplete_event_since = None;
-                    }
-                    self.line_is_empty = true;
+                    self.finish_line();
                     i += 1;
                 }
                 b'\r' => {
+                    self.finish_line();
                     if i + 1 < bytes.len() {
                         if bytes[i + 1] == b'\n' {
                             i += 2;
                         } else {
                             i += 1;
                         }
-                        if self.line_is_empty {
-                            self.in_event = false;
-                            self.incomplete_event_since = None;
-                        }
-                        self.line_is_empty = true;
                     } else {
-                        if self.line_is_empty {
-                            self.in_event = false;
-                            self.incomplete_event_since = None;
-                        }
                         self.pending_cr = true;
                         i += 1;
                     }
                 }
-                _ => {
-                    if !self.in_event {
-                        self.in_event = true;
-                        self.incomplete_event_since = Some(now);
+                b => {
+                    if self.line == LineKind::Empty {
+                        if b == b':' {
+                            self.line = LineKind::Comment;
+                            self.incomplete_since.get_or_insert(now);
+                        } else {
+                            self.line = LineKind::Field;
+                            self.has_event_field = true;
+                            self.incomplete_since.get_or_insert(now);
+                        }
                     }
-                    self.line_is_empty = false;
                     i += 1;
                 }
             }
@@ -307,7 +331,7 @@ impl SseProgressTracker {
         idle_timeout: Duration,
     ) -> tokio::time::Instant {
         let idle_deadline = last_activity + idle_timeout;
-        match self.incomplete_event_since {
+        match self.incomplete_since {
             Some(started) => idle_deadline.min(started + idle_timeout),
             None => idle_deadline,
         }
@@ -596,5 +620,69 @@ mod tests {
         buffer.extend(&vec![0; CHUNK * 2], CHUNK * 2).unwrap();
         assert_eq!(buffer.finish(), Err(EXHAUSTED));
         assert_eq!(budget.available_permits(), 8);
+    }
+
+    #[test]
+    fn sse_progress_tracker_allows_single_line_comments_but_catches_trickles() {
+        let t0 = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(2);
+
+        // (a) Single-line keepalive comments (`: ping\n`, `: OPENROUTER PROCESSING\r\n`, `: ok\r`)
+        // clear `incomplete_since` when no event field is open, even when split across 1-byte chunks.
+        let mut tracker = SseProgressTracker::new(true);
+        for (idx, line) in [
+            &b": ping\n"[..],
+            &b": OPENROUTER PROCESSING\r\n"[..],
+            &b": bare-cr\r"[..],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = t0 + Duration::from_millis(600 * (idx as u64 + 1));
+            for &byte in line {
+                tracker.observe(&[byte], step);
+            }
+            assert_eq!(
+                tracker.incomplete_since, None,
+                "complete comment line must clear incomplete_since"
+            );
+            assert_eq!(tracker.deadline(step, timeout), step + timeout);
+        }
+
+        // (b) Unterminated 1-byte trickled comment (`: a...b...c` with no newline) stays latched at t0.
+        let mut trickled_comment = SseProgressTracker::new(true);
+        for (i, &byte) in b": trickle-without-newline".iter().enumerate() {
+            trickled_comment.observe(&[byte], t0 + Duration::from_millis(250 * i as u64));
+        }
+        assert_eq!(trickled_comment.incomplete_since, Some(t0));
+        assert_eq!(
+            trickled_comment.deadline(t0 + Duration::from_secs(3), timeout),
+            t0 + timeout
+        );
+
+        // (c) Comment line arriving after an event field started (`data: partial\n: ping\n` without
+        // blank-line boundary) must NOT clear `incomplete_since`, even across split CRLF.
+        let mut open_field = SseProgressTracker::new(true);
+        open_field.observe(b"data: partial\r", t0);
+        open_field.observe(b"\n", t0 + Duration::from_millis(100));
+        assert_eq!(open_field.incomplete_since, Some(t0));
+        open_field.observe(b": ping\n", t0 + Duration::from_millis(500));
+        open_field.observe(
+            b": OPENROUTER PROCESSING\r\n",
+            t0 + Duration::from_millis(1000),
+        );
+        assert_eq!(
+            open_field.incomplete_since,
+            Some(t0),
+            "comment after open field must not clear incomplete_since"
+        );
+        assert_eq!(
+            open_field.deadline(t0 + Duration::from_secs(3), timeout),
+            t0 + timeout
+        );
+
+        // A blank line finally completes the open event and clears `incomplete_since`.
+        open_field.observe(b"\n", t0 + Duration::from_millis(1200));
+        assert_eq!(open_field.incomplete_since, None);
     }
 }
