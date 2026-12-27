@@ -311,6 +311,15 @@ def main() -> int:
     mib_re = re.compile(r"(\d+(?:\.\d+)?)(?:\s|-|%20)MiB\b")
     ratio_re = re.compile(r"(?<![A-Za-z0-9_])(\d+(?:[.,]\d+)?)(?:×|\s*(?:倍|배))")
 
+    # Keep the current local benchmark row separate from published baselines.
+    # Translated labels may vary but the three figures and their order may not.
+    overhead = local["overhead"]
+    readme_figures = [
+        f"{local['cli_binary_bytes'] / 1048576:.2f} MiB",
+        f"{overhead['idle_ram_mib']} MiB",
+        f"+{overhead['json_p50_us']['added']} µs p50",
+    ]
+
     all_targets = README_FILES + SITE_FILES + BANNER_FILES
     for rel in all_targets:
         path = ROOT / rel
@@ -320,7 +329,16 @@ def main() -> int:
         text = path.read_text(encoding="utf-8")
         lines = text.splitlines()
 
+        if rel in README_FILES:
+            rows = [line.replace("\u00a0", " ") for line in lines if line.startswith("**CLI** `")]
+            if len(rows) != 1 or re.findall(r"`([^`]+)`", rows[0]) != readme_figures:
+                errors.append(f"{rel}: local benchmark row must match {readme_figures}")
+
         for lineno, line in enumerate(lines, 1):
+            if rel in README_FILES and line.startswith("**CLI** `"):
+                line = line.replace("\u00a0", " ")
+                for figure in readme_figures:
+                    line = line.replace(f"`{figure}`", "")
             for m in mib_re.finditer(line):
                 val = m.group(1)
                 if val not in allowed_mib:

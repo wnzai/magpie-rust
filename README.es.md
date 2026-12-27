@@ -2,30 +2,118 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · **Español** · [Deutsch](README.de.md) · [Français](README.fr.md)
 
-<a href="https://wnzai.github.io/magpie-rust/?lang=es">
+<h1><picture>  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />  <img src="assets/brand/mark.svg" width="46" height="46" align="absmiddle" alt="" /></picture> Magpie-Rust</h1>
+
+[![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases)
+
+### Son las dos de la mañana y Claude Code recibe un 429. ¿Te levantas a cambiar la clave?
+
+Tu pasarela local en Rust puede probar otro modelo. Pon límites por tarea, consulta el consumo de tokens y pausa las solicitudes nuevas desde el móvil.
+
+<p><a href="https://wnzai.github.io/magpie-rust/?lang=es#live-demo">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />
-  <img src="assets/brand/mark.svg" width="88" height="88" alt="Magpie-Rust" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme-route-dark.svg" />
+  <img src="assets/readme-route-light.svg" width="100%" alt="Tras un 429, el servidor alternativo responde con 200. El móvil permite pausar solicitudes nuevas." />
 </picture>
-</a>
+</a></p>
 
-<h1>Magpie-Rust</h1>
+**CLI** `7.70 MiB` · **En reposo**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
 
-**Magpie-Rust es un proyecto independiente en Rust sin afiliación ni respaldo de [yetone/magpie](https://github.com/yetone/magpie).**
+<p><sub>Medición local · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
 
-Usa claves API, modelos locales o cuentas OAuth compatibles con Claude Code, Codex, OpenCode y Gemini CLI.
+**[▶ Simular un 429](https://wnzai.github.io/magpie-rust/?lang=es#live-demo)** · **[🌐 Sitio web](https://wnzai.github.io/magpie-rust/?lang=es)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
 
-Un grupo puede probar un proveedor de reserva tras un HTTP 429. Por defecto, un POST que devuelve 503 no se reenvía a otro proveedor.
-
-**[🌐 Sitio web](https://wnzai.github.io/magpie-rust/?lang=es)** · **[🕹️ Demo simulada](https://wnzai.github.io/magpie-rust/?lang=es#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
-
-[Notas de versión](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [Incidencias abiertas](https://github.com/wnzai/magpie-rust/issues) · [PR abiertas](https://github.com/wnzai/magpie-rust/pulls) · [Contribuir](CONTRIBUTING.md)
+<p>Magpie-Rust es un proyecto independiente en Rust sin afiliación ni respaldo de <a href="https://github.com/yetone/magpie">yetone/magpie</a>.</p>
 
 </div>
 
-### Qué ha cambiado · v0.14.0
+### Instalar con Homebrew
 
-Pasos de actualización, verificación de registro y reversión: [notas de v0.14.0](docs/releases/v0.14.0.md).
+Usa claves API, modelos locales o cuentas OAuth compatibles con Claude Code, Codex, OpenCode y Gemini CLI.
+
+```sh
+brew trust wnzai/tap
+brew install wnzai/tap/magpie-rust
+```
+
+Abre el asistente y consulta el consumo
+
+```sh
+magpie-rust setup
+magpie-rust quota
+```
+
+<details>
+<summary><strong>Otros métodos de instalación y ejemplo con tres proveedores</strong></summary>
+
+### Instala en una línea
+
+En Windows x64 descarga el ZIP de la CLI o el MSI de escritorio y verifica la suma de comprobación antes de instalar.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+```
+
+```sh
+# añade cuentas (las claves solo en variables de entorno)
+magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
+magpie-rust provider add openai --api-key-env OPENAI_API_KEY
+magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
+# un grupo de failover entre planes
+magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
+# asigna agentes y guarda el escenario
+magpie-rust claude group/opus-pool
+magpie-rust codex deepseek/deepseek-v4
+magpie-rust save work && magpie-rust use work
+# arranca, comprueba y lee el registro de uso
+magpie-rust up && magpie-rust doctor && magpie-rust quota
+```
+
+macOS arm64 / x86_64 · Linux x86_64. El script verifica el `.sha256` e instala `magpie-rust` en `~/.local/bin` (si no está en `PATH`, ejecuta `export PATH="$HOME/.local/bin:$PATH"`). Windows: descarga el `.zip` desde Releases.
+
+</details>
+
+## Mientras estás lejos del teclado
+
+- **La suscripción llega a su límite**　Pon primero una suscripción compatible y reserva la clave API para los fallos. El proveedor alternativo puede cobrar por el uso.
+- **El agente se repite**　Bloquea solicitudes duplicadas y limita el número de solicitudes o los bytes de entrada por tarea con `X-Magpie-Task-Id`.
+- **Pausa desde el móvil**　Usa el teléfono vinculado en la misma red local para pausar nuevas solicitudes. Las que están en curso pueden terminar.
+
+Un grupo puede probar un proveedor de reserva tras un HTTP 429. Por defecto, un POST que devuelve 503 no se reenvía a otro proveedor.
+
+<details>
+<summary><strong>Ver la demo de conmutación y pausa</strong></summary>
+
+<a href="https://wnzai.github.io/magpie-rust/?lang=es#live-demo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
+  <img src="docs/screenshots/demo-light.gif" width="720" alt="Tras un 429, el servidor alternativo responde con 200. El móvil permite pausar solicitudes nuevas." />
+</picture>
+</a>
+
+</details>
+
+<details>
+<summary><strong>Abrir el simulador o probar en local</strong></summary>
+
+### Prueba una solicitud · Pasarela real con servidores simulados
+
+En la prueba, `POST /v1/messages` con el modelo `group/safe-g` se envía a `p1/m1`. Ante un 429, `p2/m2` responde con 200 y `x-magpie-provider: p2`. Ante un 503, el cliente recibe 503 y el servidor de reserva no recibe nada. Un proveedor de pago puede generar cargos.
+
+```sh
+cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
+```
+
+</details>
+
+## MCP y complementos locales · v0.14.0
+
+Conecta seis clientes MCP sin Bun. Instala Bun por separado para ejecutar herramientas, proveedores de Chat o middleware que hayas revisado.
+
+**[MCP](docs/mcp.md)** · [OpenWork](docs/mcp-client.md) · [Hub](docs/mcp-hub.md) · [Bun](docs/plugin-host.md) · [Desktop](docs/desktop-extensions.md)
+
+<details>
+<summary><strong>Ejemplos con OpenWork y Calc</strong></summary>
 
 - **MCP y enlace de clientes nativo en Rust/Tauri (sin Bun/Node):** enrutador stdio vacío por defecto (`mcp serve`), sesiones HTTP loopback opcionales (`mcp hub`), descubrimiento `--on-demand`, `mcp doctor --probe` de solo lectura, bloqueo por cambios `mcp pin`, enlace sin conflictos `mcp-client` para 6 clientes (`openwork`, `opencode`, `claude`, `codex`, `gemini`, `cursor`, sin autoaprobación) y pestaña **Extensions** sin conexión en Desktop.
   ```sh
@@ -37,21 +125,23 @@ Pasos de actualización, verificación de registro y reversión: [notas de v0.14
 - **Host local opcional de Bun (`plugin host`, desactivado por defecto):** requiere Bun instalado aparte (se ejecuta con permisos del usuario del SO, no es un sandbox). Aprueba por SHA-256 (`inspect` → `trust` → `enable`) y cambia o revierte versiones sin actualizar Magpie-Rust (`unpack`/`update`/`rollback`). Admite plugins de herramientas OpenCode (`plugin host mcp`), proveedores Chat/SSE con clave API explícita (`plugin host serve`), verificación sin conexión `cases.json` (`check-middleware`) y middleware en primer plano para `POST /v1/chat/completions` (`serve --middleware`).
   ```sh
   magpie-rust plugin host inspect /abs/path/to/plugin --json
+  ```
+
+  ```sh
   magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
   magpie-rust plugin host enable --name calc
   ```
   [Plugins y middleware Bun](docs/plugin-host.md) · [Host de proveedores](docs/plugin-provider-host.md) · [Reutilización de workers](docs/plugin-reuse-experiment.md)
 - **Puente loopback de Magpie original:** conserva Magpie original solo si necesitas OAuth de plugins, cuentas/actualizaciones gestionadas, hooks completos `moejs`/`magpie.hooks`, páginas GUI o sincronización de Library. [Puente de plugins](docs/plugin-bridge.md)
 
+</details>
+
+Pasos de actualización, verificación de registro y reversión: [notas de v0.14.0](docs/releases/v0.14.0.md).
+
 Tras actualizar, status, doctor y up avisan si sigue activa una versión anterior. Reiníciala con `magpie-rust down && magpie-rust up`. En Homebrew 7 ejecuta `brew trust wnzai/tap` antes de instalar.
 
-### Prueba una solicitud · Pasarela real con servidores simulados
-
-En la prueba, `POST /v1/messages` con el modelo `group/safe-g` se envía a `p1/m1`. Ante un 429, `p2/m2` responde con 200 y `x-magpie-provider: p2`. Ante un 503, el cliente recibe 503 y el servidor de reserva no recibe nada. Un proveedor de pago puede generar cargos.
-
-```sh
-cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
-```
+<details>
+<summary><strong>Tabla de migración y prueba con un cliente</strong></summary>
 
 ### ¿Qué se puede migrar?
 
@@ -98,28 +188,9 @@ Ejecuta `magpie-rust down` solo si iniciaste aquí la pasarela y ningún otro cl
 
 > Importa credenciales OAuth de una CLI con sesión iniciada con `magpie-rust auth import codex` (también `claude` o `gemini`). Los tokens se guardan en `~/.config/magpie-rust/magpie.json` (modo 0600 en Unix). Consulta `magpie-rust auth status` y elige un modelo disponible para tu cuenta, por ejemplo `magpie-rust codex codex-oauth/gpt-5.6-luna`.
 
-### Instala en una línea
+</details>
 
-En Windows x64 descarga el ZIP de la CLI o el MSI de escritorio y verifica la suma de comprobación antes de instalar.
-
-```sh
-brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# o: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
-# añade cuentas (las claves solo en variables de entorno)
-magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
-magpie-rust provider add openai --api-key-env OPENAI_API_KEY
-magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
-# un grupo de failover entre planes
-magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
-# asigna agentes y guarda el escenario
-magpie-rust claude group/opus-pool
-magpie-rust codex deepseek/deepseek-v4
-magpie-rust save work && magpie-rust use work
-# arranca, comprueba y lee el registro de uso
-magpie-rust up && magpie-rust doctor && magpie-rust quota
-```
-
-macOS arm64 / x86_64 · Linux x86_64. El script verifica el `.sha256` e instala `magpie-rust` en `~/.local/bin` (si no está en `PATH`, ejecuta `export PATH="$HOME/.local/bin:$PATH"`). Windows: descarga el `.zip` desde Releases.
+[Notas de versión](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [Incidencias abiertas](https://github.com/wnzai/magpie-rust/issues) · [PR abiertas](https://github.com/wnzai/magpie-rust/pulls) · [Contribuir](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 O deja que tu agente lo haga
 
@@ -143,7 +214,7 @@ macOS arm64 / x86_64 · Linux x86_64. El script verifica el `.sha256` e instala 
 > [!NOTE]
 > **Nota:** la demo interactiva del sitio, los GIF y las capturas de escritorio usan datos simulados o de prueba y nunca tocan tu equipo ni envían solicitudes de pago. Para probar la pasarela real contra servidores HTTP simulados locales, consulta [Pruebas locales](docs/migration.md#try-it-locally).
 
-## Por qué un alcance menor que [Magpie](https://github.com/yetone/magpie)
+## Conectar clientes y restaurar su configuración
 
 La pasarela puede mostrar la lista de modelos configurados y sustituir el nombre del grupo por el modelo elegido.
 

@@ -2,30 +2,118 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · **한국어** · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
-<a href="https://wnzai.github.io/magpie-rust/?lang=ko">
+<h1><picture>  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />  <img src="assets/brand/mark.svg" width="46" height="46" align="absmiddle" alt="" /></picture> Magpie-Rust</h1>
+
+[![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases)
+
+### 새벽 2시, Claude Code에 429가 떴습니다. 일어나서 API 키를 바꿔야 할까요?
+
+로컬 Rust 게이트웨이가 예비 모델을 시도합니다. 작업별 한도를 설정하고 토큰 사용량을 확인하세요. 휴대폰으로 새 요청을 일시 중지할 수도 있습니다.
+
+<p><a href="https://wnzai.github.io/magpie-rust/?lang=ko#live-demo">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />
-  <img src="assets/brand/mark.svg" width="88" height="88" alt="Magpie-Rust" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme-route-dark.svg" />
+  <img src="assets/readme-route-light.svg" width="100%" alt="429 후 예비 서버가 200을 반환하는 예시입니다. 휴대폰으로 새 요청을 일시 중지할 수 있습니다." />
 </picture>
-</a>
+</a></p>
 
-<h1>Magpie-Rust</h1>
+**CLI** `7.70 MiB` · **대기 메모리**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
 
-**Magpie-Rust는 독립적인 Rust 프로젝트입니다. [yetone/magpie](https://github.com/yetone/magpie)의 공식 프로젝트가 아니며 제휴나 승인을 받은 바 없습니다.**
+<p><sub>로컬 측정 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
 
-Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 지원되는 OAuth 계정을 사용하세요.
+**[▶ 429 시뮬레이션](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
 
-그룹의 첫 서버가 HTTP 429를 반환하면 예비 서버를 시도할 수 있습니다. 기본 설정에서는 503을 반환한 POST를 다른 제공자에게 재전송하지 않습니다.
-
-**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 대화형 데모(시뮬레이션)](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
-
-[릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md)
+<p>Magpie-Rust는 독립적인 Rust 프로젝트입니다. <a href="https://github.com/yetone/magpie">yetone/magpie</a>의 공식 프로젝트가 아니며 제휴나 승인을 받은 바 없습니다.</p>
 
 </div>
 
-### 변경 사항 · v0.14.0
+### Homebrew로 설치
 
-업그레이드·원장 점검·다운그레이드 절차는 [v0.14.0 릴리스 노트](docs/releases/v0.14.0.md)를 참고하세요.
+Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 지원되는 OAuth 계정을 사용하세요.
+
+```sh
+brew trust wnzai/tap
+brew install wnzai/tap/magpie-rust
+```
+
+설정 마법사를 실행하고 사용량 확인
+
+```sh
+magpie-rust setup
+magpie-rust quota
+```
+
+<details>
+<summary><strong>다른 설치 방법과 공급자 세 곳 설정 예시</strong></summary>
+
+### 한 줄로 설치
+
+Windows x64에서는 CLI ZIP 또는 데스크톱 MSI를 내려받고 설치 전에 체크섬을 확인하세요.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+```
+
+```sh
+# 계정 추가(키는 환경 변수에만)
+magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
+magpie-rust provider add openai --api-key-env OPENAI_API_KEY
+magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
+# 요금제를 묶는 페일오버 그룹
+magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
+# 에이전트 연결 후 장면 저장
+magpie-rust claude group/opus-pool
+magpie-rust codex deepseek/deepseek-v4
+magpie-rust save work && magpie-rust use work
+# 시작, 진단, 사용량 원장 확인
+magpie-rust up && magpie-rust doctor && magpie-rust quota
+```
+
+macOS arm64 / x86_64 · Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤 `magpie-rust`를 `~/.local/bin`에 설치합니다(`PATH`에 없으면 `export PATH="$HOME/.local/bin:$PATH"` 실행). Windows는 Releases에서 `.zip`을 받으세요.
+
+</details>
+
+## 자리를 비울 때 유용한 기능
+
+- **구독 요청 제한**　지원되는 구독 계정을 우선으로 설정하고 API 키를 예비로 지정하세요. 유료 서비스로 전환하면 요금이 발생할 수 있습니다.
+- **에이전트가 같은 작업을 반복할 때**　중복 요청을 차단합니다. `X-Magpie-Task-Id`를 사용하면 작업별 요청 횟수와 입력 바이트를 제한할 수 있습니다.
+- **휴대폰으로 일시 중지**　같은 LAN에 연결된 페어링된 휴대폰으로 새 요청을 중지합니다. 진행 중인 요청은 완료될 수 있습니다.
+
+그룹의 첫 서버가 HTTP 429를 반환하면 예비 서버를 시도할 수 있습니다. 기본 설정에서는 503을 반환한 POST를 다른 제공자에게 재전송하지 않습니다.
+
+<details>
+<summary><strong>장애 조치와 일시 중지 데모 보기</strong></summary>
+
+<a href="https://wnzai.github.io/magpie-rust/?lang=ko#live-demo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
+  <img src="docs/screenshots/demo-light.gif" width="720" alt="429 후 예비 서버가 200을 반환하는 예시입니다. 휴대폰으로 새 요청을 일시 중지할 수 있습니다." />
+</picture>
+</a>
+
+</details>
+
+<details>
+<summary><strong>시뮬레이터 또는 로컬 테스트로 확인</strong></summary>
+
+### 요청 하나 보내기 · 실제 게이트웨이와 로컬 모의 서버
+
+테스트에서 POST /v1/messages의 모델 group/safe-g는 p1/m1로 전달됩니다. 429이면 p2/m2가 200과 x-magpie-provider: p2를 반환합니다. 503이면 클라이언트가 503을 받고 예비 서버는 요청을 받지 않습니다. 유료 서버로 전환하면 비용이 발생할 수 있습니다.
+
+```sh
+cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
+```
+
+</details>
+
+## MCP 및 로컬 플러그인 · v0.14.0
+
+Bun 없이 여섯 가지 클라이언트를 MCP에 연결합니다. 검토한 도구, Chat 공급자 또는 미들웨어를 실행할 때만 Bun을 별도로 설치하세요.
+
+**[MCP](docs/mcp.md)** · [OpenWork](docs/mcp-client.md) · [Hub](docs/mcp-hub.md) · [Bun](docs/plugin-host.md) · [Desktop](docs/desktop-extensions.md)
+
+<details>
+<summary><strong>OpenWork 및 Calc 설정 예시</strong></summary>
 
 - **Rust/Tauri 네이티브 MCP 및 클라이언트 연결(Bun/Node 불필요):** 빈 레지스트리로 시작하는 stdio 라우터(`mcp serve`), 선택형 루프백 HTTP 세션(`mcp hub`), `--on-demand` 검색, 읽기 전용 `mcp doctor --probe`, `mcp pin` 변조 차단, OpenWork 포함 6개 클라이언트용 충돌 방지 `mcp-client` 연결(자동 승인 플래그 없음), 오프라인 데스크톱 **Extensions** 탭.
   ```sh
@@ -37,21 +125,23 @@ Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 
 - **선택형 로컬 Bun 호스트(`plugin host`, 기본 비활성):** 별도 설치된 Bun 필요(사용자 OS 권한으로 실행, 샌드박스 아님). SHA-256 검토·승인(`inspect` → `trust` → `enable`) 및 Magpie-Rust 업데이트 없는 독립 버전 전환·복원(`unpack`/`update`/`rollback`)을 지원하며 OpenCode 도구 플러그인(`plugin host mcp`), 명시적 API 키 Chat/SSE 제공자(`plugin host serve`), 오프라인 `cases.json` 검사(`check-middleware`), 포그라운드 `POST /v1/chat/completions` 미들웨어(`serve --middleware`)를 다룹니다.
   ```sh
   magpie-rust plugin host inspect /abs/path/to/plugin --json
+  ```
+
+  ```sh
   magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
   magpie-rust plugin host enable --name calc
   ```
   [로컬 Bun 플러그인/미들웨어](docs/plugin-host.md) · [제공자 호스트](docs/plugin-provider-host.md) · [워커 재사용](docs/plugin-reuse-experiment.md)
 - **원본 Magpie 루프백 브리지:** 플러그인 OAuth 로그인, 관리형 계정/자동 업데이트, 전체 `moejs`/`magpie.hooks`, GUI 페이지, Library 동기화가 필요할 때만 유지하세요. [플러그인 브리지](docs/plugin-bridge.md)
 
+</details>
+
+업그레이드·원장 점검·다운그레이드 절차는 [v0.14.0 릴리스 노트](docs/releases/v0.14.0.md)를 참고하세요.
+
 업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요.
 
-### 요청 하나 보내기 · 실제 게이트웨이와 로컬 모의 서버
-
-테스트에서 POST /v1/messages의 모델 group/safe-g는 p1/m1로 전달됩니다. 429이면 p2/m2가 200과 x-magpie-provider: p2를 반환합니다. 503이면 클라이언트가 503을 받고 예비 서버는 요청을 받지 않습니다. 유료 서버로 전환하면 비용이 발생할 수 있습니다.
-
-```sh
-cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
-```
+<details>
+<summary><strong>마이그레이션 표와 클라이언트 한 개로 테스트</strong></summary>
 
 ### 어떤 기능을 이전할 수 있나요?
 
@@ -98,28 +188,9 @@ magpie-rust disconnect claude
 
 > 로그인한 CLI의 OAuth 자격 증명은 `magpie-rust auth import codex`로 가져옵니다(`claude`, `gemini`도 지원). 토큰은 `~/.config/magpie-rust/magpie.json`(Unix 권한 0600)에 저장됩니다. `magpie-rust auth status`로 상태를 확인하고 계정에서 사용 가능한 모델을 선택하세요. 예시 `magpie-rust codex codex-oauth/gpt-5.6-luna`.
 
-### 한 줄로 설치
+</details>
 
-Windows x64에서는 CLI ZIP 또는 데스크톱 MSI를 내려받고 설치 전에 체크섬을 확인하세요.
-
-```sh
-brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# 또는: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
-# 계정 추가(키는 환경 변수에만)
-magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
-magpie-rust provider add openai --api-key-env OPENAI_API_KEY
-magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
-# 요금제를 묶는 페일오버 그룹
-magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
-# 에이전트 연결 후 장면 저장
-magpie-rust claude group/opus-pool
-magpie-rust codex deepseek/deepseek-v4
-magpie-rust save work && magpie-rust use work
-# 시작, 진단, 사용량 원장 확인
-magpie-rust up && magpie-rust doctor && magpie-rust quota
-```
-
-macOS arm64 / x86_64 · Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤 `magpie-rust`를 `~/.local/bin`에 설치합니다(`PATH`에 없으면 `export PATH="$HOME/.local/bin:$PATH"` 실행). Windows는 Releases에서 `.zip`을 받으세요.
+[릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 AI 에이전트에게 맡기기
 
@@ -143,7 +214,7 @@ macOS arm64 / x86_64 · Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤
 > [!NOTE]
 > **안내:** 웹사이트 대화형 데모, GIF, 스크린샷은 시뮬레이션 또는 모의 데이터를 사용하며 사용자 컴퓨터에 접속하거나 유료 API 요청을 보내지 않습니다. 실제 게이트웨이와 로컬 모의 서버 검증은 [로컬 검증](docs/migration.md#try-it-locally)을 참고하세요.
 
-## [Magpie](https://github.com/yetone/magpie)보다 범위를 좁힌 이유
+## 클라이언트 연결과 설정 복원
 
 게이트웨이는 설정한 모델 목록을 제공하고 그룹 이름을 선택한 제공자의 모델로 바꿀 수 있습니다.
 

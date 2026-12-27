@@ -2,30 +2,118 @@
 
 **English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
-<a href="https://wnzai.github.io/magpie-rust/?lang=en">
+<h1><picture>  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />  <img src="assets/brand/mark.svg" width="46" height="46" align="absmiddle" alt="" /></picture> Magpie-Rust</h1>
+
+[![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases)
+
+### It’s 2 AM. Claude Code just hit a 429. Getting up to switch API keys?
+
+Let a local Rust gateway try your backup model. Set a budget for the task, watch token usage and pause new requests from your phone.
+
+<p><a href="https://wnzai.github.io/magpie-rust/?lang=en#live-demo">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />
-  <img src="assets/brand/mark.svg" width="88" height="88" alt="Magpie-Rust" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/readme-route-dark.svg" />
+  <img src="assets/readme-route-light.svg" width="100%" alt="A configured backup returns 200 after a 429. The phone can pause new requests." />
 </picture>
-</a>
+</a></p>
 
-<h1>Magpie-Rust</h1>
+**CLI** `7.70 MiB` · **Idle**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
 
-**Magpie-Rust is an independent Rust project. It is not affiliated with or endorsed by [yetone/magpie](https://github.com/yetone/magpie).**
+<p><sub>Local build · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
 
-Use API keys, local models or supported OAuth accounts with Claude Code, Codex, OpenCode and Gemini CLI.
+**[▶ Try a 429 in the simulator](https://wnzai.github.io/magpie-rust/?lang=en#live-demo)** · **[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=en)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
 
-A failover group can try a backup on HTTP 429. By default, a POST that returns 503 is not replayed on another provider.
-
-**[🌐 Website](https://wnzai.github.io/magpie-rust/?lang=en)** · **[🕹️ Interactive Demo (Simulated)](https://wnzai.github.io/magpie-rust/?lang=en#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
-
-[Release notes](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [Open issues](https://github.com/wnzai/magpie-rust/issues) · [Open PRs](https://github.com/wnzai/magpie-rust/pulls) · [Contribute](CONTRIBUTING.md)
+<p>Magpie-Rust is an independent Rust project. It is not affiliated with or endorsed by <a href="https://github.com/yetone/magpie">yetone/magpie</a>.</p>
 
 </div>
 
-### What changed · v0.14.0
+### Get started with Homebrew
 
-See the [v0.14.0 release notes](docs/releases/v0.14.0.md) for backups, usage checks and rollback.
+Use API keys, local models or supported OAuth accounts with Claude Code, Codex, OpenCode and Gemini CLI.
+
+```sh
+brew trust wnzai/tap
+brew install wnzai/tap/magpie-rust
+```
+
+Run the interactive setup and check usage
+
+```sh
+magpie-rust setup
+magpie-rust quota
+```
+
+<details>
+<summary><strong>Other installers and an example with three providers</strong></summary>
+
+### Install in one line
+
+Windows x64 uses the CLI ZIP or Desktop MSI. Verify the checksum before installation.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+```
+
+```sh
+# add accounts (keys stay in env vars)
+magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
+magpie-rust provider add openai --api-key-env OPENAI_API_KEY
+magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
+# one failover group across plans
+magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
+# bind agents, then save the scene
+magpie-rust claude group/opus-pool
+magpie-rust codex deepseek/deepseek-v4
+magpie-rust save work && magpie-rust use work
+# start, check, read the ledger
+magpie-rust up && magpie-rust doctor && magpie-rust quota
+```
+
+macOS arm64 / x86_64 · Linux x86_64. The script verifies the `.sha256` and installs `magpie-rust` to `~/.local/bin` (if not on `PATH`, run `export PATH="$HOME/.local/bin:$PATH"`). Windows: grab the `.zip` from Releases.
+
+</details>
+
+## What happens when a request fails?
+
+- **A subscription runs out**　Put a supported subscription first and a paid API key second in a failover group. The backup can incur charges.
+- **An agent keeps retrying**　Block repeated requests and cap calls or input bytes per task with `X-Magpie-Task-Id`.
+- **You’re away from your desk**　Use the paired phone on your LAN to pause new requests. In-flight requests can finish.
+
+A failover group can try a backup on HTTP 429. By default, a POST that returns 503 is not replayed on another provider.
+
+<details>
+<summary><strong>Watch the routing demo</strong></summary>
+
+<a href="https://wnzai.github.io/magpie-rust/?lang=en#live-demo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
+  <img src="docs/screenshots/demo-light.gif" width="720" alt="A configured backup returns 200 after a 429. The phone can pause new requests." />
+</picture>
+</a>
+
+</details>
+
+<details>
+<summary><strong>Try the live simulation or inspect the test</strong></summary>
+
+### Try one request · Real gateway, local mock providers
+
+In the test, `POST /v1/messages` with model `group/safe-g` goes to `p1/m1`. On 429, `p2/m2` answers with 200 and `x-magpie-provider: p2`. On 503, the client gets 503 and the backup sees no request. A paid fallback can incur charges.
+
+```sh
+cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
+```
+
+</details>
+
+## MCP and local plugins · v0.14.0
+
+Connect six MCP clients without Bun. Install Bun separately to run reviewed tools, Chat providers or middleware.
+
+**[MCP](docs/mcp.md)** · [OpenWork](docs/mcp-client.md) · [Hub](docs/mcp-hub.md) · [Bun](docs/plugin-host.md) · [Desktop](docs/desktop-extensions.md)
+
+<details>
+<summary><strong>OpenWork and Calc walkthrough</strong></summary>
 
 - **Connect an MCP server.** Manage servers in the Desktop Extensions tab or use the CLI with OpenWork, OpenCode, Claude Code, Codex, Gemini CLI and Cursor. Replace the paths with a trusted server and your workspace. This example starts that server for tool discovery and previews the OpenWork configuration change.
   ```sh
@@ -37,21 +125,23 @@ See the [v0.14.0 release notes](docs/releases/v0.14.0.md) for backups, usage che
 - **Run a local tool plugin.** Install Bun separately for plugins such as Calc. Review the package and dependencies before replacing `REVIEWED_DIGEST` with the inspected SHA-256. Plugins run with your OS privileges. The gateway and native MCP router work without Bun.
   ```sh
   magpie-rust plugin host inspect /abs/path/to/plugin --json
+  ```
+
+  ```sh
   magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
   magpie-rust plugin host enable --name calc
   ```
   [Local Bun plugins & middleware](docs/plugin-host.md) · [Provider host](docs/plugin-provider-host.md) · [Worker reuse](docs/plugin-reuse-experiment.md)
 - **Keep plugins that depend on the original host.** Use Magpie for plugin OAuth, full JavaScript hooks, plugin pages or Library sync. Connect compatible Chat models through the [loopback bridge](docs/plugin-bridge.md).
 
+</details>
+
+See the [v0.14.0 release notes](docs/releases/v0.14.0.md) for backups, usage checks and rollback.
+
 After an upgrade, status, doctor and up warn if an older gateway is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 uses `brew trust wnzai/tap` before installation.
 
-### Try one request · Real gateway, local mock providers
-
-In the test, `POST /v1/messages` with model `group/safe-g` goes to `p1/m1`. On 429, `p2/m2` answers with 200 and `x-magpie-provider: p2`. On 503, the client gets 503 and the backup sees no request. A paid fallback can incur charges.
-
-```sh
-cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
-```
+<details>
+<summary><strong>Migration table and one-client trial</strong></summary>
 
 ### What carries over?
 
@@ -98,30 +188,9 @@ Run `magpie-rust down` only if you started the gateway here and no other clients
 
 > Import credentials from a signed-in CLI with `magpie-rust auth import codex` (also `claude` or `gemini`). Import stores tokens in `~/.config/magpie-rust/magpie.json` (mode 0600 on Unix). Check with `magpie-rust auth status`. For Codex, try `magpie-rust codex codex-oauth/gpt-5.6-luna` or choose a model available to your account. For a custom Codex provider, launch with `codex --profile magpie-rust`. Existing managed inline profiles require `magpie-rust disconnect codex` before rebinding.
 
-### Install in one line
+</details>
 
-Windows x64 uses the CLI ZIP or Desktop MSI. Verify the checksum before installation.
-
-```sh
-brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# or via curl (macOS arm64 / x86_64 · Linux x86_64):
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
-
-# add accounts (keys stay in env vars)
-magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
-magpie-rust provider add openai --api-key-env OPENAI_API_KEY
-magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
-# one failover group across plans
-magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
-# bind agents, then save the scene
-magpie-rust claude group/opus-pool
-magpie-rust codex deepseek/deepseek-v4
-magpie-rust save work && magpie-rust use work
-# start, check, read the ledger
-magpie-rust up && magpie-rust doctor && magpie-rust quota
-```
-
-macOS arm64 / x86_64 · Linux x86_64. The script verifies the `.sha256` and installs `magpie-rust` to `~/.local/bin` (if not on `PATH`, run `export PATH="$HOME/.local/bin:$PATH"`). Windows: grab the `.zip` from Releases.
+[Release notes](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [Open issues](https://github.com/wnzai/magpie-rust/issues) · [Open PRs](https://github.com/wnzai/magpie-rust/pulls) · [Contribute](CONTRIBUTING.md) · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 Or let your AI agent do it
 
@@ -181,7 +250,7 @@ magpie-rust provider add plan-b --api-key-env PLAN_B_KEY --quota-limit 2000000 -
 magpie-rust group add paced-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus-5-5 routing=pace
 ```
 
-## Why a smaller scope than [Magpie](https://github.com/yetone/magpie)?
+## Connect and restore client settings
 
 The gateway can serve a configured model list and rewrite a group name to the selected upstream model.
 
