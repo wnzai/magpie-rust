@@ -1,0 +1,279 @@
+use super::{Approval, Named, Result, active, worker};
+use crate::share::{constant_time_eq, hash_key};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use clap::Args;
+use serde_json::{Value, json};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    time::{Instant, timeout_at},
+};
+
+#[derive(Args)]
+pub(in crate::plugin) struct Options {
+    #[command(flatten)]
+    plugin: Named,
+    /// Provider ID declared by the plugin.
+    #[arg(long)]
+    provider: String,
+    /// Explicit loopback address, e.g. 127.0.0.1:3430.
+    #[arg(long)]
+    listen: SocketAddr,
+    /// Dedicated gateway key variable, as used by plugin add --key-env.
+    #[arg(long)]
+    gateway_key_env: Option<String>,
+    /// Explicit upstream API key variable. Requires a separate gateway key.
+    #[arg(long, requires = "gateway_key_env")]
+    api_key_env: Option<String>,
+    /// Total seconds per request, including streaming.
+    #[arg(long, default_value_t=60, value_parser=clap::value_parser!(u64).range(1..=600))]
+    timeout: u64,
+}
+
+struct Host {
+    options: Options,
+    approval: Approval,
+    gateway_hash: [u8; 32],
+    api_key: Option<String>,
+}
+
+impl Host {
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .is_some_and(|key| constant_time_eq(&hash_key(key), &self.gateway_hash))
+    }
+
+    fn request(&self) -> Result<Value> {
+        if active(&self.options.plugin.name)? != self.approval {
+            return Err("plugin approval changed, restart the provider host");
+        }
+        Ok(
+            json!({"provider":self.options.provider,"timeout":self.options.timeout,"key":self.api_key}),
+        )
+    }
+
+    async fn catalog(&self) -> Result<Value> {
+        let data = worker::invoke(&self.approval, self.request()?, self.options.timeout).await?;
+        let models = data["models"].as_array().ok_or("invalid provider models")?;
+        if models.is_empty() {
+            return Err("provider returned no models");
+        }
+        let mut rows = Vec::new();
+        for id in models {
+            let id = id.as_str().ok_or("invalid provider model")?;
+            let model = format!("{}/{id}", self.options.provider);
+            if !super::super::qualified(&model) {
+                return Err("invalid provider model");
+            }
+            rows.push(json!({"object":"model","id":model,"owned_by":self.options.provider,"magpie_label":id}));
+        }
+        Ok(json!({"object":"list","data":rows,"has_more":false}))
+    }
+}
+
+async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
+    if !host.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match host.catalog().await {
+        Ok(data) => Json(data).into_response(),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
+async fn chat(
+    State(host): State<Arc<Host>>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !host.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some((provider, id)) = body["model"]
+        .as_str()
+        .filter(|m| super::super::qualified(m))
+        .and_then(|model| model.split_once('/'))
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if provider != host.options.provider
+        || !body["messages"].is_array()
+        || (body.get("stream").is_some() && !body["stream"].is_boolean())
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    body["model"] = json!(id);
+    let stream = body["stream"] == true;
+    let Ok(mut request) = host.request() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    request["chat"] = body;
+    let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
+    match timeout_at(deadline, forward(&host.approval, request, stream, deadline)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => StatusCode::BAD_GATEWAY.into_response(),
+        Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+    }
+}
+
+const FAILED: &str = "provider worker failed";
+
+async fn forward(
+    approval: &Approval,
+    mut request: Value,
+    stream: bool,
+    deadline: Instant,
+) -> Result<Response> {
+    // Bun and native dependencies may write directly to stdout. Use a
+    // single-use authenticated channel instead of mixing logs with HTTP bytes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| FAILED)?;
+    let token = crate::share::generate_caller_key().map_err(|_| FAILED)?;
+    request["port"] = json!(listener.local_addr().map_err(|_| FAILED)?.port());
+    request["token"] = json!(token);
+    let mut worker = worker::start(approval, request).await?;
+    let socket = tokio::select! {
+        biased;
+        connection = listener.accept() => connection.map_err(|_|FAILED)?.0,
+        _ = worker.child.wait() => return Err(FAILED),
+    };
+    drop(listener);
+    let mut reader = BufReader::new(socket);
+    let mut presented = vec![0; token.len() + 1];
+    reader
+        .read_exact(&mut presented)
+        .await
+        .map_err(|_| FAILED)?;
+    if presented.pop() != Some(b'\n')
+        || !constant_time_eq(
+            &hash_key(&token),
+            &hash_key(std::str::from_utf8(&presented).map_err(|_| FAILED)?),
+        )
+    {
+        return Err(FAILED);
+    }
+    let mut line = Vec::new();
+    (&mut reader)
+        .take(1024)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|_| FAILED)?;
+    let head: Value = serde_json::from_slice(&line).map_err(|_| FAILED)?;
+    let status = head["status"].as_u64().ok_or(FAILED)?;
+    if (400..=599).contains(&status) {
+        return Ok(StatusCode::from_u16(status as u16)
+            .map_err(|_| FAILED)?
+            .into_response());
+    }
+    let mime = if stream {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    if status != 200 || head["type"] != mime {
+        return Err(FAILED);
+    }
+    if !stream {
+        let mut data = Vec::new();
+        reader
+            .take(super::super::LIMIT as u64 + 1)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|_| FAILED)?;
+        if data.len() > super::super::LIMIT
+            || !worker.child.wait().await.map_err(|_| FAILED)?.success()
+        {
+            return Err(FAILED);
+        }
+        let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
+        if !value["choices"].is_array() {
+            return Err(FAILED);
+        }
+        return Ok(Json(value).into_response());
+    }
+
+    // Keep the worker and its snapshot alive for the whole SSE body. Dropping
+    // the body on disconnect also drops the kill-on-drop child.
+    let chunks = async_stream::stream! {
+        let mut buffer = vec![0;16*1024];
+        loop {
+            match timeout_at(deadline,reader.read(&mut buffer)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(count)) => yield Ok(Bytes::copy_from_slice(&buffer[..count])),
+                _ => { yield Err(io::Error::other(FAILED)); return; }
+            }
+        }
+        if !matches!(timeout_at(deadline,worker.child.wait()).await,Ok(Ok(status)) if status.success()) {
+            yield Err(io::Error::other(FAILED));
+        }
+    };
+    Ok(([(header::CONTENT_TYPE, mime)], Body::from_stream(chunks)).into_response())
+}
+
+fn upstream_key(options: &Options) -> Result<Option<String>> {
+    let Some(name) = options.api_key_env.as_deref() else {
+        return Ok(None);
+    };
+    let error = "expected a separate MAGPIE_PLUGIN_*_KEY upstream environment variable";
+    if options.gateway_key_env.as_deref() == Some(name)
+        || !name.starts_with("MAGPIE_PLUGIN_")
+        || !name.ends_with("_KEY")
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return Err(error);
+    }
+    let key = std::env::var(name).map_err(|_| error)?;
+    if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(error);
+    }
+    Ok(Some(key))
+}
+
+pub(super) async fn serve(options: Options) -> Result<Value> {
+    if !options.listen.ip().is_loopback() || !super::super::safe_name(&options.provider) {
+        return Err("expected a loopback listener and a valid provider ID");
+    }
+    let approval = active(&options.plugin.name)?;
+    let gateway = super::super::bearer(options.gateway_key_env.as_deref())?;
+    let api_key = upstream_key(&options)?;
+    if api_key.as_deref() == Some(&gateway) {
+        return Err("use separate upstream and gateway keys");
+    }
+    let host = Arc::new(Host {
+        options,
+        approval,
+        gateway_hash: hash_key(&gateway),
+        api_key,
+    });
+    let listener = tokio::net::TcpListener::bind(host.options.listen)
+        .await
+        .map_err(|_| "cannot bind provider host")?;
+    let addr = listener
+        .local_addr()
+        .map_err(|_| "cannot read local provider address")?;
+    host.catalog().await?;
+    let app = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .layer(DefaultBodyLimit::max(super::super::LIMIT))
+        .with_state(host);
+    crate::paths::write_stderr_line(json!({"gateway":format!("http://{addr}")}));
+    axum::serve(listener, app)
+        .with_graceful_shutdown(crate::background::shutdown())
+        .await
+        .map_err(|_| "provider host failed")?;
+    Ok(json!({"stopped":true}))
+}

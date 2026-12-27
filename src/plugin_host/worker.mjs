@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
+import { provider } from "./provider.mjs"
 
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value)
 const definition = z => z?._zod?.def ?? z?._def
@@ -132,13 +133,13 @@ async function tools(hooks, request, directory) {
   return { content: content(output) }
 }
 
-const [entry, requestPath, outputPath] = process.argv.slice(2)
+const [entry, outputPath] = process.argv.slice(2)
 try {
-  const request = JSON.parse(readFileSync(requestPath, "utf8"))
+  const request = JSON.parse(readFileSync(0, "utf8"))
   const directory = process.cwd()
   const hooks = await load(entry, directory)
-  const output = await tools(hooks, request, directory)
-  writeFileSync(outputPath, JSON.stringify(output))
+  const output = request.provider ? await provider(hooks, request) : await tools(hooks, request, directory)
+  if (output) writeFileSync(outputPath, JSON.stringify(output))
   process.exit(0)
 } catch {
   // Plugin exceptions may contain credentials or client inputs.

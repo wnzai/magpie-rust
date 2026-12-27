@@ -1,4 +1,5 @@
 mod mcp;
+mod provider;
 mod source;
 mod worker;
 
@@ -41,6 +42,8 @@ pub(super) enum Command {
     Disable(Named),
     /// Forget the registration and trust decision. Keep the source files.
     Uninstall(Named),
+    /// Serve a trusted provider plugin on a loopback Chat endpoint.
+    Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
     Mcp {
         #[command(flatten)]
@@ -208,6 +211,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             mcp::serve(&plugin.name, timeout).await?;
             Ok(Value::Null)
         }
+        Command::Serve(options) => provider::serve(options).await,
         command => edit(&state_path()?, command),
     }
 }
