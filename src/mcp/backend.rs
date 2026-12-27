@@ -1,0 +1,240 @@
+use super::{
+    Result, VERSIONS,
+    config::{Server, Target},
+    http, notification, request, stdio,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use tokio::sync::{Mutex, mpsc};
+
+pub(super) struct Backend {
+    pub server: Server,
+    session: Mutex<Option<Arc<Session>>>,
+    lifetime: mpsc::Sender<()>,
+}
+
+enum Wire {
+    Stdio(stdio::Wire),
+    Http(Arc<http::Wire>),
+}
+
+struct Session {
+    wire: Wire,
+    next: AtomicU64,
+    version: String,
+    capabilities: Value,
+    tools: std::sync::Mutex<Option<HashSet<String>>>,
+    lifetime: mpsc::Sender<()>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Wire::Http(wire) = &self.wire {
+            let wire = wire.clone();
+            let version = self.version.clone();
+            let lifetime = self.lifetime.clone();
+            tokio::spawn(async move {
+                wire.close(&version).await;
+                drop(lifetime);
+            });
+        }
+    }
+}
+
+struct InFlight<'a> {
+    session: &'a Session,
+    id: u64,
+    finished: bool,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let msg = notification("notifications/cancelled", json!({"requestId":self.id}));
+        match &self.session.wire {
+            Wire::Stdio(wire) => wire.cancel(self.id, msg),
+            Wire::Http(wire) => {
+                let wire = wire.clone();
+                let version = self.session.version.clone();
+                let lifetime = self.session.lifetime.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        wire.notify(&version, msg),
+                    )
+                    .await;
+                    drop(lifetime);
+                });
+            }
+        }
+    }
+}
+
+impl Session {
+    fn closed(&self) -> bool {
+        match &self.wire {
+            Wire::Stdio(wire) => wire.closed(),
+            Wire::Http(wire) => wire.closed(),
+        }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let msg = request(json!(id), method, params);
+        let mut pending = InFlight {
+            session: self,
+            id,
+            finished: method == "initialize",
+        };
+        let mut reply = match &self.wire {
+            Wire::Stdio(wire) => wire.exchange(id, msg).await?,
+            Wire::Http(wire) => {
+                wire.exchange(
+                    (method != "initialize").then_some(self.version.as_str()),
+                    msg,
+                )
+                .await?
+            }
+        };
+        pending.finished = true;
+        if reply["jsonrpc"] != "2.0"
+            || reply["id"] != id
+            || reply.get("error").is_some()
+            || !reply["result"].is_object()
+        {
+            return Err("MCP backend returned an error or invalid result");
+        }
+        Ok(reply["result"].take())
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        let result = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion":VERSIONS[0],"capabilities":{},
+                    "clientInfo":{"name":"magpie-rust","version":env!("CARGO_PKG_VERSION")}
+                }),
+            )
+            .await?;
+        let version = result["protocolVersion"]
+            .as_str()
+            .filter(|v| VERSIONS.contains(v))
+            .ok_or("unsupported MCP backend version")?;
+        self.version = version.into();
+        self.capabilities = result["capabilities"].clone();
+        let msg = notification("notifications/initialized", json!({}));
+        match &self.wire {
+            Wire::Stdio(wire) => wire.send(msg),
+            Wire::Http(wire) => wire.notify(&self.version, msg).await,
+        }
+    }
+}
+
+impl Backend {
+    pub fn new(server: Server, lifetime: mpsc::Sender<()>) -> Self {
+        Self {
+            server,
+            session: Mutex::new(None),
+            lifetime,
+        }
+    }
+
+    async fn connect(&self) -> Result<Arc<Session>> {
+        let mut slot = self.session.lock().await;
+        if let Some(session) = slot.as_ref()
+            && !session.closed()
+        {
+            return Ok(session.clone());
+        }
+        let wire = match &self.server.target {
+            Target::Stdio { argv } => Wire::Stdio(stdio::Wire::spawn(argv, self.lifetime.clone())?),
+            Target::Http { url, bearer_env } => {
+                Wire::Http(Arc::new(http::Wire::new(url, bearer_env.as_deref())?))
+            }
+        };
+        let mut session = Session {
+            wire,
+            next: AtomicU64::new(1),
+            version: VERSIONS[0].into(),
+            capabilities: Value::Null,
+            tools: std::sync::Mutex::new(None),
+            lifetime: self.lifetime.clone(),
+        };
+        session.initialize().await?;
+        let session = Arc::new(session);
+        *slot = Some(session.clone());
+        Ok(session)
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let session = self.connect().await?;
+        let capability = method.split('/').next().unwrap_or_default();
+        if !session.capabilities[capability].is_object() {
+            return Err("MCP backend lacks capability");
+        }
+        if method == "tools/call" {
+            let name = params["name"].as_str().ok_or("missing MCP tool")?;
+            if session.tools.lock().unwrap().is_none() {
+                Self::discover(&session, "tools").await?;
+            }
+            if !session
+                .tools
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|tools| tools.contains(name))
+            {
+                return Err("unknown MCP tool");
+            }
+        }
+        session.request(method, params).await
+    }
+
+    pub async fn list(&self, kind: &str) -> Result<Vec<Value>> {
+        let session = self.connect().await?;
+        Self::discover(&session, kind).await
+    }
+
+    async fn discover(session: &Session, kind: &str) -> Result<Vec<Value>> {
+        if !session.capabilities[kind].is_object() {
+            return Ok(Vec::new());
+        }
+        let method = format!("{kind}/list");
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut params = json!({});
+        for _ in 0..128 {
+            let mut page = session.request(&method, params).await?;
+            let entries = page[kind].as_array_mut().ok_or("invalid MCP list")?;
+            items.append(entries);
+            if items.len() > 10000 {
+                return Err("MCP list too large");
+            }
+            match page.get("nextCursor") {
+                None | Some(Value::Null) => {
+                    if kind == "tools" {
+                        let tools = items
+                            .iter()
+                            .filter(|item| item["inputSchema"].is_object())
+                            .filter_map(|item| item["name"].as_str().map(str::to_owned))
+                            .collect();
+                        *session.tools.lock().unwrap() = Some(tools);
+                    }
+                    return Ok(items);
+                }
+                Some(Value::String(cursor)) if seen.insert(cursor.clone()) => {
+                    params = json!({"cursor":cursor})
+                }
+                _ => return Err("invalid MCP pagination"),
+            }
+        }
+        Err("too many MCP pages")
+    }
+}

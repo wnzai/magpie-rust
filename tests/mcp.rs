@@ -1,0 +1,501 @@
+use serde_json::{Value, json};
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Child,
+};
+
+fn cli(home: &TempDir, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    cmd.env_clear()
+        .arg("--home")
+        .arg(home.path())
+        .arg("mcp")
+        .args(args);
+    // Windows expands %SystemRoot% in registered DLL paths when opening sockets.
+    #[cfg(windows)]
+    cmd.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows requires SystemRoot for networking"),
+    );
+    cmd
+}
+
+#[cfg(windows)]
+#[test]
+fn isolated_commands_preserve_only_windows_socket_environment() {
+    let home = TempDir::new().unwrap();
+    let root = std::env::var_os("SystemRoot").unwrap();
+    for args in [&["doctor"][..], &["serve", "--client", "codex"]] {
+        let command = cli(&home, args);
+        let mut env = command.get_envs();
+        assert_eq!(
+            env.next(),
+            Some((std::ffi::OsStr::new("SystemRoot"), Some(root.as_os_str())))
+        );
+        assert!(env.next().is_none());
+    }
+}
+
+#[test]
+fn registration_is_isolated_and_serialized() {
+    let home = TempDir::new().unwrap();
+    let dir = home.path().join(".config/magpie-rust");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("magpie-rust.env"), "invalid model configuration").unwrap();
+    let mut children = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        children.push(
+            cli(
+                &home,
+                &[
+                    "add",
+                    name,
+                    "--",
+                    "fixture",
+                    "--home",
+                    "backend-home",
+                    "--arg",
+                    "synthetic-body",
+                ],
+            )
+            .spawn()
+            .unwrap(),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let path = dir.join("mcp.json");
+    let imported = TempDir::new().unwrap();
+    let foreign = imported.path().join(".config/magpie-rust");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::copy(&path, foreign.join("mcp.json")).unwrap();
+    assert!(
+        !cli(&imported, &["doctor"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(config["servers"].as_object().unwrap().len(), 4);
+    assert_eq!(
+        config["servers"]["a"]["target"]["argv"],
+        json!([
+            "fixture",
+            "--home",
+            "backend-home",
+            "--arg",
+            "synthetic-body"
+        ])
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    for args in [
+        &["list"][..],
+        &["doctor"],
+        &["disable", "b"],
+        &["enable", "b"],
+        &["remove", "b"],
+    ] {
+        let result = cli(&home, args).output().unwrap();
+        assert!(result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("synthetic-body"));
+    }
+    for url in [
+        "http://example.org/mcp",
+        "https://user:pw@example.org/mcp",
+        "https://example.org/?secret",
+    ] {
+        let result = cli(&home, &["add", "bad", "--url", url]).output().unwrap();
+        assert!(!result.status.success());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(url));
+    }
+    std::fs::write(&path, "invalid fixture").unwrap();
+    assert!(
+        !cli(&home, &["remove", "a"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid fixture");
+}
+
+fn serve(home: &TempDir) -> Child {
+    let mut cmd = tokio::process::Command::from(cli(home, &["serve", "--client", "codex"]));
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+async fn send(child: &mut Child, message: Value) {
+    let mut bytes = serde_json::to_vec(&message).unwrap();
+    bytes.push(b'\n');
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&bytes)
+        .await
+        .unwrap();
+}
+
+async fn read(child: &mut Child) -> Value {
+    let mut line = String::new();
+    let mut reader = BufReader::new(child.stdout.as_mut().unwrap());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        reader.read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+async fn request(child: &mut Child, id: Value, method: &str, params: Value) -> Value {
+    send(
+        child,
+        json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+    )
+    .await;
+    let reply = read(child).await;
+    assert_eq!(reply["id"], id);
+    reply
+}
+
+async fn initialize(child: &mut Child) {
+    let init=request(child,json!("init"),"initialize",json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    send(
+        child,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn empty_server_needs_no_model() {
+    let home = TempDir::new().unwrap();
+    let mut child = serve(&home);
+    assert_eq!(
+        request(&mut child, json!(1), "tools/list", json!({})).await["error"]["code"],
+        -32002
+    );
+    initialize(&mut child).await;
+    assert_eq!(
+        request(&mut child, json!(2), "tools/list", json!({})).await["result"],
+        json!({"tools":[]})
+    );
+    assert_eq!(
+        request(&mut child, json!(3), "ping", json!({})).await["result"],
+        json!({})
+    );
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn http_session_pagination_and_recovery() {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        extract::Request,
+        http::{StatusCode, header},
+        response::IntoResponse,
+        routing::any,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let home = TempDir::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let seen = sessions.clone();
+    let app=Router::new().route("/mcp",any(move |request:Request|{
+        let seen=seen.clone();
+        async move {
+            let (parts,body)=request.into_parts();
+            let current=seen.load(Ordering::SeqCst);
+            let headers=parts.headers;
+            if parts.method=="DELETE" {
+                assert_eq!(headers["mcp-session-id"],current.to_string());
+                seen.fetch_add(1,Ordering::SeqCst);
+                return StatusCode::OK.into_response();
+            }
+            let msg:Value=serde_json::from_slice(&to_bytes(body,65536).await.unwrap()).unwrap();
+            let id=&msg["id"];
+            if msg["method"]=="initialize" {
+                let n=seen.fetch_add(1,Ordering::SeqCst)+1;
+                let body=json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}});
+                return ([("mcp-session-id",n.to_string()),("content-type","application/json".into())],body.to_string()).into_response();
+            }
+            assert_eq!(headers["mcp-session-id"],current.to_string());
+            assert_eq!(headers["mcp-protocol-version"],"2025-06-18");
+            if msg["method"]=="notifications/initialized" {return StatusCode::ACCEPTED.into_response();}
+            if msg["method"]=="tools/call" {
+                if current==1{return StatusCode::NOT_FOUND.into_response();}
+                let reply=json!({"jsonrpc":"2.0","id":id,"result":{"content":[],"structuredContent":{"ok":true}}});
+                return axum::Json(reply).into_response();
+            }
+            let cursor=msg["params"]["cursor"].as_str();
+            let range=if cursor.is_none(){0..60}else{assert_eq!(cursor,Some("second"));60..101};
+            let tools:Vec<_>=range.map(|i|json!({"name":format!("item{i}"),"inputSchema":{"type":"object"}})).collect();
+            let mut result=json!({"tools":tools});
+            if cursor.is_none(){result["nextCursor"]=json!("second");}
+            let reply=json!({"jsonrpc":"2.0","id":id,"result":result});
+            let stream=format!(": keepalive\r\n\r\nevent: message\r\ndata: {reply}\r\n\r\n");
+            ([(header::CONTENT_TYPE,"text/event-stream")],Body::from(stream)).into_response()
+        }
+    }));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("http://{address}/mcp");
+    assert!(
+        cli(&home, &["add", "one", "--url", &url, "--client", "codex"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        cli(
+            &home,
+            &["add", "hidden", "--url", &url, "--client", "claude"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let mut child = serve(&home);
+    initialize(&mut child).await;
+    assert_eq!(sessions.load(Ordering::SeqCst), 0);
+    let first = request(&mut child, json!(1), "tools/list", json!({})).await;
+    assert_eq!(first["result"]["tools"].as_array().unwrap().len(), 100);
+    let cursor = &first["result"]["nextCursor"];
+    let second = request(&mut child, json!(2), "tools/list", json!({"cursor":cursor})).await;
+    assert_eq!(second["result"]["tools"][0]["name"], "one__item100");
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    let call = json!({"name":"one__item0","arguments":{}});
+    assert!(
+        request(&mut child, json!(3), "tools/call", call.clone())
+            .await
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        request(&mut child, json!(4), "tools/call", call.clone()).await["result"]["structuredContent"]
+            ["ok"],
+        true
+    );
+    assert!(
+        request(
+            &mut child,
+            json!(5),
+            "tools/call",
+            json!({"name":"hidden__item0"})
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    assert!(cli(&home, &["disable", "one"]).status().unwrap().success());
+    assert!(
+        request(&mut child, json!(6), "tools/call", call)
+            .await
+            .get("error")
+            .is_some()
+    );
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(sessions.load(Ordering::SeqCst), 3);
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_cancel_timeout_and_restart() {
+    use std::time::Duration;
+    async fn wait_for(path: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let home = TempDir::new().unwrap();
+    let marker = home.path().join("running");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_stdio.py");
+    assert!(
+        cli(
+            &home,
+            &[
+                "add",
+                "local",
+                "--timeout",
+                "1",
+                "--",
+                "python3",
+                fixture,
+                "--home",
+                marker.to_str().unwrap()
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert!(
+        cli(
+            &home,
+            &[
+                "policy", "local", "--client", "codex", "--allow", "hang", "--allow", "status",
+                "--allow", "exit"
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let mut command = cli(&home, &["serve", "--client", "codex"]);
+    command
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("MCP_TEST_SECRET", "synthetic");
+    let mut child = tokio::process::Command::from(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    initialize(&mut child).await;
+    let tools = request(&mut child, json!(1), "tools/list", json!({})).await;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 3);
+    assert!(
+        request(
+            &mut child,
+            json!(2),
+            "tools/call",
+            json!({"name":"local__hidden"})
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    let hang = json!({"name":"local__hang"});
+    send(
+        &mut child,
+        json!({"jsonrpc":"2.0","id":"cancel-me","method":"tools/call","params":hang}),
+    )
+    .await;
+    wait_for(&marker).await;
+    assert_eq!(
+        request(&mut child, json!(3), "ping", json!({})).await["result"],
+        json!({})
+    );
+    send(&mut child,json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-me"}})).await;
+    wait_for(&marker.with_extension("cancelled")).await;
+    let timeout = request(&mut child, json!(4), "tools/call", hang).await;
+    assert_eq!(timeout["error"]["message"], "MCP request timed out");
+    let status = json!({"name":"local__status"});
+    let reply = request(&mut child, json!(5), "tools/call", status.clone()).await;
+    let data = &reply["result"]["structuredContent"];
+    assert_eq!(data["cancelled"].as_array().unwrap().len(), 2);
+    assert_eq!(data["argv"], json!(["--home", marker]));
+    let pid = data["pid"].as_u64().unwrap();
+    assert!(
+        request(
+            &mut child,
+            json!(6),
+            "tools/call",
+            json!({"name":"local__exit"})
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+    let next = request(&mut child, json!(7), "tools/call", status).await;
+    assert_ne!(
+        next["result"]["structuredContent"]["pid"].as_u64().unwrap(),
+        pid
+    );
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+}
+
+#[tokio::test]
+async fn http_rejects_redirects_and_keeps_tokens_out_of_diagnostics() {
+    use axum::{Router, extract::Request, response::Redirect, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let home = TempDir::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let hits = seen.clone();
+    let app = Router::new()
+        .route(
+            "/mcp",
+            post(move |request: Request| {
+                let hits = hits.clone();
+                async move {
+                    assert_eq!(request.headers()["authorization"], "Bearer test-token");
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Redirect::temporary("/other")
+                }
+            }),
+        )
+        .route(
+            "/other",
+            post({
+                let seen = seen.clone();
+                move || async move {
+                    seen.fetch_add(100, Ordering::SeqCst);
+                }
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!("http://{address}/mcp");
+    assert!(
+        cli(
+            &home,
+            &["add", "one", "--url", &url, "--bearer-env", "MCP_TOKEN"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let mut command = cli(&home, &["serve", "--client", "codex"]);
+    command.env("MCP_TOKEN", "test-token");
+    let mut child = tokio::process::Command::from(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    initialize(&mut child).await;
+    assert_eq!(
+        request(&mut child, json!(1), "tools/list", json!({})).await["result"]["tools"],
+        json!([])
+    );
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    let diagnostics = String::from_utf8(output.stderr).unwrap();
+    assert!(!diagnostics.contains("test-token") && !diagnostics.contains(&url));
+    task.abort();
+}
