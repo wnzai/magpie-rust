@@ -24,7 +24,7 @@
 
 구독을 우선하고 예비 API 키를 지정하세요. 한도에 도달하면 모델을 전환하고 작업별 요청 수를 제한하며 휴대폰으로 새 요청을 멈출 수 있습니다.
 
-**CLI** `7.78 MiB` · **대기 메모리**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **대기 메모리**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>로컬 측정 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

@@ -24,7 +24,7 @@
 
 サブスクを優先し、API キーを予備に。レート制限時の切り替え、タスクごとの上限設定、スマホからの新規リクエストの一時停止に対応します。
 
-**CLI** `7.78 MiB` · **待機時**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **待機時**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>ローカル計測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

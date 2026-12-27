@@ -24,7 +24,7 @@
 
 Put your subscription first and a backup API key next. Magpie-Rust can switch on a rate limit, cap requests per task and pause new traffic from your phone.
 
-**CLI** `7.78 MiB` · **Idle**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **Idle**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>Local build · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

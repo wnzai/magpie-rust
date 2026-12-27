@@ -24,7 +24,7 @@
 
 訂閱優先，API Key 備援。Magpie-Rust 遇到限流會嘗試備用模型，可限制單一任務的請求次數，也能用手機暫停新請求。
 
-**CLI** `7.78 MiB` · **閒置記憶體**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **閒置記憶體**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>本機實測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

@@ -24,7 +24,7 @@
 
 Das Abo zuerst, den API-Schlüssel als Reserve. Bei einem Limit kann Magpie-Rust das Modell wechseln. Begrenze Anfragen pro Aufgabe oder pausiere neue Anfragen vom Handy aus.
 
-**CLI** `7.78 MiB` · **Leerlauf**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **Leerlauf**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>Lokal gemessen · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

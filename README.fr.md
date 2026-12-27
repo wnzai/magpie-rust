@@ -24,7 +24,7 @@
 
 Donnez la priorité à votre abonnement et gardez une clé API en secours. Limitez les requêtes par tâche et suspendez les nouvelles requêtes depuis votre téléphone.
 
-**CLI** `7.78 MiB` · **Au repos**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **Au repos**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>Mesure locale · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

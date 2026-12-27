@@ -24,7 +24,7 @@
 
 订阅优先，API Key 兜底。Magpie-Rust 能在限流时尝试备用模型，给单个任务设请求上限，还能让你用手机暂停新请求。
 
-**CLI** `7.78 MiB` · **空闲内存**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **空闲内存**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>本地实测 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

@@ -24,7 +24,7 @@
 
 Usa tu suscripción primero y una clave API de reserva. Limita las solicitudes por tarea y pausa las nuevas desde el móvil.
 
-**CLI** `7.78 MiB` · **En reposo**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+68 µs p50`
+**CLI** `7.78 MiB` · **En reposo**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
 <p><sub>Medición local · macOS arm64 · <a href="docs/benchmarks.json">v0.14.2 ↗</a></sub></p>
 

@@ -5,8 +5,9 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.14.2] - 2026-12-28
+## [0.14.2] - 2026-12-27
 
+- Preserve OpenCode JSONC while configuring a model. Include the signed APK in the final release checksums alongside the CLI and desktop downloads.
 - Check the client file, local server visibility and actual tool discovery separately. The JSON registration status stays compatible.
 - Keep project registration records across temporary-directory cleanup. Check OpenCode and OpenWork layouts before writing.
 - Restore an approved plugin route after moving the executable. Improve Bun discovery on macOS and client setup commands for paths with spaces.
