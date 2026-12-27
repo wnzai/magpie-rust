@@ -9,7 +9,9 @@ use std::{
 
 const INVALID: &str = "expected a local JS/TS file or a self-contained package with a valid entry";
 const READ: &str = "cannot read plugin source";
-const LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const MAX_ENTRIES: usize = 8192;
+pub(super) const MAX_DEPTH: usize = 32;
 
 fn entry(root: &Path, pkg: &Value) -> Result<PathBuf> {
     let exports = &pkg["exports"];
@@ -72,7 +74,7 @@ impl Snapshot {
         depth: usize,
     ) -> Result<()> {
         self.count += 1;
-        if depth > 32 || self.count > 8192 {
+        if depth > MAX_DEPTH || self.count > MAX_ENTRIES {
             return Err("plugin tree too large");
         }
         let path = root.join(relative);
@@ -131,6 +133,10 @@ impl Snapshot {
 }
 
 pub(super) fn inspect(path: &Path, copy: Option<&Path>) -> Result<Approval> {
+    snapshot(path, copy).map(|(approval, _)| approval)
+}
+
+pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Value)> {
     let meta = path.symlink_metadata().map_err(|_| READ)?;
     if meta.is_symlink() {
         return Err("select the real plugin path, not a symlink");
@@ -155,11 +161,12 @@ pub(super) fn inspect(path: &Path, copy: Option<&Path>) -> Result<Approval> {
         return Err(INVALID);
     }
     hash_field(&mut tree.hash, entry.to_str().ok_or(INVALID)?.as_bytes());
-    Ok(Approval {
+    let approval = Approval {
         path,
         entry,
         package: tree.package["name"].as_str().map(String::from),
         version: tree.package["version"].as_str().map(String::from),
         sha256: format!("{:x}", tree.hash.finalize()),
-    })
+    };
+    Ok((approval, tree.package))
 }

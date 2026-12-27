@@ -21,6 +21,22 @@ pub(super) struct Wire {
     _stop: oneshot::Sender<()>,
 }
 
+// Stdio children do not inherit HOME or XDG_CONFIG_HOME. Resolve the registry
+// for our own plugin host without exposing those directories to every backend.
+fn local_host(argv: &[String]) -> bool {
+    let [exe, plugin, host, mcp, ..] = argv else {
+        return false;
+    };
+    if plugin != "plugin" || host != "host" || mcp != "mcp" {
+        return false;
+    }
+    let program = std::path::Path::new(exe);
+    program.is_absolute()
+        && std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .is_ok_and(|this| program.canonicalize().is_ok_and(|child| child == this))
+}
+
 impl Wire {
     pub fn spawn(argv: &[String], lifetime: mpsc::Sender<()>) -> Result<Self> {
         let mut command = Command::new(&argv[0]);
@@ -47,6 +63,11 @@ impl Wire {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
+        }
+        if local_host(argv)
+            && let Some(path) = crate::paths::config_path()
+        {
+            command.env("MAGPIE_RUST_CONFIG", path);
         }
         let mut child = command.spawn().map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => "MCP executable not found",
