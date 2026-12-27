@@ -1,24 +1,24 @@
 {
   "local_build": {
-    "version": "0.14.0",
-    "source": "Local v0.14.0 candidate, fat LTO. Git src tree 927859d773625854eadc2af82d1273151c008cda, Cargo.lock blob b391b2973ebf1d33ac388d4dfcbe679fc69faf84. The checksum below applies only to this local binary.",
+    "version": "0.14.1",
+    "source": "Local v0.14.1 candidate, fat LTO. Git src tree 38564a5952dc3280a3ae5892d3a1943069f33b5f, Cargo.lock blob 20b72b76ed7d288f94656394ff09011d5c57cd42. The checksum below applies only to this local binary.",
     "environment": "macOS 26.5.1 (25F80), Apple M5, aarch64-apple-darwin, Rust 1.100.1",
-    "cli_binary_bytes": 8071712,
-    "cli_sha256": "03a6914c41f042256202a9ad40ef6bf41a03ed13d93fd7dd2ea51160d71d1c89",
+    "cli_binary_bytes": 8104784,
+    "cli_sha256": "5053b94f0d73a5b0e404caf88a09ced7419d1df4a53e902cd4e1e527afe9fc9c",
     "overhead": {
       "method": "examples/overhead.rs with temporary constants, loopback mock and persistent HTTP connections, in-memory ledger. Median of 3 runs per metric, including the separately reported added p50. Per scenario and path: 50 warm-ups, 500 serial requests, then 4 concurrent clients for 1 second. RSS sampled at idle and after load.",
       "json_p50_us": {
-        "direct": 50,
-        "gateway": 107,
-        "added": 65
+        "direct": 35,
+        "gateway": 102,
+        "added": 67
       },
       "sse_p50_us": {
-        "direct": 235,
-        "gateway": 354,
-        "added": 110
+        "direct": 215,
+        "gateway": 311,
+        "added": 89
       },
-      "idle_ram_mib": "5.6",
-      "loaded_ram_mib": "12.6"
+      "idle_ram_mib": "5.5",
+      "loaded_ram_mib": "12.7"
     }
   },
   "published_baselines": {

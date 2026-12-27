@@ -56,9 +56,24 @@ Pick one client. For OpenWork, start in a fresh directory and change `CLIENT` to
 ```sh
 CLIENT=claude
 "$MP" --home "$DEMO/state" plugin host enable --name calc
+```
+
+从 v0.14.1 起，使用下面的简写。旧版请改用折叠区里的命令。只运行其中一条。
+Use the shortcut with v0.14.1 or later. For v0.14.0, use the alternative below. Register the route only once.
+
+```sh
+"$MP" --home "$DEMO/state" mcp add math --plugin calc --client "$CLIENT"
+```
+
+<details>
+<summary>v0.14.0</summary>
+
+```sh
 "$MP" --home "$DEMO/state" mcp add math --client "$CLIENT" -- \
   "$MP" plugin host mcp --name calc
 ```
+
+</details>
 
 ### 4 · 发现与预览 / Discover and preview
 
@@ -79,6 +94,9 @@ Expect three tools and the intended project path. For `exited`, check Bun is on 
 "$MP" --home "$DEMO/state" plugin host list --json
 "$MP" --home "$DEMO/state" mcp list
 ```
+
+v0.14.1 的 `detail` 可区分未登记、已禁用、源码改变和找不到 Bun。自动化脚本可以使用 `mcp doctor --probe math --json --strict`，探测失败时输出完整结果并返回 1。工具数为零时还需检查客户端范围。
+In v0.14.1, `detail` distinguishes missing registrations, disabled plugins, changed files and unavailable Bun. Add `--strict` for a nonzero exit after a failed probe. Check client visibility separately if the tool count is zero.
 
 ### 5 · 连接与调用 / Connect and call
 
