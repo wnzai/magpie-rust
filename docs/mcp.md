@@ -21,7 +21,7 @@ magpie-rust --home ./demo mcp serve --client codex
 
 在客户端 MCP 配置中使用 `magpie-rust` 作为命令，参数为 `["--home","/absolute/path/demo","mcp","serve","--client","codex"]`。用 `mcp disable local`、`mcp enable local` 或 `mcp remove local` 管理登记项，保持相同的 `--home`。每次发现或调用时重新读取配置。已在执行的请求可以完成。
 
-- 重复 `--client` 可指定多个客户端。省略时允许全部六种客户端。每次 `policy` 替换该客户端在此服务器上的策略。省略 `--allow` 时允许全部已公布工具。省略 `--limit` 时调用次数不限。额度按服务器和当前 `serve` 进程计数，已放行的失败、取消和超时请求也计入。重启后重新计数。
+- 重复 `--client` 可指定多个客户端。使用外部 stdio 命令或 HTTP 地址时，省略该选项会允许全部六种客户端。本地插件必须明确指定客户端。每次 `policy` 替换该客户端在此服务器上的策略。省略 `--allow` 时允许全部已公布工具。省略 `--limit` 时调用次数不限。额度按服务器和当前 `serve` 进程计数，已放行的失败、取消和超时请求也计入。重启后重新计数。
 - 工具和提示词使用 `服务器名__原名`，例如 `local__search`。列表和直接调用都检查权限。工具限制仅适用于工具，提示词和资源按服务器可见性控制。资源 URI 由路由器封装，读取时使用列表返回的完整 URI。
 - `mcp.json` 位于 `paths::config_path()` 对应配置文件旁边。使用 `--home` 时为 `DIR/.config/magpie-rust/mcp.json`。通过 CLI 显式登记，`mcp.lock` 协调并发读写，`mcp.approved` 保存登记内容的 SHA-256 摘要。单独复制或手改 JSON 会导致校验失败。摘要用于防止意外导入，拥有该目录写权限的进程应受信任。
 - stdio 后端以当前用户权限直接执行 argv。只传递基础运行环境和 Magpie-Rust 配置路径。使用可信的绝对路径，避免在 argv 中放置凭据。HTTP 仅接受 HTTPS 和回环 IP 的 HTTP，禁止代理、重定向、URL 凭据、查询和片段。可用 `--bearer-env VARIABLE` 指定仅向该端点发送的 Bearer 令牌来源。
@@ -35,6 +35,20 @@ magpie-rust --home ./demo mcp serve --client codex
 magpie-rust --home ./demo mcp add math --plugin calc --client openwork
 magpie-rust --home ./demo mcp doctor --probe math --json
 magpie-rust --home ./demo mcp-client preview openwork --project ./my-project
+```
+
+确认 `clients.openwork` 的工具数量和预览路径。只有在项目路径正确时，才执行连接并在 OpenWork 中选择 **Reload engine**。如果使用 Claude Code，登记、预览、接入和撤销时都把 `openwork` 改为 `claude`。服务可见性不等于工具已获批准。
+
+```sh
+magpie-rust --home ./demo mcp-client connect openwork --project ./my-project
+magpie-rust --home ./demo mcp-client status openwork --project ./my-project
+```
+
+要撤销项目接入并移除这条路由，先关闭测试项目。以下命令保留插件本身。
+
+```sh
+magpie-rust --home ./demo mcp-client disconnect openwork --project ./my-project
+magpie-rust --home ./demo mcp remove math
 ```
 
 快捷入口沿用 stdio 格式，自动解析当前程序的绝对路径并保留已验证的安装链接。`--plugin` 与 `--url` 和 `--` 后的命令互斥。同名登记会失败，原策略和锁定记录保留。禁用插件或修改源码后，插件宿主会拒绝调用。
@@ -80,7 +94,7 @@ magpie-rust --home ./demo mcp serve --client codex
 
 Use `magpie-rust` as the client command with arguments `["--home","/absolute/path/demo","mcp","serve","--client","codex"]`. Use `mcp disable local`, `mcp enable local` or `mcp remove local` with the same home. Discovery and calls reload the registry. In-flight requests may finish.
 
-- Repeat `--client` to restrict a server. The default allows all six clients. Each `policy` replaces that client's policy for that server. Omitting `--allow` permits all advertised tools. Omitting `--limit` allows unlimited calls. The counter covers admitted attempts, including failures, cancellations and timeouts. It resets on process restart.
+- Repeat `--client` to restrict a server. External commands and HTTP endpoints allow all six clients by default. Local plugin shortcuts require an explicit client. Each `policy` replaces that client's policy for that server. Omitting `--allow` permits all advertised tools. Omitting `--limit` allows unlimited calls. The counter covers admitted attempts, including failures, cancellations and timeouts. It resets on process restart.
 - Tools and prompts use `server__name`, for example `local__search`. Tool policy applies to discovery and direct calls. Prompts and resources follow server visibility. Read resources using the exact URI returned by discovery.
 - The registry lives beside the main configuration at `DIR/.config/magpie-rust/mcp.json` with `--home DIR`. Register through the CLI. `mcp.lock` coordinates readers and writers. `mcp.approved` records the SHA-256 digest of the registered file. A copied JSON file alone or a manual edit fails validation. This prevents accidental import. Trust writers to the configuration directory.
 - Stdio launches argv directly with the user's privileges. Use trusted absolute paths and keep secrets out of argv. Children receive a small runtime environment and Magpie-Rust path settings. HTTP accepts HTTPS or loopback IP addresses over HTTP. Proxies, redirects, URL credentials, queries and fragments are disabled. `--bearer-env VARIABLE` supplies a token only to the configured endpoint.
@@ -94,6 +108,20 @@ First [review, trust and enable calc](plugin-host.md) under the same configurati
 magpie-rust --home ./demo mcp add math --plugin calc --client openwork
 magpie-rust --home ./demo mcp doctor --probe math --json
 magpie-rust --home ./demo mcp-client preview openwork --project ./my-project
+```
+
+Check the tool count for `clients.openwork` and the project path. Connect only after reviewing the preview, then select **Reload engine** in OpenWork. For Claude Code, use `claude` consistently when registering, previewing, connecting and disconnecting. The client still controls tool approval.
+
+```sh
+magpie-rust --home ./demo mcp-client connect openwork --project ./my-project
+magpie-rust --home ./demo mcp-client status openwork --project ./my-project
+```
+
+To undo this setup, close the project first. These commands remove the project binding and route while keeping the plugin itself.
+
+```sh
+magpie-rust --home ./demo mcp-client disconnect openwork --project ./my-project
+magpie-rust --home ./demo mcp remove math
 ```
 
 The shortcut saves the existing stdio format with the current executable's absolute path, preserving a verified installation symlink. Choose one of `--plugin`, `--url` or a command after `--`. A duplicate name fails and preserves existing policies and pins. The host rejects calls after disabling the plugin or changing its source.
