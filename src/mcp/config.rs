@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-const CLIENTS: &[&str] = &[
+pub(super) const CLIENTS: &[&str] = &[
     "openwork", "opencode", "claude", "codex", "gemini", "cursor",
 ];
 pub fn check_client(client: &str) -> Result<()> {
@@ -41,6 +41,8 @@ pub(super) enum Target {
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Server {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<super::pin::Snapshot>,
     pub enabled: bool,
     pub clients: Vec<String>,
     pub policies: BTreeMap<String, Policy>,
@@ -223,9 +225,9 @@ fn save(path: &Path, servers: Servers) -> Result<()> {
 }
 
 pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
-    if matches!(command, Command::List | Command::Doctor) {
+    if matches!(command, Command::List | Command::Doctor { .. }) {
         let servers = load(path)?;
-        if matches!(command, Command::Doctor) {
+        if matches!(command, Command::Doctor { .. }) {
             println!("MCP configuration OK, {} registered servers", servers.len());
         } else {
             for (name, s) in servers {
@@ -244,6 +246,63 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
         }
         return Ok(());
     }
+    update(path, |servers| {
+        match command {
+            Command::Pin {
+                name, revoke: true, ..
+            } => {
+                servers.get_mut(&name).ok_or("unknown MCP server")?.pin = Some(Default::default());
+            }
+            Command::Add {
+                name,
+                argv,
+                url,
+                client,
+                timeout,
+                bearer_env,
+            } => {
+                let target = match url {
+                    Some(url) => Target::Http { url, bearer_env },
+                    None => Target::Stdio { argv },
+                };
+                let server = Server {
+                    pin: None,
+                    enabled: true,
+                    clients: client,
+                    policies: BTreeMap::new(),
+                    timeout,
+                    target,
+                };
+                if servers.insert(name, server).is_some() {
+                    return Err("MCP server already exists");
+                }
+            }
+            Command::Remove { name } => {
+                servers.remove(&name).ok_or("unknown MCP server")?;
+            }
+            Command::Enable { ref name } | Command::Disable { ref name } => {
+                servers.get_mut(name).ok_or("unknown MCP server")?.enabled =
+                    matches!(command, Command::Enable { .. });
+            }
+            Command::Policy {
+                name,
+                client,
+                allow,
+                limit,
+            } => {
+                let server = servers.get_mut(&name).ok_or("unknown MCP server")?;
+                if !server.clients.is_empty() && !server.clients.contains(&client) {
+                    return Err("client outside MCP server scope");
+                }
+                server.policies.insert(client, Policy { allow, limit });
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn update(path: &Path, change: impl FnOnce(&mut Servers) -> Result<()>) -> Result<()> {
     let dir = path.parent().ok_or("missing MCP directory")?;
     fs::create_dir_all(dir).map_err(|_| "cannot create MCP directory")?;
     let lock_path = dir.join("mcp.lock");
@@ -260,50 +319,6 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
         .map_err(|_| "cannot open mcp.lock")?;
     fs2::FileExt::lock_exclusive(&lock).map_err(|_| "cannot lock mcp.lock")?;
     let mut servers = load_locked(path)?;
-    match command {
-        Command::Add {
-            name,
-            argv,
-            url,
-            client,
-            timeout,
-            bearer_env,
-        } => {
-            let target = match url {
-                Some(url) => Target::Http { url, bearer_env },
-                None => Target::Stdio { argv },
-            };
-            let server = Server {
-                enabled: true,
-                clients: client,
-                policies: BTreeMap::new(),
-                timeout,
-                target,
-            };
-            if servers.insert(name, server).is_some() {
-                return Err("MCP server already exists");
-            }
-        }
-        Command::Remove { name } => {
-            servers.remove(&name).ok_or("unknown MCP server")?;
-        }
-        Command::Enable { ref name } | Command::Disable { ref name } => {
-            servers.get_mut(name).ok_or("unknown MCP server")?.enabled =
-                matches!(command, Command::Enable { .. });
-        }
-        Command::Policy {
-            name,
-            client,
-            allow,
-            limit,
-        } => {
-            let server = servers.get_mut(&name).ok_or("unknown MCP server")?;
-            if !server.clients.is_empty() && !server.clients.contains(&client) {
-                return Err("client outside MCP server scope");
-            }
-            server.policies.insert(client, Policy { allow, limit });
-        }
-        _ => unreachable!(),
-    }
+    change(&mut servers)?;
     save(path, servers)
 }

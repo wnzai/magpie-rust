@@ -78,7 +78,21 @@ impl Wire {
             .body(body)
             .send()
             .await
-            .map_err(|_| "MCP HTTP connection failed")?;
+            .map_err(|err| {
+                if err.is_timeout() {
+                    "MCP request timed out"
+                } else if err.is_connect() {
+                    "MCP HTTP connection refused"
+                } else {
+                    "MCP HTTP connection failed"
+                }
+            })?;
+        if matches!(
+            res.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err("MCP HTTP authorization required");
+        }
         if res.status() == StatusCode::NOT_FOUND && self.session.lock().unwrap().is_some() {
             self.expired.store(true, Ordering::Release);
             return Err("MCP HTTP session expired");

@@ -27,6 +27,22 @@ magpie-rust --home ./demo mcp serve --client codex
 - stdio 后端以当前用户权限直接执行 argv。只传递基础运行环境和 Magpie-Rust 配置路径。使用可信的绝对路径，避免在 argv 中放置凭据。HTTP 仅接受 HTTPS 和回环 IP 的 HTTP，禁止代理、重定向、URL 凭据、查询和片段。可用 `--bearer-env VARIABLE` 指定仅向该端点发送的 Bearer 令牌来源。
 - `list` 和 `doctor` 仅检查本地登记。诊断只显示注册名称、状态、范围或错误类别，后端 stderr 丢弃。后端在第一次发现或调用时启动。默认超时 50 秒，可用 `--timeout` 设为 1 到 600 秒。
 
+### 主动探测与工具锁定
+
+```sh
+magpie-rust --home ./demo mcp doctor --probe --json
+magpie-rust --home ./demo mcp doctor --probe local --json
+magpie-rust --home ./demo mcp pin local
+magpie-rust --home ./demo mcp pin local --accept REVIEW_DIGEST
+magpie-rust --home ./demo mcp pin local --revoke
+```
+
+普通 `doctor` 仍仅检查本地登记。显式探测连接已登记且启用的后端，每个服务只初始化和发现工具，按协议关闭会话。不会调用工具。JSON 数组逐项报告服务名称、状态、失败类别、协商版本、总耗时 `list_ms`、工具总数和各可见客户端的可用数量。失败的服务独立报告，禁用的服务跳过。
+
+首次 `pin` 直接锁定完整工具目录。再次执行只显示差异与审阅摘要，最多展示 20 条，`+`、`-`、`~` 分别表示新增、删除和字段变化。确认时用 `--accept` 加上完整摘要。后端目录或登记内容变化会使旧摘要失效。撤销后所有工具被拒绝，直至重新审阅和批准。禁用保留锁定，删除服务同时删除锁定。
+
+锁定保存在受 `mcp.approved` 校验的 `mcp.json` 中。旧登记默认未锁定。每次列出或调用锁定服务的工具时重新获取所有分页，校验字段摘要。忽略 JSON 对象键序，覆盖描述、输入和输出 schema、注解、标题和扩展字段。变化或新增的工具无法调用。分页失败或重名时拒绝整次发现。注解由远端自报，锁定只验证公布的定义，无法保证实现安全或阻止后端在发现与调用之间改变行为。
+
 ## English
 
 `magpie-rust mcp serve --client NAME` exposes one MCP server over stdio. It starts with an empty registry and requires no gateway, model or account. Supported names are `openwork`, `opencode`, `claude`, `codex`, `gemini` and `cursor`. The launcher chooses the client identity.
@@ -48,6 +64,22 @@ Use `magpie-rust` as the client command with arguments `["--home","/absolute/pat
 - Stdio launches argv directly with the user's privileges. Use trusted absolute paths and keep secrets out of argv. Children receive a small runtime environment and Magpie-Rust path settings. HTTP accepts HTTPS or loopback IP addresses over HTTP. Proxies, redirects, URL credentials, queries and fragments are disabled. `--bearer-env VARIABLE` supplies a token only to the configured endpoint.
 - `list` and `doctor` inspect local registration. Diagnostics omit payloads and credentials. Backend stderr is discarded. The first discovery or call starts the backend. The default deadline is 50 seconds. Set `--timeout` to 1–600 seconds.
 
+### Active checks and tool pins
+
+```sh
+magpie-rust --home ./demo mcp doctor --probe --json
+magpie-rust --home ./demo mcp doctor --probe local --json
+magpie-rust --home ./demo mcp pin local
+magpie-rust --home ./demo mcp pin local --accept REVIEW_DIGEST
+magpie-rust --home ./demo mcp pin local --revoke
+```
+
+Plain `doctor` stays offline. A probe connects once per enabled registered server, initializes, discovers tools and closes the session. It sends no tool calls. The JSON array reports `name`, `state` (ok, auth or error), `why`, negotiated `protocol`, elapsed `list_ms` including cleanup, total advertised `tools` and visible counts by `clients`. A pinned server also reports `drift` on success. Failures are reported per server. Supplying a disabled or unknown name fails before connecting.
+
+The first `pin` records the entire catalog. Run it again to review up to 20 additions, removals and changed fields. Pass the full review digest to `--accept`. The CLI discovers again and checks the digest against the registration, prior pin and new catalog. A concurrent update invalidates the review. Revocation denies all tools until a new snapshot is approved. Disabling preserves the pin. Removing the server deletes it.
+
+Pins live in the approved registry. Existing entries remain unpinned. Every pinned list and call fetches all pages and checks field digests, ignoring JSON object key order. Titles, descriptions, schemas, annotations and extensions are covered. New and changed tools are blocked. Duplicate names and incomplete pagination fail discovery. Remote annotations are untrusted. A pin checks advertised definitions only. It cannot establish implementation safety or prevent changes between discovery and execution.
+
 ## Protocol and lifecycle
 
 The router negotiates MCP 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 independently on each side. It supports ping, parallel discovery, tools, prompts and resources, with 100 entries per client page. Each backend list is bounded to 128 pages and 10,000 entries. A failed backend is omitted from discovery and reported on stderr. Tool results retain structured content, images and tool errors.
@@ -61,6 +93,7 @@ The current boundary is one stdio client per process. A future HTTP frontend can
 ```sh
 cargo test --locked --test mcp
 cargo build --locked
+python3 tests/mcp_pin.py target/debug/magpie-rust
 python3 -m venv /tmp/magpie-mcp-sdk
 /tmp/magpie-mcp-sdk/bin/pip install 'mcp==1.30.0'
 /tmp/magpie-mcp-sdk/bin/python tests/mcp_sdk.py target/debug/magpie-rust

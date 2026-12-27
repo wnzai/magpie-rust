@@ -59,6 +59,9 @@ async def exercise(binary):
             cli("add", "local", "--", sys.executable, str(Path(__file__).resolve()), "--backend")
             cli("add", "remote", "--url", f"http://127.0.0.1:{port}/mcp")
             cli("policy", "local", "--client", "codex", "--allow", "echo", "--limit", "2")
+            await asyncio.to_thread(cli, "doctor", "--probe", "--json")
+            cli("pin", "local")
+            await asyncio.to_thread(cli, "pin", "remote")
             params = StdioServerParameters(
                 command=binary, args=[*args, "serve", "--client", "codex"], env=env
             )

@@ -1,6 +1,8 @@
 mod backend;
 mod config;
 mod http;
+mod pin;
+mod probe;
 mod router;
 mod stdio;
 
@@ -59,7 +61,23 @@ enum Command {
         name: String,
     },
     /// Validate local configuration without starting servers or making network requests.
-    Doctor,
+    Doctor {
+        /// Connect for discovery only. Omit NAME to check all enabled servers.
+        #[arg(long,num_args=0..=1,default_missing_value="")]
+        probe: Option<String>,
+        #[arg(long, requires = "probe")]
+        json: bool,
+    },
+    /// Pin tool definitions or review changes to an existing pin.
+    Pin {
+        name: String,
+        /// Approve exactly the reviewed snapshot digest.
+        #[arg(long, conflicts_with = "revoke")]
+        accept: Option<String>,
+        /// Revoke all approved tools until a new snapshot is accepted.
+        #[arg(long)]
+        revoke: bool,
+    },
     /// Serve one client over stdio.
     Serve {
         #[arg(long)]
@@ -72,14 +90,26 @@ pub(crate) fn run(args: McpArgs) -> std::result::Result<(), String> {
         .ok_or("missing configuration path")?
         .with_file_name("mcp.json");
     let result = match args.command {
+        Command::Doctor {
+            probe: Some(name),
+            json,
+        } => runtime()?.block_on(probe::doctor(&path, &name, json)),
+        Command::Pin {
+            name,
+            accept,
+            revoke: false,
+        } => runtime()?.block_on(pin::review(&path, &name, accept.as_deref())),
         Command::Serve { client } => {
             config::check_client(&client)?;
-            let runtime = tokio::runtime::Runtime::new().map_err(|_| "cannot start MCP runtime")?;
-            runtime.block_on(router::serve(path, client))
+            runtime()?.block_on(router::serve(path, client))
         }
         command => config::edit(&path, command),
     };
     result.map_err(String::from)
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Runtime::new().map_err(|_| "cannot start MCP runtime")
 }
 
 fn notification(method: &str, params: Value) -> Value {

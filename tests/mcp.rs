@@ -22,6 +22,21 @@ fn cli(home: &TempDir, args: &[&str]) -> Command {
     cmd
 }
 
+#[cfg(unix)]
+#[test]
+fn probe_and_pin_with_mutable_loopback_fixture() {
+    let home = TempDir::new().unwrap();
+    let status = Command::new("python3")
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_pin.py"))
+        .arg(env!("CARGO_BIN_EXE_magpie-rust"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[cfg(windows)]
 #[test]
 fn isolated_commands_preserve_only_windows_socket_environment() {
@@ -367,6 +382,16 @@ async fn stdio_cancel_timeout_and_restart() {
         .unwrap()
         .success()
     );
+    let probe = cli(&home, &["doctor", "--probe", "local", "--json"])
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("MCP_TEST_SECRET", "synthetic")
+        .output()
+        .unwrap();
+    assert!(probe.status.success() && probe.stderr.is_empty());
+    let row: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(row[0]["protocol"], "2024-11-05");
+    assert_eq!(row[0]["clients"]["codex"], 3);
+    assert_eq!(row[0]["tools"], 4);
     let mut command = cli(&home, &["serve", "--client", "codex"]);
     command
         .env("PATH", std::env::var_os("PATH").unwrap())
