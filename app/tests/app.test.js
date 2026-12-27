@@ -1087,6 +1087,61 @@ describe("extensions panel", () => {
     app.stop();
   });
 
+  it("expires local diagnostics on plugin changes without re-probing or losing HTTP results", async () => {
+    const bridge = createBridge(runningMock);
+    const local = bridge.state.extensions.probes["docs-local"];
+    Object.assign(local, { state: "error", why: "exited", detail: "plugin_disabled" });
+    const spy = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    const result = (name) => root.querySelector(`[data-server="${name}"] [data-testid="ext-probe-result"]`);
+    const toggle = () => {
+      root.querySelector('[data-plugin="notes"] [data-ext-toggle-kind="plugin"]').click();
+      root.querySelector('[data-ext-confirm="yes"]').click();
+    };
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]")).not.toBeNull());
+    root.querySelector("[data-ext-probe-all]").click();
+    await vi.waitFor(() => expect(result("docs-local")?.textContent).toContain(messages.en.extProbeDetailPluginDisabled));
+    toggle();
+    await vi.waitFor(() => expect(result("docs-local")).toBeNull());
+    expect(result("search-http").textContent).toContain("Connection OK");
+    Object.assign(local, { state: "ok", why: null, detail: null });
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(result("docs-local")?.textContent).toContain("Connection OK"));
+    toggle();
+    await vi.waitFor(() => expect(result("docs-local")).toBeNull());
+    expect(result("search-http").textContent).toContain("Connection OK");
+    const filter = root.querySelector("[data-ext-filter]");
+    filter.value = "docs";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(result("docs-local")).not.toBeNull());
+    bridge.state.extensions.plugin_host.plugins.find((p) => p.name === "notes").status = "enabled";
+    root.querySelector('[data-ext-action="refresh"]').click();
+    await vi.waitFor(() => expect(result("docs-local")).toBeNull());
+    expect(root.querySelector("[data-ext-filter]").value).toBe("docs");
+    expect(spy.mock.calls.filter(([, args]) => args?.request?.action?.startsWith("mcp_probe"))).toHaveLength(3);
+    app.stop();
+  });
+
+  it.each(["all", "server"])("ignores a late local %s probe after plugin enable", async (scope) => {
+    const bridge = createBridge(runningMock);
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]")).not.toBeNull());
+    let finish;
+    vi.spyOn(bridge, "invoke").mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    root.querySelector(scope === "all" ? "[data-ext-probe-all]" : '[data-ext-probe-server="docs-local"]').click();
+    root.querySelector('[data-plugin="notes"] [data-ext-toggle-kind="plugin"]').click();
+    root.querySelector('[data-ext-confirm="yes"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-plugin="notes"]').textContent).toContain("Enabled"));
+    finish({ supported: true, results: Object.values(bridge.state.extensions.probes) });
+    await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]").disabled).toBe(false));
+    expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).toBeNull();
+    if (scope === "all") expect(root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]')).not.toBeNull();
+    app.stop();
+  });
+
   it("keeps MCP list, filter draft, and probe results visible when a localized plugin toggle fails", async () => {
     const bridge = createBridge(runningMock);
     const { app, root } = await mount(runningMock, ["en"], bridge);
