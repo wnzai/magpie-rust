@@ -20,6 +20,15 @@ Inspect reads files without loading JS. Compare the entry, package, version and 
 
 Set the MCP client's stdio command to magpie-rust with arguments plugin host mcp --name calc. The server accepts newline-delimited JSON-RPC and supports initialize, ping, tools/list and tools/call. It ignores notifications. A client can call calc_eval with arguments {"expression":"0.1+0.2"}. The prefix is the registered name. Names are limited to 24 ASCII letters, digits, underscores or hyphens. Tool names are truncated to 64 characters and collisions fail.
 
+To route the plugin through the [MCP router](mcp.md), use the same configuration root as the trust commands. Substitute the absolute path to your installed binary.
+
+~~~sh
+magpie-rust mcp add math --client codex -- /absolute/path/to/magpie-rust plugin host mcp --name calc
+magpie-rust mcp serve --client codex
+~~~
+
+The router starts the backend on demand and exposes math__calc_eval, math__calc_convert and math__calc_date. The backend inherits the router's Magpie-Rust configuration path and PATH. If you used --home DIR, pass it to both router commands before mcp.
+
 Each list or call starts a new Bun process with a private copy of the reviewed files. The digest covers relative paths, contents and the selected entry. Version changes and dependency edits require another inspection, trust and enable. Restart the server after changing an approval. A disabled or removed registration blocks subsequent calls, including in existing sessions. An already running invocation can finish. The default worker timeout is 30 seconds, adjustable with --timeout 1 through 600. Each input line and worker result is limited to 4 MiB. The host discards worker logs and reports generic failures to avoid printing private inputs.
 
 ~~~sh
@@ -51,6 +60,6 @@ Reviewed @magpie-community/tools-calc 0.1.0 from the [npm release](https://regis
 | calc_convert | {"value":"1","from":"GiB","to":"MB"} | {"exact":"16777216/15625","decimal":"1073.741824","unit":"MB"} |
 | calc_date | {"date":"2024-01-31","add":"1mo"} | 2024-02-29 |
 
-For the local regression suite, run cargo test --locked --test plugin_host. Set MAGPIE_TEST_BUN to the absolute path of a trusted Bun binary to include process execution, timeout, failure recovery and stdout isolation. The tests do not install dependencies.
+For the local regression suite, run cargo test --locked --test plugin_host --test mcp. Set MAGPIE_TEST_BUN to the absolute path of a trusted Bun binary to include process execution, timeout, failure recovery, stdout isolation and same-binary routing. The tests do not install dependencies.
 
 The upstream reference is [host.js](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/internal/plugin/host.js) and [plugin tools](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/docs/subsystems/plugin-tools.md).
