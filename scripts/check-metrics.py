@@ -10,6 +10,7 @@ import json
 import pathlib
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -36,6 +37,35 @@ BANNER_FILES = [
     "assets/showcase-light.svg",
     "assets/showcase-dark.svg",
 ]
+
+
+def check_diagram(rel: str, svg: str, figures: list[str]) -> list[str]:
+    """Compare individual visible measurements, independently of accessible text."""
+    cli, idle, delay = figures
+    delay = delay.removesuffix(" p50")
+    root = ET.fromstring(svg)
+    metric = re.compile(r"(?<![\d.])[+−-]?\d+(?:\.\d+)?\s*(?:MiB|µs|microseconds)\b")
+
+    def measurements(tag: str) -> list[list[str]]:
+        rows = []
+        for node in root.iter(f"{{http://www.w3.org/2000/svg}}{tag}"):
+            found = metric.findall("".join(node.itertext()))
+            if found:
+                rows.append(found)
+        return rows
+
+    expected = {"text": [[cli, idle, delay]]}
+    if rel.startswith("assets/banner-"):
+        expected = {
+            "title": [[cli]],
+            "desc": [[cli, idle, delay.replace("µs", "microseconds")]],
+            "text": [[cli, delay], [cli], [idle], [delay]],
+        }
+    return [
+        f"{rel}: expected <{tag}> measurements {rows}, found {actual}"
+        for tag, rows in expected.items()
+        if (actual := measurements(tag)) != rows
+    ]
 
 
 def load_cargo_version() -> str:
@@ -342,9 +372,7 @@ def main() -> int:
                 errors.append(f"{rel}: local benchmark row must match {readme_figures}")
 
         if rel in local_art:
-            for figure in (*readme_figures[:2], readme_figures[2].removesuffix(" p50")):
-                if figure not in text:
-                    errors.append(f"{rel}: missing local measurement {figure}")
+            errors.extend(check_diagram(rel, text, readme_figures))
         for lineno, line in enumerate(lines, 1):
             if rel in local_art:
                 for figure in readme_figures[:2]:
