@@ -56,6 +56,10 @@ jobs:
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         timeout-minutes: 3
         run: python3 -IB tests/plugin_queue.py target/debug/magpie-rust "$MAGPIE_TEST_BUN"
+      - name: Exercise end-to-end local plugin MCP journey across all six clients
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        timeout-minutes: 3
+        run: python3 -IB tests/mcp_journey.py target/debug/magpie-rust "$MAGPIE_TEST_BUN"
       - run: cargo clippy --locked --all-targets
   windows:
     runs-on: windows-2022
