@@ -86,7 +86,7 @@ The router negotiates MCP 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 inde
 
 Stdio children and Streamable HTTP sessions are reused within one process. HTTP uses POST with JSON or SSE responses, negotiated version and session headers. A dead subprocess or HTTP 404 on an existing session triggers reconnection on the next request. Failed calls are never replayed. Cancellation and timeouts send a best-effort cancellation notification. On EOF or termination, the router closes child stdin, waits up to 500 ms before killing a lingering direct child, and attempts HTTP session DELETE.
 
-The current boundary is one stdio client per process. A future HTTP frontend can use the per-client routing state in `src/mcp/router.rs` and the backend sessions in `src/mcp/backend.rs`. Shared process pools, process-tree supervision, standalone HTTP GET streams, event replay, progress forwarding, subscriptions, resource templates and OAuth are outside this implementation.
+Each `mcp serve` process serves one stdio client. The optional [loopback MCP Hub](mcp-hub.md) supports authenticated HTTP sessions and explicit sharing of stateless stdio backends. [On-demand discovery](mcp-on-demand.md) supports a GET stream for tool list changes. Event replay, progress forwarding, resource subscriptions, resource templates and OAuth are outside this implementation.
 
 ## Verification
 

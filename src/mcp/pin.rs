@@ -95,14 +95,16 @@ fn diff(old: &Snapshot, new: &Snapshot) -> Vec<String> {
     changes
 }
 
-pub(super) fn filter(pin: &Snapshot, items: &mut Vec<Value>) -> Result<()> {
+pub(super) fn filter(pin: &Snapshot, items: &mut Vec<Value>, report: bool) -> Result<()> {
     let live = snapshot(items)?;
-    let changes = diff(pin, &live);
-    for change in changes.iter().take(20) {
-        crate::paths::write_stderr_line(format_args!("MCP definition changed {change}"));
-    }
-    if changes.len() > 20 {
-        crate::paths::write_stderr_line(format_args!("{} more changes", changes.len() - 20));
+    if report {
+        let changes = diff(pin, &live);
+        for change in changes.iter().take(20) {
+            crate::paths::write_stderr_line(format_args!("MCP definition changed {change}"));
+        }
+        if changes.len() > 20 {
+            crate::paths::write_stderr_line(format_args!("{} more changes", changes.len() - 20));
+        }
     }
     items.retain(|item| {
         let name = item["name"].as_str().unwrap();

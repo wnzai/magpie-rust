@@ -1,6 +1,8 @@
 mod backend;
 mod config;
+mod demand;
 mod http;
+mod hub;
 mod pin;
 mod probe;
 mod router;
@@ -37,6 +39,9 @@ enum Command {
         /// Read a bearer token from this environment variable at connection time.
         #[arg(long, requires = "url")]
         bearer_env: Option<String>,
+        /// Trust this stateless stdio server to share one process across hub clients.
+        #[arg(long, requires_all = ["argv", "client"])]
+        share_stateless: bool,
     },
     /// Replace one client's tool policy for this server.
     Policy {
@@ -46,7 +51,7 @@ enum Command {
         /// Permit only these original tool names (repeatable).
         #[arg(long)]
         allow: Vec<String>,
-        /// Maximum call attempts per serve process for this server and client.
+        /// Maximum call attempts per serve or hub process for this server and client.
         #[arg(long)]
         limit: Option<u64>,
     },
@@ -82,6 +87,24 @@ enum Command {
     Serve {
         #[arg(long)]
         client: String,
+        /// Start with find_tools only. Clients must refresh tools/list after a search.
+        #[arg(long)]
+        on_demand: bool,
+    },
+    /// Serve authenticated MCP sessions on 127.0.0.1 only.
+    Hub {
+        /// Start each session with find_tools only. Clients must refresh tools/list after a search.
+        #[arg(long)]
+        on_demand: bool,
+        /// Enable NAME using mcp-hub-NAME.token beside mcp.json (repeatable).
+        #[arg(long, required = true)]
+        client: Vec<String>,
+        /// Loopback port, or 0 for an ephemeral port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Reap inactive backends after this many seconds.
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        idle: u64,
     },
 }
 
@@ -99,10 +122,16 @@ pub(crate) fn run(args: McpArgs) -> std::result::Result<(), String> {
             accept,
             revoke: false,
         } => runtime()?.block_on(pin::review(&path, &name, accept.as_deref())),
-        Command::Serve { client } => {
+        Command::Serve { client, on_demand } => {
             config::check_client(&client)?;
-            runtime()?.block_on(router::serve(path, client))
+            runtime()?.block_on(router::serve(path, client, on_demand))
         }
+        Command::Hub {
+            client,
+            port,
+            idle,
+            on_demand,
+        } => runtime()?.block_on(hub::serve(path, client, port, idle, on_demand)),
         command => config::edit(&path, command),
     };
     result.map_err(String::from)

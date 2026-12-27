@@ -9,10 +9,12 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc};
 
 pub(super) struct Backend {
     pub server: Server,
+    hub: bool,
     session: Mutex<Option<Arc<Session>>>,
     lifetime: mpsc::Sender<()>,
 }
@@ -23,6 +25,7 @@ enum Wire {
 }
 
 struct Session {
+    last_used: std::sync::Mutex<Instant>,
     wire: Wire,
     next: AtomicU64,
     version: String,
@@ -53,6 +56,7 @@ struct InFlight<'a> {
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
+        *self.session.last_used.lock().unwrap() = Instant::now();
         if self.finished {
             return;
         }
@@ -141,8 +145,27 @@ impl Backend {
     pub fn new(server: Server, lifetime: mpsc::Sender<()>) -> Self {
         Self {
             server,
+            hub: false,
             session: Mutex::new(None),
             lifetime,
+        }
+    }
+
+    pub fn hub(server: Server, lifetime: mpsc::Sender<()>) -> Self {
+        Self {
+            hub: true,
+            ..Self::new(server, lifetime)
+        }
+    }
+
+    pub fn reap(&self, idle: Duration) {
+        // A connecting or in-flight request holds the lock or a strong session reference.
+        if let Ok(mut slot) = self.session.try_lock()
+            && let Some(session) = slot.as_ref()
+            && Arc::strong_count(session) == 1
+            && (session.closed() || session.last_used.lock().unwrap().elapsed() >= idle)
+        {
+            *slot = None;
         }
     }
 
@@ -154,12 +177,15 @@ impl Backend {
             return Ok(session.clone());
         }
         let wire = match &self.server.target {
-            Target::Stdio { argv } => Wire::Stdio(stdio::Wire::spawn(argv, self.lifetime.clone())?),
+            Target::Stdio { argv } => {
+                Wire::Stdio(stdio::Wire::spawn(argv, self.lifetime.clone(), self.hub)?)
+            }
             Target::Http { url, bearer_env } => {
                 Wire::Http(Arc::new(http::Wire::new(url, bearer_env.as_deref())?))
             }
         };
         let mut session = Session {
+            last_used: std::sync::Mutex::new(Instant::now()),
             wire,
             next: AtomicU64::new(1),
             version: VERSIONS[0].into(),
@@ -177,6 +203,7 @@ impl Backend {
         &self,
         method: &str,
         params: Value,
+        exposed: Option<&Value>,
         recheck: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         let session = self.connect().await?;
@@ -186,11 +213,23 @@ impl Backend {
         }
         if method == "tools/call" {
             let name = params["name"].as_str().ok_or("missing MCP tool")?;
-            if let Some(pin) = &self.server.pin {
+            if self.server.pin.is_some() || exposed.is_some() {
                 let mut items = Self::discover(&session, "tools").await?;
-                pin::filter(pin, &mut items)?;
-                if !items.iter().any(|item| item["name"] == name) {
-                    return Err("MCP tool not in approved snapshot");
+                if let Some(pin) = &self.server.pin {
+                    pin::filter(pin, &mut items, !self.hub)?;
+                }
+                let mut matches = items.iter().filter(|item| item["name"] == name);
+                let Some(item) = matches.next() else {
+                    return Err(if self.server.pin.is_some() {
+                        "MCP tool not in approved snapshot"
+                    } else {
+                        "MCP tool no longer listed, search again"
+                    });
+                };
+                if let Some(expected) = exposed
+                    && (item != expected || matches.next().is_some())
+                {
+                    return Err("MCP tool definition changed, search again");
                 }
             } else {
                 if session.tools.lock().unwrap().is_none() {
@@ -217,7 +256,7 @@ impl Backend {
         if kind == "tools"
             && let Some(pin) = &self.server.pin
         {
-            pin::filter(pin, &mut items)?;
+            pin::filter(pin, &mut items, !self.hub)?;
         }
         Ok(items)
     }

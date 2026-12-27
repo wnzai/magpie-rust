@@ -41,6 +41,11 @@ pub(super) enum Target {
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Server {
+    // A disable/enable or remove/add cycle can complete between two registry reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_stateless: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<super::pin::Snapshot>,
     pub enabled: bool,
@@ -61,6 +66,16 @@ impl Server {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.share_stateless
+            && (self.clients.is_empty()
+                || !matches!(&self.target, Target::Stdio { argv }
+                    if argv.first().is_some_and(|exe| Path::new(exe).is_absolute())
+                    && !argv.iter().any(|arg| arg == "plugin")))
+        {
+            return Err(
+                "shared MCP requires explicit clients and an absolute stateless stdio command",
+            );
+        }
         for client in &self.clients {
             check_client(client)?;
         }
@@ -260,12 +275,15 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                 client,
                 timeout,
                 bearer_env,
+                share_stateless,
             } => {
                 let target = match url {
                     Some(url) => Target::Http { url, bearer_env },
                     None => Target::Stdio { argv },
                 };
                 let server = Server {
+                    generation: None,
+                    share_stateless,
                     pin: None,
                     enabled: true,
                     clients: client,
@@ -319,6 +337,13 @@ pub(super) fn update(path: &Path, change: impl FnOnce(&mut Servers) -> Result<()
         .map_err(|_| "cannot open mcp.lock")?;
     fs2::FileExt::lock_exclusive(&lock).map_err(|_| "cannot lock mcp.lock")?;
     let mut servers = load_locked(path)?;
+    let previous = servers.clone();
     change(&mut servers)?;
+    for (name, server) in &mut servers {
+        if previous.get(name) != Some(server) {
+            server.generation =
+                Some(getrandom::u64().map_err(|_| "cannot identify MCP registration")?);
+        }
+    }
     save(path, servers)
 }
