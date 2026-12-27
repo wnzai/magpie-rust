@@ -166,7 +166,7 @@ MAGPIE_RUST_LISTEN={listen}
             dir.join("codex.config.toml"),
             format!(
                 "# Codex profile. Install with:
-#   cp codex.config.toml \"${{CODEX_HOME:-$HOME/.codex}}/magpie-rust.config.toml\"
+#   mkdir -p \"${{CODEX_HOME:-$HOME/.codex}}\" && cp -i codex.config.toml \"${{CODEX_HOME:-$HOME/.codex}}/magpie-rust.config.toml\"
 # then run `codex --profile magpie-rust`. The key comes from $OPENAI_API_KEY.
 model = \"{model}\"
 model_provider = \"magpie-rust\"
@@ -219,6 +219,15 @@ wire_api = \"responses\"
         crate::clients::write(file, text.as_bytes(), !args.force)
             .map_err(|err| format!("cannot write {}: {err}", file.display()))?;
     }
+    // The setup examples are pasted into POSIX shells, including from a
+    // bundled CLI whose app directory usually contains spaces.
+    let quoted = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let config = quoted(&path);
+    let executable = std::env::current_exe()
+        .map(|p| quoted(&p))
+        .unwrap_or_else(|_| "magpie-rust".into());
+    let codex = quoted(&dir.join("codex.config.toml"));
+    let opencode = quoted(&dir.join("opencode.json"));
     let dir = dir.display();
     let mut out = io::stdout().lock();
     let _ = write!(
@@ -228,12 +237,12 @@ wire_api = \"responses\"
       {dir}/opencode.json
 
 Next:
-  1. magpie-rust serve             # reads {path}
+  1. MAGPIE_RUST_CONFIG={config} {executable} serve
   2. Point a client at {base}:
      Claude Code:  ANTHROPIC_BASE_URL={base} claude
-     Codex:        cp {dir}/codex.config.toml \"${{CODEX_HOME:-$HOME/.codex}}/magpie-rust.config.toml\"
+     Codex:        mkdir -p \"${{CODEX_HOME:-$HOME/.codex}}\" && cp -i {codex} \"${{CODEX_HOME:-$HOME/.codex}}/magpie-rust.config.toml\"
                    codex --profile magpie-rust
-     OpenCode:     OPENCODE_CONFIG={dir}/opencode.json opencode
+     OpenCode:     OPENCODE_CONFIG={opencode} opencode
   3. curl {base}/healthz
 ",
         path = path.display()

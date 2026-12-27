@@ -2,7 +2,10 @@
 
 export function snippets({ listen, model, configDir }) {
   const base = `http://${listen}`;
-  const dir = configDir || "~/.config/magpie-rust";
+  // Keep the default tilde expandable, quote literal paths copied from the app.
+  const dir = !configDir || configDir === "~/.config/magpie-rust"
+    ? "~/.config/magpie-rust"
+    : "'" + configDir.replaceAll("'", "'\\''") + "'";
   return [
     {
       id: "claude",
@@ -14,7 +17,7 @@ export function snippets({ listen, model, configDir }) {
       id: "codex",
       title: "Codex",
       note: "OpenAI Responses · Bearer",
-      code: `cp ${dir}/codex.config.toml "\${CODEX_HOME:-$HOME/.codex}/magpie-rust.config.toml"\nexport OPENAI_API_KEY=sk-...\ncodex --profile magpie-rust   # model: ${model}`,
+      code: `mkdir -p "\${CODEX_HOME:-$HOME/.codex}" && cp -i ${dir}/codex.config.toml "\${CODEX_HOME:-$HOME/.codex}/magpie-rust.config.toml"\nexport OPENAI_API_KEY=sk-...\ncodex --profile magpie-rust   # model: ${model}`,
     },
     {
       id: "opencode",
