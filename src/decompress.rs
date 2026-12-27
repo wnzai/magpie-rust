@@ -37,6 +37,7 @@ enum Encoding {
 
 pub struct Decoding {
     layers: Vec<Encoding>,
+    sse: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -149,6 +150,7 @@ pub fn prepare(
     }
     Ok(Decoding {
         layers,
+        sse,
         _permit: permit,
     })
 }
@@ -210,6 +212,132 @@ async fn decoder(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Empty,
+    Comment,
+    Field,
+}
+
+struct SseProgressTracker {
+    enabled: bool,
+    at_stream_start: bool,
+    pending_cr: bool,
+    line: LineKind,
+    has_event_field: bool,
+    incomplete_since: Option<tokio::time::Instant>,
+}
+
+impl SseProgressTracker {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            at_stream_start: true,
+            pending_cr: false,
+            line: LineKind::Empty,
+            has_event_field: false,
+            incomplete_since: None,
+        }
+    }
+
+    fn finish_line(&mut self) {
+        match self.line {
+            LineKind::Empty => {
+                self.has_event_field = false;
+                self.incomplete_since = None;
+            }
+            LineKind::Comment => {
+                // Single-line SSE keepalive comments (`: ping\n`, `: OPENROUTER PROCESSING\r\n`)
+                // count as valid progress ONLY when no event field is currently open.
+                if !self.has_event_field {
+                    self.incomplete_since = None;
+                }
+            }
+            LineKind::Field => {}
+        }
+        self.line = LineKind::Empty;
+    }
+
+    fn observe(&mut self, bytes: &[u8], now: tokio::time::Instant) {
+        if !self.enabled || bytes.is_empty() {
+            return;
+        }
+        let bytes = if self.at_stream_start {
+            self.at_stream_start = false;
+            bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        // O(1) fast path: normal SSE chunks end on a complete blank-line boundary.
+        if !self.pending_cr
+            && ((bytes.len() >= 2 && (bytes.ends_with(b"\n\n") || bytes.ends_with(b"\r\r")))
+                || (bytes.len() >= 4 && bytes.ends_with(b"\r\n\r\n")))
+        {
+            self.pending_cr = false;
+            self.line = LineKind::Empty;
+            self.has_event_field = false;
+            self.incomplete_since = None;
+            return;
+        }
+        let mut i = 0;
+        if self.pending_cr {
+            self.pending_cr = false;
+            if bytes[0] == b'\n' {
+                i = 1;
+            }
+        }
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n' => {
+                    self.finish_line();
+                    i += 1;
+                }
+                b'\r' => {
+                    self.finish_line();
+                    if i + 1 < bytes.len() {
+                        if bytes[i + 1] == b'\n' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    } else {
+                        self.pending_cr = true;
+                        i += 1;
+                    }
+                }
+                b => {
+                    if self.line == LineKind::Empty {
+                        if b == b':' {
+                            self.line = LineKind::Comment;
+                            self.incomplete_since.get_or_insert(now);
+                        } else {
+                            self.line = LineKind::Field;
+                            self.has_event_field = true;
+                            self.incomplete_since.get_or_insert(now);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn deadline(
+        &self,
+        last_activity: tokio::time::Instant,
+        idle_timeout: Duration,
+    ) -> tokio::time::Instant {
+        let idle_deadline = last_activity + idle_timeout;
+        match self.incomplete_since {
+            Some(started) => idle_deadline.min(started + idle_timeout),
+            None => idle_deadline,
+        }
+    }
+}
+
 fn timed_wire_stream(
     response: reqwest::Response,
     idle_timeout: Duration,
@@ -217,19 +345,32 @@ fn timed_wire_stream(
 ) -> impl Stream<Item = io::Result<Bytes>> + Send {
     async_stream::try_stream! {
         let mut wire = response.bytes_stream().map_err(io::Error::other);
+        let mut last_activity = tokio::time::Instant::now();
+        let sleep = tokio::time::sleep(idle_timeout);
+        tokio::pin!(sleep);
         loop {
-            match tokio::time::timeout(idle_timeout, wire.next()).await {
-                Ok(Some(Ok(chunk))) => {
-                    wire_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    yield chunk;
+            let next: Option<io::Result<Bytes>> = tokio::select! {
+                biased;
+                item = wire.next() => item,
+                () = &mut sleep => {
+                    let deadline = last_activity + idle_timeout;
+                    if tokio::time::Instant::now() < deadline {
+                        sleep.as_mut().reset(deadline);
+                        continue;
+                    }
+                    Some(Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT)))
                 }
-                Ok(Some(Err(err))) => {
-                    Err::<(), io::Error>(err)?;
+            };
+            match next {
+                Some(chunk) => {
+                    let chunk = chunk?;
+                    if !chunk.is_empty() {
+                        last_activity = tokio::time::Instant::now();
+                        wire_counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        yield chunk;
+                    }
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    Err::<(), io::Error>(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT))?;
-                }
+                None => break,
             }
         }
     }
@@ -247,6 +388,7 @@ impl Decoding {
         max_decoded_bytes: Option<usize>,
     ) -> impl Stream<Item = io::Result<Bytes>> + Send {
         async_stream::try_stream! {
+            let mut progress = SseProgressTracker::new(self.sse);
             if self.layers.is_empty() {
                 let mut wire = response.bytes_stream().map_err(io::Error::other);
                 let mut last_activity = tokio::time::Instant::now();
@@ -257,7 +399,7 @@ impl Decoding {
                         biased;
                         item = wire.next() => item,
                         () = &mut sleep => {
-                            let deadline = last_activity + idle_timeout;
+                            let deadline = progress.deadline(last_activity, idle_timeout);
                             if tokio::time::Instant::now() < deadline {
                                 sleep.as_mut().reset(deadline);
                                 continue;
@@ -268,8 +410,12 @@ impl Decoding {
                     match next {
                         Some(chunk) => {
                             let chunk = chunk?;
-                            last_activity = tokio::time::Instant::now();
-                            yield chunk;
+                            if !chunk.is_empty() {
+                                let now = tokio::time::Instant::now();
+                                last_activity = now;
+                                progress.observe(&chunk, now);
+                                yield chunk;
+                            }
                         }
                         None => break,
                     }
@@ -292,7 +438,7 @@ impl Decoding {
                         biased;
                         item = decoded.next() => item,
                         () = &mut sleep => {
-                            let deadline = last_activity + idle_timeout;
+                            let deadline = progress.deadline(last_activity, idle_timeout);
                             if tokio::time::Instant::now() < deadline {
                                 sleep.as_mut().reset(deadline);
                                 continue;
@@ -302,7 +448,12 @@ impl Decoding {
                     };
                     let Some(chunk) = next else { break };
                     let next = chunk?;
-                    last_activity = tokio::time::Instant::now();
+                    if next.is_empty() {
+                        continue;
+                    }
+                    let now = tokio::time::Instant::now();
+                    last_activity = now;
+                    progress.observe(&next, now);
                     total_decoded = total_decoded.saturating_add(next.len() as u64);
                     if max_decoded_bytes.is_some_and(|limit| total_decoded > limit as u64) {
                         Err::<(), io::Error>(io::Error::other(DecompressedLimitExceeded))?;
@@ -469,5 +620,69 @@ mod tests {
         buffer.extend(&vec![0; CHUNK * 2], CHUNK * 2).unwrap();
         assert_eq!(buffer.finish(), Err(EXHAUSTED));
         assert_eq!(budget.available_permits(), 8);
+    }
+
+    #[test]
+    fn sse_progress_tracker_allows_single_line_comments_but_catches_trickles() {
+        let t0 = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(2);
+
+        // (a) Single-line keepalive comments (`: ping\n`, `: OPENROUTER PROCESSING\r\n`, `: ok\r`)
+        // clear `incomplete_since` when no event field is open, even when split across 1-byte chunks.
+        let mut tracker = SseProgressTracker::new(true);
+        for (idx, line) in [
+            &b": ping\n"[..],
+            &b": OPENROUTER PROCESSING\r\n"[..],
+            &b": bare-cr\r"[..],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = t0 + Duration::from_millis(600 * (idx as u64 + 1));
+            for &byte in line {
+                tracker.observe(&[byte], step);
+            }
+            assert_eq!(
+                tracker.incomplete_since, None,
+                "complete comment line must clear incomplete_since"
+            );
+            assert_eq!(tracker.deadline(step, timeout), step + timeout);
+        }
+
+        // (b) Unterminated 1-byte trickled comment (`: a...b...c` with no newline) stays latched at t0.
+        let mut trickled_comment = SseProgressTracker::new(true);
+        for (i, &byte) in b": trickle-without-newline".iter().enumerate() {
+            trickled_comment.observe(&[byte], t0 + Duration::from_millis(250 * i as u64));
+        }
+        assert_eq!(trickled_comment.incomplete_since, Some(t0));
+        assert_eq!(
+            trickled_comment.deadline(t0 + Duration::from_secs(3), timeout),
+            t0 + timeout
+        );
+
+        // (c) Comment line arriving after an event field started (`data: partial\n: ping\n` without
+        // blank-line boundary) must NOT clear `incomplete_since`, even across split CRLF.
+        let mut open_field = SseProgressTracker::new(true);
+        open_field.observe(b"data: partial\r", t0);
+        open_field.observe(b"\n", t0 + Duration::from_millis(100));
+        assert_eq!(open_field.incomplete_since, Some(t0));
+        open_field.observe(b": ping\n", t0 + Duration::from_millis(500));
+        open_field.observe(
+            b": OPENROUTER PROCESSING\r\n",
+            t0 + Duration::from_millis(1000),
+        );
+        assert_eq!(
+            open_field.incomplete_since,
+            Some(t0),
+            "comment after open field must not clear incomplete_since"
+        );
+        assert_eq!(
+            open_field.deadline(t0 + Duration::from_secs(3), timeout),
+            t0 + timeout
+        );
+
+        // A blank line finally completes the open event and clears `incomplete_since`.
+        open_field.observe(b"\n", t0 + Duration::from_millis(1200));
+        assert_eq!(open_field.incomplete_since, None);
     }
 }

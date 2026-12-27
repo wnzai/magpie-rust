@@ -148,7 +148,11 @@ pub async fn classify_for_failover(
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("text/event-stream"))
+            .is_some_and(|v| {
+                v.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+            })
     {
         return (response, reason);
     }
@@ -171,9 +175,10 @@ pub async fn classify_for_failover(
     let mut buf = Vec::new();
     let mut complete = false;
     let mut error = None;
-    let probe_timeout = idle_timeout.min(std::time::Duration::from_secs(5));
+    let probe_deadline =
+        tokio::time::Instant::now() + idle_timeout.min(std::time::Duration::from_secs(5));
     while buf.len() <= 65536 {
-        match tokio::time::timeout(probe_timeout, stream.next()).await {
+        match tokio::time::timeout_at(probe_deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
             Ok(None) => {
                 complete = true;
