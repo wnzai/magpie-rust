@@ -24,9 +24,9 @@ fn run_cli(home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_STATE_HOME", home.join(".local").join("state"))
         .env("XDG_CACHE_HOME", home.join(".cache"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_DATA_HOME", home.join(".local").join("share"))
         .env("MAGPIE_RUST_NO_UPDATE_CHECK", "1")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
@@ -78,11 +78,11 @@ struct SeededClients {
 
 impl SeededClients {
     fn create(home: &Path) -> Self {
-        let claude = home.join(".claude/settings.json");
-        let codex = home.join(".codex/config.toml");
-        let opencode = home.join(".config/opencode/opencode.json");
-        let gemini = home.join(".gemini/settings.json");
-        let gemini_env = home.join(".gemini/.env");
+        let claude = home.join(".claude").join("settings.json");
+        let codex = home.join(".codex").join("config.toml");
+        let opencode = home.join(".config").join("opencode").join("opencode.json");
+        let gemini = home.join(".gemini").join("settings.json");
+        let gemini_env = home.join(".gemini").join(".env");
         for p in [&claude, &codex, &opencode, &gemini, &gemini_env] {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
         }
@@ -169,7 +169,7 @@ fn bind_all_clients_readonly_magpie_json_leaves_clients_untouched() {
         ],
     );
     let seeded = SeededClients::create(home);
-    let magpie_json = home.join(".config/magpie-rust/magpie.json");
+    let magpie_json = home.join(".config").join("magpie-rust").join("magpie.json");
     let magpie_orig = fs::read(&magpie_json).unwrap();
 
     // Mark magpie.json read-only (works on both Unix and Windows).
@@ -243,7 +243,7 @@ fn bind_all_clients_readonly_config_dir_with_writable_locks_leaves_clients_untou
         ],
     );
     let seeded = SeededClients::create(home);
-    let cfg_dir = home.join(".config/magpie-rust");
+    let cfg_dir = home.join(".config").join("magpie-rust");
     let locks_dir = cfg_dir.join("locks");
     fs::create_dir_all(&locks_dir).unwrap();
     let magpie_json = cfg_dir.join("magpie.json");
@@ -322,7 +322,7 @@ fn profile_use_readonly_config_dir_and_partial_client_failure_are_atomic() {
     run_ok(home, &["codex", "p1/m2"]);
     run_ok(home, &["save", "prof-m2"]);
 
-    let cfg_dir = home.join(".config/magpie-rust");
+    let cfg_dir = home.join(".config").join("magpie-rust");
     let magpie_json = cfg_dir.join("magpie.json");
     let claude_before = fs::read(&seeded.claude).unwrap();
     let codex_before = fs::read(&seeded.codex).unwrap();
