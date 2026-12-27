@@ -21,7 +21,8 @@ import json
 import os
 from pathlib import Path
 import re
-import select
+import queue
+import threading
 import signal
 import subprocess
 import sys
@@ -269,15 +270,26 @@ class StdioMcpSession:
     def __init__(self, argv, cwd, env, timeout):
         self.argv = argv
         self.timeout = timeout
-        self._buf = bytearray()
+        self.lines = queue.Queue()
+        self.errors = tempfile.TemporaryFile()
         kwargs = dict(
             cwd=str(cwd), env=env, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+            stdout=subprocess.PIPE, stderr=self.errors,
         )
         if os.name == "posix":
             kwargs["start_new_session"] = True
         self.proc = subprocess.Popen(argv, **kwargs)
-        self._stdout_fd = self.proc.stdout.fileno()
+        # Windows select() only handles sockets. Read complete lines on a
+        # separate thread and spool stderr so a noisy child cannot block.
+        def read_lines():
+            try:
+                for line in self.proc.stdout:
+                    self.lines.put(line)
+            finally:
+                self.lines.put(None)
+
+        self.reader = threading.Thread(target=read_lines, daemon=True)
+        self.reader.start()
 
     def send(self, payload):
         raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
@@ -285,38 +297,30 @@ class StdioMcpSession:
             self.proc.stdin.write(raw)
             self.proc.stdin.flush()
         except BrokenPipeError as exc:
-            raise Failure(f"stdio pipe closed early for {self.argv}: {self._stderr_snippet()}") from exc
+            raise Failure(f"stdio pipe closed early for {self.argv}") from exc
 
     def recv(self, expected_id):
         deadline = time.monotonic() + self.timeout
         while True:
-            nl = self._buf.find(b"\n")
-            if nl >= 0:
-                line = bytes(self._buf[:nl]).decode("utf-8", errors="replace").strip()
-                del self._buf[:nl + 1]
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise Failure(f"non-JSON line from MCP stdio: {line!r}") from exc
-                if "id" not in msg:
-                    continue
-                require(msg.get("id") == expected_id, f"unexpected JSON-RPC id: expected {expected_id!r}, got {msg!r}")
-                return msg
             remaining = deadline - time.monotonic()
-            require(
-                remaining > 0,
-                f"timed out after {self.timeout}s waiting for JSON-RPC id={expected_id!r}; stderr={self._stderr_snippet()!r}",
-            )
-            if not select.select([self._stdout_fd], [], [], remaining)[0]:
+            if remaining <= 0:
+                raise Failure(f"timed out waiting for JSON-RPC id={expected_id!r}")
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise Failure(f"timed out waiting for JSON-RPC id={expected_id!r}") from exc
+            require(line is not None, f"MCP stdio EOF before reply id={expected_id!r}")
+            if not line.strip():
                 continue
-            chunk = os.read(self._stdout_fd, 65536)
-            require(
-                bool(chunk),
-                f"MCP stdio EOF before reply id={expected_id!r} (rc={self.proc.poll()}); stderr={self._stderr_snippet()!r}",
-            )
-            self._buf.extend(chunk)
+            try:
+                msg = json.loads(line)
+            except (ValueError, UnicodeError) as exc:
+                raise Failure(f"invalid MCP reply for id={expected_id!r}") from exc
+            require(isinstance(msg, dict), f"invalid JSON-RPC message: {msg!r}")
+            if "id" not in msg:
+                continue
+            require(msg["id"] == expected_id, f"unexpected JSON-RPC id: expected {expected_id!r}, got {msg!r}")
+            return msg
 
     def request(self, req_id, method, params):
         self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
@@ -332,19 +336,9 @@ class StdioMcpSession:
         require(isinstance(reply.get("result", {}).get("protocolVersion"), str), f"missing protocolVersion: {reply}")
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def _stderr_snippet(self):
-        if self.proc.stderr is None or self.proc.stderr.closed:
-            return ""
-        fd, chunks = self.proc.stderr.fileno(), []
-        while sum(len(c) for c in chunks) < 4096 and select.select([fd], [], [], 0.05)[0]:
-            data = os.read(fd, 4096)
-            if not data:
-                break
-            chunks.append(data)
-        return b"".join(chunks).decode("utf-8", errors="replace").strip()
-
     def _close_pipes(self):
-        for s in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+        self.reader.join(timeout=1)
+        for s in (self.proc.stdin, self.proc.stdout, self.errors):
             if s is not None and not s.closed:
                 try:
                     s.close()
@@ -359,9 +353,10 @@ class StdioMcpSession:
         except subprocess.TimeoutExpired as exc:
             self.force_reap()
             raise Failure(f"MCP stdio server did not exit within {self.timeout}s after EOF") from exc
-        stderr = self.proc.stderr.read().decode("utf-8", errors="replace").strip() if self.proc.stderr else ""
+        self.errors.seek(0)
+        detail = self.errors.read(4096).decode("utf-8", errors="replace")
         self._close_pipes()
-        require(rc == 0, f"MCP stdio server exited with code {rc}; stderr={stderr!r}")
+        require(rc == 0, f"MCP stdio server exited with code {rc}: {detail}")
 
     def force_reap(self):
         if self.proc.poll() is None:
@@ -386,7 +381,7 @@ def open_stdio_session(argv, cwd, env, timeout):
     try:
         yield session
         session.close_clean()
-    except Exception:
+    except BaseException:
         session.force_reap()
         raise
 
