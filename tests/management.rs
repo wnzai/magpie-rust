@@ -2375,6 +2375,146 @@ fn up_listen_persists_runtime_address_for_status_doctor_and_warns_mismatched_cli
 }
 
 #[test]
+fn disconnect_reports_active_custom_listen_port_matching_doctor() {
+    struct DownGuard(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .env("HOME", &self.0)
+                .env("USERPROFILE", &self.0)
+                .env("XDG_CONFIG_HOME", &self.1)
+                .arg("down")
+                .output();
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join("xdg-config");
+    let data_dir = home.path().join("xdg-data");
+
+    let free_guard = TcpListener::bind("127.0.0.1:0").unwrap();
+    let custom_addr = free_guard.local_addr().unwrap().to_string();
+    drop(free_guard);
+
+    let run_cmd = |extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_")
+                || k == "XDG_CONFIG_HOME"
+                || k == "XDG_DATA_HOME"
+                || k == "APPDATA"
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env("XDG_DATA_HOME", &data_dir)
+            .env("MOCK_KEY", "sk-test-disconnect-listen");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    let add_out = run_cmd(
+        &[],
+        &[
+            "provider",
+            "add",
+            "pa",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--api-key-env",
+            "MOCK_KEY",
+        ],
+    );
+    assert!(
+        add_out.status.success(),
+        "provider add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    let up_out = run_cmd(&[], &["up", "--listen", &custom_addr]);
+    let _guard = DownGuard(home.path().to_path_buf(), cfg_dir.clone());
+    assert!(
+        up_out.status.success(),
+        "up --listen failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up_out.stdout),
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+
+    // Bind claude to the custom port, then run doctor and disconnect WITHOUT MAGPIE_RUST_LISTEN.
+    let bind_out = run_cmd(
+        &[("MAGPIE_RUST_LISTEN", &custom_addr)],
+        &["claude", "pa/m1"],
+    );
+    assert!(
+        bind_out.status.success(),
+        "claude wire failed: {}",
+        String::from_utf8_lossy(&bind_out.stderr)
+    );
+
+    let doctor_out = run_cmd(&[], &["doctor", "--offline"]);
+    assert!(doctor_out.status.success());
+    let doctor_human = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(
+        doctor_human.contains(&format!("Magpie-Rust Doctor ({custom_addr})")),
+        "{doctor_human}"
+    );
+
+    let disconnect_human_out = run_cmd(&[], &["disconnect", "claude"]);
+    assert!(
+        disconnect_human_out.status.success(),
+        "disconnect failed: {}",
+        String::from_utf8_lossy(&disconnect_human_out.stderr)
+    );
+    let disconnect_human = String::from_utf8_lossy(&disconnect_human_out.stdout);
+    assert!(
+        disconnect_human.contains(&format!("Magpie-Rust Disconnect ({custom_addr})")),
+        "expected disconnect header to report active custom listen {custom_addr}, got:\n{disconnect_human}"
+    );
+    assert!(
+        !disconnect_human.contains("Magpie-Rust Disconnect (127.0.0.1:8787)"),
+        "{disconnect_human}"
+    );
+
+    // Re-bind and verify `disconnect --json` also reports the active custom listen port.
+    let rebind_out = run_cmd(
+        &[("MAGPIE_RUST_LISTEN", &custom_addr)],
+        &["claude", "pa/m1"],
+    );
+    assert!(rebind_out.status.success());
+
+    let disconnect_json_out = run_cmd(&[], &["disconnect", "claude", "--json"]);
+    assert!(disconnect_json_out.status.success());
+    let disconnect_json: serde_json::Value =
+        serde_json::from_slice(&disconnect_json_out.stdout).unwrap();
+    assert_eq!(disconnect_json["listen"], custom_addr, "{disconnect_json}");
+    assert_eq!(
+        disconnect_json["restored"]["claude"], true,
+        "{disconnect_json}"
+    );
+
+    // After `down`, disconnect falls back to the configured default listen address just like doctor.
+    let down_out = run_cmd(&[], &["down"]);
+    assert!(down_out.status.success());
+
+    let disconnect_after_down_out = run_cmd(&[], &["disconnect", "claude", "--json"]);
+    assert!(disconnect_after_down_out.status.success());
+    let disconnect_after_down: serde_json::Value =
+        serde_json::from_slice(&disconnect_after_down_out.stdout).unwrap();
+    assert_eq!(
+        disconnect_after_down["listen"], "127.0.0.1:8787",
+        "{disconnect_after_down}"
+    );
+}
+
+#[test]
 fn up_accepts_boolish_env_vars_and_surfaces_real_clap_startup_error() {
     struct DownGuard(std::path::PathBuf);
     impl Drop for DownGuard {

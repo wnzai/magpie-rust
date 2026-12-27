@@ -1315,6 +1315,10 @@ pub(crate) fn wire_batch_with_rollback(
     Ok(tx)
 }
 
+fn resolve_active_listen(configured_addr: SocketAddr) -> SocketAddr {
+    crate::background::active_managed_listen().unwrap_or(configured_addr)
+}
+
 pub fn report(
     home: Option<PathBuf>,
     action: Option<(Client, bool)>,
@@ -1323,10 +1327,10 @@ pub fn report(
 ) -> Result<Value, String> {
     let lock_home = home.clone();
     let (configured_addr, files, opencode_notice) = client_files(home)?;
-    let addr = if action.is_none() {
-        crate::background::active_managed_listen().unwrap_or(configured_addr)
-    } else {
+    let addr = if matches!(action, Some((_, true))) {
         configured_addr
+    } else {
+        resolve_active_listen(configured_addr)
     };
     let mut report = json!({"clients":{},"client_paths":{},"listen":addr,"fixes":[]});
     let mut _locks = Vec::new();
