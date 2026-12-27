@@ -218,7 +218,18 @@ async fn call(state: &Mutex<State>, method: &str, mut params: Value) -> Result<V
     params[key] = json!(original);
     let mut result = tokio::time::timeout(
         Duration::from_secs(backend.server.timeout),
-        backend.call(method, params),
+        backend.call(method, params, || {
+            let mut state = state.lock().unwrap();
+            state.refresh()?;
+            if !state
+                .pool
+                .get(&name)
+                .is_some_and(|current| Arc::ptr_eq(current, &backend))
+            {
+                return Err("MCP configuration changed before call");
+            }
+            Ok(())
+        }),
     )
     .await
     .map_err(|_| "MCP request timed out")??;

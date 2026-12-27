@@ -12,7 +12,7 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
 pub(super) struct Wire {
     output: mpsc::Sender<Value>,
@@ -69,7 +69,11 @@ impl Wire {
         {
             command.env("MAGPIE_RUST_CONFIG", path);
         }
-        let mut child = command.spawn().map_err(|_| "cannot start MCP subprocess")?;
+        let mut child = command.spawn().map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => "MCP executable not found",
+            std::io::ErrorKind::PermissionDenied => "MCP executable refused",
+            _ => "cannot start MCP subprocess",
+        })?;
         let stdin = child.stdin.take().ok_or("missing MCP stdin")?;
         let stdout = child.stdout.take().ok_or("missing MCP stdout")?;
         let (output, rx) = mpsc::channel(64);
@@ -78,13 +82,15 @@ impl Wire {
         let replies = pending.clone();
         let replies_to_server = output.downgrade();
         tokio::spawn(async move {
-            tokio::select! {
-                _=stopped=>{},
-                _=write(stdin,rx)=>{},
-                _=read(stdout,&replies,&replies_to_server)=>{},
-                _=child.wait()=>{},
+            let reason = tokio::select! {
+                _=stopped=>"MCP subprocess disconnected",
+                _=write(stdin,rx)=>"MCP subprocess disconnected",
+                result=read(stdout,&replies,&replies_to_server)=>result.err().unwrap_or("MCP subprocess disconnected"),
+                _=child.wait()=>"MCP subprocess disconnected",
+            };
+            for (_, reply) in replies.lock().unwrap().drain() {
+                let _ = reply.send(Err(reason));
             }
-            replies.lock().unwrap().clear();
             if tokio::time::timeout(Duration::from_millis(500), child.wait())
                 .await
                 .is_err()
@@ -114,7 +120,7 @@ impl Wire {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         self.send(msg)?;
-        rx.await.map_err(|_| "MCP subprocess disconnected")
+        rx.await.map_err(|_| "MCP subprocess disconnected")?
     }
 
     pub fn cancel(&self, id: u64, msg: Value) {
@@ -149,8 +155,11 @@ async fn read(
             .read_until(b'\n', &mut line)
             .await
             .map_err(|_| "cannot read MCP response")?;
-        if size == 0 || size > MAX_FRAME {
-            return Err("MCP subprocess closed or oversized response");
+        if size == 0 {
+            return Err("MCP subprocess disconnected");
+        }
+        if size > MAX_FRAME {
+            return Err("oversized MCP response");
         }
         let message: Value = serde_json::from_slice(&line).map_err(|_| "invalid MCP response")?;
         if message["jsonrpc"] != "2.0" {
@@ -173,7 +182,7 @@ async fn read(
         } else if let Some(id) = message["id"].as_u64()
             && let Some(tx) = pending.lock().unwrap().remove(&id)
         {
-            let _ = tx.send(message);
+            let _ = tx.send(Ok(message));
         }
     }
 }

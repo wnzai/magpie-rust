@@ -1,7 +1,7 @@
 use super::{
     Result, VERSIONS,
     config::{Server, Target},
-    http, notification, request, stdio,
+    http, notification, pin, request, stdio,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -173,7 +173,12 @@ impl Backend {
         Ok(session)
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         let session = self.connect().await?;
         let capability = method.split('/').next().unwrap_or_default();
         if !session.capabilities[capability].is_object() {
@@ -181,25 +186,46 @@ impl Backend {
         }
         if method == "tools/call" {
             let name = params["name"].as_str().ok_or("missing MCP tool")?;
-            if session.tools.lock().unwrap().is_none() {
-                Self::discover(&session, "tools").await?;
-            }
-            if !session
-                .tools
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|tools| tools.contains(name))
-            {
-                return Err("unknown MCP tool");
+            if let Some(pin) = &self.server.pin {
+                let mut items = Self::discover(&session, "tools").await?;
+                pin::filter(pin, &mut items)?;
+                if !items.iter().any(|item| item["name"] == name) {
+                    return Err("MCP tool not in approved snapshot");
+                }
+            } else {
+                if session.tools.lock().unwrap().is_none() {
+                    Self::discover(&session, "tools").await?;
+                }
+                if !session
+                    .tools
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|tools| tools.contains(name))
+                {
+                    return Err("unknown MCP tool");
+                }
             }
         }
+        recheck()?;
         session.request(method, params).await
     }
 
     pub async fn list(&self, kind: &str) -> Result<Vec<Value>> {
         let session = self.connect().await?;
-        Self::discover(&session, kind).await
+        let mut items = Self::discover(&session, kind).await?;
+        if kind == "tools"
+            && let Some(pin) = &self.server.pin
+        {
+            pin::filter(pin, &mut items)?;
+        }
+        Ok(items)
+    }
+
+    pub async fn inspect(&self, version: &mut Option<String>) -> Result<Vec<Value>> {
+        let session = self.connect().await?;
+        *version = Some(session.version.clone());
+        Self::discover(&session, "tools").await
     }
 
     async fn discover(session: &Session, kind: &str) -> Result<Vec<Value>> {
