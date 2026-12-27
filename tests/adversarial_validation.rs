@@ -581,9 +581,10 @@ async fn scenario1_oauth_thundering_herd_20_concurrent_rotating_refresh() {
         "reactive-401 thundering herd must issue exactly 1 refresh call"
     );
 
-    // Flush the async group-commit ledger deterministically via /api/status?flush=true
-    // so any in-flight atomic usage-state.json rename settles before checking temp files.
-    let status: Value = client
+    // Explicit completion barrier: flush the gateway's async group-commit ledger to disk
+    // via /api/status?flush=true so any in-flight atomic usage-state.json rename settles
+    // before asserting on-disk state and zero leftover temporary files in `.config/magpie-rust`.
+    let flushed_status: Value = client
         .get(gw.url("/api/status?flush=true"))
         .send()
         .await
@@ -594,15 +595,29 @@ async fn scenario1_oauth_thundering_herd_20_concurrent_rotating_refresh() {
         .await
         .unwrap();
     assert_eq!(
-        status["usage_ledger"]["totals"]["requests"], 60,
-        "flushed ledger must account for all 60 herd requests"
+        flushed_status["usage_ledger"]["totals"]["requests"], 60,
+        "flushed ledger must account for all 60 herd requests: {flushed_status}"
+    );
+    assert_eq!(
+        flushed_status["usage_ledger"]["flush"]["status"], "persisted",
+        "flush barrier must confirm durable persistence: {flushed_status}"
+    );
+    assert_eq!(
+        flushed_status["usage_ledger"]["flush"]["persisted"], true,
+        "flush barrier must confirm persisted=true: {flushed_status}"
     );
 
-    // Verify magpie.json integrity, rotated tokens, 0600 mode, and zero leftover temp files.
+    // Verify magpie.json integrity, rotated tokens, 0600 mode, flushed usage-state.json/usage.jsonl, and zero leftover temp files.
     let cfg_dir = home.join(".config").join("magpie-rust");
+    let state_path = cfg_dir.join("usage-state.json");
+    let jsonl_path = cfg_dir.join("usage.jsonl");
     assert!(
-        cfg_dir.join("usage-state.json").is_file(),
+        state_path.is_file(),
         "usage-state.json must be persisted after /api/status?flush=true"
+    );
+    assert!(
+        jsonl_path.is_file(),
+        "usage.jsonl must be persisted after /api/status?flush=true"
     );
     let reg_path = cfg_dir.join("magpie.json");
     let reg_json: Value = serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
@@ -617,6 +632,23 @@ async fn scenario1_oauth_thundering_herd_20_concurrent_rotating_refresh() {
     assert_eq!(
         reg_json["providers"]["codex-herd-c"]["oauth"]["refresh_token"],
         "rt-herd-c-v2"
+    );
+    let state_json: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state_json["totals"]["requests"], 60,
+        "usage-state.json must contain all 60 flushed requests: {state_json}"
+    );
+    let jsonl_raw = fs::read_to_string(&jsonl_path).unwrap();
+    assert_eq!(
+        jsonl_raw.lines().count(),
+        60,
+        "usage.jsonl must contain all 60 flushed requests"
+    );
+    assert_eq!(
+        state_json["jsonl_bytes"],
+        jsonl_raw.len() as u64,
+        "usage-state.json jsonl_bytes must match flushed usage.jsonl length"
     );
     #[cfg(unix)]
     assert_eq!(file_mode(&reg_path), 0o600, "magpie.json must stay 0600");
