@@ -65,6 +65,14 @@ impl Host {
     async fn catalog(&self) -> Result<Value> {
         let data = worker::invoke(&self.approval, self.request()?, self.options.timeout).await?;
         let models = data["models"].as_array().ok_or("invalid provider models")?;
+        let unsupported = data["unsupported"]
+            .as_u64()
+            .ok_or("invalid provider models")?;
+        if models.is_empty() && unsupported > 0 {
+            return Err(
+                "no compatible Chat models, expected @ai-sdk/openai or @ai-sdk/openai-compatible",
+            );
+        }
         if models.is_empty() {
             return Err("provider returned no models");
         }
@@ -77,7 +85,13 @@ impl Host {
             }
             rows.push(json!({"object":"model","id":model,"owned_by":self.options.provider,"magpie_label":id}));
         }
-        Ok(json!({"object":"list","data":rows,"has_more":false}))
+        let mut catalog = json!({"object":"list","data":rows,"has_more":false});
+        if unsupported > 0 {
+            catalog["diagnostic"] = json!(format!(
+                "Excluded {unsupported} model(s) with unsupported SDKs. Chat supports @ai-sdk/openai and @ai-sdk/openai-compatible."
+            ));
+        }
+        Ok(catalog)
     }
 }
 
@@ -119,10 +133,10 @@ async fn chat(
     };
     request["chat"] = body;
     let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
-    match timeout_at(deadline, forward(&host.approval, request, stream, deadline)).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(_)) => StatusCode::BAD_GATEWAY.into_response(),
-        Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+    match forward(&host.approval, request, stream, deadline).await {
+        Ok(response) => response,
+        Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
 
@@ -142,11 +156,45 @@ async fn forward(
     let token = crate::share::generate_caller_key().map_err(|_| FAILED)?;
     request["port"] = json!(listener.local_addr().map_err(|_| FAILED)?.port());
     request["token"] = json!(token);
-    let mut worker = worker::start(approval, request).await?;
+    let mut worker = worker::start(approval, request, deadline).await?;
+    let result = timeout_at(
+        deadline,
+        read_response(&mut worker, listener, &token, stream),
+    )
+    .await;
+    match result {
+        Ok(Ok(Reply::Stream(reader))) => Ok(stream_response(worker, reader, deadline)),
+        Ok(Ok(Reply::Complete(response))) => {
+            worker.stop().await;
+            Ok(response)
+        }
+        Ok(Err(error)) => {
+            worker.stop().await;
+            Err(error)
+        }
+        Err(_) => {
+            worker.stop().await;
+            Err("Bun plugin timed out")
+        }
+    }
+}
+
+type Reader = BufReader<tokio::net::TcpStream>;
+enum Reply {
+    Complete(Response),
+    Stream(Reader),
+}
+
+async fn read_response(
+    worker: &mut worker::Worker,
+    listener: tokio::net::TcpListener,
+    token: &str,
+    stream: bool,
+) -> Result<Reply> {
     let socket = tokio::select! {
         biased;
         connection = listener.accept() => connection.map_err(|_|FAILED)?.0,
-        _ = worker.child.wait() => return Err(FAILED),
+        _ = worker.wait() => return Err(FAILED),
     };
     drop(listener);
     let mut reader = BufReader::new(socket);
@@ -157,7 +205,7 @@ async fn forward(
         .map_err(|_| FAILED)?;
     if presented.pop() != Some(b'\n')
         || !constant_time_eq(
-            &hash_key(&token),
+            &hash_key(token),
             &hash_key(std::str::from_utf8(&presented).map_err(|_| FAILED)?),
         )
     {
@@ -172,9 +220,11 @@ async fn forward(
     let head: Value = serde_json::from_slice(&line).map_err(|_| FAILED)?;
     let status = head["status"].as_u64().ok_or(FAILED)?;
     if (400..=599).contains(&status) {
-        return Ok(StatusCode::from_u16(status as u16)
-            .map_err(|_| FAILED)?
-            .into_response());
+        return Ok(Reply::Complete(
+            StatusCode::from_u16(status as u16)
+                .map_err(|_| FAILED)?
+                .into_response(),
+        ));
     }
     let mime = if stream {
         "text/event-stream"
@@ -191,34 +241,39 @@ async fn forward(
             .read_to_end(&mut data)
             .await
             .map_err(|_| FAILED)?;
-        if data.len() > super::super::LIMIT
-            || !worker.child.wait().await.map_err(|_| FAILED)?.success()
-        {
+        if data.len() > super::super::LIMIT || !worker.wait().await?.0.success() {
             return Err(FAILED);
         }
         let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
         if !value["choices"].is_array() {
             return Err(FAILED);
         }
-        return Ok(Json(value).into_response());
+        return Ok(Reply::Complete(Json(value).into_response()));
     }
+    Ok(Reply::Stream(reader))
+}
 
-    // Keep the worker and its snapshot alive for the whole SSE body. Dropping
-    // the body on disconnect also drops the kill-on-drop child.
+fn stream_response(mut worker: worker::Worker, mut reader: Reader, deadline: Instant) -> Response {
+    // Dropping the body on disconnect signals the supervising task.
     let chunks = async_stream::stream! {
         let mut buffer = vec![0;16*1024];
         loop {
             match timeout_at(deadline,reader.read(&mut buffer)).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(count)) => yield Ok(Bytes::copy_from_slice(&buffer[..count])),
-                _ => { yield Err(io::Error::other(FAILED)); return; }
+                _ => { worker.stop().await; yield Err(io::Error::other(FAILED)); return; }
             }
         }
-        if !matches!(timeout_at(deadline,worker.child.wait()).await,Ok(Ok(status)) if status.success()) {
+        if !matches!(timeout_at(deadline,worker.wait()).await,Ok(Ok((status,_))) if status.success()) {
+            worker.stop().await;
             yield Err(io::Error::other(FAILED));
         }
     };
-    Ok(([(header::CONTENT_TYPE, mime)], Body::from_stream(chunks)).into_response())
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(chunks),
+    )
+        .into_response()
 }
 
 fn upstream_key(options: &Options) -> Result<Option<String>> {

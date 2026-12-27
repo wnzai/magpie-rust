@@ -1,9 +1,17 @@
 use super::{Approval, Result};
 use serde_json::Value;
-use std::{fs, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    fs,
+    path::PathBuf,
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
 use tokio::{
     io::AsyncWriteExt,
-    process::{Child, Command},
+    process::{ChildStdin, Command},
+    sync::oneshot,
+    task::JoinHandle,
+    time::{Instant, timeout_at},
 };
 
 const IO: &str = "cannot prepare local plugin worker";
@@ -19,11 +27,26 @@ pub(super) fn bun() -> Result<PathBuf> {
 }
 
 pub(super) struct Worker {
-    pub child: Child,
-    temp: tempfile::TempDir,
+    cancel: Option<oneshot::Sender<()>>,
+    done: JoinHandle<Result<(ExitStatus, tempfile::TempDir)>>,
 }
 
-pub(super) async fn start(approval: &Approval, request: Value) -> Result<Worker> {
+impl Worker {
+    pub async fn wait(&mut self) -> Result<(ExitStatus, tempfile::TempDir)> {
+        let result = (&mut self.done).await;
+        self.cancel = None;
+        result.map_err(|_| "cannot wait for Bun plugin")?
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+            let _ = self.wait().await;
+        }
+    }
+}
+
+fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
     let bun = bun()?;
     let temp = tempfile::tempdir().map_err(|_| IO)?;
     let root = temp.path().canonicalize().map_err(|_| IO)?;
@@ -52,35 +75,65 @@ pub(super) async fn start(approval: &Approval, request: Value) -> Result<Worker>
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| NO_BUN)?;
-    let mut stdin = child.stdin.take().ok_or(IO)?;
-    stdin
-        .write_all(request.to_string().as_bytes())
-        .await
-        .map_err(|_| IO)?;
-    drop(stdin);
-    Ok(Worker { child, temp })
+    let stdin = child.stdin.take().ok_or(IO)?;
+    // Keep ownership of the process and snapshot even if the HTTP request
+    // or its response body is dropped. Closing the sender also cancels.
+    let (cancel, cancelled) = oneshot::channel();
+    let done = tokio::spawn(async move {
+        let status = tokio::select! {
+            status = child.wait() => status,
+            _ = cancelled => {
+                let _ = child.start_kill();
+                child.wait().await
+            }
+        }
+        .map_err(|_| "cannot wait for Bun plugin")?;
+        Ok((status, temp))
+    });
+    Ok((
+        Worker {
+            cancel: Some(cancel),
+            done,
+        },
+        stdin,
+    ))
 }
 
-async fn complete(approval: &Approval, request: Value) -> Result<Value> {
-    // Plugin diagnostics never reach MCP stdio.
-    let mut worker = start(approval, request).await?;
-    let status = worker
-        .child
-        .wait()
-        .await
-        .map_err(|_| "cannot wait for Bun plugin")?;
-    if !status.success() {
-        return Err("Bun plugin failed, check entry, hooks, dependencies and arguments");
+pub(super) async fn start(
+    approval: &Approval,
+    request: Value,
+    deadline: Instant,
+) -> Result<Worker> {
+    let (mut worker, mut stdin) = spawn(approval)?;
+    match timeout_at(deadline, stdin.write_all(request.to_string().as_bytes())).await {
+        Ok(Ok(())) => Ok(worker),
+        result => {
+            worker.stop().await;
+            Err(if result.is_err() {
+                "Bun plugin timed out"
+            } else {
+                IO
+            })
+        }
     }
-    super::super::metadata(&worker.temp.path().join("result.json"))
-        .ok()
-        .flatten()
-        .ok_or("Bun exited without a valid plugin result")
 }
 
 pub(super) async fn invoke(approval: &Approval, request: Value, timeout: u64) -> Result<Value> {
-    match tokio::time::timeout(Duration::from_secs(timeout), complete(approval, request)).await {
-        Ok(result) => result,
-        Err(_) => Err("Bun plugin timed out"),
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let mut worker = start(approval, request, deadline).await?;
+    let (status, temp) = match timeout_at(deadline, worker.wait()).await {
+        Ok(result) => result?,
+        Err(_) => {
+            // MCP blocks on stdin after replying. Finish reaping before then.
+            worker.stop().await;
+            return Err("Bun plugin timed out");
+        }
+    };
+    if !status.success() {
+        return Err("Bun plugin failed, check entry, hooks, dependencies and arguments");
     }
+    super::super::metadata(&temp.path().join("result.json"))
+        .ok()
+        .flatten()
+        .ok_or("Bun exited without a valid plugin result")
 }

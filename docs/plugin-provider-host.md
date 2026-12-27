@@ -37,9 +37,13 @@ The gateway variable follows the bridge's sk-magpie- or local- format. The upstr
 
 ## Supported hooks
 
+The catalog accepts @ai-sdk/openai-compatible, @ai-sdk/openai and models without an SDK declaration. A model's provider.npm or api.npm takes precedence over the provider's npm. For mixed catalogs, /v1/models reports the excluded count in diagnostic. Startup fails if all declared models use unsupported SDKs. A direct request for an excluded model fails before the loader or upstream fetch.
+
 The adapter runs config and provider.models with the selected provider's configuration. A model's ID can override its catalog key in the upstream request. A declared API base such as http://127.0.0.1:9000/v1 receives POST /chat/completions under that base. With an explicitly supplied API key the adapter calls auth.loader with getAuth returning an API account. The loader can supply baseURL, headers, apiKey and fetch. Anonymous use skips the loader. Built-in fetch refuses redirects. A plugin's custom fetch controls its own network behavior.
 
 Each request rechecks approval and runs a new Bun process. Only the declared Chat model IDs are accepted. The daemon returns JSON with a choices array or streams text/event-stream through a single-use authenticated loopback connection. It suppresses worker diagnostics and upstream error bodies. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
+
+The host terminates and waits for the direct Bun worker on timeout. A disconnected HTTP client releases the response body and signals the worker supervisor to terminate and reap the process. MCP waits for cleanup before reporting timeout. Plugin-spawned descendants remain outside this lifecycle.
 
 The supported subset excludes OAuth, prompts, callbacks, token refresh, account selection, provider migration, usage, check-ins, model catalog downloads, SDK protocol conversion and chat.headers. Gateway middleware and magpie.hooks require their own request and response lifecycle. Plugins that depend on those APIs or an authenticated desktop application need another integration.
 

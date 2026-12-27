@@ -147,16 +147,20 @@ async fn provider_host_through_existing_plugin_routes() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let source = home.join("provider.mjs");
+    let marker = home.join("worker.pid");
     fs::write(&source,r#"
+        import {writeFileSync} from "node:fs"
         console.log("noise")
         if (process.env.MAGPIE_PLUGIN_API_KEY || process.env.MAGPIE_PLUGIN_LOCAL_KEY) throw Error("env leak")
         export const fixture = async () => ({
           config(cfg) { cfg.provider.demo = {api:"http://127.0.0.1:1/v1"} },
           provider: { id:"demo", models(info,{auth}) {
             if (auth && auth.key !== "fake-upstream-key") throw Error("wrong key")
-            return { echo: {id:"upstream-echo"} }
+            return { echo: {id:"upstream-echo",api:{npm:"@ai-sdk/openai"}},
+                     blocked: {provider:{npm:"@ai-sdk/anthropic"}} }
           }},
           auth: {provider:"demo", async loader(getAuth) {
+            writeFileSync(MARKER,String(process.pid))
             const {key} = await getAuth()
             return {fetch: async (url, init) => {
               const body = JSON.parse(init.body)
@@ -164,12 +168,13 @@ async fn provider_host_through_existing_plugin_routes() {
                   init.headers.get("authorization") !== "Bearer " + key ||
                   body.model !== "upstream-echo" || init.headers.has("cookie")) throw Error("bad request")
               console.log("noise")
+              if (body.messages[0].content === "hang") await Bun.sleep(10000)
               if (body.messages[0].content === "fail") return new Response(key,{status:401})
               if (body.stream) {
                 const stream = new ReadableStream({async start(controller) {
                   const encoder = new TextEncoder()
                   controller.enqueue(encoder.encode('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'))
-                  await Bun.sleep(100)
+                  await Bun.sleep(body.messages[0].content === "stall" ? 10000 : 100)
                   controller.enqueue(encoder.encode('data: [DONE]\n\n'))
                   controller.close()
                 }})
@@ -179,7 +184,7 @@ async fn provider_host_through_existing_plugin_routes() {
             }}
           }}
         })
-    "#).unwrap();
+    "#.replace("MARKER",&json!(marker).to_string())).unwrap();
     let path = source.to_str().unwrap();
     let inspect = cli(home, &["host", "inspect", path]).await;
     cli(
@@ -211,6 +216,8 @@ async fn provider_host_through_existing_plugin_routes() {
         "MAGPIE_PLUGIN_LOCAL_KEY",
         "--api-key-env",
         "MAGPIE_PLUGIN_API_KEY",
+        "--timeout",
+        "2",
     ]);
     let (_host, origin) = start(host, "gateway").await;
     let client = reqwest::Client::builder()
@@ -224,6 +231,67 @@ async fn provider_host_through_existing_plugin_routes() {
         .await
         .unwrap();
     assert_eq!(catalog.status(), StatusCode::UNAUTHORIZED);
+    let catalog = client
+        .get(format!("{origin}/v1/models"))
+        .bearer_auth("sk-magpie-gateway-test")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["data"][0]["id"], "demo/echo");
+    assert!(
+        catalog["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported SDKs")
+    );
+    let direct = |model: &str, content: &str, stream: bool| {
+        client.post(format!("{origin}/v1/chat/completions"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":model,"messages":[{"role":"user","content":content}],"stream":stream}))
+            .send()
+    };
+    assert_eq!(
+        direct("demo/blocked", "blocked", false)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert!(!marker.exists(), "unsupported SDK reached the loader");
+    #[cfg(unix)]
+    {
+        let gone = || async {
+            let pid = fs::read_to_string(&marker).unwrap();
+            for _ in 0..25 {
+                let out = Command::new("/bin/ps")
+                    .args(["-p", &pid, "-o", "state="])
+                    .output()
+                    .await
+                    .unwrap();
+                if out.stdout.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("worker {pid} remained after cancellation");
+        };
+        let mut response = direct("demo/echo", "stall", true).await.unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        drop(response);
+        gone().await;
+        let response = direct("demo/echo", "stall", true).await.unwrap();
+        assert!(response.bytes().await.is_err());
+        gone().await;
+        assert_eq!(
+            direct("demo/echo", "hang", false).await.unwrap().status(),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        gone().await;
+    }
     cli(
         home,
         &[

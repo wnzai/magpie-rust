@@ -19,17 +19,24 @@ export async function provider(hooks, request) {
     }
   }
   if (!info.models || Array.isArray(info.models) || typeof info.models !== "object") throw Error("invalid models")
-  if (!request.chat) return { models: Object.keys(info.models) }
+  const supported = model => {
+    const npm = model.provider?.npm ?? model.api?.npm ?? info.npm
+    return !npm || ["@ai-sdk/openai-compatible", "@ai-sdk/openai"].includes(npm)
+  }
+  if (!request.chat) {
+    const ids = Object.keys(info.models)
+    const models = ids.filter(id => supported(info.models[id]))
+    return { models, unsupported: ids.length - models.length }
+  }
   const chat = request.chat
   if (!Object.hasOwn(info.models, chat.model)) throw Error("model unavailable")
   const model = info.models[chat.model]
+  if (!supported(model)) throw Error("unsupported API")
   const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
   const loaded = auth && typeof loader?.loader === "function"
     ? await loader.loader(async () => ({ ...auth }), info)
     : {}
   const options = { ...info.options, ...loaded }
-  const npm = model.provider?.npm ?? model.api?.npm ?? info.npm
-  if (npm && !["@ai-sdk/openai-compatible", "@ai-sdk/openai"].includes(npm)) throw Error("unsupported API")
   const base = options.baseURL ?? model.provider?.api ?? model.api?.url ?? info.api
   const url = new URL(base)
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
