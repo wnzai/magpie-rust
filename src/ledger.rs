@@ -301,6 +301,24 @@ fn apply_to_map(map: &mut BTreeMap<String, Bucket>, key: &str, ev: &UsageEvent) 
 }
 
 impl LedgerSnapshot {
+    fn merge_from(&mut self, other: &Self) {
+        self.totals.merge_from(&other.totals);
+        for (dest, source) in [
+            (&mut self.by_provider, &other.by_provider),
+            (&mut self.by_group, &other.by_group),
+            (&mut self.by_agent, &other.by_agent),
+            (&mut self.by_model, &other.by_model),
+            (&mut self.by_client, &other.by_client),
+            (&mut self.by_account, &other.by_account),
+            (&mut self.by_target, &other.by_target),
+            (&mut self.by_caller, &other.by_caller),
+        ] {
+            for (key, bucket) in source {
+                dest.entry(key.clone()).or_default().merge_from(bucket);
+            }
+        }
+    }
+
     pub fn apply(&mut self, ev: &UsageEvent) {
         self.totals.apply_event(ev);
         if !ev.provider.is_empty() {
@@ -734,6 +752,8 @@ pub enum FlushStatus {
     /// A flush attempt ran, but disk writes failed or pending/dirty state remains
     /// queued in memory for retry (for example, a read-only config directory).
     PendingRetry,
+    /// At least one record was evicted before it could be persisted in this epoch.
+    Dropped,
     /// Disk persistence is unavailable (intentional in-memory ledger or degraded worker).
     Unavailable,
 }
@@ -743,17 +763,56 @@ impl FlushStatus {
         match self {
             Self::Persisted => "persisted",
             Self::PendingRetry => "pending_retry",
+            Self::Dropped => "dropped",
             Self::Unavailable => "unavailable",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An explicit flush can fail with events still in the retry buffer or queue.
+/// Report only aggregates, keyed to the disk prefix observed by that flush.
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingUsage {
+    epoch: u64,
+    jsonl_bytes: u64,
+    windows: BTreeMap<String, LedgerSnapshot>,
+}
+
+impl PendingUsage {
+    fn collect(epoch: u64, jsonl_bytes: u64, events: &[UsageEvent]) -> Self {
+        let now = now_ms();
+        let mut windows = BTreeMap::new();
+        for window in [
+            TimeWindow::All,
+            TimeWindow::Today,
+            TimeWindow::Days7,
+            TimeWindow::Days30,
+        ] {
+            let since = window.since_ms(now);
+            let mut snap = LedgerSnapshot::default();
+            for event in events {
+                if since.is_none_or(|cutoff| event.time_unix_ms >= cutoff) {
+                    snap.apply(event);
+                }
+            }
+            windows.insert(window.as_str().to_owned(), snap);
+        }
+        Self {
+            epoch,
+            jsonl_bytes,
+            windows,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct FlushOutcome {
     pub status: FlushStatus,
     pub pending_events: usize,
     pub state_dirty: bool,
     pub degraded: bool,
+    pub dropped_events: usize,
+    pending: Option<Arc<PendingUsage>>,
 }
 
 impl FlushOutcome {
@@ -763,34 +822,54 @@ impl FlushOutcome {
             pending_events: 0,
             state_dirty: false,
             degraded,
+            dropped_events: 0,
+            pending: None,
         }
     }
 
-    pub fn is_persisted(self) -> bool {
+    pub fn is_persisted(&self) -> bool {
         self.status == FlushStatus::Persisted
     }
 
-    pub fn to_json(self) -> Value {
-        json!({
+    pub fn check_shutdown(&self) -> Result<(), String> {
+        // An intentional in-memory ledger has no worker or disk writes to drain.
+        if self.is_persisted() || (self.status == FlushStatus::Unavailable && !self.degraded) {
+            return Ok(());
+        }
+        Err(format!(
+            "usage ledger shutdown failed after retry (status={}, pending_events={}, state_dirty={}, dropped_events={})",
+            self.status.as_str(),
+            self.pending_events,
+            self.state_dirty,
+            self.dropped_events,
+        ))
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({
             "status": self.status.as_str(),
             "persisted": self.is_persisted(),
             "pending_events": self.pending_events,
             "state_dirty": self.state_dirty,
             "degraded": self.degraded,
-        })
+            "dropped_events": self.dropped_events,
+        });
+        if let Some(pending) = &self.pending {
+            value["pending"] = json!(pending.as_ref());
+        }
+        value
     }
 }
 
 struct FlusherQueueState {
     /// Single strict-FIFO queue of unflushed records.
     pending: VecDeque<QueuedRecord>,
-    /// True if `FLUSHER_QUEUE_CAP` was exceeded under sustained unwritable/stalled storage
-    /// and at least one unflushed entry was dropped since the last reset or disk reconcile.
-    dropped_since_reset: bool,
+    // Loss is irreversible within an epoch, even after a successful disk replay.
+    dropped_epoch: u64,
+    dropped_events: usize,
     flush_gen: u64,
     completed_flush_gen: u64,
     last_flush_outcome: FlushOutcome,
-    force_state_flush: bool,
     poke: bool,
     shutdown: bool,
     exited: bool,
@@ -800,7 +879,8 @@ impl Default for FlusherQueueState {
     fn default() -> Self {
         Self {
             pending: VecDeque::new(),
-            dropped_since_reset: false,
+            dropped_epoch: 0,
+            dropped_events: 0,
             flush_gen: 0,
             completed_flush_gen: 0,
             last_flush_outcome: FlushOutcome {
@@ -808,8 +888,9 @@ impl Default for FlusherQueueState {
                 pending_events: 0,
                 state_dirty: false,
                 degraded: false,
+                dropped_events: 0,
+                pending: None,
             },
-            force_state_flush: false,
             poke: false,
             shutdown: false,
             exited: false,
@@ -850,23 +931,38 @@ struct LedgerFlusher {
     last_written_jsonl_len: Option<u64>,
     tail_newline_verified: bool,
     state_dirty: bool,
-    dropped_since_reset: bool,
     last_state_flush: Option<Instant>,
     last_err_logged: Option<Instant>,
     last_write_failed: bool,
 }
 
 fn acquire_flusher_lock<'a>(
-    lock_file: &'a mut Option<fs::File>,
-    lock_path: &Path,
-) -> Option<FileLockGuard<'a>> {
-    if lock_file.is_none()
-        && let Ok(file) = open_lock_file(lock_path)
-    {
-        *lock_file = Some(file);
+    cached: &'a mut Option<fs::File>,
+    path: &Path,
+) -> io::Result<FileLockGuard<'a>> {
+    // Reuse the descriptor for ordinary batches, but never lock an unlinked
+    // inode after usage.lock was replaced. Follow supported symlinks as on open.
+    #[cfg(unix)]
+    let current = cached.as_ref().is_some_and(|file| {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        meta.is_file()
+            && !meta.permissions().readonly()
+            && file
+                .metadata()
+                .is_ok_and(|fd| fd.dev() == meta.dev() && fd.ino() == meta.ino())
+    });
+    #[cfg(not(unix))]
+    let current = false;
+    if !current {
+        *cached = None;
     }
-    let file = lock_file.as_ref()?;
-    FileLockGuard::lock_exclusive(file).ok()
+    if cached.is_none() {
+        *cached = Some(open_lock_file(path)?);
+    }
+    FileLockGuard::lock_exclusive(cached.as_ref().expect("opened usage.lock"))
 }
 
 impl LedgerFlusher {
@@ -892,10 +988,11 @@ impl LedgerFlusher {
             self.seen_epoch = disk_epoch;
             self.last_written_jsonl_len = Some(0);
             self.tail_newline_verified = false;
-            self.dropped_since_reset = false;
             if let Ok(mut q) = self.queue.mu.lock() {
                 q.pending.retain(|r| r.epoch >= disk_epoch);
-                q.dropped_since_reset = false;
+                if q.dropped_epoch < disk_epoch {
+                    q.dropped_events = 0;
+                }
             }
             if self.retry_buf.is_empty() {
                 self.state_dirty = false;
@@ -927,10 +1024,6 @@ impl LedgerFlusher {
         if batch.len() < FLUSHER_MAX_BATCH
             && let Ok(mut q) = self.queue.mu.lock()
         {
-            if q.dropped_since_reset {
-                self.dropped_since_reset = true;
-                q.dropped_since_reset = false;
-            }
             while batch.len() < FLUSHER_MAX_BATCH {
                 if let Some(rec) = q.pending.pop_front() {
                     batch.push(rec);
@@ -942,15 +1035,9 @@ impl LedgerFlusher {
         batch
     }
 
-    /// Restores an unwritten batch back to the FRONT of `retry_buf` in exact original FIFO order.
+    /// Only one batch can fail before the loop stops. Drain it before newer records.
     fn requeue_failed_batch(&mut self, batch: Vec<QueuedRecord>) {
         for rec in batch.into_iter().rev() {
-            if self.retry_buf.len() >= FLUSHER_QUEUE_CAP {
-                // Keep newest records within hard cap; mark dropped so we never stamp
-                // a falsely-matching `usage-state.json`.
-                self.dropped_since_reset = true;
-                break;
-            }
             self.retry_buf.push_front(rec);
         }
     }
@@ -967,12 +1054,27 @@ impl LedgerFlusher {
     fn flush_cycle(
         &mut self,
         lock_file: &mut Option<fs::File>,
-        force_state: bool,
         drain_all: bool,
         log_errors: bool,
     ) -> bool {
-        let _lock = acquire_flusher_lock(lock_file, &self.lock_path);
+        let _lock = match acquire_flusher_lock(lock_file, &self.lock_path) {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.last_write_failed = true;
+                self.last_flush_failed.store(true, Ordering::Release);
+                if self.should_log_error(true) {
+                    crate::paths::write_stderr_line(json!({
+                        "event": "usage_ledger_write_failed",
+                        "file": "usage.lock",
+                        "path": self.lock_path.display().to_string(),
+                        "error": err.to_string(),
+                    }));
+                }
+                return false;
+            }
+        };
         self.sync_epoch_under_lock();
+        self.last_write_failed = false;
 
         let mut io_ok = true;
         loop {
@@ -1029,7 +1131,6 @@ impl LedgerFlusher {
                                 // then immediately resume O(batch) incremental updates on future batches.
                                 if let Some(replayed) = replay_jsonl(&self.jsonl_path) {
                                     self.flushed_snapshot = replayed;
-                                    self.dropped_since_reset = false;
                                 } else {
                                     for r in &batch {
                                         self.flushed_snapshot.apply(&r.event);
@@ -1091,7 +1192,7 @@ impl LedgerFlusher {
             }
         }
 
-        let due_for_flush = force_state
+        let due_for_flush = drain_all
             || self
                 .last_state_flush
                 .is_none_or(|last| last.elapsed() >= STATE_FLUSH_INTERVAL);
@@ -1099,21 +1200,16 @@ impl LedgerFlusher {
             let current_jsonl_len = fs::metadata(&self.jsonl_path).ok().map(|m| m.len());
             let external_changed =
                 current_jsonl_len.unwrap_or(0) != self.last_written_jsonl_len.unwrap_or(0);
-            if external_changed || self.dropped_since_reset {
+            if external_changed {
                 // Reconcile once with disk so `usage-state.json` never diverges from `usage.jsonl`.
                 if let Some(replayed) = replay_jsonl(&self.jsonl_path) {
                     self.flushed_snapshot = replayed;
                     self.last_written_jsonl_len = current_jsonl_len;
                     self.tail_newline_verified = false;
-                    self.dropped_since_reset = false;
                 }
             }
             let mut snap = self.flushed_snapshot.clone();
-            snap.jsonl_bytes = if self.dropped_since_reset {
-                None
-            } else {
-                self.last_written_jsonl_len
-            };
+            snap.jsonl_bytes = self.last_written_jsonl_len;
             match write_snapshot(&self.state_path, &snap) {
                 Ok(()) => {
                     self.state_dirty = false;
@@ -1147,21 +1243,24 @@ impl LedgerFlusher {
         loop {
             let (target_flush_gen, force_state, shutdown, had_new_events) = {
                 let mut q = self.queue.mu.lock().expect("flusher queue poisoned");
+                // New arrivals can wake the condvar repeatedly. Keep a fixed deadline
+                // so sustained traffic cannot postpone a failed write indefinitely.
+                let deadline = Instant::now()
+                    + if self.last_write_failed {
+                        RETRY_FLUSH_INTERVAL
+                    } else {
+                        STATE_FLUSH_INTERVAL
+                    };
                 loop {
-                    let has_work = !q.pending.is_empty()
-                        || q.poke
-                        || q.force_state_flush
+                    let has_work = q.poke
+                        || (!self.last_write_failed && !q.pending.is_empty())
                         || q.flush_gen > q.completed_flush_gen
                         || q.shutdown;
                     if has_work {
                         break;
                     }
-                    if !self.retry_buf.is_empty() || self.state_dirty {
-                        let wait = if self.last_write_failed {
-                            RETRY_FLUSH_INTERVAL
-                        } else {
-                            STATE_FLUSH_INTERVAL
-                        };
+                    if !q.pending.is_empty() || !self.retry_buf.is_empty() || self.state_dirty {
+                        let wait = deadline.saturating_duration_since(Instant::now());
                         let (guard, timeout) = self
                             .queue
                             .cv
@@ -1177,42 +1276,56 @@ impl LedgerFlusher {
                 }
                 let had_new = !q.pending.is_empty();
                 let flush_gen = q.flush_gen;
-                let force = q.force_state_flush || q.shutdown || flush_gen > q.completed_flush_gen;
+                let force = q.shutdown || flush_gen > q.completed_flush_gen;
                 let shutdown = q.shutdown;
                 q.poke = false;
-                q.force_state_flush = false;
                 (flush_gen, force, shutdown, had_new)
             };
 
-            let drain_all = force_state || shutdown;
-            let io_ok =
-                if had_new_events || !self.retry_buf.is_empty() || self.state_dirty || drain_all {
-                    self.flush_cycle(&mut lock_file, force_state, drain_all, had_new_events)
-                } else {
-                    true
-                };
+            let mut io_ok = self.flush_cycle(&mut lock_file, force_state, had_new_events);
+            if shutdown && !io_ok {
+                // Retry while the worker still owns the complete FIFO. Only the
+                // final attempt determines whether a graceful exit succeeded.
+                io_ok = self.flush_cycle(&mut lock_file, true, true);
+            }
 
             {
                 let mut q = self.queue.mu.lock().expect("flusher queue poisoned");
-                let pending_events = self.retry_buf.len() + q.pending.len();
-                let state_dirty = self.state_dirty;
-                let outcome = if io_ok && pending_events == 0 && !state_dirty {
-                    FlushOutcome {
-                        status: FlushStatus::Persisted,
-                        pending_events: 0,
-                        state_dirty: false,
-                        degraded: false,
-                    }
-                } else {
-                    FlushOutcome {
-                        status: FlushStatus::PendingRetry,
+                if target_flush_gen > q.completed_flush_gen {
+                    let pending_events = self.retry_buf.len() + q.pending.len();
+                    let state_dirty = self.state_dirty;
+                    let dropped_events = q.dropped_events;
+                    let pending = if pending_events > 0 && !shutdown {
+                        let events: Vec<_> = self
+                            .retry_buf
+                            .iter()
+                            .chain(&q.pending)
+                            .filter(|record| record.epoch == self.seen_epoch)
+                            .map(|record| record.event.clone())
+                            .collect();
+                        drop(q);
+                        let jsonl_bytes = fs::metadata(&self.jsonl_path).map_or(0, |m| m.len());
+                        let pending = PendingUsage::collect(self.seen_epoch, jsonl_bytes, &events);
+                        q = self.queue.mu.lock().expect("flusher queue poisoned");
+                        Some(Arc::new(pending))
+                    } else {
+                        None
+                    };
+                    let status = if dropped_events > 0 {
+                        FlushStatus::Dropped
+                    } else if io_ok && pending_events == 0 && !state_dirty {
+                        FlushStatus::Persisted
+                    } else {
+                        FlushStatus::PendingRetry
+                    };
+                    q.last_flush_outcome = FlushOutcome {
+                        status,
                         pending_events,
                         state_dirty,
                         degraded: false,
-                    }
-                };
-                if target_flush_gen > q.completed_flush_gen {
-                    q.last_flush_outcome = outcome;
+                        dropped_events,
+                        pending,
+                    };
                     q.completed_flush_gen = target_flush_gen;
                     self.queue.done_cv.notify_all();
                 }
@@ -1329,7 +1442,6 @@ impl UsageLedger {
                 last_written_jsonl_len: jsonl_bytes_on_disk,
                 tail_newline_verified: false,
                 state_dirty: false,
-                dropped_since_reset: false,
                 last_state_flush: None,
                 last_err_logged: None,
                 last_write_failed: false,
@@ -1447,12 +1559,11 @@ impl UsageLedger {
             return FlushOutcome::unavailable(self.persistence_degraded);
         };
         let mut q = queue.mu.lock().expect("flusher queue poisoned");
-        if q.exited {
+        if q.shutdown || q.exited {
             return FlushOutcome::unavailable(true);
         }
         q.flush_gen += 1;
         let target_gen = q.flush_gen;
-        q.force_state_flush = true;
         queue.cv.notify_one();
         while q.completed_flush_gen < target_gen && !q.exited {
             q = queue.done_cv.wait(q).expect("flusher condvar poisoned");
@@ -1460,7 +1571,7 @@ impl UsageLedger {
         if q.completed_flush_gen < target_gen {
             FlushOutcome::unavailable(true)
         } else {
-            q.last_flush_outcome
+            q.last_flush_outcome.clone()
         }
     }
 
@@ -1710,9 +1821,16 @@ impl UsageLedger {
             let mut q = queue.mu.lock().expect("flusher queue poisoned");
             if q.pending.len() >= FLUSHER_QUEUE_CAP {
                 q.pending.pop_front();
-                q.dropped_since_reset = true;
+                if q.dropped_epoch != epoch {
+                    q.dropped_epoch = epoch;
+                    q.dropped_events = 0;
+                }
+                q.dropped_events = q.dropped_events.saturating_add(1);
             }
             q.pending.push_back(QueuedRecord { epoch, event, line });
+            // A fresh record should prompt an immediate retry after permissions
+            // recover, even if older entries are still waiting for usage.lock.
+            q.poke = true;
             self.has_pending_io.store(true, Ordering::Release);
             queue.cv.notify_one();
         }
@@ -1843,11 +1961,22 @@ impl UsageLedger {
         })
     }
 
-    fn build_status_json(&self, snap: &LedgerSnapshot) -> Value {
+    fn build_status_json(&self, state: &LedgerState) -> Value {
+        let snap = &state.snapshot;
+        let dropped_events = self
+            .queue
+            .as_ref()
+            .and_then(|queue| {
+                let q = queue.mu.lock().ok()?;
+                (q.dropped_epoch == state.seen_epoch).then_some(q.dropped_events)
+            })
+            .unwrap_or(0);
         let persistence_status = if self.persistence_degraded {
             "degraded"
         } else if self.queue.is_none() {
             "in_memory"
+        } else if dropped_events > 0 {
+            "dropped"
         } else if self.last_flush_failed.load(Ordering::Acquire) {
             "pending_retry"
         } else {
@@ -1867,6 +1996,7 @@ impl UsageLedger {
             "jsonl_path": self.jsonl_path.as_ref().map(|p| p.display().to_string()),
             "state_path": self.state_path.as_ref().map(|p| p.display().to_string()),
             "persistence_status": persistence_status,
+            "dropped_events": dropped_events,
         });
         if self.persistence_degraded {
             out["persistence_degraded"] = json!(true);
@@ -1888,7 +2018,7 @@ impl UsageLedger {
         now_ms: u128,
     ) -> (Value, Value, BurnRate) {
         let state = self.lock_synced(true);
-        let usage_ledger = self.build_status_json(&state.snapshot);
+        let usage_ledger = self.build_status_json(&state);
         let usage_windows = Self::build_windows_summary(&state, now_ms);
         let burn_rate = compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms);
         (usage_ledger, usage_windows, burn_rate)
@@ -1907,25 +2037,35 @@ impl UsageLedger {
     #[allow(dead_code)]
     pub fn status_json(&self) -> Value {
         let state = self.lock_synced(true);
-        self.build_status_json(&state.snapshot)
+        self.build_status_json(&state)
+    }
+
+    /// After the server drains, give the worker a final retry and wait for its
+    /// actual result before deciding the process exit status.
+    pub fn shutdown(&self) -> FlushOutcome {
+        let Some(queue) = &self.queue else {
+            return FlushOutcome::unavailable(self.persistence_degraded);
+        };
+        let mut slot = self.flusher_handle.lock().expect("flusher handle poisoned");
+        if let Some(handle) = slot.take() {
+            {
+                let mut q = queue.mu.lock().expect("flusher queue poisoned");
+                q.shutdown = true;
+                q.flush_gen += 1;
+                queue.cv.notify_one();
+            }
+            if handle.join().is_err() {
+                return FlushOutcome::unavailable(true);
+            }
+        }
+        let q = queue.mu.lock().expect("flusher queue poisoned");
+        q.last_flush_outcome.clone()
     }
 }
 
 impl Drop for UsageLedger {
     fn drop(&mut self) {
-        if let Some(queue) = self.queue.take()
-            && let Ok(mut q) = queue.mu.lock()
-        {
-            q.shutdown = true;
-            q.force_state_flush = true;
-            q.flush_gen += 1;
-            queue.cv.notify_one();
-        }
-        if let Ok(mut slot) = self.flusher_handle.lock()
-            && let Some(handle) = slot.take()
-        {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -2366,6 +2506,10 @@ pub fn local_gateway_probe_addr() -> Option<SocketAddr> {
 /// Best-effort probe of running gateway(s)' `/api/status?flush=true` so live ledger
 /// entries are flushed to disk before `quota` reads aggregates or window events.
 pub fn query_live_status() -> Option<Value> {
+    probe_live_status().0
+}
+
+fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>) {
     let mut targets: Vec<(SocketAddr, Option<String>)> = ledger_dir()
         .map(|d| discover_live_endpoints(&d))
         .unwrap_or_default();
@@ -2375,23 +2519,28 @@ pub fn query_live_status() -> Option<Value> {
         targets.push((fallback, None));
     }
     if targets.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .ok()?;
-    let client = reqwest::Client::builder()
+    else {
+        return (None, Vec::new());
+    };
+    let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(150))
         .timeout(Duration::from_millis(2_000))
         .build()
-        .ok()?;
+    else {
+        return (None, Vec::new());
+    };
     let expected_state_path =
         ledger_dir().map(|d| d.join("usage-state.json").display().to_string());
     rt.block_on(async {
         let mut matched: Vec<Value> = Vec::new();
+        let mut pending = Vec::new();
         let mut fallback_any: Option<Value> = None;
         for (probe_addr, token) in targets {
             let mut req = client.get(format!("http://{probe_addr}/api/status?flush=true"));
@@ -2407,7 +2556,7 @@ pub fn query_live_status() -> Option<Value> {
             let Ok(bytes) = resp.bytes().await else {
                 continue;
             };
-            let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
                 continue;
             };
             let matches_home = expected_state_path.as_deref().is_some_and(|exp| {
@@ -2417,20 +2566,22 @@ pub fn query_live_status() -> Option<Value> {
                     == Some(exp)
             });
             if matches_home {
+                if let Some(overlay) = val.pointer_mut("/usage_ledger/flush/pending")
+                    && let Ok(usage) = serde_json::from_value::<PendingUsage>(overlay.take())
+                {
+                    pending.push(usage);
+                }
                 matched.push(val);
             } else if fallback_any.is_none() {
                 fallback_any = Some(val);
             }
         }
-        if matched.len() == 1 {
-            matched.pop()
-        } else if matched.len() > 1 {
-            // Multiple live gateways share this HOME: we flushed ALL of them to disk;
-            // return None so `collect_quota_report` reads the merged on-disk totals.
-            None
-        } else {
-            fallback_any
-        }
+        let status = match matched.len() {
+            0 => fallback_any,
+            1 => matched.pop(),
+            _ => None,
+        };
+        (status, pending)
     })
 }
 
@@ -2582,7 +2733,7 @@ fn collect_quota_report(
     reg: &crate::registry::Registry,
     window: TimeWindow,
     query_upstream: bool,
-) -> QuotaReport {
+) -> Result<QuotaReport, String> {
     let now = now_ms();
     let dir = ledger_dir();
     let jsonl = dir.as_ref().map(|d| d.join("usage.jsonl"));
@@ -2594,10 +2745,67 @@ fn collect_quota_report(
         Vec::new()
     };
 
-    // Querying `/api/status` first lets a running gateway for this config dir
-    // flush any disk-full buffered events and provide its live in-memory snapshot,
-    // passively captured rate-limit headers, and recent requests.
-    let live_status = query_live_status();
+    // Flush before taking usage.lock. A gateway's in-memory snapshot can omit
+    // other writers, so use the shared disk prefix plus only uncommitted events.
+    let mut attempts = 0;
+    let (live_status, snap, today_totals, window_events) = loop {
+        let (live_status, pending) = probe_live_status();
+        let lock_file = dir
+            .as_deref()
+            .filter(|d| d.is_dir())
+            .and_then(|d| open_lock_file(&d.join("usage.lock")).ok());
+        let _guard = lock_file
+            .as_ref()
+            .and_then(|f| FileLockGuard::lock_exclusive(f).ok());
+        // A retry may have committed the overlay after the HTTP response.
+        // Re-probe instead of adding the same events to the newer disk prefix.
+        if !pending.is_empty() {
+            let epoch =
+                read_reset_epoch(dir.as_ref().map(|d| d.join("usage-reset.epoch")).as_deref());
+            let bytes = jsonl
+                .as_ref()
+                .and_then(|p| fs::metadata(p).ok())
+                .map_or(0, |m| m.len());
+            if pending
+                .iter()
+                .any(|p| p.epoch != epoch || p.jsonl_bytes != bytes)
+            {
+                attempts += 1;
+                if attempts >= 3 {
+                    return Err("usage ledger changed during quota read, retry the command".into());
+                }
+                continue;
+            }
+        }
+        let window_events = load_window_events(jsonl.as_deref());
+        let mut snap = if let Some(since) = window.since_ms(now) {
+            jsonl
+                .as_deref()
+                .and_then(|j| replay_jsonl_since(j, Some(since)))
+                .unwrap_or_default()
+        } else {
+            load_snapshot(state.as_deref(), jsonl.as_deref())
+        };
+        let mut today_totals = Bucket::default();
+        let today_since = TimeWindow::Today.since_ms(now).unwrap_or_default();
+        for ev in &window_events {
+            if ev.time_unix_ms >= today_since {
+                today_totals.apply_event(ev);
+            }
+        }
+        for overlay in pending {
+            if let Some(delta) = overlay.windows.get(window.as_str()) {
+                snap.merge_from(delta);
+            }
+            if let Some(today) = overlay.windows.get(TimeWindow::Today.as_str()) {
+                today_totals.merge_from(&today.totals);
+            }
+        }
+        if window == TimeWindow::Today {
+            today_totals = snap.totals.clone();
+        }
+        break (live_status, snap, today_totals, window_events);
+    };
     let expected_state_path = state.as_ref().map(|p| p.display().to_string());
     let live_matches_home = live_status
         .as_ref()
@@ -2606,58 +2814,6 @@ fn collect_quota_report(
             expected_state_path.is_some()
                 && ul.get("state_path").and_then(Value::as_str) == expected_state_path.as_deref()
         });
-
-    let all_snap = live_matches_home
-        .then(|| {
-            live_status
-                .as_ref()
-                .and_then(|s| s.get("usage_ledger"))
-                .and_then(|ul| serde_json::from_value::<LedgerSnapshot>(ul.clone()).ok())
-        })
-        .flatten()
-        .unwrap_or_else(|| {
-            let lock_file = dir
-                .as_deref()
-                .filter(|d| d.is_dir())
-                .and_then(|d| open_lock_file(&d.join("usage.lock")).ok());
-            let _guard = lock_file
-                .as_ref()
-                .and_then(|f| FileLockGuard::lock_exclusive(f).ok());
-            load_snapshot(state.as_deref(), jsonl.as_deref())
-        });
-
-    let window_events = load_window_events(jsonl.as_deref());
-    let snap = if let Some(since) = window.since_ms(now) {
-        if let Some(j) = jsonl.as_deref()
-            && j.is_file()
-        {
-            replay_jsonl_since(j, Some(since)).unwrap_or_default()
-        } else {
-            let mut s = LedgerSnapshot::default();
-            for ev in &window_events {
-                if ev.time_unix_ms >= since {
-                    s.apply(ev);
-                }
-            }
-            s
-        }
-    } else {
-        all_snap.clone()
-    };
-
-    let today_totals = if window == TimeWindow::Today {
-        snap.totals.clone()
-    } else if let Some(today_since) = TimeWindow::Today.since_ms(now) {
-        let mut b = Bucket::default();
-        for ev in &window_events {
-            if ev.time_unix_ms >= today_since {
-                b.apply_event(ev);
-            }
-        }
-        b
-    } else {
-        all_snap.totals.clone()
-    };
 
     let rate_limits: Vec<RateLimitWindow> = if live_matches_home {
         live_status
@@ -2757,7 +2913,7 @@ fn collect_quota_report(
         })
         .collect();
 
-    QuotaReport {
+    Ok(QuotaReport {
         window,
         snap,
         today_totals,
@@ -2772,7 +2928,7 @@ fn collect_quota_report(
         live_status: live_matches_home.then_some(live_status).flatten(),
         jsonl,
         state,
-    }
+    })
 }
 
 pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
@@ -2790,7 +2946,7 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
     }
 
     let window = args.window();
-    let report = collect_quota_report(&reg, window, !args.offline);
+    let report = collect_quota_report(&reg, window, !args.offline)?;
 
     if let Some(ExportFormat::Csv) = args.export {
         print!(
@@ -3376,7 +3532,7 @@ fn run_quota_watch(args: &QuotaArgs) -> Result<(), String> {
     let mut iter = 0u32;
     loop {
         let reg = crate::registry::load()?;
-        let report = collect_quota_report(&reg, window, !args.offline);
+        let report = collect_quota_report(&reg, window, !args.offline)?;
         let frame = render_watch_frame(&report, interval_secs);
         let mut stdout = io::stdout().lock();
         let _ = stdout.write_all(frame.as_bytes());
@@ -4071,6 +4227,88 @@ mod tests {
     }
 
     #[test]
+    fn invalid_usage_lock_keeps_records_pending_until_lock_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("usage.lock");
+        let log = dir.path().join("usage.jsonl");
+        let state = dir.path().join("usage-state.json");
+        fs::create_dir(&lock).unwrap();
+        let ledger = UsageLedger::try_open(Some(dir.path().to_path_buf())).unwrap();
+        let ctx = test_ctx("mock", None, "claude", None, Some("m"), None);
+        ledger.record_completion(&ctx, 200, false, 32, Some(10), Some(5));
+        let failed = ledger.flush();
+        assert_eq!(failed.status, FlushStatus::PendingRetry);
+        assert_eq!(failed.pending_events, 1);
+        assert!(
+            failed
+                .check_shutdown()
+                .unwrap_err()
+                .contains("pending_events=1")
+        );
+        assert!(!log.exists());
+        assert!(!state.exists());
+
+        fs::remove_dir(&lock).unwrap();
+        assert!(ledger.flush().is_persisted());
+        let before = (fs::read(&log).unwrap(), fs::read(&state).unwrap());
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        ledger.record_completion(&ctx, 200, false, 32, Some(20), Some(5));
+        assert_eq!(ledger.flush().status, FlushStatus::PendingRetry);
+        assert_eq!((fs::read(&log).unwrap(), fs::read(&state).unwrap()), before);
+        fs::remove_dir(&lock).unwrap();
+        assert!(ledger.shutdown().is_persisted());
+        let replayed = replay_jsonl(&log).unwrap();
+        assert_eq!(replayed.totals.requests, 2);
+        assert_eq!(replayed.totals.input_tokens, 30);
+    }
+
+    #[test]
+    fn overflow_remains_visible_after_replay_and_shutdown_until_epoch_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+        let external = open_lock_file(&dir.path().join("usage.lock")).unwrap();
+        let guard = FileLockGuard::lock_exclusive(&external).unwrap();
+        let ctx = test_ctx("mock", None, "claude", None, Some("m"), None);
+        for seq in 1..=FLUSHER_QUEUE_CAP as u64 + 3 {
+            ledger.record_completion(&ctx, 200, false, 32, Some(seq), Some(5));
+        }
+        drop(guard);
+        let outcome = ledger.flush();
+        assert_eq!(outcome.status, FlushStatus::Dropped);
+        assert_eq!(outcome.pending_events, 0);
+        assert_eq!(outcome.dropped_events, 3);
+        assert!(!outcome.is_persisted());
+        assert_eq!(outcome.to_json()["status"], "dropped");
+        assert!(
+            outcome
+                .check_shutdown()
+                .unwrap_err()
+                .contains("dropped_events=3")
+        );
+        assert_eq!(ledger.status_json()["persistence_status"], "dropped");
+        assert_eq!(ledger.status_json()["dropped_events"], 3);
+        let log = dir.path().join("usage.jsonl");
+        let replayed = replay_jsonl(&log).unwrap();
+        assert_eq!(replayed.totals.requests, FLUSHER_QUEUE_CAP as u64);
+        assert_eq!(
+            replayed.totals.input_tokens,
+            (4..=FLUSHER_QUEUE_CAP as u64 + 3).sum::<u64>()
+        );
+        let peer = UsageLedger::open(Some(dir.path().to_path_buf()));
+        peer.record_completion(&ctx, 200, false, 32, Some(20), Some(5));
+        assert!(peer.shutdown().is_persisted());
+        ledger.record_completion(&ctx, 200, false, 32, Some(30), Some(5));
+        assert_eq!(ledger.flush().dropped_events, 3);
+        assert_eq!(
+            replay_jsonl(&log).unwrap().totals.requests,
+            FLUSHER_QUEUE_CAP as u64 + 2
+        );
+        reset_ledger_dir(dir.path()).unwrap();
+        assert!(ledger.shutdown().is_persisted());
+    }
+
+    #[test]
     fn burst_16k_under_usage_lock_stall_has_zero_drops_strict_fifo_order_and_exact_state() {
         let dir = tempfile::tempdir().unwrap();
         let jsonl_path = dir.path().join("usage.jsonl");
@@ -4219,6 +4457,7 @@ mod tests {
         let mem_flush = mem.flush();
         assert_eq!(mem_flush.status, FlushStatus::Unavailable);
         assert!(!mem_flush.degraded);
+        assert!(mem.shutdown().check_shutdown().is_ok());
         assert_eq!(mem.status_json()["persistence_status"], "in_memory");
         assert!(mem.status_json()["jsonl_path"].is_null());
         assert!(mem.status_json()["state_path"].is_null());
@@ -4262,6 +4501,7 @@ mod tests {
         assert_eq!(deg_flush.status, FlushStatus::Unavailable);
         assert!(deg_flush.degraded);
         assert!(!deg_flush.is_persisted());
+        assert!(degraded.shutdown().check_shutdown().is_err());
     }
 
     #[cfg(unix)]

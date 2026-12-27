@@ -454,6 +454,14 @@ async fn track_d1_multiprocess_concurrent_ledger_and_sigkill_truncated_jsonl_rec
     assert!(kill_status.success());
     let _ = gw2.child.wait().await;
 
+    // Only gw1 is still live. Its local counters cover half the shared log.
+    let live_quota: Value =
+        serde_json::from_str(&run_cli_ok(home.path(), &["quota", "--json", "--offline"]).await)
+            .unwrap();
+    assert_eq!(live_quota["totals"]["requests"], 60);
+    assert_eq!(live_quota["totals"]["input_tokens"], 60 * 13);
+    assert_eq!(live_quota["by_provider"]["mp-openai"]["requests"], 60);
+
     // Simulate a mid-write crash tail with NO trailing newline left behind by the killed process.
     let cfg_dir = home.path().join(".config/magpie-rust");
     let jsonl_path = cfg_dir.join("usage.jsonl");
@@ -643,6 +651,21 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
     assert_eq!(st_ro["usage_ledger"]["flush"]["pending_events"], 10);
     assert_eq!(st_ro["usage_ledger"]["persistence_status"], "pending_retry");
 
+    // The CLI must include the retry buffer exactly once while disk still has two events.
+    for window in ["--today", "--7d", "--30d"] {
+        let quota: Value = serde_json::from_str(
+            &run_cli_ok(home.path(), &["quota", "--json", "--offline", window]).await,
+        )
+        .unwrap();
+        assert_eq!(quota["totals"]["requests"], 12);
+        assert_eq!(quota["totals"]["input_tokens"], 120);
+    }
+    let quota: Value =
+        serde_json::from_str(&run_cli_ok(home.path(), &["quota", "--json", "--offline"]).await)
+            .unwrap();
+    assert_eq!(quota["totals"]["requests"], 12);
+    assert_eq!(quota["totals"]["input_tokens"], 120);
+
     // Structured write failure event emitted cleanly without exposing `.tmp*`.
     let mut saw_warn = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -718,6 +741,93 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
     assert_eq!(q_healed["totals"]["requests"], 12);
     assert_eq!(q_healed["totals"]["input_tokens"], 120);
     assert_eq!(q_healed["totals"]["output_tokens"], 60);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_reports_pending_usage_after_final_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            Json(json!({
+                "id": "chatcmpl_shutdown",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+            }))
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let home = tempfile::tempdir().unwrap();
+    run_cli_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "shutdown-openai",
+            "--protocol",
+            "openai",
+            "--base-url",
+            &format!("http://{upstream_addr}"),
+            "--api-key",
+            "sk-shutdown",
+            "--models",
+            "gpt-4o",
+        ],
+    )
+    .await;
+    let mut gw = LiveGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let client = http_client();
+    let path = home.path().join(".config/magpie-rust/usage.jsonl");
+    for seq in 1..=2 {
+        client.post(gw.url("/v1/chat/completions"))
+            .json(&json!({"model":"shutdown-openai/gpt-4o","messages":[{"role":"user","content":seq.to_string()}]}))
+            .send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        let status: Value = client
+            .get(gw.url("/api/status?flush=true"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if seq == 1 {
+            assert_eq!(status["usage_ledger"]["flush"]["status"], "persisted");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        } else {
+            assert_eq!(status["usage_ledger"]["flush"]["pending_events"], 1);
+        }
+    }
+    let pid = gw.child.id().unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(5), gw.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code(), Some(1));
+    let mut stderr = String::new();
+    while let Some(line) = gw.stderr_lines.recv().await {
+        stderr.push_str(&line);
+    }
+    assert!(
+        stderr.contains("usage ledger shutdown failed after retry"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("pending_events=1"), "{stderr}");
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
 }
 
 // =========================================================================

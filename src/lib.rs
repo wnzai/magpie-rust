@@ -990,13 +990,14 @@ async fn serve(
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .fallback(logged_proxy)
         .with_state(state);
-    axum::serve(
+    let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(background::shutdown())
-    .await?;
-    shutdown_ledger.flush();
+    .await;
+    shutdown_ledger.shutdown().check_shutdown()?;
+    result?;
     Ok(())
 }
 
