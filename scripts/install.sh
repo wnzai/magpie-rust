@@ -62,10 +62,10 @@ if [ -z "$tag" ]; then
     esac
 fi
 case "$tag" in
-    *[!v0-9.]*) fail "expected a stable release tag such as v0.13.5" ;;
+    *[!v0-9.]*) fail "expected a stable release tag such as v0.14.0" ;;
 esac
 printf '%s\n' "$tag" | LC_ALL=C grep -Exq 'v[0-9]+\.[0-9]+\.[0-9]+' ||
-    fail "expected a stable release tag such as v0.13.5"
+    fail "expected a stable release tag such as v0.14.0"
 
 work_dir=$(mktemp -d)
 pending=
@@ -159,7 +159,11 @@ warn_stale_gateway() {
             else
                 printf 'Warning: running magpie-rust gateway is an older/unknown version (installed %s).\n' "$installed_tag"
             fi
-            printf 'The background daemon was not stopped automatically. Restart it to apply the upgrade:\n  magpie-rust down && magpie-rust up\n'
+            printf '%s\n' 'The background daemon was not stopped automatically.' \
+                'Check magpie-rust status --json --offline and save the listen address.' \
+                'When clients can pause, restart with the same home and settings:' \
+                '  magpie-rust down && magpie-rust up' \
+                'Repeat --listen ADDRESS on up if you used a custom address.'
             ;;
     esac
 }

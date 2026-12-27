@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag whose Android APK should be verified (e.g. v0.13.5). Leave empty for a dry build.
+        description: Release tag whose Android APK should be verified (e.g. v0.14.0). Leave empty for a dry build.
         required: false
   push:
     tags:
@@ -61,18 +61,32 @@ jobs:
         run: |
           import json
           import os
+          from pathlib import Path
           import re
           import subprocess
+          import xml.etree.ElementTree as ET
 
           metadata = subprocess.check_output(["cargo", "+stable", "metadata", "--locked", "--no-deps", "--format-version", "1"])
           version = next(package["version"] for package in json.loads(metadata)["packages"] if package["name"] == "magpie-rust")
           for path in ("app/package.json", "app/package-lock.json", "app/src-tauri/tauri.conf.json"):
               with open(path, encoding="utf-8") as manifest:
-                  if json.load(manifest)["version"] != version:
+                  data = json.load(manifest)
+                  if data["version"] != version:
                       raise SystemExit(f"{path} must match v{version}")
+                  if path == "app/package-lock.json" and data["packages"][""]["version"] != version:
+                      raise SystemExit(f"{path} root package must match v{version}")
           desktop = subprocess.check_output(["cargo", "+stable", "metadata", "--locked", "--no-deps", "--format-version", "1", "--manifest-path", "app/src-tauri/Cargo.toml"])
           if json.loads(desktop)["packages"][0]["version"] != version:
               raise SystemExit(f"Desktop must match v{version}")
+          android = ET.parse("mobile/android/AndroidManifest.xml").getroot()
+          namespace = "{http://schemas.android.com/apk/res/android}"
+          code = android.get(namespace + "versionCode", "")
+          if android.get(namespace + "versionName") != version or not re.fullmatch(r"[1-9][0-9]*", code):
+              raise SystemExit(f"Android requires versionName={version} and a positive versionCode")
+          notes = Path(f"docs/releases/v{version}.md")
+          apk = f"magpie-rust-android-v{version}-vc{code}-release.apk"
+          if apk not in notes.read_text(encoding="utf-8"):
+              raise SystemExit(f"{notes} must list {apk}")
           if os.environ["GITHUB_EVENT_NAME"] == "push":
               if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or os.environ["GITHUB_REF"] != f"refs/tags/v{version}":
                   raise SystemExit(f"Release tag must match the stable Cargo version v{version}")

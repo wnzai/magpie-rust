@@ -17,17 +17,31 @@ Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 
 
 그룹의 첫 서버가 HTTP 429를 반환하면 예비 서버를 시도할 수 있습니다. 기본 설정에서는 503을 반환한 POST를 다른 제공자에게 재전송하지 않습니다.
 
-**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 대화형 데모(시뮬레이션)](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 웹사이트](https://wnzai.github.io/magpie-rust/?lang=ko)** · **[🕹️ 대화형 데모(시뮬레이션)](https://wnzai.github.io/magpie-rust/?lang=ko#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)** · **[⭐ Star](https://github.com/wnzai/magpie-rust)**
 
-[릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md)
+[릴리스 노트](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [열린 이슈](https://github.com/wnzai/magpie-rust/issues) · [열린 PR](https://github.com/wnzai/magpie-rust/pulls) · [기여하기](CONTRIBUTING.md)
 
 </div>
 
-### 변경 사항 · v0.13.5
+### 변경 사항 · v0.14.0
 
-데스크톱 앱이나 `provider update`로 제공자 하나를 편집합니다. `guard on rules.json`으로 네이티브 `block-patterns` 규칙을 켜고 게이트웨이를 재시작하세요. JavaScript 훅에는 여전히 원본 Magpie가 필요합니다. 플러그인 로그인과 실행을 위해 원본 Magpie를 계속 실행하세요. 선택한 모델의 Chat Completions와 SSE만 로컬 루프백으로 중계합니다.
+업그레이드·원장 점검·다운그레이드 절차는 [v0.14.0 릴리스 노트](docs/releases/v0.14.0.md)를 참고하세요.
 
-**[v0.12.7](docs/releases/v0.12.7.md)**
+- **Rust/Tauri 네이티브 MCP 및 클라이언트 연결(Bun/Node 불필요):** 빈 레지스트리로 시작하는 stdio 라우터(`mcp serve`), 선택형 루프백 HTTP 세션(`mcp hub`), `--on-demand` 검색, 읽기 전용 `mcp doctor --probe`, `mcp pin` 변조 차단, OpenWork 포함 6개 클라이언트용 충돌 방지 `mcp-client` 연결(자동 승인 플래그 없음), 오프라인 데스크톱 **Extensions** 탭.
+  ```sh
+  magpie-rust mcp add local --client openwork -- /abs/path/to/server --stdio
+  magpie-rust mcp doctor --probe local --json
+  magpie-rust mcp-client preview openwork --project /abs/path/to/workspace
+  ```
+  [MCP 라우터](docs/mcp.md) · [Hub](docs/mcp-hub.md) · [온디맨드 도구](docs/mcp-on-demand.md) · [클라이언트 연결 및 OpenWork](docs/mcp-client.md) · [데스크톱 Extensions](docs/desktop-extensions.md)
+- **선택형 로컬 Bun 호스트(`plugin host`, 기본 비활성):** 별도 설치된 Bun 필요(사용자 OS 권한으로 실행, 샌드박스 아님). SHA-256 검토·승인(`inspect` → `trust` → `enable`) 및 Magpie-Rust 업데이트 없는 독립 버전 전환·복원(`unpack`/`update`/`rollback`)을 지원하며 OpenCode 도구 플러그인(`plugin host mcp`), 명시적 API 키 Chat/SSE 제공자(`plugin host serve`), 오프라인 `cases.json` 검사(`check-middleware`), 포그라운드 `POST /v1/chat/completions` 미들웨어(`serve --middleware`)를 다룹니다.
+  ```sh
+  magpie-rust plugin host inspect /abs/path/to/plugin --json
+  magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
+  magpie-rust plugin host enable --name calc
+  ```
+  [로컬 Bun 플러그인/미들웨어](docs/plugin-host.md) · [제공자 호스트](docs/plugin-provider-host.md) · [워커 재사용](docs/plugin-reuse-experiment.md)
+- **원본 Magpie 루프백 브리지:** 플러그인 OAuth 로그인, 관리형 계정/자동 업데이트, 전체 `moejs`/`magpie.hooks`, GUI 페이지, Library 동기화가 필요할 때만 유지하세요. [플러그인 브리지](docs/plugin-bridge.md)
 
 업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요.
 
@@ -41,22 +55,22 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 
 ### 어떤 기능을 이전할 수 있나요?
 
-출시된 버전을 비교합니다. 플러그인 호스트나 MCP 라우터, 의도 기반 라우팅에 의존한다면 Magpie를 계속 사용하세요.
+Magpie-Rust v0.14.0과 yetone/magpie v0.1.7847을 비교합니다. 순수 Rust MCP 라우터/Hub, OpenWork 지원 `mcp-client` 연결, 데스크톱 확장 UI 및 선택형 로컬 Bun 도구/Chat 제공자/Chat 미들웨어 호스트를 사용할 수 있으며, 플러그인 OAuth 로그인, 전체 JS/`magpie.hooks`, GUI 페이지, Library 동기화 및 의도 기반 라우팅에는 Magpie를 유지하세요.
 
-Magpie-Rust v0.13.5 · yetone/magpie v0.1.7769 · [비교 자료](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [테스트 근거](docs/migration.md)
+Magpie-Rust v0.14.0 · yetone/magpie v0.1.7847 · [비교 자료](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [테스트 근거](docs/migration.md)
 
 | 기능 | 지원 범위 | 이전 방법 |
 | --- | --- | --- |
 | API 키와 모델 | 지원 | 지원하는 Anthropic Messages, OpenAI Chat 및 Responses 제공자, 키 풀, 모델 목록과 quotaGroups를 가져올 수 있습니다. 건너뛴 항목을 확인하세요. 데스크톱 앱이나 `provider update`로 제공자 하나를 편집합니다. [↗](docs/provider-edit.md) |
-| 클라이언트 설정 | 부분 지원 | 위의 네 CLI 어댑터를 사용하세요. Pi 등의 다른 연동에는 Magpie를 유지하세요. |
+| 클라이언트 설정 | 부분 지원 | HTTP 게이트웨이는 위 4개 CLI 어댑터를 지원합니다. `mcp-client`는 OpenWork 포함 6개 클라이언트(`openwork`, `opencode`, `claude`, `codex`, `gemini`, `cursor`)의 MCP 설정을 충돌 방지·자동 승인 없이 연결합니다. Pi 등은 Magpie를 유지하세요. [↗](docs/mcp-client.md) |
 | 그룹 라우팅 | 부분 지원 | 단일 단계 그룹을 다시 만드세요. order는 failover로, rotate는 round-robin으로 바꾸고 usage와 `pace` 설정을 확인하세요. `smart`, 중첩 그룹, 의도 분류는 지원하지 않습니다. |
 | OAuth와 구독 | 부분 지원 | Codex, Claude, Gemini 자격 증명을 가져올 수 있습니다. 모델과 프로토콜을 확인하세요. Copilot과 플러그인 로그인에는 Magpie를 유지하세요. |
-| 제공자 플러그인 | 부분 지원 | OpenCode 인증 플러그인이나 pi 패키지용 Bun 호스트가 없습니다. 지원되는 엔드포인트를 사용하거나 Magpie를 유지하세요. 플러그인 로그인과 실행을 위해 원본 Magpie를 계속 실행하세요. 선택한 모델의 Chat Completions와 SSE만 로컬 루프백으로 중계합니다. [↗](docs/plugin-bridge.md) |
-| 게이트웨이 미들웨어 | 부분 지원 | JavaScript `onRequest`, `onEvent`, `onResponse` 훅이 없습니다. 전환 전에 사용자 정의 변환 규칙을 확인하세요. `guard on rules.json`으로 네이티브 `block-patterns` 규칙을 켜고 게이트웨이를 재시작하세요. JavaScript 훅에는 여전히 원본 Magpie가 필요합니다. [↗](docs/block-patterns.md) |
-| 플러그인 도구와 확장 | 미지원 | 플러그인 도구 실행, 사용자 정의 에이전트 어댑터, 런타임 확장 및 플러그인 페이지를 지원하지 않습니다. |
+| 제공자 플러그인 | 부분 지원 | 선택형 로컬 Bun `plugin host serve`로 검토된 Chat/SSE 제공자(명시적 API 키)를 호스팅할 수 있습니다(OAuth, 갱신, 사용량, SDK 변환 제외). 플러그인 로그인과 전체 제공자 플러그인은 원본 Magpie + 루프백 브리지를 사용하세요. [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md) |
+| 게이트웨이 미들웨어 | 부분 지원 | 네이티브 `block-patterns`, 오프라인 `cases.json` 검사(`check-middleware`), 선택형 포그라운드 Bun `serve --middleware`(직접 루프백 `POST /v1/chat/completions` 일반 텍스트 `request`/`response`/`both`/`event` 한정). 전체 `moejs`/도구 인자 재작성, 기타 프로토콜, `magpie.hooks`에는 원본 Magpie가 필요합니다. [↗](docs/block-patterns.md) · [↗](docs/plugin-host.md#gateway-middleware) |
+| 플러그인 도구와 확장 | 부분 지원 | 선택형 로컬 Bun `plugin host mcp`로 검토된 OpenCode 도구 플러그인을 MCP stdio로 실행하며 SHA-256 승인 및 독립 `unpack`/`update`/`rollback`을 지원합니다. `skills:read`, 공유 JS 세션, 사용자 정의 에이전트 어댑터, 런타임 확장, 플러그인 페이지는 미지원입니다. [↗](docs/plugin-host.md) |
 | 클라이언트 플러그인 | 미지원 | Library에서 Claude 플러그인이나 Pi 패키지를 동기화할 수 없습니다. 클라이언트 확장을 따로 관리하세요. |
-| MCP와 라이브러리 | 미지원 | MCP Hub, 서버 동기화, 스킬 공유가 없습니다. 클라이언트 MCP 설정을 유지하고 프로토콜 변환 전에 도구 지원을 확인하세요. |
-| 공유와 동기화 | 부분 지원 | LAN 호출자 키에 일일 토큰과 월간 USD 한도를 설정할 수 있습니다. 원격 설정과 WebDAV 또는 S3 동기화에는 Magpie를 유지하세요. |
+| MCP와 라이브러리 | 부분 지원 | 네이티브 Rust `mcp serve` stdio 라우터, 선택형 루프백 `mcp hub`, `--on-demand`, `mcp doctor --probe`, `mcp pin`, 6개 클라이언트 `mcp-client`(OpenWork 포함), 데스크톱 Extensions 탭을 제공합니다. MCP OAuth, SSE 전송, 원격/LAN MCP 공유, Library/스킬 동기화는 제외됩니다. [↗](docs/mcp.md) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
+| 공유와 동기화 | 부분 지원 | LAN 호출자 키에 일일 토큰과 월간 USD 한도를 설정할 수 있습니다(`mcp hub`는 루프백 전용). 원격 설정과 WebDAV 또는 S3 동기화에는 Magpie를 유지하세요. |
 
 ### 클라이언트 하나로 시작
 
@@ -90,7 +104,7 @@ Windows x64에서는 CLI ZIP 또는 데스크톱 MSI를 내려받고 설치 전�
 
 ```sh
 brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# 또는: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5
+# 또는: curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
 # 계정 추가(키는 환경 변수에만)
 magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
 magpie-rust provider add openai --api-key-env OPENAI_API_KEY
@@ -111,19 +125,19 @@ macOS arm64 / x86_64 · Linux x86_64. 스크립트가 `.sha256`을 검증한 뒤
 
 > github.com/wnzai/magpie-rust에서 `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` 또는 체크섬 검증 스크립트로 magpie-rust를 설치해 줘. `magpie-rust provider add`로 프로바이더를 추가하고 페일오버 그룹을 만든 뒤 `magpie-rust claude group/<name>`으로 에이전트를 연결해. `magpie-rust up`과 `magpie-rust doctor`를 실행하고, 유료 요청 없이 `magpie-rust quota`를 보여 줘.
 
-### 다운로드 (v0.13.5)
+### 다운로드 (v0.14.0)
 
 | macOS | Windows | Linux | Android 차단기 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **macOS 데스크톱** · macOS에서는 먼저 DMG의 SHA-256을 같은 릴리스의 `SHA256SUMS.txt`와 대조하세요. DMG는 미서명입니다. 마운트한 뒤 내부 `.app`에 `codesign --verify --deep --strict`를 실행하세요. `.app`과 실행 파일 두 개에는 ad-hoc 서명만 있으며 Apple Developer ID 서명과 Apple 공증은 없습니다. 이 서명은 개발자 신원을 증명하지 못하며 Gatekeeper의 실행 허용을 보장하지 않습니다.
 >
 > 스크립트는 마운트 전에 DMG를 `SHA256SUMS.txt`와 대조하고 기존 설정을 유지합니다. [macOS 검증 절차](docs/deployment.md#macos-desktop-dmg)를 참조하세요.
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- --desktop v0.13.5
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- --desktop v0.14.0
 > ```
 
 > [!NOTE]
@@ -175,11 +189,11 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 Linux x86_64 · macOS arm64 — 최신 릴리스를 .sha256으로 검증하고 ~/.local/bin에 설치합니다.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
 magpie-rust --version
 ```
 
-필요하면 출력된 `export PATH=...`로 `~/.local/bin`을 추가하세요. 버전 고정 예시 `... | sh -s -- v0.13.5`
+필요하면 출력된 `export PATH=...`로 `~/.local/bin`을 추가하세요. 버전 고정 예시 `... | sh -s -- v0.14.0`
 
 Windows x86_64 — ZIP과 .sha256을 내려받아 Get-FileHash로 검증하세요. [배포 안내](docs/deployment.md#install-a-github-release)
 
@@ -285,11 +299,22 @@ curl --fail http://127.0.0.1:8787/healthz
 
 [배포 안내](docs/deployment.md) · [지원 플랫폼](docs/support-matrix.md) · [아키텍처](docs/architecture.md)
 
+## 확장 기능, MCP 및 선택형 로컬 Bun 호스트
+
+Magpie-Rust는 세 가지 실행 계층을 명확히 분리하며 모두 필요 시에만 켭니다.
+
+- **Rust/Tauri 네이티브 계층(기본, Bun/Node 불필요):** HTTP 게이트웨이, 네이티브 [`block-patterns`](docs/block-patterns.md), 내장 [`mcp serve`](docs/mcp.md) stdio 라우터(빈 레지스트리로 시작, 클라이언트별 `--allow`/`--limit`, 읽기 전용 `mcp doctor --probe`, `mcp pin` 변조 차단), 선택형 루프백 [`mcp hub`](docs/mcp-hub.md)(클라이언트별 토큰 파일, `--idle` 회수, 명시적 `--share-stateless`), 선택형 [`--on-demand`](docs/mcp-on-demand.md) 검색(`find_tools` + `tools/list` 갱신), 6개 클라이언트용 [`mcp-client`](docs/mcp-client.md), 데스크톱 **Extensions** 탭([`desktop-extensions.md`](docs/desktop-extensions.md)).
+- **선택형 로컬 Bun 호스트(`plugin host`, 기본 비활성):** 별도 설치된 Bun 사용(OS 사용자 권한으로 실행, 샌드박스 아님, 자동 다운로드·온라인 마켓 없음). `inspect` → `trust --sha256`(비활성 등록) → 명시적 `enable`이 필요하며, Magpie-Rust를 업데이트하지 않고도 `unpack`/`update`/`rollback --accept`로 독립 버전 전환·복원이 가능합니다. 검토된 OpenCode 도구 플러그인(`plugin host mcp`, 선택형 무상태 `--reuse-idle-ms`), 명시적 API 키 Chat/SSE 제공자(`plugin host serve`), 오프라인 `cases.json` 검사(`check-middleware`), 포그라운드 `POST /v1/chat/completions` 미들웨어(`serve --middleware`)를 지원합니다.
+- **원본 Magpie 루프백 브리지(`plugin discover`/`add`):** 플러그인 OAuth 로그인, 관리형 계정/자동 업데이트, 전체 `moejs`/`magpie.hooks`, GUI 페이지, Library 동기화가 필요할 때만 병행하세요([`plugin-bridge.md`](docs/plugin-bridge.md)).
+- **승인 경계 및 OpenWork:** `mcp-client`는 자동 승인 플래그를 기록하지 않습니다(Claude `.mcp.json`은 승인 대기, Codex는 신뢰 프로젝트 필요, Gemini는 `trust` 생략, 선택형 `mcp-client deskdive-guide`도 DeskDive 로컬 HUD `Confirm` 유지). OpenWork는 `--project <WORKSPACE>` 평면 `mcp` 형식만 지원하며 `runtime.sqlite`를 수정하지 않고 UTF-8 BOM 및 혼합 형식을 거부합니다(수정 후 OpenWork에서 **Reload engine** 실행).
+
+[MCP 라우터](docs/mcp.md) · [클라이언트 연결 및 OpenWork](docs/mcp-client.md) · [루프백 MCP Hub](docs/mcp-hub.md) · [온디맨드 도구](docs/mcp-on-demand.md) · [로컬 Bun 플러그인/미들웨어](docs/plugin-host.md) · [Bun 제공자 호스트](docs/plugin-provider-host.md) · [워커 재사용](docs/plugin-reuse-experiment.md) · [원본 Magpie 브리지](docs/plugin-bridge.md) · [데스크톱 Extensions UI](docs/desktop-extensions.md)
+
 <a id="desktop"></a>
 
 ## Magpie-Rust Desktop
 
-[`app/`](app/) — Tauri 2에서 같은 magpie-rust 실행 파일을 시작하거나 중지하고 magpie-rust init과 같은 설정을 저장합니다. 연결 명령을 복사하고 한도와 중복 감지 기간을 조정할 수 있습니다. 대시보드는 매초 GET /api/status로 작업별 한도, 연결 상태, p50/p99 지연 시간과 최근 요청을 확인합니다. 차단된 요청은 사유와 함께 빨간색으로 표시합니다. 시스템 테마를 따르며 상단에서 8개 언어를 선택할 수 있습니다.
+[`app/`](app/) — Tauri 2에서 같은 magpie-rust 실행 파일을 시작하거나 중지하고 magpie-rust init과 같은 설정을 저장합니다. 연결 명령을 복사하고 한도와 중복 감지 기간을 조정할 수 있습니다. 새로 추가된 **Extensions** 탭([`desktop-extensions.md`](docs/desktop-extensions.md))은 업스트림 설정 전에도 오프라인으로 열리며 6개 클라이언트별 MCP 가시성과 로컬 플러그인 신뢰 변동을 표시합니다(비밀값·`argv`·로컬 소스 경로 미노출). 활성/비활성 전환 전 인라인 확인을 요구하고 클릭 시에만 연결 확인(`mcp doctor --probe`, 도구 호출 없음)을 수행합니다. 대시보드는 매초 GET /api/status로 작업별 한도, 연결 상태, p50/p99 지연 시간과 최근 요청을 확인합니다. 차단된 요청은 사유와 함께 빨간색으로 표시합니다. 시스템 테마를 따르며 상단에서 8개 언어를 선택할 수 있습니다.
 
 <table><tr>
 <td width="78%"><picture>
@@ -304,7 +329,7 @@ curl --fail http://127.0.0.1:8787/healthz
 
 <sub>Magpie-Rust Desktop v0.12.3 실제 화면 (모의 상태 데이터로 렌더링, 실제 유료 호출 아님): 되돌릴 수 있는 클라이언트 연결, 장애 조치 기록, 작업별 예산, 로컬에서 차단된 요청.</sub>
 
-[Magpie-Rust Desktop v0.13.5](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.14.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 [macOS 검증 절차](docs/deployment.md#macos-desktop-dmg)를 참조하세요. Windows 설치 파일은 미서명이며 SmartScreen에서 경고가 표시될 수 있습니다.
 
@@ -452,9 +477,13 @@ Claude Code, Codex, OpenCode는 `429`를 업스트림 속도 제한으로 판단
 
 | 문서 | 설명 |
 | --- | --- |
-| [릴리스 노트 (`v0.13.5`)](docs/releases/v0.13.5.md) | 데스크톱 앱이나 `provider update`로 제공자 하나를 편집합니다. `guard on rules.json`으로 네이티브 `block-patterns` 규칙을 켜고 게이트웨이를 재시작하세요. JavaScript 훅에는 여전히 원본 Magpie가 필요합니다. 플러그인 로그인과 실행을 위해 원본 Magpie를 계속 실행하세요. 선택한 모델의 Chat Completions와 SSE만 로컬 루프백으로 중계합니다. |
+| [릴리스 노트 (`v0.14.0`)](docs/releases/v0.14.0.md) | 네이티브 MCP 라우터/Hub/온디맨드/pin/probe, `mcp-client` 및 OpenWork, 데스크톱 Extensions, 선택형 Bun 호스트, 원장 점검 및 업그레이드/롤백 절차 |
 | [변경 기록 (CHANGELOG)](CHANGELOG.md) | 버전별 전체 변경 이력 |
-| [마이그레이션 및 검증 가이드](docs/migration.md) | 기능 비교(`v0.13.5` vs `yetone/magpie v0.1.7769`), 로컬 429/503 테스트, 롤백 절차 및 CLI 크기 확인 |
+| [마이그레이션 및 검증 가이드](docs/migration.md) | 실행 모드, 기능 비교(`v0.14.0` vs `yetone/magpie v0.1.7847`), 로컬 테스트, 롤백 절차 및 CLI 크기 확인 |
+| [MCP 라우팅 및 Hub](docs/mcp.md) | stdio 라우터, 클라이언트별 정책, `--probe`, `pin`, [루프백 Hub](docs/mcp-hub.md), [온디맨드 검색](docs/mcp-on-demand.md) |
+| [MCP 클라이언트 연결 및 OpenWork](docs/mcp-client.md) | OpenWork 포함 6개 클라이언트 충돌 방지 `mcp-client` 연결·해제 및 선택형 읽기 전용 DeskDive 스니펫 |
+| [로컬 Bun 플러그인 및 미들웨어](docs/plugin-host.md) | 선택형 Bun 도구 호스트, 독립 `unpack`/`update`/`rollback`, Chat 미들웨어, [제공자 호스트](docs/plugin-provider-host.md), [워커 재사용](docs/plugin-reuse-experiment.md), [원본 브리지](docs/plugin-bridge.md) |
+| [데스크톱 Extensions 패널](docs/desktop-extensions.md) | 오프라인 확장 UI, 인라인 확인, 클릭식 연결 검사 및 CLI 계약 |
 | [아키텍처](docs/architecture.md) | 요청 흐름, 가드레일, 브리지 경계, 일시 중지 게이트 |
 | [배포 가이드](docs/deployment.md) | 프리빌트 바이너리, Docker Compose, 헬스 체크, 격리 옵션 |
 | [지원 매트릭스](docs/support-matrix.md) | 검증된 플랫폼, 클라이언트 버전, 기능 지원 범위 |

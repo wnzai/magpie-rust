@@ -17,17 +17,31 @@
 
 主要服務回傳 HTTP 429 時，路由群組可嘗試備援服務。預設情況下，收到 503 的 POST 請求不會重送給另一家服務。
 
-**[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[🕹️ 線上模擬展示](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk)** · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
+**[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[🕹️ 線上模擬展示](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[⬇️ macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[⬇️ Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[⬇️ Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[⬇️ Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)** · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
 
-[發行說明](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) · [開放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [開放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [參與貢獻](CONTRIBUTING.md)
+[發行說明](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · [開放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [開放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [參與貢獻](CONTRIBUTING.md)
 
 </div>
 
-### 本次更新 · v0.13.5
+### 本次更新 · v0.14.0
 
-在桌面版或用 `provider update` 單獨編輯一個供應商。用 `guard on rules.json` 啟用原生 `block-patterns` 規則並重新啟動閘道。JavaScript 掛鉤仍需原版 Magpie。外掛登入和執行需要原版 Magpie 持續運作。僅能透過本機回送介面橋接所選模型的 Chat Completions 和 SSE。
+升級、台帳驗證與回退步驟見 [v0.14.0 發行說明](docs/releases/v0.14.0.md)。
 
-**[v0.12.7](docs/releases/v0.12.7.md)**
+- **Rust/Tauri 原生 MCP 與用戶端接線（無須 Bun/Node）：** 空表啟動 stdio 路由（`mcp serve`）、選用回送 HTTP 工作階段（`mcp hub`）、`--on-demand` 按需發現、唯讀 `mcp doctor --probe`、`mcp pin` 漂移攔截、支援 6 類用戶端（`openwork`、`opencode`、`claude`、`codex`、`gemini`、`cursor`）的防衝突 `mcp-client` 接線（不寫自動核准），以及桌面端離線 **擴充** 面板。
+  ```sh
+  magpie-rust mcp add local --client openwork -- /abs/path/to/server --stdio
+  magpie-rust mcp doctor --probe local --json
+  magpie-rust mcp-client preview openwork --project /abs/path/to/workspace
+  ```
+  [MCP 路由](docs/mcp.md#中文) · [回送 Hub](docs/mcp-hub.md) · [按需發現](docs/mcp-on-demand.md) · [用戶端接線與 OpenWork](docs/mcp-client.md) · [桌面端擴充](docs/desktop-extensions.md#中文)
+- **選用本機 Bun 宿主（`plugin host`，預設關閉）：** 需另行安裝 Bun（以目前使用者權限執行，非沙箱）。按 SHA-256 審閱啟用（`inspect` → `trust` → `enable`），支援不升級 Magpie-Rust 獨立切換與回退外掛版本（`unpack`/`update`/`rollback`）。涵蓋 OpenCode 工具外掛（`plugin host mcp`）、顯式 API 金鑰的 Chat/SSE 供應商（`plugin host serve`）、離線 `cases.json` 檢查（`check-middleware`）與前景 `POST /v1/chat/completions` 中介軟體（`serve --middleware`）。
+  ```sh
+  magpie-rust plugin host inspect /abs/path/to/plugin --json
+  magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST
+  magpie-rust plugin host enable --name calc
+  ```
+  [本機 Bun 中介軟體](docs/plugin-host.zh-CN.md) · [本機 Bun 外掛宿主](docs/plugin-host.md) · [供應商宿主](docs/plugin-provider-host.md) · [Worker 重用](docs/plugin-reuse-experiment.md)
+- **原版 Magpie 回送橋接：** 僅在需要外掛 OAuth 登入、託管帳號/自動更新、完整 `moejs`/`magpie.hooks`、GUI 頁面或 Library 同步時保留原版運作。[原版橋接](docs/plugin-bridge.md#中文)
 
 升級後，若舊版閘道仍在執行，status、doctor 和 up 會提示版本不符。用 `magpie-rust down && magpie-rust up` 重新啟動。Homebrew 7 安裝前先執行 `brew trust wnzai/tap`。
 
@@ -41,22 +55,22 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 
 ### 哪些功能可以遷移？
 
-下表對照已發行版本。依賴原版外掛執行環境、MCP 路由或意圖路由時，請保留 Magpie。
+下表對照 Magpie-Rust v0.14.0 與 yetone/magpie v0.1.7847。Magpie-Rust 提供純 Rust MCP 路由/Hub、含 OpenWork 的 `mcp-client` 接線、桌面端擴充入口，以及選用本機 Bun 工具/Chat 供應商/Chat 中介軟體宿主；外掛 OAuth 登入、完整 JS/`magpie.hooks`、GUI 頁面、Library 同步與意圖路由仍需保留 Magpie。
 
-Magpie-Rust v0.13.5 · yetone/magpie v0.1.7769 · [對照來源](https://github.com/yetone/magpie/blob/v0.1.7769/docs/reference.md) · [測試依據](docs/migration.md)
+Magpie-Rust v0.14.0 · yetone/magpie v0.1.7847 · [對照來源](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [測試依據](docs/migration.md)
 
 | 功能 | 支援程度 | 遷移建議 |
 | --- | --- | --- |
 | API 金鑰與模型 | 對齊 | 可匯入支援的 Anthropic Messages、OpenAI Chat 和 Responses 供應商、金鑰池、模型清單和 `quotaGroups`。檢查略過的項目。在桌面版或用 `provider update` 單獨編輯一個供應商。 [↗](docs/provider-edit.md) |
-| 用戶端設定 | 部分 | 可用上面四種 CLI 介接器。Pi 等其他整合繼續使用 Magpie。 |
+| 用戶端設定 | 部分 | HTTP 閘道支援 Claude Code、Codex、OpenCode、Gemini CLI；`mcp-client` 支援 6 類用戶端（`openwork`、`opencode`、`claude`、`codex`、`gemini`、`cursor`）防衝突 MCP 接線且不寫自動核准。Pi 等其他整合繼續使用 Magpie。 [↗](docs/mcp-client.md) |
 | 群組路由 | 部分 | 手動重建單層群組。`order` 對應 `failover`，`rotate` 對應 `round-robin`。核對 `usage` 和 `pace` 設定。缺少 `smart`、巢狀群組和意圖分類器。 |
 | OAuth 與訂閱 | 部分 | 可匯入 Codex、Claude 或 Gemini 憑證。核對模型與協定。Copilot 和外掛登入繼續使用 Magpie。 |
-| 供應商外掛 | 部分 | 沒有執行 OpenCode 驗證外掛或 pi 套件的 Bun 環境。改用支援的端點或保留 Magpie。外掛登入和執行需要原版 Magpie 持續運作。僅能透過本機回送介面橋接所選模型的 Chat Completions 和 SSE。 [↗](docs/plugin-bridge.md) |
-| 閘道中介軟體 | 部分 | 沒有 JavaScript 的 `onRequest`、`onEvent` 和 `onResponse` 掛鉤。遷移前核對自訂改寫規則。用 `guard on rules.json` 啟用原生 `block-patterns` 規則並重新啟動閘道。JavaScript 掛鉤仍需原版 Magpie。 [↗](docs/block-patterns.md) |
-| 外掛工具與擴充 | 缺少 | 不執行外掛工具，不支援自訂用戶端介接器、執行階段擴充或外掛頁面。 |
+| 供應商外掛 | 部分 | 選用本機 Bun `plugin host serve` 支援已審閱的顯式 API 金鑰 Chat/SSE 供應商（不含 OAuth、重新整理、用量與協定轉換）。外掛登入與完整供應商外掛繼續使用原版 Magpie + 本機回送橋接。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
+| 閘道中介軟體 | 部分 | 原生 `block-patterns` 規則、離線 `cases.json` 檢查（`check-middleware`）及前景按需開啟的 Bun `serve --middleware`（僅回送直連 `POST /v1/chat/completions` 純文字 `request`/`response`/`both`/`event`）。`moejs` 完整掛鉤、工具參數改寫、其他協定與 `magpie.hooks` 仍需原版 Magpie。 [↗](docs/block-patterns.md) · [↗](docs/plugin-host.zh-CN.md) |
+| 外掛工具與擴充 | 部分 | 選用本機 Bun `plugin host mcp` 經 MCP stdio 執行已審閱的 OpenCode 工具外掛，支援 SHA-256 核准與 `unpack`/`update`/`rollback` 獨立版本切換回退。不支援 `skills:read`、共享 JS 工作階段、自訂用戶端介接器、執行階段擴充或外掛頁面。 [↗](docs/plugin-host.md) |
 | 用戶端外掛 | 缺少 | 不提供 Library 的 Claude 外掛或 Pi 套件同步。用戶端擴充功能需單獨管理。 |
-| MCP 與資源庫 | 缺少 | 沒有 MCP Hub、伺服器同步或共享技能。保留用戶端 MCP 設定，跨協定轉送前測試工具支援情況。 |
-| 共享與同步 | 部分 | 區域網路呼叫端金鑰支援每日 token 和每月美元額度。遠端設定和 WebDAV 或 S3 同步請保留 Magpie。 |
+| MCP 與資源庫 | 部分 | 原生 Rust `mcp serve` stdio 路由、選用回送 `mcp hub`、`--on-demand`、`mcp doctor --probe`、`mcp pin`、6 用戶端 `mcp-client`（含 OpenWork）及桌面端擴充面板。不含 MCP OAuth、SSE 傳輸、遠端/區域網路 MCP 共享或 Library/共享技能同步。 [↗](docs/mcp.md#中文) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
+| 共享與同步 | 部分 | 區域網路呼叫端金鑰支援每日 token 和每月美元額度（`mcp hub` 僅限本機回送）。遠端設定和 WebDAV 或 S3 同步請保留 Magpie。 |
 
 ### 先試一個用戶端
 
@@ -90,7 +104,7 @@ Windows x64 可下載 CLI ZIP 或桌面版 MSI，安裝前請核對雜湊值。
 
 ```sh
 brew trust wnzai/tap && brew install wnzai/tap/magpie-rust
-# 或：curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5
+# 或：curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
 # 新增帳號（金鑰只放在環境變數裡）
 magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
 magpie-rust provider add openai --api-key-env OPENAI_API_KEY
@@ -111,19 +125,19 @@ magpie-rust up && magpie-rust doctor && magpie-rust quota
 
 > 從 github.com/wnzai/magpie-rust 安裝 magpie-rust（透過 `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` 或驗證 checksum 的安裝腳本），用 `magpie-rust provider add` 新增我的 Provider，建立一個故障轉移組，用 `magpie-rust claude group/<name>` 綁定我的 Agent，執行 `magpie-rust up` 和 `magpie-rust doctor`，最後在不產生付費請求的前提下顯示 `magpie-rust quota`。
 
-### 下載（v0.13.5）
+### 下載（v0.14.0）
 
 | macOS | Windows | Linux | Android 熔斷端 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-android-v0.13.5-vc47-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.13.5/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-linux-x86_64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **macOS 桌面版** · 在 macOS 上，先對照同版本的 `SHA256SUMS.txt` 核對 DMG 的 SHA-256。DMG 未簽署。掛載後，對其中的 `.app` 執行 `codesign --verify --deep --strict`。應用程式和兩個執行檔僅有 ad-hoc 臨時簽章，未使用 Apple Developer ID 簽署，也未經 Apple 公證。臨時簽章無法證明開發者身分，也無法保證 Gatekeeper 允許啟動。
 >
 > 腳本會在掛載前對照 `SHA256SUMS.txt` 核對 DMG，並保留現有設定。詳見 [macOS 驗證步驟](docs/deployment.md#macos-desktop-dmg)。
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- --desktop v0.13.5
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- --desktop v0.14.0
 > ```
 
 > [!NOTE]
@@ -155,7 +169,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 連線失敗、429 或明確的額度耗盡（402/422）可觸發切換。POST 遇到結果不明的 5xx 或逾時，可用 --shared-idempotency 搭配共用的 Idempotency-Key，或明確啟用 --failover-on-5xx。重送可能產生費用。
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.13.5 發行說明](docs/releases/v0.13.5.md)（雙向 Chat ↔ Messages 與無狀態 Responses 橋接、SSE 檢查、503 安全切換與正式簽署 Android APK）
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.0 發行說明](docs/releases/v0.14.0.md)
 
 另外還回傳帳號池欄位：`providers`（名稱、協定、模型、優先順序、`enabled`、`api_key_source`，不含金鑰本身）、`groups`（策略與有序 `provider/model` 目標）、`profiles` 與 `active_profile`、`agent_routes`（Agent → `provider/model` 或 `group/name`）、`gate`（手機熔斷狀態）以及 `usage_ledger`（按 Provider / 路由組 / Agent 統計的請求數、429/503 次數、故障轉移與 Token）。`/api/status` 作為別名保留。
 
@@ -182,7 +196,7 @@ Linux x86_64 和 macOS arm64 可以安裝 [GitHub Release](https://github.com/wn
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/main/scripts/install.sh | sh             # 最新版本
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.13.5/scripts/install.sh | sh -s -- v0.13.5  # 指定版本
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0  # 指定版本
 ```
 
 如果提示 `~/.local/bin` 不在 `PATH` 中，按提示執行那行 `export PATH=...`。
@@ -196,9 +210,20 @@ curl --fail http://127.0.0.1:8787/healthz
 
 更多預編譯安裝、容器和健康檢查細節見[部署說明](docs/deployment.md)，各平臺的驗證範圍見[支援矩陣](docs/support-matrix.md)。
 
+## 擴充、MCP 與選用本機 Bun 宿主
+
+Magpie-Rust 將三層執行模式清楚區分，全部按需開啟：
+
+- **Rust/Tauri 原生閘道與 MCP（預設，零 Bun/Node 相依）：** HTTP 模型閘道、原生 [`block-patterns`](docs/block-patterns.md) 規則、內建 [`mcp serve`](docs/mcp.md#中文) stdio 路由（空表啟動、依用戶端 `--allow`/`--limit` 策略、唯讀 `mcp doctor --probe`、`mcp pin` 漂移攔截）、選用回送 [`mcp hub`](docs/mcp-hub.md)（依用戶端權杖檔、`--idle` 回收、顯式 `--share-stateless`）、選用 [`--on-demand`](docs/mcp-on-demand.md) 按需發現（`find_tools` + 重新整理 `tools/list`）、支援 6 類用戶端的防衝突 [`mcp-client`](docs/mcp-client.md) 接線，以及桌面端 **擴充** 面板（[`desktop-extensions.md`](docs/desktop-extensions.md#中文)）。
+- **選用本機 Bun 外掛宿主（`plugin host`，預設關閉）：** 需另行安裝 Bun（以目前作業系統使用者權限執行，非沙箱；不自動下載、無線上市場）。須經 `inspect` → `trust --sha256`（預設停用）→ 顯式 `enable`，支援不升級 Magpie-Rust 獨立驗證解包、切換與回退外掛版本（`unpack`/`update`/`rollback --accept`）。支援已審閱的 OpenCode 工具外掛（`plugin host mcp`，選用無狀態 `--reuse-idle-ms`）、顯式 API 金鑰的 Chat/SSE 供應商外掛（`plugin host serve`）、離線 `cases.json` 檢查（`check-middleware`）與前景 `POST /v1/chat/completions` 中介軟體（`serve --middleware`）。
+- **原版 Magpie 回送橋接（`plugin discover`/`add`）：** 僅在需要外掛 OAuth 登入、託管帳號/自動更新、完整 `moejs`/`magpie.hooks`、GUI 外掛頁或 Library 同步時保留原版運作（[`plugin-bridge.md`](docs/plugin-bridge.md#中文)）。
+- **呼叫核准與 OpenWork 邊界：** `mcp-client` 絕不寫入自動核准旗標（Claude `.mcp.json` 保持待核准，Codex 需信任專案，Gemini 省略 `trust`，選用唯讀 `mcp-client deskdive-guide` 保留 DeskDive 本機 HUD `Confirm`）。OpenWork 僅支援 `--project <WORKSPACE>` 扁平 `mcp` 結構、不改動 `runtime.sqlite`、拒絕 UTF-8 BOM 與扁平/巢狀混用，修改後需在 OpenWork 執行 **Reload engine**。
+
+[MCP 路由](docs/mcp.md#中文) · [用戶端接線與 OpenWork](docs/mcp-client.md) · [回送 MCP Hub](docs/mcp-hub.md) · [工具按需發現](docs/mcp-on-demand.md) · [本機 Bun 中介軟體](docs/plugin-host.zh-CN.md) · [本機 Bun 外掛宿主](docs/plugin-host.md) · [Bun 供應商宿主](docs/plugin-provider-host.md) · [Worker 重用](docs/plugin-reuse-experiment.md) · [原版 Magpie 橋接](docs/plugin-bridge.md#中文) · [桌面端擴充入口](docs/desktop-extensions.md#中文)
+
 ## 桌面 App
 
-Magpie-Rust 桌面版（`app/`，Tauri 2）包裝同一個 `magpie-rust` 執行檔：一鍵啟動和停止閘道，像 `magpie-rust init` 一樣寫設定，為 Claude Code、Codex、OpenCode 顯示可複製的連線指令，並可修改預算和重複偵測時間範圍。儀表板每秒讀取閘道本機的 `GET /api/status`，顯示各任務的預算進度條、上游連通性、p50/p99 延遲，以及最近請求（被攔下的標紅並顯示原因）。亮暗主題和介面語言跟隨系統（支援八種語言，可在頂欄手動切換）。
+Magpie-Rust 桌面版（`app/`，Tauri 2）包裝同一個 `magpie-rust` 執行檔：一鍵啟動和停止閘道，像 `magpie-rust init` 一樣寫設定，為 Claude Code、Codex、OpenCode 顯示可複製的連線指令，並可修改預算和重複偵測時間範圍。新增的頂部 **擴充** 入口（[`desktop-extensions.md`](docs/desktop-extensions.md#中文)）無須先設定上游即可離線開啟，顯示 6 類用戶端的 MCP 後端可見性與本機外掛信任變動（不顯示金鑰、`argv` 或本機原始碼路徑），啟停前需行內二次確認，並僅於點擊時執行唯讀連線檢查（`mcp doctor --probe`，不呼叫工具）。儀表板每秒讀取閘道本機的 `GET /api/status`，顯示各任務的預算進度條、上游連通性、p50/p99 延遲，以及最近請求（被攔下的標紅並顯示原因）。亮暗主題和介面語言跟隨系統（支援八種語言，可在頂欄手動切換）。
 
 <table><tr>
 <td width="78%"><picture>
@@ -213,7 +238,7 @@ Magpie-Rust 桌面版（`app/`，Tauri 2）包裝同一個 `magpie-rust` 執行�
 
 <sub>Magpie-Rust 桌面版 v0.12.3 真實介面（以模擬狀態資料渲染，並非真實付費呼叫）：可逆的用戶端接線、容錯移轉紀錄、依任務預算與本機攔截的請求。</sub>
 
-[Magpie-Rust Desktop v0.13.5](https://github.com/wnzai/magpie-rust/releases/tag/v0.13.5) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.14.0](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.0) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 詳見 [macOS 驗證步驟](docs/deployment.md#macos-desktop-dmg)。 Windows 安裝檔未簽署，SmartScreen 可能會顯示警告。本機建置：
 
@@ -459,9 +484,13 @@ cargo test --offline --locked
 
 | 文件 | 說明 |
 | --- | --- |
-| [發行說明（`v0.13.5`）](docs/releases/v0.13.5.md) | 在桌面版或用 `provider update` 單獨編輯一個供應商。用 `guard on rules.json` 啟用原生 `block-patterns` 規則並重新啟動閘道。JavaScript 掛鉤仍需原版 Magpie。外掛登入和執行需要原版 Magpie 持續運作。僅能透過本機回送介面橋接所選模型的 Chat Completions 和 SSE。 |
+| [發行說明（`v0.14.0`）](docs/releases/v0.14.0.md) | 原生 MCP 路由/Hub/按需發現/pin/probe、`mcp-client` 與 OpenWork、桌面端擴充、選用本機 Bun 宿主、台帳驗證與升級/回退步驟 |
 | [變更紀錄（CHANGELOG）](CHANGELOG.md) | 各版本完整更新歷程 |
-| [遷移與驗證指南](docs/migration.md) | 功能對照（`v0.13.5` vs `yetone/magpie v0.1.7769`）、本機 429/503 測試、還原步驟與 CLI 大小驗證 |
+| [遷移與驗證指南](docs/migration.md) | 執行模式、功能對照（`v0.14.0` vs `yetone/magpie v0.1.7847`）、本機測試、還原步驟與 CLI 大小驗證 |
+| [MCP 路由與 Hub](docs/mcp.md#中文) | stdio 路由、依用戶端策略、`--probe`、`pin`、[回送 Hub](docs/mcp-hub.md) 與 [按需發現](docs/mcp-on-demand.md) |
+| [MCP 用戶端接線與 OpenWork](docs/mcp-client.md) | 6 用戶端（含 OpenWork）防衝突 `mcp-client` 接線/移除與選用唯讀 DeskDive 設定片段 |
+| [本機 Bun 外掛與中介軟體](docs/plugin-host.zh-CN.md) | 按需 Bun 中介軟體、[工具宿主與獨立切版/回退](docs/plugin-host.md)、[供應商宿主](docs/plugin-provider-host.md)、[Worker 重用](docs/plugin-reuse-experiment.md) 與 [原版橋接](docs/plugin-bridge.md#中文) |
+| [桌面端擴充面板](docs/desktop-extensions.md#中文) | 離線擴充管理入口、行內二次確認、點擊式連線檢查與 CLI 契約 |
 | [架構說明](docs/architecture.md) | 請求流程、護欄機制、橋接邊界與暫停門控設計 |
 | [部署指南](docs/deployment.md) | 預編譯安裝、Docker Compose、健康檢查與隔離參數 |
 | [支援矩陣](docs/support-matrix.md) | 已驗證平台、用戶端版本與功能涵蓋範圍 |
