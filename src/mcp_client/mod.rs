@@ -37,8 +37,8 @@ use sha2::{Digest, Sha256};
 
 use self::formats::{
     ClientKind, EditOutcome, EntryState, PathResolution, Scope, ServerSpec, VerifiedOrigin,
-    has_no_user_content, inspect_entry, keep_empty_container_for, plan_connect, plan_disconnect,
-    resolve_target_path, restore_updated_entry,
+    existing_container_flags, has_no_user_content, inspect_entry, keep_empty_container_for,
+    plan_connect, plan_disconnect, resolve_target_path, restore_updated_entry,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -794,6 +794,10 @@ struct BindingState {
     registered_command: Option<String>,
     #[serde(default)]
     registered_args: Option<Vec<String>>,
+    #[serde(default)]
+    preserve_empty_container: bool,
+    #[serde(default)]
+    preserve_empty_parent_mcp: bool,
 }
 
 impl BindingState {
@@ -1627,11 +1631,27 @@ fn run_connect(
                 }
                 _ => false,
             };
+            let (preserve_empty_container, preserve_empty_parent_mcp) =
+                if plan.outcome == EditOutcome::Added {
+                    existing_container_flags(client, existing.as_ref().map(|(s, _)| s.as_str()))
+                } else {
+                    original_binding_state
+                        .as_ref()
+                        .map(|prev| {
+                            (
+                                prev.preserve_empty_container,
+                                prev.preserve_empty_parent_mcp,
+                            )
+                        })
+                        .unwrap_or((false, false))
+                };
             let next_binding_state = Some(BindingState {
                 created: created_flag,
                 installed_sha256: sha256_hex(&written_bytes),
                 registered_command: Some(spec.binary.clone()),
                 registered_args: Some(spec.args.clone()),
+                preserve_empty_container,
+                preserve_empty_parent_mcp,
             });
             let new_dirs = collect_missing_ancestors(&path);
             let (tmp, target) = match crate::paths::prepare_write(&path, &written_bytes, None) {
@@ -1801,11 +1821,18 @@ fn run_disconnect(
             .and_then(BindingState::verified_origin);
         let existing = read_existing_utf8(&scope, &path)?;
         let original_mode = existing.as_ref().and_then(|_| read_unix_mode(&path));
-        let keep_empty = keep_empty_container_for(client, &scope);
+        let keep_empty = keep_empty_container_for(client, &scope)
+            || original_binding_state
+                .as_ref()
+                .is_some_and(|st| st.preserve_empty_container);
+        let keep_parent_mcp = original_binding_state
+            .as_ref()
+            .is_some_and(|st| st.preserve_empty_parent_mcp);
         let plan = match plan_disconnect(
             &spec,
             existing.as_ref().map(|(s, _)| s.as_str()),
             keep_empty,
+            keep_parent_mcp,
             verified_origin.as_ref(),
         ) {
             Ok(plan) => plan,
@@ -2185,7 +2212,14 @@ fn rollback_committed(
                     // Distinguish FIRST-TIME ADD (`Added`) vs UPDATE OF EXISTING BINDING (`Updated`)!
                     match op.outcome {
                         EditOutcome::Added => {
-                            let keep_empty = keep_empty_container_for(op.client, scope);
+                            let (orig_container, orig_parent_mcp) = existing_container_flags(
+                                op.client,
+                                op.original_bytes
+                                    .as_deref()
+                                    .and_then(|b| std::str::from_utf8(b).ok()),
+                            );
+                            let keep_empty =
+                                keep_empty_container_for(op.client, scope) || orig_container;
                             let our_origin = VerifiedOrigin {
                                 command: op.spec.binary.clone(),
                                 args: op.spec.args.clone(),
@@ -2195,6 +2229,7 @@ fn rollback_committed(
                                     &op.spec,
                                     Some(&cur_text),
                                     keep_empty,
+                                    orig_parent_mcp,
                                     Some(&our_origin),
                                 )?;
                                 let Some(next) = plan.next_content else {
@@ -2267,11 +2302,23 @@ fn rollback_committed(
                                 }
                                 // Keep binding state reflecting the restored previous binding
                                 // (mark `created: false` since the user modified the file).
+                                let (preserve_empty_container, preserve_empty_parent_mcp) = op
+                                    .original_binding_state
+                                    .as_ref()
+                                    .map(|prev| {
+                                        (
+                                            prev.preserve_empty_container,
+                                            prev.preserve_empty_parent_mcp,
+                                        )
+                                    })
+                                    .unwrap_or((false, false));
                                 let next_state = Some(BindingState {
                                     created: false,
                                     installed_sha256: sha256_hex(verify.as_bytes()),
                                     registered_command: Some(prev_spec.binary.clone()),
                                     registered_args: Some(prev_spec.args.clone()),
+                                    preserve_empty_container,
+                                    preserve_empty_parent_mcp,
                                 });
                                 restore_binding_state(scope, &op.path, &next_state)
                             })();
@@ -2680,11 +2727,27 @@ mod tests {
         )
         .unwrap();
         let written_bytes = plan.next_content.unwrap().into_bytes();
+        let (preserve_empty_container, preserve_empty_parent_mcp) =
+            if plan.outcome == EditOutcome::Added {
+                existing_container_flags(client, existing.as_ref().map(|(s, _)| s.as_str()))
+            } else {
+                original_binding_state
+                    .as_ref()
+                    .map(|prev| {
+                        (
+                            prev.preserve_empty_container,
+                            prev.preserve_empty_parent_mcp,
+                        )
+                    })
+                    .unwrap_or((false, false))
+            };
         let next_binding_state = Some(BindingState {
             created: existing.is_none(),
             installed_sha256: sha256_hex(&written_bytes),
             registered_command: Some(spec.binary.clone()),
             registered_args: Some(spec.args.clone()),
+            preserve_empty_container,
+            preserve_empty_parent_mcp,
         });
         let (tmp, target) = crate::paths::prepare_write(&path, &written_bytes, None).unwrap();
         StagedPlan {
@@ -2807,6 +2870,8 @@ mod tests {
                 installed_sha256: sha256_hex(initial_codex.as_bytes()),
                 registered_command: Some(old_spec.binary.clone()),
                 registered_args: Some(old_spec.args.clone()),
+                preserve_empty_container: false,
+                preserve_empty_parent_mcp: false,
             },
         )
         .unwrap();
@@ -2913,6 +2978,8 @@ mod tests {
                 installed_sha256: sha256_hex(initial_codex.as_bytes()),
                 registered_command: Some(old_spec.binary.clone()),
                 registered_args: Some(old_spec.args.clone()),
+                preserve_empty_container: false,
+                preserve_empty_parent_mcp: false,
             },
         )
         .unwrap();
@@ -3023,5 +3090,17 @@ mod tests {
         assert!(err.contains("claude"), "{err}");
         assert!(err.contains("Recovery:"), "{err}");
         assert!(err.contains("mcp-client status all"), "{err}");
+    }
+
+    #[test]
+    fn binding_state_deserializes_legacy_json_without_empty_container_flags() {
+        let legacy = r#"{"created":false,"installed_sha256":"abc123","registered_command":"/opt/bin/magpie-rust","registered_args":["mcp","serve","--client","openwork"]}"#;
+        let parsed: BindingState = serde_json::from_str(legacy).unwrap();
+        assert!(!parsed.created);
+        assert!(!parsed.preserve_empty_container);
+        assert!(!parsed.preserve_empty_parent_mcp);
+        let origin = parsed.verified_origin().unwrap();
+        assert_eq!(origin.command, "/opt/bin/magpie-rust");
+        assert_eq!(origin.args, vec!["mcp", "serve", "--client", "openwork"]);
     }
 }

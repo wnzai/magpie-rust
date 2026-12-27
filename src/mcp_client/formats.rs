@@ -481,6 +481,7 @@ pub(crate) fn plan_disconnect(
     spec: &ServerSpec,
     raw: Option<&str>,
     keep_empty_container: bool,
+    keep_empty_parent_mcp: bool,
     verified_origin: Option<&VerifiedOrigin>,
 ) -> Result<PlannedEdit, String> {
     let Some(raw) = raw else {
@@ -513,7 +514,7 @@ pub(crate) fn plan_disconnect(
             spec.client.as_str()
         )),
         EntryState::ManagedExact | EntryState::ManagedUpdateable { .. } => {
-            let next = apply_disconnect(spec, raw, keep_empty_container)?;
+            let next = apply_disconnect(spec, raw, keep_empty_container, keep_empty_parent_mcp)?;
             Ok(PlannedEdit {
                 outcome: EditOutcome::Removed,
                 next_content: next,
@@ -521,6 +522,35 @@ pub(crate) fn plan_disconnect(
                 notes,
             })
         }
+    }
+}
+
+/// Inspects whether the client's parent MCP container already existed as a JSON object in `raw`
+/// before our entry was added, returning `(container_existed, parent_mcp_existed)`.
+pub(crate) fn existing_container_flags(client: ClientKind, raw: Option<&str>) -> (bool, bool) {
+    let Some(raw) = raw else {
+        return (false, false);
+    };
+    if client == ClientKind::Codex || raw.trim().is_empty() {
+        return (false, false);
+    }
+    let Ok(val) = jsonc::parse_value(raw) else {
+        return (false, false);
+    };
+    match client {
+        ClientKind::Openwork => (val.get("mcp").is_some_and(Value::is_object), false),
+        ClientKind::Claude | ClientKind::Gemini | ClientKind::Cursor => {
+            (val.get("mcpServers").is_some_and(Value::is_object), false)
+        }
+        ClientKind::Opencode => {
+            let has_mcp = val.get("mcp").is_some_and(Value::is_object);
+            let has_servers = val
+                .get("mcp")
+                .and_then(|m| m.get("servers"))
+                .is_some_and(Value::is_object);
+            (has_servers, has_mcp)
+        }
+        ClientKind::Codex => (false, false),
     }
 }
 
@@ -886,16 +916,27 @@ fn apply_disconnect(
     spec: &ServerSpec,
     raw: &str,
     keep_empty_container: bool,
+    keep_empty_parent_mcp: bool,
 ) -> Result<Option<String>, String> {
-    let prune = !keep_empty_container;
     match spec.client {
         ClientKind::Claude | ClientKind::Gemini | ClientKind::Cursor => {
-            jsonc::remove_path(raw, &["mcpServers", SERVER_ENTRY_KEY], prune)
+            let min_kept = usize::from(keep_empty_container);
+            jsonc::remove_path_keeping_depth(raw, &["mcpServers", SERVER_ENTRY_KEY], min_kept)
         }
         ClientKind::Opencode => {
-            jsonc::remove_path(raw, &["mcp", "servers", SERVER_ENTRY_KEY], prune)
+            let min_kept = if keep_empty_container {
+                2
+            } else if keep_empty_parent_mcp {
+                1
+            } else {
+                0
+            };
+            jsonc::remove_path_keeping_depth(raw, &["mcp", "servers", SERVER_ENTRY_KEY], min_kept)
         }
-        ClientKind::Openwork => jsonc::remove_path(raw, &["mcp", SERVER_ENTRY_KEY], prune),
+        ClientKind::Openwork => {
+            let min_kept = usize::from(keep_empty_container);
+            jsonc::remove_path_keeping_depth(raw, &["mcp", SERVER_ENTRY_KEY], min_kept)
+        }
         ClientKind::Codex => apply_codex_disconnect(raw),
     }
 }
@@ -1228,7 +1269,7 @@ mod tests {
         );
         assert!(!rolled_back.contains("/tmp/new-home"), "{rolled_back}");
 
-        let disc = plan_disconnect(&s_new, Some(&updated), false, Some(&orig_new)).unwrap();
+        let disc = plan_disconnect(&s_new, Some(&updated), false, false, Some(&orig_new)).unwrap();
         assert_eq!(disc.outcome, EditOutcome::Removed);
         let disconnected = disc.next_content.unwrap();
         assert!(disconnected.contains("model = \"gpt-5\""));
@@ -1267,7 +1308,7 @@ mod tests {
                 "{client:?}: connect must not auto-claim hand-written entry"
             );
             assert!(
-                plan_disconnect(&s, Some(&handwritten), false, None).is_err(),
+                plan_disconnect(&s, Some(&handwritten), false, false, None).is_err(),
                 "{client:?}: disconnect must not remove hand-written entry"
             );
         }
@@ -1291,7 +1332,7 @@ mod tests {
         let s = spec(ClientKind::Claude);
         let err = plan_connect(&s, Some(raw), None).unwrap_err();
         assert!(err.contains("conflict"));
-        let disc_err = plan_disconnect(&s, Some(raw), false, None).unwrap_err();
+        let disc_err = plan_disconnect(&s, Some(raw), false, false, None).unwrap_err();
         assert!(disc_err.contains("unmanaged"));
     }
 
@@ -1324,7 +1365,7 @@ mod tests {
             "state: {state:?}"
         );
         assert!(plan_connect(&s, Some(raw), None).is_err());
-        assert!(plan_disconnect(&s, Some(raw), false, None).is_err());
+        assert!(plan_disconnect(&s, Some(raw), false, false, None).is_err());
 
         // With verified binding provenance (e.g. upgraded Homebrew Cellar path), migration succeeds!
         let verified = VerifiedOrigin {
@@ -1351,7 +1392,7 @@ mod tests {
         let err = inspect_entry(&s, Some(bom_raw), None).unwrap_err();
         assert!(err.contains("UTF-8 BOM"), "err: {err}");
         assert!(plan_connect(&s, Some(bom_raw), None).is_err());
-        assert!(plan_disconnect(&s, Some(bom_raw), false, None).is_err());
+        assert!(plan_disconnect(&s, Some(bom_raw), false, false, None).is_err());
 
         let nested_raw = "{\n  \"mcp\": {\n    \"servers\": {\n      \"existing\": {\n        \"type\": \"local\",\n        \"command\": [\"other\"]\n      }\n    }\n  }\n}\n";
         let (state, _) = inspect_entry(&s, Some(nested_raw), None).unwrap();
@@ -1447,7 +1488,8 @@ mod tests {
             );
 
             // Disconnect cleanly removes the Windows-path entry.
-            let disc = plan_disconnect(&spec_b, Some(&content_b), false, Some(&origin_b)).unwrap();
+            let disc =
+                plan_disconnect(&spec_b, Some(&content_b), false, false, Some(&origin_b)).unwrap();
             assert_eq!(disc.outcome, EditOutcome::Removed, "{client:?}");
         }
     }

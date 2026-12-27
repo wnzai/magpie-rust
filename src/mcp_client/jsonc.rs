@@ -283,10 +283,32 @@ pub(crate) fn set_path(raw: &str, path: &[&str], value: &Value) -> Result<String
 /// (such as `"mcpServers": {}` in Claude `.mcp.json` or Cursor `mcp.json`) is kept.
 ///
 /// Returns `Ok(None)` if `path` does not exist.
+#[cfg(test)]
 pub(crate) fn remove_path(
     raw: &str,
     path: &[&str],
     prune_empty_ancestors: bool,
+) -> Result<Option<String>, String> {
+    let min_kept_depth = if prune_empty_ancestors {
+        0
+    } else {
+        path.len().saturating_sub(1)
+    };
+    remove_path_keeping_depth(raw, path, min_kept_depth)
+}
+
+/// Surgically remove `path` from a JSON / JSONC document without disturbing any
+/// other entries, comments, or subsequent user edits.
+///
+/// Empty ancestor containers (without comments inside them) at depth strictly greater
+/// than `min_kept_depth` are pruned; containers at depth `<= min_kept_depth` are kept
+/// in their original formatting (e.g. `{}`, `{  }`, `{\n  }`).
+///
+/// Returns `Ok(None)` if `path` does not exist.
+pub(crate) fn remove_path_keeping_depth(
+    raw: &str,
+    path: &[&str],
+    min_kept_depth: usize,
 ) -> Result<Option<String>, String> {
     if path.is_empty() {
         return Err("empty JSON path".to_owned());
@@ -311,30 +333,13 @@ pub(crate) fn remove_path(
         current = remove_object_member(&current, parent, key)?;
         parse_document(&current).map_err(|e| format!("internal JSONC verification failed: {e}"))?;
 
-        if !prune_empty_ancestors || active_len <= 1 {
-            // If we kept an empty container with no comments inside (e.g. `"mcpServers": {\n  }`),
-            // collapse its empty multiline interior back to `{}` for clean round-trip fidelity.
-            if active_len > 1 {
-                let reparsed = parse_document(&current)?;
-                if let Some(container) = reparsed.get_path(&path[..active_len - 1])
-                    && let JsonKind::Object(members) = &container.kind
-                    && members.is_empty()
-                    && !has_comments_inside(&current, container.span)
-                    && container.span.end > container.span.start + 2
-                {
-                    let mut collapsed = String::with_capacity(current.len());
-                    collapsed.push_str(&current[..container.span.start + 1]);
-                    collapsed.push_str(&current[container.span.end - 1..]);
-                    parse_document(&collapsed)
-                        .map_err(|e| format!("internal JSONC verification failed: {e}"))?;
-                    current = collapsed;
-                }
-            }
+        let parent_depth = active_len - 1;
+        if parent_depth == 0 || parent_depth <= min_kept_depth {
             break;
         }
         // Prune parent container only if it is now empty AND contains no comments.
         let reparsed = parse_document(&current)?;
-        let Some(container) = reparsed.get_path(&path[..active_len - 1]) else {
+        let Some(container) = reparsed.get_path(&path[..parent_depth]) else {
             break;
         };
         if let JsonKind::Object(members) = &container.kind
@@ -472,34 +477,28 @@ fn insert_object_member(
 
     if members.is_empty() {
         let child_indent = format!("{obj_indent}{indent_unit}");
-        if !has_comments_inside(src, obj.span) {
-            let formatted_val = format_json_value(value, &child_indent, indent_unit)?;
-            let mut out = String::with_capacity(src.len() + formatted_val.len() + 32);
-            out.push_str(&src[..obj.span.start + 1]);
-            out.push('\n');
-            out.push_str(&child_indent);
-            out.push_str(&key_json);
-            out.push_str(": ");
-            out.push_str(&formatted_val);
-            out.push('\n');
-            out.push_str(&obj_indent);
-            out.push_str(&src[close_brace..]);
-            return Ok(out);
-        }
-        // Empty object with comments inside: if `}` is on its own line, insert as a clean
-        // indented line; if `}` shares a line with a block comment (e.g. `{ /* keep */ }`),
-        // insert inline right before `}` so disconnect restores the exact original bytes.
         let (insert_pos, inline_close) = insertion_point_before_close(src, close_brace);
         if inline_close {
+            // Empty object whose closing `}` is on the same line as `{` (or a block comment):
+            // insert inline without rewriting its whitespace/braces so disconnect restores
+            // `{}`, `{  }`, or `{ /* keep */ }` byte-for-byte.
             let compact_val = serde_json::to_string(value).map_err(|e| e.to_string())?;
+            let at = if has_comments_inside(src, obj.span) {
+                insert_pos
+            } else {
+                obj.span.start + 1
+            };
             let mut out = String::with_capacity(src.len() + compact_val.len() + 32);
-            out.push_str(&src[..insert_pos]);
+            out.push_str(&src[..at]);
             out.push_str(&key_json);
             out.push_str(": ");
             out.push_str(&compact_val);
-            out.push_str(&src[insert_pos..]);
+            out.push_str(&src[at..]);
             return Ok(out);
         }
+        // Multiline empty object (e.g. `{\n}`, `{\n  }`, or with comments inside):
+        // insert clean indented line(s) right before the closing `}` line so disconnect
+        // restores the exact original closing line and whitespace.
         let formatted_val = format_json_value(value, &child_indent, indent_unit)?;
         let mut out = String::with_capacity(src.len() + formatted_val.len() + 32);
         out.push_str(&src[..insert_pos]);
@@ -602,7 +601,15 @@ fn remove_object_member(src: &str, obj: &JsonNode, key: &str) -> Result<String, 
     let member = &members[idx];
     let member_start = member.key_span.start;
     let member_end = member.comma_span.map_or(member.value.span.end, |c| c.end);
-    let inner_comments = extract_comments(src, member.value.span);
+    // Extract any user comments anywhere within the removed member span: between key/colon
+    // and value (`"magpie-rust": /* note */ {...}`), inside the value object, or before its comma.
+    let inner_comments = extract_comments(
+        src,
+        Span {
+            start: member.key_span.end,
+            end: member_end,
+        },
+    );
     let member_indent = line_indent_at(src, member_start);
     let obj_indent = line_indent_at(src, obj.span.start);
 
@@ -1321,14 +1328,48 @@ mod tests {
             "{\"mcp\": {\"pinned\": {\"type\":\"local\"}, \"later\": {\"type\":\"local\"}}}\n"
         );
 
-        // 4. Inline entry with user block comment added inside AND between comma and entry.
-        let with_comments = "{\"mcp\": {\"pinned\": {\"type\":\"local\"}, /* between */ \"magpie-rust\": {/* inner */ \"type\":\"local\"}}}\n";
+        // 4. Inline entry with user block comments between comma/key, between colon/object,
+        //    inside the object, and before a trailing comma.
+        let with_comments = "{\"mcp\": {\"pinned\": {\"type\":\"local\"}, /* between */ \"magpie-rust\": /* after-colon */ {/* inner */ \"type\":\"local\"}}}\n";
         let rem_comments = remove_path(with_comments, &["mcp", "magpie-rust"], true)
             .unwrap()
             .unwrap();
         assert!(rem_comments.contains("/* between */"), "{rem_comments}");
+        assert!(rem_comments.contains("/* after-colon */"), "{rem_comments}");
         assert!(rem_comments.contains("/* inner */"), "{rem_comments}");
         assert!(!rem_comments.contains("magpie-rust"), "{rem_comments}");
         assert!(parse_value(&rem_comments).unwrap()["mcp"]["pinned"].is_object());
+
+        // 5. Multiline entry with user block comment between `:` and `{`.
+        let multi_colon = "{\n  \"mcp\": {\n    \"pinned\": {\"type\": \"local\"}, // keep\n    \"magpie-rust\": /* 用户新增 */ {\n      \"type\": \"local\",\n      \"command\": [\"magpie-rust\"]\n    }\n  }\n}\n";
+        let rem_multi = remove_path(multi_colon, &["mcp", "magpie-rust"], true)
+            .unwrap()
+            .unwrap();
+        assert!(rem_multi.contains("/* 用户新增 */"), "{rem_multi}");
+        assert!(rem_multi.contains("// keep"), "{rem_multi}");
+        assert!(!rem_multi.contains("magpie-rust"), "{rem_multi}");
+        assert!(parse_value(&rem_multi).unwrap()["mcp"]["pinned"].is_object());
+
+        // 6. Pre-existing empty objects retain exact formatting (`{}`, `{  }`, `{\n  }`).
+        for (raw, path, min_kept) in [
+            ("{\"mcp\":{}}\n", &["mcp", "magpie-rust"][..], 1),
+            ("{\"mcp\":{  }}\n", &["mcp", "magpie-rust"][..], 1),
+            ("{\"mcp\":{\n  }}\n", &["mcp", "magpie-rust"][..], 1),
+            ("{}", &["mcp", "magpie-rust"][..], 0),
+            ("{  }", &["mcp", "magpie-rust"][..], 0),
+            ("{\n}\n", &["mcp", "magpie-rust"][..], 0),
+            ("{\"mcp\":{}}\n", &["mcp", "servers", "magpie-rust"][..], 1),
+            (
+                "{\"mcp\":{\"servers\":{  }}}\n",
+                &["mcp", "servers", "magpie-rust"][..],
+                2,
+            ),
+        ] {
+            let added = set_path(raw, path, &json!({"type": "local", "command": ["m"]})).unwrap();
+            let removed = remove_path_keeping_depth(&added, path, min_kept)
+                .unwrap()
+                .unwrap();
+            assert_eq!(removed, raw, "empty object roundtrip failed for {raw:?}");
+        }
     }
 }
