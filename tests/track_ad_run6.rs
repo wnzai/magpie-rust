@@ -1219,3 +1219,297 @@ async fn track_d4_high_concurrency_failover_storm_truncated_sse_and_status_polli
         assert!(r.text().await.unwrap().contains("[DONE]"));
     }
 }
+
+// =========================================================================
+// HIGH-1a: Foreground `serve --listen 127.0.0.1:0` -> immediate `quota --json`
+//          across 20 sequential trials with 0 stale reads
+// =========================================================================
+
+#[tokio::test]
+async fn high1a_foreground_serve_ephemeral_port_quota_zero_stale_20_trials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let _mock = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            Json(json!({
+                "id": "chatcmpl_h1a",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 10, "total_tokens": 35}
+            }))
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    run_cli_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "h1a-openai",
+            "--protocol",
+            "openai",
+            "--base-url",
+            &format!("http://{upstream_addr}"),
+            "--api-key",
+            "sk-h1a",
+            "--models",
+            "gpt-4o",
+        ],
+    )
+    .await;
+
+    // Foreground `serve --listen 127.0.0.1:0` (ephemeral port, no `up` lease, no MAGPIE_RUST_LISTEN).
+    let gw = LiveGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let client = http_client();
+
+    for trial in 1..=20u64 {
+        let r = client
+            .post(gw.url("/v1/chat/completions"))
+            .json(&json!({
+                "model": "h1a-openai/gpt-4o",
+                "messages": [{"role": "user", "content": format!("trial-{trial}")}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = r.bytes().await.unwrap();
+
+        // Immediately invoke `magpie-rust quota --json --offline` with ZERO sleep!
+        let q: Value =
+            serde_json::from_str(&run_cli_ok(home.path(), &["quota", "--json", "--offline"]).await)
+                .unwrap();
+        assert_eq!(
+            q["totals"]["requests"].as_u64(),
+            Some(trial),
+            "stale quota read on trial {trial}: {q}"
+        );
+        assert_eq!(q["totals"]["input_tokens"].as_u64(), Some(trial * 25));
+        assert_eq!(q["totals"]["output_tokens"].as_u64(), Some(trial * 10));
+    }
+}
+
+// =========================================================================
+// HIGH-1b: `share on --require-key-local` -> local `quota --json` flushes
+//          while unauthenticated HTTP `/api/status?flush=true` still gets 401
+// =========================================================================
+
+#[tokio::test]
+async fn high1b_share_require_key_local_quota_flushes_while_unauth_http_401() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let _mock = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            Json(json!({
+                "id": "chatcmpl_h1b",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 15, "total_tokens": 55}
+            }))
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    run_cli_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "h1b-openai",
+            "--protocol",
+            "openai",
+            "--base-url",
+            &format!("http://{upstream_addr}"),
+            "--api-key",
+            "sk-h1b",
+            "--models",
+            "gpt-4o",
+        ],
+    )
+    .await;
+    run_cli_ok(home.path(), &["share", "on", "--require-key-local"]).await;
+    let key_out = run_cli_ok(home.path(), &["key", "add", "local-caller"]).await;
+    let caller_key = key_out
+        .split_whitespace()
+        .find(|t| t.starts_with("mgp_"))
+        .expect("caller key")
+        .to_owned();
+
+    let gw = LiveGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let client = http_client();
+
+    // Unauthenticated HTTP `/api/status` and `/api/status?flush=true` MUST still return 401!
+    for path in ["/api/status", "/api/status?flush=true"] {
+        let unauth = client.get(gw.url(path)).send().await.unwrap();
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated {path} must return 401 under --require-key-local"
+        );
+    }
+    // Wrong local control token MUST also return 401!
+    let bad_tok = client
+        .get(gw.url("/api/status?flush=true"))
+        .header("x-magpie-local-token", "wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // Send 5 authenticated requests, then immediately run `magpie-rust quota --json --offline`.
+    for i in 0..5 {
+        let r = client
+            .post(gw.url("/v1/chat/completions"))
+            .header("x-magpie-key", &caller_key)
+            .json(&json!({
+                "model": "h1b-openai/gpt-4o",
+                "messages": [{"role": "user", "content": format!("req-{i}")}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = r.bytes().await.unwrap();
+    }
+
+    let q: Value =
+        serde_json::from_str(&run_cli_ok(home.path(), &["quota", "--json", "--offline"]).await)
+            .unwrap();
+    assert_eq!(q["totals"]["requests"], 5, "quota={q}");
+    assert_eq!(q["totals"]["input_tokens"], 200);
+    assert_eq!(q["totals"]["output_tokens"], 75);
+
+    // Verify disk usage.jsonl was actually flushed by the local authenticated flush probe!
+    let jsonl = fs::read_to_string(home.path().join(".config/magpie-rust/usage.jsonl")).unwrap();
+    assert_eq!(jsonl.lines().count(), 5);
+}
+
+// =========================================================================
+// HIGH-2 (e2e): High-volume burst under temporary `usage.lock` stall + SIGTERM
+//               verifies 0 dropped events and exact CLI quota agreement
+// =========================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn high2_e2e_burst_under_usage_lock_stall_and_sigterm_zero_drops() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let _mock = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            Json(json!({
+                "id": "chatcmpl_h2",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14}
+            }))
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    run_cli_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "h2-openai",
+            "--protocol",
+            "openai",
+            "--base-url",
+            &format!("http://{upstream_addr}"),
+            "--api-key",
+            "sk-h2",
+            "--models",
+            "gpt-4o",
+        ],
+    )
+    .await;
+
+    let mut gw = LiveGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let cfg_dir = home.path().join(".config/magpie-rust");
+    let lock_path = cfg_dir.join("usage.lock");
+    let jsonl_path = cfg_dir.join("usage.jsonl");
+    let state_path = cfg_dir.join("usage-state.json");
+
+    // Hold `usage.lock` externally to stall background disk commits during a concurrent burst.
+    let ext_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&ext_lock).unwrap();
+
+    let client = http_client();
+    const TOTAL: usize = 300;
+    let mut handles = Vec::with_capacity(20);
+    for w in 0..20usize {
+        let c = client.clone();
+        let url = gw.url("/v1/chat/completions");
+        handles.push(tokio::spawn(async move {
+            for i in 0..(TOTAL / 20) {
+                let r = c
+                    .post(&url)
+                    .json(&json!({
+                        "model": "h2-openai/gpt-4o",
+                        "messages": [{"role": "user", "content": format!("w{w}-{i}")}]
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                let _ = r.bytes().await.unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // Release external `usage.lock` and cleanly stop gateway with SIGTERM.
+    fs2::FileExt::unlock(&ext_lock).unwrap();
+    drop(ext_lock);
+
+    let pid = gw.child.id().unwrap();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(10), gw.child.wait())
+        .await
+        .expect("gateway must drain and exit cleanly on SIGTERM")
+        .unwrap();
+    assert!(exit.success());
+
+    // Exact match across usage.jsonl, usage-state.json, `quota --offline`, and `quota --today --offline`!
+    let jsonl_lines = fs::read_to_string(&jsonl_path).unwrap().lines().count();
+    assert_eq!(jsonl_lines, TOTAL);
+
+    let state_disk: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state_disk["totals"]["requests"], TOTAL as u64);
+    assert_eq!(state_disk["totals"]["input_tokens"], (TOTAL * 11) as u64);
+    assert_eq!(state_disk["totals"]["output_tokens"], (TOTAL * 3) as u64);
+
+    let q_all: Value =
+        serde_json::from_str(&run_cli_ok(home.path(), &["quota", "--json", "--offline"]).await)
+            .unwrap();
+    let q_today: Value = serde_json::from_str(
+        &run_cli_ok(home.path(), &["quota", "--today", "--json", "--offline"]).await,
+    )
+    .unwrap();
+    assert_eq!(q_all["totals"]["requests"], TOTAL as u64);
+    assert_eq!(q_today["totals"]["requests"], TOTAL as u64);
+    assert_eq!(q_all["totals"]["input_tokens"], (TOTAL * 11) as u64);
+    assert_eq!(q_today["totals"]["input_tokens"], (TOTAL * 11) as u64);
+}
