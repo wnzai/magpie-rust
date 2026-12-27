@@ -208,6 +208,53 @@ fn patch(
         out.push_str(nl);
         return Ok(out.into_bytes());
     }
+    if name == "opencode"
+        && let Some(orig_bytes) = original.filter(|b| !b.iter().all(u8::is_ascii_whitespace))
+        && serde_json::from_slice::<Value>(orig_bytes).is_err()
+    {
+        let mut text = std::str::from_utf8(orig_bytes)
+            .map_err(|_| io::Error::other("expected UTF-8 JSON/JSONC"))?
+            .to_owned();
+        let set_jsonc = |src: &str, keys: &[&str], val: Value| -> io::Result<String> {
+            crate::mcp_client::jsonc::set_path(src, keys, &val).map_err(io::Error::other)
+        };
+        for provider in ["openai", "anthropic"] {
+            text = set_jsonc(
+                &text,
+                &["provider", provider, "options", "baseURL"],
+                json!(format!("{base}/v1")),
+            )?;
+        }
+        if let Some(m) = target {
+            text = set_jsonc(
+                &text,
+                &["provider", "magpie-rust", "npm"],
+                json!("@ai-sdk/openai-compatible"),
+            )?;
+            text = set_jsonc(
+                &text,
+                &["provider", "magpie-rust", "name"],
+                json!("Magpie-Rust"),
+            )?;
+            text = set_jsonc(
+                &text,
+                &["provider", "magpie-rust", "options", "baseURL"],
+                json!(format!("{base}/v1")),
+            )?;
+            text = set_jsonc(
+                &text,
+                &["provider", "magpie-rust", "options", "apiKey"],
+                json!("magpie-rust-local"),
+            )?;
+            text = set_jsonc(
+                &text,
+                &["provider", "magpie-rust", "models", m],
+                json!({ "name": m }),
+            )?;
+            text = set_jsonc(&text, &["model"], json!(format!("magpie-rust/{m}")))?;
+        }
+        return Ok(text.into_bytes());
+    }
     let slice = original
         .filter(|b| !b.iter().all(u8::is_ascii_whitespace))
         .unwrap_or(b"{}");

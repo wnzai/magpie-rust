@@ -43,12 +43,28 @@ apk="magpie-rust-android-$tag-vc$version_code-release.apk"
 [[ -s "$work/dist/$apk" && -s "$work/dist/$apk.sha256" ]] || { echo "error: expected $apk and $apk.sha256" >&2; exit 1; }
 (cd "$work/dist" && shasum -a 256 -c "$apk.sha256")
 
-gh release upload "$tag" "$work/dist/$apk" "$work/dist/$apk.sha256" --repo "$repo" --clobber
+# Merge the signed APK checksum into SHA256SUMS.txt and strip any legacy .sha256 self-entries.
+mkdir "$work/sums"
+gh release download "$tag" --repo "$repo" --dir "$work/sums" --pattern SHA256SUMS.txt
+apk_sum=$(cat "$work/dist/$apk.sha256")
+awk -v f="$apk" '$2 != f && $2 != ("*" f) && $2 !~ /\.sha256$/' \
+  "$work/sums/SHA256SUMS.txt" > "$work/sums/SHA256SUMS.new"
+printf '%s\n' "$apk_sum" >> "$work/sums/SHA256SUMS.new"
+mv -- "$work/sums/SHA256SUMS.new" "$work/sums/SHA256SUMS.txt"
 
-# Round trip: download what GitHub now serves and verify checksum + pinned signer.
+gh release upload "$tag" "$work/dist/$apk" "$work/dist/$apk.sha256" "$work/sums/SHA256SUMS.txt" --repo "$repo" --clobber
+
+# Round trip: download what GitHub now serves and verify checksum + SHA256SUMS.txt + pinned signer.
 mkdir "$work/check"
-gh release download "$tag" --repo "$repo" --dir "$work/check" --pattern "$apk" --pattern "$apk.sha256"
+gh release download "$tag" --repo "$repo" --dir "$work/check" --pattern "$apk" --pattern "$apk.sha256" --pattern SHA256SUMS.txt
 (cd "$work/check" && shasum -a 256 -c "$apk.sha256")
+awk -v f="$apk" '$2 == f || $2 == ("*" f) { print; found=1 } END { exit !found }' \
+  "$work/check/SHA256SUMS.txt" > "$work/check/apk-from-sums.sha256"
+(cd "$work/check" && shasum -a 256 -c apk-from-sums.sha256)
+if grep -Eq '[[:space:]]\*?[^[:space:]]+\.sha256$' "$work/check/SHA256SUMS.txt"; then
+  echo "error: SHA256SUMS.txt must not list .sha256 sidecar files" >&2
+  exit 1
+fi
 signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 actual=$("$signer" verify --print-certs "$work/check/$apk" | sed -n 's/.*Signer #1 certificate SHA-256 digest: \([0-9a-fA-F]\{64\}\).*/\1/p' | head -n 1 | tr 'A-F' 'a-f')
 expected=$(tr -d '[:space:]' < "$work/src/mobile/android/release-cert.sha256" | tr 'A-F' 'a-f')
