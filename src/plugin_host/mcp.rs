@@ -1,43 +1,9 @@
 use super::{
-    Approval, Result,
+    Result,
     queue::{self, Queue},
-    registration, worker,
+    session::Session,
 };
 use serde_json::{Value, json};
-struct Session<'a> {
-    name: &'a str,
-    approval: Approval,
-    generation: Option<u64>,
-    timeout: u64,
-    worker: Option<worker::Worker>,
-}
-
-impl Session<'_> {
-    async fn stop(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
-            worker.stop().await;
-        }
-    }
-
-    async fn invoke(&mut self, call: Option<&Value>) -> Result<Value> {
-        let current = registration(self.name)?;
-        if current.generation != self.generation || current.approval != self.approval {
-            return Err("plugin approval changed, restart the host");
-        }
-        let request = json!({"name":self.name,"timeout":self.timeout,"call":call});
-        let worker = worker::start(&self.approval, request)?;
-        let output = self.worker.insert(worker).finish(self.timeout).await;
-        self.worker = None;
-        let output = output?;
-        if (call.is_none() && !output["tools"].is_array())
-            || (call.is_some() && !output["content"].is_array() && output["unknown"] != true)
-        {
-            return Err("invalid Bun plugin response");
-        }
-        Ok(output)
-    }
-}
-
 pub(super) fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
@@ -88,6 +54,7 @@ async fn run(session: &mut Session<'_>) -> Result<()> {
     loop {
         let request = tokio::select! {
             _ = &mut shutdown => return Ok(()),
+            _ = session.idle_expiry() => {session.stop().await; continue;}
             request=queue.next()=>match request? {Some(request)=>request,None=>return Ok(())},
         };
         let id = request["id"].clone();
@@ -107,18 +74,8 @@ async fn run(session: &mut Session<'_>) -> Result<()> {
     }
 }
 
-pub(super) async fn serve(name: &str, timeout: u64) -> Result<()> {
-    let entry = registration(name)?;
-    let approval = entry.approval;
-    approval.check(None)?;
-    worker::bun()?;
-    let mut session = Session {
-        name,
-        approval,
-        generation: entry.generation,
-        timeout,
-        worker: None,
-    };
+pub(super) async fn serve(name: &str, timeout: u64, idle: Option<u64>) -> Result<()> {
+    let mut session = Session::new(name, timeout, idle)?;
     let result = run(&mut session).await;
     session.stop().await;
     result

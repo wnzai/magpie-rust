@@ -299,7 +299,7 @@ fn bun_stdio_execution_and_failures() {
     let marker = home.join("ran");
     let body = r#"
         import { writeFileSync } from "node:fs"
-        writeFileSync(MARKER, "ran")
+        writeFileSync(MARKER, String(process.pid))
         console.log("not a frame")
         if (process.env.MAGPIE_PLUGIN_TEST_KEY) throw Error("env leak")
         export default {server: async () => ({tool: {
@@ -378,24 +378,39 @@ fn bun_stdio_execution_and_failures() {
         serde_json::from_str::<Value>(&line).unwrap()
     };
     let mut frames = vec![read(), read()];
-    for op in ["exit", "throw", "wait", "ok"] {
+    for op in ["exit", "throw", "wait", "wait", "wait", "ok"] {
         writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":op,"method":"tools/call","params":{"name":"local_run","arguments":{"op":op}}})).unwrap();
         frames.push(read());
+        #[cfg(unix)]
+        {
+            let pid = fs::read_to_string(&marker).unwrap();
+            let result = Command::new("/bin/ps")
+                .args(["-p", &pid, "-o", "state="])
+                .output()
+                .unwrap();
+            assert!(
+                result.stdout.is_empty(),
+                "worker {pid} still present after {op}: {:?}",
+                result.stdout
+            );
+        }
     }
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
-    assert_eq!(frames.len(), 6);
+    assert_eq!(frames.len(), 8);
     assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(frames[1]["result"]["tools"][0]["name"], "local_run");
-    for frame in &frames[2..5] {
+    for frame in &frames[2..7] {
         assert_eq!(frame["result"]["isError"], true);
     }
-    assert_eq!(
-        frames[4]["result"]["content"][0]["text"],
-        "Bun plugin timed out"
-    );
-    assert_eq!(frames[5]["result"]["content"][0]["text"], r#"{"op":"ok"}"#);
+    for frame in &frames[4..7] {
+        assert_eq!(
+            frame["result"]["content"][0]["text"],
+            "Bun plugin timed out"
+        );
+    }
+    assert_eq!(frames[7]["result"]["content"][0]["text"], r#"{"op":"ok"}"#);
     assert!(marker.exists());
 }

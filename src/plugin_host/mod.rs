@@ -1,5 +1,7 @@
 mod mcp;
+mod provider;
 mod queue;
+mod session;
 mod source;
 mod unpack;
 mod upgrade;
@@ -69,6 +71,8 @@ pub(super) enum Command {
     Disable(Named),
     /// Forget the registration and trust decision. Keep the source files.
     Uninstall(Named),
+    /// Serve a trusted provider plugin on a loopback Chat endpoint.
+    Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
     Mcp {
         #[command(flatten)]
@@ -76,6 +80,9 @@ pub(super) enum Command {
         /// Timeout for each Bun invocation, in seconds.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: u64,
+        /// Opt in to reusing a trusted stateless tool worker within this session.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1000))]
+        reuse_idle_ms: Option<u64>,
     },
 }
 
@@ -89,7 +96,7 @@ struct Approval {
     sha256: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
     approval: Approval,
@@ -255,10 +262,15 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             }
             Ok(json!({"plugins":rows}))
         }
-        Command::Mcp { plugin, timeout } => {
-            mcp::serve(&plugin.name, timeout).await?;
+        Command::Mcp {
+            plugin,
+            timeout,
+            reuse_idle_ms,
+        } => {
+            mcp::serve(&plugin.name, timeout, reuse_idle_ms).await?;
             Ok(Value::Null)
         }
+        Command::Serve(options) => provider::serve(options).await,
         command => edit(&state_path()?, command),
     }
 }
