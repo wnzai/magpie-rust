@@ -170,6 +170,22 @@ impl LiveGateway {
     fn all_stderr(&self) -> String {
         self.stderr_lines.lock().unwrap().join("\n")
     }
+
+    async fn shutdown(mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self._process.id() {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            let _ = timeout(Duration::from_secs(5), self._process.wait()).await;
+            return;
+        }
+        // On non-Unix, allow the background group-commit ledger flusher (250ms debounce)
+        // to complete its atomic rename cleanly before terminating the child process.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = self._process.kill().await;
+        let _ = self._process.wait().await;
+    }
 }
 
 fn http_client() -> reqwest::Client {
@@ -580,6 +596,10 @@ async fn scenario1_oauth_thundering_herd_20_concurrent_rotating_refresh() {
         1,
         "reactive-401 thundering herd must issue exactly 1 refresh call"
     );
+
+    // Shut down the gateway gracefully so its async group-commit ledger flusher
+    // finishes any in-flight atomic write before we assert zero leftover temp files.
+    gw.shutdown().await;
 
     // Verify magpie.json integrity, rotated tokens, 0600 mode, and zero leftover temp files.
     let cfg_dir = home.join(".config").join("magpie-rust");
