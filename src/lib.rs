@@ -3646,6 +3646,33 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         oauth_refreshed_for_idx = false;
                         continue;
                     }
+                    if let Some((ref next_provider, _, _)) = next_meta {
+                        paths::write_stderr_line(json!({
+                            "event": "failover_blocked",
+                            "group": cand_group_name,
+                            "provider": cand_provider_name,
+                            "next_provider": next_provider,
+                            "reason": "header_timeout",
+                            "detail": "5xx_requires_idempotency_or_failover_on_5xx",
+                        }));
+                        failover_diag_headers.push((
+                            "x-magpie-failover-skipped",
+                            "header_timeout:requires_idempotency_or_failover_on_5xx".to_owned(),
+                        ));
+                    } else if !skipped_targets.is_empty() {
+                        failover_diag_headers.push((
+                            "x-magpie-failover-skipped",
+                            format!("backup_skipped:{}", skipped_targets.join(",")),
+                        ));
+                    }
+                    if let Some((slot, total)) = cand_key_slot {
+                        failover_diag_headers
+                            .push(("x-magpie-key-slot", format!("{slot}/{total}")));
+                    }
+                    if !skipped_targets.is_empty() {
+                        failover_diag_headers
+                            .push(("x-magpie-skipped-targets", skipped_targets.join(",")));
+                    }
                     state.usage_ledger.record_completion(
                         &cand_ctx,
                         StatusCode::GATEWAY_TIMEOUT.as_u16(),
@@ -3661,16 +3688,45 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         attempts,
                         Some("header_timeout"),
                     );
-                    if let Some(mode) = cand_mode {
-                        return bridge::mode_error(mode, StatusCode::GATEWAY_TIMEOUT);
+                    let mut resp = if let Some(mode) = cand_mode {
+                        bridge::mode_error(mode, StatusCode::GATEWAY_TIMEOUT)
+                    } else {
+                        failure(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "header_timeout",
+                            timeout_secs,
+                            timeout_secs,
+                            "seconds",
+                        )
+                    };
+                    resp.headers_mut()
+                        .insert("x-should-retry", HeaderValue::from_static("false"));
+                    if let Ok(val) = cand_provider_name.parse() {
+                        resp.headers_mut().insert("x-magpie-provider", val);
                     }
-                    return failure(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "header_timeout",
-                        timeout_secs,
-                        timeout_secs,
-                        "seconds",
-                    );
+                    if let Some(ref group_name) = cand_group_name
+                        && let Ok(val) = group_name.parse()
+                    {
+                        resp.headers_mut().insert("x-magpie-group", val);
+                    }
+                    if did_failover {
+                        if let Some(ref from) = last_failover_from
+                            && let Ok(val) = from.parse()
+                        {
+                            resp.headers_mut().insert("x-magpie-failover-from", val);
+                        }
+                        if let Some(ref reason) = last_failover_reason
+                            && let Ok(val) = reason.parse()
+                        {
+                            resp.headers_mut().insert("x-magpie-failover-reason", val);
+                        }
+                    }
+                    for (name, value) in &failover_diag_headers {
+                        if let Ok(val) = value.parse() {
+                            resp.headers_mut().insert(*name, val);
+                        }
+                    }
+                    return resp;
                 }
             };
             match sent {
@@ -4694,6 +4750,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         local_attempts = 0;
                         continue;
                     }
+                    if let Some(next_url) = next {
+                        paths::write_stderr_line(json!({
+                            "event": "failover_blocked",
+                            "provider": target.origin().ascii_serialization(),
+                            "next_provider": next_url.origin().ascii_serialization(),
+                            "reason": "header_timeout",
+                            "detail": "5xx_requires_idempotency_or_failover_on_5xx",
+                        }));
+                        failover_diag_headers.push((
+                            "x-magpie-failover-skipped",
+                            "header_timeout:requires_idempotency_or_failover_on_5xx".to_owned(),
+                        ));
+                    }
                     log(
                         route,
                         StatusCode::GATEWAY_TIMEOUT,
@@ -4701,16 +4770,37 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         attempts,
                         Some("header_timeout"),
                     );
-                    if let Some(mode) = active_mode {
-                        return bridge::mode_error(mode, StatusCode::GATEWAY_TIMEOUT);
+                    let mut resp = if let Some(mode) = active_mode {
+                        bridge::mode_error(mode, StatusCode::GATEWAY_TIMEOUT)
+                    } else {
+                        failure(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "header_timeout",
+                            timeout_secs,
+                            timeout_secs,
+                            "seconds",
+                        )
+                    };
+                    resp.headers_mut()
+                        .insert("x-should-retry", HeaderValue::from_static("false"));
+                    if did_failover {
+                        if let Some(ref from) = last_failover_from
+                            && let Ok(val) = from.parse()
+                        {
+                            resp.headers_mut().insert("x-magpie-failover-from", val);
+                        }
+                        if let Some(ref reason) = last_failover_reason
+                            && let Ok(val) = reason.parse()
+                        {
+                            resp.headers_mut().insert("x-magpie-failover-reason", val);
+                        }
                     }
-                    return failure(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "header_timeout",
-                        timeout_secs,
-                        timeout_secs,
-                        "seconds",
-                    );
+                    for (name, value) in &failover_diag_headers {
+                        if let Ok(val) = value.parse() {
+                            resp.headers_mut().insert(*name, val);
+                        }
+                    }
+                    return resp;
                 }
             };
             match sent {
