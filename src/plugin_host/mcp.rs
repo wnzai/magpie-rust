@@ -1,12 +1,13 @@
 use super::{
-    Approval, Result, active,
+    Approval, Result,
     queue::{self, Queue},
-    worker,
+    registration, worker,
 };
 use serde_json::{Value, json};
 struct Session<'a> {
     name: &'a str,
     approval: Approval,
+    generation: Option<u64>,
     timeout: u64,
     worker: Option<worker::Worker>,
 }
@@ -19,7 +20,8 @@ impl Session<'_> {
     }
 
     async fn invoke(&mut self, call: Option<&Value>) -> Result<Value> {
-        if active(self.name)? != self.approval {
+        let current = registration(self.name)?;
+        if current.generation != self.generation || current.approval != self.approval {
             return Err("plugin approval changed, restart the host");
         }
         let request = json!({"name":self.name,"timeout":self.timeout,"call":call});
@@ -106,12 +108,14 @@ async fn run(session: &mut Session<'_>) -> Result<()> {
 }
 
 pub(super) async fn serve(name: &str, timeout: u64) -> Result<()> {
-    let approval = active(name)?;
+    let entry = registration(name)?;
+    let approval = entry.approval;
     approval.check(None)?;
     worker::bun()?;
     let mut session = Session {
         name,
         approval,
+        generation: entry.generation,
         timeout,
         worker: None,
     };
