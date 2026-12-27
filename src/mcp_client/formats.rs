@@ -325,11 +325,22 @@ pub(crate) fn resolve_target_path(client: ClientKind, scope: &Scope) -> PathReso
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedOrigin {
+    pub(crate) command: String,
+    pub(crate) args: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EntryState {
     Absent,
     ManagedExact,
-    ManagedUpdateable { existing_command: String },
-    Conflict { reason: String },
+    ManagedUpdateable {
+        existing_command: String,
+        existing_args: Vec<String>,
+    },
+    Conflict {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -346,6 +357,7 @@ pub(crate) enum EditOutcome {
 pub(crate) struct PlannedEdit {
     pub(crate) outcome: EditOutcome,
     pub(crate) next_content: Option<String>,
+    pub(crate) previous_spec: Option<ServerSpec>,
     pub(crate) notes: Vec<String>,
 }
 
@@ -353,6 +365,7 @@ pub(crate) struct PlannedEdit {
 pub(crate) fn inspect_entry(
     spec: &ServerSpec,
     raw: Option<&str>,
+    verified_origin: Option<&VerifiedOrigin>,
 ) -> Result<(EntryState, Vec<String>), String> {
     let Some(raw) = raw else {
         return Ok((EntryState::Absent, Vec::new()));
@@ -364,12 +377,12 @@ pub(crate) fn inspect_entry(
         return Ok((EntryState::Absent, Vec::new()));
     }
     match spec.client {
-        ClientKind::Codex => inspect_codex_toml(spec, raw),
+        ClientKind::Codex => inspect_codex_toml(spec, raw, verified_origin),
         ClientKind::Claude | ClientKind::Gemini | ClientKind::Cursor => {
-            inspect_standard_json(spec, raw)
+            inspect_standard_json(spec, raw, verified_origin)
         }
-        ClientKind::Opencode => inspect_opencode_json(spec, raw),
-        ClientKind::Openwork => inspect_openwork_json(spec, raw),
+        ClientKind::Opencode => inspect_opencode_json(spec, raw, verified_origin),
+        ClientKind::Openwork => inspect_openwork_json(spec, raw, verified_origin),
     }
 }
 
@@ -396,8 +409,12 @@ pub(crate) fn has_no_user_content(client: ClientKind, raw: &str) -> bool {
 }
 
 /// Plan a `connect` edit without writing to disk.
-pub(crate) fn plan_connect(spec: &ServerSpec, raw: Option<&str>) -> Result<PlannedEdit, String> {
-    let (state, notes) = inspect_entry(spec, raw)?;
+pub(crate) fn plan_connect(
+    spec: &ServerSpec,
+    raw: Option<&str>,
+    verified_origin: Option<&VerifiedOrigin>,
+) -> Result<PlannedEdit, String> {
+    let (state, notes) = inspect_entry(spec, raw, verified_origin)?;
     match state {
         EntryState::Conflict { reason } => Err(format!(
             "conflict in {} config: {reason}",
@@ -406,6 +423,7 @@ pub(crate) fn plan_connect(spec: &ServerSpec, raw: Option<&str>) -> Result<Plann
         EntryState::ManagedExact => Ok(PlannedEdit {
             outcome: EditOutcome::AlreadyConnected,
             next_content: None,
+            previous_spec: None,
             notes,
         }),
         EntryState::Absent => {
@@ -413,18 +431,45 @@ pub(crate) fn plan_connect(spec: &ServerSpec, raw: Option<&str>) -> Result<Plann
             Ok(PlannedEdit {
                 outcome: EditOutcome::Added,
                 next_content: Some(next),
+                previous_spec: None,
                 notes,
             })
         }
-        EntryState::ManagedUpdateable { .. } => {
+        EntryState::ManagedUpdateable {
+            existing_command,
+            existing_args,
+        } => {
             let next = apply_connect(spec, raw.unwrap_or(""))?;
             Ok(PlannedEdit {
                 outcome: EditOutcome::Updated,
                 next_content: Some(next),
+                previous_spec: Some(ServerSpec {
+                    client: spec.client,
+                    binary: existing_command,
+                    args: existing_args,
+                }),
                 notes,
             })
         }
     }
+}
+
+/// Surgically restore a previously updated binding back to `previous_spec` while preserving
+/// concurrent user edits. Verifies first that `raw` still holds `current_spec` verbatim so we
+/// never clobber a concurrent user edit made to the managed entry itself.
+pub(crate) fn restore_updated_entry(
+    current_spec: &ServerSpec,
+    previous_spec: &ServerSpec,
+    raw: &str,
+) -> Result<String, String> {
+    let (state, _) = inspect_entry(current_spec, Some(raw), None)?;
+    if state != EntryState::ManagedExact {
+        return Err(
+            "managed entry was modified concurrently; cannot safely restore previous binding"
+                .to_owned(),
+        );
+    }
+    apply_connect(previous_spec, raw)
 }
 
 /// Plan a `disconnect` edit without writing to disk.
@@ -432,11 +477,13 @@ pub(crate) fn plan_disconnect(
     spec: &ServerSpec,
     raw: Option<&str>,
     keep_empty_container: bool,
+    verified_origin: Option<&VerifiedOrigin>,
 ) -> Result<PlannedEdit, String> {
     let Some(raw) = raw else {
         return Ok(PlannedEdit {
             outcome: EditOutcome::AlreadyDisconnected,
             next_content: None,
+            previous_spec: None,
             notes: Vec::new(),
         });
     };
@@ -444,14 +491,16 @@ pub(crate) fn plan_disconnect(
         return Ok(PlannedEdit {
             outcome: EditOutcome::AlreadyDisconnected,
             next_content: None,
+            previous_spec: None,
             notes: Vec::new(),
         });
     }
-    let (state, notes) = inspect_entry(spec, Some(raw))?;
+    let (state, notes) = inspect_entry(spec, Some(raw), verified_origin)?;
     match state {
         EntryState::Absent => Ok(PlannedEdit {
             outcome: EditOutcome::AlreadyDisconnected,
             next_content: None,
+            previous_spec: None,
             notes,
         }),
         EntryState::Conflict { reason } => Err(format!(
@@ -464,6 +513,7 @@ pub(crate) fn plan_disconnect(
             Ok(PlannedEdit {
                 outcome: EditOutcome::Removed,
                 next_content: next,
+                previous_spec: None,
                 notes,
             })
         }
@@ -514,21 +564,40 @@ fn matches_managed_args(args: &[String], client: ClientKind) -> bool {
     }
 }
 
-fn classify_command_and_args(spec: &ServerSpec, command: &str, args: &[String]) -> EntryState {
+fn classify_command_and_args(
+    spec: &ServerSpec,
+    command: &str,
+    args: &[String],
+    verified_origin: Option<&VerifiedOrigin>,
+) -> EntryState {
     if command == spec.binary && args == spec.args {
         return EntryState::ManagedExact;
     }
-    if matches_managed_args(args, spec.client) && same_binary(command, &spec.binary) {
+    let verified_previous =
+        verified_origin.is_some_and(|origin| origin.command == command && origin.args == args);
+    if matches_managed_args(args, spec.client)
+        && (same_binary(command, &spec.binary) || verified_previous)
+    {
         return EntryState::ManagedUpdateable {
             existing_command: command.to_owned(),
+            existing_args: args.to_vec(),
         };
     }
+    let migration_hint = if matches_managed_args(args, spec.client) {
+        format!(
+            " (if this belongs to a previous Magpie-Rust installation such as an upgraded Homebrew Cellar path, verify ownership and migrate explicitly via `magpie-rust mcp-client disconnect {} ... --binary <old-path>` then `connect`)",
+            spec.client.as_str()
+        )
+    } else {
+        String::new()
+    };
     EntryState::Conflict {
         reason: format!(
-            "existing '{}' entry points to `{command}` with args {args:?}, which does not match the target binary `{}` for client '{}'",
+            "existing '{}' entry points to `{command}` with args {args:?}, which does not match the target binary `{}` for client '{}'{}",
             SERVER_ENTRY_KEY,
             spec.binary,
-            spec.client.as_str()
+            spec.client.as_str(),
+            migration_hint
         ),
     }
 }
@@ -536,6 +605,7 @@ fn classify_command_and_args(spec: &ServerSpec, command: &str, args: &[String]) 
 fn inspect_standard_json(
     spec: &ServerSpec,
     raw: &str,
+    verified_origin: Option<&VerifiedOrigin>,
 ) -> Result<(EntryState, Vec<String>), String> {
     let root = jsonc::parse_value(raw)?;
     let Some(obj) = root.as_object() else {
@@ -550,10 +620,17 @@ fn inspect_standard_json(
     let Some(entry) = servers.get(SERVER_ENTRY_KEY) else {
         return Ok((EntryState::Absent, Vec::new()));
     };
-    Ok((classify_standard_json_entry(spec, entry), Vec::new()))
+    Ok((
+        classify_standard_json_entry(spec, entry, verified_origin),
+        Vec::new(),
+    ))
 }
 
-fn classify_standard_json_entry(spec: &ServerSpec, entry: &Value) -> EntryState {
+fn classify_standard_json_entry(
+    spec: &ServerSpec,
+    entry: &Value,
+    verified_origin: Option<&VerifiedOrigin>,
+) -> EntryState {
     let Some(map) = entry.as_object() else {
         return EntryState::Conflict {
             reason: format!("existing '{SERVER_ENTRY_KEY}' entry is not a JSON object"),
@@ -585,10 +662,14 @@ fn classify_standard_json_entry(spec: &ServerSpec, entry: &Value) -> EntryState 
         };
         args.push(s.to_owned());
     }
-    classify_command_and_args(spec, command, &args)
+    classify_command_and_args(spec, command, &args, verified_origin)
 }
 
-fn classify_opencode_entry(spec: &ServerSpec, entry: &Value) -> EntryState {
+fn classify_opencode_entry(
+    spec: &ServerSpec,
+    entry: &Value,
+    verified_origin: Option<&VerifiedOrigin>,
+) -> EntryState {
     let Some(map) = entry.as_object() else {
         return EntryState::Conflict {
             reason: format!("existing '{SERVER_ENTRY_KEY}' entry is not a JSON object"),
@@ -620,7 +701,7 @@ fn classify_opencode_entry(spec: &ServerSpec, entry: &Value) -> EntryState {
         };
         parts.push(s.to_owned());
     }
-    classify_command_and_args(spec, &parts[0], &parts[1..])
+    classify_command_and_args(spec, &parts[0], &parts[1..], verified_origin)
 }
 
 fn is_nested_servers_map(value: &Value) -> bool {
@@ -632,6 +713,7 @@ fn is_nested_servers_map(value: &Value) -> bool {
 fn inspect_opencode_json(
     spec: &ServerSpec,
     raw: &str,
+    verified_origin: Option<&VerifiedOrigin>,
 ) -> Result<(EntryState, Vec<String>), String> {
     let root = jsonc::parse_value(raw)?;
     let Some(obj) = root.as_object() else {
@@ -663,12 +745,16 @@ fn inspect_opencode_json(
     let Some(entry) = servers.get(SERVER_ENTRY_KEY) else {
         return Ok((EntryState::Absent, Vec::new()));
     };
-    Ok((classify_opencode_entry(spec, entry), Vec::new()))
+    Ok((
+        classify_opencode_entry(spec, entry, verified_origin),
+        Vec::new(),
+    ))
 }
 
 fn inspect_openwork_json(
     spec: &ServerSpec,
     raw: &str,
+    verified_origin: Option<&VerifiedOrigin>,
 ) -> Result<(EntryState, Vec<String>), String> {
     if raw.starts_with('\u{feff}') {
         return Err(openwork_bom_error());
@@ -698,10 +784,17 @@ fn inspect_openwork_json(
     let Some(entry) = mcp.get(SERVER_ENTRY_KEY) else {
         return Ok((EntryState::Absent, Vec::new()));
     };
-    Ok((classify_opencode_entry(spec, entry), Vec::new()))
+    Ok((
+        classify_opencode_entry(spec, entry, verified_origin),
+        Vec::new(),
+    ))
 }
 
-fn inspect_codex_toml(spec: &ServerSpec, raw: &str) -> Result<(EntryState, Vec<String>), String> {
+fn inspect_codex_toml(
+    spec: &ServerSpec,
+    raw: &str,
+    verified_origin: Option<&VerifiedOrigin>,
+) -> Result<(EntryState, Vec<String>), String> {
     let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let doc = body
         .parse::<DocumentMut>()
@@ -767,7 +860,10 @@ fn inspect_codex_toml(spec: &ServerSpec, raw: &str) -> Result<(EntryState, Vec<S
         };
         args.push(s.to_owned());
     }
-    Ok((classify_command_and_args(spec, command, &args), Vec::new()))
+    Ok((
+        classify_command_and_args(spec, command, &args, verified_origin),
+        Vec::new(),
+    ))
 }
 
 fn apply_connect(spec: &ServerSpec, raw: &str) -> Result<String, String> {
@@ -839,11 +935,24 @@ fn apply_codex_connect(spec: &ServerSpec, raw: &str) -> Result<String, String> {
         .as_table_like_mut()
         .ok_or_else(|| "expected `[mcp_servers]` to be a TOML table".to_owned())?;
 
-    let mut entry = Table::new();
-    entry["command"] = toml_edit::value(spec.binary.as_str());
     let args_array: Array = spec.args.iter().map(String::as_str).collect();
-    entry["args"] = toml_edit::value(args_array);
-    servers.insert(SERVER_ENTRY_KEY, Item::Table(entry));
+    if let Some(existing) = servers
+        .get_mut(SERVER_ENTRY_KEY)
+        .and_then(Item::as_table_like_mut)
+    {
+        // Update in place so comments and formatting inside `[mcp_servers.magpie-rust]` survive.
+        set_toml_value_preserving_decor(
+            existing,
+            "command",
+            toml_edit::Value::from(spec.binary.as_str()),
+        );
+        set_toml_value_preserving_decor(existing, "args", toml_edit::Value::Array(args_array));
+    } else {
+        let mut entry = Table::new();
+        entry["command"] = toml_edit::value(spec.binary.as_str());
+        entry["args"] = toml_edit::value(args_array);
+        servers.insert(SERVER_ENTRY_KEY, Item::Table(entry));
+    }
 
     let mut rendered = doc.to_string();
     if !rendered.ends_with('\n') {
@@ -863,6 +972,77 @@ fn apply_codex_connect(spec: &ServerSpec, raw: &str) -> Result<String, String> {
     Ok(rendered)
 }
 
+fn set_toml_value_preserving_decor(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    mut next_val: toml_edit::Value,
+) {
+    if let Some(slot) = table.get_mut(key) {
+        if let Some(existing_val) = slot.as_value() {
+            *next_val.decor_mut() = existing_val.decor().clone();
+        }
+        *slot = Item::Value(next_val);
+    } else {
+        table.insert(key, Item::Value(next_val));
+    }
+}
+
+fn collect_toml_comment_lines(decor_str: Option<&str>, out: &mut Vec<String>) {
+    let Some(s) = decor_str else {
+        return;
+    };
+    for line in s.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            out.push(trimmed.to_owned());
+        }
+    }
+}
+
+fn extract_toml_item_comments(item: &Item) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(table) = item.as_table() {
+        collect_toml_comment_lines(table.decor().prefix().and_then(|r| r.as_str()), &mut out);
+        collect_toml_comment_lines(table.decor().suffix().and_then(|r| r.as_str()), &mut out);
+        for (k, v) in table.iter() {
+            if let Some(key) = table.key(k) {
+                collect_toml_comment_lines(
+                    key.leaf_decor().prefix().and_then(|r| r.as_str()),
+                    &mut out,
+                );
+                collect_toml_comment_lines(
+                    key.leaf_decor().suffix().and_then(|r| r.as_str()),
+                    &mut out,
+                );
+            }
+            if let Some(val) = v.as_value() {
+                collect_toml_comment_lines(val.decor().prefix().and_then(|r| r.as_str()), &mut out);
+                collect_toml_comment_lines(val.decor().suffix().and_then(|r| r.as_str()), &mut out);
+            }
+        }
+    } else if let Some(val) = item.as_value() {
+        collect_toml_comment_lines(val.decor().prefix().and_then(|r| r.as_str()), &mut out);
+        collect_toml_comment_lines(val.decor().suffix().and_then(|r| r.as_str()), &mut out);
+        if let Some(inline) = val.as_inline_table() {
+            for (k, v) in inline.iter() {
+                if let Some(key) = inline.key(k) {
+                    collect_toml_comment_lines(
+                        key.leaf_decor().prefix().and_then(|r| r.as_str()),
+                        &mut out,
+                    );
+                    collect_toml_comment_lines(
+                        key.leaf_decor().suffix().and_then(|r| r.as_str()),
+                        &mut out,
+                    );
+                }
+                collect_toml_comment_lines(v.decor().prefix().and_then(|r| r.as_str()), &mut out);
+                collect_toml_comment_lines(v.decor().suffix().and_then(|r| r.as_str()), &mut out);
+            }
+        }
+    }
+    out
+}
+
 fn apply_codex_disconnect(raw: &str) -> Result<Option<String>, String> {
     let (has_bom, body) = match raw.strip_prefix('\u{feff}') {
         Some(rest) => (true, rest),
@@ -880,9 +1060,10 @@ fn apply_codex_disconnect(raw: &str) -> Result<Option<String>, String> {
     let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else {
         return Ok(None);
     };
-    if servers.remove(SERVER_ENTRY_KEY).is_none() {
+    let Some(removed_item) = servers.remove(SERVER_ENTRY_KEY) else {
         return Ok(None);
-    }
+    };
+    let preserved_comments = extract_toml_item_comments(&removed_item);
     let prune_parent = doc
         .get("mcp_servers")
         .and_then(Item::as_table)
@@ -902,6 +1083,15 @@ fn apply_codex_disconnect(raw: &str) -> Result<Option<String>, String> {
     }
 
     let mut rendered = doc.to_string();
+    if !preserved_comments.is_empty() {
+        if !rendered.is_empty() && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        for comment in preserved_comments {
+            rendered.push_str(&comment);
+            rendered.push('\n');
+        }
+    }
     if !rendered.is_empty() && !rendered.ends_with('\n') {
         rendered.push('\n');
     }
@@ -930,7 +1120,7 @@ mod tests {
     fn codex_preserves_comments_proxy_fields_crlf_and_subsequent_edits() {
         let raw = "# user header\r\nmodel = \"o3\"\r\nmodel_provider = \"magpie-rust\"\r\n\r\n[model_providers.magpie-rust]\r\nname = \"Magpie-Rust\"\r\nbase_url = \"http://127.0.0.1:8787/v1\"\r\n\r\n[mcp_servers.own]\r\ncommand = \"my-mcp\"\r\nargs = [\"serve\"]\r\n";
         let s = spec(ClientKind::Codex);
-        let plan = plan_connect(&s, Some(raw)).unwrap();
+        let plan = plan_connect(&s, Some(raw), None).unwrap();
         assert_eq!(plan.outcome, EditOutcome::Added);
         let connected = plan.next_content.unwrap();
         assert!(connected.contains("\r\n"));
@@ -942,17 +1132,41 @@ mod tests {
         assert!(!connected.contains("approval_policy"));
 
         // Second connect is idempotent.
-        let second = plan_connect(&s, Some(&connected)).unwrap();
+        let second = plan_connect(&s, Some(&connected), None).unwrap();
         assert_eq!(second.outcome, EditOutcome::AlreadyConnected);
         assert!(second.next_content.is_none());
 
-        // Subsequent user edit after connect must survive disconnect.
-        let edited = connected.replace("model = \"o3\"", "model = \"gpt-5\"");
-        let disc = plan_disconnect(&s, Some(&edited), false).unwrap();
+        // Subsequent user edit + comment added inside [mcp_servers.magpie-rust] survive update AND disconnect!
+        let with_inner_comment = connected
+            .replace("model = \"o3\"", "model = \"gpt-5\"")
+            .replace(
+                "[mcp_servers.magpie-rust]\r\n",
+                "[mcp_servers.magpie-rust]\r\n# added inside managed table\r\n",
+            );
+        let s_new = ServerSpec::new(
+            ClientKind::Codex,
+            "/opt/bin/magpie-rust".to_owned(),
+            Some(Path::new("/tmp/new-home")),
+        );
+        let updated = plan_connect(&s_new, Some(&with_inner_comment), None)
+            .unwrap()
+            .next_content
+            .unwrap();
+        assert!(
+            updated.contains("# added inside managed table"),
+            "{updated}"
+        );
+        assert!(updated.contains("/tmp/new-home"), "{updated}");
+
+        let disc = plan_disconnect(&s_new, Some(&updated), false, None).unwrap();
         assert_eq!(disc.outcome, EditOutcome::Removed);
         let disconnected = disc.next_content.unwrap();
         assert!(disconnected.contains("model = \"gpt-5\""));
         assert!(disconnected.contains("# user header"));
+        assert!(
+            disconnected.contains("# added inside managed table"),
+            "{disconnected}"
+        );
         assert!(disconnected.contains("[model_providers.magpie-rust]"));
         assert!(disconnected.contains("[mcp_servers.own]"));
         assert!(!disconnected.contains("mcp_servers.magpie-rust"));
@@ -962,7 +1176,7 @@ mod tests {
     #[test]
     fn gemini_omits_trust_auto_approval() {
         let s = spec(ClientKind::Gemini);
-        let plan = plan_connect(&s, None).unwrap();
+        let plan = plan_connect(&s, None, None).unwrap();
         let text = plan.next_content.unwrap();
         let parsed: Value = serde_json::from_str(&text).unwrap();
         let entry = &parsed["mcpServers"]["magpie-rust"];
@@ -975,15 +1189,15 @@ mod tests {
     fn rejects_same_name_conflict_without_overwriting() {
         let raw = r#"{"mcpServers":{"magpie-rust":{"command":"user-custom","args":["--run"]}}}"#;
         let s = spec(ClientKind::Claude);
-        let err = plan_connect(&s, Some(raw)).unwrap_err();
+        let err = plan_connect(&s, Some(raw), None).unwrap_err();
         assert!(err.contains("conflict"));
-        let disc_err = plan_disconnect(&s, Some(raw), false).unwrap_err();
+        let disc_err = plan_disconnect(&s, Some(raw), false, None).unwrap_err();
         assert!(disc_err.contains("unmanaged"));
     }
 
     #[test]
     fn openwork_uses_flat_mcp_and_opencode_uses_v2_servers() {
-        let ow = plan_connect(&spec(ClientKind::Openwork), None)
+        let ow = plan_connect(&spec(ClientKind::Openwork), None, None)
             .unwrap()
             .next_content
             .unwrap();
@@ -991,7 +1205,7 @@ mod tests {
         assert_eq!(ow_val["mcp"]["magpie-rust"]["type"], "local");
         assert!(ow_val["mcp"].get("servers").is_none());
 
-        let oc = plan_connect(&spec(ClientKind::Opencode), None)
+        let oc = plan_connect(&spec(ClientKind::Opencode), None, None)
             .unwrap()
             .next_content
             .unwrap();
@@ -1001,31 +1215,48 @@ mod tests {
     }
 
     #[test]
-    fn rejects_different_binary_with_same_basename_as_conflict() {
+    fn rejects_different_binary_with_same_basename_but_allows_verified_origin_migration() {
         let raw = r#"{"mcpServers":{"magpie-rust":{"command":"/different/magpie-rust","args":["mcp","serve","--client","claude"]}}}"#;
         let s = spec(ClientKind::Claude);
-        let (state, _) = inspect_entry(&s, Some(raw)).unwrap();
+        let (state, _) = inspect_entry(&s, Some(raw), None).unwrap();
         assert!(
             matches!(state, EntryState::Conflict { .. }),
             "state: {state:?}"
         );
-        assert!(plan_connect(&s, Some(raw)).is_err());
-        assert!(plan_disconnect(&s, Some(raw), false).is_err());
+        assert!(plan_connect(&s, Some(raw), None).is_err());
+        assert!(plan_disconnect(&s, Some(raw), false, None).is_err());
+
+        // With verified binding provenance (e.g. upgraded Homebrew Cellar path), migration succeeds!
+        let verified = VerifiedOrigin {
+            command: "/different/magpie-rust".to_owned(),
+            args: vec![
+                "mcp".to_owned(),
+                "serve".to_owned(),
+                "--client".to_owned(),
+                "claude".to_owned(),
+            ],
+        };
+        let plan = plan_connect(&s, Some(raw), Some(&verified)).unwrap();
+        assert_eq!(plan.outcome, EditOutcome::Updated);
+        assert_eq!(
+            plan.previous_spec.as_ref().map(|p| p.binary.as_str()),
+            Some("/different/magpie-rust")
+        );
     }
 
     #[test]
     fn openwork_rejects_utf8_bom_and_nested_mcp_servers() {
         let s = spec(ClientKind::Openwork);
         let bom_raw = "\u{feff}{\n  \"mcp\": {\n    \"magpie-rust\": {\n      \"type\": \"local\",\n      \"command\": [\"/opt/bin/magpie-rust\", \"mcp\", \"serve\", \"--client\", \"openwork\"]\n    }\n  }\n}\n";
-        let err = inspect_entry(&s, Some(bom_raw)).unwrap_err();
+        let err = inspect_entry(&s, Some(bom_raw), None).unwrap_err();
         assert!(err.contains("UTF-8 BOM"), "err: {err}");
-        assert!(plan_connect(&s, Some(bom_raw)).is_err());
-        assert!(plan_disconnect(&s, Some(bom_raw), false).is_err());
+        assert!(plan_connect(&s, Some(bom_raw), None).is_err());
+        assert!(plan_disconnect(&s, Some(bom_raw), false, None).is_err());
 
         let nested_raw = "{\n  \"mcp\": {\n    \"servers\": {\n      \"existing\": {\n        \"type\": \"local\",\n        \"command\": [\"other\"]\n      }\n    }\n  }\n}\n";
-        let (state, _) = inspect_entry(&s, Some(nested_raw)).unwrap();
+        let (state, _) = inspect_entry(&s, Some(nested_raw), None).unwrap();
         assert!(matches!(state, EntryState::Conflict { .. }));
-        assert!(plan_connect(&s, Some(nested_raw)).is_err());
+        assert!(plan_connect(&s, Some(nested_raw), None).is_err());
     }
 
     #[test]
@@ -1038,17 +1269,17 @@ mod tests {
             let spec_a = ServerSpec::new(client, win_bin.to_owned(), Some(win_home_a));
             let spec_b = ServerSpec::new(client, win_bin.to_owned(), Some(win_home_b));
 
-            let first = plan_connect(&spec_a, None).unwrap();
+            let first = plan_connect(&spec_a, None, None).unwrap();
             assert_eq!(first.outcome, EditOutcome::Added, "{client:?}");
             let content_a = first.next_content.unwrap();
 
             // Repeated connect with identical Windows backslash paths is idempotent.
-            let repeat = plan_connect(&spec_a, Some(&content_a)).unwrap();
+            let repeat = plan_connect(&spec_a, Some(&content_a), None).unwrap();
             assert_eq!(repeat.outcome, EditOutcome::AlreadyConnected, "{client:?}");
             assert!(repeat.next_content.is_none());
 
             // Update --home to a second Windows backslash path and verify decoded values match.
-            let updated = plan_connect(&spec_b, Some(&content_a)).unwrap();
+            let updated = plan_connect(&spec_b, Some(&content_a), None).unwrap();
             assert_eq!(updated.outcome, EditOutcome::Updated, "{client:?}");
             let content_b = updated.next_content.unwrap();
 
@@ -1114,7 +1345,7 @@ mod tests {
             );
 
             // Disconnect cleanly removes the Windows-path entry.
-            let disc = plan_disconnect(&spec_b, Some(&content_b), false).unwrap();
+            let disc = plan_disconnect(&spec_b, Some(&content_b), false, None).unwrap();
             assert_eq!(disc.outcome, EditOutcome::Removed, "{client:?}");
         }
     }

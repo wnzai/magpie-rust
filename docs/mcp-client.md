@@ -15,7 +15,7 @@ Each client entry launches Magpie-Rust's built-in MCP stdio router (see [docs/mc
 magpie-rust [--home /abs/path] mcp serve --client <openwork|opencode|claude|codex|gemini|cursor>
 ```
 
-Relative `--home`, `--project`, and `--binary` arguments are normalized to stable absolute paths before saving so client launches work identically regardless of the client's working directory.
+Relative `--home`, `--project`, and `--binary` arguments are normalized to stable absolute paths before saving so client launches work identically regardless of the client's working directory. Verified symlink entrypoints (such as Homebrew's `/opt/homebrew/bin/magpie-rust -> ../Cellar/magpie-rust/<version>/bin/magpie-rust`) are preserved as stable paths so package upgrades keep client bindings working.
 
 ---
 
@@ -70,7 +70,7 @@ magpie-rust mcp-client deskdive-guide [client|all] [--json]
 | `--global` *(explicit opt-in)* | Real user-global files under `$HOME` | `/abs/magpie-rust mcp serve --client <NAME>` | Respected per upstream client |
 
 - `--global` is mutually exclusive with both `--project` and `--home`.
-- **Symlink boundary enforcement:** In `--project` and `--home` modes, `mcp-client` inspects every existing parent directory, symlink, and final target path (including `.magpie-rust.json` proxy markers and lock directories). Any symlink resolving outside the isolated root — or any dangling symlink — is rejected on both reads (`preview`/`status`) and writes (`connect`/`disconnect`).
+- **Symlink boundary enforcement:** In `--project` and `--home` modes, `mcp-client` inspects every existing parent directory, symlink, and final target path — including `.magpie-rust.json` proxy markers, lock files (`mcp-client-*.lock`), and binding-state metadata (`mcp-created-*.json`). Metadata files never follow symlinks, and any symlink resolving outside the isolated root — or any dangling symlink — is rejected on both reads (`preview`/`status`) and writes (`connect`/`disconnect`).
 
 ---
 
@@ -126,13 +126,15 @@ Verified directly against upstream `different-ai/openwork` (`v0.18.83` and pre-P
 
 - **Lossless JSONC & TOML editing:** Preserves `//` and `/* ... */` JSONC comments (including comments added inside the managed entry), existing trailing commas, TOML `#` comments, unknown fields, key ordering, user-owned MCP servers, original file bytes, CRLF (`\r\n`) line endings, and Unix file permissions (e.g. `0o640`).
 - **Two-phase batch `all` commits & safe rollback:**
-  - `connect all` and `disconnect all` pre-check every target and **stage all temporary files before committing any target**. If any target fails staging (for example, a read-only `.cursor` directory), zero target files are modified and no stray temporary files or empty directories are left behind.
-  - If a failure occurs mid-commit, already-committed targets are rolled back automatically when safe (restoring exact original bytes and permissions, or deleting newly created files). If a file was modified concurrently by the user after commit, rollback never clobbers the user's edit (it either surgically removes only the managed entry or skips rollback). Any item that cannot be safely rolled back is reported in a secret-free partial manifest alongside exact `status` and retry recovery commands.
+  - `connect all` and `disconnect all` pre-check every target and **stage all temporary files before committing any target**. If any target fails staging (for example, a read-only `.cursor` directory), staged temp files are dropped first, newly created empty parent directories are cleaned up, and zero target files are modified.
+  - If a failure occurs mid-commit, already-committed targets are rolled back automatically when safe, distinguishing **first-time additions** (removes the newly added entry) from **updates to an existing binding** (restores the previous binding). If a file was modified or chmod'd concurrently by the user after commit, rollback preserves the user's edits and permissions; if reliable restoration is not possible, the file is left untouched and explicitly listed in `remaining_committed` (never falsely reported as rolled back) alongside secret-free `status` and retry recovery commands.
 - **Newly created vs pre-existing/user-modified files on `disconnect`:**
   - If `connect` created a brand-new config file and you have not modified it since, `disconnect` removes that file cleanly (no leftover empty `{}` or empty container).
-  - If the file already existed before `connect`, or if you added comments, keys, or other MCP servers after `connect`, `disconnect` keeps the file, surgically removes only `"magpie-rust"`, preserves all subsequent edits, and retains `"mcpServers": {}` in dedicated MCP files (`.mcp.json` / `.cursor/mcp.json`) so strict client schemas (such as Claude Code) remain valid.
-- **Exact binary ownership & same-name conflict protection:**
-  - `"magpie-rust"` is recognized as managed only when its keys, `--client` arguments, and resolved executable path match the target `magpie-rust` binary (basename-only matches such as `/different/magpie-rust` are treated as conflicts, never overwritten or deleted unless explicitly targeted via `--binary`).
+  - If the file already existed before `connect`, or if you added comments, keys, or other MCP servers after `connect`, `disconnect` keeps the file, surgically removes only `"magpie-rust"`, preserves all subsequent edits (including comments added inside the managed entry in JSONC and Codex TOML), and retains `"mcpServers": {}` in dedicated MCP files (`.mcp.json` / `.cursor/mcp.json`) so strict client schemas (such as Claude Code) remain valid.
+- **Exact binary ownership & package upgrade resilience:**
+  - Invoking via a stable symlink (such as Homebrew `bin/magpie-rust`) records the stable symlink path rather than a versioned Cellar path.
+  - When a previously registered versioned path (recorded in Magpie-Rust's verified binding metadata) is replaced by an upgrade, `status` reports `connected_outdated` and `connect` migrates it cleanly.
+  - Unverified entries pointing to a different path (even with the same `magpie-rust` basename, such as `/different/magpie-rust`) are always reported as `conflict` and never overwritten or deleted unless explicitly targeted via `--binary <old-path>`.
 - **Coexistence with v0.13.4 HTTP proxy wiring (`src/clients.rs`):**
   - Project-scoped MCP wiring (`--project <DIR>`) and Claude/Cursor home MCP files (`~/.claude.json`, `~/.cursor/mcp.json`) are separate from `src/clients.rs` proxy files and coexist with zero conflict.
   - If a home/global file (`~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.config/opencode/opencode.json`) has an active `src/clients.rs` proxy marker (`<file>.magpie-rust.json`), `mcp-client` detects it and refuses in-place edits so `magpie-rust doctor` and `magpie-rust disconnect` remain 100% intact. Use `--project <DIR>` or disconnect the proxy before wiring global MCP.

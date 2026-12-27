@@ -5,12 +5,15 @@
 //!
 //! Key guarantees:
 //! - Never writes to real global user config by default (requires `--project`, `--home`, or explicit `--global`).
-//! - Normalizes `--home`, `--project`, and `--binary` to reliable absolute paths before saving.
-//! - Enforces strict symlink/parent isolation boundaries for `--project` and `--home` on all reads and writes.
-//! - Preserves JSON(C) and TOML comments, trailing commas, unknown fields, user MCPs, original bytes, and Unix modes.
+//! - Normalizes `--home`, `--project`, and `--binary` to reliable absolute paths while preserving stable
+//!   symlink entrypoints (such as Homebrew `bin/magpie-rust -> ../Cellar/...`).
+//! - Enforces strict symlink/parent isolation boundaries for `--project` and `--home` across config files,
+//!   proxy markers, lock files, and binding-state metadata.
+//! - Preserves JSON(C) and TOML comments (outer and inner), trailing commas, unknown fields, user MCPs,
+//!   original bytes, and Unix file modes.
 //! - Rejects UTF-8 BOM OpenWork workspace configs (upstream OpenWork v0.18.83 marks them invalid) with lossless fix steps.
-//! - Stages all batch (`all`) writes before committing any file, with safe rollback preserving concurrent user edits
-//!   and explicit recovery guidance on partial failure.
+//! - Stages all batch (`all`) writes before committing any file (cleaning empty dirs on stage failure),
+//!   with safe rollback distinguishing first-time adds vs updates to existing bindings and preserving concurrent user edits.
 //! - Distinguishes newly created files from pre-existing/user-modified files on `disconnect`.
 //! - Protects existing `src/clients.rs` HTTP proxy markers (`.magpie-rust.json`) from corruption.
 //! - Never auto-approves tools in any client.
@@ -21,6 +24,7 @@ pub(crate) mod jsonc;
 
 use std::{
     env, fs, io,
+    io::Write,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -32,8 +36,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use self::formats::{
-    ClientKind, EditOutcome, EntryState, PathResolution, Scope, ServerSpec, has_no_user_content,
-    inspect_entry, keep_empty_container_for, plan_connect, plan_disconnect, resolve_target_path,
+    ClientKind, EditOutcome, EntryState, PathResolution, Scope, ServerSpec, VerifiedOrigin,
+    has_no_user_content, inspect_entry, keep_empty_container_for, plan_connect, plan_disconnect,
+    resolve_target_path, restore_updated_entry,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -216,6 +221,49 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// Canonicalizes the parent directory of `path` while preserving the leaf filename/symlink
+/// (for example, keeping Homebrew's stable `/opt/homebrew/bin/magpie-rust` symlink instead
+/// of dereferencing it to a volatile `Cellar/magpie-rust/<version>/bin/magpie-rust` path).
+fn absolutize_preserving_leaf_symlink(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty path".to_owned());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?
+            .join(path)
+    };
+    let lexical = lexical_normalize(&abs);
+    let Some(name) = lexical.file_name().map(|n| n.to_os_string()) else {
+        return absolutize_path(&lexical);
+    };
+    let Some(parent) = lexical.parent() else {
+        return Ok(lexical);
+    };
+    let abs_parent = absolutize_path(parent)?;
+    Ok(abs_parent.join(name))
+}
+
+fn find_in_path(name: &Path) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let with_exe = candidate.with_extension("exe");
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+    }
+    None
+}
+
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -312,7 +360,6 @@ fn ensure_within_boundary(scope: &Scope, target: &Path) -> Result<(), String> {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // Verify the deepest existing ancestor resolves inside `canon_root`.
                 if let Some(parent) = cur.parent() {
                     let canon_parent = absolutize_path(parent)?;
                     if !canon_parent.starts_with(&canon_root) {
@@ -334,7 +381,6 @@ fn ensure_within_boundary(scope: &Scope, target: &Path) -> Result<(), String> {
         }
     }
 
-    // Final sanity check on the resolved path of the target itself if it exists.
     if target.symlink_metadata().is_ok() {
         let canon_target = strip_windows_verbatim(
             fs::canonicalize(target)
@@ -351,6 +397,37 @@ fn ensure_within_boundary(scope: &Scope, target: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Validates a Magpie-Rust metadata file (lock file or binding-state file):
+/// - All parent directories must obey any isolated `--home` boundary.
+/// - The metadata file itself MUST NEVER be a symlink or non-regular file.
+fn ensure_safe_metadata_file(scope: &Scope, meta_path: &Path) -> Result<(), String> {
+    if let Scope::IsolatedHome(_) = scope {
+        ensure_within_boundary(scope, meta_path)?;
+    }
+    match fs::symlink_metadata(meta_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink at Magpie-Rust metadata path {}",
+                    meta_path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing non-file at Magpie-Rust metadata path {}",
+                    meta_path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot inspect Magpie-Rust metadata path {}: {e}",
+            meta_path.display()
+        )),
+    }
 }
 
 fn verify_explicit_binary(bin: &Path) -> Result<(), String> {
@@ -386,7 +463,7 @@ fn probe_binary_mcp_serve(bin: &Path) -> io::Result<bool> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status.success());
@@ -403,19 +480,42 @@ fn probe_binary_mcp_serve(bin: &Path) -> io::Result<bool> {
     }
 }
 
+/// Resolves the target executable to a stable absolute path.
+/// Preserves verified symlink entrypoints (such as Homebrew `bin/magpie-rust -> ../Cellar/...`)
+/// so upgrading a package manager symlink does not break client MCP configs.
 fn resolve_binary(explicit: Option<&Path>, verify_for_connect: bool) -> Result<String, String> {
     let abs = match explicit {
         Some(p) => {
-            let abs = absolutize_path(p)?;
+            let stable = absolutize_preserving_leaf_symlink(p)?;
             if verify_for_connect {
-                verify_explicit_binary(&abs)?;
+                verify_explicit_binary(&stable)?;
             }
-            abs
+            stable
         }
         None => {
             let exe = env::current_exe()
                 .map_err(|e| format!("failed to resolve current magpie-rust executable: {e}"))?;
-            absolutize_path(&exe)?
+            let canon_exe = fs::canonicalize(&exe).ok();
+            let stable_from_argv0 = env::args_os().next().and_then(|arg0| {
+                let p = PathBuf::from(arg0);
+                let has_sep = p.components().count() > 1;
+                let candidate = if has_sep {
+                    absolutize_preserving_leaf_symlink(&p).ok()?
+                } else {
+                    let found = find_in_path(&p)?;
+                    absolutize_preserving_leaf_symlink(&found).ok()?
+                };
+                if let (Some(c_exe), Ok(c_cand)) = (&canon_exe, fs::canonicalize(&candidate))
+                    && c_exe == &c_cand
+                {
+                    return Some(candidate);
+                }
+                None
+            });
+            match stable_from_argv0 {
+                Some(stable) => stable,
+                None => absolutize_path(&exe)?,
+            }
         }
     };
     abs.to_str()
@@ -548,7 +648,7 @@ struct FileLockGuard {
     _file: fs::File,
 }
 
-fn state_dir_for(_cli_home: Option<&Path>, scope: &Scope) -> Result<PathBuf, String> {
+fn state_dir_for(scope: &Scope) -> Result<PathBuf, String> {
     match scope {
         Scope::IsolatedHome(h) => {
             let lock_dir = h.join(".config").join("magpie-rust").join("locks");
@@ -565,83 +665,191 @@ fn state_dir_for(_cli_home: Option<&Path>, scope: &Scope) -> Result<PathBuf, Str
     }
 }
 
-fn lock_target_path(
-    cli_home: Option<&Path>,
-    scope: &Scope,
-    target_path: &Path,
-) -> Result<FileLockGuard, String> {
-    let lock_dir = state_dir_for(cli_home, scope)?;
+/// Opens a regular non-symlink lock file safely without ever following symlinks or
+/// modifying permissions on any external file.
+fn open_safe_lock_file(scope: &Scope, lock_path: &Path) -> Result<fs::File, String> {
+    for _ in 0..4 {
+        ensure_safe_metadata_file(scope, lock_path)?;
+        match fs::symlink_metadata(lock_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut opts = fs::OpenOptions::new();
+                opts.create_new(true).read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(lock_path) {
+                    Ok(file) => return Ok(file),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        return Err(format!(
+                            "failed to create lock file {}: {err}",
+                            lock_path.display()
+                        ));
+                    }
+                }
+            }
+            Ok(lstat_meta) => {
+                if lstat_meta.file_type().is_symlink() || !lstat_meta.is_file() {
+                    return Err(format!(
+                        "refusing symlink or non-file lock path {}",
+                        lock_path.display()
+                    ));
+                }
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .map_err(|e| {
+                        format!("failed to open lock file {}: {e}", lock_path.display())
+                    })?;
+                let fd_meta = file.metadata().map_err(|e| {
+                    format!("failed to inspect lock file {}: {e}", lock_path.display())
+                })?;
+                if !fd_meta.is_file() {
+                    return Err(format!(
+                        "refusing non-file lock descriptor {}",
+                        lock_path.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if fd_meta.dev() != lstat_meta.dev() || fd_meta.ino() != lstat_meta.ino() {
+                        return Err(format!(
+                            "lock file {} changed concurrently during open",
+                            lock_path.display()
+                        ));
+                    }
+                    file.set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|e| {
+                            format!(
+                                "failed to set permissions on lock file {}: {e}",
+                                lock_path.display()
+                            )
+                        })?;
+                }
+                return Ok(file);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect lock file {}: {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to safely open lock file {} after retries",
+        lock_path.display()
+    ))
+}
+
+fn lock_target_path(scope: &Scope, target_path: &Path) -> Result<FileLockGuard, String> {
+    let lock_dir = state_dir_for(scope)?;
+    let key = normalize_for_lock(target_path);
+    let digest = sha256_hex(key.as_os_str().as_encoded_bytes());
+    let lock_path = lock_dir.join(format!("mcp-client-{digest}.lock"));
+    ensure_safe_metadata_file(scope, &lock_path)?;
     fs::create_dir_all(&lock_dir).map_err(|e| {
         format!(
             "failed to create lock directory {}: {e}",
             lock_dir.display()
         )
     })?;
-    let key = normalize_for_lock(target_path);
-    let digest = sha256_hex(key.as_os_str().as_encoded_bytes());
-    let lock_path = lock_dir.join(format!("mcp-client-{digest}.lock"));
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("failed to open lock file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    fs2::FileExt::lock_exclusive(&file).map_err(|e| format!("failed to acquire file lock: {e}"))?;
+    let file = open_safe_lock_file(scope, &lock_path)?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|e| format!("failed to acquire file lock {}: {e}", lock_path.display()))?;
     Ok(FileLockGuard { _file: file })
 }
 
-/// Secret-free creation metadata stored strictly in `state_dir_for` (never inside `--project`),
-/// allowing `disconnect` to distinguish an untouched file created by `connect` from a
-/// pre-existing or user-modified file without ever storing raw config contents.
+/// Secret-free binding metadata stored strictly in `state_dir_for` (never inside `--project`),
+/// allowing `disconnect` to distinguish untouched newly created files from pre-existing or
+/// user-modified files AND enabling verifiable migration across upgraded paths (e.g. Homebrew
+/// Cellar replacements) without ever storing raw config contents or credentials.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct CreationState {
+struct BindingState {
     created: bool,
     installed_sha256: String,
+    #[serde(default)]
+    registered_command: Option<String>,
+    #[serde(default)]
+    registered_args: Option<Vec<String>>,
 }
 
-fn creation_state_path(
-    cli_home: Option<&Path>,
-    scope: &Scope,
-    target_path: &Path,
-) -> Result<PathBuf, String> {
-    let dir = state_dir_for(cli_home, scope)?;
+impl BindingState {
+    fn verified_origin(&self) -> Option<VerifiedOrigin> {
+        Some(VerifiedOrigin {
+            command: self.registered_command.clone()?,
+            args: self.registered_args.clone()?,
+        })
+    }
+}
+
+fn binding_state_path(scope: &Scope, target_path: &Path) -> Result<PathBuf, String> {
+    let dir = state_dir_for(scope)?;
     let key = normalize_for_lock(target_path);
     let digest = sha256_hex(key.as_os_str().as_encoded_bytes());
     Ok(dir.join(format!("mcp-created-{digest}.json")))
 }
 
-fn read_creation_state(
-    cli_home: Option<&Path>,
-    scope: &Scope,
-    target_path: &Path,
-) -> Option<CreationState> {
-    let p = creation_state_path(cli_home, scope, target_path).ok()?;
-    let bytes = fs::read(p).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn write_creation_state(
-    cli_home: Option<&Path>,
-    scope: &Scope,
-    target_path: &Path,
-    state: &CreationState,
-) {
-    if let Ok(p) = creation_state_path(cli_home, scope, target_path)
-        && let Ok(bytes) = serde_json::to_vec(state)
-    {
-        let _ = crate::paths::write_atomic(&p, &bytes, false, Some(0o600));
+fn read_binding_state(scope: &Scope, target_path: &Path) -> Result<Option<BindingState>, String> {
+    let path = binding_state_path(scope, target_path)?;
+    ensure_safe_metadata_file(scope, &path)?;
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let state = serde_json::from_slice::<BindingState>(&bytes).map_err(|e| {
+                format!("corrupt Magpie-Rust metadata file {}: {e}", path.display())
+            })?;
+            Ok(Some(state))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "failed to read Magpie-Rust metadata file {}: {e}",
+            path.display()
+        )),
     }
 }
 
-fn remove_creation_state(cli_home: Option<&Path>, scope: &Scope, target_path: &Path) {
-    if let Ok(p) = creation_state_path(cli_home, scope, target_path) {
-        let _ = fs::remove_file(p);
+fn write_binding_state(
+    scope: &Scope,
+    target_path: &Path,
+    state: &BindingState,
+) -> Result<(), String> {
+    let path = binding_state_path(scope, target_path)?;
+    ensure_safe_metadata_file(scope, &path)?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create metadata directory {}: {e}", dir.display()))?;
+    let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("{}: {}", path.display(), crate::paths::strip_temp_path(&e)))?;
+    tmp.write_all(&bytes)
+        .map_err(|e| format!("failed to write metadata {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set metadata permissions {}: {e}", path.display()))?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("failed to sync metadata {}: {e}", path.display()))?;
+    // Re-verify right before atomic rename so a concurrent symlink swap is rejected.
+    ensure_safe_metadata_file(scope, &path)?;
+    persist_staged(tmp, &path)
+        .map_err(|e| format!("failed to persist metadata {}: {e}", path.display()))
+}
+
+fn remove_binding_state(scope: &Scope, target_path: &Path) -> Result<(), String> {
+    let path = binding_state_path(scope, target_path)?;
+    ensure_safe_metadata_file(scope, &path)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to remove metadata {}: {e}", path.display())),
     }
 }
 
@@ -711,6 +919,10 @@ fn run_preview(
                     }));
                     continue;
                 }
+                let binding_state = read_binding_state(&scope, &path)?;
+                let verified_origin = binding_state
+                    .as_ref()
+                    .and_then(BindingState::verified_origin);
                 let proxy = detect_proxy_marker(&scope, &path)?;
                 let existing = read_existing_utf8(&scope, &path)?;
                 let mut entry = json!({
@@ -729,7 +941,11 @@ fn run_preview(
                     entry["proxy_marker"] = serde_json::to_value(p).expect("serializable");
                     entry["status"] = json!("blocked_by_proxy_marker");
                 } else {
-                    match plan_connect(&spec, existing.as_ref().map(|(s, _)| s.as_str())) {
+                    match plan_connect(
+                        &spec,
+                        existing.as_ref().map(|(s, _)| s.as_str()),
+                        verified_origin.as_ref(),
+                    ) {
                         Ok(plan) => {
                             notes.extend(plan.notes);
                             entry["status"] = json!(plan.outcome);
@@ -775,7 +991,7 @@ enum StagedAction {
         tmp: tempfile::NamedTempFile,
         target: PathBuf,
         written_bytes: Vec<u8>,
-        next_creation_state: Option<CreationState>,
+        next_binding_state: Option<BindingState>,
     },
     DeleteFile {
         target: PathBuf,
@@ -787,10 +1003,11 @@ struct StagedPlan {
     path: PathBuf,
     spec: ServerSpec,
     outcome: EditOutcome,
+    previous_spec: Option<ServerSpec>,
     notes: Vec<String>,
     original_bytes: Option<Vec<u8>>,
     original_mode: Option<u32>,
-    original_creation_state: Option<CreationState>,
+    original_binding_state: Option<BindingState>,
     action: StagedAction,
 }
 
@@ -821,9 +1038,12 @@ struct CommittedOp {
     path: PathBuf,
     spec: ServerSpec,
     is_connect: bool,
+    outcome: EditOutcome,
+    previous_spec: Option<ServerSpec>,
     original_bytes: Option<Vec<u8>>,
     original_mode: Option<u32>,
-    original_creation_state: Option<CreationState>,
+    post_commit_mode: Option<u32>,
+    original_binding_state: Option<BindingState>,
     written_bytes: Option<Vec<u8>>,
 }
 
@@ -914,8 +1134,17 @@ fn collect_missing_ancestors(path: &Path) -> Vec<PathBuf> {
 }
 
 fn cleanup_empty_dirs(dirs: &[PathBuf]) {
-    // Remove deepest created directories first; ignore non-empty directories.
-    for dir in dirs {
+    // Sort deepest paths first and deduplicate so nested `.config/opencode` then `.config`
+    // are both removed cleanly once staged temp files have been dropped.
+    let mut sorted = dirs.to_vec();
+    sorted.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.cmp(a))
+    });
+    sorted.dedup();
+    for dir in sorted {
         let _ = fs::remove_dir(dir);
     }
 }
@@ -932,8 +1161,12 @@ fn emit_stage_failure(
     client: ClientKind,
     path: &Path,
     err: String,
+    staged: Vec<StagedPlan>,
     created_dirs: &[PathBuf],
 ) -> String {
+    // Drop staged NamedTempFiles FIRST so newly created parent directories are empty
+    // and can be removed cleanly!
+    drop(staged);
     cleanup_empty_dirs(created_dirs);
     let report = BatchFailureReport {
         action: if ctx.is_connect {
@@ -985,8 +1218,8 @@ fn run_connect(
     let mut created_dirs = Vec::new();
     let mut seen_paths = std::collections::BTreeMap::<PathBuf, ClientKind>::new();
 
-    // Phase 1: Validate boundaries, locks, proxy markers, conflicts, AND stage every temp file
-    // before committing ANY target file. Any failure here leaves ZERO files modified.
+    // Phase 1: Validate boundaries, locks, metadata, proxy markers, conflicts, AND stage every
+    // temp file before committing ANY target file. Any failure here leaves ZERO files or empty dirs.
     for client in clients {
         match resolve_target_path(client, &scope) {
             PathResolution::UnsupportedInScope { reason } => {
@@ -1001,11 +1234,13 @@ fn run_connect(
             }
             PathResolution::Target { path, mut notes } => {
                 if let Err(err) = ensure_within_boundary(&scope, &path) {
+                    drop(staged);
                     cleanup_empty_dirs(&created_dirs);
                     return Err(err);
                 }
                 let norm = normalize_for_lock(&path);
                 if let Some(prev) = seen_paths.insert(norm, client) {
+                    drop(staged);
                     cleanup_empty_dirs(&created_dirs);
                     return Err(format!(
                         "cannot connect both '{}' and '{}' to the same file ({}) because they use different MCP layouts (flat `mcp.<name>` vs v2 `mcp.servers.<name>`). Connect either '{}' or '{}' individually.",
@@ -1016,7 +1251,7 @@ fn run_connect(
                         client.as_str(),
                     ));
                 }
-                match lock_target_path(cli_home.as_deref(), &scope, &path) {
+                match lock_target_path(&scope, &path) {
                     Ok(guard) => _locks.push(guard),
                     Err(e) => {
                         return Err(emit_stage_failure(
@@ -1024,22 +1259,57 @@ fn run_connect(
                             client,
                             &path,
                             e,
+                            staged,
                             &created_dirs,
                         ));
                     }
                 }
-                if let Some(marker) = detect_proxy_marker(&scope, &path)? {
+                if let Some(marker) = match detect_proxy_marker(&scope, &path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        drop(staged);
+                        cleanup_empty_dirs(&created_dirs);
+                        return Err(e);
+                    }
+                } {
+                    drop(staged);
                     cleanup_empty_dirs(&created_dirs);
                     return Err(proxy_conflict_message(client, &path, &marker));
                 }
-                let existing = read_existing_utf8(&scope, &path)?;
+                let original_binding_state = match read_binding_state(&scope, &path) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        return Err(emit_stage_failure(
+                            &batch_ctx,
+                            client,
+                            &path,
+                            e,
+                            staged,
+                            &created_dirs,
+                        ));
+                    }
+                };
+                let verified_origin = original_binding_state
+                    .as_ref()
+                    .and_then(BindingState::verified_origin);
+                let existing = match read_existing_utf8(&scope, &path) {
+                    Ok(ex) => ex,
+                    Err(e) => {
+                        drop(staged);
+                        cleanup_empty_dirs(&created_dirs);
+                        return Err(e);
+                    }
+                };
                 let original_mode = existing.as_ref().and_then(|_| read_unix_mode(&path));
-                let original_creation_state =
-                    read_creation_state(cli_home.as_deref(), &scope, &path);
                 let spec = ServerSpec::new(client, binary.clone(), home_arg.as_deref());
-                let plan = match plan_connect(&spec, existing.as_ref().map(|(s, _)| s.as_str())) {
+                let plan = match plan_connect(
+                    &spec,
+                    existing.as_ref().map(|(s, _)| s.as_str()),
+                    verified_origin.as_ref(),
+                ) {
                     Ok(p) => p,
                     Err(e) => {
+                        drop(staged);
                         cleanup_empty_dirs(&created_dirs);
                         return Err(e);
                     }
@@ -1048,21 +1318,21 @@ fn run_connect(
 
                 let action = if let Some(content) = plan.next_content {
                     let written_bytes = content.into_bytes();
-                    let next_creation_state = match (&existing, &original_creation_state) {
-                        (None, _) => Some(CreationState {
-                            created: true,
-                            installed_sha256: sha256_hex(&written_bytes),
-                        }),
+                    let created_flag = match (&existing, &original_binding_state) {
+                        (None, _) => true,
                         (Some((_, orig_bytes)), Some(prev))
                             if prev.created && sha256_hex(orig_bytes) == prev.installed_sha256 =>
                         {
-                            Some(CreationState {
-                                created: true,
-                                installed_sha256: sha256_hex(&written_bytes),
-                            })
+                            true
                         }
-                        _ => None,
+                        _ => false,
                     };
+                    let next_binding_state = Some(BindingState {
+                        created: created_flag,
+                        installed_sha256: sha256_hex(&written_bytes),
+                        registered_command: Some(spec.binary.clone()),
+                        registered_args: Some(spec.args.clone()),
+                    });
                     let new_dirs = collect_missing_ancestors(&path);
                     let (tmp, target) =
                         match crate::paths::prepare_write(&path, &written_bytes, None) {
@@ -1076,6 +1346,7 @@ fn run_connect(
                                     client,
                                     &path,
                                     format_path_err(client, &path, e),
+                                    staged,
                                     &created_dirs,
                                 ));
                             }
@@ -1084,7 +1355,7 @@ fn run_connect(
                         tmp,
                         target,
                         written_bytes,
-                        next_creation_state,
+                        next_binding_state,
                     }
                 } else {
                     StagedAction::NoOp
@@ -1095,10 +1366,11 @@ fn run_connect(
                     path,
                     spec,
                     outcome: plan.outcome,
+                    previous_spec: plan.previous_spec,
                     notes,
                     original_bytes: existing.map(|(_, b)| b),
                     original_mode,
-                    original_creation_state,
+                    original_binding_state,
                     action,
                 });
             }
@@ -1106,15 +1378,7 @@ fn run_connect(
     }
 
     // Phase 2: Commit staged files with safe rollback & structured partial-failure reporting.
-    let results = commit_staged_plans(
-        staged,
-        true,
-        &scope,
-        cli_home.as_deref(),
-        scope_flags.json,
-        &recovery,
-        |_| Ok(()),
-    )?;
+    let results = commit_staged_plans(staged, &batch_ctx, |_| Ok(()))?;
 
     let mut all_results = results;
     all_results.extend(skipped);
@@ -1186,15 +1450,24 @@ fn run_disconnect(
     let mut locked_paths = std::collections::BTreeSet::<PathBuf>::new();
     let mut handled_shared = std::collections::BTreeSet::<PathBuf>::new();
 
-    // Phase 1: Validate boundaries, locks, proxy markers, conflicts, AND stage every edit/delete
-    // before committing ANY change.
+    // Phase 1: Validate boundaries, locks, metadata, proxy markers, conflicts, AND stage every
+    // edit/delete before committing ANY change.
     for (client, path, mut notes) in resolved_targets {
         let norm = normalize_for_lock(&path);
         if locked_paths.insert(norm.clone()) {
-            _locks.push(
-                lock_target_path(cli_home.as_deref(), &scope, &path)
-                    .map_err(|e| format!("{}: {e}", client.as_str()))?,
-            );
+            match lock_target_path(&scope, &path) {
+                Ok(guard) => _locks.push(guard),
+                Err(e) => {
+                    return Err(emit_stage_failure(
+                        &batch_ctx,
+                        client,
+                        &path,
+                        e,
+                        staged,
+                        &[],
+                    ));
+                }
+            }
         }
         let shared = path_counts.get(&norm).copied().unwrap_or(0) > 1;
         let spec = ServerSpec::new(client, binary.clone(), home_arg.as_deref());
@@ -1204,22 +1477,39 @@ fn run_disconnect(
                 path,
                 spec,
                 outcome: EditOutcome::AlreadyDisconnected,
+                previous_spec: None,
                 notes,
                 original_bytes: None,
                 original_mode: None,
-                original_creation_state: None,
+                original_binding_state: None,
                 action: StagedAction::NoOp,
             });
             continue;
         }
+        let original_binding_state = match read_binding_state(&scope, &path) {
+            Ok(st) => st,
+            Err(e) => {
+                return Err(emit_stage_failure(
+                    &batch_ctx,
+                    client,
+                    &path,
+                    e,
+                    staged,
+                    &[],
+                ));
+            }
+        };
+        let verified_origin = original_binding_state
+            .as_ref()
+            .and_then(BindingState::verified_origin);
         let existing = read_existing_utf8(&scope, &path)?;
         let original_mode = existing.as_ref().and_then(|_| read_unix_mode(&path));
-        let original_creation_state = read_creation_state(cli_home.as_deref(), &scope, &path);
         let keep_empty = keep_empty_container_for(client, &scope);
         let plan = match plan_disconnect(
             &spec,
             existing.as_ref().map(|(s, _)| s.as_str()),
             keep_empty,
+            verified_origin.as_ref(),
         ) {
             Ok(plan) => plan,
             Err(err) if shared && client_arg == ClientArg::All => {
@@ -1230,7 +1520,11 @@ fn run_disconnect(
                 };
                 let sibling_spec = ServerSpec::new(sibling, binary.clone(), home_arg.as_deref());
                 if matches!(
-                    inspect_entry(&sibling_spec, existing.as_ref().map(|(s, _)| s.as_str())),
+                    inspect_entry(
+                        &sibling_spec,
+                        existing.as_ref().map(|(s, _)| s.as_str()),
+                        verified_origin.as_ref(),
+                    ),
                     Ok((
                         EntryState::ManagedExact | EntryState::ManagedUpdateable { .. },
                         _
@@ -1241,10 +1535,11 @@ fn run_disconnect(
                         path,
                         spec,
                         outcome: EditOutcome::AlreadyDisconnected,
+                        previous_spec: None,
                         notes,
                         original_bytes: existing.map(|(_, b)| b),
                         original_mode,
-                        original_creation_state,
+                        original_binding_state,
                         action: StagedAction::NoOp,
                     });
                     continue;
@@ -1264,7 +1559,7 @@ fn run_disconnect(
             }
             // Delete the file ONLY if we created it AND the user made zero subsequent edits
             // AND removing our entry leaves no user content or comments.
-            let should_delete_created_file = original_creation_state.as_ref().is_some_and(|st| {
+            let should_delete_created_file = original_binding_state.as_ref().is_some_and(|st| {
                 st.created
                     && existing
                         .as_ref()
@@ -1280,6 +1575,7 @@ fn run_disconnect(
                             client,
                             &path,
                             format_path_err(client, &path, e),
+                            staged,
                             &[],
                         ));
                     }
@@ -1295,6 +1591,7 @@ fn run_disconnect(
                             client,
                             &path,
                             format_path_err(client, &path, e),
+                            staged,
                             &[],
                         ));
                     }
@@ -1303,7 +1600,7 @@ fn run_disconnect(
                     tmp,
                     target,
                     written_bytes,
-                    next_creation_state: None,
+                    next_binding_state: None,
                 }
             }
         } else {
@@ -1315,24 +1612,17 @@ fn run_disconnect(
             path,
             spec,
             outcome: plan.outcome,
+            previous_spec: None,
             notes,
             original_bytes: existing.map(|(_, b)| b),
             original_mode,
-            original_creation_state,
+            original_binding_state,
             action,
         });
     }
 
     // Phase 2: Commit staged operations with safe rollback & structured partial-failure reporting.
-    let results = commit_staged_plans(
-        staged,
-        false,
-        &scope,
-        cli_home.as_deref(),
-        scope_flags.json,
-        &recovery,
-        |_| Ok(()),
-    )?;
+    let results = commit_staged_plans(staged, &batch_ctx, |_| Ok(()))?;
 
     let mut all_results = results;
     all_results.extend(skipped);
@@ -1385,11 +1675,7 @@ fn persist_staged(tmp: tempfile::NamedTempFile, target: &Path) -> io::Result<()>
 
 fn commit_staged_plans<F>(
     plans: Vec<StagedPlan>,
-    is_connect: bool,
-    scope: &Scope,
-    cli_home: Option<&Path>,
-    json_output: bool,
-    recovery_commands: &[String],
+    ctx: &BatchCtx<'_>,
     mut before_commit: F,
 ) -> Result<Vec<Value>, String>
 where
@@ -1406,56 +1692,66 @@ where
                 tmp,
                 target,
                 written_bytes,
-                next_creation_state,
+                next_binding_state,
             } => {
-                ensure_within_boundary(scope, &plan.path)?;
+                ensure_within_boundary(ctx.scope, &plan.path)?;
                 before_commit(plan.client)?;
                 persist_staged(tmp, &target)
                     .map_err(|e| format_path_err(plan.client, &plan.path, e))?;
-                if is_connect {
-                    if let Some(st) = &next_creation_state {
-                        write_creation_state(cli_home, scope, &plan.path, st);
-                    } else {
-                        remove_creation_state(cli_home, scope, &plan.path);
-                    }
-                } else {
-                    remove_creation_state(cli_home, scope, &plan.path);
-                }
-                committed.push(CommittedOp {
+                let post_commit_mode = read_unix_mode(&plan.path);
+                let op = CommittedOp {
                     client: plan.client,
                     path: plan.path.clone(),
                     spec: plan.spec.clone(),
-                    is_connect,
+                    is_connect: ctx.is_connect,
+                    outcome: plan.outcome,
+                    previous_spec: plan.previous_spec,
                     original_bytes: plan.original_bytes,
                     original_mode: plan.original_mode,
-                    original_creation_state: plan.original_creation_state,
+                    post_commit_mode,
+                    original_binding_state: plan.original_binding_state,
                     written_bytes: Some(written_bytes),
-                });
+                };
+                let state_res = if ctx.is_connect {
+                    if let Some(st) = &next_binding_state {
+                        write_binding_state(ctx.scope, &plan.path, st)
+                    } else {
+                        remove_binding_state(ctx.scope, &plan.path)
+                    }
+                } else {
+                    remove_binding_state(ctx.scope, &plan.path)
+                };
+                committed.push(op);
+                state_res?;
                 Ok(false)
             }
             StagedAction::DeleteFile { target } => {
-                ensure_within_boundary(scope, &plan.path)?;
+                ensure_within_boundary(ctx.scope, &plan.path)?;
                 before_commit(plan.client)?;
                 fs::remove_file(&target)
                     .map_err(|e| format_path_err(plan.client, &plan.path, e))?;
-                remove_creation_state(cli_home, scope, &plan.path);
-                committed.push(CommittedOp {
+                let op = CommittedOp {
                     client: plan.client,
                     path: plan.path.clone(),
                     spec: plan.spec.clone(),
-                    is_connect,
+                    is_connect: ctx.is_connect,
+                    outcome: plan.outcome,
+                    previous_spec: None,
                     original_bytes: plan.original_bytes,
                     original_mode: plan.original_mode,
-                    original_creation_state: plan.original_creation_state,
+                    post_commit_mode: None,
+                    original_binding_state: plan.original_binding_state,
                     written_bytes: None,
-                });
+                };
+                committed.push(op);
+                remove_binding_state(ctx.scope, &plan.path)?;
                 Ok(true)
             }
         })();
 
         match commit_res {
             Ok(file_removed) => {
-                if is_connect {
+                if ctx.is_connect {
                     results.push(json!({
                         "client": plan.client.as_str(),
                         "display_name": plan.client.display_name(),
@@ -1487,15 +1783,14 @@ where
                         })
                     })
                     .collect();
-                let (rolled_back, remaining_committed) =
-                    rollback_committed(committed, scope, cli_home);
+                let (rolled_back, remaining_committed) = rollback_committed(committed, ctx.scope);
                 let report = BatchFailureReport {
-                    action: if is_connect {
+                    action: if ctx.is_connect {
                         "connect".to_owned()
                     } else {
                         "disconnect".to_owned()
                     },
-                    scope: scope.label().to_owned(),
+                    scope: ctx.scope.label().to_owned(),
                     phase: "commit".to_owned(),
                     failed_client: plan.client.as_str().to_owned(),
                     failed_path: plan.path.display().to_string(),
@@ -1503,9 +1798,9 @@ where
                     rolled_back,
                     remaining_committed,
                     not_attempted,
-                    recovery_commands: recovery_commands.to_vec(),
+                    recovery_commands: ctx.recovery_commands.to_vec(),
                 };
-                if json_output {
+                if ctx.json_output {
                     println!("{}", serde_json::to_value(&report).expect("serializable"));
                 }
                 return Err(format_batch_failure_human(&report));
@@ -1516,10 +1811,21 @@ where
     Ok(results)
 }
 
+fn restore_binding_state(
+    scope: &Scope,
+    path: &Path,
+    state: &Option<BindingState>,
+) -> Result<(), String> {
+    if let Some(st) = state {
+        write_binding_state(scope, path, st)
+    } else {
+        remove_binding_state(scope, path)
+    }
+}
+
 fn rollback_committed(
     committed: Vec<CommittedOp>,
     scope: &Scope,
-    cli_home: Option<&Path>,
 ) -> (Vec<RollbackRecord>, Vec<RollbackRecord>) {
     let mut rolled_back = Vec::new();
     let mut remaining = Vec::new();
@@ -1535,91 +1841,153 @@ fn rollback_committed(
             continue;
         }
 
-        let restore_state =
-            |cli_home: Option<&Path>, scope: &Scope, path: &Path, st: &Option<CreationState>| {
-                if let Some(s) = st {
-                    write_creation_state(cli_home, scope, path, s);
-                } else {
-                    remove_creation_state(cli_home, scope, path);
-                }
-            };
-
         match (&op.written_bytes, &op.original_bytes) {
-            // We wrote `written` to disk.
             (Some(written), orig_opt) => {
                 let current = fs::read(&op.path).ok();
-                if current.as_deref() == Some(written.as_slice()) {
-                    // Disk matches exactly what we just wrote -> safe exact rollback.
-                    let rb_res = match orig_opt {
-                        Some(orig) => {
-                            crate::paths::write_atomic(&op.path, orig, false, op.original_mode)
+                let current_mode = read_unix_mode(&op.path);
+                let bytes_unchanged = current.as_deref() == Some(written.as_slice());
+                let mode_unchanged = current_mode == op.post_commit_mode;
+
+                if bytes_unchanged && mode_unchanged {
+                    // Disk bytes and permissions match exactly what we committed -> safe exact rollback.
+                    let rb_res: Result<(), String> = (|| {
+                        match orig_opt {
+                            Some(orig) => {
+                                crate::paths::write_atomic(&op.path, orig, false, op.original_mode)
+                                    .map_err(|e| format!("failed to restore original file: {e}"))?
+                            }
+                            None => fs::remove_file(&op.path)
+                                .map_err(|e| format!("failed to remove newly created file: {e}"))?,
                         }
-                        None => fs::remove_file(&op.path),
-                    };
+                        restore_binding_state(scope, &op.path, &op.original_binding_state)
+                    })();
                     match rb_res {
-                        Ok(()) => {
-                            restore_state(cli_home, scope, &op.path, &op.original_creation_state);
-                            rolled_back.push(RollbackRecord {
-                                client: op.client.as_str().to_owned(),
-                                path: op.path.display().to_string(),
-                                status: "rolled_back".to_owned(),
-                                detail: if orig_opt.is_some() {
-                                    "restored exact pre-operation bytes and permissions".to_owned()
-                                } else {
-                                    "removed newly created file".to_owned()
-                                },
-                            });
-                        }
-                        Err(e) => {
-                            remaining.push(RollbackRecord {
-                                client: op.client.as_str().to_owned(),
-                                path: op.path.display().to_string(),
-                                status: "rollback_failed".to_owned(),
-                                detail: format!("failed to roll back: {e}"),
-                            });
-                        }
+                        Ok(()) => rolled_back.push(RollbackRecord {
+                            client: op.client.as_str().to_owned(),
+                            path: op.path.display().to_string(),
+                            status: "rolled_back".to_owned(),
+                            detail: if orig_opt.is_some() {
+                                "restored exact pre-operation bytes and permissions".to_owned()
+                            } else {
+                                "removed newly created file".to_owned()
+                            },
+                        }),
+                        Err(e) => remaining.push(RollbackRecord {
+                            client: op.client.as_str().to_owned(),
+                            path: op.path.display().to_string(),
+                            status: "rollback_failed".to_owned(),
+                            detail: e,
+                        }),
                     }
                 } else if op.is_connect
                     && let Some(cur_bytes) = current
                     && let Ok(cur_text) = String::from_utf8(cur_bytes)
                 {
-                    // File changed concurrently after commit: NEVER overwrite user edits!
-                    // Attempt surgical removal of ONLY our entry so user's new edits survive.
-                    let keep_empty = keep_empty_container_for(op.client, scope);
-                    match plan_disconnect(&op.spec, Some(&cur_text), keep_empty) {
-                        Ok(plan) if plan.next_content.is_some() => {
-                            let next = plan.next_content.unwrap();
-                            match crate::paths::write_atomic(&op.path, next.as_bytes(), false, None)
-                            {
-                                Ok(()) => {
-                                    remove_creation_state(cli_home, scope, &op.path);
-                                    rolled_back.push(RollbackRecord {
-                                        client: op.client.as_str().to_owned(),
-                                        path: op.path.display().to_string(),
-                                        status: "rolled_back_preserving_user_edit".to_owned(),
-                                        detail: "removed only managed entry while preserving concurrent user edits".to_owned(),
-                                    });
+                    // File bytes or permissions changed concurrently after commit:
+                    // NEVER overwrite with original_bytes (would drop user edits or chmod).
+                    // Distinguish FIRST-TIME ADD (`Added`) vs UPDATE OF EXISTING BINDING (`Updated`)!
+                    match op.outcome {
+                        EditOutcome::Added => {
+                            let keep_empty = keep_empty_container_for(op.client, scope);
+                            let surgical = (|| -> Result<(), String> {
+                                let plan = plan_disconnect(&op.spec, Some(&cur_text), keep_empty, None)?;
+                                let Some(next) = plan.next_content else {
+                                    return Err("managed entry no longer present".to_owned());
+                                };
+                                // Preserve user's current permissions (mode = None).
+                                crate::paths::write_atomic(&op.path, next.as_bytes(), false, None)
+                                    .map_err(|e| format!("surgical rollback write failed: {e}"))?;
+                                // Verify entry is actually absent after surgical rollback.
+                                let verify = fs::read_to_string(&op.path)
+                                    .map_err(|e| format!("post-rollback read failed: {e}"))?;
+                                match inspect_entry(&op.spec, Some(&verify), None)? {
+                                    (EntryState::Absent, _) => {}
+                                    _ => {
+                                        return Err(
+                                            "post-rollback verification found entry still present"
+                                                .to_owned(),
+                                        );
+                                    }
                                 }
-                                Err(e) => {
-                                    remaining.push(RollbackRecord {
-                                        client: op.client.as_str().to_owned(),
-                                        path: op.path.display().to_string(),
-                                        status: "rollback_failed".to_owned(),
-                                        detail: format!(
-                                            "file changed concurrently and surgical rollback failed: {e}"
-                                        ),
-                                    });
-                                }
+                                restore_binding_state(scope, &op.path, &op.original_binding_state)
+                            })();
+                            match surgical {
+                                Ok(()) => rolled_back.push(RollbackRecord {
+                                    client: op.client.as_str().to_owned(),
+                                    path: op.path.display().to_string(),
+                                    status: "rolled_back_preserving_user_edit".to_owned(),
+                                    detail: "removed newly added entry while preserving concurrent user edits and permissions".to_owned(),
+                                }),
+                                Err(e) => remaining.push(RollbackRecord {
+                                    client: op.client.as_str().to_owned(),
+                                    path: op.path.display().to_string(),
+                                    status: "skipped_user_modified".to_owned(),
+                                    detail: format!(
+                                        "could not safely roll back newly added entry after concurrent edit ({e}); file preserved intact"
+                                    ),
+                                }),
                             }
                         }
-                        _ => {
-                            remaining.push(RollbackRecord {
-                                client: op.client.as_str().to_owned(),
-                                path: op.path.display().to_string(),
-                                status: "skipped_user_modified".to_owned(),
-                                detail: "file changed concurrently after commit; skipped rollback to preserve user edits".to_owned(),
-                            });
+                        EditOutcome::Updated => {
+                            let surgical = (|| -> Result<(), String> {
+                                let Some(prev_spec) = &op.previous_spec else {
+                                    return Err("previous binding details unavailable".to_owned());
+                                };
+                                let restored =
+                                    restore_updated_entry(&op.spec, prev_spec, &cur_text)?;
+                                // Preserve user's current permissions (mode = None).
+                                crate::paths::write_atomic(
+                                    &op.path,
+                                    restored.as_bytes(),
+                                    false,
+                                    None,
+                                )
+                                .map_err(|e| format!("surgical restore write failed: {e}"))?;
+                                // Verify the previous binding is genuinely restored on disk!
+                                let verify = fs::read_to_string(&op.path)
+                                    .map_err(|e| format!("post-rollback read failed: {e}"))?;
+                                match inspect_entry(prev_spec, Some(&verify), None)? {
+                                    (EntryState::ManagedExact, _) => {}
+                                    _ => {
+                                        return Err(
+                                            "post-rollback verification did not match previous binding"
+                                                .to_owned(),
+                                        );
+                                    }
+                                }
+                                // Keep binding state reflecting the restored previous binding
+                                // (mark `created: false` since the user modified the file).
+                                let next_state = Some(BindingState {
+                                    created: false,
+                                    installed_sha256: sha256_hex(verify.as_bytes()),
+                                    registered_command: Some(prev_spec.binary.clone()),
+                                    registered_args: Some(prev_spec.args.clone()),
+                                });
+                                restore_binding_state(scope, &op.path, &next_state)
+                            })();
+                            match surgical {
+                                Ok(()) => rolled_back.push(RollbackRecord {
+                                    client: op.client.as_str().to_owned(),
+                                    path: op.path.display().to_string(),
+                                    status: "rolled_back_preserving_user_edit".to_owned(),
+                                    detail: "restored previous binding while preserving concurrent user edits and permissions".to_owned(),
+                                }),
+                                Err(e) => remaining.push(RollbackRecord {
+                                    client: op.client.as_str().to_owned(),
+                                    path: op.path.display().to_string(),
+                                    status: "skipped_user_modified".to_owned(),
+                                    detail: format!(
+                                        "could not reliably restore previous binding after concurrent edit ({e}); file preserved intact"
+                                    ),
+                                }),
+                            }
                         }
+                        _ => remaining.push(RollbackRecord {
+                            client: op.client.as_str().to_owned(),
+                            path: op.path.display().to_string(),
+                            status: "skipped_user_modified".to_owned(),
+                            detail: "file changed concurrently after commit; skipped rollback to preserve user edits".to_owned(),
+                        }),
                     }
                 } else {
                     remaining.push(RollbackRecord {
@@ -1630,27 +1998,26 @@ fn rollback_committed(
                     });
                 }
             }
-            // We deleted a newly created file; restore it only if path is still absent.
             (None, Some(orig)) => {
                 if op.path.symlink_metadata().is_err() {
-                    match crate::paths::write_atomic(&op.path, orig, true, op.original_mode) {
-                        Ok(()) => {
-                            restore_state(cli_home, scope, &op.path, &op.original_creation_state);
-                            rolled_back.push(RollbackRecord {
-                                client: op.client.as_str().to_owned(),
-                                path: op.path.display().to_string(),
-                                status: "rolled_back".to_owned(),
-                                detail: "restored deleted file".to_owned(),
-                            });
-                        }
-                        Err(e) => {
-                            remaining.push(RollbackRecord {
-                                client: op.client.as_str().to_owned(),
-                                path: op.path.display().to_string(),
-                                status: "rollback_failed".to_owned(),
-                                detail: format!("failed to restore deleted file: {e}"),
-                            });
-                        }
+                    let rb_res: Result<(), String> = (|| {
+                        crate::paths::write_atomic(&op.path, orig, true, op.original_mode)
+                            .map_err(|e| format!("failed to restore deleted file: {e}"))?;
+                        restore_binding_state(scope, &op.path, &op.original_binding_state)
+                    })();
+                    match rb_res {
+                        Ok(()) => rolled_back.push(RollbackRecord {
+                            client: op.client.as_str().to_owned(),
+                            path: op.path.display().to_string(),
+                            status: "rolled_back".to_owned(),
+                            detail: "restored deleted file".to_owned(),
+                        }),
+                        Err(e) => remaining.push(RollbackRecord {
+                            client: op.client.as_str().to_owned(),
+                            path: op.path.display().to_string(),
+                            status: "rollback_failed".to_owned(),
+                            detail: e,
+                        }),
                     }
                 } else {
                     remaining.push(RollbackRecord {
@@ -1750,6 +2117,26 @@ fn run_status(
                     }));
                     continue;
                 }
+                let binding_state = match read_binding_state(&scope, &path) {
+                    Ok(st) => st,
+                    Err(err) => {
+                        if client_arg != ClientArg::All {
+                            return Err(err);
+                        }
+                        items.push(json!({
+                            "client": client.as_str(),
+                            "display_name": client.display_name(),
+                            "path": path.display().to_string(),
+                            "connected": false,
+                            "status": "metadata_error",
+                            "error": err,
+                        }));
+                        continue;
+                    }
+                };
+                let verified_origin = binding_state
+                    .as_ref()
+                    .and_then(BindingState::verified_origin);
                 let proxy = detect_proxy_marker(&scope, &path)?;
                 let read_res = read_existing_utf8(&scope, &path);
                 let mut entry = json!({
@@ -1772,7 +2159,11 @@ fn run_status(
                     }
                     Ok(existing) => {
                         entry["exists"] = json!(existing.is_some());
-                        match inspect_entry(&spec, existing.as_ref().map(|(s, _)| s.as_str())) {
+                        match inspect_entry(
+                            &spec,
+                            existing.as_ref().map(|(s, _)| s.as_str()),
+                            verified_origin.as_ref(),
+                        ) {
                             Ok((EntryState::Absent, extra)) => {
                                 notes.extend(extra);
                                 entry["connected"] = json!(false);
@@ -1785,7 +2176,12 @@ fn run_status(
                                 entry["command"] = json!(spec.binary);
                                 entry["args"] = json!(spec.args);
                             }
-                            Ok((EntryState::ManagedUpdateable { existing_command }, extra)) => {
+                            Ok((
+                                EntryState::ManagedUpdateable {
+                                    existing_command, ..
+                                },
+                                extra,
+                            )) => {
                                 notes.extend(extra);
                                 entry["connected"] = json!(true);
                                 entry["status"] = json!("connected_outdated");
@@ -1906,7 +2302,7 @@ fn format_status_human(report: &Value) -> String {
             let mark = match status {
                 "connected" => "✓",
                 "connected_outdated" | "conflict" | "error" | "invalid_config"
-                | "boundary_error" => "!",
+                | "boundary_error" | "metadata_error" => "!",
                 _ => "·",
             };
             out.push_str(&format!("  {mark} {name:<10} {status:<20} {path}\n"));
@@ -1930,17 +2326,27 @@ mod tests {
         path: PathBuf,
         binary: &str,
         scope: &Scope,
-        cli_home: Option<&Path>,
+        home_arg: Option<&Path>,
     ) -> StagedPlan {
         let existing = read_existing_utf8(scope, &path).unwrap();
         let original_mode = existing.as_ref().and_then(|_| read_unix_mode(&path));
-        let original_creation_state = read_creation_state(cli_home, scope, &path);
-        let spec = ServerSpec::new(client, binary.to_owned(), cli_home);
-        let plan = plan_connect(&spec, existing.as_ref().map(|(s, _)| s.as_str())).unwrap();
+        let original_binding_state = read_binding_state(scope, &path).unwrap();
+        let verified_origin = original_binding_state
+            .as_ref()
+            .and_then(BindingState::verified_origin);
+        let spec = ServerSpec::new(client, binary.to_owned(), home_arg);
+        let plan = plan_connect(
+            &spec,
+            existing.as_ref().map(|(s, _)| s.as_str()),
+            verified_origin.as_ref(),
+        )
+        .unwrap();
         let written_bytes = plan.next_content.unwrap().into_bytes();
-        let next_creation_state = existing.is_none().then(|| CreationState {
-            created: true,
+        let next_binding_state = Some(BindingState {
+            created: existing.is_none(),
             installed_sha256: sha256_hex(&written_bytes),
+            registered_command: Some(spec.binary.clone()),
+            registered_args: Some(spec.args.clone()),
         });
         let (tmp, target) = crate::paths::prepare_write(&path, &written_bytes, None).unwrap();
         StagedPlan {
@@ -1948,37 +2354,35 @@ mod tests {
             path,
             spec,
             outcome: plan.outcome,
+            previous_spec: plan.previous_spec,
             notes: Vec::new(),
             original_bytes: existing.map(|(_, b)| b),
             original_mode,
-            original_creation_state,
+            original_binding_state,
             action: StagedAction::Write {
                 tmp,
                 target,
                 written_bytes,
-                next_creation_state,
+                next_binding_state,
             },
         }
     }
 
     #[test]
-    fn mid_commit_failure_rolls_back_cleanly_and_preserves_concurrent_user_edit() {
+    fn mid_commit_failure_on_first_add_rolls_back_and_preserves_concurrent_user_edit() {
         let dir = tempfile::tempdir().unwrap();
         let root = absolutize_path(dir.path()).unwrap();
         let scope = Scope::IsolatedHome(root.clone());
         let binary = "/opt/bin/magpie-rust";
 
-        // 1. Pre-existing claude file (will be rolled back to exact original bytes).
         let claude_path = root.join(".claude.json");
         let orig_claude = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {}\n}\n";
         fs::write(&claude_path, orig_claude).unwrap();
 
-        // 2. Pre-existing gemini file that gets a concurrent user edit right before failure.
         let gemini_path = root.join(".gemini").join("settings.json");
         fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
         fs::write(&gemini_path, "{\n  \"theme\": \"light\"\n}\n").unwrap();
 
-        // 3. Brand-new cursor file (will fail at commit time).
         let cursor_path = root.join(".cursor").join("mcp.json");
 
         let plans = vec![
@@ -2005,42 +2409,191 @@ mod tests {
             ),
         ];
         let recovery = build_recovery_commands(true, ClientArg::All, &scope, Some(&root), None);
+        let ctx = BatchCtx {
+            is_connect: true,
+            scope: &scope,
+            json_output: false,
+            recovery_commands: &recovery,
+        };
         let gemini_for_hook = gemini_path.clone();
 
-        let err = commit_staged_plans(
-            plans,
-            true,
-            &scope,
-            Some(&root),
-            false,
-            &recovery,
-            move |c| {
-                if c == ClientKind::Cursor {
-                    // Simulate a user concurrently editing gemini/settings.json after gemini committed.
-                    let cur = fs::read_to_string(&gemini_for_hook).unwrap();
-                    let edited = cur.replace("\"theme\": \"light\"", "\"theme\": \"solarized\"");
-                    fs::write(&gemini_for_hook, edited).unwrap();
-                    return Err("injected commit failure on cursor".to_owned());
-                }
-                Ok(())
-            },
-        )
+        let err = commit_staged_plans(plans, &ctx, move |c| {
+            if c == ClientKind::Cursor {
+                let cur = fs::read_to_string(&gemini_for_hook).unwrap();
+                let edited = cur.replace("\"theme\": \"light\"", "\"theme\": \"solarized\"");
+                fs::write(&gemini_for_hook, edited).unwrap();
+                return Err("injected commit failure on cursor".to_owned());
+            }
+            Ok(())
+        })
         .unwrap_err();
 
         assert!(err.contains("injected commit failure on cursor"), "{err}");
         assert!(err.contains("Rolled back:"), "{err}");
-        assert!(err.contains("Recovery:"), "{err}");
-
-        // Claude restored byte-for-byte to original!
+        assert!(!err.contains("Still committed"), "{err}");
         assert_eq!(fs::read_to_string(&claude_path).unwrap(), orig_claude);
-
-        // Gemini kept the user's concurrent edit ("solarized") while surgically removing magpie-rust!
         let gemini_after = fs::read_to_string(&gemini_path).unwrap();
         assert!(gemini_after.contains("\"solarized\""), "{gemini_after}");
         assert!(!gemini_after.contains("magpie-rust"), "{gemini_after}");
-
-        // Cursor was never committed!
         assert!(!cursor_path.exists());
+    }
+
+    #[test]
+    fn mid_commit_failure_on_update_restores_previous_binding_and_preserves_user_edit_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize_path(dir.path()).unwrap();
+        let old_home = root.join("old-home");
+        let new_home = root.join("new-home");
+        fs::create_dir_all(&old_home).unwrap();
+        fs::create_dir_all(&new_home).unwrap();
+
+        let scope = Scope::IsolatedHome(root.clone());
+        let binary = "/opt/bin/magpie-rust";
+        let codex_path = root.join(".codex").join("config.toml");
+        let cursor_path = root.join(".cursor").join("mcp.json");
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+
+        // Pre-populate existing Codex binding pointing to old_home!
+        let old_spec = ServerSpec::new(ClientKind::Codex, binary.to_owned(), Some(&old_home));
+        let initial_codex = plan_connect(&old_spec, None, None)
+            .unwrap()
+            .next_content
+            .unwrap();
+        fs::write(&codex_path, &initial_codex).unwrap();
+
+        let plans = vec![
+            build_stage_for_test(
+                ClientKind::Codex,
+                codex_path.clone(),
+                binary,
+                &scope,
+                Some(&new_home),
+            ),
+            build_stage_for_test(
+                ClientKind::Cursor,
+                cursor_path.clone(),
+                binary,
+                &scope,
+                Some(&new_home),
+            ),
+        ];
+        assert_eq!(plans[0].outcome, EditOutcome::Updated);
+
+        let recovery = build_recovery_commands(true, ClientArg::All, &scope, Some(&new_home), None);
+        let ctx = BatchCtx {
+            is_connect: true,
+            scope: &scope,
+            json_output: false,
+            recovery_commands: &recovery,
+        };
+        let codex_for_hook = codex_path.clone();
+
+        let err = commit_staged_plans(plans, &ctx, move |c| {
+            if c == ClientKind::Cursor {
+                // Concurrently append a user comment AND change mode to 0o600 on Codex!
+                let mut cur = fs::read_to_string(&codex_for_hook).unwrap();
+                cur.push_str("# later user edit\n");
+                fs::write(&codex_for_hook, cur).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&codex_for_hook, fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
+                return Err("injected EACCES on cursor".to_owned());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(err.contains("rolled_back_preserving_user_edit"), "{err}");
+        assert!(!err.contains("Still committed"), "{err}");
+
+        // Codex MUST still have its OLD binding (`old_home`), keep `# later user edit`, AND keep 0600!
+        let codex_after = fs::read_to_string(&codex_path).unwrap();
+        assert!(codex_after.contains("# later user edit"), "{codex_after}");
+        let (state, _) = inspect_entry(&old_spec, Some(&codex_after), None).unwrap();
+        assert_eq!(state, EntryState::ManagedExact, "{codex_after}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&codex_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn mid_commit_update_rollback_reports_remaining_committed_when_user_edited_managed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = absolutize_path(dir.path()).unwrap();
+        let old_home = root.join("old-home");
+        let new_home = root.join("new-home");
+        let scope = Scope::IsolatedHome(root.clone());
+        let binary = "/opt/bin/magpie-rust";
+        let codex_path = root.join(".codex").join("config.toml");
+        let cursor_path = root.join(".cursor").join("mcp.json");
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+
+        let old_spec = ServerSpec::new(ClientKind::Codex, binary.to_owned(), Some(&old_home));
+        let initial_codex = plan_connect(&old_spec, None, None)
+            .unwrap()
+            .next_content
+            .unwrap();
+        fs::write(&codex_path, &initial_codex).unwrap();
+
+        let plans = vec![
+            build_stage_for_test(
+                ClientKind::Codex,
+                codex_path.clone(),
+                binary,
+                &scope,
+                Some(&new_home),
+            ),
+            build_stage_for_test(
+                ClientKind::Cursor,
+                cursor_path.clone(),
+                binary,
+                &scope,
+                Some(&new_home),
+            ),
+        ];
+        let recovery = build_recovery_commands(true, ClientArg::All, &scope, Some(&new_home), None);
+        let ctx = BatchCtx {
+            is_connect: true,
+            scope: &scope,
+            json_output: false,
+            recovery_commands: &recovery,
+        };
+        let codex_for_hook = codex_path.clone();
+
+        let err = commit_staged_plans(plans, &ctx, move |c| {
+            if c == ClientKind::Cursor {
+                // Concurrently edit INSIDE the managed entry so rollback cannot safely restore.
+                let mut cur = fs::read_to_string(&codex_for_hook).unwrap();
+                cur.push_str("startup_timeout_sec = 42\n");
+                fs::write(&codex_for_hook, cur).unwrap();
+                return Err("injected EACCES on cursor".to_owned());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert!(
+            err.contains("Still committed (could not safely roll back):"),
+            "{err}"
+        );
+        assert!(err.contains("skipped_user_modified"), "{err}");
+        assert!(!err.contains("Rolled back:"), "{err}");
+        // User's edit to the managed entry is preserved untouched.
+        assert!(
+            fs::read_to_string(&codex_path)
+                .unwrap()
+                .contains("startup_timeout_sec = 42")
+        );
     }
 
     #[cfg(unix)]
@@ -2072,24 +2625,21 @@ mod tests {
             ),
         ];
         let recovery = build_recovery_commands(true, ClientArg::All, &scope, Some(&root), None);
+        let ctx = BatchCtx {
+            is_connect: true,
+            scope: &scope,
+            json_output: false,
+            recovery_commands: &recovery,
+        };
         let root_for_hook = root.clone();
 
-        let err = commit_staged_plans(
-            plans,
-            true,
-            &scope,
-            Some(&root),
-            false,
-            &recovery,
-            move |c| {
-                if c == ClientKind::Cursor {
-                    // Make root read-only so unlinking newly created .claude.json fails during rollback.
-                    fs::set_permissions(&root_for_hook, fs::Permissions::from_mode(0o555)).unwrap();
-                    return Err("injected commit failure on cursor".to_owned());
-                }
-                Ok(())
-            },
-        )
+        let err = commit_staged_plans(plans, &ctx, move |c| {
+            if c == ClientKind::Cursor {
+                fs::set_permissions(&root_for_hook, fs::Permissions::from_mode(0o555)).unwrap();
+                return Err("injected commit failure on cursor".to_owned());
+            }
+            Ok(())
+        })
         .unwrap_err();
 
         let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o755));

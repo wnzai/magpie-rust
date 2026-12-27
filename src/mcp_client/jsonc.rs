@@ -208,9 +208,25 @@ pub(crate) fn set_path(raw: &str, path: &[&str], value: &Value) -> Result<String
             return Err(format!("expected JSON object at '{}'", path[depth - 1]));
         };
         if let Some(existing) = members.iter().rfind(|m| m.key == key) {
-            // Replace only the existing value span.
+            // Replace only the existing value span, preserving any JSONC comments the user
+            // added inside the managed object (e.g. across `--home` updates).
             let member_indent = line_indent_at(&normalized, existing.key_span.start);
-            let formatted = format_json_value(value, &member_indent, &meta.indent_unit)?;
+            let inner_comments = extract_comments(&normalized, existing.value.span);
+            let mut formatted = format_json_value(value, &member_indent, &meta.indent_unit)?;
+            if !inner_comments.is_empty()
+                && let Some(rest) = formatted.strip_prefix("{\n")
+            {
+                let child_indent = format!("{member_indent}{}", meta.indent_unit);
+                let mut rebuilt = String::with_capacity(formatted.len() + 64);
+                rebuilt.push_str("{\n");
+                for comment in &inner_comments {
+                    rebuilt.push_str(&child_indent);
+                    rebuilt.push_str(comment);
+                    rebuilt.push('\n');
+                }
+                rebuilt.push_str(rest);
+                formatted = rebuilt;
+            }
             let mut out = String::with_capacity(normalized.len() + formatted.len());
             out.push_str(&normalized[..existing.value.span.start]);
             out.push_str(&formatted);
@@ -1043,6 +1059,23 @@ mod tests {
         assert!(!removed.contains("magpie-rust"));
         let val = parse_value(&removed).unwrap();
         assert!(val["mcp"]["own"].is_object());
+    }
+
+    #[test]
+    fn preserves_inner_comments_when_updating_existing_entry() {
+        let raw = "{\n  \"mcp\": {\n    \"magpie-rust\": {\n      // keep across --home update\n      \"type\": \"local\",\n      \"command\": [\"magpie-rust\", \"--home\", \"/old\", \"mcp\", \"serve\", \"--client\", \"openwork\"]\n    }\n  }\n}\n";
+        let updated = set_path(
+            raw,
+            &["mcp", "magpie-rust"],
+            &json!({"type": "local", "command": ["magpie-rust", "--home", "/new", "mcp", "serve", "--client", "openwork"]}),
+        )
+        .unwrap();
+        assert!(
+            updated.contains("// keep across --home update"),
+            "{updated}"
+        );
+        let val = parse_value(&updated).unwrap();
+        assert_eq!(val["mcp"]["magpie-rust"]["command"][2], "/new");
     }
 
     #[test]

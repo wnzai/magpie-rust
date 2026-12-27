@@ -777,8 +777,12 @@ fn preserves_trailing_commas_comments_crlf_mode_and_distinguishes_created_files(
     }
 
     // Re-connect, then simulate subsequent user edits (new key + outer comment + inner comment).
+    let home_1 = tempfile::tempdir().unwrap();
+    let home_2 = tempfile::tempdir().unwrap();
     let _ = run_json(
         &[
+            "--home",
+            home_1.path().to_str().unwrap(),
             "mcp-client",
             "connect",
             "openwork",
@@ -802,8 +806,31 @@ fn preserves_trailing_commas_comments_crlf_mode_and_distinguishes_created_files(
         );
     fs::write(&ow_path, &with_later_edit).unwrap();
 
+    // Updating --home MUST preserve the inner comment added inside "magpie-rust"!
+    let upd = run_json(
+        &[
+            "--home",
+            home_2.path().to_str().unwrap(),
+            "mcp-client",
+            "connect",
+            "openwork",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(upd["clients"][0]["status"], "updated");
+    let after_update = fs::read_to_string(&ow_path).unwrap();
+    assert!(
+        after_update.contains("// comment inside managed object"),
+        "inner JSONC comment lost on --home update:\n{after_update}"
+    );
+
     let disc = run_json(
         &[
+            "--home",
+            home_2.path().to_str().unwrap(),
             "mcp-client",
             "disconnect",
             "openwork",
@@ -940,18 +967,11 @@ fn batch_all_stages_before_commit_leaving_zero_partial_writes_and_retries_cleanl
             .is_empty()
     );
 
-    // Verify ZERO files were written to any of the earlier clients!
+    // Verify ZERO files AND ZERO newly created empty directories were left behind!
     assert!(!batch.path().join(".claude.json").exists());
-    assert!(!batch.path().join(".codex").join("config.toml").exists());
-    assert!(!batch.path().join(".gemini").join("settings.json").exists());
-    assert!(
-        !batch
-            .path()
-            .join(".config")
-            .join("opencode")
-            .join("opencode.jsonc")
-            .exists()
-    );
+    assert!(!batch.path().join(".codex").exists());
+    assert!(!batch.path().join(".gemini").exists());
+    assert!(!batch.path().join(".config").join("opencode").exists());
 
     // 2. Restore `.cursor` permissions -> retry `connect all` succeeds across all 5 user clients.
     fs::set_permissions(&cursor_dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1833,6 +1853,306 @@ fn single_binary_real_mcp_routing_end_to_end_across_all_six_clients() {
         assert_eq!(disc["clients"][0]["file_removed"], true, "{client}");
         assert!(!path.exists(), "{client}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_metadata_lock_and_state_symlinks_never_touch_external_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    // Attack 1: Replace generated lock file with a symlink to an outside 0644 sentinel.
+    let home1 = root.path().join("home1");
+    fs::create_dir_all(&home1).unwrap();
+    let home1_str = home1.to_str().unwrap();
+    let ok = run_json(
+        &[
+            "--home",
+            home1_str,
+            "mcp-client",
+            "connect",
+            "cursor",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(ok["clients"][0]["status"], "added");
+
+    let locks_dir1 = home1.join(".config").join("magpie-rust").join("locks");
+    let lock_file = fs::read_dir(&locks_dir1)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("mcp-client-") && n.ends_with(".lock"))
+        })
+        .expect("lock file created");
+    let sentinel_lock = outside.join("sentinel_lock");
+    fs::write(&sentinel_lock, b"KEEP_LOCK").unwrap();
+    fs::set_permissions(&sentinel_lock, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::remove_file(&lock_file).unwrap();
+    symlink(&sentinel_lock, &lock_file).unwrap();
+
+    let out = run_cli(
+        &["--home", home1_str, "mcp-client", "connect", "cursor"],
+        &[],
+    );
+    assert!(
+        !out.status.success(),
+        "symlinked lock file must be rejected"
+    );
+    assert_eq!(fs::read(&sentinel_lock).unwrap(), b"KEEP_LOCK");
+    assert_eq!(
+        fs::metadata(&sentinel_lock).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "external lock sentinel permissions must not be changed to 0600"
+    );
+
+    // Attack 2: Replace generated binding-state file with a symlink to an outside sentinel.
+    let home2 = root.path().join("home2");
+    fs::create_dir_all(&home2).unwrap();
+    let home2_str = home2.to_str().unwrap();
+    let ok2 = run_json(
+        &[
+            "--home",
+            home2_str,
+            "mcp-client",
+            "connect",
+            "cursor",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(ok2["clients"][0]["status"], "added");
+
+    let locks_dir2 = home2.join(".config").join("magpie-rust").join("locks");
+    let state_file = fs::read_dir(&locks_dir2)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("mcp-created-") && n.ends_with(".json"))
+        })
+        .expect("state file created");
+    let sentinel_state = outside.join("sentinel_state");
+    fs::write(&sentinel_state, b"KEEP_STATE").unwrap();
+    fs::set_permissions(&sentinel_state, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::remove_file(&state_file).unwrap();
+    symlink(&sentinel_state, &state_file).unwrap();
+
+    // Remove .cursor/mcp.json and try connect/status/preview/disconnect: ALL must fail and
+    // NEVER overwrite `outside/sentinel_state`!
+    fs::remove_file(home2.join(".cursor").join("mcp.json")).unwrap();
+    for action in ["connect", "status", "preview", "disconnect"] {
+        let out = run_cli(&["--home", home2_str, "mcp-client", action, "cursor"], &[]);
+        assert!(
+            !out.status.success(),
+            "symlinked state file must be rejected on {action}"
+        );
+    }
+    assert_eq!(fs::read(&sentinel_state).unwrap(), b"KEEP_STATE");
+    assert_eq!(
+        fs::metadata(&sentinel_state).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cellar_old = root
+        .path()
+        .join("Cellar")
+        .join("magpie-rust")
+        .join("0.13.4")
+        .join("bin");
+    let cellar_new = root
+        .path()
+        .join("Cellar")
+        .join("magpie-rust")
+        .join("0.13.5")
+        .join("bin");
+    let brew_bin = root.path().join("bin");
+    fs::create_dir_all(&cellar_old).unwrap();
+    fs::create_dir_all(&cellar_new).unwrap();
+    fs::create_dir_all(&brew_bin).unwrap();
+
+    let bin_old = cellar_old.join("magpie-rust");
+    let bin_new = cellar_new.join("magpie-rust");
+    fs::copy(magpie_bin(), &bin_old).unwrap();
+    fs::copy(magpie_bin(), &bin_new).unwrap();
+
+    let stable_link = brew_bin.join("magpie-rust");
+    symlink("../Cellar/magpie-rust/0.13.4/bin/magpie-rust", &stable_link).unwrap();
+    let expected_stable = canon_no_verbatim(&brew_bin)
+        .join("magpie-rust")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // Part A: Invoking the stable Homebrew symlink directly preserves `.../bin/magpie-rust`
+    // in all 6 client configs, so upgrading Cellar 0.13.4 -> 0.13.5 and removing 0.13.4 keeps
+    // every client connected without breakage!
+    let mut projects = Vec::new();
+    for client in [
+        "openwork", "opencode", "claude", "codex", "gemini", "cursor",
+    ] {
+        let proj = root.path().join(format!("proj-{client}"));
+        fs::create_dir_all(&proj).unwrap();
+        let out = Command::new(&stable_link)
+            .args([
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                proj.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{client} connect via symlink failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let written_path = PathBuf::from(res["clients"][0]["path"].as_str().unwrap());
+        let (cmd, _) = parse_written_entry(client, &fs::read_to_string(&written_path).unwrap());
+        assert_eq!(
+            cmd, expected_stable,
+            "{client} must record stable symlink path, not versioned Cellar path"
+        );
+        projects.push((client, proj));
+    }
+
+    // Simulate Homebrew upgrade: retarget symlink to 0.13.5 and delete 0.13.4 completely!
+    fs::remove_file(&stable_link).unwrap();
+    symlink("../Cellar/magpie-rust/0.13.5/bin/magpie-rust", &stable_link).unwrap();
+    fs::remove_dir_all(
+        root.path()
+            .join("Cellar")
+            .join("magpie-rust")
+            .join("0.13.4"),
+    )
+    .unwrap();
+
+    for (client, proj) in &projects {
+        let st_out = Command::new(&stable_link)
+            .args([
+                "mcp-client",
+                "status",
+                client,
+                "--project",
+                proj.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            st_out.status.success(),
+            "{client} status after upgrade failed"
+        );
+        let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+        assert_eq!(st["clients"][0]["status"], "connected", "{client}: {st}");
+
+        let disc_out = Command::new(&stable_link)
+            .args([
+                "mcp-client",
+                "disconnect",
+                client,
+                "--project",
+                proj.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            disc_out.status.success(),
+            "{client} disconnect after upgrade failed"
+        );
+    }
+
+    // Part B: Direct versioned Cellar invocation -> delete old Cellar -> new versioned binary
+    // verifies ownership via BindingState and cleanly migrates (while unverified /different/magpie-rust
+    // remains a conflict!).
+    let cellar_v1 = root
+        .path()
+        .join("Cellar")
+        .join("magpie-rust")
+        .join("0.13.4b")
+        .join("bin");
+    fs::create_dir_all(&cellar_v1).unwrap();
+    let bin_v1 = cellar_v1.join("magpie-rust");
+    fs::copy(magpie_bin(), &bin_v1).unwrap();
+    let direct_proj = root.path().join("proj-direct-cellar");
+    fs::create_dir_all(&direct_proj).unwrap();
+
+    let out = Command::new(&bin_v1)
+        .args([
+            "mcp-client",
+            "connect",
+            "claude",
+            "--project",
+            direct_proj.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // Delete 0.13.4b completely and invoke 0.13.5!
+    fs::remove_dir_all(
+        root.path()
+            .join("Cellar")
+            .join("magpie-rust")
+            .join("0.13.4b"),
+    )
+    .unwrap();
+    let st_out = Command::new(&bin_new)
+        .args([
+            "mcp-client",
+            "status",
+            "claude",
+            "--project",
+            direct_proj.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st["clients"][0]["status"], "connected_outdated", "{st}");
+
+    let mig_out = Command::new(&bin_new)
+        .args([
+            "mcp-client",
+            "connect",
+            "claude",
+            "--project",
+            direct_proj.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mig_out.status.success(),
+        "verified Cellar migration failed: {}",
+        String::from_utf8_lossy(&mig_out.stderr)
+    );
+    let mig: Value = serde_json::from_slice(&mig_out.stdout).unwrap();
+    assert_eq!(mig["clients"][0]["status"], "updated", "{mig}");
+    let (migrated_cmd, _) = parse_written_entry(
+        "claude",
+        &fs::read_to_string(direct_proj.join(".mcp.json")).unwrap(),
+    );
+    assert_eq!(migrated_cmd, canon_no_verbatim(&bin_new).to_str().unwrap());
 }
 
 #[test]
