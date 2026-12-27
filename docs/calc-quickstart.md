@@ -1,0 +1,106 @@
+# Calc → MCP → Claude Code
+
+[English](#english) · [中文](#中文)
+
+## 中文
+
+用真实的社区 Calc 0.1.0 测试本机插件。到第 4 步为止不需要模型、API Key、原版 Magpie 或 Claude 账号。第 5 步在客户端里发消息时可能产生模型费用。
+
+## English
+
+Try the community Calc 0.1.0 plugin locally. Steps 1–4 need no model, API key, original Magpie process or Claude account. Sending a message in the client in step 5 may incur model charges.
+
+### 1 · 准备 / Prepare
+
+在 macOS 或 Linux 的同一个终端依次执行。需要 Magpie-Rust v0.14.0 或更新版本、[Bun](https://bun.sh) 和 curl。以下命令在全新的临时目录里创建独立配置和项目。仅下载固定版本，不运行安装脚本。
+
+Use one macOS or Linux shell with Magpie-Rust v0.14.0 or later, [Bun](https://bun.sh) and curl. This creates a fresh workspace and separate configuration. It downloads a pinned archive without running an installer.
+
+```sh
+magpie-rust --version
+bun --version
+MP="$(command -v magpie-rust)"
+DEMO="$(mktemp -d)" && mkdir "$DEMO/state" "$DEMO/project"
+printf '%s\n' "$MP" "$DEMO"
+```
+
+确认两行都是绝对路径。若命令失败就停下。Check both paths are absolute. Stop if any command fails.
+
+```sh
+curl -fLsS https://registry.npmjs.org/@magpie-community/tools-calc/-/tools-calc-0.1.0.tgz \
+  -o "$DEMO/calc.tgz"
+"$MP" --home "$DEMO/state" plugin host unpack "$DEMO/calc.tgz" \
+  --integrity 'sha512-9qTkmGQcckIfnQSXMxAJsL7L2hvBCJ+eBhMCrOqKnR88EPSS8QiiRgCJJAABX78jSnlAXFsbnjXre+vILz5B0w==' \
+  --dir "$DEMO/calc"
+"$MP" --home "$DEMO/state" plugin host inspect "$DEMO/calc" --json
+```
+
+### 2 · 审阅 / Review
+
+打开 `$DEMO/calc`，逐一检查 `package.json`、`README.md`、`index.mjs` 和 `calc.mjs`，确认依赖和导入。Bun 以你的系统权限运行。摘要只核对内容，不代表代码安全。审阅通过后，将 inspect 的完整 sha256 粘贴到下一条命令的提示里。
+
+Read the four files listed above and review their imports. Bun runs with your OS privileges. A matching digest identifies the files but cannot establish that the code is safe. Only after review, paste the full sha256 reported by inspect at the prompt.
+
+```sh
+printf 'Reviewed SHA-256: '
+read -r REVIEWED
+"$MP" --home "$DEMO/state" plugin host trust --name calc "$DEMO/calc" --sha256 "$REVIEWED"
+```
+
+### 3 · 启用并限定客户端 / Enable for one client
+
+每次只选一个客户端。本例用 `claude`。要试 OpenWork，请从第 1 步另开一个目录，把下面的 `CLIENT` 设为 `openwork`，其余命令保持一致。仅执行 enable 不会将工具接入客户端。
+
+Pick one client. For OpenWork, start in a fresh directory and change `CLIENT` to `openwork`. Keep that choice through disconnect. Enabling a plugin alone does not route it to a client.
+
+```sh
+CLIENT=claude
+"$MP" --home "$DEMO/state" plugin host enable --name calc
+"$MP" --home "$DEMO/state" mcp add math --client "$CLIENT" -- \
+  "$MP" plugin host mcp --name calc
+```
+
+### 4 · 发现与预览 / Discover and preview
+
+探测会启动已批准的插件，读取工具列表，不调用工具。检查结果中的状态和数量，不能只看退出码。预览不会写入项目。
+
+The probe starts the approved plugin and lists tools without calling them. Check the reported state and count, not just the exit code. Preview leaves the project untouched.
+
+```sh
+"$MP" --home "$DEMO/state" mcp doctor --probe math --json
+"$MP" --home "$DEMO/state" mcp-client preview "$CLIENT" --project "$DEMO/project"
+```
+
+应看到 3 个工具和目标项目路径。若只出现 `exited`，请检查 `bun --version`、下方列表中的插件状态，以及启动客户端的环境能否找到 Bun。若工具列表为空，还要检查登记时的客户端名是否与项目一致。
+
+Expect three tools and the intended project path. For `exited`, check Bun is on the client’s PATH and the local plugin is enabled and unchanged. For an empty list, check the client name in both registrations.
+
+```sh
+"$MP" --home "$DEMO/state" plugin host list --json
+"$MP" --home "$DEMO/state" mcp list
+```
+
+### 5 · 连接与调用 / Connect and call
+
+```sh
+"$MP" --home "$DEMO/state" mcp-client connect "$CLIENT" --project "$DEMO/project"
+"$MP" --home "$DEMO/state" mcp-client status "$CLIENT" --project "$DEMO/project"
+printf '%s\n' "$DEMO/project"
+```
+
+用 Claude Code 打开打印的项目目录，核对并批准项目 MCP。若选 OpenWork，打开同一工作区并点击 **Reload engine**。让客户端用计算工具求 `0.1+0.2`，逐次确认，结果应为 `3/10` 和 `0.3`。客户端可能额外显示服务名前缀。
+
+Open the printed project in Claude Code and review the project MCP entry. In OpenWork, reload the engine. Ask for a calculation and review the tool approval. The routed tool `math__calc_eval` takes `{"expression":"0.1+0.2"}` and returns `3/10` and `0.3`. The client may add its own prefix.
+
+### 6 · 撤销 / Disconnect
+
+先关闭测试项目。依次撤销接线、移除路由、禁用并注销本机插件。保留临时目录供核对，确认无用后自行清理。插件切换与回退见[版本管理](plugin-host.md#switch-versions-without-updating-magpie-rust--单独更新与回退)。
+
+Close the test project, disconnect the client, remove the route and unregister the plugin. The temporary directory stays available for inspection. See [version switching](plugin-host.md#switch-versions-without-updating-magpie-rust--单独更新与回退) for updates and rollback.
+
+```sh
+"$MP" --home "$DEMO/state" mcp-client disconnect "$CLIENT" --project "$DEMO/project"
+"$MP" --home "$DEMO/state" mcp remove math
+"$MP" --home "$DEMO/state" plugin host disable --name calc
+"$MP" --home "$DEMO/state" plugin host uninstall --name calc
+```

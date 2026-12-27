@@ -2,34 +2,38 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · **繁體中文** · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
-<h1><picture>  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />  <img src="assets/brand/mark.svg" width="46" height="46" align="absmiddle" alt="" /></picture> Magpie-Rust</h1>
-
-[![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases)
-
-### 凌晨 2 點，Claude Code 遇到 429。還得起床換 Key 嗎？
-
-讓本機的 Rust 閘道試試備用模型。睡前先設任務上限，醒來查看 Token 用量，出門也能用手機暫停新請求。
-
-<p><a href="https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo">
+<a href="https://wnzai.github.io/magpie-rust/?lang=zh-TW">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/readme-route-dark.svg" />
-  <img src="assets/readme-route-light.svg" width="100%" alt="容錯移轉示範。主要服務回傳 429，備用服務回傳 200。手機可暫停新請求。" />
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/mark-dark.svg" />
+  <img src="assets/brand/mark.svg" width="88" height="88" alt="Magpie-Rust" />
 </picture>
-</a></p>
+</a>
+
+<h1>Magpie-Rust</h1>
+
+**給 AI 程式助理繫上 Rust 安全帶。**
+
+<a href="https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+  <img src="assets/banner-light.svg" width="100%" alt="Magpie-Rust · 給 AI 程式助理繫上 Rust 安全帶。 429 → 200 · MCP" />
+</picture>
+</a>
+
+### **凌晨 2 點，Claude Code 遇到 `429`，另一個 Agent 還在無限重試。**
+
+訂閱優先，API Key 備援。Magpie-Rust 遇到限流會嘗試備用模型，可限制單一任務的請求次數，也能用手機暫停新請求。
 
 **CLI** `7.70 MiB` · **閒置記憶體**&nbsp;`5.6 MiB` · **JSON**&nbsp;`+65 µs p50`
 
 <p><sub>本機實測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.0 ↗</a></sub></p>
 
+[![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
+
 **[▶ 模擬一次 429](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.0/magpie-rust-android-v0.14.0-vc48-release.apk)**
 
-<p>Magpie-Rust 是獨立的 Rust 專案，與 <a href="https://github.com/yetone/magpie">yetone/magpie</a> 無官方隸屬關係，也未獲其背書。</p>
+**[免安裝體驗](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo) · [首次使用與系統警告](docs/first-run.md#中文)**
 
-</div>
-
-### 使用 Homebrew 安裝
-
-為 Claude Code、Codex、OpenCode 和 Gemini CLI 設定 API 金鑰、本機模型或支援的 OAuth 帳號。
 
 ```sh
 brew trust wnzai/tap &&
@@ -37,81 +41,52 @@ brew trust wnzai/tap &&
     wnzai/tap/magpie-rust
 ```
 
-執行設定精靈，再查看用量
-
 ```sh
 magpie-rust setup
 magpie-rust quota
 ```
 
-<details>
-<summary><strong>其他安裝方式與三家服務的設定範例</strong></summary>
-
-### 一行指令安裝
-
-Windows x64 可下載 CLI ZIP 或桌面版 MSI，安裝前請核對雜湊值。
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
-```
-
-```sh
-# 新增帳號（金鑰只放在環境變數裡）
-magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
-magpie-rust provider add openai --api-key-env OPENAI_API_KEY
-magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
-# 跨方案建一個故障轉移組
-magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
-# 綁定 Agent，再儲存成場景
-magpie-rust claude group/opus-pool
-magpie-rust codex deepseek/deepseek-v4
-magpie-rust save work && magpie-rust use work
-# 啟動、自檢、查看用量台帳
-magpie-rust up && magpie-rust doctor && magpie-rust quota
-```
-
-支援 macOS arm64 / x86_64 · Linux x86_64。腳本先驗證 `.sha256`，再把 `magpie-rust` 安裝到 `~/.local/bin`（若不在 `PATH` 中，執行 `export PATH="$HOME/.local/bin:$PATH"`）。Windows 請在 Releases 下載 `.zip`。
-
-</details>
-
-## 離開電腦後，還能掌握什麼？
-
-- **訂閱遇到限流**　將支援的訂閱帳號排在容錯移轉群組的首位，API Key 作為備援。使用付費服務可能產生費用。
-- **同一步驟反覆執行**　攔截短時間內的重複請求。帶上 `X-Magpie-Task-Id`，還能限制整個任務的請求次數和輸入位元組數。
-- **人已經離開電腦**　透過同一區域網路內配對的手機暫停新請求。已送出的請求仍可完成。
-
-主要服務回傳 HTTP 429 時，路由群組可嘗試備援服務。預設情況下，收到 503 的 POST 請求不會重送給另一家服務。
-
-<details>
-<summary><strong>觀看容錯移轉與手機暫停示範</strong></summary>
-
 <a href="https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/demo-dark.gif" />
-  <img src="docs/screenshots/demo-light.gif" width="720" alt="容錯移轉示範。主要服務回傳 429，備用服務回傳 200。手機可暫停新請求。" />
+  <img src="docs/screenshots/demo-light.gif" width="900" alt="Magpie-Rust 互動舞台（模擬）：Agent 綁定 provider/model、路由組 429 自動切換、Profile 切換、配額條、迴圈攔截與手機 PAUSE 熔斷鍵。" />
 </picture>
 </a>
 
-</details>
 
-<details>
-<summary><strong>試試模擬器，或在本機驗證</strong></summary>
+<p>官網互動舞台的模擬展示（不連接本機，無真實付費呼叫）— <a href="https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo">點擊在瀏覽器中親自體驗 ↗</a></p>
 
-### 試送一次請求 · 真實閘道，模擬上游
+<p>Magpie-Rust 是獨立的 Rust 專案，與 <a href="https://github.com/yetone/magpie">yetone/magpie</a> 無官方隸屬關係，也未獲其背書。</p>
 
-測試中，`POST /v1/messages` 指定模型 `group/safe-g`，閘道先送給 `p1/m1`。遇到 429，`p2/m2` 回傳 200 和 `x-magpie-provider: p2`。遇到 503，用戶端收到 503，備援服務收到零次請求。切換到付費服務可能產生費用。
+</div>
 
-```sh
-cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
-```
+### 為什麼選 Magpie-Rust
 
-</details>
+為 Claude Code、Codex、OpenCode 和 Gemini CLI 設定 API 金鑰、本機模型或支援的 OAuth 帳號。
+
+| 使用情境 | 🦀 **Magpie-Rust** | 試試看 |
+| :--- | :--- | :--- |
+| **只改一家供應商** | 單獨更新一家，保留其他供應商設定。 | [`provider update`](docs/provider-edit.md) |
+| **沿用外掛** | 可用 Bun 執行 OpenCode 工具。外掛登入與完整 JS 鉤子仍需原版。 | [`plugin host inspect`](docs/plugin-host.md) |
+| **六種 MCP 用戶端** | 先預覽專案設定，確認後再連接。 | [`mcp-client preview`](docs/mcp-client.md) |
+| **訂閱遇到限流** | 將支援的訂閱帳號排在容錯移轉群組的首位，API Key 作為備援。使用付費服務可能產生費用。 | [429 → 200](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo) |
+| **同一步驟反覆執行** | 攔截短時間內的重複請求。帶上 `X-Magpie-Task-Id`，還能限制整個任務的請求次數和輸入位元組數。 | [X-Magpie-Task-Id](docs/architecture.md) |
+| **人已經離開電腦** | 透過同一區域網路內配對的手機暫停新請求。已送出的請求仍可完成。 | [Android](mobile/android/SIGNING.md) |
+
+主要服務回傳 HTTP 429 時，路由群組可嘗試備援服務。預設情況下，收到 503 的 POST 請求不會重送給另一家服務。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/showcase-dark.svg" />
+  <img src="assets/showcase-light.svg" alt="Agent → 127.0.0.1:8787 上的 magpie-rust → Provider 池（429 自動切換路由組、OpenAI ↔ Anthropic 橋接、手機熔斷）。" width="960" />
+</picture>
 
 ## MCP 與本機外掛 · v0.14.0
 
 六種用戶端可直接接入 MCP，無需 Bun。要執行已審閱的工具外掛、Chat 提供者或中介軟體時，再另行安裝 Bun。
 
-**[MCP](docs/mcp.md)** · [OpenWork](docs/mcp-client.md) · [Hub](docs/mcp-hub.md) · [Bun](docs/plugin-host.md) · [Desktop](docs/desktop-extensions.md)
+**[→ 從下載 Calc 到在 Claude Code 或 OpenWork 呼叫工具](docs/calc-quickstart.md)**
+
+[MCP](docs/mcp.md) · [OpenWork](docs/mcp-client.md) · [Hub](docs/mcp-hub.md) · [Bun](docs/plugin-host.md) · [Desktop](docs/desktop-extensions.md)
 
 <details>
 <summary><strong>展開 OpenWork 連線與 Calc 外掛範例</strong></summary>
@@ -140,9 +115,6 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 升級、台帳驗證與回退步驟見 [v0.14.0 發行說明](docs/releases/v0.14.0.md)。
 
 升級後，若舊版閘道仍在執行，status、doctor 和 up 會提示版本不符。用 `magpie-rust down && magpie-rust up` 重新啟動。Homebrew 7 安裝前先執行 `brew trust wnzai/tap`。
-
-<details>
-<summary><strong>展開移轉對照表，先試一個用戶端</strong></summary>
 
 ### 哪些功能可以遷移？
 
@@ -188,6 +160,47 @@ magpie-rust disconnect claude
 只有在本次操作啟動閘道且沒有其他用戶端使用時，才執行 `magpie-rust down`。
 
 > 用 `magpie-rust auth import codex` 匯入已登入的 CLI 憑證（也支援 `claude` 或 `gemini`）。匯入的權杖儲存在 `~/.config/magpie-rust/magpie.json`（Unix 權限 0600），用 `magpie-rust auth status` 查看狀態。依帳號可用模型選擇，例如 `magpie-rust codex codex-oauth/gpt-5.6-luna`。
+
+<details>
+<summary><strong>試試模擬器，或在本機驗證</strong></summary>
+
+### 試送一次請求 · 真實閘道，模擬上游
+
+測試中，`POST /v1/messages` 指定模型 `group/safe-g`，閘道先送給 `p1/m1`。遇到 429，`p2/m2` 回傳 200 和 `x-magpie-provider: p2`。遇到 503，用戶端收到 503，備援服務收到零次請求。切換到付費服務可能產生費用。
+
+```sh
+cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in
+```
+
+</details>
+
+<details>
+<summary><strong>其他安裝方式與三家服務的設定範例</strong></summary>
+
+### 一行指令安裝
+
+Windows x64 可下載 CLI ZIP 或桌面版 MSI，安裝前請核對雜湊值。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.0/scripts/install.sh | sh -s -- v0.14.0
+```
+
+```sh
+# 新增帳號（金鑰只放在環境變數裡）
+magpie-rust provider add anthropic --api-key-env ANTHROPIC_API_KEY
+magpie-rust provider add openai --api-key-env OPENAI_API_KEY
+magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
+# 跨方案建一個故障轉移組
+magpie-rust group add opus-pool models=anthropic/claude-opus-5-5,openai/gpt-5.5,deepseek/deepseek-v4 routing=failover
+# 綁定 Agent，再儲存成場景
+magpie-rust claude group/opus-pool
+magpie-rust codex deepseek/deepseek-v4
+magpie-rust save work && magpie-rust use work
+# 啟動、自檢、查看用量台帳
+magpie-rust up && magpie-rust doctor && magpie-rust quota
+```
+
+支援 macOS arm64 / x86_64 · Linux x86_64。腳本先驗證 `.sha256`，再把 `magpie-rust` 安裝到 `~/.local/bin`（若不在 `PATH` 中，執行 `export PATH="$HOME/.local/bin:$PATH"`）。Windows 請在 Releases 下載 `.zip`。
 
 </details>
 

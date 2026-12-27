@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import pathlib
 import re
 import subprocess
@@ -657,6 +658,28 @@ for (const id of ["claude", "codex", "opencode", "openwork", "gemini", "cursor"]
         self.assertNotRegex(self.html, r'<script[^>]+src=["\']https?://', re.IGNORECASE)
         self.assertNotRegex(self.html, r'<link[^>]+rel=["\']stylesheet["\'][^>]+href=["\']https?://', re.IGNORECASE)
         self.assertNotRegex(self.html, r'<img[^>]+src=["\']https?://', re.IGNORECASE)
+
+    def test_banner_cards_cannot_hide_behind_correct_headline(self) -> None:
+        spec = importlib.util.spec_from_file_location("metrics", ROOT / "scripts/check-metrics.py")
+        metrics = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(metrics)
+        local = json.loads((ROOT / "docs/benchmarks.json").read_text())["local_build"]
+        figures = [
+            f"{local['cli_binary_bytes'] / 1048576:.2f} MiB",
+            f"{local['overhead']['idle_ram_mib']} MiB",
+            f"+{local['overhead']['json_p50_us']['added']} µs p50",
+        ]
+        for theme in ("light", "dark"):
+            rel = f"assets/banner-{theme}.svg"
+            original = (ROOT / rel).read_text()
+            self.assertFalse(metrics.check_diagram(rel, original, figures))
+            for value in figures:
+                card = value.removesuffix(" p50")
+                with self.subTest(theme=theme, card=card):
+                    old = f">{card}</text>"
+                    self.assertEqual(original.count(old), 1)
+                    altered = original.replace(old, f">{card.replace(' ', '1 ', 1)}</text>")
+                    self.assertTrue(metrics.check_diagram(rel, altered, figures))
 
     def test_check_metrics_historical_baselines_gate_passes(self) -> None:
         proc = subprocess.run(
