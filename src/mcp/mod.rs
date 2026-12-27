@@ -1,0 +1,105 @@
+mod backend;
+mod config;
+mod http;
+mod router;
+mod stdio;
+
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+#[derive(Args)]
+pub(crate) struct McpArgs {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Register a trusted executable after --, or a Streamable HTTP endpoint.
+    Add {
+        name: String,
+        #[arg(long, conflicts_with = "argv", required_unless_present = "argv")]
+        url: Option<String>,
+        #[arg(last=true, num_args=1.., allow_hyphen_values=true)]
+        argv: Vec<String>,
+        /// Restrict the server to these clients (repeatable).
+        #[arg(long)]
+        client: Vec<String>,
+        /// Set the request deadline in seconds.
+        #[arg(long, default_value_t = 50)]
+        timeout: u64,
+        /// Read a bearer token from this environment variable at connection time.
+        #[arg(long, requires = "url")]
+        bearer_env: Option<String>,
+    },
+    /// Replace one client's tool policy for this server.
+    Policy {
+        name: String,
+        #[arg(long)]
+        client: String,
+        /// Permit only these original tool names (repeatable).
+        #[arg(long)]
+        allow: Vec<String>,
+        /// Maximum call attempts per serve process for this server and client.
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    List,
+    Remove {
+        name: String,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    /// Validate local configuration without starting servers or making network requests.
+    Doctor,
+    /// Serve one client over stdio.
+    Serve {
+        #[arg(long)]
+        client: String,
+    },
+}
+
+pub(crate) fn run(args: McpArgs) -> std::result::Result<(), String> {
+    let path = crate::paths::config_path()
+        .ok_or("missing configuration path")?
+        .with_file_name("mcp.json");
+    let result = match args.command {
+        Command::Serve { client } => {
+            config::check_client(&client)?;
+            let runtime = tokio::runtime::Runtime::new().map_err(|_| "cannot start MCP runtime")?;
+            runtime.block_on(router::serve(path, client))
+        }
+        command => config::edit(&path, command),
+    };
+    result.map_err(String::from)
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":method,"params":params})
+}
+
+fn request(id: Value, method: &str, params: Value) -> Value {
+    let mut msg = notification(method, params);
+    msg["id"] = id;
+    msg
+}
+
+fn error(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+fn response(id: Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
+fn valid_id(id: &Value) -> bool {
+    id.is_string() || id.is_i64() || id.is_u64()
+}
