@@ -3,7 +3,7 @@
 mod plugin_host;
 use crate::{Gateway, PreparedCandidate, registry, share};
 use axum::body::Bytes;
-use clap::{Args, Subcommand};
+use clap::{Args, FromArgMatches, Subcommand};
 pub(crate) use plugin_host::{check_mcp_plugin, gateway};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,19 @@ pub(crate) struct PluginArgs {
     /// Print a redacted JSON result.
     #[arg(long, global = true)]
     json: bool,
+}
+
+/// Parse only standard host arguments. A different configuration root cannot be
+/// diagnosed against the router's local registry.
+pub(crate) fn mcp_start_issue(argv: &[String]) -> Option<(&'static str, &'static str)> {
+    let matches = PluginArgs::augment_args(clap::Command::new("plugin"))
+        .try_get_matches_from(&argv[1..])
+        .ok()?;
+    let args = PluginArgs::from_arg_matches(&matches).ok()?;
+    let PluginCmd::Host(plugin_host::Command::Mcp { plugin, .. }) = args.command else {
+        return None;
+    };
+    plugin_host::mcp_start_issue(&plugin.name)
 }
 
 #[derive(Subcommand)]

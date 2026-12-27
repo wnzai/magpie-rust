@@ -23,7 +23,7 @@ pub(super) struct Wire {
 
 // Stdio children do not inherit HOME or XDG_CONFIG_HOME. Resolve the registry
 // for our own plugin host without exposing those directories to every backend.
-fn local_host(argv: &[String]) -> bool {
+pub(super) fn local_host(argv: &[String]) -> bool {
     let [exe, plugin, host, mcp, ..] = argv else {
         return false;
     };

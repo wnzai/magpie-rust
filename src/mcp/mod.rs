@@ -75,6 +75,9 @@ enum Command {
         probe: Option<String>,
         #[arg(long, requires = "probe")]
         json: bool,
+        /// Exit unsuccessfully after reporting all results if any probe failed.
+        #[arg(long, requires = "probe")]
+        strict: bool,
     },
     /// Pin tool definitions or review changes to an existing pin.
     Pin {
@@ -119,7 +122,8 @@ pub(crate) fn run(args: McpArgs) -> std::result::Result<(), String> {
         Command::Doctor {
             probe: Some(name),
             json,
-        } => runtime()?.block_on(probe::doctor(&path, &name, json)),
+            strict,
+        } => runtime()?.block_on(probe::doctor(&path, &name, json, strict)),
         Command::Pin {
             name,
             accept,

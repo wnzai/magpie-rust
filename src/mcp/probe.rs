@@ -1,8 +1,8 @@
 use super::{
     Result,
     backend::Backend,
-    config::{self, CLIENTS, Server},
-    pin,
+    config::{self, CLIENTS, Server, Target},
+    pin, stdio,
 };
 use serde_json::{Value, json};
 use std::{
@@ -58,12 +58,20 @@ async fn check(name: &str, server: &Server) -> Value {
         .await
         .and_then(|items| pin::snapshot(&items));
     let list_ms = started.elapsed().as_millis();
-    let mut row = json!({"name":name,"protocol":version,"list_ms":list_ms,"tools":0,"clients":{}});
+    let mut row = json!({"name":name,"protocol":version,"list_ms":list_ms,"tools":0,"clients":{},"detail":null,"hint":null});
     match result {
         Err(message) => {
             let why = category(message);
             row["why"] = json!(why);
             row["state"] = json!(if why == "auth" { "auth" } else { "error" });
+            if matches!(why, "exited" | "protocol")
+                && let Target::Stdio { argv } = &server.target
+                && stdio::local_host(argv)
+                && let Some((detail, hint)) = crate::plugin::mcp_start_issue(argv)
+            {
+                row["detail"] = json!(detail);
+                row["hint"] = json!(hint);
+            }
         }
         Ok(live) => {
             let mut visible = live.clone();
@@ -89,7 +97,7 @@ async fn check(name: &str, server: &Server) -> Value {
     row
 }
 
-pub(super) async fn doctor(path: &Path, selected: &str, json: bool) -> Result<()> {
+pub(super) async fn doctor(path: &Path, selected: &str, json: bool, strict: bool) -> Result<()> {
     let servers = config::load(path)?;
     if !selected.is_empty() && !servers.get(selected).is_some_and(|s| s.enabled) {
         return Err("unknown or disabled MCP server");
@@ -104,6 +112,7 @@ pub(super) async fn doctor(path: &Path, selected: &str, json: bool) -> Result<()
         }
         rows.push(check(name, server).await);
     }
+    let failed = strict && rows.iter().any(|row| row["state"] != "ok");
     if json {
         println!("{}", Value::Array(rows));
     } else {
@@ -111,5 +120,9 @@ pub(super) async fn doctor(path: &Path, selected: &str, json: bool) -> Result<()
             println!("{row}");
         }
     }
-    Ok(())
+    if failed {
+        Err("one or more MCP probes failed")
+    } else {
+        Ok(())
+    }
 }

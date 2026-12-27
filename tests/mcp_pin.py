@@ -90,6 +90,14 @@ def exercise(binary, home, address):
     assert rows[1]["why"] == "notfound"
     assert rows[2]["clients"] == {"codex": 2} and rows[2]["protocol"] == "2025-06-18"
     assert Fixture.lists == 2
+    strict = json.loads(cli("doctor", "--probe", "--strict", "--json", success=False))
+    assert [r["state"] for r in strict] == ["auth", "error", "ok"]
+    assert [r["name"] for r in strict] == ["auth", "missing", "x"]
+    assert all(r.keys() == rows[0].keys() for r in strict)
+    assert all(r["detail"] is None and r["hint"] is None for r in strict)
+    assert Fixture.lists == 4 and Fixture.calls == 0
+    cli("doctor", "--strict", success=False)
+    assert json.loads(cli("doctor", "--probe", "x", "--strict", "--json"))[0]["state"] == "ok"
     cli("doctor", "--probe", "off", "--json", success=False)
     cli("remove", "auth")
     cli("remove", "missing")

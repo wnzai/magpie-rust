@@ -45,7 +45,8 @@ fn plugin_shortcut_checks_approval_and_keeps_existing_policy() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let add = [
-        "add", "math", "--plugin", "calc", "--client", "openwork", "--client", "codex",
+        "add", "math", "--plugin", "calc", "--client", "openwork", "--client", "codex", "--client",
+        "openwork",
     ];
     let rejected = |args: &[&str]| assert!(!cli(&home, args).output().unwrap().status.success());
     rejected(&add);
@@ -109,9 +110,20 @@ fn plugin_shortcut_checks_approval_and_keeps_existing_policy() {
     );
     let hints = String::from_utf8(out.stdout).unwrap();
     assert!(hints.contains("mcp doctor --probe math --json"));
+    assert!(hints.contains("Replace DIR with the original --home directory."));
+    assert!(!hints.contains(home.path().to_str().unwrap()));
+    let mut previews = hints
+        .lines()
+        .filter(|line| line.contains("mcp-client preview"));
     for client in ["openwork", "codex"] {
-        assert!(hints.contains(&format!("mcp-client preview {client} --project .")));
+        assert!(
+            previews
+                .next()
+                .unwrap()
+                .contains(&format!("mcp-client preview {client} --project ."))
+        );
     }
+    assert!(previews.next().is_none());
     let config: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
     let server = &config["servers"]["math"];
     assert_eq!(server["clients"], json!(["openwork", "codex"]));
@@ -149,6 +161,107 @@ fn plugin_shortcut_checks_approval_and_keeps_existing_policy() {
     assert_eq!(original, std::fs::read(&registry).unwrap());
     assert_eq!(before, std::fs::read(dir.join("plugin-host.json")).unwrap());
     assert!(!marker.exists());
+
+    let probe = |expected: &str| {
+        for strict in [false, true] {
+            let mut command = cli(&home, &["doctor", "--probe", "math", "--json"]);
+            if strict {
+                command.arg("--strict");
+            }
+            let output = command.output().unwrap();
+            assert_eq!(output.status.success(), !strict);
+            let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(row[0]["state"], "error");
+            assert_eq!(row[0]["why"], "exited");
+            assert_eq!(row[0]["detail"], expected);
+            assert!(row[0]["hint"].as_str().is_some_and(|s| !s.is_empty()));
+            assert_eq!(row[0]["tools"], 0);
+            for stream in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains(path) && !text.contains("writeFileSync"));
+            }
+        }
+    };
+    probe("bun_unavailable");
+    std::fs::write(&source, "throw Error('drift')").unwrap();
+    probe("plugin_changed");
+    std::fs::write(&source, &code).unwrap();
+    host(&["disable", "--name", "calc"]);
+    probe("plugin_disabled");
+    host(&["uninstall", "--name", "calc"]);
+    probe("plugin_unregistered");
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_diagnostics_require_the_current_executable_and_standard_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let fake = home.path().join("magpie-rust");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho 'local plugin disabled, private stderr' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = env!("CARGO_BIN_EXE_magpie-rust");
+    for (name, exe) in [("foreign", fake.to_str().unwrap()), ("local", binary)] {
+        assert!(
+            cli(
+                &home,
+                &[
+                    "add",
+                    name,
+                    "--",
+                    exe,
+                    "plugin",
+                    "host",
+                    "mcp",
+                    "--name=calc",
+                    "--timeout",
+                    "1"
+                ]
+            )
+            .status()
+            .unwrap()
+            .success()
+        );
+    }
+    assert!(
+        cli(
+            &home,
+            &[
+                "add",
+                "invalid",
+                "--",
+                binary,
+                "plugin",
+                "host",
+                "mcp",
+                "--name",
+                "calc",
+                "--invalid"
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let output = cli(&home, &["doctor", "--probe", "--json", "--strict"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    for row in &rows.as_array().unwrap()[..2] {
+        assert_eq!(row["why"], "exited");
+        assert!(row["detail"].is_null() && row["hint"].is_null());
+    }
+    assert_eq!(rows[2]["detail"], "plugin_unregistered");
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("private stderr"));
+    }
 }
 
 #[cfg(unix)]

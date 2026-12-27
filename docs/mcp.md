@@ -43,6 +43,7 @@ magpie-rust --home ./demo mcp-client preview openwork --project ./my-project
 
 ```sh
 magpie-rust --home ./demo mcp doctor --probe --json
+magpie-rust --home ./demo mcp doctor --probe --json --strict
 magpie-rust --home ./demo mcp doctor --probe local --json
 magpie-rust --home ./demo mcp pin local
 magpie-rust --home ./demo mcp pin local --accept REVIEW_DIGEST
@@ -50,6 +51,15 @@ magpie-rust --home ./demo mcp pin local --revoke
 ```
 
 普通 `doctor` 仍仅检查本地登记。显式探测连接已登记且启用的后端，每个服务只初始化和发现工具，按协议关闭会话。不会调用工具。JSON 数组逐项报告服务名称、状态、失败类别、协商版本、总耗时 `list_ms`、工具总数和各可见客户端的可用数量。失败的服务独立报告，禁用的服务跳过。
+
+默认探测完成后返回 0，即使某个服务的 `state` 为 `error` 或 `auth`。脚本可加 `--strict`，所有服务都报告完毕后，只要有一项状态非 `ok` 就返回 1。HTTP、stdio 和插件均适用。空列表返回 0。配置错误或指定了未知、禁用的服务器时，命令会提前失败。`--strict` 必须搭配 `--probe`。
+
+对于指向当前二进制的标准 `plugin host mcp` 登记，探测失败后会复查本机插件状态。快捷入口和旧的绝对路径命令都适用。保留原有 `why`，用 `detail` 和 `hint` 补充诊断和处理步骤。其他服务或无法确认原因时，两项均为 `null`。报告省略插件路径、源码和子进程 stderr。
+
+- `plugin_unregistered` 先审阅来源，再执行 `plugin host inspect`、`trust` 和 `enable`。
+- `plugin_disabled` 核对批准内容后执行 `plugin host enable --name NAME`。
+- `plugin_changed` 检查源码和新摘要，重新审阅后再批准并启用。
+- `bun_unavailable` 安装 Bun，将其目录加入运行探测的进程的 PATH。
 
 首次 `pin` 直接锁定完整工具目录。再次执行只显示差异与审阅摘要，最多展示 20 条，`+`、`-`、`~` 分别表示新增、删除和字段变化。确认时用 `--accept` 加上完整摘要。后端目录或登记内容变化会使旧摘要失效。撤销后所有工具被拒绝，直至重新审阅和批准。禁用保留锁定，删除服务同时删除锁定。
 
@@ -92,6 +102,7 @@ The shortcut saves the existing stdio format with the current executable's absol
 
 ```sh
 magpie-rust --home ./demo mcp doctor --probe --json
+magpie-rust --home ./demo mcp doctor --probe --json --strict
 magpie-rust --home ./demo mcp doctor --probe local --json
 magpie-rust --home ./demo mcp pin local
 magpie-rust --home ./demo mcp pin local --accept REVIEW_DIGEST
@@ -99,6 +110,15 @@ magpie-rust --home ./demo mcp pin local --revoke
 ```
 
 Plain `doctor` stays offline. A probe connects once per enabled registered server, initializes, discovers tools and closes the session. It sends no tool calls. The JSON array reports `name`, `state` (ok, auth or error), `why`, negotiated `protocol`, elapsed `list_ms` including cleanup, total advertised `tools` and visible counts by `clients`. A pinned server also reports `drift` on success. Failures are reported per server. Supplying a disabled or unknown name fails before connecting.
+
+By default a completed probe exits 0 even when individual rows report `error` or `auth`. Use `--strict` with `--probe` to exit 1 after printing all results if any row has a state other than `ok`. This applies to HTTP, stdio and plugins. An empty result exits 0. Registry errors and invalid selections can fail before reporting.
+
+For a standard `plugin host mcp` command pointing to the current executable, a failed probe rechecks local prerequisites. This covers the shortcut and the original absolute-path command. The existing `why` remains available to desktop clients. The CLI adds `detail` and `hint` for the following cases. Both fields are null for other servers and unclassified failures. Reports omit plugin paths, source and subprocess stderr.
+
+- `plugin_unregistered` Review the source, then inspect, trust and enable the plugin.
+- `plugin_disabled` Check the approval and run `plugin host enable --name NAME`.
+- `plugin_changed` Inspect the source and review its new digest before trusting and enabling it again.
+- `bun_unavailable` Install Bun and add its directory to the probe process's PATH.
 
 The first `pin` records the entire catalog. Run it again to review up to 20 additions, removals and changed fields. Pass the full review digest to `--accept`. The CLI discovers again and checks the digest against the registration, prior pin and new catalog. A concurrent update invalidates the review. Revocation denies all tools until a new snapshot is approved. Disabling preserves the pin. Removing the server deletes it.
 
