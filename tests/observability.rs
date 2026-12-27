@@ -1086,6 +1086,151 @@ async fn audit_regressions_h1_m1_l2_extreme_and_negative_headers_and_dashboard_s
     assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
     let body = dash.text().await.unwrap();
     assert!(body.contains("zh-TW") && body.contains("單任務預算進度"));
+    // Dashboard provider serving/cooldown & rate-limit label regressions:
+    assert!(
+        body.contains("hasCurrentProv?st.current_provider===p.name:fallbackName===p.name"),
+        "dashboard must strictly match current_provider when present"
+    );
+    assert!(
+        body.contains("cdUntil?\"warn\""),
+        "cooling provider dot must use warn state, not green ok"
+    );
+    assert!(
+        body.contains("#windows .bar-row{grid-template-columns:minmax(0,max-content)"),
+        "rate-limit window labels must not be artificially truncated at 9.5rem on desktop"
+    );
+}
+
+#[tokio::test]
+async fn same_origin_429_failover_sets_single_current_provider_and_primary_cooldown() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Two providers sharing the exact same host:port origin (/p429 -> 429, /pok -> 200).
+    let app = Router::new()
+        .route(
+            "/p429/v1/messages",
+            post(|| async {
+                let mut h = HeaderMap::new();
+                h.insert("retry-after", HeaderValue::from_static("60"));
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    h,
+                    Json(json!({"type": "error", "error": {"type": "rate_limit_error", "message": "limit"}})),
+                )
+            }),
+        )
+        .route(
+            "/pok/v1/messages",
+            post(|| async {
+                let mut h = HeaderMap::new();
+                h.insert("x-ratelimit-limit-requests", HeaderValue::from_static("100"));
+                h.insert("x-ratelimit-remaining-requests", HeaderValue::from_static("72"));
+                h.insert("x-ratelimit-reset-requests", HeaderValue::from_static("120s"));
+                (
+                    StatusCode::OK,
+                    h,
+                    Json(json!({
+                        "id": "msg_same_origin",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-opus-5-5",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1200, "output_tokens": 340}
+                    })),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "anth-primary",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{addr}/p429"),
+            "--api-key",
+            "sk-primary",
+            "--models",
+            "claude-opus-5-5",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "anth-backup",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{addr}/pok"),
+            "--api-key",
+            "sk-backup",
+            "--models",
+            "claude-opus-5-5",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "opus-pool",
+            "--models",
+            "anth-primary/claude-opus-5-5,anth-backup/claude-opus-5-5",
+            "--strategy",
+            "failover",
+        ],
+        &[],
+    );
+
+    let gw = RunningGateway::start(home.path(), &[]).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(gw.url("/v1/messages"))
+        .json(&json!({
+            "model": "group/opus-pool",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-magpie-provider")
+            .and_then(|v| v.to_str().ok()),
+        Some("anth-backup")
+    );
+    let _ = resp.text().await.unwrap();
+
+    let st: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["current_provider"], "anth-backup");
+    let cooldowns = st["cooldowns"].as_array().unwrap();
+    assert_eq!(
+        cooldowns.len(),
+        1,
+        "expected exactly one active cooldown: {cooldowns:?}"
+    );
+    assert_eq!(cooldowns[0]["provider"], "anth-primary");
+    assert!(cooldowns[0]["remaining_seconds"].as_u64().unwrap_or(0) > 0);
 }
 
 #[cfg(unix)]

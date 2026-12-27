@@ -5,6 +5,20 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-27
+
+### Fixed
+
+- **Dashboard provider serving/cooldown state & rate-limit label layout**:
+  - Restricted the `Serving` / `Current` badge in both the built-in `/dashboard` (`src/dashboard_html.rs`) and Desktop UI (`app/ui/src/main.js`) strictly to `/api/status`'s `current_provider` when present (eliminating duplicate badges when multiple providers share the same host/origin after failover).
+  - Displayed an amber cooldown indicator dot and live countdown badge (`429 cooldown <time>`) on providers currently in active 429 cooldown instead of a green healthy dot.
+  - Widened the `#windows` rate-limit label column (`minmax(0, max-content)` up to `min(28rem, 42vw)` on desktop, preserving responsive 2-row layout on mobile and full `title` tooltips) so labels such as `anth-backup · requests` are no longer truncated prematurely on wide screens.
+  - Added Vitest and Rust regression tests covering same-origin 429 failover serving attribution, cooldown indicator rendering, and rate-limit label layout.
+
+### Changed
+
+- Updated the CLI, Desktop, installer, website, eight READMEs, and Android Companion to `0.13.3`. Android uses `versionCode` 45.
+
 ## [0.13.2] - 2026-12-27
 
 ### Added

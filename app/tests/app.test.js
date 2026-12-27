@@ -781,4 +781,177 @@ describe("dashboard attribution and cooldowns", () => {
     root.querySelector('[data-trace-filter="all"]').click();
     expect(root.querySelectorAll('[data-testid="request-row"]')).toHaveLength(5);
   });
+
+  it("marks only current_provider as Current and shows amber cooldown state for cooling same-origin provider", async () => {
+    const mock = structuredClone(runningMock);
+    const now = Date.now();
+    mock.status.current_provider = "anth-backup";
+    mock.status.current_upstream = "http://127.0.0.1:53303/pok";
+    mock.status.providers = [
+      {
+        name: "anth-backup",
+        protocol: "anthropic",
+        base_url: "http://127.0.0.1:53303",
+        auth: "api-key",
+        api_key_configured: true,
+        enabled: true,
+        priority: 100,
+        weight: 1,
+        models: ["claude-opus-5-5"],
+      },
+      {
+        name: "anth-primary",
+        protocol: "anthropic",
+        base_url: "http://127.0.0.1:53303",
+        auth: "api-key",
+        api_key_configured: true,
+        enabled: true,
+        priority: 100,
+        weight: 1,
+        models: ["claude-opus-5-5"],
+      },
+    ];
+    mock.status.cooldowns = [
+      {
+        key: "anth-primary",
+        provider: "anth-primary",
+        reason: "rate_limited",
+        retry_after_seconds: 60,
+        remaining_seconds: 46,
+        until_unix_ms: now + 46_000,
+        started_unix_ms: now - 14_000,
+      },
+    ];
+    mock.status.rate_limits = [
+      {
+        provider: "anth-backup",
+        window: "requests",
+        limit: 100,
+        remaining: 72,
+        used_percent: 28,
+        unit: "requests",
+        reset_in_seconds: 105,
+      },
+    ];
+
+    const { app, root } = await mount(mock, ["en"]);
+    app.stop();
+
+    const currentTags = root.querySelectorAll('[data-testid="provider-current"]');
+    expect(currentTags).toHaveLength(1);
+
+    const rows = [...root.querySelectorAll('[data-testid="provider"]')];
+    const backupRow = rows.find((r) => r.textContent.includes("anth-backup"));
+    const primaryRow = rows.find((r) => r.textContent.includes("anth-primary"));
+    expect(backupRow).toBeTruthy();
+    expect(primaryRow).toBeTruthy();
+
+    expect(backupRow.querySelector('[data-testid="provider-current"]')).not.toBeNull();
+    expect(backupRow.querySelector(".dot").classList.contains("on")).toBe(true);
+    expect(backupRow.querySelector('[data-testid="provider-cooldown"]')).toBeNull();
+
+    expect(primaryRow.querySelector('[data-testid="provider-current"]')).toBeNull();
+    expect(primaryRow.querySelector(".dot").classList.contains("warn")).toBe(true);
+    expect(primaryRow.querySelector(".dot").classList.contains("on")).toBe(false);
+    const cdTag = primaryRow.querySelector('[data-testid="provider-cooldown"]');
+    expect(cdTag).not.toBeNull();
+    expect(cdTag.textContent).toContain("429 cooldown");
+    expect(cdTag.textContent).toContain("46s");
+
+    const winLabel = root.querySelector('[data-testid="quota-window"] .budget-head span');
+    expect(winLabel.getAttribute("title")).toBe("anth-backup · requests");
+  });
+
+  it("built-in web dashboard marks only current_provider as Serving, warns on cooldown provider, and keeps rate-limit label wide", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const rsPath = path.resolve(process.cwd(), "../src/dashboard_html.rs");
+    const raw = fs.readFileSync(rsPath, "utf8");
+    const html = raw.split('r##"')[1].split('"##;')[0];
+    expect(html).toContain("#windows .bar-row{grid-template-columns:minmax(0,max-content)");
+
+    const now = Date.now();
+    const statusPayload = {
+      current_provider: "anth-backup",
+      current_upstream: "http://127.0.0.1:53303/pok",
+      failover_count: 1,
+      providers: [
+        { name: "anth-backup", protocol: "anthropic", base_url: "http://127.0.0.1:53303", auth: "api-key", api_key_configured: true, enabled: true },
+        { name: "anth-primary", protocol: "anthropic", base_url: "http://127.0.0.1:53303", auth: "api-key", api_key_configured: true, enabled: true },
+      ],
+      cooldowns: [
+        { key: "anth-primary", provider: "anth-primary", remaining_seconds: 46, until_unix_ms: now + 46_000 },
+      ],
+      groups: [],
+      failovers: [],
+      tasks: [],
+      usage_ledger: { by_provider: {} },
+    };
+    const quotaPayload = {
+      totals: { input_tokens: 2400, output_tokens: 680, requests: 3, failovers: 1, cost_usd: 0.087 },
+      by_provider: {},
+      by_model: {},
+      by_client: {},
+      rate_limits: [
+        { provider: "anth-backup", window: "requests", limit: 100, remaining: 72, used_percent: 28, unit: "requests", reset_in_seconds: 105 },
+      ],
+      alerts: [],
+      cache: {},
+      burn_rate: {},
+    };
+
+    const origFetch = globalThis.fetch;
+    const origEventSource = globalThis.EventSource;
+    const origMatchMedia = window.matchMedia;
+    const origSetInterval = globalThis.setInterval;
+    const timers = [];
+    globalThis.setInterval = (fn, ms) => {
+      const id = origSetInterval(fn, ms);
+      timers.push(id);
+      return id;
+    };
+    globalThis.EventSource = class {
+      addEventListener() {}
+      close() {}
+    };
+    window.matchMedia = () => ({ matches: false, addEventListener() {} });
+    globalThis.fetch = async (url) => ({
+      ok: true,
+      json: async () => (String(url).includes("/api/status") ? statusPayload : quotaPayload),
+    });
+
+    try {
+      const bodyMatch = html.match(/<body>([\s\S]*)<script>([\s\S]*)<\/script>/);
+      expect(bodyMatch).not.toBeNull();
+      document.body.innerHTML = bodyMatch[1];
+      // Run inline dashboard script in current jsdom window
+      new Function(bodyMatch[2])();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(document.getElementById("serving-pill").textContent).toContain("anth-backup");
+      const servingTags = document.querySelectorAll(".prov-serving");
+      expect(servingTags).toHaveLength(1);
+
+      const backup = document.querySelector('.prov-item[data-provider="anth-backup"]');
+      const primary = document.querySelector('.prov-item[data-provider="anth-primary"]');
+      expect(backup.querySelector(".prov-serving")).not.toBeNull();
+      expect(backup.querySelector(".dot").classList.contains("ok")).toBe(true);
+      expect(backup.querySelector(".prov-cd")).toBeNull();
+
+      expect(primary.querySelector(".prov-serving")).toBeNull();
+      expect(primary.querySelector(".dot").classList.contains("warn")).toBe(true);
+      expect(primary.querySelector(".dot").classList.contains("ok")).toBe(false);
+      expect(primary.querySelector(".prov-cd").textContent).toContain("46s");
+
+      const rlSpan = document.querySelector("#windows .bar-row > span:first-child");
+      expect(rlSpan.textContent).toBe("anth-backup · requests");
+      expect(rlSpan.getAttribute("title")).toBe("anth-backup · requests");
+    } finally {
+      for (const id of timers) clearInterval(id);
+      globalThis.setInterval = origSetInterval;
+      globalThis.fetch = origFetch;
+      globalThis.EventSource = origEventSource;
+      window.matchMedia = origMatchMedia;
+    }
+  });
 });
