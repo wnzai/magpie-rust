@@ -1,6 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { provider } from "./provider.mjs"
+import { createConnection } from "node:net"
+import { once } from "node:events"
+import { createInterface } from "node:readline"
 
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value)
 const definition = z => z?._zod?.def ?? z?._def
@@ -134,11 +137,27 @@ async function tools(hooks, request, directory) {
 }
 
 const [entry, outputPath] = process.argv.slice(2)
+async function reuse(hooks, request, directory) {
+  const socket = createConnection({ host: "127.0.0.1", port: request.reuse.port })
+  await once(socket, "connect")
+  const frames = createInterface({ input: socket, crlfDelay: Infinity })
+  const write = data => new Promise((resolve, reject) => {
+    socket.write(data + "\n", error => error ? reject(error) : resolve())
+  })
+  await write(request.reuse.token)
+  await write(JSON.stringify(await tools(hooks, request, directory)))
+  for await (const line of frames) {
+    const call = JSON.parse(line)
+    await write(JSON.stringify(await tools(hooks, { ...request, call }, directory)))
+  }
+}
+
 try {
   const request = JSON.parse(readFileSync(0, "utf8"))
   const directory = process.cwd()
   const hooks = await load(entry, directory)
-  const output = request.provider ? await provider(hooks, request) : await tools(hooks, request, directory)
+  const output = request.reuse ? await reuse(hooks, request, directory)
+    : request.provider ? await provider(hooks, request) : await tools(hooks, request, directory)
   if (output) writeFileSync(outputPath, JSON.stringify(output))
   process.exit(0)
 } catch {
