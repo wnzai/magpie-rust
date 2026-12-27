@@ -1,4 +1,7 @@
-use super::{MAX_FRAME, Result, VERSIONS, backend::Backend, config, error, response, valid_id};
+use super::{
+    MAX_FRAME, Result, VERSIONS, backend::Backend, config, demand, error, notification, response,
+    valid_id,
+};
 use futures_util::{
     StreamExt,
     future::{AbortHandle, Abortable, join_all},
@@ -9,20 +12,30 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::{BufRead, Read},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, sync::mpsc};
 
 const PAGE_SIZE: usize = 100;
 type Pool = BTreeMap<String, Arc<Backend>>;
+type Calls = Arc<Mutex<BTreeMap<String, u64>>>;
 
-struct State {
+#[derive(Default)]
+pub(super) struct Shared {
+    pool: Mutex<BTreeMap<String, Weak<Backend>>>,
+    calls: Mutex<HashMap<String, Calls>>,
+}
+
+pub(super) struct State {
     path: PathBuf,
     client: String,
     lifetime: mpsc::Sender<()>,
     pool: Pool,
-    calls: BTreeMap<String, u64>,
+    shared: Option<Arc<Shared>>,
+    calls: Calls,
+    catalog: Option<demand::Catalog>,
+    pub listed_revision: u64,
     pages: HashMap<String, Page>,
     next_cursor: u64,
 }
@@ -34,18 +47,103 @@ struct Page {
 }
 
 impl State {
+    pub fn revision(&self) -> u64 {
+        self.catalog.as_ref().map_or(0, |catalog| catalog.revision)
+    }
+
+    pub fn new(
+        path: PathBuf,
+        client: String,
+        lifetime: mpsc::Sender<()>,
+        shared: Option<Arc<Shared>>,
+        on_demand: bool,
+    ) -> Self {
+        let calls = shared
+            .as_ref()
+            .map(|hub| {
+                hub.calls
+                    .lock()
+                    .unwrap()
+                    .entry(client.clone())
+                    .or_default()
+                    .clone()
+            })
+            .unwrap_or_default();
+        Self {
+            path,
+            client,
+            lifetime,
+            shared,
+            calls,
+            catalog: on_demand.then(demand::Catalog::default),
+            listed_revision: 0,
+            pool: Pool::new(),
+            pages: HashMap::new(),
+            next_cursor: 0,
+        }
+    }
+
+    pub fn maintain(&mut self, idle: Duration) {
+        if self.refresh().is_err() {
+            self.pool.clear();
+            self.pages.clear();
+            if let Some(catalog) = &mut self.catalog {
+                catalog.retain(|_| false);
+            }
+        }
+        for backend in self.pool.values() {
+            backend.reap(idle);
+        }
+    }
+
     fn refresh(&mut self) -> Result<()> {
-        let mut servers = config::load(&self.path)?;
+        // Serialize registry reads with shared pool replacement, including rechecks.
+        let mut shared = self.shared.as_ref().map(|hub| hub.pool.lock().unwrap());
+        let mut servers = config::load(&self.path).inspect_err(|_| {
+            if let Some(pool) = &mut shared {
+                pool.clear();
+            }
+        })?;
+        if let Some(pool) = &mut shared {
+            pool.retain(|name, entry| {
+                entry.upgrade().is_some_and(|backend| {
+                    backend.server.enabled && servers.get(name) == Some(&backend.server)
+                })
+            });
+        }
         servers.retain(|_, s| s.visible(&self.client));
+        if let Some(catalog) = &mut self.catalog {
+            catalog.retain(|name| {
+                self.pool
+                    .get(name)
+                    .is_some_and(|backend| servers.get(name) == Some(&backend.server))
+            });
+        }
         self.pool
             .retain(|name, backend| servers.get(name) == Some(&backend.server));
+        for (name, server) in servers {
+            if let Some(pool) = &mut shared
+                && server.share_stateless
+            {
+                let backend = pool
+                    .get(&name)
+                    .and_then(Weak::upgrade)
+                    .unwrap_or_else(|| Arc::new(Backend::hub(server, self.lifetime.clone())));
+                pool.insert(name.clone(), Arc::downgrade(&backend));
+                self.pool.insert(name, backend);
+            } else {
+                self.pool.entry(name).or_insert_with(|| {
+                    let backend = if self.shared.is_some() {
+                        Backend::hub(server, self.lifetime.clone())
+                    } else {
+                        Backend::new(server, self.lifetime.clone())
+                    };
+                    Arc::new(backend)
+                });
+            }
+        }
         self.pages
             .retain(|_, page| same_pool(&self.pool, &page.servers));
-        for (name, server) in servers {
-            self.pool
-                .entry(name)
-                .or_insert_with(|| Arc::new(Backend::new(server, self.lifetime.clone())));
-        }
         Ok(())
     }
 
@@ -82,7 +180,8 @@ impl State {
         if !server.allowed(&self.client, tool) {
             return Err("tool denied by MCP policy");
         }
-        let count = self.calls.entry(name.into()).or_default();
+        let mut calls = self.calls.lock().unwrap();
+        let count = calls.entry(name.into()).or_default();
         if let Some(limit) = server.policies.get(&self.client).and_then(|p| p.limit)
             && *count >= limit
         {
@@ -126,6 +225,19 @@ async fn list(state: &Mutex<State>, kind: &str, params: &Value) -> Result<Value>
         state.refresh()?;
         if let Some(cursor) = params.get("cursor") {
             return state.next(kind, cursor.as_str().ok_or("invalid MCP cursor")?);
+        }
+        if kind == "tools"
+            && let Some(catalog) = &state.catalog
+        {
+            // Record exactly the revision represented by this page under the same lock.
+            let revision = catalog.revision;
+            let page = Page {
+                kind: kind.into(),
+                items: catalog.tools(),
+                servers: state.pool.clone(),
+            };
+            state.listed_revision = revision;
+            return Ok(state.page(page));
         }
         (state.pool.clone(), state.client.clone())
     };
@@ -180,6 +292,54 @@ async fn list(state: &Mutex<State>, kind: &str, params: &Value) -> Result<Value>
     }))
 }
 
+async fn find(state: &Mutex<State>, args: &Value) -> Result<Value> {
+    let (query, backend, client, revision) = {
+        let mut state = state.lock().unwrap();
+        state.refresh()?;
+        let Some(query) = demand::Query::parse(args)? else {
+            return Ok(demand::summary(
+                json!({"servers": state.pool.keys().collect::<Vec<_>>()}),
+            ));
+        };
+        let backend = state
+            .pool
+            .get(query.server)
+            .ok_or("unknown or disabled MCP server")?;
+        (
+            query,
+            backend.clone(),
+            state.client.clone(),
+            state.catalog.as_ref().unwrap().revision,
+        )
+    };
+    let items = tokio::time::timeout(
+        Duration::from_secs(backend.server.timeout),
+        backend.list("tools"),
+    )
+    .await
+    .map_err(|_| "MCP discovery timed out")??;
+    let selected = query.select(items, &backend.server, &client)?;
+    let mut state = state.lock().unwrap();
+    state.refresh()?;
+    if !state
+        .pool
+        .get(query.server)
+        .is_some_and(|current| Arc::ptr_eq(current, &backend))
+        || state.catalog.as_ref().unwrap().revision != revision
+    {
+        return Err("MCP catalog changed during search, try again");
+    }
+    let result = state
+        .catalog
+        .as_mut()
+        .unwrap()
+        .replace(query.server, selected);
+    if state.catalog.as_ref().unwrap().revision != revision {
+        state.pages.retain(|_, page| page.kind != "tools");
+    }
+    Ok(result)
+}
+
 async fn call(state: &Mutex<State>, method: &str, mut params: Value) -> Result<Value> {
     let key = if method == "resources/read" {
         "uri"
@@ -190,6 +350,9 @@ async fn call(state: &Mutex<State>, method: &str, mut params: Value) -> Result<V
         .as_str()
         .ok_or("missing MCP name or URI")?
         .to_owned();
+    if method == "tools/call" && public == demand::FIND && state.lock().unwrap().catalog.is_some() {
+        return find(state, &params["arguments"]).await;
+    }
     let (name, original) = if key == "uri" {
         parse_uri(&public)?
     } else {
@@ -199,7 +362,7 @@ async fn call(state: &Mutex<State>, method: &str, mut params: Value) -> Result<V
             .ok_or("expected namespaced MCP name")?;
         (server.to_owned(), tool.to_owned())
     };
-    let backend = {
+    let (backend, exposed) = {
         let mut state = state.lock().unwrap();
         state.refresh()?;
         let backend = state
@@ -207,18 +370,22 @@ async fn call(state: &Mutex<State>, method: &str, mut params: Value) -> Result<V
             .get(&name)
             .ok_or("unknown or disabled MCP server")?
             .clone();
+        let mut exposed = None;
         if method == "tools/call" {
             if params.get("arguments").is_some_and(|v| !v.is_object()) {
                 return Err("invalid MCP arguments");
             }
+            if let Some(catalog) = &state.catalog {
+                exposed = Some(catalog.get(&public)?.clone());
+            }
             state.reserve(&name, &original)?;
         }
-        backend
+        (backend, exposed)
     };
     params[key] = json!(original);
     let mut result = tokio::time::timeout(
         Duration::from_secs(backend.server.timeout),
-        backend.call(method, params, || {
+        backend.call(method, params, exposed.as_ref(), || {
             let mut state = state.lock().unwrap();
             state.refresh()?;
             if !state
@@ -227,6 +394,11 @@ async fn call(state: &Mutex<State>, method: &str, mut params: Value) -> Result<V
                 .is_some_and(|current| Arc::ptr_eq(current, &backend))
             {
                 return Err("MCP configuration changed before call");
+            }
+            if let Some(expected) = &exposed
+                && state.catalog.as_ref().unwrap().get(&public)? != expected
+            {
+                return Err("MCP tool selection changed before call");
             }
             Ok(())
         }),
@@ -245,7 +417,12 @@ async fn call(state: &Mutex<State>, method: &str, mut params: Value) -> Result<V
     Ok(result)
 }
 
-async fn dispatch(state: &Mutex<State>, id: Value, method: String, params: Value) -> Value {
+pub(super) async fn dispatch(
+    state: &Mutex<State>,
+    id: Value,
+    method: String,
+    params: Value,
+) -> Value {
     let result = match method.as_str() {
         "tools/list" | "prompts/list" | "resources/list" => {
             list(state, method.split_once('/').unwrap().0, &params).await
@@ -259,7 +436,7 @@ async fn dispatch(state: &Mutex<State>, id: Value, method: String, params: Value
     }
 }
 
-fn initialize(id: Value, params: &Value) -> Value {
+pub(super) fn initialize(id: Value, params: &Value, on_demand: bool) -> Value {
     let Some(version) = params["protocolVersion"].as_str() else {
         return error(id, -32602, "missing protocolVersion");
     };
@@ -268,14 +445,20 @@ fn initialize(id: Value, params: &Value) -> Value {
     } else {
         VERSIONS[0]
     };
-    response(
+    let mut result = response(
         id,
         json!({
             "protocolVersion":version,
             "capabilities":{"tools":{},"prompts":{},"resources":{}},
             "serverInfo":{"name":"magpie-rust","version":env!("CARGO_PKG_VERSION")}
         }),
-    )
+    );
+    if on_demand {
+        result["result"]["instructions"] =
+            json!("Use find_tools, then refresh tools/list before calling a native tool.");
+        result["result"]["capabilities"]["tools"]["listChanged"] = json!(true);
+    }
+    result
 }
 
 fn input() -> mpsc::Receiver<Vec<u8>> {
@@ -312,7 +495,7 @@ async fn send(stdout: &mut tokio::io::Stdout, message: Value) -> Result<()> {
         .map_err(|_| "cannot flush MCP response")
 }
 
-async fn shutdown() {
+pub(super) async fn shutdown() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -325,6 +508,8 @@ async fn shutdown() {
 }
 
 async fn run(state: &Mutex<State>) -> Result<()> {
+    let on_demand = state.lock().unwrap().catalog.is_some();
+    let mut revision = 0;
     let mut stdin = input();
     let mut stdout = tokio::io::stdout();
     let mut initialized = false;
@@ -338,6 +523,13 @@ async fn run(state: &Mutex<State>) -> Result<()> {
             _=&mut stop=>break,
             Some((id,reply))=requests.next()=>{
                 pending.remove(&id);
+                if on_demand {
+                    let current = state.lock().unwrap().revision();
+                    if current != revision {
+                        revision = current;
+                        send(&mut stdout, notification("notifications/tools/list_changed", json!({}))).await?;
+                    }
+                }
                 if let Ok(reply)=reply {send(&mut stdout,reply).await?;}
                 continue;
             }
@@ -378,7 +570,7 @@ async fn run(state: &Mutex<State>) -> Result<()> {
         } else if method == "ping" {
             send(&mut stdout, response(id, json!({}))).await?;
         } else if method == "initialize" && !initialized {
-            let reply = initialize(id, &params);
+            let reply = initialize(id, &params, on_demand);
             initialized = reply.get("result").is_some();
             send(&mut stdout, reply).await?;
         } else if !ready {
@@ -401,17 +593,9 @@ async fn run(state: &Mutex<State>) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn serve(path: PathBuf, client: String) -> Result<()> {
+pub(super) async fn serve(path: PathBuf, client: String, on_demand: bool) -> Result<()> {
     let (lifetime, mut closed) = mpsc::channel(1);
-    let state = Mutex::new(State {
-        path,
-        client,
-        lifetime,
-        pool: Pool::new(),
-        calls: BTreeMap::new(),
-        pages: HashMap::new(),
-        next_cursor: 0,
-    });
+    let state = Mutex::new(State::new(path, client, lifetime, None, on_demand));
     state.lock().unwrap().refresh()?;
     let result = run(&state).await;
     drop(state);

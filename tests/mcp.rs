@@ -23,18 +23,40 @@ fn cli(home: &TempDir, args: &[&str]) -> Command {
 }
 
 #[cfg(unix)]
-#[test]
-fn probe_and_pin_with_mutable_loopback_fixture() {
+fn run_fixture(script: &str) {
     let home = TempDir::new().unwrap();
     let status = Command::new("python3")
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", std::env::var_os("PATH").unwrap())
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mcp_pin.py"))
+        .arg("-B")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join(script),
+        )
         .arg(env!("CARGO_BIN_EXE_magpie-rust"))
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_and_pin_with_mutable_loopback_fixture() {
+    run_fixture("mcp_pin.py");
+}
+
+#[cfg(unix)]
+#[test]
+fn authenticated_hub_sharing_and_lifecycle() {
+    run_fixture("mcp_hub.py");
+}
+
+#[cfg(unix)]
+#[test]
+fn on_demand_discovery_and_native_calls() {
+    run_fixture("mcp_demand.py");
 }
 
 #[cfg(windows)]

@@ -38,8 +38,12 @@ fn local_host(argv: &[String]) -> bool {
 }
 
 impl Wire {
-    pub fn spawn(argv: &[String], lifetime: mpsc::Sender<()>) -> Result<Self> {
+    pub fn spawn(argv: &[String], lifetime: mpsc::Sender<()>, _hub: bool) -> Result<Self> {
         let mut command = Command::new(&argv[0]);
+        #[cfg(unix)]
+        if _hub {
+            command.process_group(0);
+        }
         command
             .args(&argv[1..])
             .env_clear()
@@ -91,10 +95,20 @@ impl Wire {
             for (_, reply) in replies.lock().unwrap().drain() {
                 let _ = reply.send(Err(reason));
             }
+            #[cfg(unix)]
+            if _hub && let Some(pid) = child.id() {
+                // SAFETY: this unreaped child was spawned as the leader of its own group.
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) };
+            }
             if tokio::time::timeout(Duration::from_millis(500), child.wait())
                 .await
                 .is_err()
             {
+                #[cfg(unix)]
+                if _hub && let Some(pid) = child.id() {
+                    // SAFETY: the child is still unreaped and owns this process group.
+                    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                }
                 let _ = child.kill().await;
             }
             drop(lifetime);
