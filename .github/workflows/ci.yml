@@ -34,7 +34,28 @@ jobs:
       - name: Verify Pages release-readiness gate tests
         run: python3 scripts/test_check_pages_release.py
       - run: python3 -B scripts/test_site.py
+      # The host tests skip JS execution when MAGPIE_TEST_BUN is unset.
+      # Keep the runtime local to CI and out of PATH, release bundles and normal gateway use.
+      - name: Verify Bun 1.5.0 for isolated plugin tests
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/plugin-bun.XXXXXXXX")"
+          cd "$dir"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 3 --max-time 90 -o bun.zip \
+            https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip
+          echo 'a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e  bun.zip' | sha256sum --check
+          unzip -p bun.zip bun-linux-x64/bun > bun
+          chmod 700 bun
+          test "$(./bun --version)" = 1.5.0
+          echo "MAGPIE_TEST_BUN=$dir/bun" >> "$GITHUB_ENV"
       - run: cargo test --locked
+      - name: Exercise plugin cancellation directly and through MCP
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        timeout-minutes: 3
+        run: python3 -IB tests/plugin_queue.py target/debug/magpie-rust "$MAGPIE_TEST_BUN"
       - run: cargo clippy --locked --all-targets
   windows:
     runs-on: windows-2022
