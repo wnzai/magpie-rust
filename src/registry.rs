@@ -1214,13 +1214,110 @@ where
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, path)?;
     let (_, mut reg) = load_with_stamp_unlocked(path)?;
-    crate::paths::resolve_for_write(path)
+    crate::paths::preflight_atomic_write(path)
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     let (dirty, out) = mutate(&mut reg)?;
     if dirty {
         save_to_path(path, &reg)?;
     }
     Ok(out)
+}
+
+struct PreparedRegistryWrite {
+    tmp: tempfile::NamedTempFile,
+    target: PathBuf,
+    display_path: PathBuf,
+}
+
+fn prepare_registry_write(path: &Path, reg: &Registry) -> Result<PreparedRegistryWrite, String> {
+    if !reg.plugin_routes.is_empty() && reg.providers.contains_key("plugin") {
+        return Err("provider 'plugin' conflicts with registered plugin routes".into());
+    }
+    let mut data = serde_json::to_vec_pretty(reg).map_err(|e| e.to_string())?;
+    data.push(b'\n');
+    let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(PreparedRegistryWrite {
+        tmp,
+        target,
+        display_path: path.to_path_buf(),
+    })
+}
+
+fn persist_prepared_registry_write(prepared: PreparedRegistryWrite) -> Result<PathBuf, String> {
+    let PreparedRegistryWrite {
+        tmp,
+        target,
+        display_path,
+    } = prepared;
+    retry_persist_loop(
+        tmp,
+        WINDOWS_FS_MAX_RETRIES,
+        |err| cfg!(windows) && is_transient_windows_fs_error(err) && !target_is_readonly(&target),
+        windows_retry_delay,
+        |file| {
+            file.persist(&target)
+                .map(|_| ())
+                .map_err(|e| (e.file, crate::paths::strip_temp_path(&e.error)))
+        },
+    )
+    .map_err(|e| format!("cannot write {}: {e}", display_path.display()))?;
+    Ok(display_path)
+}
+
+/// Performs a locked two-phase registry update coupled with external client
+/// config wiring:
+/// 1. Mutate `Registry` in memory and stage the new `magpie.json` temp file in
+///    the config directory (failing immediately if `magpie.json` or its parent
+///    directory is read-only before any client config file is touched).
+/// 2. Run `apply_client_wiring`, which returns an uncommitted
+///    [`crate::clients::ClientWireTransaction`].
+/// 3. Atomically persist `magpie.json`; if persist fails, roll back the client
+///    wiring transaction so neither side is left half-written.
+fn update_with_client_wiring<T, FMut, FWire>(
+    mutate: FMut,
+    wire_clients: FWire,
+) -> Result<(PathBuf, T), String>
+where
+    FMut: FnOnce(&mut Registry) -> Result<T, String>,
+    FWire: FnOnce(&T) -> Result<Option<crate::clients::ClientWireTransaction>, String>,
+{
+    let path = registry_path().ok_or(
+        "cannot find a config directory: set HOME, XDG_CONFIG_HOME, or MAGPIE_RUST_CONFIG",
+    )?;
+    let out = update_with_client_wiring_at(&path, mutate, wire_clients)?;
+    Ok((path, out))
+}
+
+fn update_with_client_wiring_at<T, FMut, FWire>(
+    path: &Path,
+    mutate: FMut,
+    wire_clients: FWire,
+) -> Result<T, String>
+where
+    FMut: FnOnce(&mut Registry) -> Result<T, String>,
+    FWire: FnOnce(&T) -> Result<Option<crate::clients::ClientWireTransaction>, String>,
+{
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _guard = lock_registry_dir(dir, path)?;
+    let (_, mut reg) = load_with_stamp_unlocked(path)?;
+    let out = mutate(&mut reg)?;
+    let prepared = prepare_registry_write(path, &reg)?;
+    let tx = wire_clients(&out)?;
+    match persist_prepared_registry_write(prepared) {
+        Ok(_) => {
+            if let Some(tx) = tx {
+                tx.commit();
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            if let Some(tx) = tx {
+                tx.rollback();
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Both partial editors must compute their changes from the same locked snapshot.
@@ -2015,32 +2112,38 @@ pub fn bind_agent(
             _ => unreachable!(),
         };
         let spec = format!("{prov_name}/*");
-        update(|reg| {
-            reg.providers
-                .entry(prov_name.to_owned())
-                .or_insert_with(|| Provider {
-                    name: prov_name.to_owned(),
-                    protocol,
-                    base_url: base_url.to_owned(),
-                    auth: AuthMode::Passthrough,
-                    api_key: None,
-                    api_keys: Vec::new(),
-                    api_key_env: None,
-                    oauth: None,
-                    models: Vec::new(),
-                    priority: default_priority(),
-                    weight: default_weight(),
-                    enabled: true,
-                    quota_limit: None,
-                    quota_reset: None,
-                    quota_groups: Vec::new(),
-                });
-            if !no_wire {
-                crate::clients::wire_passthrough(home, agent)?;
-            }
-            reg.agent_routes.insert(agent.to_owned(), spec.clone());
-            Ok((true, ()))
-        })?;
+        update_with_client_wiring(
+            |reg| {
+                reg.providers
+                    .entry(prov_name.to_owned())
+                    .or_insert_with(|| Provider {
+                        name: prov_name.to_owned(),
+                        protocol,
+                        base_url: base_url.to_owned(),
+                        auth: AuthMode::Passthrough,
+                        api_key: None,
+                        api_keys: Vec::new(),
+                        api_key_env: None,
+                        oauth: None,
+                        models: Vec::new(),
+                        priority: default_priority(),
+                        weight: default_weight(),
+                        enabled: true,
+                        quota_limit: None,
+                        quota_reset: None,
+                        quota_groups: Vec::new(),
+                    });
+                reg.agent_routes.insert(agent.to_owned(), spec.clone());
+                Ok(())
+            },
+            |()| {
+                if no_wire {
+                    Ok(None)
+                } else {
+                    crate::clients::wire_batch_with_rollback(home, &[(agent, None)]).map(Some)
+                }
+            },
+        )?;
         println!(
             "Bound agent '{}' -> '{}' (subscription passthrough — client auth forwarded verbatim, never stored or logged){}",
             agent,
@@ -2053,19 +2156,22 @@ pub fn bind_agent(
         );
         return Ok(());
     }
-    let (_, uses_passthrough) = update(|reg| {
-        reg.validate_target_spec(target)?;
-        let uses_passthrough = reg.target_uses_passthrough(target);
-        if !no_wire {
-            if uses_passthrough {
-                crate::clients::wire_passthrough(home, agent)?;
+    let (_, uses_passthrough) = update_with_client_wiring(
+        |reg| {
+            reg.validate_target_spec(target)?;
+            let uses_passthrough = reg.target_uses_passthrough(target);
+            reg.agent_routes.insert(agent.to_owned(), target.to_owned());
+            Ok(uses_passthrough)
+        },
+        |&uses_passthrough| {
+            if no_wire {
+                Ok(None)
             } else {
-                crate::clients::wire_target(home, agent, target)?;
+                let wire_target = if uses_passthrough { None } else { Some(target) };
+                crate::clients::wire_batch_with_rollback(home, &[(agent, wire_target)]).map(Some)
             }
-        }
-        reg.agent_routes.insert(agent.to_owned(), target.to_owned());
-        Ok((true, uses_passthrough))
-    })?;
+        },
+    )?;
     println!(
         "Bound agent '{}' -> '{}'{}",
         agent,
@@ -2160,29 +2266,45 @@ pub fn run_profile(cmd: ProfileCmd, home: Option<PathBuf>) -> Result<(), String>
             Ok(())
         }
         ProfileCmd::Use { name, no_wire } => {
-            let (_, route_count) = update(|reg| {
-                let Some(profile) = reg.profiles.get(&name).cloned() else {
-                    return Err(format!(
-                        "profile '{name}' not found. Run `magpie-rust save {name}` first or check `magpie-rust profile list`."
-                    ));
-                };
-                for target in profile.agent_routes.values() {
-                    reg.validate_target_spec(target)?;
-                }
-                if !no_wire {
-                    for (agent, target) in &profile.agent_routes {
-                        if reg.target_uses_passthrough(target) {
-                            crate::clients::wire_passthrough(home.clone(), agent)?;
-                        } else {
-                            crate::clients::wire_target(home.clone(), agent, target)?;
-                        }
+            let (_, (route_count, _wire_plan)) = update_with_client_wiring(
+                |reg| {
+                    let Some(profile) = reg.profiles.get(&name).cloned() else {
+                        return Err(format!(
+                            "profile '{name}' not found. Run `magpie-rust save {name}` first or check `magpie-rust profile list`."
+                        ));
+                    };
+                    for target in profile.agent_routes.values() {
+                        reg.validate_target_spec(target)?;
                     }
-                }
-                let count = profile.agent_routes.len();
-                reg.agent_routes = profile.agent_routes;
-                reg.active_profile = Some(name.clone());
-                Ok((true, count))
-            })?;
+                    let wire_plan: Vec<(String, Option<String>)> = profile
+                        .agent_routes
+                        .iter()
+                        .map(|(agent, target)| {
+                            let wire_target = if reg.target_uses_passthrough(target) {
+                                None
+                            } else {
+                                Some(target.clone())
+                            };
+                            (agent.clone(), wire_target)
+                        })
+                        .collect();
+                    let count = profile.agent_routes.len();
+                    reg.agent_routes = profile.agent_routes;
+                    reg.active_profile = Some(name.clone());
+                    Ok((count, wire_plan))
+                },
+                |(_, wire_plan)| {
+                    if no_wire || wire_plan.is_empty() {
+                        Ok(None)
+                    } else {
+                        let refs: Vec<(&str, Option<&str>)> = wire_plan
+                            .iter()
+                            .map(|(a, t)| (a.as_str(), t.as_deref()))
+                            .collect();
+                        crate::clients::wire_batch_with_rollback(home, &refs).map(Some)
+                    }
+                },
+            )?;
             println!(
                 "Switched to profile '{}' ({} agent route(s){})",
                 name,
@@ -2782,5 +2904,61 @@ mod tests {
                 .map(String::as_str),
             Some("prov/mod-bbb")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_client_wiring_rolls_back_on_toctou_persist_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let cfg_dir = home.join(".config/magpie-rust");
+        let locks_dir = cfg_dir.join("locks");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&locks_dir).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let reg_path = cfg_dir.join("magpie.json");
+        save_to_path(&reg_path, &Registry::default()).unwrap();
+        let reg_before = fs::read(&reg_path).unwrap();
+
+        let claude_settings = claude_dir.join("settings.json");
+        let claude_orig = b"{\"theme\":\"orig\"}\n";
+        fs::write(&claude_settings, claude_orig).unwrap();
+
+        let err = update_with_client_wiring_at(
+            &reg_path,
+            |reg| {
+                reg.agent_routes.insert("claude".into(), "p1/m1".into());
+                Ok(())
+            },
+            |()| {
+                let tx = crate::clients::wire_batch_with_rollback(
+                    Some(home.to_path_buf()),
+                    &[("claude", Some("p1/m1"))],
+                )?;
+                // Verify client was wired before the simulated TOCTOU persist failure.
+                assert_ne!(fs::read(&claude_settings).unwrap().as_slice(), claude_orig);
+                assert!(claude_dir.join("settings.json.magpie-rust.bak").exists());
+                assert!(claude_dir.join("settings.json.magpie-rust.json").exists());
+                // Simulate config directory turning read-only between stage and persist.
+                fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+                Ok(Some(tx))
+            },
+        )
+        .unwrap_err();
+
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            err.contains("cannot write") && err.contains("magpie.json"),
+            "unexpected persist error: {err}"
+        );
+        // Client file must be rolled back byte-for-byte with zero leftover sidecars.
+        assert_eq!(fs::read(&claude_settings).unwrap().as_slice(), claude_orig);
+        assert!(!claude_dir.join("settings.json.magpie-rust.bak").exists());
+        assert!(!claude_dir.join("settings.json.magpie-rust.json").exists());
+        assert_eq!(fs::read(&reg_path).unwrap(), reg_before);
     }
 }

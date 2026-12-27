@@ -149,6 +149,46 @@ pub(crate) fn resolve_for_write(path: &Path) -> io::Result<ResolvedFile> {
     Ok(resolved)
 }
 
+/// Verifies that `dir` (or its nearest existing ancestor when `dir` does not yet
+/// exist) allows creating and removing entries without leaving any files or
+/// newly created directories behind.
+#[allow(dead_code)]
+pub(crate) fn preflight_dir_writable(dir: &Path) -> io::Result<()> {
+    let mut probe_dir = dir;
+    loop {
+        match fs::metadata(probe_dir) {
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{} is not a directory",
+                    probe_dir.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match probe_dir.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe_dir = parent,
+                _ => {
+                    probe_dir = Path::new(".");
+                    break;
+                }
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    let _probe = tempfile::NamedTempFile::new_in(probe_dir).map_err(|e| strip_temp_path(&e))?;
+    Ok(())
+}
+
+/// Verifies that `path` can be atomically replaced: the resolved target file
+/// (if it exists) is writable, and its parent directory permits staging and
+/// renaming a temporary replacement file.
+#[allow(dead_code)]
+pub(crate) fn preflight_atomic_write(path: &Path) -> io::Result<ResolvedFile> {
+    let resolved = resolve_for_write(path)?;
+    let dir = resolved.write_path.parent().unwrap_or(Path::new("."));
+    preflight_dir_writable(dir)?;
+    Ok(resolved)
+}
+
 /// Stage the replacement beside the final target. Keep the caller's mode policy
 /// for ordinary files and preserve the target's permissions for linked files.
 pub(crate) fn prepare_write(
