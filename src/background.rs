@@ -646,6 +646,444 @@ struct PreDownProbe {
     flush: Option<PreDownFlush>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct StaleCleanupReport {
+    pub live_gateways_removed: usize,
+    pub lease_files_removed: bool,
+}
+
+impl StaleCleanupReport {
+    pub(crate) fn notice(&self) -> Option<String> {
+        match (self.live_gateways_removed, self.lease_files_removed) {
+            (0, false) => None,
+            (1, false) => Some("Cleaned 1 stale live-gateway entry.".to_owned()),
+            (n, false) => Some(format!("Cleaned {n} stale live-gateway entries.")),
+            (0, true) => Some("Cleaned stale gateway lease files.".to_owned()),
+            (1, true) => {
+                Some("Cleaned 1 stale live-gateway entry and stale lease files.".to_owned())
+            }
+            (n, true) => Some(format!(
+                "Cleaned {n} stale live-gateway entries and stale lease files."
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidStatus {
+    Dead,
+    AliveMaybeMagpie,
+    AliveOther,
+}
+
+fn parse_live_gateway_stem(stem: &str) -> Option<(u32, u16)> {
+    let (pid_str, port_str) = stem.split_once('-')?;
+    if pid_str.is_empty()
+        || port_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let pid: u32 = pid_str.parse().ok()?;
+    let port: u16 = port_str.parse().ok()?;
+    if pid == 0 || port == 0 || format!("{pid}-{port}") != stem {
+        return None;
+    }
+    Some((pid, port))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn exe_name_looks_like_magpie(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "magpie-rust" || lower == "magpie-rust.exe"
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+}
+
+#[cfg(target_os = "linux")]
+fn classify_pid(pid: u32) -> PidStatus {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return PidStatus::Dead;
+    }
+    // SAFETY: `pid` is in 1..=i32::MAX; signal 0 checks existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc != 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => PidStatus::Dead,
+            Some(libc::EPERM) => PidStatus::AliveOther,
+            _ => PidStatus::AliveMaybeMagpie,
+        };
+    }
+    if pid == std::process::id() {
+        return PidStatus::AliveOther;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if let Ok(stat) = fs::read_to_string(proc_dir.join("stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+        && rest.trim_start().starts_with('Z')
+    {
+        return PidStatus::Dead;
+    }
+    let exe_link = fs::read_link(proc_dir.join("exe"));
+    let exe_is_magpie = exe_link
+        .as_ref()
+        .ok()
+        .is_some_and(|p| exe_name_looks_like_magpie(p));
+    match fs::read(proc_dir.join("cmdline")) {
+        Ok(cmdline) => {
+            let args: Vec<&[u8]> = cmdline
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if args.is_empty() {
+                return PidStatus::AliveOther;
+            }
+            let argv0_is_magpie = std::str::from_utf8(args[0])
+                .ok()
+                .is_some_and(|s| exe_name_looks_like_magpie(Path::new(s)));
+            let has_serve = args.iter().skip(1).any(|a| *a == b"serve");
+            if (exe_is_magpie || argv0_is_magpie) && has_serve {
+                PidStatus::AliveMaybeMagpie
+            } else {
+                PidStatus::AliveOther
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => PidStatus::Dead,
+        Err(_) => match exe_link {
+            Ok(_) if !exe_is_magpie => PidStatus::AliveOther,
+            _ => PidStatus::AliveMaybeMagpie,
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn classify_pid(pid: u32) -> PidStatus {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return PidStatus::Dead;
+    }
+    // SAFETY: `pid` is in 1..=i32::MAX; signal 0 checks existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc != 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => PidStatus::Dead,
+            Some(libc::EPERM) => PidStatus::AliveOther,
+            _ => PidStatus::AliveMaybeMagpie,
+        };
+    }
+    if pid == std::process::id() {
+        return PidStatus::AliveOther;
+    }
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    let mut buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
+    // SAFETY: `buf` is a valid writable buffer of length `PROC_PIDPATHINFO_MAXSIZE`.
+    let len = unsafe {
+        proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if len > 0 {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(OsStr::from_bytes(&buf[..len as usize]));
+        if exe_name_looks_like_magpie(path) {
+            PidStatus::AliveMaybeMagpie
+        } else {
+            PidStatus::AliveOther
+        }
+    } else {
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => PidStatus::Dead,
+            Some(libc::EPERM) => PidStatus::AliveOther,
+            _ => PidStatus::AliveMaybeMagpie,
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+fn classify_pid(pid: u32) -> PidStatus {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return PidStatus::Dead;
+    }
+    // SAFETY: `pid` is in 1..=i32::MAX; signal 0 checks existence without delivering a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc != 0 {
+        return match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => PidStatus::Dead,
+            Some(libc::EPERM) => PidStatus::AliveOther,
+            _ => PidStatus::AliveMaybeMagpie,
+        };
+    }
+    if pid == std::process::id() {
+        PidStatus::AliveOther
+    } else {
+        PidStatus::AliveMaybeMagpie
+    }
+}
+
+#[cfg(windows)]
+fn classify_pid(pid: u32) -> PidStatus {
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, STILL_ACTIVE,
+        },
+        System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+    };
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-null process handle from `OpenProcess`.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    if pid == 0 {
+        return PidStatus::Dead;
+    }
+    if pid == std::process::id() {
+        return PidStatus::AliveOther;
+    }
+    // SAFETY: `OpenProcess` is called with query-only access for `pid`.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return match io::Error::last_os_error().raw_os_error().map(|c| c as u32) {
+            Some(ERROR_INVALID_PARAMETER) => PidStatus::Dead,
+            Some(ERROR_ACCESS_DENIED) => PidStatus::AliveOther,
+            _ => PidStatus::AliveMaybeMagpie,
+        };
+    }
+    let _guard = HandleGuard(handle);
+    let mut exit_code: u32 = 0;
+    // SAFETY: `handle` is valid and `exit_code` is writable.
+    if unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0
+        && exit_code != (STILL_ACTIVE as u32)
+    {
+        return PidStatus::Dead;
+    }
+    let mut buf = [0u16; 4096];
+    let mut len = buf.len() as u32;
+    // SAFETY: `handle` is valid and `buf` has space for `len` UTF-16 code units.
+    if unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } != 0 && len > 0
+    {
+        let exe = String::from_utf16_lossy(&buf[..len as usize]);
+        if exe_name_looks_like_magpie(Path::new(&exe)) {
+            PidStatus::AliveMaybeMagpie
+        } else {
+            PidStatus::AliveOther
+        }
+    } else {
+        PidStatus::AliveMaybeMagpie
+    }
+}
+
+fn is_stale_live_gateway_pid(stem_pid: u32, json_path: Option<&Path>) -> bool {
+    if classify_pid(stem_pid) == PidStatus::AliveMaybeMagpie {
+        return false;
+    }
+    if let Some(path) = json_path
+        && reject_symlink_or_non_file(path, "live-gateway endpoint").is_ok()
+        && let Ok(raw) = fs::read_to_string(path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(json_pid) = val
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+        && json_pid != stem_pid
+        && classify_pid(json_pid) == PidStatus::AliveMaybeMagpie
+    {
+        return false;
+    }
+    true
+}
+
+/// Scans `<config_dir>/live-gateways/` and removes only stale `<pid>-<port>.{json,lock}`
+/// entries whose `.lock` is NOT held by an OS flock AND whose PID no longer exists (or
+/// was reused by a non-`magpie-rust` process). Live gateways and unrelated files are
+/// never touched. Returns the number of stale entries removed.
+pub(crate) fn cleanup_stale_live_gateways_in(config_dir: &Path) -> usize {
+    let live_dir = config_dir.join("live-gateways");
+    if !live_dir.exists() || reject_symlink_dir(&live_dir, "live-gateways directory").is_err() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(&live_dir) else {
+        return 0;
+    };
+    let mut candidates: std::collections::BTreeMap<String, (u32, bool, bool)> =
+        std::collections::BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if ext != "json" && ext != "lock" {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let Some((pid, _port)) = parse_live_gateway_stem(stem) else {
+            continue;
+        };
+        if reject_symlink_or_non_file(&path, "live-gateway entry").is_err() {
+            continue;
+        }
+        let slot = candidates
+            .entry(stem.to_owned())
+            .or_insert((pid, false, false));
+        if ext == "json" {
+            slot.1 = true;
+        } else {
+            slot.2 = true;
+        }
+    }
+
+    let mut cleaned = 0usize;
+    for (stem, (pid, has_json, has_lock)) in candidates {
+        let json_path = live_dir.join(format!("{stem}.json"));
+        let lock_path = live_dir.join(format!("{stem}.lock"));
+        if has_lock {
+            if reject_symlink_or_non_file(&lock_path, "live-gateway lock").is_err() {
+                continue;
+            }
+            match fs::OpenOptions::new().write(true).open(&lock_path) {
+                Ok(lock_file) => {
+                    if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
+                        // Lock is actively held by a live gateway; never touch it.
+                        continue;
+                    }
+                    if !is_stale_live_gateway_pid(pid, has_json.then_some(json_path.as_path())) {
+                        drop(lock_file);
+                        continue;
+                    }
+                    let mut removed_any = false;
+                    if has_json
+                        && reject_symlink_or_non_file(&json_path, "live-gateway endpoint").is_ok()
+                        && fs::remove_file(&json_path).is_ok()
+                    {
+                        removed_any = true;
+                    }
+                    #[cfg(unix)]
+                    {
+                        if fs::remove_file(&lock_path).is_ok() {
+                            removed_any = true;
+                        }
+                        drop(lock_file);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        drop(lock_file);
+                        if fs::remove_file(&lock_path).is_ok() {
+                            removed_any = true;
+                        }
+                    }
+                    if removed_any {
+                        cleaned += 1;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if has_json
+                        && is_stale_live_gateway_pid(pid, Some(json_path.as_path()))
+                        && reject_symlink_or_non_file(&json_path, "live-gateway endpoint").is_ok()
+                        && fs::remove_file(&json_path).is_ok()
+                    {
+                        cleaned += 1;
+                    }
+                }
+                Err(_) => continue,
+            }
+        } else if has_json
+            && is_stale_live_gateway_pid(pid, Some(json_path.as_path()))
+            && reject_symlink_or_non_file(&json_path, "live-gateway endpoint").is_ok()
+            && !lock_path.exists()
+            && fs::remove_file(&json_path).is_ok()
+        {
+            cleaned += 1;
+        }
+    }
+    cleaned
+}
+
+fn cleanup_stale_live_gateways_for_lease(lease: &LeasePaths) -> usize {
+    let Some(dir) = lease.pid.parent() else {
+        return 0;
+    };
+    cleanup_stale_live_gateways_in(dir)
+}
+
+/// Removes stale managed lease files (`.pid`, `.listen`, `.version`, unlocked `.running`)
+/// when `.running` is not locked and the recorded PID is dead or no longer a `magpie-rust`
+/// gateway. Caller must already hold the exclusive `lease.lock`.
+fn cleanup_stale_managed_lease(lease: &LeasePaths) -> bool {
+    if !lease.pid.exists() && !lease.listen.exists() && !lease.version.exists() {
+        return false;
+    }
+    if is_running_lock_held(&lease.pid) {
+        return false;
+    }
+    if let Ok(raw) = fs::read_to_string(&lease.pid)
+        && let Ok(id) = raw.trim().parse::<u32>()
+        && (has_any_locked_live_endpoint_for_pid(lease, id)
+            || classify_pid(id) == PidStatus::AliveMaybeMagpie)
+    {
+        return false;
+    }
+    let mut removed_any = false;
+    for candidate in [&lease.pid, &lease.listen, &lease.version] {
+        if reject_symlink_or_non_file(candidate, "stale lease file").is_ok()
+            && fs::remove_file(candidate).is_ok()
+        {
+            removed_any = true;
+        }
+    }
+    if let Ok(Some(running_file)) = open_existing_running_lock(&lease.running)
+        && fs2::FileExt::try_lock_exclusive(&running_file).is_ok()
+    {
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&lease.running);
+            drop(running_file);
+        }
+        #[cfg(not(unix))]
+        {
+            drop(running_file);
+            let _ = fs::remove_file(&lease.running);
+        }
+    }
+    removed_any
+}
+
+/// Best-effort cleanup of stale `live-gateways/` entries and stale managed lease files
+/// for `doctor` (which does not hold `lease.lock` across the entire command).
+pub(crate) fn cleanup_stale_runtime_state() -> StaleCleanupReport {
+    let Ok(lease) = resolve_lease_paths() else {
+        return StaleCleanupReport::default();
+    };
+    let live_gateways_removed = cleanup_stale_live_gateways_for_lease(&lease);
+    let lease_files_removed = lease.pid.parent().is_some_and(|dir| {
+        dir.is_dir()
+            && open_lock(&lease.lock).ok().is_some_and(|lock| {
+                fs2::FileExt::try_lock_exclusive(&lock).is_ok()
+                    && cleanup_stale_managed_lease(&lease)
+            })
+    });
+    StaleCleanupReport {
+        live_gateways_removed,
+        lease_files_removed,
+    }
+}
+
 fn find_locked_live_endpoints_for_pid(
     lease: &LeasePaths,
     expected_pid: u32,
@@ -1350,6 +1788,8 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
         .and_then(|p| p.parse::<u32>().ok());
     if matches!(cmd, Command::Down) {
         let Some(id) = pid else {
+            let _ = cleanup_stale_live_gateways_for_lease(&lease);
+            let _ = cleanup_stale_managed_lease(&lease);
             println!("No managed gateway");
             return Ok(());
         };
@@ -1364,6 +1804,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                     let _ = fs::remove_file(version_path(&path));
                     for _ in 0..100 {
                         if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+                            let _ = cleanup_stale_live_gateways_for_lease(&lease);
                             evaluate_shutdown_result(&mut file, id)?;
                             println!("Released gateway PID {id}");
                             return Ok(());
@@ -1388,8 +1829,10 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
+                    let _ = cleanup_stale_live_gateways_for_lease(&lease);
                     return Err(format_unverified_down_error(id, "replaced", pre.flush).into());
                 }
+                let _ = cleanup_stale_live_gateways_for_lease(&lease);
                 evaluate_shutdown_result(&mut file, id)?;
                 println!("Released gateway PID {id}");
                 return Ok(());
@@ -1409,6 +1852,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
+                let _ = cleanup_stale_live_gateways_for_lease(&lease);
                 return Err(format_unverified_down_error(id, "missing", pre.flush).into());
             }
         }
@@ -1514,6 +1958,10 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
     };
     match cmd {
         Command::Status { json, .. } => {
+            let stale_cleanup = StaleCleanupReport {
+                live_gateways_removed: cleanup_stale_live_gateways_for_lease(&lease),
+                lease_files_removed: cleanup_stale_managed_lease(&lease),
+            };
             let status = status
                 .filter(|s| is_recognized_gateway_status(&lease, probe_addr, s))
                 .or_else(probe_live_endpoint_status);
@@ -1574,6 +2022,9 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             {
                 data["client_port_mismatches"] = mismatches.clone();
             }
+            if let Some(notice) = stale_cleanup.notice() {
+                data["stale_cleanup_notice"] = json!(notice);
+            }
             if json {
                 println!("{data}")
             } else {
@@ -1601,6 +2052,9 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                     );
                 } else {
                     println!("✗ Stopped  http://{}", addr);
+                }
+                if let Some(notice) = data["stale_cleanup_notice"].as_str() {
+                    println!("  · {notice}");
                 }
                 println!("\nUpstreams:");
                 match data["upstreams"].as_array() {
@@ -1943,6 +2397,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                         .into(),
                 );
             }
+            let _ = cleanup_stale_live_gateways_for_lease(&lease);
             let own_lock_held = is_running_lock_held(&path);
             if let Some(data) = status {
                 if is_own_managed_status(&lease, probe_addr, &data) {
@@ -2497,5 +2952,180 @@ mod tests {
         let unknown_msg = format_version_mismatch_warning(None, "0.12.7");
         assert!(unknown_msg.contains("unknown (older release)") && unknown_msg.contains("v0.12.7"));
         assert!(unknown_msg.contains("magpie-rust down && magpie-rust up"));
+    }
+
+    #[test]
+    fn parse_live_gateway_stem_validates_strict_pid_port_format() {
+        use super::parse_live_gateway_stem;
+
+        assert_eq!(parse_live_gateway_stem("12345-18424"), Some((12345, 18424)));
+        assert_eq!(parse_live_gateway_stem("1-80"), Some((1, 80)));
+        assert_eq!(parse_live_gateway_stem("0-18424"), None);
+        assert_eq!(parse_live_gateway_stem("12345-0"), None);
+        assert_eq!(parse_live_gateway_stem("00123-18424"), None);
+        assert_eq!(parse_live_gateway_stem("12345-08787"), None);
+        assert_eq!(parse_live_gateway_stem("notes"), None);
+        assert_eq!(parse_live_gateway_stem("foo-bar"), None);
+        assert_eq!(parse_live_gateway_stem("12345-70000"), None);
+        assert_eq!(parse_live_gateway_stem(".tmp12345"), None);
+    }
+
+    #[test]
+    fn cleanup_stale_live_gateways_removes_unlocked_stale_and_preserves_locked_and_unrelated() {
+        use super::{StaleCleanupReport, cleanup_stale_live_gateways_in};
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live_dir = dir.path().join("live-gateways");
+        fs::create_dir_all(&live_dir).unwrap();
+
+        // 1. Unlocked stale pair with dead PID -> removed.
+        let dead_json = live_dir.join("999999991-18424.json");
+        let dead_lock = live_dir.join("999999991-18424.lock");
+        fs::write(
+            &dead_json,
+            json!({"pid": 999999991, "address": "127.0.0.1:18424", "token": "mgp_stale"})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(&dead_lock, b"").unwrap();
+
+        // 2. Unlocked stale pair whose PID is reused by a non-gateway process (this test runner) -> removed.
+        let reused_pid = std::process::id();
+        let reused_json = live_dir.join(format!("{reused_pid}-18425.json"));
+        let reused_lock = live_dir.join(format!("{reused_pid}-18425.lock"));
+        fs::write(
+            &reused_json,
+            json!({"pid": reused_pid, "address": "127.0.0.1:18425", "token": "mgp_reused"})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(&reused_lock, b"").unwrap();
+
+        // 3. Orphan unlocked .lock with dead PID -> removed.
+        let orphan_lock = live_dir.join("999999992-18426.lock");
+        fs::write(&orphan_lock, b"").unwrap();
+
+        // 4. Orphan .json without .lock and dead PID -> removed.
+        let orphan_json = live_dir.join("999999993-18427.json");
+        fs::write(
+            &orphan_json,
+            json!({"pid": 999999993, "address": "127.0.0.1:18427", "token": "mgp_orphan"})
+                .to_string(),
+        )
+        .unwrap();
+
+        // 5. Actively locked entry -> MUST NOT be removed even with a non-existent PID
+        //    (proves lock-held check takes priority over PID check).
+        let live_json = live_dir.join("999999994-18428.json");
+        let live_lock_path = live_dir.join("999999994-18428.lock");
+        fs::write(
+            &live_json,
+            json!({"pid": 999999994, "address": "127.0.0.1:18428", "token": "mgp_live"})
+                .to_string(),
+        )
+        .unwrap();
+        let live_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&live_lock_path)
+            .unwrap();
+        live_lock.try_lock_exclusive().unwrap();
+
+        // 6. Unrelated files & subdirectory -> MUST NOT be touched.
+        let unrelated_txt = live_dir.join("notes.txt");
+        let unrelated_json = live_dir.join("custom.json");
+        let unrelated_lock = live_dir.join("other.lock");
+        let unrelated_dir = live_dir.join("subdir");
+        fs::write(&unrelated_txt, "keep").unwrap();
+        fs::write(&unrelated_json, "{}").unwrap();
+        fs::write(&unrelated_lock, "").unwrap();
+        fs::create_dir_all(&unrelated_dir).unwrap();
+
+        let cleaned = cleanup_stale_live_gateways_in(dir.path());
+        assert_eq!(cleaned, 4, "expected 4 stale entries removed");
+
+        assert!(!dead_json.exists() && !dead_lock.exists());
+        assert!(!reused_json.exists() && !reused_lock.exists());
+        assert!(!orphan_lock.exists());
+        assert!(!orphan_json.exists());
+
+        assert!(live_json.exists() && live_lock_path.exists());
+        assert!(unrelated_txt.exists());
+        assert!(unrelated_json.exists());
+        assert!(unrelated_lock.exists());
+        assert!(unrelated_dir.is_dir());
+
+        // Second pass cleans nothing while the live lock is still held.
+        assert_eq!(cleanup_stale_live_gateways_in(dir.path()), 0);
+        drop(live_lock);
+
+        // Once lock is released, the dead-PID entry is cleaned.
+        assert_eq!(cleanup_stale_live_gateways_in(dir.path()), 1);
+        assert!(!live_json.exists() && !live_lock_path.exists());
+
+        assert_eq!(
+            StaleCleanupReport {
+                live_gateways_removed: 1,
+                lease_files_removed: true
+            }
+            .notice()
+            .as_deref(),
+            Some("Cleaned 1 stale live-gateway entry and stale lease files.")
+        );
+        assert_eq!(StaleCleanupReport::default().notice(), None);
+    }
+
+    #[test]
+    fn cleanup_stale_managed_lease_preserves_active_and_removes_stale() {
+        use super::cleanup_stale_managed_lease;
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("magpie-rust.env");
+        let lease = derive_lease_paths_from_config(&cfg).unwrap();
+
+        // Active `.running` lock -> lease files must be preserved.
+        fs::write(&lease.pid, "999999991").unwrap();
+        fs::write(&lease.listen, "127.0.0.1:18424").unwrap();
+        fs::write(&lease.version, "0.14.2").unwrap();
+        let run_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lease.running)
+            .unwrap();
+        run_lock.try_lock_exclusive().unwrap();
+        assert!(!cleanup_stale_managed_lease(&lease));
+        assert!(lease.pid.exists() && lease.listen.exists() && lease.version.exists());
+
+        // Release `.running`, but keep a locked live-gateway entry for the same PID -> still preserved.
+        drop(run_lock);
+        let live_dir = dir.path().join("live-gateways");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::write(
+            live_dir.join("999999991-18424.json"),
+            json!({"pid": 999999991, "address": "127.0.0.1:18424", "token": "mgp_live"})
+                .to_string(),
+        )
+        .unwrap();
+        let gw_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(live_dir.join("999999991-18424.lock"))
+            .unwrap();
+        gw_lock.try_lock_exclusive().unwrap();
+        assert!(!cleanup_stale_managed_lease(&lease));
+        assert!(lease.pid.exists());
+
+        // Release live-gateway lock -> stale lease files are now cleaned.
+        drop(gw_lock);
+        assert!(cleanup_stale_managed_lease(&lease));
+        assert!(!lease.pid.exists());
+        assert!(!lease.listen.exists());
+        assert!(!lease.version.exists());
+        assert!(!lease.running.exists());
     }
 }
