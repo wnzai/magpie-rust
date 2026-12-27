@@ -1,6 +1,7 @@
 mod mcp;
 mod queue;
 mod source;
+mod unpack;
 mod worker;
 
 use crate::paths;
@@ -23,6 +24,16 @@ pub(super) struct Named {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Verify and unpack a local npm tarball for review without running code.
+    Unpack {
+        archive: PathBuf,
+        /// Expected sha512-... integrity from a trusted source.
+        #[arg(long)]
+        integrity: String,
+        /// New directory under an existing, trusted parent.
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Show the local entry point, version and digest without running code.
     Inspect { path: PathBuf },
     /// List local registrations and their current trust status.
@@ -191,6 +202,11 @@ impl Approval {
 
 pub(super) async fn run(command: Command) -> Result<Value> {
     match command {
+        Command::Unpack {
+            archive,
+            integrity,
+            dir,
+        } => unpack::run(&archive, &integrity, &dir),
         Command::Inspect { path } => Ok(json!(source::inspect(&path, None)?)),
         Command::List => {
             let mut rows = Vec::new();

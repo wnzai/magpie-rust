@@ -4,6 +4,20 @@ The optional host exposes a single local OpenCode plugin over MCP stdio. It need
 
 **Trust the whole package before using it.** Bun runs with your OS privileges. The host clears the inherited environment, sets a temporary home and working directory, and disables automatic package installation and dotenv loading. These measures do not sandbox code. A plugin can access your files, network and subprocesses. Its descendants can outlive it. Review the source, imports and dependencies, and give the resulting MCP server only to callers you trust.
 
+## Review a local npm tarball
+
+Use a local archive and the exact SHA-512 integrity value from a trusted release record. Choose a fresh directory inside an existing parent you control. For the calc release below, substitute your paths and the full integrity string.
+
+~~~sh
+magpie-rust plugin host unpack ./tools-calc-0.1.0.tgz --integrity 'sha512-9qTkmGQcckIfnQSXMxAJsL7L2hvBCJ+eBhMCrOqKnR88EPSS8QiiRgCJJAABX78jSnlAXFsbnjXre+vILz5B0w==' --dir /absolute/path/to/calc --json
+~~~
+
+Unpack verifies the compressed bytes before reading the archive. It strips the npm `package/` prefix and checks the staged source with the same rules as inspect. It publishes the complete directory in one move that refuses to replace an existing target. A failed unpack cleans up its staging directory. Keep the parent under your control throughout the operation. A forced process termination can leave a temporary directory there.
+
+The command accepts one gzip stream with regular files and directories, a package.json with a name and version, and a supported entry. It rejects links, special files, duplicate paths, traversal, PAX and GNU extension records. Limits are 64 MiB compressed, 80 MiB of tar data, 64 MiB of files, 8192 tree entries including implicit directories and the root, and 32 levels. Archive permissions and ownership are discarded.
+
+The report lists files, total bytes and manifest fields to review. Its `source` matches the inspect result. Integrity verifies the archive against your chosen value. Review every file and import, including bundled dependencies, before deciding whether to run the code. Unpack runs no scripts, installs no dependencies and writes no registration. After review, run inspect and compare the entry and SHA-256 to the report. To update an existing registration, use a fresh directory and repeat trust with the same name and the new reviewed SHA-256. The new approval starts disabled.
+
 ## Register and serve
 
 Choose a dedicated, self-contained directory or a single JS/TS file. Include all local dependencies in the directory. A single file supports built-ins and bundled code. The host refuses links, special files, bunfig.toml and packages over 64 MiB, 8192 entries or 32 levels. Use a directory containing just the plugin and reviewed dependencies, outside the configuration directory.
