@@ -27,6 +27,18 @@ magpie-rust --home ./demo mcp serve --client codex
 - stdio 后端以当前用户权限直接执行 argv。只传递基础运行环境和 Magpie-Rust 配置路径。使用可信的绝对路径，避免在 argv 中放置凭据。HTTP 仅接受 HTTPS 和回环 IP 的 HTTP，禁止代理、重定向、URL 凭据、查询和片段。可用 `--bearer-env VARIABLE` 指定仅向该端点发送的 Bearer 令牌来源。
 - `list` 和 `doctor` 仅检查本地登记。诊断只显示注册名称、状态、范围或错误类别，后端 stderr 丢弃。后端在第一次发现或调用时启动。默认超时 50 秒，可用 `--timeout` 设为 1 到 600 秒。
 
+### 注册本地插件
+
+以下示例假设已在同一配置目录中[审阅、信任并启用 calc](plugin-host.md)。`--plugin` 需要至少一个 `--client`，可重复指定。登记时只检查启用状态和源码摘要。探测会加载插件来发现工具。
+
+```sh
+magpie-rust --home ./demo mcp add math --plugin calc --client openwork
+magpie-rust --home ./demo mcp doctor --probe math --json
+magpie-rust --home ./demo mcp-client preview openwork --project ./my-project
+```
+
+快捷入口沿用 stdio 格式，自动解析当前程序的绝对路径并保留已验证的安装链接。`--plugin` 与 `--url` 和 `--` 后的命令互斥。同名登记会失败，原策略和锁定记录保留。禁用插件或修改源码后，插件宿主会拒绝调用。
+
 ### 主动探测与工具锁定
 
 ```sh
@@ -63,6 +75,18 @@ Use `magpie-rust` as the client command with arguments `["--home","/absolute/pat
 - The registry lives beside the main configuration at `DIR/.config/magpie-rust/mcp.json` with `--home DIR`. Register through the CLI. `mcp.lock` coordinates readers and writers. `mcp.approved` records the SHA-256 digest of the registered file. A copied JSON file alone or a manual edit fails validation. This prevents accidental import. Trust writers to the configuration directory.
 - Stdio launches argv directly with the user's privileges. Use trusted absolute paths and keep secrets out of argv. Children receive a small runtime environment and Magpie-Rust path settings. HTTP accepts HTTPS or loopback IP addresses over HTTP. Proxies, redirects, URL credentials, queries and fragments are disabled. `--bearer-env VARIABLE` supplies a token only to the configured endpoint.
 - `list` and `doctor` inspect local registration. Diagnostics omit payloads and credentials. Backend stderr is discarded. The first discovery or call starts the backend. The default deadline is 50 seconds. Set `--timeout` to 1–600 seconds.
+
+### Register a local plugin
+
+First [review, trust and enable calc](plugin-host.md) under the same configuration root. Supply at least one `--client` with `--plugin`. Repeat it for additional clients. Registration checks the enabled state and source digest without executing code. The probe loads the plugin for discovery.
+
+```sh
+magpie-rust --home ./demo mcp add math --plugin calc --client openwork
+magpie-rust --home ./demo mcp doctor --probe math --json
+magpie-rust --home ./demo mcp-client preview openwork --project ./my-project
+```
+
+The shortcut saves the existing stdio format with the current executable's absolute path, preserving a verified installation symlink. Choose one of `--plugin`, `--url` or a command after `--`. A duplicate name fails and preserves existing policies and pins. The host rejects calls after disabling the plugin or changing its source.
 
 ### Active checks and tool pins
 

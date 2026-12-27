@@ -232,6 +232,11 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
+/// Validate the approval without loading or executing the plugin.
+pub(crate) fn check_mcp_plugin(name: &str) -> Result<()> {
+    registration(name)?.approval.check(None)
+}
+
 fn registration(name: &str) -> Result<Registration> {
     if !valid_name(name) {
         return Err("invalid local plugin name");

@@ -4,7 +4,7 @@ mod plugin_host;
 use crate::{Gateway, PreparedCandidate, registry, share};
 use axum::body::Bytes;
 use clap::{Args, Subcommand};
-pub(crate) use plugin_host::gateway;
+pub(crate) use plugin_host::{check_mcp_plugin, gateway};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

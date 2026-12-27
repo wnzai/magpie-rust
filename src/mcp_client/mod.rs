@@ -498,7 +498,10 @@ fn probe_binary_mcp_serve(bin: &Path) -> io::Result<bool> {
 /// Resolves the target executable to a stable absolute path.
 /// Preserves verified symlink entrypoints (such as Homebrew `bin/magpie-rust -> ../Cellar/...`)
 /// so upgrading a package manager symlink does not break client MCP configs.
-fn resolve_binary(explicit: Option<&Path>, verify_for_connect: bool) -> Result<String, String> {
+pub(crate) fn resolve_binary(
+    explicit: Option<&Path>,
+    verify_for_connect: bool,
+) -> Result<String, String> {
     let abs = match explicit {
         Some(p) => {
             let stable = absolutize_preserving_leaf_symlink(p)?;

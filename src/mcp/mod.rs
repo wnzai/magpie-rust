@@ -23,11 +23,14 @@ pub(crate) struct McpArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Register a trusted executable after --, or a Streamable HTTP endpoint.
+    /// Register a trusted executable after --, a Streamable HTTP endpoint, or an enabled local plugin.
     Add {
         name: String,
-        #[arg(long, conflicts_with = "argv", required_unless_present = "argv")]
+        #[arg(long, conflicts_with = "argv", required_unless_present_any = ["argv", "plugin"])]
         url: Option<String>,
+        /// Use a trusted, enabled local plugin. Requires at least one --client.
+        #[arg(long, requires = "client", conflicts_with_all = ["url", "argv"])]
+        plugin: Option<String>,
         #[arg(last=true, num_args=1.., allow_hyphen_values=true)]
         argv: Vec<String>,
         /// Restrict the server to these clients (repeatable).

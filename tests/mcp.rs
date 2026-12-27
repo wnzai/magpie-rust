@@ -22,6 +22,135 @@ fn cli(home: &TempDir, args: &[&str]) -> Command {
     cmd
 }
 
+#[test]
+fn plugin_shortcut_checks_approval_and_keeps_existing_policy() {
+    let home = TempDir::new().unwrap();
+    let source = home.path().join("tool.mjs");
+    let marker = home.path().join("executed");
+    let code = format!(
+        "import {{writeFileSync}} from 'node:fs'; writeFileSync({}, 'ran')",
+        json!(marker)
+    );
+    std::fs::write(&source, &code).unwrap();
+    let host = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+            .env_clear()
+            .arg("--home")
+            .arg(home.path())
+            .args(["plugin", "host", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let add = [
+        "add", "math", "--plugin", "calc", "--client", "openwork", "--client", "codex",
+    ];
+    let rejected = |args: &[&str]| assert!(!cli(&home, args).output().unwrap().status.success());
+    rejected(&add);
+    let path = source.to_str().unwrap();
+    let info = host(&["inspect", path]);
+    host(&[
+        "trust",
+        "--name",
+        "calc",
+        path,
+        "--sha256",
+        info["sha256"].as_str().unwrap(),
+    ]);
+    rejected(&add);
+    host(&["enable", "--name", "calc"]);
+    std::fs::write(&source, "throw Error('drift')").unwrap();
+    rejected(&add);
+    std::fs::write(&source, &code).unwrap();
+    rejected(&["add", "math", "--plugin", "calc"]);
+    rejected(&["add", "math", "--plugin", "calc", "--client", "unknown"]);
+    rejected(&[
+        "add",
+        "math",
+        "--plugin",
+        "calc",
+        "--client",
+        "openwork",
+        "--url",
+        "http://127.0.0.1/mcp",
+    ]);
+    rejected(&[
+        "add", "math", "--plugin", "calc", "--client", "openwork", "--", "other",
+    ]);
+    let dir = home.path().join(".config/magpie-rust");
+    let registry = dir.join("mcp.json");
+    assert!(!registry.exists());
+    let before = std::fs::read(dir.join("plugin-host.json")).unwrap();
+    #[cfg(not(unix))]
+    let mut register = cli(&home, &add);
+    #[cfg(unix)]
+    let (mut register, entry) = {
+        let link = home.path().join("magpie-rust");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_magpie-rust"), &link).unwrap();
+        let mut register = Command::new(&link);
+        register
+            .env_clear()
+            .arg("--home")
+            .arg(home.path())
+            .arg("mcp")
+            .args(add);
+        (
+            register,
+            home.path().canonicalize().unwrap().join("magpie-rust"),
+        )
+    };
+    let out = register.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hints = String::from_utf8(out.stdout).unwrap();
+    assert!(hints.contains("mcp doctor --probe math --json"));
+    for client in ["openwork", "codex"] {
+        assert!(hints.contains(&format!("mcp-client preview {client} --project .")));
+    }
+    let config: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    let server = &config["servers"]["math"];
+    assert_eq!(server["clients"], json!(["openwork", "codex"]));
+    assert_eq!(server["target"]["transport"], "stdio");
+    let argv = server["target"]["argv"].as_array().unwrap();
+    assert!(std::path::Path::new(argv[0].as_str().unwrap()).is_absolute());
+    #[cfg(unix)]
+    assert_eq!(argv[0], json!(entry));
+    assert_eq!(
+        argv[1..],
+        json!(["plugin", "host", "mcp", "--name", "calc"])
+            .as_array()
+            .unwrap()[..]
+    );
+    assert!(
+        cli(
+            &home,
+            &[
+                "policy",
+                "math",
+                "--client",
+                "openwork",
+                "--allow",
+                "calc_eval",
+                "--limit",
+                "1"
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let original = std::fs::read(&registry).unwrap();
+    rejected(&add);
+    assert_eq!(original, std::fs::read(&registry).unwrap());
+    assert_eq!(before, std::fs::read(dir.join("plugin-host.json")).unwrap());
+    assert!(!marker.exists());
+}
+
 #[cfg(unix)]
 fn run_fixture(script: &str) {
     let home = TempDir::new().unwrap();
@@ -225,7 +354,7 @@ async fn routed_local_plugin_uses_the_same_binary_and_home() {
     let Some(bun) = std::env::var_os("MAGPIE_TEST_BUN") else {
         return;
     };
-    for mode in ["explicit", "default", "xdg", "config"] {
+    for mode in ["explicit", "default", "xdg", "config", "legacy"] {
         check_routed_plugin(mode, &bun).await;
     }
 }
@@ -238,7 +367,7 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
         #[cfg(windows)]
         cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         match mode {
-            "explicit" => cmd.arg("--home").arg(home.path()),
+            "explicit" | "legacy" => cmd.arg("--home").arg(home.path()),
             "default" => &mut cmd,
             "xdg" => cmd.env("XDG_CONFIG_HOME", home.path().join("test xdg")),
             "config" => cmd.env(
@@ -285,16 +414,17 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
         inspected["sha256"].as_str().unwrap(),
     ]);
     plugin(&["enable", "--name", "sample"]);
-    assert!(
+    let mut add = if mode == "legacy" {
         isolated(&[
             "mcp", "add", "local", "--client", "codex", "--", binary, "plugin", "host", "mcp",
-            "--name", "sample"
+            "--name", "sample",
         ])
-        .output()
-        .unwrap()
-        .status
-        .success()
-    );
+    } else {
+        isolated(&[
+            "mcp", "add", "local", "--plugin", "sample", "--client", "codex",
+        ])
+    };
+    assert!(add.status().unwrap().success());
     let mut cmd = tokio::process::Command::from(isolated(&["mcp", "serve", "--client", "codex"]));
     let mut child = cmd
         .env("PATH", std::path::Path::new(bun).parent().unwrap())
