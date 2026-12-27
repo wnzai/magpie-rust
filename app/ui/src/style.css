@@ -231,28 +231,31 @@ summary { cursor: pointer; margin-block: .75rem; font-weight: 560; }
 .empty { text-align: center; color: var(--muted); }
 
 /* extensions */
-.ext-head-actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
-.ext-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem .75rem; margin-bottom: .75rem; }
+.ext-head-actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; max-width: 100%; }
+.ext-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem .75rem; margin-bottom: .75rem; min-width: 0; }
 .ext-filter { max-width: 15rem; padding: .34rem .65rem; font-size: .8rem; margin-left: auto; }
-.ext-list { display: grid; }
-.ext-row { display: grid; gap: .42rem; padding: .72rem .1rem; border-bottom: 1px solid var(--line); }
+.ext-list { display: grid; min-width: 0; }
+.ext-row { display: grid; gap: .42rem; padding: .72rem .1rem; border-bottom: 1px solid var(--line); min-width: 0; }
 .ext-row:last-child { border-bottom: 0; }
-.ext-row-top { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .45rem; overflow-wrap: anywhere; }
-.ext-row-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: .38rem; }
+.ext-row-top { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .45rem; overflow-wrap: anywhere; min-width: 0; }
+.ext-row-top .tag, .ext-meta .tag, .ext-probe .tag { white-space: normal; overflow-wrap: anywhere; max-width: 100%; text-align: left; }
+.ext-row-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: .38rem; max-width: 100%; }
 .ext-row-actions button { padding: .22rem .66rem; font-size: .74rem; }
-.ext-meta { display: flex; align-items: center; flex-wrap: wrap; gap: .28rem .45rem; padding-left: 1.05rem; font-size: .76rem; color: var(--muted); }
-.ext-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .65rem; margin-left: 1.05rem; padding: .55rem .75rem; border-radius: 10px; border: 1px solid var(--warn-line); background: var(--warn-bg); color: var(--text); font-size: .8rem; }
-.ext-confirm-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: .4rem; }
+.ext-meta { display: flex; align-items: center; flex-wrap: wrap; gap: .28rem .45rem; padding-left: 1.05rem; font-size: .76rem; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.ext-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .65rem; margin-left: 1.05rem; padding: .55rem .75rem; border-radius: 10px; border: 1px solid var(--warn-line); background: var(--warn-bg); color: var(--text); font-size: .8rem; min-width: 0; max-width: 100%; }
+.ext-confirm > span { min-width: 0; overflow-wrap: anywhere; }
+.ext-confirm-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: .4rem; max-width: 100%; }
 .ext-confirm-actions button { padding: .22rem .68rem; font-size: .74rem; }
-.ext-probe { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; margin-left: 1.05rem; padding: .48rem .7rem; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); font-size: .76rem; }
+.ext-probe { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; margin-left: 1.05rem; padding: .48rem .7rem; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); font-size: .76rem; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .ext-row .ext-banner { margin-left: 1.05rem; }
-.ext-banner { padding: .62rem .8rem; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); font-size: .82rem; color: var(--muted); }
+.ext-banner { padding: .62rem .8rem; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); font-size: .82rem; color: var(--muted); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.ext-banner + .ext-banner, .ext-banner + .ext-toolbar, .ext-banner + .ext-list { margin-top: .55rem; }
 .ext-banner.warn { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn-text); }
 .ext-banner.err { border-color: var(--err-line); background: var(--err-bg); color: var(--err); }
-.ext-guide { display: grid; gap: .7rem; margin-top: .5rem; }
-.ext-guide-step { display: grid; gap: .35rem; }
-.ext-guide-step pre { margin: 0; padding: .65rem .85rem; background: var(--code); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; font-size: .78rem; }
-.ext-guide-head { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem .65rem; font-size: .82rem; font-weight: 560; }
+.ext-guide { display: grid; gap: .7rem; margin-top: .5rem; min-width: 0; }
+.ext-guide-step { display: grid; gap: .35rem; min-width: 0; }
+.ext-guide-step pre { margin: 0; padding: .65rem .85rem; background: var(--code); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; font-size: .78rem; max-width: 100%; }
+.ext-guide-head { display: flex; align-items: center; flex-wrap: wrap; gap: .4rem .65rem; font-size: .82rem; font-weight: 560; min-width: 0; overflow-wrap: anywhere; }
 .ext-guide-head button { margin-left: auto; padding: .2rem .62rem; font-size: .74rem; }
 @media (max-width: 640px) {
   .bar { padding: .6rem .85rem; gap: .5rem .75rem; }

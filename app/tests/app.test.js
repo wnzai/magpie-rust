@@ -1042,9 +1042,9 @@ describe("extensions panel", () => {
     root.querySelector('[data-tab="extensions"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
 
-    root.querySelector('[data-ext-probe="search-http"]').click();
+    root.querySelector('[data-ext-probe-server="search-http"]').click();
     await vi.waitFor(() => expect(root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]')).not.toBeNull());
-    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe", name: "search-http" } });
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_server", name: "search-http" } });
     const searchProbe = root.querySelector('[data-server="search-http"] [data-testid="ext-probe-result"]').textContent;
     expect(searchProbe).toContain("Connection OK");
     expect(searchProbe).toContain("Starts approved servers to read tool lists only · no tool calls, no auto-approval");
@@ -1052,11 +1052,93 @@ describe("extensions panel", () => {
     expect(searchProbe).toContain("3 tools");
     expect(searchProbe).toContain("Tool pin drift detected");
 
-    root.querySelector('[data-ext-probe="docs-local"]').click();
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
     await vi.waitFor(() => expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).not.toBeNull());
     const authProbe = root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]').textContent;
     expect(authProbe).toContain("Auth required");
     expect(authProbe).toContain("Reason: auth");
+    app.stop();
+  });
+
+  it("distinguishes single-row server named 'all' from probe-all action without starting unrelated servers", async () => {
+    const mock = structuredClone(runningMock);
+    mock.extensions.mcp.servers = [
+      { name: "all", transport: "stdio", enabled: true, all_clients: false, clients: ["codex"], visible_clients: ["codex"] },
+      { name: "other", transport: "stdio", enabled: true, all_clients: false, clients: ["claude"], visible_clients: ["claude"] },
+    ];
+    mock.extensions.probes = {};
+    const bridge = createBridge(mock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(mock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(2));
+
+    // Clicking single-row `all` dispatches `mcp_probe_server` with name `"all"` and never probes `other`.
+    root.querySelector('[data-server="all"] [data-ext-probe-server="all"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="all"] [data-testid="ext-probe-result"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_server", name: "all" } });
+    expect(invoke).not.toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_all" } });
+    expect(root.querySelector('[data-server="other"] [data-testid="ext-probe-result"]')).toBeNull();
+
+    // Clicking full-probe button dispatches distinct `mcp_probe_all` action and probes both.
+    root.querySelector("[data-ext-probe-all]").click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="other"] [data-testid="ext-probe-result"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "mcp_probe_all" } });
+    app.stop();
+  });
+
+  it("keeps MCP list, filter draft, and probe results visible when a localized plugin toggle fails", async () => {
+    const bridge = createBridge(runningMock);
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
+
+    const filter = root.querySelector("[data-ext-filter]");
+    filter.value = "docs";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).not.toBeNull());
+
+    // Open Enable confirmation on `notes`, then mutate plugin status to `changed` before confirming.
+    root.querySelector('[data-plugin="notes"] [data-ext-toggle-kind="plugin"]').click();
+    expect(root.querySelector('[data-testid="ext-confirm"]')).not.toBeNull();
+    bridge.state.extensions.plugin_host.plugins.find((p) => p.name === "notes").status = "changed";
+    root.querySelector('[data-ext-confirm="yes"]').click();
+
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-plugin-error"]')).not.toBeNull());
+    // MCP filter, backend row, and probe result remain visible while plugin error renders locally.
+    expect(root.querySelector("[data-ext-filter]").value).toBe("docs");
+    expect(root.querySelector('[data-server="docs-local"]')).not.toBeNull();
+    expect(root.querySelector('[data-server="docs-local"] [data-testid="ext-probe-result"]')).not.toBeNull();
+    expect(root.querySelector('[data-plugin="notes"] [data-testid="plugin-trust-changed"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="ext-confirm"]')).toBeNull();
+    app.stop();
+  });
+
+  it("preserves Settings draft and Dashboard provider editor draft across tab switches", async () => {
+    const { app, root } = await mount(runningMock, ["en"]);
+
+    // 1. Settings form draft survives Settings -> Extensions -> Settings.
+    root.querySelector('[data-tab="settings"]').click();
+    const upstreamInput = root.querySelector('[data-form="settings"] [name="upstream"]');
+    upstreamInput.value = "http://127.0.0.1:41414/draft";
+    upstreamInput.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-tab="extensions"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="extensions"]')).not.toBeNull());
+    root.querySelector('[data-tab="settings"]').click();
+    expect(root.querySelector('[data-form="settings"] [name="upstream"]').value).toBe("http://127.0.0.1:41414/draft");
+
+    // 2. Dashboard provider editor draft survives Dashboard -> Extensions -> Dashboard.
+    root.querySelector('[data-tab="dashboard"]').click();
+    root.querySelector('[data-edit-provider="openai"]').click();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).not.toBeNull());
+    const prio = root.querySelector('.provider-editor [name="priority"]');
+    prio.value = "17";
+    prio.dispatchEvent(new Event("input", { bubbles: true }));
+    root.querySelector('[data-tab="extensions"]').click();
+    expect(root.querySelector('[data-testid="extensions"]')).not.toBeNull();
+    root.querySelector('[data-tab="dashboard"]').click();
+    expect(root.querySelector('.provider-editor [name="priority"]').value).toBe("17");
     app.stop();
   });
 
@@ -1072,7 +1154,7 @@ describe("extensions panel", () => {
     root.querySelector('[data-tab="extensions"]').click();
     await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-mcp-unsupported"]')).not.toBeNull());
     expect(root.querySelector('[data-testid="ext-plugin-unsupported"]')).not.toBeNull();
-    expect(root.querySelector('[data-ext-probe="all"]')).toBeNull();
+    expect(root.querySelector("[data-ext-probe-all]")).toBeNull();
     expect(root.querySelector('[data-testid="ext-mcp-client-prereq"]')).not.toBeNull();
     // Codex manual fallback uses TOML, never generic JSON.
     expect(root.querySelector('[data-code="ext-manual"]').textContent).toContain("[mcp_servers.magpie-rust]");
@@ -1160,18 +1242,23 @@ describe("extensions panel", () => {
       "/Users/private-owner/secret-plugin",
       "--token=SUPER_SECRET_ARG",
       "PRIVATE_TOOL_DESCRIPTION",
+      "/tmp/FAKE_PRIVATE_PATH",
+      "../../etc/passwd",
     ];
     const poisoned = structuredClone(runningMock);
     poisoned.extensions.mcp.servers[0].argv = ["/bin/tool", secrets[2]];
     poisoned.extensions.mcp.servers[0].bearer_env = secrets[0];
     poisoned.extensions.plugin_host.plugins[0].path = secrets[1];
+    poisoned.extensions.plugin_host.plugins[0].package = secrets[4];
+    poisoned.extensions.plugin_host.plugins[0].entry = secrets[5];
+    poisoned.extensions.plugin_host.plugins[0].version = "../1.0.0";
     poisoned.extensions.plugin_host.plugins[0].name = `calc"><img src=x onerror=1>`;
     poisoned.extensions.probes["docs-local"].description = secrets[3];
 
     const { app, root } = await mount(poisoned, ["en"]);
     root.querySelector('[data-tab="extensions"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
-    root.querySelector('[data-ext-probe="docs-local"]').click();
+    root.querySelector('[data-ext-probe-server="docs-local"]').click();
     await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-probe-result"]')).not.toBeNull());
 
     expect(root.querySelector("img[src='x']")).toBeNull();

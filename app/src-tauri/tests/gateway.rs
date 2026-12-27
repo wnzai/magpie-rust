@@ -343,6 +343,30 @@ fn desktop_update_prefs_and_url_guard() {
     assert!(gateway::open_release_url("file:///etc/passwd").is_err());
 }
 
+fn cli_has_probe(binary: &std::path::Path) -> bool {
+    std::process::Command::new(binary)
+        .args(["mcp", "doctor", "--help"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("--probe"))
+}
+
+fn cli_has_mcp_client(binary: &std::path::Path) -> bool {
+    std::process::Command::new(binary)
+        .args(["mcp-client", "--help"])
+        .output()
+        .is_ok_and(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            o.status.success() && s.contains("preview") && s.contains("connect")
+        })
+}
+
+fn cli_has_plugin_host(binary: &std::path::Path) -> bool {
+    std::process::Command::new(binary)
+        .args(["plugin", "host", "--help"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 #[test]
 fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
     let Some(binary) = binary() else { return };
@@ -388,6 +412,10 @@ fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
         "FAKE_MCP_BEARER_SECRET",
     ]);
 
+    let expect_probe = cli_has_probe(&binary);
+    let expect_mcp_client = cli_has_mcp_client(&binary);
+    let expect_plugin_host = cli_has_plugin_host(&binary);
+
     let snap = extensions::handle(&binary, &config, &json!({"action": "snapshot"})).unwrap();
     let snap_text = snap.to_string();
     assert!(!snap_text.contains("sk-argv-must-never-leak"));
@@ -397,9 +425,9 @@ fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
 
     assert_eq!(snap["mcp"]["supported"], true);
     assert_eq!(snap["mcp"]["offline_ok"], true);
-    assert_eq!(snap["mcp"]["probe_supported"], false);
-    assert_eq!(snap["mcp"]["mcp_client_supported"], false);
-    assert_eq!(snap["plugin_host"]["supported"], false);
+    assert_eq!(snap["mcp"]["probe_supported"], expect_probe);
+    assert_eq!(snap["mcp"]["mcp_client_supported"], expect_mcp_client);
+    assert_eq!(snap["plugin_host"]["supported"], expect_plugin_host);
     assert_eq!(snap["mcp"]["servers"].as_array().unwrap().len(), 2);
     assert_eq!(snap["mcp"]["servers"][0]["name"], "local");
     assert_eq!(snap["mcp"]["servers"][0]["transport"], "stdio");
@@ -439,14 +467,16 @@ fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
     let after_on = extensions::handle(&binary, &config, &json!({"action": "snapshot"})).unwrap();
     assert_eq!(after_on["mcp"]["servers"][0]["enabled"], true);
 
-    // Older/main CLI without `--probe` degrades cleanly.
-    let probe = extensions::handle(
-        &binary,
-        &config,
-        &json!({"action": "mcp_probe", "name": "local"}),
-    )
-    .unwrap();
-    assert_eq!(probe, json!({"supported": false, "results": []}));
+    // On older/main CLIs without `--probe`, single-server probe degrades cleanly.
+    if !expect_probe {
+        let probe = extensions::handle(
+            &binary,
+            &config,
+            &json!({"action": "mcp_probe_server", "name": "local"}),
+        )
+        .unwrap();
+        assert_eq!(probe, json!({"supported": false, "results": []}));
+    }
 
     // Tampered mcp.json triggers sanitized integrity error without leaking raw paths.
     let mcp_json = config.with_file_name("mcp.json");
@@ -459,6 +489,164 @@ fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
 
 #[cfg(unix)]
 #[test]
+fn extensions_real_combined_cli_single_all_probe_and_plugin_host_in_isolated_home() {
+    let Some(binary) = binary() else { return };
+    if !cli_has_probe(&binary) || !cli_has_plugin_host(&binary) {
+        eprintln!(
+            "skipping combined CLI test: {} does not include --probe and plugin host",
+            binary.display()
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let config = home.join(".config/magpie-rust/magpie-rust.env");
+
+    // Create two harmless Python3 stdio MCP servers (`all` and `other`) that mark launches.
+    let server_py = home.join("echo_mcp.py");
+    std::fs::write(
+        &server_py,
+        r#"import json, pathlib, sys
+marker = pathlib.Path(sys.argv[1])
+marker.write_text("started\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "notifications/initialized":
+        continue
+    if m == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "ping", "description": "SECRET_DESC", "inputSchema": {"type": "object"}}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let all_marker = home.join("all.started");
+    let other_marker = home.join("other.started");
+
+    let run_cli = |args: &[&str]| -> std::process::Output {
+        let out = std::process::Command::new(&binary)
+            .env_remove("MAGPIE_RUST_HOME")
+            .env("MAGPIE_RUST_CONFIG", &config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cli {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    run_cli(&[
+        "mcp",
+        "add",
+        "all",
+        "--client",
+        "codex",
+        "--",
+        "python3",
+        server_py.to_str().unwrap(),
+        all_marker.to_str().unwrap(),
+    ]);
+    run_cli(&[
+        "mcp",
+        "add",
+        "other",
+        "--client",
+        "claude",
+        "--",
+        "python3",
+        server_py.to_str().unwrap(),
+        other_marker.to_str().unwrap(),
+    ]);
+
+    // Probing single server literally named `all` MUST NOT start unrelated server `other`.
+    let one = extensions::handle(
+        &binary,
+        &config,
+        &json!({"action": "mcp_probe_server", "name": "all"}),
+    )
+    .unwrap();
+    assert_eq!(one["supported"], true);
+    let one_rows = one["results"].as_array().unwrap();
+    assert_eq!(one_rows.len(), 1);
+    assert_eq!(one_rows[0]["name"], "all");
+    assert_eq!(one_rows[0]["state"], "ok");
+    assert_eq!(one_rows[0]["tools"], 1);
+    assert!(all_marker.exists(), "server `all` should have been probed");
+    assert!(
+        !other_marker.exists(),
+        "single-row `all` probe must never start unrelated server `other`"
+    );
+    assert!(!one.to_string().contains("SECRET_DESC"));
+
+    // Explicit `mcp_probe_all` probes both enabled servers.
+    let all = extensions::handle(&binary, &config, &json!({"action": "mcp_probe_all"})).unwrap();
+    assert_eq!(all["supported"], true);
+    assert_eq!(all["results"].as_array().unwrap().len(), 2);
+    assert!(other_marker.exists());
+
+    // Local plugin with a path-shaped package.json name must never leak into UI metadata.
+    let plugin_dir = home.join("sample-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("package.json"),
+        r#"{"name":"/tmp/FAKE_PRIVATE_PATH","version":"1.0.0","main":"index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin_dir.join("index.mjs"), "export default {};\n").unwrap();
+
+    let inspect_out = run_cli(&["plugin", "host", "inspect", plugin_dir.to_str().unwrap(), "--json"]);
+    let inspect_doc: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    let sha = inspect_doc["sha256"].as_str().unwrap();
+    run_cli(&[
+        "plugin",
+        "host",
+        "trust",
+        "--name",
+        "pathpkg",
+        plugin_dir.to_str().unwrap(),
+        "--sha256",
+        sha,
+    ]);
+
+    let snap = extensions::handle(&binary, &config, &json!({"action": "snapshot"})).unwrap();
+    assert_eq!(snap["plugin_host"]["supported"], true);
+    let plugin = &snap["plugin_host"]["plugins"][0];
+    assert_eq!(plugin["name"], "pathpkg");
+    assert_eq!(plugin["status"], "disabled");
+    assert!(plugin["package"].is_null(), "path-shaped package name must be stripped: {plugin}");
+    assert_eq!(plugin["version"], "1.0.0");
+    assert_eq!(plugin["entry"], "index.mjs");
+    assert!(!snap.to_string().contains("FAKE_PRIVATE_PATH"));
+
+    // Modify plugin after approval; snapshot reports changed and enable returns extPluginChanged.
+    std::fs::write(plugin_dir.join("index.mjs"), "export default { changed: true };\n").unwrap();
+    let after_change = extensions::handle(&binary, &config, &json!({"action": "snapshot"})).unwrap();
+    assert_eq!(after_change["plugin_host"]["plugins"][0]["status"], "changed");
+    assert_eq!(
+        extensions::handle(
+            &binary,
+            &config,
+            &json!({"action": "plugin_enable", "name": "pathpkg"})
+        )
+        .unwrap_err(),
+        "extPluginChanged"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn extensions_handles_future_plugin_host_probe_and_old_cli_gracefully() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -466,14 +654,14 @@ fn extensions_handles_future_plugin_host_probe_and_old_cli_gracefully() {
     let cfg = dir.path().join(".config/magpie-rust/magpie-rust.env");
     let log_file = dir.path().join("invocations.log");
 
-    // 1) Future CLI fixture matching #91 (plugin host) and #96 (mcp doctor --probe --json).
+    // 1) Combined CLI fixture matching #91 (plugin host), #94 (mcp-client), and #96 (mcp doctor --probe --json).
     let future_bin = dir.path().join("magpie-rust-future");
     let future_script = format!(
         r#"#!/bin/sh
 echo "$@" >> "{log}"
 case "$1 $2 $3" in
   "mcp list ")
-    printf 'local\tstdio\tenabled\tcodex,claude\nremote\thttp\tdisabled\tall\n'
+    printf 'all\tstdio\tenabled\tcodex\nother\thttp\tenabled\tclaude\n'
     exit 0
     ;;
   "mcp doctor --help")
@@ -488,12 +676,16 @@ case "$1 $2 $3" in
     echo "MCP configuration OK, 2 registered servers"
     exit 0
     ;;
-  "mcp doctor --probe=local")
-    echo '[{{"name":"local","state":"ok","why":null,"protocol":"2025-06-18","list_ms":34,"tools":2,"clients":{{"codex":2,"claude":1}},"drift":true,"description":"SECRET_DESC","argv":["/secret/bin"]}}]'
+  "mcp doctor --probe=all")
+    echo '[{{"name":"all","state":"ok","why":null,"protocol":"2025-06-18","list_ms":34,"tools":2,"clients":{{"codex":2}},"drift":true,"description":"SECRET_DESC","argv":["/secret/bin"]}}]'
+    exit 0
+    ;;
+  "mcp doctor --probe")
+    echo '[{{"name":"all","state":"ok","why":null,"protocol":"2025-06-18","list_ms":34,"tools":2,"clients":{{"codex":2}}}},{{"name":"other","state":"ok","why":null,"protocol":"2025-06-18","list_ms":12,"tools":1,"clients":{{"claude":1}}}}]'
     exit 0
     ;;
   "plugin host list")
-    echo '{{"plugins":[{{"name":"calc","status":"enabled","approval":{{"path":"/Users/private/calc","entry":"src/index.ts","package":"calc-pkg","version":"1.0.0","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}},{{"name":"drift","status":"changed","approval":{{"path":"/Users/private/drift","entry":"mod.js","package":null,"version":null,"sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"}}}}]}}'
+    echo '{{"plugins":[{{"name":"calc","status":"enabled","approval":{{"path":"/Users/private/calc","entry":"src/index.ts","package":"@acme/calc","version":"1.0.0","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}},{{"name":"drift","status":"changed","approval":{{"path":"/Users/private/drift","entry":"mod.js","package":"/tmp/FAKE_PRIVATE_PATH","version":"../bad","sha256":"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"}}}}]}}'
     exit 0
     ;;
   "plugin host disable")
@@ -524,11 +716,15 @@ esac
     assert_eq!(snap["mcp"]["mcp_client_supported"], true);
     assert_eq!(snap["plugin_host"]["supported"], true);
     assert_eq!(snap["plugin_host"]["plugins"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["plugin_host"]["plugins"][0]["package"], "@acme/calc");
     assert_eq!(snap["plugin_host"]["plugins"][0]["digest_prefix"], "0123456789ab");
     assert_eq!(snap["plugin_host"]["plugins"][0]["entry"], "index.ts");
     assert_eq!(snap["plugin_host"]["plugins"][1]["status"], "changed");
+    assert!(snap["plugin_host"]["plugins"][1]["package"].is_null());
+    assert!(snap["plugin_host"]["plugins"][1]["version"].is_null());
     assert_eq!(snap["plugin_routes"]["routes"][0]["model"], "plugin/demo/chat");
     assert!(!snap.to_string().contains("/Users/private"));
+    assert!(!snap.to_string().contains("FAKE_PRIVATE_PATH"));
 
     // Verify snapshot never probed or ran trust/mcp serve.
     let log_after_snap = std::fs::read_to_string(&log_file).unwrap();
@@ -536,20 +732,27 @@ esac
     assert!(!log_after_snap.contains("trust"));
     assert!(!log_after_snap.contains("plugin host mcp"));
 
-    // Explicit discovery-only probe runs with exact --probe=local --json and redacts payloads.
+    // Explicit single-server probe for name `"all"` passes `--probe=all` and returns ONLY `all`.
     let probe = extensions::handle(
         &future_bin,
         &cfg,
-        &json!({"action": "mcp_probe", "name": "local"}),
+        &json!({"action": "mcp_probe_server", "name": "all"}),
     )
     .unwrap();
     assert_eq!(probe["supported"], true);
+    assert_eq!(probe["results"].as_array().unwrap().len(), 1);
+    assert_eq!(probe["results"][0]["name"], "all");
     assert_eq!(probe["results"][0]["state"], "ok");
     assert_eq!(probe["results"][0]["protocol"], "2025-06-18");
     assert_eq!(probe["results"][0]["tools"], 2);
     assert_eq!(probe["results"][0]["drift"], true);
     assert!(!probe.to_string().contains("SECRET_DESC"));
     assert!(!probe.to_string().contains("/secret/bin"));
+
+    // Explicit `mcp_probe_all` passes `--probe --json` and returns both servers.
+    let probe_all =
+        extensions::handle(&future_bin, &cfg, &json!({"action": "mcp_probe_all"})).unwrap();
+    assert_eq!(probe_all["results"].as_array().unwrap().len(), 2);
 
     // Plugin disable succeeds; changed plugin enable maps to sanitized error.
     let off = extensions::handle(
@@ -567,7 +770,53 @@ esac
     .unwrap_err();
     assert_eq!(err, "extPluginChanged");
 
-    // 2) Old CLI fixture returning clap exit 2 for all extension subcommands.
+    // 2) Main-era CLI fixture (has `mcp`, lacks `--probe`, `mcp-client`, and `plugin host`).
+    let main_bin = dir.path().join("magpie-rust-main");
+    std::fs::write(
+        &main_bin,
+        r#"#!/bin/sh
+case "$1 $2 $3" in
+  "mcp list ")
+    printf 'local\tstdio\tenabled\tcodex\n'
+    exit 0
+    ;;
+  "mcp doctor --help")
+    echo "Validate local configuration without starting servers"
+    exit 0
+    ;;
+  "mcp doctor ")
+    echo "MCP configuration OK, 1 registered servers"
+    exit 0
+    ;;
+  "plugin routes --json")
+    echo '{"routes":[]}'
+    exit 0
+    ;;
+  *)
+    echo "error: unexpected argument" >&2
+    exit 2
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&main_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let main_snap = extensions::handle(&main_bin, &cfg, &json!({"action": "snapshot"})).unwrap();
+    assert_eq!(main_snap["mcp"]["supported"], true);
+    assert_eq!(main_snap["mcp"]["probe_supported"], false);
+    assert_eq!(main_snap["mcp"]["mcp_client_supported"], false);
+    assert_eq!(main_snap["plugin_host"]["supported"], false);
+    assert_eq!(
+        extensions::handle(
+            &main_bin,
+            &cfg,
+            &json!({"action": "mcp_probe_server", "name": "local"})
+        )
+        .unwrap(),
+        json!({"supported": false, "results": []})
+    );
+
+    // 3) Old CLI fixture returning clap exit 2 for all extension subcommands.
     let old_bin = dir.path().join("magpie-rust-old");
     std::fs::write(
         &old_bin,
@@ -582,7 +831,7 @@ esac
     assert_eq!(old_snap["plugin_host"]["supported"], false);
     assert_eq!(old_snap["plugin_routes"]["supported"], false);
     assert_eq!(
-        extensions::handle(&old_bin, &cfg, &json!({"action": "mcp_probe"})).unwrap(),
+        extensions::handle(&old_bin, &cfg, &json!({"action": "mcp_probe_all"})).unwrap(),
         json!({"supported": false, "results": []})
     );
     assert_eq!(

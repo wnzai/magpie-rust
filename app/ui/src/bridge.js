@@ -136,17 +136,23 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
             : (ext.clients ?? clients).filter((c) => (server.clients ?? []).includes(c));
         return { ok: true, name: server.name, enabled };
       }
-      if (action === "mcp_probe") {
+      if (action === "mcp_probe" || action === "mcp_probe_all" || action === "mcp_probe_server") {
         if (!ext.mcp?.supported || !ext.mcp?.probe_supported) {
           return { supported: false, results: [] };
         }
         const servers = ext.mcp.servers ?? [];
-        const target = request.name || null;
-        if (target) {
+        let target = null;
+        if (action === "mcp_probe_server") {
+          if (typeof request.name !== "string" || !request.name) throw "extInvalidName";
+          target = request.name;
+        } else if (action === "mcp_probe" && typeof request.name === "string" && request.name) {
+          target = request.name;
+        }
+        if (target !== null) {
           const found = servers.find((s) => s.name === target && s.enabled);
           if (!found) throw "extMcpUnknown";
         }
-        const enabledServers = servers.filter((s) => s.enabled && (!target || s.name === target));
+        const enabledServers = servers.filter((s) => s.enabled && (target === null || s.name === target));
         const probeMap = ext.probes ?? {};
         const results = enabledServers.map((s) => {
           if (probeMap[s.name]) return structuredClone(probeMap[s.name]);

@@ -113,7 +113,7 @@ await shot({
   height: 900,
   framed: true,
   afterLoad: async (page) => {
-    await page.click('[data-ext-probe="all"]');
+    await page.click("[data-ext-probe-all]");
     await page.waitForSelector('[data-testid="ext-probe-result"]');
     await page.click('[data-server="auth-http"] [data-ext-toggle-kind="mcp"]');
     await page.waitForSelector('[data-testid="ext-confirm"]');

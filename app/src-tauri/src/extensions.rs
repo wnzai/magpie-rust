@@ -134,20 +134,39 @@ fn is_known_client(client: &str) -> bool {
     CLIENTS.contains(&client)
 }
 
-fn sanitize_short_label(value: Option<&str>, max_len: usize) -> Option<String> {
+fn sanitize_package_name(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
-    if raw.is_empty() || raw.len() > max_len {
+    if raw.is_empty() || raw.len() > 64 {
         return None;
     }
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    // Reject anything resembling a credential or URL with query/userinfo.
-    if raw.starts_with("sk-")
+    if raw.contains("..")
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.starts_with('/')
+        || raw.starts_with('.')
+        || raw.starts_with("sk-")
         || raw.starts_with("mgp_")
-        || raw.contains("://")
-        || raw.contains('@') && !raw.starts_with('@')
     {
+        return None;
+    }
+    let valid_segment = |seg: &str, max_len: usize| -> bool {
+        !seg.is_empty()
+            && seg.len() <= max_len
+            && seg.as_bytes()[0].is_ascii_alphanumeric()
+            && !seg.starts_with("sk-")
+            && !seg.starts_with("mgp_")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if let Some(rest) = raw.strip_prefix('@') {
+        let (scope, pkg) = rest.split_once('/')?;
+        if pkg.contains('/') || !valid_segment(scope, 32) || !valid_segment(pkg, 64) {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    if raw.contains('/') || raw.contains('@') || !valid_segment(raw, 64) {
         return None;
     }
     Some(raw.to_owned())
@@ -156,6 +175,13 @@ fn sanitize_short_label(value: Option<&str>, max_len: usize) -> Option<String> {
 fn sanitize_version(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
     if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    if !raw.as_bytes()[0].is_ascii_alphanumeric()
+        || raw.contains("..")
+        || raw.starts_with("sk-")
+        || raw.starts_with("mgp_")
+    {
         return None;
     }
     if !raw
@@ -169,14 +195,20 @@ fn sanitize_version(value: Option<&str>) -> Option<String> {
 
 fn sanitize_entry_basename(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
-    if raw.is_empty() {
+    if raw.is_empty() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let name = Path::new(raw).file_name()?.to_str()?;
+    let name = raw.rsplit(['/', '\\']).next()?;
     if name.is_empty()
         || name.len() > 64
         || matches!(name, "." | "..")
-        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || name.contains("..")
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || name.starts_with("sk-")
+        || name.starts_with("mgp_")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     {
         return None;
     }
@@ -357,9 +389,8 @@ pub fn parse_plugin_host_list(bytes: &[u8]) -> Result<Vec<PluginHostRow>, String
         rows.push(PluginHostRow {
             name: name.to_owned(),
             status: status.to_owned(),
-            package: sanitize_short_label(
+            package: sanitize_package_name(
                 approval.and_then(|a| a.get("package")).and_then(Value::as_str),
-                64,
             ),
             version: sanitize_version(
                 approval.and_then(|a| a.get("version")).and_then(Value::as_str),
@@ -683,6 +714,19 @@ pub fn handle(binary: &Path, config: &Path, request: &Value) -> Result<Value, St
                 .ok_or_else(|| "extInvalidName".to_owned())?;
             set_mcp_enabled(binary, config, name, false)
         }
+        "mcp_probe_all" => {
+            serde_json::to_value(mcp_probe(binary, config, None)?)
+                .map_err(|_| "extParseError".into())
+        }
+        "mcp_probe_server" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "extInvalidName".to_owned())?;
+            serde_json::to_value(mcp_probe(binary, config, Some(name))?)
+                .map_err(|_| "extParseError".into())
+        }
         "mcp_probe" => {
             let name = match request.get("name") {
                 None | Some(Value::Null) => None,
@@ -776,16 +820,44 @@ mod tests {
                     "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 },
                 "secret": "sk-never-render"
+            }, {
+                "name": "pathpkg",
+                "status": "enabled",
+                "approval": {
+                    "path": "/Users/secret-user/private/pathpkg",
+                    "entry": "../../etc/passwd?bad",
+                    "package": "/tmp/FAKE_PRIVATE_PATH",
+                    "version": "../1.0.0",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
+            }, {
+                "name": "scoped",
+                "status": "enabled",
+                "approval": {
+                    "path": "/Users/secret-user/private/scoped",
+                    "entry": "dist/server.mjs",
+                    "package": "@acme/safe-tool",
+                    "version": "2.0.1-rc.1",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
             }]
         });
         let rows = parse_plugin_host_list(&raw.to_string().into_bytes()).unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 3);
         let serialized = serde_json::to_string(&rows).unwrap();
         assert!(!serialized.contains("secret-user"));
         assert!(!serialized.contains("sk-never-render"));
+        assert!(!serialized.contains("FAKE_PRIVATE_PATH"));
+        assert!(!serialized.contains("passwd"));
         assert_eq!(rows[0].entry.as_deref(), Some("index.ts"));
         assert_eq!(rows[0].digest_prefix.as_deref(), Some("0123456789ab"));
         assert_eq!(rows[0].status, "changed");
+        assert_eq!(rows[1].package, None);
+        assert_eq!(rows[1].version, None);
+        assert_eq!(rows[1].entry, None);
+        assert_eq!(rows[2].package.as_deref(), Some("@acme/safe-tool"));
+        assert_eq!(rows[2].version.as_deref(), Some("2.0.1-rc.1"));
+        assert_eq!(rows[2].entry.as_deref(), Some("server.mjs"));
     }
 
     #[test]
@@ -831,6 +903,14 @@ mod tests {
         );
         assert_eq!(
             handle(missing, cfg, &json!({"action": "mcp_probe", "name": "bad__id"})).unwrap_err(),
+            "extInvalidName"
+        );
+        assert_eq!(
+            handle(missing, cfg, &json!({"action": "mcp_probe_server"})).unwrap_err(),
+            "extInvalidName"
+        );
+        assert_eq!(
+            handle(missing, cfg, &json!({"action": "mcp_probe_server", "name": ""})).unwrap_err(),
             "extInvalidName"
         );
     }
