@@ -1,4 +1,4 @@
-# Calc → MCP → Claude Code
+# Calc → MCP → Claude Code / OpenWork
 
 [English](#english) · [中文](#中文)
 
@@ -106,9 +106,19 @@ In v0.14.1, `detail` distinguishes missing registrations, disabled plugins, chan
 printf '%s\n' "$DEMO/project"
 ```
 
-用 Claude Code 打开打印的项目目录，核对并批准项目 MCP。若选 OpenWork，打开同一工作区并点击 **Reload engine**。让客户端用计算工具求 `0.1+0.2`，逐次确认，结果应为 `3/10` 和 `0.3`。客户端可能额外显示服务名前缀。
+**先确认客户端已批准。** 用 Claude Code 打开上一步打印的项目目录，或在 OpenWork 中打开同一工作区并点 **Reload engine**。即使 `mcp-client status` 显示 `configured`（旧版为 `connected`），也只说明配置已写好。如果 Claude Code 显示 `Pending approval`，请先检查并批准项目中的 MCP 服务。每次调用前再核对工具和参数。
 
-Open the printed project in Claude Code and review the project MCP entry. In OpenWork, reload the engine. Ask for a calculation and review the tool approval. The routed tool `math__calc_eval` takes `{"expression":"0.1+0.2"}` and returns `3/10` and `0.3`. The client may add its own prefix.
+**Check approval in the client.** Open the printed project directory in Claude Code, or open that workspace in OpenWork and select **Reload engine**. Both `configured` and the older `connected` label refer to the file on disk. If Claude Code shows `Pending approval`, review the project server first. Review the tool and arguments before allowing a call.
+
+| 试着问 / Try asking | 工具 / Tool | 核对结果 / Expected result |
+| --- | --- | --- |
+| 每件 19.90 元，买 3 件减 8 元，实付多少？ / Three items at 19.90 with an 8.00 discount | `math__calc_eval` · `19.9*3-8` | 51.70 |
+| 1.5 GiB 是多少 MiB？ / Convert 1.5 GiB to MiB | `math__calc_convert` | 1536 MiB |
+| 2028 年 1 月 31 日加一个月是哪天？ / Add one calendar month to January 31, 2028 | `math__calc_date` · `1mo` | 2028-02-29 |
+
+让客户端**调用 Calc**，展开工具记录核对。客户端可能加上服务名前缀。`{"expression":"0.1+0.2"}` 得到的 `3/10` 和 `0.3` 是同一个结果的精确分数与小数表示。只看到聊天中的答案，无法确认工具执行过。
+
+Ask the client to **use Calc** and inspect the tool result. The client may prefix the tool name. For `{"expression":"0.1+0.2"}`, the exact fraction `3/10` and decimal `0.3` express the same number. A chat answer alone cannot confirm a tool call.
 
 ### 6 · 撤销 / Disconnect
 
