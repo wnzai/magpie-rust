@@ -5,6 +5,19 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.4] - 2026-12-27
+
+### Fixed
+
+- **Interactive `magpie-rust setup` EOF / `Ctrl-D` cancellation**:
+  - Detected EOF (`read_line() == 0`) in `src/wizard.rs::prompt_line` so pressing `Ctrl-D` or running `magpie-rust setup` with closed stdin (`</dev/null`) aborts cleanly with a non-zero exit and `--yes` hint instead of silently accepting defaults, overwriting client configs, and spawning a background gateway.
+  - Deferred `registry::save(&reg)` until after all interactive prompts and `--listen` validation complete so midway cancellation leaves disk state untouched.
+  - Added regression tests covering immediate and midway EOF cancellation in `tests/v090.rs`.
+
+### Changed
+
+- Updated the CLI, Desktop, installer, website, eight READMEs, and Android Companion to `0.13.4`. Android uses `versionCode` 46.
+
 ## [0.13.3] - 2026-12-27
 
 ### Fixed

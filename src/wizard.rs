@@ -235,7 +235,14 @@ fn prompt_line(
     .map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    if n == 0 {
+        let _ = writeln!(out);
+        return Err(
+            "setup cancelled (stdin closed / EOF). No changes were saved; pass `--yes` with flags for non-interactive setup."
+                .to_owned(),
+        );
+    }
     let trimmed = line.trim();
     if trimmed.is_empty() {
         Ok(default.unwrap_or_default().to_owned())
@@ -584,10 +591,7 @@ pub fn run_with_io(
         }
     };
 
-    // Save registry before wiring agents / starting gateway
-    registry::save(&reg)?;
-
-    // 3. Detect & choose agents to wire
+    // 3. Detect & choose agents to wire (before persisting anything so EOF/cancel leaves disk untouched)
     let detected = detect_installed_agents(home.as_deref());
     let selected_agents: Vec<String> = if !args.agent.is_empty() {
         let mut list = Vec::new();
@@ -676,6 +680,20 @@ pub fn run_with_io(
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err("--listen must be a fixed loopback address such as 127.0.0.1:8787.".into());
         }
+        addr
+    } else {
+        env::var("MAGPIE_RUST_LISTEN")
+            .unwrap_or_else(|_| "127.0.0.1:8787".into())
+            .parse()
+            .map_err(|_| {
+                "invalid MAGPIE_RUST_LISTEN. Set MAGPIE_RUST_LISTEN=127.0.0.1:8787 or pass --listen 127.0.0.1:8787.".to_owned()
+            })?
+    };
+
+    // Persist registry only after all interactive prompts and validations succeed.
+    registry::save(&reg)?;
+
+    if let Some(addr) = args.listen {
         // Persist MAGPIE_RUST_LISTEN into magpie-rust.env so `up` and `status` share it.
         if let Some(cfg_path) = setup::config_path() {
             let mut lines = if let Ok(existing) = std::fs::read_to_string(&cfg_path) {
@@ -694,15 +712,7 @@ pub fn run_with_io(
         }
         // SAFETY: setup runs single-threaded before creating any runtime.
         unsafe { env::set_var("MAGPIE_RUST_LISTEN", addr.to_string()) };
-        addr
-    } else {
-        env::var("MAGPIE_RUST_LISTEN")
-            .unwrap_or_else(|_| "127.0.0.1:8787".into())
-            .parse()
-            .map_err(|_| {
-                "invalid MAGPIE_RUST_LISTEN. Set MAGPIE_RUST_LISTEN=127.0.0.1:8787 or pass --listen 127.0.0.1:8787.".to_owned()
-            })?
-    };
+    }
 
     for agent in &selected_agents {
         registry::bind_agent(agent, &route_target, args.no_wire, home.clone())?;
