@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::usage::{Chunk, Tokens};
 
-const MAX_EVENT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSES_ITEMS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

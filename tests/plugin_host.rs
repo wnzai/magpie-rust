@@ -37,6 +37,212 @@ fn cli(home: &Path, args: &[&str], ok: bool) -> Value {
     }
 }
 
+fn middleware(home: &Path, bun: &Path, ok: bool) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+        .env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TMPDIR", home)
+        .env("TEMP", home)
+        .env("TMP", home)
+        .env("PATH", bun.parent().unwrap())
+        .env("MAGPIE_PLUGIN_TEST_KEY", "sensitive")
+        .current_dir(home)
+        .arg("--home")
+        .arg(home)
+        .args([
+            "plugin",
+            "host",
+            "check-middleware",
+            "--name",
+            "local",
+            "--cases",
+            "cases.json",
+            "--timeout",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        ok,
+        "unexpected middleware result: {out:?}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("sensitive"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("sensitive"));
+    if out.stdout.is_empty() {
+        assert!(!ok);
+        serde_json::from_slice(&out.stderr).unwrap()
+    } else {
+        assert!(out.stderr.is_empty());
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn middleware_requires_approval_and_bounded_cases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = home.join("local.mjs");
+    let cases = home.join("cases.json");
+    fs::write(&source, "export function onRequest() {}").unwrap();
+    fs::write(&cases, r#"[{"name":"test","request":{}}]"#).unwrap();
+    let check = [
+        "check-middleware",
+        "--name",
+        "local",
+        "--cases",
+        cases.to_str().unwrap(),
+    ];
+    assert!(
+        cli(home, &check, false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown")
+    );
+    trust(home, &source);
+    assert!(
+        cli(home, &check, false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("disabled")
+    );
+    cli(home, &["enable", "--name", "local"], true);
+    assert!(
+        cli(home, &check, false)["error"]
+            .as_str()
+            .unwrap()
+            .contains("Bun unavailable")
+    );
+    for data in ["{}", "[]", "[", "null"] {
+        fs::write(&cases, data).unwrap();
+        assert!(
+            cli(home, &check, false)["error"]
+                .as_str()
+                .unwrap()
+                .contains("cases.json")
+        );
+    }
+    fs::File::create(&cases)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    cli(home, &check, false);
+    fs::remove_file(&cases).unwrap();
+    cli(home, &check, false);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&source, &cases).unwrap();
+        cli(home, &check, false);
+    }
+}
+
+#[test]
+fn middleware_hooks_assertions_and_failures() {
+    let Some(bun) = std::env::var_os("MAGPIE_TEST_BUN") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = home.join("local.mjs");
+    let cases = home.join("cases.json");
+    let marker = home.join("ran");
+    let program = r#"
+        import { writeFileSync } from "node:fs"
+        if (process.env.MAGPIE_PLUGIN_TEST_KEY || process.cwd() === ORIGINAL) throw Error()
+        writeFileSync(MARKER, import.meta.path)
+        console.log("sensitive")
+        export default {
+          events: ["delta"],
+          async onRequest(body, ctx) {
+            if (body.wait) while (true) {}
+            if (body.throw) throw Error("sensitive")
+            if (body.reject) {
+              ctx.reject(403, "blocked by policy")
+              ctx.reject(500, "ignored")
+            }
+            ctx.state.prefix = ctx.options.prefix
+            body.changed = true
+            if (body.return) return body
+          },
+          onProvider(body, ctx) {
+            if (ctx.provider.skip) return null
+            return {...body, model: ctx.provider.model, protocol: ctx.protocol}
+          },
+          onEvent(body, ctx) {
+            if (body.drop) return null
+            if (body.hold) { ctx.state.part = body.hold; return }
+            return {text: (ctx.state.prefix ?? "") + (ctx.state.part ?? "") + body.text}
+          },
+          onResponse(body, ctx) { return {...body, status: ctx.status} }
+        }
+    "#
+    .replace("ORIGINAL", &json!(home).to_string())
+    .replace("MARKER", &json!(marker).to_string());
+    fs::write(&source, &program).unwrap();
+    let run = |ok| middleware(home, Path::new(&bun), ok);
+    fs::write(&cases, r#"[{"name":"test","request":{}}]"#).unwrap();
+    run(false);
+    let digest = trust(home, &source);
+    run(false);
+    cli(home, &["enable", "--name", "local"], true);
+    fs::write(&source, format!("{program}\n")).unwrap();
+    assert!(run(false)["error"].as_str().unwrap().contains("changed"));
+    fs::write(&source, &program).unwrap();
+    for invalid in [
+        r#"[{"name":"empty"}]"#,
+        r#"[{"name":"missing data","events":[{}]}]"#,
+        r#"[{"name":"no input","expect_request":{}}]"#,
+        r#"[{"name":"typo","request":{},"expect_requst":{}}]"#,
+        r#"[{"name":"bad","request":{},"reject":{}}]"#,
+    ] {
+        fs::write(&cases, invalid).unwrap();
+        assert!(run(false)["error"].as_str().unwrap().contains("cases.json"));
+    }
+    assert!(!marker.exists());
+    fs::write(&cases, r#"[{"name":"timeout","request":{"wait":true}}]"#).unwrap();
+    assert_eq!(run(false)["error"], "Bun plugin timed out");
+    let copied = fs::read_to_string(&marker).unwrap();
+    assert_ne!(Path::new(&copied), source);
+    assert!(!Path::new(&copied).exists());
+    let mut data = json!([
+        {"name":"full","request":{"return":true},"options":{"prefix":"!"},"provider":{"model":"m"},
+         "expect_request":{"return":true,"changed":true,"model":"m","protocol":"anthropic"},
+         "events":[{"event":"delta","data":{"hold":"a"}},{"event":"delta","data":{"drop":true}},
+                   {"event":"other","data":{}},{"event":"delta","data":{"text":"b"}},{"data":"[DONE]"}],
+         "expect_events":[{"hold":"a"},{},{"text":"!ab"},"[DONE]"],
+         "response":{},"expect_response":{"status":200}},
+        {"name":"fresh state","events":[{"event":"delta","data":{"text":"c"}}],"expect_events":[{"text":"c"}]},
+        {"name":"reject","request":{"reject":true},"provider":{},"reject":{"status":403,"message":"policy"}},
+        {"name":"unchanged","request":{},"provider":{"skip":true},"events":[{"data":{}}]}
+    ]);
+    fs::write(&cases, data.to_string()).unwrap();
+    let result = run(true);
+    assert_eq!(result["sha256"], digest);
+    assert_eq!(result["passed"], 4);
+    assert_eq!(result["failed"], 0);
+    data[0]["expect_request"] = json!({});
+    data[0]["expect_events"] = json!([]);
+    data[0]["expect_response"] = json!({});
+    data[1]["request"] = json!({"throw":true});
+    data[2]["reject"]["message"] = json!("absent");
+    fs::write(&cases, data.to_string()).unwrap();
+    let result = run(false);
+    assert_eq!(result["failed"], 3);
+    assert_eq!(
+        result["cases"],
+        json!([
+            {"name":"full","failures":["request","events","response"]},
+            {"name":"fresh state","failures":["hook_error"]},
+            {"name":"reject","failures":["reject"]},
+            {"name":"unchanged","failures":[]}
+        ])
+    );
+    cli(home, &["disable", "--name", "local"], true);
+    assert!(run(false)["error"].as_str().unwrap().contains("disabled"));
+}
+
 fn archive(home: &Path, entries: &[(&str, u8)]) -> String {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for (name, kind) in entries {

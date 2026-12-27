@@ -1,4 +1,7 @@
+mod events;
+pub(crate) mod gateway;
 mod mcp;
+mod middleware;
 mod provider;
 mod queue;
 mod session;
@@ -71,6 +74,16 @@ pub(super) enum Command {
     Disable(Named),
     /// Forget the registration and trust decision. Keep the source files.
     Uninstall(Named),
+    /// Run community cases.json against an enabled, reviewed middleware entry.
+    CheckMiddleware {
+        #[command(flatten)]
+        plugin: Named,
+        #[arg(long)]
+        cases: PathBuf,
+        /// Timeout for the whole suite, in seconds.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=600))]
+        timeout: u64,
+    },
     /// Serve a trusted provider plugin on a loopback Chat endpoint.
     Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
@@ -262,6 +275,11 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             }
             Ok(json!({"plugins":rows}))
         }
+        Command::CheckMiddleware {
+            plugin,
+            cases,
+            timeout,
+        } => middleware::check(&plugin.name, &cases, timeout).await,
         Command::Mcp {
             plugin,
             timeout,

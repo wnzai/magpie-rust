@@ -257,7 +257,15 @@ async fn start_gateway(
     tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
     String,
 ) {
-    let mut child = command(root)
+    let mut cmd = command(root);
+    if extra.contains(&"--middleware") {
+        let bun = std::env::var_os("MAGPIE_TEST_BUN").unwrap();
+        cmd.env("PATH", Path::new(&bun).parent().unwrap())
+            .env("TMPDIR", root)
+            .env("TEMP", root)
+            .env("TMP", root);
+    }
+    let mut child = cmd
         .args(["serve", "--listen", "127.0.0.1:0"])
         .args(extra)
         .kill_on_drop(true)
@@ -265,14 +273,495 @@ async fn start_gateway(
         .spawn()
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(5), stderr.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = stderr.next_line().await.unwrap().unwrap();
+            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                && value["event"] == "listening"
+            {
+                break value;
+            }
+        }
+    })
+    .await
+    .unwrap();
     let base = format!("http://{}", ready["address"].as_str().unwrap());
     (child, stderr, base)
+}
+
+#[tokio::test]
+async fn middleware_is_scoped_and_checked_before_and_after_http() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let file = root.join("hook.mjs");
+    let source = r#"
+        export function onRequest(body, ctx) {
+            if (process.env.MAGPIE_PLUGIN_TEST_KEY || Object.keys(body).join() !== "messages"
+                || ctx.model || ctx.provider || ctx.path || ctx.agent) throw Error()
+            const text = body.messages[0].content
+            if (text === "reject") ctx.reject(400, "private")
+            if (text === "throw") throw Error("private")
+            if (text === "wait") while (true) {}
+            if (text === "route") return {...body, model:"other"}
+            if (text === "expand") body.messages[0].content = "x".repeat(4096)
+            if (text === "inject") body.messages[0].content = "blocked"
+            if (text === "ok") body.messages[0].content = ctx.options.prompt
+            return body
+        }
+        export function onResponse(body, ctx) {
+            if (Object.keys(body).join() !== "choices" || body.choices[0].message.role
+                || ctx.status !== 200 || ctx.model || ctx.provider) throw Error()
+            const message = body.choices[0].message
+            if (message.content === "fail") throw Error("private")
+            message.content = "edited"
+            return body
+        }
+    "#;
+    fs::write(&file, source).unwrap();
+    let path = file.to_str().unwrap();
+    let digest = plugin(root, &["host", "inspect", path], true).await["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    plugin(
+        root,
+        &[
+            "host", "trust", "--name", "local", path, "--sha256", &digest,
+        ],
+        true,
+    )
+    .await;
+    plugin(root, &["host", "enable", "--name", "local"], true).await;
+    let rules = root.join("guard.json");
+    fs::write(&rules, r#"{"words":["blocked"]}"#).unwrap();
+    assert!(
+        command(root)
+            .args(["guard", "on", rules.to_str().unwrap()])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let count = count.clone();
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(req.headers()["authorization"], "Bearer private");
+            let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            let text = value["messages"][0]["content"].as_str().unwrap();
+            ( [("etag","stale")], Json(json!({"model":value["model"],"choices":[
+                {"message":{"role":"assistant","content":text}}],"usage":{"prompt_tokens":13,"completion_tokens":7},
+                "original":value})))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let flags = [
+        "--upstream",
+        &origin,
+        "--middleware",
+        "local",
+        "--middleware-model",
+        "m",
+        "--middleware-sha256",
+        &digest,
+        "--middleware-hook",
+        "both",
+        "--middleware-options",
+        r#"{"prompt":"short"}"#,
+        "--max-request-bytes",
+        "1024",
+        "--max-task-input-bytes",
+        "512",
+        "--max-attempts",
+        "3",
+        "--retries",
+        "2",
+    ];
+    let mut wrong = command(root);
+    wrong
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            &origin,
+            "--middleware",
+            "local",
+            "--middleware-model",
+            "m",
+            "--middleware-sha256",
+            "wrong",
+            "--middleware-hook",
+            "request",
+        ])
+        .kill_on_drop(true);
+    let wrong = tokio::time::timeout(Duration::from_secs(5), wrong.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("digest differs"));
+    let (mut child, mut stderr, base) = start_gateway(root, &flags).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = |body: Value| {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", "Bearer private")
+            .header("x-magpie-task-id", "demo")
+            .json(&body)
+            .send()
+    };
+    let body = |text: &str| json!({"model":"m","messages":[{"role":"user","content":text}],"api_key":"private"});
+    let reply = send(body("ok")).await.unwrap();
+    assert_eq!(reply.status(), 200);
+    assert!(!reply.headers().contains_key("etag"));
+    let value = reply.json::<Value>().await.unwrap();
+    assert_eq!(value["choices"][0]["message"]["content"], "edited");
+    assert_eq!(value["original"]["messages"][0]["content"], "short");
+    assert_eq!(value["original"]["api_key"], "private");
+    assert_eq!(value["usage"]["prompt_tokens"], 13);
+    for text in ["edited", "longer answer"] {
+        let response = send(body(text)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+            "edited"
+        );
+    }
+    let status = client
+        .get(format!("{base}/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["usage_ledger"]["totals"]["input_tokens"], 39);
+    assert_eq!(status["usage_ledger"]["totals"]["output_tokens"], 21);
+    assert_eq!(status["tasks"][0]["total_tokens"], 60);
+    let mut stream = body("ok");
+    stream["stream"] = json!(true);
+    assert_eq!(send(stream).await.unwrap().status(), 400);
+    for (text, code) in [
+        ("reject", "middleware_rejected"),
+        ("throw", "middleware_failed"),
+        ("route", "middleware_failed"),
+        ("wait", "middleware_timeout"),
+        ("blocked", "block_patterns"),
+        ("inject", "block_patterns"),
+        ("expand", "request_bytes_exceeded"),
+    ] {
+        let reply = send(body(text)).await.unwrap();
+        assert_eq!(reply.headers()["x-should-retry"], "false");
+        let error = reply.json::<Value>().await.unwrap();
+        assert_eq!(error["error"]["code"], code, "{text}");
+        assert!(!error.to_string().contains("private"));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let error = send(body("fail")).await.unwrap();
+    assert_eq!(error.status(), 502);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    let mut reports = 0;
+    while reports < 4 {
+        let line = tokio::time::timeout(Duration::from_secs(5), stderr.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Ok(value) = serde_json::from_str::<Value>(&line)
+            && value["event"] == "response_usage"
+        {
+            assert_eq!(value["model_tokens"]["input"], 13);
+            assert_eq!(value["complete"], true);
+            reports += 1;
+        }
+    }
+    let large = body(&"a".repeat(450));
+    assert_eq!(
+        send(large).await.unwrap().json::<Value>().await.unwrap()["error"]["code"],
+        "task_input_bytes_exceeded"
+    );
+    fs::write(&file, "throw Error('unapproved')").unwrap();
+    assert_eq!(send(body("ok")).await.unwrap().status(), 502);
+    fs::write(&file, source).unwrap();
+    plugin(root, &["host", "disable", "--name", "local"], true).await;
+    assert_eq!(send(body("ok")).await.unwrap().status(), 502);
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    let mut other = body("ok");
+    other["model"] = json!("other");
+    assert_eq!(
+        send(other).await.unwrap().json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "ok"
+    );
+    // Receiving the body does not wait for the asynchronous ledger writer.
+    // Assert usage before the hard stop and again from the restarted process.
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    let current = client
+        .get(format!("{base}/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let usage = &current["usage_ledger"];
+    assert_eq!(usage["flush"]["persisted"], true);
+    assert_eq!(usage["flush"]["pending_events"], 0);
+    assert_eq!(usage["totals"]["input_tokens"], 65);
+    assert_eq!(usage["totals"]["output_tokens"], 35);
+    child.kill().await.unwrap();
+    plugin(root, &["host", "enable", "--name", "local"], true).await;
+    assert!(
+        command(root)
+            .args(["guard", "off"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut response_flags = flags;
+    response_flags[9] = "response";
+    let (mut child, _stderr, url) = start_gateway(root, &response_flags).await;
+    let status = client
+        .get(format!("{url}/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["usage_ledger"]["totals"]["input_tokens"], 65);
+    assert_eq!(status["usage_ledger"]["totals"]["output_tokens"], 35);
+    for raw in [
+        r#"{"model":"m","model":"other","messages":[{"role":"user","content":"hello"}]}"#,
+        r#"{"model":"other","model":"m","messages":[{"role":"user","content":"hello"}]}"#,
+        r#"{"model":"m","messages":[{"role":"tool","content":"hello"}]}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}"#,
+    ] {
+        let response = client
+            .post(format!("{url}/v1/chat/completions"))
+            .header("authorization", "Bearer private")
+            .header("content-type", "application/json")
+            .body(raw)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 5);
+    child.kill().await.unwrap();
+    let (_child, _stderr, url) = start_gateway(root, &["--upstream", &origin]).await;
+    let reply = client
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", "Bearer private")
+        .json(&body("ok"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "ok"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn middleware_events_are_incremental_and_bound_to_one_approval() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let file = root.join("events.mjs");
+    fs::write(&file, r#"
+        console.log("ignored")
+        export function onEvent(event, ctx) {
+            if (!ctx.stream || ctx.model || ctx.path || ctx.provider || process.env.MAGPIE_PLUGIN_TEST_KEY ||
+                JSON.stringify(event).includes("private")) throw Error()
+            const choice = event.choices[0]
+            if (choice.delta.content === "fail") throw Error()
+            if (choice.delta.content === "hang") while (true) {}
+            if (choice.delta.content === "change") choice.finish_reason = "stop"
+            ctx.state.count = (ctx.state.count ?? 0) + 1
+            if (choice.delta.content) choice.delta.content = ctx.state.count + choice.delta.content
+            return event
+        }
+    "#).unwrap();
+    let path = file.to_str().unwrap();
+    let digest = plugin(root, &["host", "inspect", path], true).await["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    plugin(
+        root,
+        &[
+            "host", "trust", "--name", "events", path, "--sha256", &digest,
+        ],
+        true,
+    )
+    .await;
+    plugin(root, &["host", "enable", "--name", "events"], true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let app = Router::new().fallback(move || {
+        let tx = tx.clone();
+        async move {
+            let (sender, mut frames) = tokio::sync::mpsc::channel::<String>(2);
+            tx.send(sender).await.unwrap();
+            let stream = async_stream::stream! {
+                while let Some(s) = frames.recv().await {
+                    yield Ok::<_, std::io::Error>(s);
+                }
+            };
+            (
+                [("content-type", "text/event-stream")],
+                axum::body::Body::from_stream(stream),
+            )
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let flags = [
+        "--upstream",
+        &origin,
+        "--middleware",
+        "events",
+        "--middleware-model",
+        "m",
+        "--middleware-sha256",
+        &digest,
+        "--middleware-hook",
+        "event",
+        "--duplicate-window-ms",
+        "0",
+    ];
+    let (mut child, mut stderr, url) = start_gateway(root, &flags).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = || {
+        client
+            .post(format!("{url}/v1/chat/completions"))
+            .json(&json!({
+                "model":"m","stream":true,"messages":[{"role":"user","content":"private"}]
+            }))
+            .send()
+    };
+    let frame = |content: &str| {
+        format!(
+            "id: private\r\ndata: {}\r\n\r\n",
+            json!({
+                "model":"private","choices":[{"index":0,"delta":{"content":content,"tool_calls":[{"function":{"arguments":"private"}}]}}]
+            })
+        )
+    };
+    let mut a = request().await.unwrap();
+    assert_eq!(a.status(), 200);
+    let qa = rx.recv().await.unwrap();
+    let mut b = request().await.unwrap();
+    assert_eq!(b.status(), 200);
+    let qb = rx.recv().await.unwrap();
+    for (sender, response) in [(&qa, &mut a), (&qb, &mut b)] {
+        let raw = frame("你");
+        sender.send(raw[..raw.len() - 1].to_owned()).await.unwrap();
+        sender.send("\n".to_owned()).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), response.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = std::str::from_utf8(&first).unwrap();
+        assert!(text.contains("1你") && text.contains("private") && text.ends_with("\r\n\r\n"));
+    }
+    drop(b);
+    tokio::time::timeout(Duration::from_secs(2), qb.closed())
+        .await
+        .unwrap();
+    qa.send(frame("next")).await.unwrap();
+    qa.send(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+    )
+    .await
+    .unwrap();
+    qa.send("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n".into()).await.unwrap();
+    drop(qa);
+    let tail = a.text().await.unwrap();
+    assert!(tail.contains("2next") && tail.contains("stop") && tail.ends_with("data: [DONE]\n\n"));
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(2), stderr.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Ok(value) = serde_json::from_str::<Value>(&line)
+            && value["event"] == "response_usage"
+            && value["complete"] == true
+        {
+            assert_eq!(value["model_tokens"]["input"], 12);
+            assert_eq!(value["model_tokens"]["output"], 3);
+            break;
+        }
+    }
+    for content in ["change", "fail", "hang", "rollback"] {
+        let reply = request().await.unwrap();
+        assert_eq!(reply.status(), 200, "{content}");
+        let sender = rx.recv().await.unwrap();
+        if content == "rollback" {
+            let next = root.join("next.mjs");
+            fs::write(&next, "export function onEvent() {}").unwrap();
+            let update = ["host", "update", "--name", "events", next.to_str().unwrap()];
+            let preview = plugin(root, &update, true).await;
+            let mut accept = update.to_vec();
+            accept.extend(["--accept", preview["review"].as_str().unwrap()]);
+            plugin(root, &accept, true).await;
+            let rollback = ["host", "rollback", "--name", "events"];
+            let preview = plugin(root, &rollback, true).await;
+            let mut accept = rollback.to_vec();
+            accept.extend(["--accept", preview["review"].as_str().unwrap()]);
+            plugin(root, &accept, true).await;
+            plugin(root, &["host", "enable", "--name", "events"], true).await;
+        }
+        sender.send(frame(content)).await.unwrap();
+        drop(sender);
+        assert!(reply.bytes().await.is_err(), "{content}");
+    }
+    assert_eq!(request().await.unwrap().status(), 502);
+    assert!(rx.try_recv().is_err());
+    child.kill().await.unwrap();
+    let (mut restarted, _, url) = start_gateway(root, &flags).await;
+    let response = client
+        .post(format!("{url}/v1/chat/completions"))
+        .json(&json!({"model":"m","stream":true,"messages":[{"role":"user","content":"ok"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let sender = rx.recv().await.unwrap();
+    sender.send(frame("restored")).await.unwrap();
+    sender.send("data: [DONE]\n\n".into()).await.unwrap();
+    drop(sender);
+    assert!(response.text().await.unwrap().contains("1restored"));
+    restarted.kill().await.unwrap();
+    assert!(rx.try_recv().is_err());
+    server.abort();
 }
 
 #[tokio::test]

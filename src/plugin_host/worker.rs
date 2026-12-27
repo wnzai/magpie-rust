@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::{
     io::AsyncWriteExt,
-    process::{ChildStdin, Command},
+    process::{ChildStdin, ChildStdout, Command},
     sync::oneshot,
     task::JoinHandle,
     time::{Instant, timeout_at},
@@ -47,6 +47,16 @@ impl Worker {
 }
 
 pub(super) fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
+    let (worker, stdin, _) = spawn_script(approval, include_str!("worker.mjs"), None, false)?;
+    Ok((worker, stdin))
+}
+
+pub(super) fn spawn_script(
+    approval: &Approval,
+    program: &str,
+    input: Option<&str>,
+    stream: bool,
+) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
     let bun = bun()?;
     let temp = tempfile::tempdir().map_err(|_| IO)?;
     let root = temp.path().canonicalize().map_err(|_| IO)?;
@@ -54,9 +64,9 @@ pub(super) fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
     approval.check(Some(&package))?;
     let script = root.join("worker.mjs");
     let output = root.join("result.json");
-    fs::write(&script, include_str!("worker.mjs")).map_err(|_| IO)?;
-    fs::write(root.join("provider.mjs"), include_str!("provider.mjs")).map_err(|_| IO)?;
-    let mut child = Command::new(bun)
+    fs::write(&script, program).map_err(|_| IO)?;
+    let mut command = Command::new(bun);
+    command
         .env_clear()
         .env("HOME", &root)
         .env("USERPROFILE", &root)
@@ -67,15 +77,28 @@ pub(super) fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
         .current_dir(&root)
         .args(["run", "--no-install", "--no-env-file"])
         .arg(script)
-        .arg(package.join(&approval.entry))
+        .arg(package.join(&approval.entry));
+    if let Some(input) = input {
+        let path = root.join("request.json");
+        fs::write(&path, input).map_err(|_| IO)?;
+        command.arg(path);
+    } else {
+        fs::write(root.join("provider.mjs"), include_str!("provider.mjs")).map_err(|_| IO)?;
+    }
+    let mut child = command
         .arg(&output)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(if stream {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| NO_BUN)?;
     let stdin = child.stdin.take().ok_or(IO)?;
+    let stdout = child.stdout.take();
     // Keep ownership of the process and snapshot even if the HTTP request
     // or its response body is dropped. Closing the sender also cancels.
     let (cancel, cancelled) = oneshot::channel();
@@ -96,7 +119,19 @@ pub(super) fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
             done,
         },
         stdin,
+        stdout,
     ))
+}
+
+pub(super) async fn invoke_script(
+    approval: &Approval,
+    program: &str,
+    input: &str,
+    timeout: u64,
+) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let (mut worker, _, _) = spawn_script(approval, program, Some(input), false)?;
+    finish(&mut worker, deadline).await
 }
 
 pub(super) async fn start(
