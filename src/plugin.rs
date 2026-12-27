@@ -1,5 +1,6 @@
-//! Original Magpie owns all plugin code and credentials. Only explicitly selected
-//! gateway model IDs enter the Rust routing table.
+//! Original Magpie bridge and opt-in local plugin host.
+#[path = "plugin_host/mod.rs"]
+mod plugin_host;
 use crate::{Gateway, PreparedCandidate, registry, share};
 use axum::body::Bytes;
 use clap::{Args, Subcommand};
@@ -30,6 +31,9 @@ pub(crate) struct PluginArgs {
 
 #[derive(Subcommand)]
 enum PluginCmd {
+    /// Manage explicitly trusted local Bun plugins (runs with your OS privileges).
+    #[command(subcommand)]
+    Host(plugin_host::Command),
     /// Read original plugin metadata. No network or plugin execution.
     List {
         /// Original Magpie configuration directory, for example a portable installation.
@@ -399,13 +403,16 @@ fn edit(
 }
 
 async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'static str> {
+    if let PluginCmd::Host(host) = command {
+        return plugin_host::run(host).await;
+    }
     if let PluginCmd::List { dir } = command {
         return inspect(home, dir);
     }
     let path = registry_path()?;
     let reg = registry::load_from_path(&path).map_err(|_| BAD_REGISTRY)?;
     match command {
-        PluginCmd::List { .. } => unreachable!(),
+        PluginCmd::List { .. } | PluginCmd::Host(_) => unreachable!(),
         PluginCmd::Routes => {
             let mut routes = Vec::new();
             for (model, route) in &reg.plugin_routes {
@@ -465,6 +472,10 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
 }
 
 pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
+    let stdio = matches!(
+        args.command,
+        PluginCmd::Host(plugin_host::Command::Mcp { .. })
+    );
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -481,6 +492,9 @@ pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if stdio {
+        return ExitCode::SUCCESS;
+    }
     if args.json {
         println!("{value}")
     } else {
