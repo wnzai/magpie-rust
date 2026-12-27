@@ -60,6 +60,26 @@ The host selects exports["./server"], main, exports["."] or an index file in tha
 
 Strings, output strings, text content arrays and JSON results become MCP text. Calls have a temporary directory, worktree, abort signal and empty identity strings. There is no shared JS session, agent client API, skills library, media attachment conversion or per-agent policy. The host does not run gateway middleware, request/response or sign-in hooks, routing strategies, usage hooks, account login, refresh or credential migration.
 
+## Switch versions without updating Magpie-Rust / 单独更新与回退
+
+Keep two separate reviewed copies of the same package. Inspect the new code and dependencies before accepting. A preview computes a review digest over the operation, name, registration and target. It never loads JavaScript. Replace each placeholder with the matching preview's full `review` value. Do not pipe unreviewed output into approval.
+
+保留同一插件的两个独立目录。先审阅代码和依赖，再核对预览中的路径、版本与摘要。预览不执行插件。下列两个占位符分别填写对应预览的 `review` 值。每次切换后都要单独启用，再重启该插件的宿主或重连相应客户端。
+
+~~~sh
+magpie-rust plugin host update --name calc /absolute/path/calc-v2 --json
+magpie-rust plugin host update --name calc /absolute/path/calc-v2 --accept UPDATE_REVIEW
+magpie-rust plugin host enable --name calc
+
+magpie-rust plugin host rollback --name calc --json
+magpie-rust plugin host rollback --name calc --accept ROLLBACK_REVIEW
+magpie-rust plugin host enable --name calc
+~~~
+
+Each switch leaves the plugin disabled. After enabling it, restart the affected host or reconnect the client. An update keeps one previous approval, with no file copies. Rollback still works if the new copy breaks, provided the old files remain unchanged. A further update replaces that history. Rollback, re-trusting or uninstalling clears it. No automatic downloads, version ordering, dependency installation or publisher verification. Already dispatched work can finish.
+
+更新只保留上一次的批准记录，不复制文件。新版损坏时，只要旧目录未变就能回退。再次更新会覆盖记录，回退、重新信任或卸载会清除记录。请自行核实来源及版本顺序，命令不会下载插件或安装依赖。已发出的请求仍可能完成。
+
 ## Reproducing the compatibility check
 
 Reviewed @magpie-community/tools-calc 0.1.0 from the [npm release](https://registry.npmjs.org/@magpie-community/tools-calc/-/tools-calc-0.1.0.tgz), listed in the [community registry](https://github.com/magpie-community/plugins/blob/3d180bdb8f7b914c62e73e4f6c5d784c27836cfe/registry.json). The release contains index.mjs, calc.mjs, package.json and README.md, with no dependencies or lifecycle scripts. The release entry matches the pinned repository. The repository's newer date validation differs from the published implementation. The test used the published files unchanged.

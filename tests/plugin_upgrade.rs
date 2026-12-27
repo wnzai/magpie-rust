@@ -1,0 +1,148 @@
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command};
+
+fn run(home: &Path, args: &[&str], success: bool) -> Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    cmd.env_clear().env("HOME", home).env("PATH", home);
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    let out = cmd
+        .arg("--home")
+        .arg(home)
+        .args(["plugin", "host", "--json"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        success,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(if success { &out.stdout } else { &out.stderr }).unwrap()
+}
+
+fn package(home: &Path, version: &str, name: &str) -> String {
+    let path = home.join(format!("version {version}"));
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("index.mjs"), "throw Error('never load')").unwrap();
+    fs::write(
+        path.join("package.json"),
+        json!({"name":name,"version":version}).to_string(),
+    )
+    .unwrap();
+    path.into_os_string().into_string().unwrap()
+}
+
+fn fixture(home: &Path) -> (String, String) {
+    let first = package(home, "1", "calc");
+    let second = package(home, "2", "calc");
+    let info = run(home, &["inspect", &first], true);
+    run(
+        home,
+        &[
+            "trust",
+            "--name",
+            "calc",
+            &first,
+            "--sha256",
+            info["sha256"].as_str().unwrap(),
+        ],
+        true,
+    );
+    run(home, &["enable", "--name", "calc"], true);
+    (first, second)
+}
+
+fn row(home: &Path) -> Value {
+    run(home, &["list"], true)["plugins"][0].clone()
+}
+
+#[test]
+fn preview_and_commit_revalidate_both_versions_and_never_execute() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (first, second) = fixture(home);
+    let state = home.join(".config/magpie-rust/plugin-host.json");
+    let before = fs::read(&state).unwrap();
+    let plan = run(home, &["update", "--name", "calc", &second], true);
+    assert_eq!(plan["from"]["version"], "1");
+    assert_eq!(plan["to"]["version"], "2");
+    let digest = plan["review"].as_str().unwrap();
+    let apply = ["update", "--name", "calc", &second, "--accept", digest];
+    run(home, &["update", "--name", "calc", &first], false);
+    run(
+        home,
+        &["update", "--name", "calc", &package(home, "3", "unrelated")],
+        false,
+    );
+    fs::write(Path::new(&second).join("index.mjs"), "changed").unwrap();
+    run(home, &apply, false);
+    assert_eq!(before, fs::read(&state).unwrap());
+    package(home, "2", "calc");
+    run(home, &["disable", "--name", "calc"], true);
+    run(home, &apply, false);
+    run(home, &["enable", "--name", "calc"], true);
+    run(home, &apply, true);
+    assert_eq!(row(home)["status"], "disabled");
+    assert_eq!(row(home)["previous"]["version"], "1");
+    run(home, &["enable", "--name", "calc"], true);
+    fs::remove_file(Path::new(&second).join("index.mjs")).unwrap();
+    let rollback = run(home, &["rollback", "--name", "calc"], true);
+    let restore = [
+        "rollback",
+        "--name",
+        "calc",
+        "--accept",
+        rollback["review"].as_str().unwrap(),
+    ];
+    let before = fs::read(&state).unwrap();
+    fs::write(Path::new(&first).join("index.mjs"), "changed").unwrap();
+    run(home, &restore, false);
+    assert_eq!(before, fs::read(&state).unwrap());
+    package(home, "1", "calc");
+    run(home, &restore, true);
+    let restored = row(home);
+    assert_eq!(restored["approval"]["version"], "1");
+    assert_eq!(restored["status"], "disabled");
+    assert!(restored["previous"].is_null());
+    run(home, &restore, false);
+}
+
+#[test]
+fn competing_reviewed_versions_have_one_winner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (_, second) = fixture(home);
+    let third = package(home, "3", "calc");
+    let plans = [second, third].map(|path| {
+        let plan = run(home, &["update", "--name", "calc", &path], true);
+        (path, plan["review"].as_str().unwrap().to_owned())
+    });
+    let children = plans.map(|(path, review)| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        cmd.env_clear().env("HOME", home).env("PATH", home);
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        cmd.arg("--home")
+            .arg(home)
+            .args([
+                "plugin", "host", "update", "--name", "calc", &path, "--accept", &review,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    let results = children.map(|child| child.wait_with_output().unwrap());
+    assert_eq!(results.iter().filter(|r| r.status.success()).count(), 1);
+    assert!(
+        results
+            .iter()
+            .any(|r| String::from_utf8_lossy(&r.stderr).contains("review digest mismatch"))
+    );
+    assert_eq!(row(home)["previous"]["version"], "1");
+    assert_eq!(row(home)["status"], "disabled");
+}

@@ -2,6 +2,7 @@ mod mcp;
 mod queue;
 mod source;
 mod unpack;
+mod upgrade;
 mod worker;
 
 use crate::paths;
@@ -47,6 +48,21 @@ pub(super) enum Command {
         #[arg(long)]
         sha256: String,
     },
+    /// Preview a separate local version. Use --accept DIGEST to switch, disabled.
+    Update {
+        #[command(flatten)]
+        plugin: Named,
+        path: PathBuf,
+        #[arg(long)]
+        accept: Option<String>,
+    },
+    /// Preview or restore the previous reviewed version, disabled.
+    Rollback {
+        #[command(flatten)]
+        plugin: Named,
+        #[arg(long)]
+        accept: Option<String>,
+    },
     /// Enable a trusted, unchanged plugin.
     Enable(Named),
     /// Revoke permission to launch further calls.
@@ -63,7 +79,7 @@ pub(super) enum Command {
     },
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Approval {
     path: PathBuf,
@@ -78,6 +94,8 @@ struct Approval {
 struct Registration {
     approval: Approval,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Approval>,
 }
 
 type Registry = BTreeMap<String, Registration>;
@@ -106,6 +124,10 @@ fn load(path: &Path) -> Result<Registry> {
 }
 
 fn edit(path: &Path, command: Command) -> Result<Value> {
+    if let Command::Update { accept: None, .. } | Command::Rollback { accept: None, .. } = &command
+    {
+        return upgrade::plan(&mut load(path)?, command);
+    }
     fs::create_dir_all(path.parent().ok_or(BAD_STATE)?).map_err(|_| BAD_STATE)?;
     let lock = path.with_extension("lock");
     if lock.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
@@ -119,7 +141,10 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
         .map_err(|_| BAD_STATE)?;
     fs2::FileExt::lock_exclusive(&file).map_err(|_| BAD_STATE)?;
     let mut entries = load(path)?;
-    let (name, action) = match command {
+    let response = match command {
+        command @ (Command::Update { .. } | Command::Rollback { .. }) => {
+            upgrade::plan(&mut entries, command)?
+        }
         Command::Trust {
             plugin,
             path,
@@ -137,9 +162,10 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
                 Registration {
                     approval,
                     enabled: false,
+                    previous: None,
                 },
             );
-            (plugin.name, "trusted_disabled")
+            json!({"name":plugin.name,"action":"trusted_disabled"})
         }
         Command::Enable(plugin) => {
             let entry = entries
@@ -147,18 +173,18 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
                 .ok_or("unknown local plugin")?;
             entry.approval.check(None)?;
             entry.enabled = true;
-            (plugin.name, "enabled")
+            json!({"name":plugin.name,"action":"enabled"})
         }
         Command::Disable(plugin) => {
             entries
                 .get_mut(&plugin.name)
                 .ok_or("unknown local plugin")?
                 .enabled = false;
-            (plugin.name, "disabled")
+            json!({"name":plugin.name,"action":"disabled"})
         }
         Command::Uninstall(plugin) => {
             entries.remove(&plugin.name).ok_or("unknown local plugin")?;
-            (plugin.name, "uninstalled")
+            json!({"name":plugin.name,"action":"uninstalled"})
         }
         _ => unreachable!(),
     };
@@ -167,7 +193,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
         return Err(BAD_STATE);
     }
     paths::write_atomic(path, &data, false, Some(0o600)).map_err(|_| BAD_STATE)?;
-    Ok(json!({"name":name,"action":action}))
+    Ok(response)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -217,7 +243,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
                     Ok(_) if row.enabled => "enabled",
                     Ok(_) => "disabled",
                 };
-                rows.push(json!({"name":name,"status":status,"approval":row.approval}));
+                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous}));
             }
             Ok(json!({"plugins":rows}))
         }
