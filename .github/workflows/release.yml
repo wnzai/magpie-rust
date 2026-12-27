@@ -310,20 +310,24 @@ jobs:
           fi
           apk="magpie-rust-android-$TAG-vc$code-release.apk"
           deadline=$(( $(date +%s) + WAIT_SECONDS ))
+          mkdir -p apk
           while :; do
             assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
-            if grep -qxF "$apk" <<<"$assets" && grep -qxF "$apk.sha256" <<<"$assets"; then
-              break
+            if grep -qxF "$apk" <<<"$assets" && grep -qxF "$apk.sha256" <<<"$assets" && grep -qxF "SHA256SUMS.txt" <<<"$assets"; then
+              rm -f apk/SHA256SUMS.txt
+              if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir apk --pattern SHA256SUMS.txt --clobber 2>/dev/null \
+                && awk -v f="$apk" '$2 == f || $2 == ("*" f) { found=1 } END { exit !found }' apk/SHA256SUMS.txt; then
+                break
+              fi
             fi
             if (( $(date +%s) >= deadline )); then
-              echo "::error::$apk and $apk.sha256 are missing from release $TAG. Run scripts/release-apk.sh $TAG on the signing machine, then run this workflow with tag=$TAG."
+              echo "::error::$apk, $apk.sha256, and matching SHA256SUMS.txt entry are missing from release $TAG. Run scripts/release-apk.sh $TAG on the signing machine, then run this workflow with tag=$TAG."
               exit 1
             fi
-            echo "Waiting for $apk on $TAG; run scripts/release-apk.sh $TAG on the signing machine."
+            echo "Waiting for $apk and updated SHA256SUMS.txt on $TAG; run scripts/release-apk.sh $TAG on the signing machine."
             sleep 60
           done
-          mkdir apk
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir apk --pattern "$apk" --pattern "$apk.sha256" --pattern SHA256SUMS.txt
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir apk --pattern "$apk" --pattern "$apk.sha256" --pattern SHA256SUMS.txt --clobber
           (cd apk && sha256sum --strict --check "$apk.sha256")
           awk -v f="$apk" '$2 == f || $2 == ("*" f) { print; found=1 } END { exit !found }' \
             apk/SHA256SUMS.txt > apk/apk-from-sums.sha256

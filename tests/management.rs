@@ -5598,3 +5598,230 @@ fn opencode_jsonc_and_complex_multi_client_profiles_restore_byte_for_byte() {
     assert_eq!(fs::read(&gemini_env_path).unwrap(), gemini_env_orig);
     assert_eq!(fs::read(&claude_path).unwrap(), claude_orig);
 }
+
+#[test]
+fn opencode_config_resolution_covers_jsonc_only_json_only_both_and_neither() {
+    let run_isolated = |home: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("MAGPIE_RUST_LISTEN", "127.0.0.1:18398")
+            .env("DUMMY_OC_KEY", "sk-test-oc")
+            .env_remove("OPENCODE_CONFIG")
+            .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("GEMINI_CONFIG_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let seed_provider = |home: &std::path::Path| {
+        run_isolated(
+            home,
+            &[
+                "provider",
+                "add",
+                "prov-oc",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                "http://127.0.0.1:18993",
+                "--api-key-env",
+                "DUMMY_OC_KEY",
+            ],
+        );
+    };
+
+    // Case 1: Only opencode.jsonc exists -> edits .jsonc, never creates .json,
+    // doctor/status show .jsonc path, disconnect restores .jsonc byte-for-byte.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/opencode");
+        let jsonc_path = dir.join("opencode.jsonc");
+        let json_path = dir.join("opencode.json");
+        fs::create_dir_all(&dir).unwrap();
+        let orig_jsonc = concat!(
+            "// jsonc-only user config\n",
+            "{\n",
+            "  \"env\": { \"KEEP_JSONC\": \"1\" },\n",
+            "  \"provider\": { \"acme\": { \"name\": \"Acme\" } },\n",
+            "}\n"
+        )
+        .as_bytes()
+        .to_vec();
+        fs::write(&jsonc_path, &orig_jsonc).unwrap();
+
+        seed_provider(home.path());
+        let bind_out = run_isolated(home.path(), &["opencode", "prov-oc/model-1"]);
+        assert!(
+            !bind_out.contains("Note: both"),
+            "unexpected dual-file notice when only .jsonc exists:\n{bind_out}"
+        );
+        assert!(
+            !json_path.exists(),
+            "binding jsonc-only must not create opencode.json"
+        );
+        let wired = fs::read_to_string(&jsonc_path).unwrap();
+        assert!(wired.contains("// jsonc-only user config"), "{wired}");
+        assert!(wired.contains("\"magpie-rust/prov-oc/model-1\""), "{wired}");
+
+        let jsonc_str = jsonc_path.display().to_string();
+        let doc_human = run_isolated(home.path(), &["doctor", "--offline"]);
+        assert!(
+            doc_human.contains(&format!("✓ opencode  connected ({jsonc_str})")),
+            "{doc_human}"
+        );
+        let doc_json: serde_json::Value = serde_json::from_str(&run_isolated(
+            home.path(),
+            &["doctor", "--offline", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(doc_json["clients"]["opencode"], true);
+        assert_eq!(doc_json["client_paths"]["opencode"], jsonc_str);
+
+        let st_human = run_isolated(home.path(), &["status", "--offline"]);
+        assert!(
+            st_human.contains(&format!("✓ opencode  connected ({jsonc_str})")),
+            "{st_human}"
+        );
+        let st_json: serde_json::Value = serde_json::from_str(&run_isolated(
+            home.path(),
+            &["status", "--offline", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(st_json["clients"]["opencode"], true);
+        assert_eq!(st_json["client_paths"]["opencode"], jsonc_str);
+
+        run_isolated(home.path(), &["disconnect", "all"]);
+        assert_eq!(fs::read(&jsonc_path).unwrap(), orig_jsonc);
+        assert!(!json_path.exists());
+        assert!(!dir.join("opencode.jsonc.magpie-rust.bak").exists());
+        assert!(!dir.join("opencode.jsonc.magpie-rust.json").exists());
+    }
+
+    // Case 2: Only opencode.json exists -> edits .json, never creates .jsonc,
+    // doctor/status show .json path, disconnect restores .json byte-for-byte.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/opencode");
+        let jsonc_path = dir.join("opencode.jsonc");
+        let json_path = dir.join("opencode.json");
+        fs::create_dir_all(&dir).unwrap();
+        let orig_json = b"{\n  \"model\": \"acme/m1\"\n}\n".to_vec();
+        fs::write(&json_path, &orig_json).unwrap();
+
+        seed_provider(home.path());
+        let bind_out = run_isolated(home.path(), &["opencode", "prov-oc/model-2"]);
+        assert!(!bind_out.contains("Note: both"), "{bind_out}");
+        assert!(!jsonc_path.exists());
+
+        let json_str = json_path.display().to_string();
+        let doc_json: serde_json::Value = serde_json::from_str(&run_isolated(
+            home.path(),
+            &["doctor", "--offline", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(doc_json["clients"]["opencode"], true);
+        assert_eq!(doc_json["client_paths"]["opencode"], json_str);
+        let st_human = run_isolated(home.path(), &["status", "--offline"]);
+        assert!(
+            st_human.contains(&format!("✓ opencode  connected ({json_str})")),
+            "{st_human}"
+        );
+
+        run_isolated(home.path(), &["disconnect", "all"]);
+        assert_eq!(fs::read(&json_path).unwrap(), orig_json);
+        assert!(!jsonc_path.exists());
+    }
+
+    // Case 3: Both opencode.jsonc and opencode.json exist -> follows MCP priority (.jsonc),
+    // prints clear one-line notice, leaves .json untouched, doctor/status report .jsonc,
+    // and disconnect restores .jsonc byte-for-byte while keeping .json untouched.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/opencode");
+        let jsonc_path = dir.join("opencode.jsonc");
+        let json_path = dir.join("opencode.json");
+        fs::create_dir_all(&dir).unwrap();
+        let orig_jsonc = b"// priority jsonc\n{\n  \"model\": \"acme/jsonc\"\n}\n".to_vec();
+        let orig_json = b"{\n  \"model\": \"acme/json\"\n}\n".to_vec();
+        fs::write(&jsonc_path, &orig_jsonc).unwrap();
+        fs::write(&json_path, &orig_json).unwrap();
+
+        seed_provider(home.path());
+        let bind_out = run_isolated(home.path(), &["opencode", "prov-oc/model-3"]);
+        let jsonc_str = jsonc_path.display().to_string();
+        assert!(
+            bind_out.contains("Note: both")
+                && bind_out.contains(&jsonc_str)
+                && bind_out.contains("OPENCODE_CONFIG"),
+            "expected clear dual-config notice on bind:\n{bind_out}"
+        );
+        // .jsonc updated, .json completely untouched
+        assert!(
+            fs::read_to_string(&jsonc_path)
+                .unwrap()
+                .contains("\"magpie-rust/prov-oc/model-3\"")
+        );
+        assert_eq!(fs::read(&json_path).unwrap(), orig_json);
+
+        let doc_human = run_isolated(home.path(), &["doctor", "--offline"]);
+        assert!(
+            doc_human.contains(&format!("✓ opencode  connected ({jsonc_str})")),
+            "{doc_human}"
+        );
+        assert!(doc_human.contains("Note: both"), "{doc_human}");
+        let st_human = run_isolated(home.path(), &["status", "--offline"]);
+        assert!(
+            st_human.contains(&format!("✓ opencode  connected ({jsonc_str})")),
+            "{st_human}"
+        );
+        assert!(st_human.contains("Note: both"), "{st_human}");
+        let st_json: serde_json::Value = serde_json::from_str(&run_isolated(
+            home.path(),
+            &["status", "--offline", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(st_json["client_paths"]["opencode"], jsonc_str);
+
+        run_isolated(home.path(), &["disconnect", "all"]);
+        assert_eq!(fs::read(&jsonc_path).unwrap(), orig_jsonc);
+        assert_eq!(fs::read(&json_path).unwrap(), orig_json);
+        assert!(!dir.join("opencode.jsonc.magpie-rust.bak").exists());
+        assert!(!dir.join("opencode.json.magpie-rust.bak").exists());
+    }
+
+    // Case 4: Neither exists -> keeps current behavior (creates opencode.json) and removes on disconnect.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/opencode");
+        let jsonc_path = dir.join("opencode.jsonc");
+        let json_path = dir.join("opencode.json");
+
+        seed_provider(home.path());
+        run_isolated(home.path(), &["opencode", "prov-oc/model-4"]);
+        assert!(json_path.exists());
+        assert!(!jsonc_path.exists());
+
+        let json_str = json_path.display().to_string();
+        let doc_json: serde_json::Value = serde_json::from_str(&run_isolated(
+            home.path(),
+            &["doctor", "--offline", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(doc_json["client_paths"]["opencode"], json_str);
+
+        run_isolated(home.path(), &["disconnect", "all"]);
+        assert!(!json_path.exists());
+        assert!(!jsonc_path.exists());
+    }
+}

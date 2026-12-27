@@ -829,6 +829,11 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
             if let Some(launch) = data["launch"].as_str() {
                 out.push_str(&format!("\nLaunch:\n  {launch}\n"));
             }
+            if let Some(notices) = data["client_notices"].as_array() {
+                for notice in notices.iter().filter_map(Value::as_str) {
+                    out.push_str(&format!("  {notice}\n"));
+                }
+            }
             out.push_str("\nNext:\n  magpie-rust up && magpie-rust doctor\n");
         }
         Some(false) => {
@@ -849,6 +854,11 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                             out.push_str(&format!("  · {name:<9} not connected (skipped)\n"));
                         }
                     }
+                }
+            }
+            if let Some(notices) = data["client_notices"].as_array() {
+                for notice in notices.iter().filter_map(Value::as_str) {
+                    out.push_str(&format!("  {notice}\n"));
                 }
             }
             out.push_str("\nNext:\n  magpie-rust doctor\n");
@@ -924,20 +934,31 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                 let mismatches = data
                     .get("client_port_mismatches")
                     .and_then(Value::as_object);
+                let paths = data.get("client_paths").and_then(Value::as_object);
                 out.push_str("\nClients:\n");
                 for name in order {
                     if let Some(active) = clients.get(name).and_then(Value::as_bool) {
+                        let path_suffix = paths
+                            .and_then(|p| p.get(name))
+                            .and_then(Value::as_str)
+                            .map(|p| format!(" ({p})"))
+                            .unwrap_or_default();
                         if active {
-                            out.push_str(&format!("  ✓ {name:<9} connected\n"));
+                            out.push_str(&format!("  ✓ {name:<9} connected{path_suffix}\n"));
                         } else if let Some(wired) =
                             mismatches.and_then(|m| m.get(name)).and_then(Value::as_str)
                         {
                             out.push_str(&format!(
-                                "  ! {name:<9} points to http://{wired} (gateway is on http://{listen})\n"
+                                "  ! {name:<9} points to http://{wired} (gateway is on http://{listen}){path_suffix}\n"
                             ));
                         } else {
                             out.push_str(&format!("  ✗ {name:<9} not connected\n"));
                         }
+                    }
+                }
+                if let Some(notices) = data["client_notices"].as_array() {
+                    for notice in notices.iter().filter_map(Value::as_str) {
+                        out.push_str(&format!("  {notice}\n"));
                     }
                 }
             }
@@ -960,7 +981,49 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
 
 type ClientPaths = [(&'static str, PathBuf); 5];
 
-fn client_files(home: Option<PathBuf>) -> Result<(SocketAddr, ClientPaths), String> {
+fn has_magpie_sidecars(path: &Path) -> bool {
+    let suffix = |s: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(s);
+        PathBuf::from(p)
+    };
+    suffix(".magpie-rust.json").symlink_metadata().is_ok()
+        || suffix(".magpie-rust.bak").symlink_metadata().is_ok()
+}
+
+fn resolve_opencode_path(dir: &Path) -> (PathBuf, Option<String>) {
+    let jsonc_path = dir.join("opencode.jsonc");
+    let json_path = dir.join("opencode.json");
+    let jsonc_exists = jsonc_path.exists();
+    let json_exists = json_path.exists();
+    if jsonc_exists && json_exists {
+        if !has_magpie_sidecars(&jsonc_path) && has_magpie_sidecars(&json_path) {
+            let note = format!(
+                "Note: both {} and {} exist; keeping already-managed {} (set OPENCODE_CONFIG to override).",
+                jsonc_path.display(),
+                json_path.display(),
+                json_path.display()
+            );
+            return (json_path, Some(note));
+        }
+        let note = format!(
+            "Note: both {} and {} exist; using {} to match OpenCode/MCP priority (set OPENCODE_CONFIG to override).",
+            jsonc_path.display(),
+            json_path.display(),
+            jsonc_path.display()
+        );
+        return (jsonc_path, Some(note));
+    }
+    if jsonc_exists {
+        (jsonc_path, None)
+    } else {
+        (json_path, None)
+    }
+}
+
+fn client_files(
+    home: Option<PathBuf>,
+) -> Result<(SocketAddr, ClientPaths, Option<String>), String> {
     let isolated = home.is_some();
     let var = |key: &str| {
         env::var_os(key)
@@ -976,6 +1039,16 @@ fn client_files(home: Option<PathBuf>) -> Result<(SocketAddr, ClientPaths), Stri
         .parse::<SocketAddr>()
         .map_err(|_| "invalid MAGPIE_RUST_LISTEN")?;
     let gemini_dir = var("GEMINI_CONFIG_DIR").unwrap_or_else(|| root.join(".gemini"));
+    let (opencode_path, opencode_notice) = if let Some(explicit) = var("OPENCODE_CONFIG") {
+        (explicit, None)
+    } else {
+        let dir = var("OPENCODE_CONFIG_DIR").unwrap_or_else(|| {
+            var("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| root.join(".config"))
+                .join("opencode")
+        });
+        resolve_opencode_path(&dir)
+    };
     let files = [
         (
             "claude",
@@ -989,18 +1062,11 @@ fn client_files(home: Option<PathBuf>) -> Result<(SocketAddr, ClientPaths), Stri
                 .unwrap_or_else(|| root.join(".codex"))
                 .join("config.toml"),
         ),
-        (
-            "opencode",
-            var("OPENCODE_CONFIG").unwrap_or_else(|| {
-                var("XDG_CONFIG_HOME")
-                    .unwrap_or_else(|| root.join(".config"))
-                    .join("opencode/opencode.json")
-            }),
-        ),
+        ("opencode", opencode_path),
         ("gemini", gemini_dir.join("settings.json")),
         ("gemini-env", gemini_dir.join(".env")),
     ];
-    Ok((addr, files))
+    Ok((addr, files, opencode_notice))
 }
 
 fn matches_client(entry_name: &str, client: &str) -> bool {
@@ -1085,7 +1151,7 @@ impl FileSnapshot {
 pub(crate) struct ClientWireTransaction {
     _locks: Vec<ClientLockGuard>,
     snapshots: Vec<FileSnapshot>,
-    notices: Vec<&'static str>,
+    notices: Vec<String>,
     committed: bool,
 }
 
@@ -1144,7 +1210,7 @@ pub(crate) fn wire_batch_with_rollback(
     bindings: &[(&str, Option<&str>)],
 ) -> Result<ClientWireTransaction, String> {
     let lock_home = home.clone();
-    let (addr, files) = client_files(home)?;
+    let (addr, files, opencode_notice) = client_files(home)?;
     if !addr.ip().is_loopback() || addr.port() == 0 {
         return Err("wiring requires a fixed loopback address".into());
     }
@@ -1188,6 +1254,7 @@ pub(crate) fn wire_batch_with_rollback(
         notices: Vec::new(),
         committed: false,
     };
+    let mut opencode_noticed = false;
     for (file, target) in loaded {
         tx.snapshots.push(FileSnapshot::from_file(&file));
         if let Err(err) = file.apply_target(addr, target) {
@@ -1195,7 +1262,15 @@ pub(crate) fn wire_batch_with_rollback(
             return Err(format!("{}: {err}", file.name));
         }
         if file.name == "codex-profile" {
-            tx.notices.push("Launch: codex --profile magpie-rust");
+            tx.notices
+                .push("Launch: codex --profile magpie-rust".into());
+        }
+        if file.name == "opencode"
+            && !opencode_noticed
+            && let Some(note) = &opencode_notice
+        {
+            tx.notices.push(note.clone());
+            opencode_noticed = true;
         }
     }
     Ok(tx)
@@ -1208,13 +1283,13 @@ pub fn report(
     preview: bool,
 ) -> Result<Value, String> {
     let lock_home = home.clone();
-    let (configured_addr, files) = client_files(home)?;
+    let (configured_addr, files, opencode_notice) = client_files(home)?;
     let addr = if action.is_none() {
         crate::background::active_managed_listen().unwrap_or(configured_addr)
     } else {
         configured_addr
     };
-    let mut report = json!({"clients":{},"listen":addr,"fixes":[]});
+    let mut report = json!({"clients":{},"client_paths":{},"listen":addr,"fixes":[]});
     let mut _locks = Vec::new();
     if let Some((client, _)) = &action {
         for (name, path) in &files {
@@ -1229,6 +1304,7 @@ pub fn report(
     let mut plans = Vec::new();
     let mut restored_clients = std::collections::BTreeSet::new();
     let mut any_client_connected = false;
+    let mut opencode_included = false;
     let mut mismatched_clients = std::collections::BTreeMap::<String, String>::new();
     let mut mismatched_targets = std::collections::BTreeMap::<String, Option<String>>::new();
     for (name, path) in files {
@@ -1237,7 +1313,13 @@ pub fn report(
         {
             continue;
         }
+        if name == "opencode" {
+            opencode_included = true;
+        }
         let file = File::load(name, path).map_err(|e| format!("{name}: {e}"))?;
+        if name != "gemini-env" {
+            report["client_paths"][name] = json!(file.path.display().to_string());
+        }
         if file.name == "codex-profile" && matches!(action, Some((_, true))) {
             report["launch"] = json!("codex --profile magpie-rust");
         }
@@ -1282,6 +1364,9 @@ pub fn report(
             }
             report["clients"][name] = json!(active);
         }
+    }
+    if opencode_included && let Some(note) = opencode_notice {
+        report["client_notices"] = json!([note]);
     }
     if !mismatched_clients.is_empty() {
         report["client_port_mismatches"] = json!(mismatched_clients);
