@@ -467,7 +467,9 @@ async fn routed_local_plugin_uses_the_same_binary_and_home() {
     let Some(bun) = std::env::var_os("MAGPIE_TEST_BUN") else {
         return;
     };
-    for mode in ["explicit", "default", "xdg", "config", "legacy"] {
+    for mode in [
+        "explicit", "default", "xdg", "config", "legacy", "claude", "openwork",
+    ] {
         check_routed_plugin(mode, &bun).await;
     }
 }
@@ -480,7 +482,7 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
         #[cfg(windows)]
         cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         match mode {
-            "explicit" | "legacy" => cmd.arg("--home").arg(home.path()),
+            "explicit" | "legacy" | "claude" | "openwork" => cmd.arg("--home").arg(home.path()),
             "default" => &mut cmd,
             "xdg" => cmd.env("XDG_CONFIG_HOME", home.path().join("test xdg")),
             "config" => cmd.env(
@@ -527,6 +529,8 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
         inspected["sha256"].as_str().unwrap(),
     ]);
     plugin(&["enable", "--name", "sample"]);
+    let project_client = matches!(mode, "claude" | "openwork");
+    let client = if project_client { mode } else { "codex" };
     let mut add = if mode == "legacy" {
         isolated(&[
             "mcp", "add", "local", "--client", "codex", "--", binary, "plugin", "host", "mcp",
@@ -534,11 +538,59 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
         ])
     } else {
         isolated(&[
-            "mcp", "add", "local", "--plugin", "sample", "--client", "codex",
+            "mcp", "add", "local", "--plugin", "sample", "--client", client,
         ])
     };
     assert!(add.status().unwrap().success());
-    let mut cmd = tokio::process::Command::from(isolated(&["mcp", "serve", "--client", "codex"]));
+    // Follow the project file as a client would. Building a fresh serve
+    // command here would hide a mismatch in the client name or --home.
+    let project = home.path().join("demo project");
+    let (file, key) = if mode == "openwork" {
+        ("opencode.jsonc", "mcp")
+    } else {
+        (".mcp.json", "mcpServers")
+    };
+    let config = project.join(file);
+    let original =
+        format!("{{\r\n  \"{key}\": {{\"existing\": {{\"command\":\"fixture\"}}}}\r\n}}\r\n");
+    let bind = |action| {
+        let out = isolated(&["mcp-client", action, client, "--project"])
+            .arg(&project)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let mut cmd = if project_client {
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(&config, &original).unwrap();
+        bind("preview");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        bind("connect");
+        let data: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let entry = &data[key]["magpie-rust"];
+        let argv = if mode == "openwork" {
+            serde_json::from_value::<Vec<String>>(entry["command"].clone()).unwrap()
+        } else {
+            let mut args = vec![entry["command"].as_str().unwrap().to_owned()];
+            args.extend(serde_json::from_value::<Vec<String>>(entry["args"].clone()).unwrap());
+            args
+        };
+        assert_eq!(
+            std::fs::canonicalize(&argv[0]).unwrap(),
+            std::fs::canonicalize(binary).unwrap()
+        );
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.env_clear().current_dir(&project).args(&argv[1..]);
+        #[cfg(windows)]
+        cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        cmd
+    } else {
+        tokio::process::Command::from(isolated(&["mcp", "serve", "--client", client]))
+    };
     let mut child = cmd
         .env("PATH", std::path::Path::new(bun).parent().unwrap())
         .stdin(Stdio::piped())
@@ -566,6 +618,10 @@ async fn check_routed_plugin(mode: &str, bun: &std::ffi::OsStr) {
             .contains("restart the host")
     );
     assert!(child.wait().await.unwrap().success());
+    if project_client {
+        bind("disconnect");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    }
 }
 
 #[tokio::test]
