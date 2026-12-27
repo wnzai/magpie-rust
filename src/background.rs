@@ -1,12 +1,13 @@
 //! The child watches its own lease. Never signal an OS process by a saved PID.
 use crate::{Command, clients, setup};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsStr,
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     process::{Command as Process, ExitStatus, Stdio},
     time::Duration,
@@ -470,6 +471,7 @@ fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
     let file = fs::File::options()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(path)?;
     verify_opened_file_identity(&file, path, &[], "lock file")?;
@@ -544,6 +546,75 @@ fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ShutdownResult {
+    pid: u32,
+    ok: bool,
+    status: String,
+    pending_events: usize,
+    state_dirty: bool,
+    dropped_events: usize,
+}
+
+const MAX_SHUTDOWN_RESULT_BYTES: u64 = 4096;
+
+/// Records this managed instance's final usage-ledger shutdown outcome directly
+/// into its already-open, exclusively locked `.running` handle before releasing
+/// the lock. Because the descriptor is already open and writable, this succeeds
+/// even if `usage.jsonl` or the config directory became read-only during runtime.
+pub fn record_shutdown_result(
+    running_file: Option<&mut fs::File>,
+    outcome: &crate::ledger::FlushOutcome,
+) {
+    let Some(file) = running_file else {
+        return;
+    };
+    let record = ShutdownResult {
+        pid: std::process::id(),
+        ok: outcome.check_shutdown().is_ok(),
+        status: outcome.status.as_str().to_owned(),
+        pending_events: outcome.pending_events,
+        state_dirty: outcome.state_dirty,
+        dropped_events: outcome.dropped_events,
+    };
+    if let Ok(mut bytes) = serde_json::to_vec(&record) {
+        bytes.push(b'\n');
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = file.write_all(&bytes);
+        let _ = file.flush();
+    }
+}
+
+fn evaluate_shutdown_result(file: &mut fs::File, expected_pid: u32) -> Result<(), String> {
+    let mut raw = String::new();
+    let read_res = file.seek(SeekFrom::Start(0)).and_then(|_| {
+        Read::by_ref(file)
+            .take(MAX_SHUTDOWN_RESULT_BYTES)
+            .read_to_string(&mut raw)
+    });
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    read_res.map_err(|e| format!("failed to read gateway shutdown outcome: {e}"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        // Older/pre-fix daemons and abruptly exited processes leave `.running` empty.
+        return Ok(());
+    }
+    let record: ShutdownResult = serde_json::from_str(trimmed).map_err(|_| {
+        format!(
+            "gateway PID {expected_pid} stopped, but its final shutdown status record was unreadable"
+        )
+    })?;
+    if record.pid != expected_pid || record.ok {
+        return Ok(());
+    }
+    Err(format!(
+        "gateway PID {expected_pid} stopped, but final usage ledger flush failed (status={}, pending_events={}, state_dirty={}, dropped_events={})",
+        record.status, record.pending_events, record.state_dirty, record.dropped_events
+    ))
+}
+
 pub fn running_lock() -> io::Result<Option<fs::File>> {
     let Some(lease) = resolve_active_lease()? else {
         return Ok(None);
@@ -551,8 +622,11 @@ pub fn running_lock() -> io::Result<Option<fs::File>> {
     if let Some(dir) = lease.running.parent() {
         fs::create_dir_all(dir)?;
     }
-    let file = open_lock(&lease.running)?;
+    let mut file = open_lock(&lease.running)?;
     fs2::FileExt::try_lock_exclusive(&file)?;
+    // Clear any leftover shutdown record only after exclusive lock acquisition succeeds.
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
     Ok(Some(file))
 }
 
@@ -733,7 +807,11 @@ pub fn active_managed_listen() -> Option<SocketAddr> {
 
 fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
     if addr.ip().is_unspecified() {
-        SocketAddr::from(([127, 0, 0, 1], addr.port()))
+        if addr.is_ipv6() {
+            SocketAddr::from((IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()))
+        } else {
+            SocketAddr::from(([127, 0, 0, 1], addr.port()))
+        }
     } else {
         addr
     }
@@ -742,26 +820,29 @@ fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
 fn lease_listen_matches(
     lease: &LeasePaths,
     probe_addr: SocketAddr,
-    require_listen_file: bool,
+    managed_pid: Option<u32>,
 ) -> bool {
     match fs::read_to_string(&lease.listen) {
         Ok(raw) => raw
             .trim()
             .parse::<SocketAddr>()
             .is_ok_and(|recorded| normalize_probe_addr(recorded) == probe_addr),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => !require_listen_file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => managed_pid
+            .is_some_and(|pid| has_locked_live_endpoint(lease, probe_addr, u64::from(pid))),
         Err(_) => false,
     }
 }
 
 fn is_own_managed_status(lease: &LeasePaths, probe_addr: SocketAddr, data: &Value) -> bool {
-    let live_pid = data["pid"].as_u64();
-    is_running_lock_held(&lease.pid)
-        && lease_listen_matches(lease, probe_addr, false)
-        && fs::read_to_string(&lease.pid)
-            .ok()
-            .and_then(|p| p.trim().parse::<u32>().ok())
-            .is_some_and(|mp| live_pid == Some(u64::from(mp)))
+    let Some(managed_pid) = fs::read_to_string(&lease.pid)
+        .ok()
+        .and_then(|p| p.trim().parse::<u32>().ok())
+    else {
+        return false;
+    };
+    data["pid"].as_u64() == Some(u64::from(managed_pid))
+        && is_running_lock_held(&lease.pid)
+        && lease_listen_matches(lease, probe_addr, Some(managed_pid))
 }
 
 fn has_locked_live_endpoint(lease: &LeasePaths, probe_addr: SocketAddr, live_pid: u64) -> bool {
@@ -801,45 +882,85 @@ fn has_locked_live_endpoint(lease: &LeasePaths, probe_addr: SocketAddr, live_pid
     pid_ok && addr_ok
 }
 
+fn find_locked_live_endpoint_for_addr(
+    lease: &LeasePaths,
+    probe_addr: SocketAddr,
+) -> Option<(u32, String)> {
+    let dir = lease.pid.parent()?;
+    let live_dir = dir.join("live-gateways");
+    if reject_symlink_dir(&live_dir, "live-gateways directory").is_err() {
+        return None;
+    }
+    let entries = fs::read_dir(&live_dir).ok()?;
+    for entry in entries.flatten() {
+        let json_path = entry.path();
+        if json_path.extension().and_then(OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let lock_path = json_path.with_extension("lock");
+        if reject_symlink_or_non_file(&lock_path, "live-gateway lock").is_err()
+            || reject_symlink_or_non_file(&json_path, "live-gateway endpoint").is_err()
+        {
+            continue;
+        }
+        let Ok(lock_file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
+            continue;
+        };
+        if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&json_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(ep_pid_u64) = val.get("pid").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Ok(ep_pid) = u32::try_from(ep_pid_u64) else {
+            continue;
+        };
+        let Some(ep_addr) = val
+            .get("address")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+        else {
+            continue;
+        };
+        let expected_stem = format!("{ep_pid}-{}", ep_addr.port());
+        if json_path.file_stem().and_then(OsStr::to_str) != Some(expected_stem.as_str()) {
+            continue;
+        }
+        if normalize_probe_addr(ep_addr) != probe_addr {
+            continue;
+        }
+        let Some(token) = val
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        return Some((ep_pid, token.to_owned()));
+    }
+    None
+}
+
 fn is_recognized_gateway_status(lease: &LeasePaths, probe_addr: SocketAddr, data: &Value) -> bool {
     if is_own_managed_status(lease, probe_addr, data) {
         return true;
     }
-    if let Some(live_pid) = data["pid"].as_u64()
-        && has_locked_live_endpoint(lease, probe_addr, live_pid)
-    {
-        return true;
-    }
-    // Pre-#90 unmanaged foreground `serve` fallback: require core Magpie-Rust status
-    // fields and a non-null `usage_ledger.state_path` matching this HOME. Never accept
-    // an empty `totals: {}` or `state_path: null` without a trusted lease or OS lock.
-    if !data.get("failover_count").is_some_and(Value::is_u64)
-        || !data.get("recent_requests").is_some_and(Value::is_array)
-    {
-        return false;
-    }
-    let Some(ul) = data.get("usage_ledger").and_then(Value::as_object) else {
-        return false;
-    };
-    if !ul
-        .get("totals")
-        .and_then(Value::as_object)
-        .is_some_and(|t| t.get("requests").is_some_and(Value::is_u64))
-    {
-        return false;
-    }
-    let Some(expected_state) = lease.pid.parent().map(|d| d.join("usage-state.json")) else {
-        return false;
-    };
-    ul.get("state_path")
-        .and_then(Value::as_str)
-        .is_some_and(|actual| paths_equal(Path::new(actual), &expected_state))
+    data["pid"]
+        .as_u64()
+        .is_some_and(|live_pid| has_locked_live_endpoint(lease, probe_addr, live_pid))
 }
 
 /// Returns PID and version metadata for the gateway managed by this home if it
 /// is currently serving `addr` (verified via `.running` lock + `.pid` + `.listen`
-/// address match on `/api/status` 200, or `/healthz` + verified `.listen` address
-/// + active `.running` lease lock when local status requires a key).
+/// or OS-locked `live-gateways/` match on `/api/status` 200, or `/healthz` +
+/// verified `.listen`/`live-gateways/` address + active `.running` lease lock
+/// when local status requires a key).
 pub async fn managed_gateway_info(
     addr: SocketAddr,
     share_enabled: bool,
@@ -868,7 +989,7 @@ pub async fn managed_gateway_info(
     if status_resp.status().is_success() {
         let data: Value = serde_json::from_slice(&status_resp.bytes().await.ok()?).ok()?;
         data["upstreams"].as_array()?;
-        if !lease_listen_matches(&lease, probe_addr, false)
+        if !lease_listen_matches(&lease, probe_addr, Some(managed_pid))
             || data["pid"].as_u64() != Some(u64::from(managed_pid))
         {
             return None;
@@ -882,10 +1003,10 @@ pub async fn managed_gateway_info(
         });
     }
     if status_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        // Restrict 401 fallback strictly to the verified `.listen` address recorded
-        // for this HOME's managed lease so a 401/healthz server on another port is
-        // never misidentified as this HOME's running gateway.
-        if !lease_listen_matches(&lease, probe_addr, true) {
+        // Restrict 401 fallback strictly to the verified `.listen` address (or
+        // OS-locked `live-gateways/` entry) recorded for this HOME's managed
+        // lease so a 401/healthz server on another port is never misidentified.
+        if !lease_listen_matches(&lease, probe_addr, Some(managed_pid)) {
             return None;
         }
         let health_resp = http
@@ -1018,12 +1139,13 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             println!("No managed gateway");
             return Ok(());
         };
-        let file = open_lock(&path.with_extension("running"))?;
+        let mut file = open_lock(&path.with_extension("running"))?;
         fs::remove_file(&path)?;
         let _ = fs::remove_file(listen_path(&path));
         let _ = fs::remove_file(version_path(&path));
-        for _ in 0..50 {
+        for _ in 0..100 {
             if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+                evaluate_shutdown_result(&mut file, id)?;
                 println!("Released gateway PID {id}");
                 return Ok(());
             }
@@ -1056,11 +1178,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             .parse()?
     };
     let (effective_share, require_local) = effective_share_flags(reg_for_share.as_ref(), addr);
-    let probe_addr = if addr.ip().is_unspecified() {
-        SocketAddr::from(([127, 0, 0, 1], addr.port()))
-    } else {
-        addr
-    };
+    let probe_addr = normalize_probe_addr(addr);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1070,34 +1188,91 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(500))
         .build()?;
-    let inspect = || {
+    enum ProbeOutcome {
+        Unreachable,
+        Status200(Value),
+        RespondedOther,
+    }
+    let probe_status = || {
         rt.block_on(async {
             if !probe_addr.ip().is_loopback() && !share_enabled {
-                return None;
+                return ProbeOutcome::Unreachable;
             }
+            let Ok(response) = http
+                .get(format!("http://{probe_addr}/api/status"))
+                .send()
+                .await
+            else {
+                return ProbeOutcome::Unreachable;
+            };
+            if !response.status().is_success() {
+                return ProbeOutcome::RespondedOther;
+            }
+            let Ok(bytes) = response.bytes().await else {
+                return ProbeOutcome::RespondedOther;
+            };
+            let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+                return ProbeOutcome::RespondedOther;
+            };
+            if data["pid"].as_u64().is_some() && data["upstreams"].as_array().is_some() {
+                ProbeOutcome::Status200(data)
+            } else {
+                ProbeOutcome::RespondedOther
+            }
+        })
+    };
+    let inspect = || match probe_status() {
+        ProbeOutcome::Status200(data) => Some(data),
+        ProbeOutcome::Unreachable | ProbeOutcome::RespondedOther => None,
+    };
+    let probe_live_endpoint_status = || {
+        if !probe_addr.ip().is_loopback() {
+            return None;
+        }
+        let (ep_pid, token) = find_locked_live_endpoint_for_addr(&lease, probe_addr)?;
+        rt.block_on(async {
             let response = http
                 .get(format!("http://{probe_addr}/api/status"))
+                .header(crate::ledger::LOCAL_CONTROL_TOKEN_HEADER, token)
                 .send()
                 .await
                 .ok()?
                 .error_for_status()
                 .ok()?;
             let data: Value = serde_json::from_slice(&response.bytes().await.ok()?).ok()?;
-            data["pid"].as_u64()?;
-            data["upstreams"].as_array()?;
+            if data["pid"].as_u64() != Some(u64::from(ep_pid)) || !data["upstreams"].is_array() {
+                return None;
+            }
             Some(data)
         })
     };
-    let status = inspect();
+    let probe = probe_status();
+    let unverified_listener = matches!(
+        probe,
+        ProbeOutcome::Status200(_) | ProbeOutcome::RespondedOther
+    );
+    let status = match probe {
+        ProbeOutcome::Status200(data) => Some(data),
+        ProbeOutcome::Unreachable | ProbeOutcome::RespondedOther => None,
+    };
     match cmd {
         Command::Status { json, .. } => {
-            let status = status.filter(|s| is_recognized_gateway_status(&lease, probe_addr, s));
+            let status = status
+                .filter(|s| is_recognized_gateway_status(&lease, probe_addr, s))
+                .or_else(probe_live_endpoint_status);
             let managed_fallback = if status.is_none() {
                 rt.block_on(managed_gateway_info(addr, effective_share))
             } else {
                 None
             };
             let running = status.is_some() || managed_fallback.is_some();
+            let ownership = if running {
+                "confirmed"
+            } else if unverified_listener {
+                "unknown"
+            } else {
+                "none"
+            };
             let (daemon_version, version_mismatch) = if let Some(ref s) = status {
                 let ver = resolve_running_daemon_version(&path, Some(s));
                 let mismatch = is_version_mismatch(ver.as_deref(), CLI_VERSION);
@@ -1117,6 +1292,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 data["providers"] = json!(crate::status::status_providers(reg));
             }
             data["running"] = json!(running);
+            data["ownership"] = json!(ownership);
             data["listen"] = json!(addr);
             data["cli_version"] = json!(CLI_VERSION);
             data["daemon_version"] = json!(daemon_version);
@@ -1149,6 +1325,11 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                             format_version_mismatch_warning(daemon_version.as_deref(), CLI_VERSION)
                         );
                     }
+                } else if unverified_listener {
+                    println!(
+                        "? Unknown  http://{}  (unverified service responded on port; ownership by this home could not be confirmed)",
+                        addr
+                    );
                 } else {
                     println!("✗ Stopped  http://{}", addr);
                 }
@@ -1522,6 +1703,19 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 }
                 return Ok(());
             }
+            if probe_addr.ip().is_loopback()
+                && let Some((fg_pid, _)) = find_locked_live_endpoint_for_addr(&lease, probe_addr)
+            {
+                let alt_port = if addr.port() < u16::MAX {
+                    addr.port() + 1
+                } else {
+                    8788
+                };
+                return Err(format!(
+                    "{addr} is already in use by a foreground Magpie-Rust gateway (PID {fg_pid}, not managed by up/down). Stop it in its terminal, or start this home on another port with `magpie-rust up --listen 127.0.0.1:{alt_port}`."
+                )
+                .into());
+            }
             if path.exists() {
                 if own_lock_held {
                     let detail = managed_listen.map_or_else(
@@ -1644,12 +1838,71 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::{
-        LeaseCheck, check_lease_state, derive_lease_paths_from_config, extract_startup_error,
-        format_startup_failure_detail, format_version_mismatch_warning, is_own_managed_status,
-        is_recognized_gateway_status, is_version_mismatch, resolve_active_lease_from,
+        LeaseCheck, check_lease_state, derive_lease_paths_from_config, evaluate_shutdown_result,
+        extract_startup_error, format_startup_failure_detail, format_version_mismatch_warning,
+        is_own_managed_status, is_recognized_gateway_status, is_version_mismatch,
+        record_shutdown_result, resolve_active_lease_from,
     };
     use serde_json::json;
     use std::{ffi::OsStr, fs, io, net::SocketAddr, path::Path};
+
+    #[test]
+    fn shutdown_result_roundtrip_handles_ok_failure_legacy_empty_and_mismatched_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = dir.path().join("magpie-rust.running");
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&running)
+            .unwrap();
+        let my_pid = std::process::id();
+
+        // 1. Empty `.running` (older pre-fix daemon) is treated as compatible success.
+        assert!(evaluate_shutdown_result(&mut file, my_pid).is_ok());
+
+        // 2. Persisted outcome succeeds and clears `.running`.
+        let ok_outcome = crate::ledger::FlushOutcome::for_test(
+            crate::ledger::FlushStatus::Persisted,
+            0,
+            false,
+            false,
+            0,
+        );
+        record_shutdown_result(Some(&mut file), &ok_outcome);
+        assert!(evaluate_shutdown_result(&mut file, my_pid).is_ok());
+        assert_eq!(fs::read_to_string(&running).unwrap(), "");
+
+        // 3. Failed PendingRetry outcome returns sanitized non-OK error with counts.
+        let fail_outcome = crate::ledger::FlushOutcome::for_test(
+            crate::ledger::FlushStatus::PendingRetry,
+            2,
+            true,
+            false,
+            0,
+        );
+        record_shutdown_result(Some(&mut file), &fail_outcome);
+        let err = evaluate_shutdown_result(&mut file, my_pid).unwrap_err();
+        assert!(err.contains("status=pending_retry"), "{err}");
+        assert!(err.contains("pending_events=2"), "{err}");
+        assert!(err.contains("state_dirty=true"), "{err}");
+        assert!(err.contains("dropped_events=0"), "{err}");
+        assert!(
+            !err.contains(&dir.path().display().to_string()),
+            "must not leak paths: {err}"
+        );
+
+        // 4. Stale record from a different PID is ignored safely.
+        record_shutdown_result(Some(&mut file), &fail_outcome);
+        let other_pid = my_pid.wrapping_add(1);
+        assert!(evaluate_shutdown_result(&mut file, other_pid).is_ok());
+
+        // 5. Unreadable non-empty `.running` fails safely rather than claiming success.
+        fs::write(&running, "corrupted-non-json").unwrap();
+        let corrupt_err = evaluate_shutdown_result(&mut file, my_pid).unwrap_err();
+        assert!(corrupt_err.contains("unreadable"), "{corrupt_err}");
+    }
 
     #[test]
     fn recognized_gateway_status_blocks_cross_port_pid_and_empty_ledger_while_keeping_valid_instances()
@@ -1674,9 +1927,10 @@ mod tests {
             &empty_ledger_spoof
         ));
 
-        // 2. Legacy pre-#90 foreground status with matching non-null `state_path` and real fields passes.
+        // 2. Unleased external spoof matching this HOME's `state_path` and core fields
+        //    must STILL be rejected without an OS-locked lease or `live-gateways/` lock.
         let state_path = dir.path().join("usage-state.json");
-        let legacy_fg = json!({
+        let forged_unleased = json!({
             "pid": 77,
             "upstreams": [],
             "failover_count": 0,
@@ -1686,7 +1940,11 @@ mod tests {
                 "state_path": state_path.display().to_string()
             }
         });
-        assert!(is_recognized_gateway_status(&lease, addr_b, &legacy_fg));
+        assert!(!is_recognized_gateway_status(
+            &lease,
+            addr_b,
+            &forged_unleased
+        ));
 
         // 3. Managed lease on port A with `.listen` = A matches A, rejects port B even with same PID!
         fs::write(&lease.pid, "4242").unwrap();
@@ -1707,16 +1965,36 @@ mod tests {
             &same_pid_stub
         ));
 
-        // 4. Legacy pre-v0.12.6 managed lease without `.listen` still matches HTTP 200 PID + lock.
+        // 4. Missing `.listen` WITHOUT OS-locked `live-gateways/` must NOT match either port,
+        //    preventing cross-port PID spoofing when `.listen` is removed.
         fs::remove_file(&lease.listen).unwrap();
+        assert!(!is_own_managed_status(&lease, addr_a, &same_pid_stub));
+        assert!(!is_own_managed_status(&lease, addr_b, &same_pid_stub));
+
+        // With OS-locked `live-gateways/<pid>-<portA>`, port A is verified while port B stays rejected.
+        let live_dir = dir.path().join("live-gateways");
+        fs::create_dir_all(&live_dir).unwrap();
+        let managed_stem = format!("4242-{}", addr_a.port());
+        fs::write(
+            live_dir.join(format!("{managed_stem}.json")),
+            json!({"pid": 4242, "address": addr_a.to_string(), "token": "tok-a"}).to_string(),
+        )
+        .unwrap();
+        let managed_live_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(live_dir.join(format!("{managed_stem}.lock")))
+            .unwrap();
+        managed_live_lock.try_lock_exclusive().unwrap();
         assert!(is_own_managed_status(&lease, addr_a, &same_pid_stub));
+        assert!(!is_own_managed_status(&lease, addr_b, &same_pid_stub));
+        drop(managed_live_lock);
         drop(run_lock);
         fs::remove_file(&lease.pid).unwrap();
         fs::remove_file(&lease.running).unwrap();
 
         // 5. OS-locked `live-gateways/<pid>-<port>` matches exact `(pid, port)` and rejects wrong port.
-        let live_dir = dir.path().join("live-gateways");
-        fs::create_dir_all(&live_dir).unwrap();
         let stem = format!("8888-{}", addr_a.port());
         fs::write(
             live_dir.join(format!("{stem}.json")),

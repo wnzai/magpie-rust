@@ -4076,3 +4076,591 @@ fn http_200_cross_port_pid_spoof_and_empty_ledger_status_rejected_while_multi_se
     assert_eq!(j2["running"], true, "{j2}");
     assert_eq!(j2["pid"], pid2, "{j2}");
 }
+
+#[test]
+fn down_propagates_final_ledger_flush_failure_and_preserves_legacy_compat() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_for = |home: &std::path::Path, extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home)
+            .args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run magpie-rust")
+    };
+
+    // 1. Legacy compatibility: empty `.running` (older pre-fix daemon) exits 0 on `down`.
+    {
+        use fs2::FileExt;
+        let legacy_home = tempfile::tempdir().unwrap();
+        let cfg_dir = legacy_home.path().join(".config").join("magpie-rust");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("magpie-rust.pid"), "99991").unwrap();
+        let run_path = cfg_dir.join("magpie-rust.running");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&run_path)
+            .unwrap();
+        lock_file.try_lock_exclusive().unwrap();
+        let pid_path = cfg_dir.join("magpie-rust.pid");
+        let releaser = std::thread::spawn(move || {
+            for _ in 0..80 {
+                if !pid_path.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(lock_file);
+        });
+        let down_legacy = run_for(legacy_home.path(), &[], &["down"]);
+        releaser.join().unwrap();
+        assert!(
+            down_legacy.status.success(),
+            "legacy empty .running must succeed on down: stderr={}",
+            String::from_utf8_lossy(&down_legacy.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&down_legacy.stdout).contains("Released gateway PID 99991")
+        );
+    }
+
+    // 2. Real managed gateway with mock upstream: normal `down` exits 0; read-only final flush
+    //    failure makes `down` exit non-zero with sanitized pending counts.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream_listener.set_nonblocking(true).unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (stop_up_tx, stop_up_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_up_tx, ready_up_rx) = mpsc::channel();
+    let up_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(upstream_listener).unwrap();
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#,
+                )
+            });
+            let _ = ready_up_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_up_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_up_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    assert!(
+        run_for(
+            home.path(),
+            &[],
+            &[
+                "init",
+                "--upstream",
+                &format!("http://{upstream_addr}"),
+                "--listen",
+                &gw_addr,
+            ],
+        )
+        .status
+        .success()
+    );
+
+    // 2a. Clean shutdown succeeds with exit 0.
+    let up1 = run_for(home.path(), &[], &["up"]);
+    assert!(
+        up1.status.success(),
+        "up1 failed: {}",
+        String::from_utf8_lossy(&up1.stderr)
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send_one = |tag: &str| {
+        rt.block_on(async {
+            let resp = http
+                .post(format!("http://{gw_addr}/v1/messages"))
+                .header("anthropic-version", "2023-06-01")
+                .header("x-api-key", "local")
+                .json(&serde_json::json!({
+                    "model": "claude-test",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": tag}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let _ = resp.bytes().await.unwrap();
+        });
+    };
+    send_one("clean-1");
+    let down1 = run_for(home.path(), &[], &["down"]);
+    assert!(
+        down1.status.success(),
+        "clean down must exit 0: stderr={}",
+        String::from_utf8_lossy(&down1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&down1.stdout).contains("Released gateway PID"));
+
+    // 2b. Final flush failure (read-only usage.jsonl) must make `down` exit non-zero
+    //     and report sanitized pending count from that instance.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let up2 = run_for(home.path(), &[], &["up"]);
+        assert!(
+            up2.status.success(),
+            "up2 failed: {}",
+            String::from_utf8_lossy(&up2.stderr)
+        );
+        send_one("ro-before");
+        let flushed: serde_json::Value = rt.block_on(async {
+            http.get(format!("http://{gw_addr}/api/status?flush=true"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        assert_eq!(flushed["usage_ledger"]["flush"]["persisted"], true);
+        let cfg_dir = home.path().join(".config").join("magpie-rust");
+        let jsonl = cfg_dir.join("usage.jsonl");
+        fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o444)).unwrap();
+
+        send_one("ro-pending");
+        let pending_st: serde_json::Value = rt.block_on(async {
+            http.get(format!("http://{gw_addr}/api/status?flush=true"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        });
+        assert_eq!(
+            pending_st["usage_ledger"]["flush"]["status"],
+            "pending_retry"
+        );
+        assert_eq!(pending_st["usage_ledger"]["flush"]["pending_events"], 1);
+
+        let down2 = run_for(home.path(), &[], &["down"]);
+        fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            !down2.status.success(),
+            "down MUST exit non-zero when final ledger flush fails! stdout={} stderr={}",
+            String::from_utf8_lossy(&down2.stdout),
+            String::from_utf8_lossy(&down2.stderr)
+        );
+        let err_text = String::from_utf8_lossy(&down2.stderr);
+        assert!(
+            err_text.contains("status=pending_retry") && err_text.contains("pending_events=1"),
+            "down stderr must report sanitized pending counts: {err_text}"
+        );
+    }
+
+    let _ = stop_up_tx.send(());
+    let _ = up_thread.join();
+}
+
+#[test]
+fn missing_listen_unleased_spoof_and_foreground_auth_status_boundaries() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_for = |home: &std::path::Path, extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home)
+            .args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run magpie-rust")
+    };
+
+    // 1. Managed gateway on port A; delete `.listen`; port B spoofs A's PID ->
+    //    `up --listen B` must fail (not Already running), while `up --listen A` succeeds.
+    let home_a = tempfile::tempdir().unwrap();
+    let probe_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = probe_a.local_addr().unwrap().to_string();
+    drop(probe_a);
+    assert!(
+        run_for(
+            home_a.path(),
+            &[],
+            &[
+                "init",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--listen",
+                &addr_a
+            ],
+        )
+        .status
+        .success()
+    );
+    let up_a = run_for(home_a.path(), &[], &["up"]);
+    assert!(
+        up_a.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_a.stderr)
+    );
+    let cfg_a = home_a.path().join(".config").join("magpie-rust");
+    let pid_a: u64 = fs::read_to_string(cfg_a.join("magpie-rust.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    fs::remove_file(cfg_a.join("magpie-rust.listen")).unwrap();
+
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let addr_b = listener_b.local_addr().unwrap().to_string();
+    let (stop_b_tx, stop_b_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_b_tx, ready_b_rx) = mpsc::channel();
+    let thread_b = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener_b).unwrap();
+            let body = format!(r#"{{"pid":{pid_a},"upstreams":[]}}"#);
+            let app = axum::Router::new().route(
+                "/api/status",
+                axum::routing::get(move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            );
+            let _ = ready_b_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_b_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_b_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let up_b = run_for(home_a.path(), &[], &["up", "--listen", &addr_b]);
+    assert!(
+        !up_b.status.success(),
+        "up --listen B must fail when .listen is missing and B spoofs A's PID! stdout={} stderr={}",
+        String::from_utf8_lossy(&up_b.stdout),
+        String::from_utf8_lossy(&up_b.stderr)
+    );
+    let up_a_again = run_for(home_a.path(), &[], &["up", "--listen", &addr_a]);
+    assert!(
+        up_a_again.status.success()
+            && String::from_utf8_lossy(&up_a_again.stdout).contains("Already running"),
+        "up --listen A must still confirm ownership via live-gateways/: stdout={} stderr={}",
+        String::from_utf8_lossy(&up_a_again.stdout),
+        String::from_utf8_lossy(&up_a_again.stderr)
+    );
+    assert!(run_for(home_a.path(), &[], &["down"]).status.success());
+    let _ = stop_b_tx.send(());
+    let _ = thread_b.join();
+
+    // 2. Unleased external spoof returning matching `state_path` and core fields must report
+    //    `running=false`, `pid=null`, `ownership="unknown"` and human `? Unknown`.
+    let home_c = tempfile::tempdir().unwrap();
+    let expected_state = home_c
+        .path()
+        .join(".config")
+        .join("magpie-rust")
+        .join("usage-state.json")
+        .display()
+        .to_string();
+    let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_c.set_nonblocking(true).unwrap();
+    let addr_c = listener_c.local_addr().unwrap().to_string();
+    let (stop_c_tx, stop_c_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_c_tx, ready_c_rx) = mpsc::channel();
+    let thread_c = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener_c).unwrap();
+            let body = serde_json::json!({
+                "pid": 777,
+                "upstreams": [],
+                "failover_count": 0,
+                "recent_requests": [],
+                "usage_ledger": {
+                    "totals": {"requests": 3},
+                    "state_path": expected_state,
+                }
+            })
+            .to_string();
+            let app = axum::Router::new().route(
+                "/api/status",
+                axum::routing::get(move || {
+                    let body = body.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            );
+            let _ = ready_c_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_c_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_c_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let st_c = run_for(
+        home_c.path(),
+        &[("MAGPIE_RUST_LISTEN", &addr_c)],
+        &["status", "--json", "--offline"],
+    );
+    assert!(st_c.status.success());
+    let st_c_json: serde_json::Value = serde_json::from_slice(&st_c.stdout).unwrap();
+    assert_eq!(st_c_json["running"], false, "{st_c_json}");
+    assert!(st_c_json["pid"].is_null(), "{st_c_json}");
+    assert_eq!(st_c_json["ownership"], "unknown", "{st_c_json}");
+
+    let st_c_human = run_for(
+        home_c.path(),
+        &[("MAGPIE_RUST_LISTEN", &addr_c)],
+        &["status", "--offline"],
+    );
+    assert!(st_c_human.status.success());
+    let human_text = String::from_utf8_lossy(&st_c_human.stdout);
+    assert!(
+        human_text.contains("? Unknown"),
+        "expected ? Unknown for unverified listener, got: {human_text}"
+    );
+    let _ = stop_c_tx.send(());
+    let _ = thread_c.join();
+
+    // 3. Foreground `serve` with `share on --require-key-local`: unauth HTTP returns 401,
+    //    same HOME `status --json` recognizes running+pid, other HOME reports unknown.
+    let home_fg = tempfile::tempdir().unwrap();
+    let home_other = tempfile::tempdir().unwrap();
+    assert!(
+        run_for(home_fg.path(), &[], &["share", "on", "--require-key-local"],)
+            .status
+            .success()
+    );
+    use std::io::{BufRead, BufReader};
+    let mut fg_cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+            fg_cmd.env_remove(k);
+        }
+    }
+    let mut fg_child = fg_cmd
+        .env("HOME", home_fg.path())
+        .env("USERPROFILE", home_fg.path())
+        .env("MAGPIE_RUST_HOME", home_fg.path())
+        .args([
+            "serve",
+            "--upstream",
+            "http://127.0.0.1:9",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn foreground auth serve");
+    let fg_pid = fg_child.id();
+    let stderr = fg_child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&ready_line).unwrap();
+    assert_eq!(ready["event"], "listening", "{ready_line}");
+    let fg_addr = ready["address"].as_str().unwrap().to_owned();
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).is_ok_and(|n| n > 0) {
+            sink.clear();
+        }
+    });
+
+    // Unauthenticated HTTP must still return 401.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let unauth_status = rt.block_on(async {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get(format!("http://{fg_addr}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert_eq!(unauth_status, reqwest::StatusCode::UNAUTHORIZED);
+
+    // Same HOME recognizes its foreground authenticated serve.
+    let st_own = run_for(
+        home_fg.path(),
+        &[("MAGPIE_RUST_LISTEN", &fg_addr)],
+        &["status", "--json", "--offline"],
+    );
+    // Another HOME must NOT claim ownership.
+    let st_other = run_for(
+        home_other.path(),
+        &[("MAGPIE_RUST_LISTEN", &fg_addr)],
+        &["status", "--json", "--offline"],
+    );
+    let _ = fg_child.kill();
+    let _ = fg_child.wait();
+
+    assert!(st_own.status.success());
+    let own_json: serde_json::Value = serde_json::from_slice(&st_own.stdout).unwrap();
+    assert_eq!(own_json["running"], true, "{own_json}");
+    assert_eq!(own_json["pid"], fg_pid, "{own_json}");
+    assert_eq!(own_json["ownership"], "confirmed", "{own_json}");
+
+    assert!(st_other.status.success());
+    let other_json: serde_json::Value = serde_json::from_slice(&st_other.stdout).unwrap();
+    assert_eq!(other_json["running"], false, "{other_json}");
+    assert!(other_json["pid"].is_null(), "{other_json}");
+    assert_eq!(other_json["ownership"], "unknown", "{other_json}");
+}
+
+#[test]
+fn quota_lock_failure_distinguishes_readonly_recoverable_and_unsynchronized() {
+    let run_for = |home: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home)
+            .args(args)
+            .output()
+            .expect("run magpie-rust")
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config").join("magpie-rust");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    // Seed a valid persisted ledger file directly without starting any daemon.
+    let event = serde_json::json!({
+        "time_unix_ms": 1_750_000_000_000u64,
+        "provider": "mock-p",
+        "agent": "claude",
+        "client": "claude",
+        "model": "claude-test",
+        "route": "/v1/messages",
+        "status": 200,
+        "failed": false,
+        "failover": false,
+        "input_bytes": 32,
+        "output_bytes": 64,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "estimated_input_tokens": 0,
+        "estimated_output_tokens": 0,
+        "cost_usd": 0.0,
+        "priced": false,
+        "cache_saved_usd": 0.0,
+        "ttfb_ms": 1.0,
+        "duration_ms": 2.0
+    });
+    fs::write(cfg_dir.join("usage.jsonl"), format!("{event}\n")).unwrap();
+
+    // 1. Healthy writable dir -> locked & disk_synced=true.
+    let q_ok = run_for(home.path(), &["quota", "--json", "--offline"]);
+    assert!(q_ok.status.success());
+    let j_ok: serde_json::Value = serde_json::from_slice(&q_ok.stdout).unwrap();
+    assert_eq!(j_ok["totals"]["requests"], 1, "{j_ok}");
+    assert_eq!(j_ok["lock_status"], "locked", "{j_ok}");
+    assert_eq!(j_ok["ledger_sync"], "synced", "{j_ok}");
+    assert_eq!(j_ok["disk_synced"], true, "{j_ok}");
+
+    // 2. Corrupt `usage.lock` (directory) -> unsynchronized & disk_synced=false.
+    let lock_path = cfg_dir.join("usage.lock");
+    let _ = fs::remove_file(&lock_path);
+    fs::create_dir(&lock_path).unwrap();
+    let q_bad = run_for(home.path(), &["quota", "--json", "--offline"]);
+    assert!(q_bad.status.success());
+    let j_bad: serde_json::Value = serde_json::from_slice(&q_bad.stdout).unwrap();
+    assert_eq!(j_bad["totals"]["requests"], 1, "{j_bad}");
+    assert_eq!(j_bad["lock_status"], "unsynchronized", "{j_bad}");
+    assert_eq!(j_bad["ledger_sync"], "unsynchronized", "{j_bad}");
+    assert_eq!(j_bad["disk_synced"], false, "{j_bad}");
+    fs::remove_dir(&lock_path).unwrap();
+
+    // 3. Read-only directory (`0555`) -> read-only quota remains usable and reports
+    //    `readonly_recoverable` / `readonly_unlocked` without falsely claiming disk_synced=true.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let q_ro = run_for(home.path(), &["quota", "--json", "--offline"]);
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            q_ro.status.success(),
+            "read-only quota must stay usable: stderr={}",
+            String::from_utf8_lossy(&q_ro.stderr)
+        );
+        let j_ro: serde_json::Value = serde_json::from_slice(&q_ro.stdout).unwrap();
+        assert_eq!(j_ro["totals"]["requests"], 1, "{j_ro}");
+        assert_eq!(j_ro["lock_status"], "readonly_recoverable", "{j_ro}");
+        assert_eq!(j_ro["ledger_sync"], "readonly_unlocked", "{j_ro}");
+        assert_eq!(j_ro["disk_synced"], false, "{j_ro}");
+    }
+}

@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -569,6 +569,71 @@ impl Drop for FileLockGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum LockState {
+    Locked = 0,
+    ReadOnlyRecoverable = 1,
+    Unsynchronized = 2,
+}
+
+impl LockState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ReadOnlyRecoverable,
+            2 => Self::Unsynchronized,
+            _ => Self::Locked,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Locked => "locked",
+            Self::ReadOnlyRecoverable => "readonly_recoverable",
+            Self::Unsynchronized => "unsynchronized",
+        }
+    }
+}
+
+fn is_invalid_lock_target(lock_path: &Path) -> bool {
+    match fs::metadata(lock_path) {
+        Ok(meta) => !meta.is_file(),
+        Err(_) => match fs::symlink_metadata(lock_path) {
+            Ok(meta) => meta.file_type().is_symlink() || !meta.is_file(),
+            Err(_) => false,
+        },
+    }
+}
+
+fn is_readonly_io_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(13 | 30)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 19)) {
+        return true;
+    }
+    false
+}
+
+fn classify_lock_error(lock_path: &Path, err: &io::Error) -> LockState {
+    if is_invalid_lock_target(lock_path) {
+        return LockState::Unsynchronized;
+    }
+    if is_readonly_io_error(err) {
+        LockState::ReadOnlyRecoverable
+    } else {
+        LockState::Unsynchronized
+    }
+}
+
 fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     let resolved = crate::paths::resolve_for_write(path)?;
     let file = OpenOptions::new()
@@ -827,6 +892,24 @@ impl FlushOutcome {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        status: FlushStatus,
+        pending_events: usize,
+        state_dirty: bool,
+        degraded: bool,
+        dropped_events: usize,
+    ) -> Self {
+        Self {
+            status,
+            pending_events,
+            state_dirty,
+            degraded,
+            dropped_events,
+            pending: None,
+        }
+    }
+
     pub fn is_persisted(&self) -> bool {
         self.status == FlushStatus::Persisted
     }
@@ -923,6 +1006,7 @@ struct LedgerFlusher {
     queue: Arc<FlusherQueue>,
     has_pending_io: Arc<AtomicBool>,
     last_flush_failed: Arc<AtomicBool>,
+    lock_state: Arc<AtomicU8>,
     /// Unflushed records held locally across write failures (drained strictly BEFORE `queue.pending`).
     retry_buf: VecDeque<QueuedRecord>,
     /// Snapshot tracking ONLY events actually committed to `usage.jsonl` (exact prefix match).
@@ -1058,8 +1142,14 @@ impl LedgerFlusher {
         log_errors: bool,
     ) -> bool {
         let _lock = match acquire_flusher_lock(lock_file, &self.lock_path) {
-            Ok(guard) => guard,
+            Ok(guard) => {
+                self.lock_state
+                    .store(LockState::Locked as u8, Ordering::Release);
+                guard
+            }
             Err(err) => {
+                let classified = classify_lock_error(&self.lock_path, &err);
+                self.lock_state.store(classified as u8, Ordering::Release);
                 self.last_write_failed = true;
                 self.last_flush_failed.store(true, Ordering::Release);
                 if self.should_log_error(true) {
@@ -1067,6 +1157,7 @@ impl LedgerFlusher {
                         "event": "usage_ledger_write_failed",
                         "file": "usage.lock",
                         "path": self.lock_path.display().to_string(),
+                        "lock_status": classified.as_str(),
                         "error": err.to_string(),
                     }));
                 }
@@ -1346,6 +1437,7 @@ pub struct UsageLedger {
     state: Arc<Mutex<LedgerState>>,
     has_pending_io: Arc<AtomicBool>,
     last_flush_failed: Arc<AtomicBool>,
+    lock_state: Arc<AtomicU8>,
     queue: Option<Arc<FlusherQueue>>,
     flusher_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     persistence_degraded: bool,
@@ -1383,23 +1475,35 @@ impl UsageLedger {
     where
         F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>>,
     {
-        let (jsonl_path, state_path, epoch_path, lock_path, lock_file) = match config_dir {
-            Some(dir) if dir_usable(&dir) => {
-                let lock_path = dir.join("usage.lock");
-                let lock_file = open_lock_file(&lock_path).ok();
-                (
-                    Some(dir.join("usage.jsonl")),
-                    Some(dir.join("usage-state.json")),
-                    Some(dir.join("usage-reset.epoch")),
-                    Some(lock_path),
-                    lock_file,
-                )
-            }
-            _ => (None, None, None, None, None),
+        let (jsonl_path, state_path, epoch_path, lock_path, lock_file, mut initial_lock_state) =
+            match config_dir {
+                Some(dir) if dir_usable(&dir) => {
+                    let lock_path = dir.join("usage.lock");
+                    let (lock_file, lock_state) = match open_lock_file(&lock_path) {
+                        Ok(f) => (Some(f), LockState::Locked),
+                        Err(err) => (None, classify_lock_error(&lock_path, &err)),
+                    };
+                    (
+                        Some(dir.join("usage.jsonl")),
+                        Some(dir.join("usage-state.json")),
+                        Some(dir.join("usage-reset.epoch")),
+                        Some(lock_path),
+                        lock_file,
+                        lock_state,
+                    )
+                }
+                _ => (None, None, None, None, None, LockState::Locked),
+            };
+        let _guard = match (&lock_file, &lock_path) {
+            (Some(f), Some(lp)) => match FileLockGuard::lock_exclusive(f) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    initial_lock_state = classify_lock_error(lp, &err);
+                    None
+                }
+            },
+            _ => None,
         };
-        let _guard = lock_file
-            .as_ref()
-            .and_then(|f| FileLockGuard::lock_exclusive(f).ok());
         let seen_epoch = read_reset_epoch(epoch_path.as_deref());
         let epoch_stamp = epoch_path.as_deref().and_then(stat_epoch_file);
         let snapshot = load_snapshot(state_path.as_deref(), jsonl_path.as_deref());
@@ -1410,6 +1514,7 @@ impl UsageLedger {
             .map(|m| m.len());
         drop(_guard);
 
+        let initial_lock_failed = initial_lock_state != LockState::Locked;
         let flushed_snapshot = snapshot.clone();
         let state = Arc::new(Mutex::new(LedgerState {
             snapshot,
@@ -1418,7 +1523,8 @@ impl UsageLedger {
             epoch_stamp,
         }));
         let has_pending_io = Arc::new(AtomicBool::new(false));
-        let last_flush_failed = Arc::new(AtomicBool::new(false));
+        let last_flush_failed = Arc::new(AtomicBool::new(initial_lock_failed));
+        let lock_state = Arc::new(AtomicU8::new(initial_lock_state as u8));
 
         let (queue, flusher_handle) = if let (Some(jp), Some(sp), Some(ep), Some(lp)) = (
             jsonl_path.clone(),
@@ -1427,6 +1533,9 @@ impl UsageLedger {
             lock_path,
         ) {
             let queue = Arc::new(FlusherQueue::new());
+            if initial_lock_failed && let Ok(mut q) = queue.mu.lock() {
+                q.last_flush_outcome.status = FlushStatus::PendingRetry;
+            }
             let flusher = LedgerFlusher {
                 jsonl_path: jp,
                 state_path: sp,
@@ -1436,6 +1545,7 @@ impl UsageLedger {
                 queue: Arc::clone(&queue),
                 has_pending_io: Arc::clone(&has_pending_io),
                 last_flush_failed: Arc::clone(&last_flush_failed),
+                lock_state: Arc::clone(&lock_state),
                 retry_buf: VecDeque::new(),
                 flushed_snapshot,
                 seen_epoch,
@@ -1444,7 +1554,7 @@ impl UsageLedger {
                 state_dirty: false,
                 last_state_flush: None,
                 last_err_logged: None,
-                last_write_failed: false,
+                last_write_failed: initial_lock_failed,
             };
             match spawn_flusher(Box::new(move || flusher.run(lock_file))) {
                 Ok(handle) => (Some(queue), Some(handle)),
@@ -1466,6 +1576,7 @@ impl UsageLedger {
             state,
             has_pending_io,
             last_flush_failed,
+            lock_state,
             queue,
             flusher_handle: Mutex::new(flusher_handle),
             persistence_degraded: false,
@@ -1506,6 +1617,7 @@ impl UsageLedger {
                     })),
                     has_pending_io: Arc::new(AtomicBool::new(false)),
                     last_flush_failed: Arc::new(AtomicBool::new(false)),
+                    lock_state: Arc::new(AtomicU8::new(LockState::Unsynchronized as u8)),
                     queue: None,
                     flusher_handle: Mutex::new(None),
                     persistence_degraded: true,
@@ -1971,17 +2083,33 @@ impl UsageLedger {
                 (q.dropped_epoch == state.seen_epoch).then_some(q.dropped_events)
             })
             .unwrap_or(0);
+        let lock_state = LockState::from_u8(self.lock_state.load(Ordering::Acquire));
+        let lock_status = if self.persistence_degraded {
+            "degraded"
+        } else if self.queue.is_none() {
+            "in_memory"
+        } else {
+            lock_state.as_str()
+        };
+        let flush_failed = self.last_flush_failed.load(Ordering::Acquire);
+        let pending_io = self.has_pending_io.load(Ordering::Acquire);
         let persistence_status = if self.persistence_degraded {
             "degraded"
         } else if self.queue.is_none() {
             "in_memory"
         } else if dropped_events > 0 {
             "dropped"
-        } else if self.last_flush_failed.load(Ordering::Acquire) {
+        } else if flush_failed {
             "pending_retry"
         } else {
             "active"
         };
+        let disk_synced = self.queue.is_some()
+            && !self.persistence_degraded
+            && dropped_events == 0
+            && !flush_failed
+            && !pending_io
+            && lock_state == LockState::Locked;
         let mut out = json!({
             "totals": bucket_with_cache_metrics(&snap.totals),
             "by_provider": buckets_with_metrics(&snap.by_provider),
@@ -1996,6 +2124,8 @@ impl UsageLedger {
             "jsonl_path": self.jsonl_path.as_ref().map(|p| p.display().to_string()),
             "state_path": self.state_path.as_ref().map(|p| p.display().to_string()),
             "persistence_status": persistence_status,
+            "lock_status": lock_status,
+            "disk_synced": disk_synced,
             "dropped_events": dropped_events,
         });
         if self.persistence_degraded {
@@ -2509,7 +2639,14 @@ pub fn query_live_status() -> Option<Value> {
     probe_live_status().0
 }
 
-fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>) {
+#[derive(Debug, Default)]
+struct LiveFlushSummary {
+    pending_events: usize,
+    dropped_events: usize,
+    unpersisted: bool,
+}
+
+fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>, LiveFlushSummary) {
     let mut targets: Vec<(SocketAddr, Option<String>)> = ledger_dir()
         .map(|d| discover_live_endpoints(&d))
         .unwrap_or_default();
@@ -2519,13 +2656,13 @@ fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>) {
         targets.push((fallback, None));
     }
     if targets.is_empty() {
-        return (None, Vec::new());
+        return (None, Vec::new(), LiveFlushSummary::default());
     }
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return (None, Vec::new());
+        return (None, Vec::new(), LiveFlushSummary::default());
     };
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
@@ -2534,13 +2671,14 @@ fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>) {
         .timeout(Duration::from_millis(2_000))
         .build()
     else {
-        return (None, Vec::new());
+        return (None, Vec::new(), LiveFlushSummary::default());
     };
     let expected_state_path =
         ledger_dir().map(|d| d.join("usage-state.json").display().to_string());
     rt.block_on(async {
         let mut matched: Vec<Value> = Vec::new();
         let mut pending = Vec::new();
+        let mut summary = LiveFlushSummary::default();
         let mut fallback_any: Option<Value> = None;
         for (probe_addr, token) in targets {
             let mut req = client.get(format!("http://{probe_addr}/api/status?flush=true"));
@@ -2566,6 +2704,27 @@ fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>) {
                     == Some(exp)
             });
             if matches_home {
+                if let Some(flush) = val.pointer("/usage_ledger/flush") {
+                    let status = flush.get("status").and_then(Value::as_str);
+                    let persisted = flush.get("persisted").and_then(Value::as_bool);
+                    let degraded = flush
+                        .get("degraded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let pe = flush
+                        .get("pending_events")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let de = flush
+                        .get("dropped_events")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    summary.pending_events = summary.pending_events.saturating_add(pe);
+                    summary.dropped_events = summary.dropped_events.saturating_add(de);
+                    if persisted == Some(false) && (status != Some("unavailable") || degraded) {
+                        summary.unpersisted = true;
+                    }
+                }
                 if let Some(overlay) = val.pointer_mut("/usage_ledger/flush/pending")
                     && let Ok(usage) = serde_json::from_value::<PendingUsage>(overlay.take())
                 {
@@ -2581,7 +2740,7 @@ fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>) {
             1 => matched.pop(),
             _ => None,
         };
-        (status, pending)
+        (status, pending, summary)
     })
 }
 
@@ -2727,6 +2886,10 @@ struct QuotaReport {
     live_status: Option<Value>,
     jsonl: Option<PathBuf>,
     state: Option<PathBuf>,
+    ledger_sync: &'static str,
+    lock_status: &'static str,
+    disk_synced: bool,
+    pending_events: usize,
 }
 
 fn collect_quota_report(
@@ -2748,15 +2911,28 @@ fn collect_quota_report(
     // Flush before taking usage.lock. A gateway's in-memory snapshot can omit
     // other writers, so use the shared disk prefix plus only uncommitted events.
     let mut attempts = 0;
-    let (live_status, snap, today_totals, window_events) = loop {
-        let (live_status, pending) = probe_live_status();
-        let lock_file = dir
-            .as_deref()
-            .filter(|d| d.is_dir())
-            .and_then(|d| open_lock_file(&d.join("usage.lock")).ok());
-        let _guard = lock_file
-            .as_ref()
-            .and_then(|f| FileLockGuard::lock_exclusive(f).ok());
+    let (live_status, snap, today_totals, window_events, dir_exists, lock_state, live_flush) = loop {
+        let (live_status, pending, live_flush) = probe_live_status();
+        let dir_exists = dir.as_deref().is_some_and(Path::is_dir);
+        let (lock_file, mut lock_state) = if let Some(d) = dir.as_deref().filter(|d| d.is_dir()) {
+            let lp = d.join("usage.lock");
+            match open_lock_file(&lp) {
+                Ok(f) => (Some(f), LockState::Locked),
+                Err(err) => (None, classify_lock_error(&lp, &err)),
+            }
+        } else {
+            (None, LockState::Locked)
+        };
+        let _guard = match (&lock_file, dir.as_deref()) {
+            (Some(f), Some(d)) => match FileLockGuard::lock_exclusive(f) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    lock_state = classify_lock_error(&d.join("usage.lock"), &err);
+                    None
+                }
+            },
+            _ => None,
+        };
         // A retry may have committed the overlay after the HTTP response.
         // Re-probe instead of adding the same events to the newer disk prefix.
         if !pending.is_empty() {
@@ -2804,7 +2980,35 @@ fn collect_quota_report(
         if window == TimeWindow::Today {
             today_totals = snap.totals.clone();
         }
-        break (live_status, snap, today_totals, window_events);
+        break (
+            live_status,
+            snap,
+            today_totals,
+            window_events,
+            dir_exists,
+            lock_state,
+            live_flush,
+        );
+    };
+    let lock_status = if dir_exists {
+        lock_state.as_str()
+    } else {
+        "not_configured"
+    };
+    let disk_synced = lock_state == LockState::Locked
+        && !live_flush.unpersisted
+        && live_flush.pending_events == 0
+        && live_flush.dropped_events == 0;
+    let ledger_sync = if live_flush.unpersisted
+        || live_flush.pending_events > 0
+        || live_flush.dropped_events > 0
+        || lock_state == LockState::Unsynchronized
+    {
+        "unsynchronized"
+    } else if lock_state == LockState::ReadOnlyRecoverable {
+        "readonly_unlocked"
+    } else {
+        "synced"
     };
     let expected_state_path = state.as_ref().map(|p| p.display().to_string());
     let live_matches_home = live_status
@@ -2928,6 +3132,10 @@ fn collect_quota_report(
         live_status: live_matches_home.then_some(live_status).flatten(),
         jsonl,
         state,
+        ledger_sync,
+        lock_status,
+        disk_synced,
+        pending_events: live_flush.pending_events,
     })
 }
 
@@ -2998,6 +3206,10 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             "privacy": report.privacy_json,
             "jsonl_path": report.jsonl.as_ref().map(|p| p.display().to_string()),
             "state_path": report.state.as_ref().map(|p| p.display().to_string()),
+            "ledger_sync": report.ledger_sync,
+            "lock_status": report.lock_status,
+            "disk_synced": report.disk_synced,
+            "pending_events": report.pending_events,
         });
         println!(
             "{}",
@@ -3013,6 +3225,19 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
 fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
     let snap = &report.snap;
     let tty = io::stdout().is_terminal();
+
+    if report.ledger_sync == "unsynchronized" {
+        println!(
+            "! Usage ledger is unsynchronized (lock_status={}, pending_events={}, disk_synced=false).",
+            report.lock_status, report.pending_events
+        );
+        println!();
+    } else if report.ledger_sync == "readonly_unlocked" {
+        println!(
+            "! Usage ledger opened read-only without lock (lock_status=readonly_recoverable, disk_synced=false)."
+        );
+        println!();
+    }
 
     if !report.alerts.is_empty() {
         for alert in &report.alerts {
@@ -4551,5 +4776,48 @@ mod tests {
         let state_disk: LedgerSnapshot =
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(state_disk.totals.requests, 4);
+    }
+
+    #[test]
+    fn lock_failure_distinguishes_unsynchronized_directory_from_readonly_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_dir = dir.path().join("usage.lock");
+        fs::create_dir(&lock_dir).unwrap();
+
+        // Opening when `usage.lock` is a directory must NOT falsely claim active/synced.
+        let ledger = UsageLedger::try_open(Some(dir.path().to_path_buf())).unwrap();
+        let st_bad = ledger.status_json();
+        assert_eq!(st_bad["lock_status"], "unsynchronized");
+        assert_eq!(st_bad["persistence_status"], "pending_retry");
+        assert_eq!(st_bad["disk_synced"], false);
+
+        // Removing the bogus directory and flushing recovers cleanly.
+        fs::remove_dir(&lock_dir).unwrap();
+        assert!(ledger.flush().is_persisted());
+        let st_ok = ledger.status_json();
+        assert_eq!(st_ok["lock_status"], "locked");
+        assert_eq!(st_ok["persistence_status"], "active");
+        assert_eq!(st_ok["disk_synced"], true);
+        assert!(ledger.shutdown().is_persisted());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(ro_dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_ledger = UsageLedger::try_open(Some(ro_dir.path().to_path_buf())).unwrap();
+            let st_ro = ro_ledger.status_json();
+            assert_eq!(st_ro["lock_status"], "readonly_recoverable");
+            assert_eq!(st_ro["persistence_status"], "pending_retry");
+            assert_eq!(st_ro["disk_synced"], false);
+
+            fs::set_permissions(ro_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ro_ledger.flush().is_persisted());
+            let st_recovered = ro_ledger.status_json();
+            assert_eq!(st_recovered["lock_status"], "locked");
+            assert_eq!(st_recovered["persistence_status"], "active");
+            assert_eq!(st_recovered["disk_synced"], true);
+            assert!(ro_ledger.shutdown().is_persisted());
+        }
     }
 }

@@ -893,7 +893,7 @@ async fn serve(
         return Err("no upstream configured. Run magpie-rust setup or add a provider.".into());
     }
     let oauth = Arc::new(oauth::OAuthManager::new(registry_path));
-    let _managed = background::running_lock()?;
+    let mut _managed = background::running_lock()?;
     let usage_ledger = Arc::new(ledger::UsageLedger::try_open(ledger::ledger_dir())?);
     let alt_port = if config.listen.port() < u16::MAX {
         config.listen.port() + 1
@@ -996,7 +996,10 @@ async fn serve(
     )
     .with_graceful_shutdown(background::shutdown())
     .await;
-    shutdown_ledger.shutdown().check_shutdown()?;
+    let shutdown_outcome = shutdown_ledger.shutdown();
+    background::record_shutdown_result(_managed.as_mut(), &shutdown_outcome);
+    drop(_managed);
+    shutdown_outcome.check_shutdown()?;
     result?;
     Ok(())
 }
