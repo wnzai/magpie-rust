@@ -102,16 +102,43 @@ pub(crate) fn ensure_writable(path: &Path) -> io::Result<()> {
         ));
     }
     // A rename only checks the directory. Probe the file itself without truncating it.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("{} is not writable: {err}", path.display()),
-            )
-        })?;
-    Ok(())
+    #[cfg(windows)]
+    {
+        let mut attempt = 0usize;
+        loop {
+            match fs::OpenOptions::new().write(true).open(path) {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    let transient = err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32));
+                    let readonly = fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
+                    if attempt < 15 && transient && !readonly {
+                        let delay_ms = (((attempt + 1) as u64) * 5).min(20);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("{} is not writable: {err}", path.display()),
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!("{} is not writable: {err}", path.display()),
+                )
+            })?;
+        Ok(())
+    }
 }
 
 pub(crate) fn resolve_for_write(path: &Path) -> io::Result<ResolvedFile> {
@@ -160,12 +187,42 @@ pub(crate) fn write_atomic(
     mode: Option<u32>,
 ) -> io::Result<()> {
     let (tmp, target) = prepare_write(path, data, mode)?;
-    let result = if new {
-        tmp.persist_noclobber(path)
-    } else {
+    if new {
+        return tmp
+            .persist_noclobber(path)
+            .map(|_| ())
+            .map_err(|e| strip_temp_path(&e.error));
+    }
+    #[cfg(windows)]
+    {
+        let mut tmp = tmp;
+        let mut attempt = 0usize;
+        loop {
+            match tmp.persist(&target) {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    let err = strip_temp_path(&e.error);
+                    let transient = err.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32));
+                    let readonly = fs::metadata(&target).is_ok_and(|m| m.permissions().readonly());
+                    if attempt < 15 && transient && !readonly {
+                        tmp = e.file;
+                        let delay_ms = (((attempt + 1) as u64) * 5).min(20);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
         tmp.persist(target)
-    };
-    result.map(|_| ()).map_err(|e| strip_temp_path(&e.error))
+            .map(|_| ())
+            .map_err(|e| strip_temp_path(&e.error))
+    }
 }
 
 pub fn config_path() -> Option<PathBuf> {

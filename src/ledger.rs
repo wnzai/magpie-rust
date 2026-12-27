@@ -480,6 +480,7 @@ const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EpochStamp {
+    created: Option<SystemTime>,
     modified: Option<SystemTime>,
     len: u64,
     ino: u64,
@@ -495,6 +496,7 @@ fn stat_epoch_file(path: &Path) -> Option<EpochStamp> {
     #[cfg(not(unix))]
     let ino = 0;
     Some(EpochStamp {
+        created: meta.created().ok(),
         modified: meta.modified().ok(),
         len: meta.len(),
         ino,
@@ -548,9 +550,31 @@ fn open_lock_file(path: &Path) -> io::Result<fs::File> {
 }
 
 fn read_reset_epoch(path: Option<&Path>) -> u64 {
-    path.and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+    let Some(p) = path else {
+        return 0;
+    };
+    #[cfg(windows)]
+    let text = {
+        let mut attempt = 0usize;
+        loop {
+            match fs::read_to_string(p) {
+                Ok(s) => break Some(s),
+                Err(err)
+                    if attempt < 15
+                        && (err.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32))) =>
+                {
+                    let delay_ms = (((attempt + 1) as u64) * 5).min(20);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    attempt += 1;
+                }
+                Err(_) => break None,
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let text = fs::read_to_string(p).ok();
+    text.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
 }
 
 fn write_reset_epoch(path: &Path, epoch: u64) -> io::Result<()> {
@@ -593,6 +617,34 @@ fn file_missing_trailing_newline(file: &mut fs::File, orig_len: Option<u64>) -> 
     missing
 }
 
+fn remove_file_resilient(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut attempt = 0usize;
+        loop {
+            match fs::remove_file(path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err)
+                    if attempt < 15
+                        && (err.kind() == io::ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32)))
+                        && !fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) =>
+                {
+                    let delay_ms = (((attempt + 1) as u64) * 5).min(20);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
+}
+
 /// Atomically clears persisted usage ledger files and bumps the reset epoch under
 /// `usage.lock` so any running gateway resets its in-memory ledger before applying
 /// subsequent events or serving status/quota reads.
@@ -630,14 +682,14 @@ pub fn reset_ledger_dir(dir: &Path) -> Result<(), String> {
         crate::paths::write_atomic(&jsonl_path, b"", false, Some(0o600))
             .map_err(|e| format!("cannot clear {}: {e}", jsonl_path.display()))?;
     } else if jsonl.exists {
-        fs::remove_file(&jsonl_path)
+        remove_file_resilient(&jsonl_path)
             .map_err(|e| format!("cannot remove {}: {e}", jsonl_path.display()))?;
     }
     if state.is_symlink {
         write_snapshot(&state_path, &LedgerSnapshot::default())
             .map_err(|e| format!("cannot clear {}: {e}", state_path.display()))?;
     } else if state.exists {
-        fs::remove_file(&state_path)
+        remove_file_resilient(&state_path)
             .map_err(|e| format!("cannot remove {}: {e}", state_path.display()))?;
     }
     Ok(())
@@ -1073,17 +1125,12 @@ impl UsageLedger {
         }
     }
 
-    /// Checks `usage-reset.epoch` using stat-before-read on Unix so unchanged or absent
-    /// epoch files never open/read disk on the hot path, with a single `state` lock acquisition.
+    /// Checks `usage-reset.epoch` using stat-before-read (`fs::metadata`, which uses
+    /// `GetFileAttributesExW` on Windows without opening conflicting file handles) so
+    /// unchanged or absent epoch files never open/read disk on the hot path.
     fn lock_synced(&self, poke_flusher: bool) -> std::sync::MutexGuard<'_, LedgerState> {
         let current_stamp = self.epoch_path.as_deref().and_then(stat_epoch_file);
-        #[cfg(not(unix))]
-        let prefetched_epoch = current_stamp
-            .is_some()
-            .then(|| read_reset_epoch(self.epoch_path.as_deref()));
-
         let mut state = self.state.lock().expect("usage ledger poisoned");
-        #[cfg(unix)]
         if current_stamp != state.epoch_stamp {
             let disk_epoch = if current_stamp.is_some() {
                 read_reset_epoch(self.epoch_path.as_deref())
@@ -1091,13 +1138,6 @@ impl UsageLedger {
                 0
             };
             Self::apply_epoch_reset(&mut state, current_stamp, disk_epoch);
-        }
-        #[cfg(not(unix))]
-        {
-            let disk_epoch = prefetched_epoch.unwrap_or(0);
-            if current_stamp != state.epoch_stamp || disk_epoch > state.seen_epoch {
-                Self::apply_epoch_reset(&mut state, current_stamp, disk_epoch);
-            }
         }
         if poke_flusher
             && self.has_pending_io.load(Ordering::Acquire)
