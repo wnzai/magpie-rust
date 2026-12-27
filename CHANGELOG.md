@@ -5,6 +5,13 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-27
+
+- Clean up orphaned `live-gateways/<pid>-<port>.{json,lock}` entries (including old local control tokens) and stale managed lease files after `SIGKILL` across `up`, `down`, `status`, `doctor`, and `quota` discovery on Unix and Windows, while preserving live gateways and unrelated files.
+- Automatically discover `~/.config/opencode/opencode.jsonc` without requiring `OPENCODE_CONFIG`, restore byte-for-byte on `disconnect`, and eliminate the APK `SHA256SUMS.txt` upload race in `scripts/release-apk.sh`.
+- Harden OAuth singleflight token refresh, hybrid failover, and subscription refresh-health visibility.
+- Updated the CLI, Desktop, installer, website, READMEs, and Android Companion (`versionCode` 51) to `0.14.3`.
+
 ## [0.14.2] - 2026-12-27
 
 - Preserve OpenCode JSONC while configuring a model. Include the signed APK in the final release checksums alongside the CLI and desktop downloads.
