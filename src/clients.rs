@@ -390,7 +390,11 @@ struct File {
     before: Option<Vec<u8>>,
     before_mode: Option<u32>,
     saved: Option<Vec<u8>>,
+    backup_mode: Option<u32>,
     meta: Option<Value>,
+    meta_raw: Option<Vec<u8>>,
+    marker_mode: Option<u32>,
+    parent_existed: bool,
 }
 impl File {
     fn load(name: &'static str, path: PathBuf) -> io::Result<Self> {
@@ -440,9 +444,22 @@ impl File {
         let backup = suffix(".magpie-rust.bak");
         let marker = suffix(".magpie-rust.json");
         let saved = read(&backup)?;
-        let meta = read(&marker)?
-            .map(|bytes| serde_json::from_slice(&bytes))
+        let backup_mode = if saved.is_some() {
+            read_mode(&backup)?
+        } else {
+            None
+        };
+        let meta_raw = read(&marker)?;
+        let marker_mode = if meta_raw.is_some() {
+            read_mode(&marker)?
+        } else {
+            None
+        };
+        let meta = meta_raw
+            .as_deref()
+            .map(serde_json::from_slice)
             .transpose()?;
+        let parent_existed = path.parent().is_some_and(Path::exists);
         let resolved = crate::paths::resolve_file(&path)?;
         let before = if resolved.exists {
             Some(fs::read(&resolved.write_path)?)
@@ -464,7 +481,11 @@ impl File {
             before,
             before_mode,
             saved,
+            backup_mode,
             meta,
+            meta_raw,
+            marker_mode,
+            parent_existed,
         })
     }
     fn verify_unchanged(&self) -> io::Result<()> {
@@ -516,6 +537,43 @@ impl File {
         }
         crate::paths::ensure_writable(&self.write_path)
     }
+    fn preflight_write(&self) -> io::Result<()> {
+        self.check_codex_profile()?;
+        self.verify_unchanged()?;
+        self.ensure_writable()?;
+        if (self.meta.is_some() || self.saved.is_some()) && !self.intact() {
+            return Err(io::Error::other(
+                "configuration or backup changed; review .magpie-rust.bak before restoring",
+            ));
+        }
+        let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
+        crate::paths::preflight_dir_writable(write_dir)?;
+        let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
+        if sidecar_dir != write_dir {
+            crate::paths::preflight_dir_writable(sidecar_dir)?;
+        }
+        Ok(())
+    }
+    fn preflight_disconnect(&self) -> io::Result<()> {
+        self.verify_unchanged()?;
+        let existed = self.meta.as_ref().is_some_and(|m| m["existed"] == true);
+        if existed {
+            self.ensure_writable()?;
+            let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
+            crate::paths::preflight_dir_writable(write_dir)?;
+            let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
+            if sidecar_dir != write_dir {
+                crate::paths::preflight_dir_writable(sidecar_dir)?;
+            }
+        } else {
+            if self.is_symlink {
+                return Err(io::Error::other("refusing to remove a symlink"));
+            }
+            let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
+            crate::paths::preflight_dir_writable(sidecar_dir)?;
+        }
+        Ok(())
+    }
     fn check_codex_profile(&self) -> io::Result<()> {
         if self.name == "codex"
             && self.meta.is_some()
@@ -563,13 +621,13 @@ impl File {
                     "run `magpie-rust disconnect all` before changing the gateway address",
                 ));
             }
-            if !connect && self.meta.as_ref().is_some_and(|m| m["existed"] == true) {
-                self.ensure_writable()?;
+            if !connect {
+                self.preflight_disconnect()?;
             }
             return Ok((!connect).then(Vec::new));
         }
         if connect {
-            self.ensure_writable()?;
+            self.preflight_write()?;
         }
         connect
             .then(|| patch(self.name, self.before.as_deref(), addr, None))
@@ -902,46 +960,198 @@ fn matches_client(entry_name: &str, client: &str) -> bool {
     client == "all" || entry_name == client || (client == "gemini" && entry_name == "gemini-env")
 }
 
+/// Snapshot of a client config file and its `.magpie-rust.*` sidecars captured
+/// before a mutation so any failure in a multi-file wire, disconnect, or
+/// registry persist can roll every touched client back byte-for-byte.
+struct FileSnapshot {
+    path: PathBuf,
+    write_path: PathBuf,
+    is_symlink: bool,
+    backup: PathBuf,
+    marker: PathBuf,
+    before: Option<Vec<u8>>,
+    before_mode: Option<u32>,
+    saved: Option<Vec<u8>>,
+    backup_mode: Option<u32>,
+    meta_raw: Option<Vec<u8>>,
+    marker_mode: Option<u32>,
+    parent_existed: bool,
+}
+
+impl FileSnapshot {
+    fn from_file(file: &File) -> Self {
+        Self {
+            path: file.path.clone(),
+            write_path: file.write_path.clone(),
+            is_symlink: file.is_symlink,
+            backup: file.backup.clone(),
+            marker: file.marker.clone(),
+            before: file.before.clone(),
+            before_mode: file.before_mode,
+            saved: file.saved.clone(),
+            backup_mode: file.backup_mode,
+            meta_raw: file.meta_raw.clone(),
+            marker_mode: file.marker_mode,
+            parent_existed: file.parent_existed,
+        }
+    }
+
+    fn rollback(&self) {
+        match &self.before {
+            Some(bytes) => {
+                let _ = write_with_mode(&self.write_path, bytes, false, self.before_mode);
+            }
+            None => {
+                if !self.is_symlink {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+        match &self.saved {
+            Some(bytes) => {
+                let _ = write_with_mode(&self.backup, bytes, false, self.backup_mode);
+            }
+            None => {
+                let _ = fs::remove_file(&self.backup);
+            }
+        }
+        match &self.meta_raw {
+            Some(bytes) => {
+                let _ = write_with_mode(&self.marker, bytes, false, self.marker_mode);
+            }
+            None => {
+                let _ = fs::remove_file(&self.marker);
+            }
+        }
+        if !self.parent_existed
+            && let Some(parent) = self.path.parent()
+        {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+}
+
+/// Holds client file locks and rollback snapshots for a pending client wiring
+/// batch. Dropping the transaction without calling [`Self::commit`] restores
+/// every touched client file and removes any newly created `.magpie-rust.*`
+/// sidecars.
+pub(crate) struct ClientWireTransaction {
+    _locks: Vec<ClientLockGuard>,
+    snapshots: Vec<FileSnapshot>,
+    notices: Vec<&'static str>,
+    committed: bool,
+}
+
+impl ClientWireTransaction {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        for notice in &self.notices {
+            println!("{notice}");
+        }
+    }
+
+    pub(crate) fn rollback(mut self) {
+        self.rollback_in_place();
+        self.committed = true;
+    }
+
+    fn rollback_in_place(&mut self) {
+        for snap in self.snapshots.iter().rev() {
+            snap.rollback();
+        }
+    }
+}
+
+impl Drop for ClientWireTransaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback_in_place();
+        }
+    }
+}
+
 /// Losslessly wires (or re-wires) one agent's config to point at the gateway
 /// and select `target` (`<provider>/<model>` or `group/<name>`).
+#[allow(dead_code)]
 pub fn wire_target(home: Option<PathBuf>, agent: &str, target: &str) -> Result<(), String> {
-    wire(home, agent, Some(target))
+    let tx = wire_batch_with_rollback(home, &[(agent, Some(target))])?;
+    tx.commit();
+    Ok(())
 }
 
 /// Losslessly wires one agent's base URL to the gateway without overriding its
 /// model selection (for same-agent subscription passthrough mode).
+#[allow(dead_code)]
 pub fn wire_passthrough(home: Option<PathBuf>, agent: &str) -> Result<(), String> {
-    wire(home, agent, None)
+    let tx = wire_batch_with_rollback(home, &[(agent, None)])?;
+    tx.commit();
+    Ok(())
 }
 
-fn wire(home: Option<PathBuf>, agent: &str, target: Option<&str>) -> Result<(), String> {
+/// Preflights and wires one or more `(agent, target)` bindings under exclusive
+/// client locks, returning a [`ClientWireTransaction`] that rolls back every
+/// modified client file (and removes newly created `.magpie-rust.*` sidecars)
+/// unless [`ClientWireTransaction::commit`] is called.
+pub(crate) fn wire_batch_with_rollback(
+    home: Option<PathBuf>,
+    bindings: &[(&str, Option<&str>)],
+) -> Result<ClientWireTransaction, String> {
     let lock_home = home.clone();
     let (addr, files) = client_files(home)?;
     if !addr.ip().is_loopback() || addr.port() == 0 {
         return Err("wiring requires a fixed loopback address".into());
     }
-    let matched: Vec<_> = files
-        .into_iter()
-        .filter(|(n, _)| matches_client(n, agent))
-        .collect();
-    if matched.is_empty() {
-        return Err(format!("unknown agent '{agent}'"));
-    }
-    let mut _locks = Vec::with_capacity(matched.len());
-    for (name, path) in &matched {
-        _locks.push(
-            lock_client_path(lock_home.as_deref(), path).map_err(|e| format!("{name}: {e}"))?,
-        );
-    }
-    for (name, path) in matched {
-        let file = File::load(name, path).map_err(|e| format!("{name}: {e}"))?;
-        file.apply_target(addr, target)
-            .map_err(|e| format!("{name}: {e}"))?;
-        if file.name == "codex-profile" {
-            println!("Launch: codex --profile magpie-rust");
+    let mut matched: Vec<(&'static str, PathBuf, Option<&str>)> = Vec::new();
+    for &(agent, target) in bindings {
+        let mut found = false;
+        for (name, path) in &files {
+            if matches_client(name, agent) {
+                found = true;
+                matched.push((*name, path.clone(), target));
+            }
+        }
+        if !found {
+            return Err(format!("unknown agent '{agent}'"));
         }
     }
-    Ok(())
+    // Acquire client locks in deterministic canonical-path order (deduplicated)
+    // to prevent AB-BA deadlocks across concurrent multi-agent bindings.
+    let mut lock_targets: Vec<(&'static str, PathBuf, PathBuf)> = matched
+        .iter()
+        .map(|(name, path, _)| (*name, normalize_for_lock(path), path.clone()))
+        .collect();
+    lock_targets.sort_by(|a, b| a.1.cmp(&b.1));
+    lock_targets.dedup_by(|a, b| a.1 == b.1);
+    let mut locks = Vec::with_capacity(lock_targets.len());
+    for (name, _, path) in lock_targets {
+        locks.push(
+            lock_client_path(lock_home.as_deref(), &path).map_err(|e| format!("{name}: {e}"))?,
+        );
+    }
+    // Load and preflight every target file before mutating any of them.
+    let mut loaded: Vec<(File, Option<&str>)> = Vec::with_capacity(matched.len());
+    for (name, path, target) in matched {
+        let file = File::load(name, path).map_err(|e| format!("{name}: {e}"))?;
+        file.preflight_write().map_err(|e| format!("{name}: {e}"))?;
+        loaded.push((file, target));
+    }
+    let mut tx = ClientWireTransaction {
+        _locks: locks,
+        snapshots: Vec::with_capacity(loaded.len()),
+        notices: Vec::new(),
+        committed: false,
+    };
+    for (file, target) in loaded {
+        tx.snapshots.push(FileSnapshot::from_file(&file));
+        if let Err(err) = file.apply_target(addr, target) {
+            tx.rollback();
+            return Err(format!("{}: {err}", file.name));
+        }
+        if file.name == "codex-profile" {
+            tx.notices.push("Launch: codex --profile magpie-rust");
+        }
+    }
+    Ok(tx)
 }
 
 pub fn report(
@@ -1029,9 +1239,15 @@ pub fn report(
     if !mismatched_clients.is_empty() {
         report["client_port_mismatches"] = json!(mismatched_clients);
     }
+    let mut applied_snapshots = Vec::with_capacity(plans.len());
     for (file, connect, data) in plans {
-        file.apply(connect, &data, addr)
-            .map_err(|e| format!("{}: {e}", file.name))?;
+        applied_snapshots.push(FileSnapshot::from_file(&file));
+        if let Err(err) = file.apply(connect, &data, addr) {
+            for snap in applied_snapshots.iter().rev() {
+                snap.rollback();
+            }
+            return Err(format!("{}: {err}", file.name));
+        }
     }
     if matches!(action, Some((_, false))) {
         let mut restored = serde_json::Map::new();
