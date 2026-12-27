@@ -394,7 +394,7 @@ fn header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
 fn header_f64(headers: &HeaderMap, names: &[&str]) -> Option<f64> {
     header_str(headers, names)
         .and_then(|s| s.trim_end_matches('%').trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
+        .filter(|v| v.is_finite() && !v.is_sign_negative())
 }
 
 /// Parses RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), unix epoch seconds/millis, or duration
@@ -412,7 +412,7 @@ pub fn parse_reset_timestamp_ms(raw: &str, now_ms: u128) -> Option<u128> {
     }
     if let Ok(num) = s.parse::<f64>()
         && num.is_finite()
-        && num >= 0.0
+        && !num.is_sign_negative()
     {
         if num >= 1_000_000_000_000.0 {
             let clamped = if num >= max_ts as f64 {
@@ -1347,5 +1347,38 @@ mod tests {
             wins.is_empty(),
             "negative headers must be rejected: {wins:?}"
         );
+    }
+
+    #[test]
+    fn negative_zero_rate_limit_and_reset_headers_are_rejected() {
+        let now = 1_798_200_000_000u128;
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-limit-tokens", HeaderValue::from_static("-0.0"));
+        h.insert(
+            "x-ratelimit-remaining-tokens",
+            HeaderValue::from_static("-0.0"),
+        );
+        h.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("-0.0"));
+        h.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("-0.0"),
+        );
+        h.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("-0.0%"),
+        );
+        h.insert(
+            "x-codex-primary-reset-after-seconds",
+            HeaderValue::from_static("-0.0"),
+        );
+        let wins = parse_rate_limit_headers("neg-zero", &h, now);
+        assert!(
+            wins.is_empty(),
+            "IEEE-754 -0.0 headers must be rejected: {wins:?}"
+        );
+        assert_eq!(parse_reset_timestamp_ms("-0.0", now), None);
+        assert_eq!(parse_reset_timestamp_ms("-0", now), None);
+        // Positive 0.0 remains valid.
+        assert_eq!(parse_reset_timestamp_ms("0.0", now), Some(now));
     }
 }
