@@ -5121,3 +5121,322 @@ fn down_reports_unknown_when_running_lock_missing_or_replaced() {
     let _ = stop_up_tx.send(());
     let _ = up_thread.join();
 }
+
+#[test]
+fn quota_snapshot_preserved_flags_unreadable_missing_corrupt_and_post_restart_log_across_windows() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_for = |home: &std::path::Path, extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home)
+            .args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run magpie-rust")
+    };
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream_listener.set_nonblocking(true).unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (stop_up_tx, stop_up_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_up_tx, ready_up_rx) = mpsc::channel();
+    let up_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(upstream_listener).unwrap();
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_q","type":"message","role":"assistant","model":"claude-q","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#,
+                )
+            });
+            let _ = ready_up_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_up_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_up_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Scenario A: Snapshot retained; `usage.jsonl` chmod 000 OR moved away ->
+    // ALL windows (all, --today, --7d, --30d) must flag unreadable / log_missing, never synced!
+    {
+        let home = tempfile::tempdir().unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        assert!(
+            run_for(
+                home.path(),
+                &[],
+                &[
+                    "init",
+                    "--upstream",
+                    &format!("http://{upstream_addr}"),
+                    "--listen",
+                    &gw_addr,
+                ],
+            )
+            .status
+            .success()
+        );
+        assert!(run_for(home.path(), &[], &["up"]).status.success());
+        rt.block_on(async {
+            let resp = http
+                .post(format!("http://{gw_addr}/v1/messages"))
+                .header("anthropic-version", "2023-06-01")
+                .header("x-api-key", "local")
+                .json(&serde_json::json!({
+                    "model": "claude-q",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "snap-a-1"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let _ = resp.bytes().await.unwrap();
+            let fl: serde_json::Value = http
+                .get(format!("http://{gw_addr}/api/status?flush=true"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(fl["usage_ledger"]["flush"]["persisted"], true);
+        });
+        assert!(run_for(home.path(), &[], &["down"]).status.success());
+
+        let cfg_dir = home.path().join(".config").join("magpie-rust");
+        let jsonl = cfg_dir.join("usage.jsonl");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let state = cfg_dir.join("usage-state.json");
+            let orig_jsonl = fs::read(&jsonl).unwrap();
+            let orig_state = fs::read(&state).unwrap();
+            fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o000)).unwrap();
+            for (flag, expected_req) in [
+                (None, 1u64),
+                (Some("--today"), 0u64),
+                (Some("--7d"), 0u64),
+                (Some("--30d"), 0u64),
+            ] {
+                let mut args = vec!["quota", "--offline", "--json"];
+                if let Some(f) = flag {
+                    args.push(f);
+                }
+                let out = run_for(home.path(), &[("MAGPIE_RUST_LISTEN", "127.0.0.1:1")], &args);
+                assert!(out.status.success());
+                let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(j["disk_read_status"], "unreadable", "flag={flag:?} {j}");
+                assert_eq!(j["ledger_sync"], "unsynchronized", "flag={flag:?} {j}");
+                assert_eq!(j["disk_synced"], false, "flag={flag:?} {j}");
+                assert_eq!(j["totals"]["requests"], expected_req, "flag={flag:?} {j}");
+            }
+            let human = run_for(
+                home.path(),
+                &[("MAGPIE_RUST_LISTEN", "127.0.0.1:1")],
+                &["quota", "--offline"],
+            );
+            assert!(
+                String::from_utf8_lossy(&human.stdout).contains("unreadable"),
+                "{}",
+                String::from_utf8_lossy(&human.stdout)
+            );
+            fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fs::read(&jsonl).unwrap(), orig_jsonl);
+            assert_eq!(fs::read(&state).unwrap(), orig_state);
+            let rec: serde_json::Value = serde_json::from_slice(
+                &run_for(
+                    home.path(),
+                    &[("MAGPIE_RUST_LISTEN", "127.0.0.1:1")],
+                    &["quota", "--offline", "--json"],
+                )
+                .stdout,
+            )
+            .unwrap();
+            assert_eq!(rec["disk_synced"], true, "{rec}");
+            assert_eq!(rec["totals"]["requests"], 1, "{rec}");
+        }
+
+        // Move JSONL away while keeping snapshot: All (1) & Today (0) both report log_missing/false.
+        let moved = cfg_dir.join("usage.jsonl.moved");
+        fs::rename(&jsonl, &moved).unwrap();
+        for (flag, expected_req) in [(None, 1u64), (Some("--today"), 0u64)] {
+            let mut args = vec!["quota", "--offline", "--json"];
+            if let Some(f) = flag {
+                args.push(f);
+            }
+            let out = run_for(home.path(), &[("MAGPIE_RUST_LISTEN", "127.0.0.1:1")], &args);
+            let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(j["disk_read_status"], "log_missing", "flag={flag:?} {j}");
+            assert_eq!(j["ledger_sync"], "unsynchronized", "flag={flag:?} {j}");
+            assert_eq!(j["disk_synced"], false, "flag={flag:?} {j}");
+            assert_eq!(j["totals"]["requests"], expected_req, "flag={flag:?} {j}");
+        }
+        let human_missing = run_for(
+            home.path(),
+            &[("MAGPIE_RUST_LISTEN", "127.0.0.1:1")],
+            &["quota", "--offline"],
+        );
+        assert!(
+            String::from_utf8_lossy(&human_missing.stdout).contains("missing"),
+            "{}",
+            String::from_utf8_lossy(&human_missing.stdout)
+        );
+        fs::rename(&moved, &jsonl).unwrap();
+    }
+
+    // Scenario B: Partial corruption persists across restart + 3rd request + snapshot refresh,
+    // AND same-length corruption preserving original mtime is detected across all windows.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        assert!(
+            run_for(
+                home.path(),
+                &[],
+                &[
+                    "init",
+                    "--upstream",
+                    &format!("http://{upstream_addr}"),
+                    "--listen",
+                    &gw_addr,
+                ],
+            )
+            .status
+            .success()
+        );
+        let send_one = |tag: &str| {
+            rt.block_on(async {
+                let resp = http
+                    .post(format!("http://{gw_addr}/v1/messages"))
+                    .header("anthropic-version", "2023-06-01")
+                    .header("x-api-key", "local")
+                    .json(&serde_json::json!({
+                        "model": "claude-q",
+                        "max_tokens": 8,
+                        "messages": [{"role": "user", "content": tag}]
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                let _ = resp.bytes().await.unwrap();
+            });
+        };
+        assert!(run_for(home.path(), &[], &["up"]).status.success());
+        send_one("b-1");
+        send_one("b-2");
+        assert!(run_for(home.path(), &[], &["down"]).status.success());
+
+        let cfg_dir = home.path().join(".config").join("magpie-rust");
+        let jsonl = cfg_dir.join("usage.jsonl");
+        let orig_text = fs::read_to_string(&jsonl).unwrap();
+        let lines: Vec<&str> = orig_text.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        // B1. Same-length corruption of line 1 preserving original mtime -> BOTH All & Today flag partial_recovery.
+        let orig_mtime = fs::metadata(&jsonl).unwrap().modified().unwrap();
+        let corrupt_same_len = "x".repeat(lines[0].len());
+        let tampered_same_len = format!("{corrupt_same_len}\n{}\n", lines[1]);
+        assert_eq!(tampered_same_len.len(), orig_text.len());
+        fs::write(&jsonl, &tampered_same_len).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&jsonl)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        for (flag, expected_req) in [(None, 2u64), (Some("--today"), 1u64)] {
+            let mut args = vec!["quota", "--offline", "--json"];
+            if let Some(f) = flag {
+                args.push(f);
+            }
+            let out = run_for(home.path(), &[("MAGPIE_RUST_LISTEN", "127.0.0.1:1")], &args);
+            let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                j["disk_read_status"], "partial_recovery",
+                "same-len flag={flag:?} {j}"
+            );
+            assert_eq!(
+                j["ledger_sync"], "partial_recovery",
+                "same-len flag={flag:?} {j}"
+            );
+            assert_eq!(j["disk_synced"], false, "same-len flag={flag:?} {j}");
+            assert_eq!(j["corrupt_lines"], 1, "same-len flag={flag:?} {j}");
+            assert_eq!(
+                j["totals"]["requests"], expected_req,
+                "same-len flag={flag:?} {j}"
+            );
+        }
+
+        // B2. Restart, write 3rd record, clean down -> snapshot refreshes to 3, but BOTH All (3)
+        //     and Today (2) MUST STILL report partial_recovery (alert is NOT erased by restart/snapshot refresh!).
+        assert!(run_for(home.path(), &[], &["up"]).status.success());
+        send_one("b-3");
+        assert!(run_for(home.path(), &[], &["down"]).status.success());
+
+        for (flag, expected_req) in [(None, 3u64), (Some("--today"), 2u64)] {
+            let mut args = vec!["quota", "--offline", "--json"];
+            if let Some(f) = flag {
+                args.push(f);
+            }
+            let out = run_for(home.path(), &[("MAGPIE_RUST_LISTEN", "127.0.0.1:1")], &args);
+            let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                j["disk_read_status"], "partial_recovery",
+                "post-restart flag={flag:?} {j}"
+            );
+            assert_eq!(
+                j["ledger_sync"], "partial_recovery",
+                "post-restart flag={flag:?} {j}"
+            );
+            assert_eq!(j["disk_synced"], false, "post-restart flag={flag:?} {j}");
+            assert_eq!(j["corrupt_lines"], 1, "post-restart flag={flag:?} {j}");
+            assert_eq!(
+                j["totals"]["requests"], expected_req,
+                "post-restart flag={flag:?} {j}"
+            );
+        }
+        // Log still contains the original corrupted line untouched (never overwritten).
+        assert!(
+            fs::read_to_string(&jsonl)
+                .unwrap()
+                .starts_with(&corrupt_same_len),
+            "usage.jsonl must not be overwritten"
+        );
+    }
+
+    let _ = stop_up_tx.send(());
+    let _ = up_thread.join();
+}

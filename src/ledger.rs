@@ -2783,12 +2783,19 @@ struct JsonlReadStats {
 enum DiskReadHealth {
     Healthy,
     Unreadable,
+    LogMissing {
+        snapshot_requests: u64,
+    },
     Corrupt {
         corrupt_lines: usize,
     },
     PartialRecovery {
         valid_lines: usize,
         corrupt_lines: usize,
+    },
+    SnapshotMismatch {
+        snapshot_requests: u64,
+        replayed_requests: u64,
     },
 }
 
@@ -2797,36 +2804,43 @@ impl DiskReadHealth {
         match self {
             Self::Healthy => "ok",
             Self::Unreadable => "unreadable",
+            Self::LogMissing { .. } => "log_missing",
             Self::Corrupt { .. } => "corrupt",
             Self::PartialRecovery { .. } => "partial_recovery",
+            Self::SnapshotMismatch { .. } => "snapshot_mismatch",
         }
     }
 
     fn corrupt_lines(self) -> usize {
         match self {
-            Self::Healthy | Self::Unreadable => 0,
+            Self::Healthy
+            | Self::Unreadable
+            | Self::LogMissing { .. }
+            | Self::SnapshotMismatch { .. } => 0,
             Self::Corrupt { corrupt_lines } | Self::PartialRecovery { corrupt_lines, .. } => {
                 corrupt_lines
             }
         }
     }
+}
 
-    fn from_jsonl_stats(stats: JsonlReadStats) -> Self {
-        if stats.unreadable {
-            Self::Unreadable
-        } else if stats.corrupt_lines > 0 && stats.valid_lines == 0 {
-            Self::Corrupt {
-                corrupt_lines: stats.corrupt_lines,
-            }
-        } else if stats.corrupt_lines > 0 {
-            Self::PartialRecovery {
-                valid_lines: stats.valid_lines,
-                corrupt_lines: stats.corrupt_lines,
-            }
-        } else {
-            Self::Healthy
-        }
-    }
+fn bucket_is_monotonic_superset(sup: &Bucket, sub: &Bucket) -> bool {
+    sup.requests >= sub.requests
+        && sup.success >= sub.success
+        && sup.errors >= sub.errors
+        && sup.status_429 >= sub.status_429
+        && sup.status_503 >= sub.status_503
+        && sup.failovers >= sub.failovers
+        && sup.input_tokens >= sub.input_tokens
+        && sup.output_tokens >= sub.output_tokens
+        && sup.cache_read_tokens >= sub.cache_read_tokens
+        && sup.cache_write_tokens >= sub.cache_write_tokens
+        && sup.input_bytes >= sub.input_bytes
+        && sup.output_bytes >= sub.output_bytes
+}
+
+fn buckets_exact_match(a: &Bucket, b: &Bucket) -> bool {
+    bucket_is_monotonic_superset(a, b) && bucket_is_monotonic_superset(b, a)
 }
 
 fn scan_jsonl_events(jsonl_path: &Path, mut visit: impl FnMut(UsageEvent)) -> JsonlReadStats {
@@ -2908,72 +2922,202 @@ pub fn load_recent_usage_events(jsonl_path: &Path, limit: usize) -> Vec<UsageEve
     buf.into_iter().collect()
 }
 
-fn load_snapshot_with_health(
-    state_path: Option<&Path>,
+enum SnapshotLoad {
+    Missing,
+    Valid(Box<LedgerSnapshot>),
+    Invalid,
+}
+
+fn read_snapshot_file(state_path: Option<&Path>) -> SnapshotLoad {
+    let Some(path) = state_path else {
+        return SnapshotLoad::Missing;
+    };
+    match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<LedgerSnapshot>(&text) {
+            Ok(snap) => SnapshotLoad::Valid(Box::new(snap)),
+            Err(_) => SnapshotLoad::Invalid,
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => SnapshotLoad::Missing,
+        Err(_) => SnapshotLoad::Invalid,
+    }
+}
+
+struct QuotaDiskScan {
+    all_replayed: LedgerSnapshot,
+    window_replayed: Option<LedgerSnapshot>,
+    window_events: VecDeque<UsageEvent>,
+    today_totals: Bucket,
+    stats: JsonlReadStats,
+}
+
+fn scan_ledger_for_quota(
     jsonl_path: Option<&Path>,
-) -> (LedgerSnapshot, DiskReadHealth) {
-    let mut state_existed_but_invalid = false;
-    if let Some(path) = state_path {
-        match fs::read_to_string(path) {
-            Ok(text) => {
-                if let Ok(snap) = serde_json::from_str::<LedgerSnapshot>(&text) {
-                    // If `usage.jsonl` grew after `usage-state.json` was written (e.g. burst
-                    // coalescing interrupted by SIGKILL, or atomic temp-file replacement failed
-                    // in a read-only dir), or if an older state file lacks `by_client`/`by_model`
-                    // dimensions, replay `usage.jsonl`.
-                    if let Some(jsonl) = jsonl_path
-                        && let (Ok(state_meta), Ok(jsonl_meta)) =
-                            (fs::metadata(path), fs::metadata(jsonl))
-                    {
-                        let bytes_behind = snap
-                            .jsonl_bytes
-                            .is_some_and(|recorded| jsonl_meta.len() != recorded);
-                        let mtime_newer = state_meta
-                            .modified()
-                            .ok()
-                            .zip(jsonl_meta.modified().ok())
-                            .is_some_and(|(sm, jm)| jm > sm);
-                        let missing_new_dims =
-                            snap.totals.requests > 0 && snap.by_client.is_empty();
-                        if bytes_behind || mtime_newer || missing_new_dims {
-                            let (replayed, stats) = replay_jsonl_since_with_stats(jsonl, None);
-                            let health = DiskReadHealth::from_jsonl_stats(stats);
-                            if !stats.unreadable && replayed.totals.requests >= snap.totals.requests
-                            {
-                                return (replayed, health);
-                            }
-                            return (snap, health);
+    window: TimeWindow,
+    now: u128,
+) -> QuotaDiskScan {
+    let mut all_replayed = LedgerSnapshot::default();
+    let window_since = window.since_ms(now);
+    let mut window_replayed = window_since.map(|_| LedgerSnapshot::default());
+    let mut window_events = VecDeque::new();
+    let mut today_totals = Bucket::default();
+    let window_cutoff = now.saturating_sub(35 * 86_400 * 1_000);
+    let today_since = TimeWindow::Today.since_ms(now).unwrap_or_default();
+
+    let stats = if let Some(path) = jsonl_path {
+        scan_jsonl_events(path, |ev| {
+            all_replayed.apply(&ev);
+            if let (Some(since), Some(ws)) = (window_since, window_replayed.as_mut())
+                && ev.time_unix_ms >= since
+            {
+                ws.apply(&ev);
+            }
+            if ev.time_unix_ms >= today_since {
+                today_totals.apply_event(&ev);
+            }
+            if ev.time_unix_ms >= window_cutoff {
+                if window_events.len() >= MAX_WINDOW_EVENTS {
+                    window_events.pop_front();
+                }
+                window_events.push_back(ev);
+            }
+        })
+    } else {
+        JsonlReadStats::default()
+    };
+
+    QuotaDiskScan {
+        all_replayed,
+        window_replayed,
+        window_events,
+        today_totals,
+        stats,
+    }
+}
+
+fn resolve_quota_snapshot_and_health(
+    state_path: Option<&Path>,
+    scan: QuotaDiskScan,
+) -> (LedgerSnapshot, VecDeque<UsageEvent>, Bucket, DiskReadHealth) {
+    let state_load = read_snapshot_file(state_path);
+    let stats = scan.stats;
+
+    // Evaluate disk health identically across all-time and windowed queries so
+    // snapshot fast paths or snapshot refreshes never hide log corruption/loss.
+    let disk_health = if stats.unreadable {
+        DiskReadHealth::Unreadable
+    } else if stats.corrupt_lines > 0 && stats.valid_lines == 0 {
+        DiskReadHealth::Corrupt {
+            corrupt_lines: stats.corrupt_lines,
+        }
+    } else if stats.corrupt_lines > 0 {
+        DiskReadHealth::PartialRecovery {
+            valid_lines: stats.valid_lines,
+            corrupt_lines: stats.corrupt_lines,
+        }
+    } else {
+        match &state_load {
+            SnapshotLoad::Valid(snap) => {
+                if !stats.exists {
+                    if snap.totals.requests > 0 {
+                        DiskReadHealth::LogMissing {
+                            snapshot_requests: snap.totals.requests,
+                        }
+                    } else {
+                        DiskReadHealth::Healthy
+                    }
+                } else if scan.all_replayed.totals.requests == snap.totals.requests {
+                    if buckets_exact_match(&scan.all_replayed.totals, &snap.totals) {
+                        DiskReadHealth::Healthy
+                    } else {
+                        DiskReadHealth::SnapshotMismatch {
+                            snapshot_requests: snap.totals.requests,
+                            replayed_requests: scan.all_replayed.totals.requests,
                         }
                     }
-                    return (snap, DiskReadHealth::Healthy);
+                } else if scan.all_replayed.totals.requests > snap.totals.requests {
+                    if bucket_is_monotonic_superset(&scan.all_replayed.totals, &snap.totals) {
+                        DiskReadHealth::Healthy
+                    } else {
+                        DiskReadHealth::SnapshotMismatch {
+                            snapshot_requests: snap.totals.requests,
+                            replayed_requests: scan.all_replayed.totals.requests,
+                        }
+                    }
+                } else {
+                    DiskReadHealth::SnapshotMismatch {
+                        snapshot_requests: snap.totals.requests,
+                        replayed_requests: scan.all_replayed.totals.requests,
+                    }
                 }
-                state_existed_but_invalid = true;
             }
-            Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                state_existed_but_invalid = true;
+            SnapshotLoad::Invalid => {
+                if !stats.exists {
+                    DiskReadHealth::Unreadable
+                } else {
+                    DiskReadHealth::Healthy
+                }
             }
-            Err(_) => {}
+            SnapshotLoad::Missing => DiskReadHealth::Healthy,
         }
-    }
-    if let Some(jsonl) = jsonl_path {
-        let (replayed, stats) = replay_jsonl_since_with_stats(jsonl, None);
-        let health = if !stats.exists && state_existed_but_invalid {
-            DiskReadHealth::Unreadable
-        } else {
-            DiskReadHealth::from_jsonl_stats(stats)
-        };
-        return (replayed, health);
-    }
-    let health = if state_existed_but_invalid {
-        DiskReadHealth::Unreadable
-    } else {
-        DiskReadHealth::Healthy
     };
-    (LedgerSnapshot::default(), health)
+
+    let selected = if let Some(ws) = scan.window_replayed {
+        ws
+    } else {
+        match state_load {
+            SnapshotLoad::Valid(snap) => {
+                let replay_supersedes = !stats.unreadable
+                    && stats.exists
+                    && (scan.all_replayed.totals.requests > snap.totals.requests
+                        || (scan.all_replayed.totals.requests == snap.totals.requests
+                            && snap.totals.requests > 0
+                            && snap.by_client.is_empty()));
+                if replay_supersedes {
+                    scan.all_replayed
+                } else {
+                    // Preserve recoverable snapshot totals when log is missing,
+                    // unreadable, corrupt, partially corrupt, or truncated.
+                    *snap
+                }
+            }
+            SnapshotLoad::Missing | SnapshotLoad::Invalid => scan.all_replayed,
+        }
+    };
+
+    (selected, scan.window_events, scan.today_totals, disk_health)
 }
 
 fn load_snapshot(state_path: Option<&Path>, jsonl_path: Option<&Path>) -> LedgerSnapshot {
-    load_snapshot_with_health(state_path, jsonl_path).0
+    if let Some(path) = state_path
+        && let Ok(text) = fs::read_to_string(path)
+        && let Ok(snap) = serde_json::from_str::<LedgerSnapshot>(&text)
+    {
+        // If `usage.jsonl` grew after `usage-state.json` was written (e.g. burst
+        // coalescing interrupted by SIGKILL, or atomic temp-file replacement failed
+        // in a read-only dir), or if an older state file lacks `by_client`/`by_model`
+        // dimensions, replay `usage.jsonl`.
+        if let Some(jsonl) = jsonl_path
+            && let (Ok(state_meta), Ok(jsonl_meta)) = (fs::metadata(path), fs::metadata(jsonl))
+        {
+            let bytes_behind = snap
+                .jsonl_bytes
+                .is_some_and(|recorded| jsonl_meta.len() != recorded);
+            let mtime_newer = state_meta
+                .modified()
+                .ok()
+                .zip(jsonl_meta.modified().ok())
+                .is_some_and(|(sm, jm)| jm > sm);
+            let missing_new_dims = snap.totals.requests > 0 && snap.by_client.is_empty();
+            if (bytes_behind || mtime_newer || missing_new_dims)
+                && let Some(replayed) = replay_jsonl(jsonl)
+                && replayed.totals.requests >= snap.totals.requests
+            {
+                return replayed;
+            }
+        }
+        return snap;
+    }
+    jsonl_path.and_then(replay_jsonl).unwrap_or_default()
 }
 
 fn write_snapshot(path: &Path, snap: &LedgerSnapshot) -> io::Result<()> {
@@ -3097,26 +3241,17 @@ fn collect_quota_report(
                 continue;
             }
         }
-        let window_events = load_window_events(jsonl.as_deref());
-        let (mut snap, disk_health) = if !dir_exists {
-            (LedgerSnapshot::default(), DiskReadHealth::Healthy)
-        } else if let Some(since) = window.since_ms(now) {
-            if let Some(j) = jsonl.as_deref() {
-                let (s, stats) = replay_jsonl_since_with_stats(j, Some(since));
-                (s, DiskReadHealth::from_jsonl_stats(stats))
-            } else {
-                (LedgerSnapshot::default(), DiskReadHealth::Healthy)
-            }
+        let (mut snap, window_events, mut today_totals, disk_health) = if !dir_exists {
+            (
+                LedgerSnapshot::default(),
+                VecDeque::new(),
+                Bucket::default(),
+                DiskReadHealth::Healthy,
+            )
         } else {
-            load_snapshot_with_health(state.as_deref(), jsonl.as_deref())
+            let scan = scan_ledger_for_quota(jsonl.as_deref(), window, now);
+            resolve_quota_snapshot_and_health(state.as_deref(), scan)
         };
-        let mut today_totals = Bucket::default();
-        let today_since = TimeWindow::Today.since_ms(now).unwrap_or_default();
-        for ev in &window_events {
-            if ev.time_unix_ms >= today_since {
-                today_totals.apply_event(ev);
-            }
-        }
         for overlay in pending {
             if let Some(delta) = overlay.windows.get(window.as_str()) {
                 snap.merge_from(delta);
@@ -3184,7 +3319,10 @@ fn collect_quota_report(
         || lock_state == LockState::Unsynchronized
         || matches!(
             disk_health,
-            DiskReadHealth::Unreadable | DiskReadHealth::Corrupt { .. }
+            DiskReadHealth::Unreadable
+                | DiskReadHealth::LogMissing { .. }
+                | DiskReadHealth::Corrupt { .. }
+                | DiskReadHealth::SnapshotMismatch { .. }
         )
     {
         "unsynchronized"
@@ -3431,6 +3569,13 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
             );
             println!();
         }
+        DiskReadHealth::LogMissing { snapshot_requests } => {
+            println!(
+                "! Usage ledger log is missing while snapshot records {snapshot_requests} request(s) (ledger_sync={}, disk_read_status=log_missing, disk_synced=false).",
+                report.ledger_sync
+            );
+            println!();
+        }
         DiskReadHealth::Corrupt { corrupt_lines } => {
             println!(
                 "! Usage ledger log is corrupt ({corrupt_lines} invalid line(s), 0 readable; ledger_sync={}, disk_synced=false).",
@@ -3444,6 +3589,16 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
         } => {
             println!(
                 "! Usage ledger partially recovered ({valid_lines} readable, {corrupt_lines} corrupt line(s) skipped; ledger_sync={}, disk_synced=false).",
+                report.ledger_sync
+            );
+            println!();
+        }
+        DiskReadHealth::SnapshotMismatch {
+            snapshot_requests,
+            replayed_requests,
+        } => {
+            println!(
+                "! Usage ledger snapshot and log disagree (snapshot requests={snapshot_requests}, replayed requests={replayed_requests}; ledger_sync={}, disk_read_status=snapshot_mismatch, disk_synced=false).",
                 report.ledger_sync
             );
             println!();
@@ -5060,6 +5215,100 @@ mod tests {
             assert_eq!(st_recovered["persistence_status"], "active");
             assert_eq!(st_recovered["disk_synced"], true);
             assert!(ro_ledger.shutdown().is_persisted());
+        }
+    }
+
+    #[test]
+    fn quota_single_pass_health_is_consistent_across_all_and_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("usage.jsonl");
+        let state = dir.path().join("usage-state.json");
+        let now = now_ms();
+
+        // 1. Completely empty new ledger directory -> Healthy across All and Today.
+        for win in [TimeWindow::All, TimeWindow::Today] {
+            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
+            let (snap, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            assert_eq!(snap.totals.requests, 0);
+            assert_eq!(health, DiskReadHealth::Healthy);
+        }
+
+        // Seed 2 valid persisted events + matching snapshot.
+        let ledger = UsageLedger::try_open(Some(dir.path().to_path_buf())).unwrap();
+        let ctx = test_ctx("prov-a", None, "claude", None, Some("m-a"), None);
+        ledger.record_completion(&ctx, 200, false, 32, Some(10), Some(5));
+        ledger.record_completion(&ctx, 200, false, 32, Some(20), Some(5));
+        assert!(ledger.shutdown().is_persisted());
+        let orig_jsonl = fs::read(&jsonl).unwrap();
+
+        // 2. Non-empty snapshot with missing log -> LogMissing across both All (keeps 2) and Today (0).
+        fs::remove_file(&jsonl).unwrap();
+        let scan_all = scan_ledger_for_quota(Some(&jsonl), TimeWindow::All, now);
+        let (snap_all, _, _, health_all) =
+            resolve_quota_snapshot_and_health(Some(&state), scan_all);
+        assert_eq!(snap_all.totals.requests, 2);
+        assert_eq!(
+            health_all,
+            DiskReadHealth::LogMissing {
+                snapshot_requests: 2
+            }
+        );
+        let scan_today = scan_ledger_for_quota(Some(&jsonl), TimeWindow::Today, now);
+        let (snap_today, _, _, health_today) =
+            resolve_quota_snapshot_and_health(Some(&state), scan_today);
+        assert_eq!(snap_today.totals.requests, 0);
+        assert_eq!(health_today, health_all);
+
+        // 3. Truncated log (1 valid line vs snapshot 2) -> SnapshotMismatch across both windows.
+        let orig_text = String::from_utf8(orig_jsonl.clone()).unwrap();
+        let first_line = orig_text.lines().next().unwrap();
+        fs::write(&jsonl, format!("{first_line}\n")).unwrap();
+        for (win, expected_req) in [(TimeWindow::All, 2u64), (TimeWindow::Today, 1u64)] {
+            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
+            let (snap, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            assert_eq!(snap.totals.requests, expected_req);
+            assert_eq!(
+                health,
+                DiskReadHealth::SnapshotMismatch {
+                    snapshot_requests: 2,
+                    replayed_requests: 1,
+                }
+            );
+        }
+
+        // 4. Same-length valid-JSON tampering preserving mtime -> SnapshotMismatch across both windows.
+        let tampered = orig_text.replacen("\"input_tokens\":10", "\"input_tokens\":99", 1);
+        assert_eq!(tampered.len(), orig_text.len());
+        let state_mtime = fs::metadata(&state).unwrap().modified().unwrap();
+        fs::write(&jsonl, &tampered).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&jsonl)
+            .unwrap()
+            .set_modified(state_mtime)
+            .unwrap();
+        for win in [TimeWindow::All, TimeWindow::Today] {
+            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
+            let (_, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            assert_eq!(
+                health,
+                DiskReadHealth::SnapshotMismatch {
+                    snapshot_requests: 2,
+                    replayed_requests: 2,
+                }
+            );
+        }
+
+        // 5. Lagging snapshot (valid log legitimately grew to 3 lines while snapshot has 2) -> Healthy.
+        let mut grown = orig_text.clone();
+        grown.push_str(first_line);
+        grown.push('\n');
+        fs::write(&jsonl, &grown).unwrap();
+        for win in [TimeWindow::All, TimeWindow::Today] {
+            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
+            let (snap, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            assert_eq!(snap.totals.requests, 3);
+            assert_eq!(health, DiskReadHealth::Healthy);
         }
     }
 }
