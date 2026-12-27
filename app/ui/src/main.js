@@ -275,13 +275,31 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     }).join("");
   }
 
+  function providerCooldownUntil(st, name, now) {
+    let until = 0;
+    for (const cd of st.cooldowns ?? []) {
+      const u = Number(cd.until_unix_ms);
+      if (!Number.isFinite(u) || u <= now) continue;
+      if (cd.provider === name || cd.key === name || String(cd.key ?? "").startsWith(`${name}#`)) {
+        if (u > until) until = u;
+      }
+    }
+    return until || null;
+  }
+
   function updateCooldowns() {
     const now = Date.now();
-    for (const timer of root.querySelectorAll(".cooldown time")) {
+    let providerExpired = false;
+    for (const timer of root.querySelectorAll(".cooldown time, .prov-cd time")) {
       const seconds = Math.ceil((Number(timer.dataset.until) - now) / 1000);
-      if (seconds <= 0) timer.parentElement.remove();
-      else timer.textContent = countdown(seconds);
+      if (seconds <= 0) {
+        if (timer.parentElement.classList.contains("prov-cd")) providerExpired = true;
+        timer.parentElement.remove();
+      } else {
+        timer.textContent = countdown(seconds);
+      }
     }
+    if (providerExpired && app.status) render();
   }
 
   function providerEditor(p) {
@@ -330,27 +348,36 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   }
 
   function poolCard(st) {
+    const now = Date.now();
     const providers = st.providers ?? [];
     const providerMap = new Map(providers.map((p) => [p.name, p]));
     const used = st.usage_ledger?.by_provider ?? {};
     const current = st.current_upstream ?? "";
+    const hasCurrentProv = Boolean(st.current_provider);
+    const fallbackMatches = !hasCurrentProv && current
+      ? providers.filter((p) => p.enabled && !providerCooldownUntil(st, p.name, now) && p.base_url && current.startsWith(p.base_url))
+      : [];
+    const fallbackName = fallbackMatches.length === 1 ? fallbackMatches[0].name : null;
     const hasAnyOAuth = providers.some((p) => p.auth === "oauth");
     const rows = providers.map((p) => {
       const u = used[p.name] ?? {};
-      const live = p.enabled && (st.current_provider === p.name || (current && p.base_url && current.startsWith(p.base_url)));
+      const cdUntil = p.enabled ? providerCooldownUntil(st, p.name, now) : null;
+      const cdSec = cdUntil ? Math.max(1, Math.ceil((cdUntil - now) / 1000)) : 0;
+      const live = Boolean(p.enabled && (hasCurrentProv ? st.current_provider === p.name : fallbackName === p.name));
       const configured = Boolean(p.api_key_configured || p.oauth?.configured);
       const oa = oauthPresentation(p);
-      const dotClass = !p.enabled ? "" : oa ? oa.statusMeta.dot : configured ? "on" : "";
+      const dotClass = !p.enabled ? "" : cdUntil ? "warn" : oa ? oa.statusMeta.dot : configured ? "on" : "";
       const oauthBadge = oa
         ? `<span class="tag">${escape(oa.provider ? `OAuth · ${oa.provider}` : "OAuth")}</span>${oa.plan ? `<span class="tag">${escape(oa.plan)}</span>` : ""}<span class="tag ${oa.statusMeta.cls}" data-testid="oauth-status">${escape(oa.statusMeta.label)}</span>`
+        : "";
+      const cdBadge = cdUntil
+        ? `<span class="tag amber prov-cd" data-testid="provider-cooldown">${t("cooldown")} · <time data-until="${cdUntil}">${countdown(cdSec)}</time></span>`
         : "";
       const state = !p.enabled
         ? `<span class="tag off">${t("providerOff")}</span>`
         : !configured
           ? `<span class="tag warn">${t("keyNone")}</span>`
-          : live
-            ? `<span class="tag live">${t("current")}</span>`
-            : "";
+          : `${cdBadge}${live ? `<span class="tag live" data-testid="provider-current">${t("current")}</span>` : ""}`;
       const totTok = u.total_tokens ?? ((u.input_tokens ?? 0) + (u.output_tokens ?? 0));
       const tokMeta = totTok > 0
         ? `<span>${escape(t("tokensTotal", { n: num(totTok) }))} (${escape(num(u.input_tokens ?? 0))}/${escape(num(u.output_tokens ?? 0))}${u.cache_read_tokens ? ` · rd ${escape(num(u.cache_read_tokens))}` : ""}) · ${escape(cost(u))}</span>`
@@ -476,7 +503,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         const p = Math.min(100, Math.round(q.used_percent ?? 0));
         const cls = p >= 90 ? "full" : p >= 80 ? "warn" : "";
         return `<div class="budget" data-testid="quota-window">
-          <div class="budget-head"><span class="mono">${escape(q.provider)}/${escape(q.group)}</span>
+          <div class="budget-head"><span class="mono" title="${escape(`${q.provider}/${q.group}`)}">${escape(q.provider)}/${escape(q.group)}</span>
             <span class="mono">${Number(q.used_percent ?? 0).toFixed(1)}%${q.remaining != null ? ` · ${q.remaining.toFixed(2)} ${escape(q.unit ?? "")}` : ""}</span></div>
           <div class="meter" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><span class="${cls}" style="width:${p}%"></span></div></div>`;
       }),
@@ -488,7 +515,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           : "";
         const reset = w.reset_in_seconds != null ? ` · ${t("resetsIn", { time: countdown(w.reset_in_seconds) })}` : "";
         return `<div class="budget" data-testid="quota-window">
-          <div class="budget-head"><span class="mono">${escape(w.provider)} · ${escape(w.window)}</span>
+          <div class="budget-head"><span class="mono" title="${escape(`${w.provider} · ${w.window}`)}">${escape(w.provider)} · ${escape(w.window)}</span>
             <span class="mono">${remPart}${w.used_percent != null ? `${Number(w.used_percent).toFixed(1)}%` : "–"}${reset}</span></div>
           <div class="meter" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><span class="${cls}" style="width:${p}%"></span></div></div>`;
       }),

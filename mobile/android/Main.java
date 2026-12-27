@@ -83,7 +83,7 @@ public class Main extends Activity {
                 return info.versionName.trim();
             }
         } catch (Exception ignored) {}
-        return "0.13.2";
+        return "0.13.3";
     }
 
     @Override public void onCreate(Bundle saved) {

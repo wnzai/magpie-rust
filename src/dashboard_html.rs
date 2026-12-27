@@ -38,6 +38,8 @@ main{max-width:82rem;margin:0 auto;padding:1.2rem 1.4rem 2rem;display:grid;grid-
 .card h2{margin:0 0 .75rem;font-size:.92rem;font-weight:680;display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;letter-spacing:-.015em}
 .card-tools{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
 .bar-row{display:grid;grid-template-columns:minmax(0,9.5rem) minmax(4rem,1fr) auto;align-items:center;gap:.65rem;font-size:.8rem;margin:.5rem 0}
+#windows .bar-row{grid-template-columns:minmax(0,max-content) minmax(6rem,1fr) auto}
+#windows .bar-row>span:first-child{max-width:min(28rem,42vw)}
 .meter{height:7px;background:var(--track);border-radius:999px;overflow:hidden}
 .meter>span{display:block;height:100%;background:var(--blue);border-radius:999px}.meter>span.ok{background:var(--ok)}.meter>span.warn{background:var(--warn)}.meter>span.err{background:var(--err)}
 .mono{font-family:var(--mono)}.muted{color:var(--muted)}.small{font-size:.75rem}
@@ -77,6 +79,8 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
  header{position:static;padding:.72rem;gap:.5rem}.right{margin:0;gap:.42rem}
  main{padding:.8rem .75rem 1.4rem}.card{padding:.88rem}
  .bar-row{grid-template-columns:minmax(0,1fr) auto;gap:.35rem .5rem;margin:.68rem 0}
+ #windows .bar-row{grid-template-columns:minmax(0,1fr) auto}
+ #windows .bar-row>span:first-child{max-width:none}
  .bar-row .meter{grid-row:2;grid-column:1/-1}
  .bar-row>span:last-child{max-width:10rem}
  .push{margin-left:0}
@@ -238,11 +242,28 @@ function renderTraces(){
     return `<tr class="${isErr?"err":""}"><td class="mono">${fmtTime(r.time_unix_ms)}</td><td>${esc(r.client||r.agent||"Generic")}</td><td class="mono route-cell">${esc(route)}${r.account?` <span class="muted">(${esc(r.account)})</span>`:""}</td><td class="mono">${esc(r.status)}</td><td class="mono">${r.ttfb_ms!=null?Math.round(r.ttfb_ms)+"ms / ":""}${Math.round(r.duration_ms||0)}ms</td><td class="mono">${fmtTok(r.input_tokens)} / ${fmtTok(r.output_tokens)} / ${fmtTok(r.cache_read_tokens)}</td><td class="mono">${cost(r)}</td><td>${result}</td></tr>`;
   }).join(""):'<tr><td colspan="8" class="muted">'+t("noRequests")+'</td></tr>';
 }
+function providerCooldownUntil(name,now){
+  let until=0;
+  for(const cd of cooldowns){
+    if(cd.until_unix_ms>now&&(cd.provider===name||cd.key===name||String(cd.key||"").startsWith(name+"#"))){
+      if(cd.until_unix_ms>until)until=cd.until_unix_ms;
+    }
+  }
+  return until||null;
+}
 function renderCooldowns(){
   const now=Date.now();
   $("cooldowns").innerHTML=cooldowns.filter(cd=>cd.until_unix_ms>now).map(cd=>
     `<div class="cooldown"><span>${t("cooldown")}</span><span class="mono" title="${esc(cd.key)}">${esc(cd.key||cd.provider)}</span><time>${fmtSec(Math.ceil((cd.until_unix_ms-now)/1000))}</time></div>`
   ).join("");
+  let expired=false;
+  for(const el of document.querySelectorAll(".prov-cd[data-until]")){
+    const rem=Math.ceil((Number(el.dataset.until)-now)/1000);
+    if(rem<=0){expired=true;break;}
+    const tm=el.querySelector("time");
+    if(tm)tm.textContent=fmtSec(rem);
+  }
+  if(expired)renderStatusPanels();
 }
 function oauthBadgeParts(p){
   if(p.auth!=="oauth")return null;
@@ -263,14 +284,22 @@ function renderStatusPanels(){
   const hasPool=providers.length||groups.length||failovers.length;
   $("pool-card").classList.toggle("hidden",!hasPool);
   if(hasPool){
+    const now=Date.now();
     const byProv=(quota.by_provider)||(st.usage_ledger&&st.usage_ledger.by_provider)||{};
     const pMap=new Map(providers.map(p=>[p.name,p]));
+    const hasCurrentProv=Boolean(st.current_provider);
+    const fallbackMatches=!hasCurrentProv&&st.current_upstream
+      ?providers.filter(p=>p.enabled&&!providerCooldownUntil(p.name,now)&&p.base_url&&String(st.current_upstream).startsWith(p.base_url))
+      :[];
+    const fallbackName=fallbackMatches.length===1?fallbackMatches[0].name:null;
     $("pool-sub").textContent=`${providers.length} · ${t("filterFailover")}: ${st.failover_count||0}`;
     $("providers").innerHTML=providers.map(p=>{
       const u=byProv[p.name]||{};
       const oa=oauthBadgeParts(p);
-      const isServing=st.current_provider===p.name||(p.enabled&&st.current_upstream&&p.base_url&&String(st.current_upstream).startsWith(p.base_url));
-      const dotCls=!p.enabled?"":oa?(oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):p.api_key_configured?"ok":"warn";
+      const cdUntil=p.enabled?providerCooldownUntil(p.name,now):null;
+      const cdSec=cdUntil?Math.max(1,Math.ceil((cdUntil-now)/1000)):0;
+      const isServing=Boolean(p.enabled&&(hasCurrentProv?st.current_provider===p.name:fallbackName===p.name));
+      const dotCls=!p.enabled?"":cdUntil?"warn":oa?(oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):p.api_key_configured?"ok":"warn";
       const totTok=u.total_tokens??((u.input_tokens||0)+(u.output_tokens||0));
       const meta=[];
       if(oa){
@@ -281,7 +310,7 @@ function renderStatusPanels(){
       if(totTok>0||u.requests>0){
         meta.push(`${t("total")} ${fmtTok(totTok)} (in ${fmtTok(u.input_tokens||0)} / out ${fmtTok(u.output_tokens||0)} / rd ${fmtTok(u.cache_read_tokens||0)}) · ${cost(u)}`);
       }
-      return `<div class="prov-item"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(p.name)}</strong><span class="small muted mono">${esc(p.protocol)}</span>${oa?`<span class="tag">OAuth · ${esc(oa.kind)}</span>${oa.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:isServing?`<span class="tag blue">${t("serving")}</span>`:""}<span class="small muted mono push">${u.requests||0} req${u.status_429||u.status_503?` · <span class="tag err">${u.status_429||0}×429 ${u.status_503||0}×503</span>`:""}</span></div>${meta.length?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}</div>`:""}</div>`;
+      return `<div class="prov-item" data-provider="${esc(p.name)}"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(p.name)}</strong><span class="small muted mono">${esc(p.protocol)}</span>${oa?`<span class="tag">OAuth · ${esc(oa.kind)}</span>${oa.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:`${cdUntil?`<span class="tag warn prov-cd" data-until="${cdUntil}">${t("cooldown")} <time>${fmtSec(cdSec)}</time></span>`:""}${isServing?`<span class="tag blue prov-serving">${t("serving")}</span>`:""}`}<span class="small muted mono push">${u.requests||0} req${u.status_429||u.status_503?` · <span class="tag err">${u.status_429||0}×429 ${u.status_503||0}×503</span>`:""}</span></div>${meta.length?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}</div>`:""}</div>`;
     }).join("");
     $("groups").innerHTML=groups.map(g=>{
       const hasOAuth=(g.targets||[]).some(x=>pMap.get(x.provider)?.auth==="oauth");
