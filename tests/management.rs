@@ -5645,7 +5645,7 @@ fn opencode_config_resolution_covers_jsonc_only_json_only_both_and_neither() {
     // doctor/status show .jsonc path, disconnect restores .jsonc byte-for-byte.
     {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".config/opencode");
+        let dir = home.path().join(".config").join("opencode");
         let jsonc_path = dir.join("opencode.jsonc");
         let json_path = dir.join("opencode.json");
         fs::create_dir_all(&dir).unwrap();
@@ -5712,7 +5712,7 @@ fn opencode_config_resolution_covers_jsonc_only_json_only_both_and_neither() {
     // doctor/status show .json path, disconnect restores .json byte-for-byte.
     {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".config/opencode");
+        let dir = home.path().join(".config").join("opencode");
         let jsonc_path = dir.join("opencode.jsonc");
         let json_path = dir.join("opencode.json");
         fs::create_dir_all(&dir).unwrap();
@@ -5748,7 +5748,7 @@ fn opencode_config_resolution_covers_jsonc_only_json_only_both_and_neither() {
     // and disconnect restores .jsonc byte-for-byte while keeping .json untouched.
     {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".config/opencode");
+        let dir = home.path().join(".config").join("opencode");
         let jsonc_path = dir.join("opencode.jsonc");
         let json_path = dir.join("opencode.json");
         fs::create_dir_all(&dir).unwrap();
@@ -5803,7 +5803,7 @@ fn opencode_config_resolution_covers_jsonc_only_json_only_both_and_neither() {
     // Case 4: Neither exists -> keeps current behavior (creates opencode.json) and removes on disconnect.
     {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".config/opencode");
+        let dir = home.path().join(".config").join("opencode");
         let jsonc_path = dir.join("opencode.jsonc");
         let json_path = dir.join("opencode.json");
 
