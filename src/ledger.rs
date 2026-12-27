@@ -128,7 +128,7 @@ impl QuotaArgs {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Bucket {
     pub requests: u64,
     pub success: u64,
@@ -2824,23 +2824,42 @@ impl DiskReadHealth {
     }
 }
 
-fn bucket_is_monotonic_superset(sup: &Bucket, sub: &Bucket) -> bool {
-    sup.requests >= sub.requests
-        && sup.success >= sub.success
-        && sup.errors >= sub.errors
-        && sup.status_429 >= sub.status_429
-        && sup.status_503 >= sub.status_503
-        && sup.failovers >= sub.failovers
-        && sup.input_tokens >= sub.input_tokens
-        && sup.output_tokens >= sub.output_tokens
-        && sup.cache_read_tokens >= sub.cache_read_tokens
-        && sup.cache_write_tokens >= sub.cache_write_tokens
-        && sup.input_bytes >= sub.input_bytes
-        && sup.output_bytes >= sub.output_bytes
-}
-
-fn buckets_exact_match(a: &Bucket, b: &Bucket) -> bool {
-    bucket_is_monotonic_superset(a, b) && bucket_is_monotonic_superset(b, a)
+fn same_usage(a: &LedgerSnapshot, b: &LedgerSnapshot) -> bool {
+    // JSON conversion and summing individual prices can round the last few bits.
+    // Never apply that tolerance to integer counters, timestamps or labels.
+    fn matches(a: &Bucket, b: &Bucket) -> bool {
+        if a == b {
+            return true;
+        }
+        let close = |x: f64, y: f64| (x - y).abs() <= 1e-12 * x.abs().max(y.abs());
+        close(a.cost_usd, b.cost_usd)
+            && close(a.cache_saved_usd, b.cache_saved_usd)
+            && *a
+                == Bucket {
+                    cost_usd: a.cost_usd,
+                    cache_saved_usd: a.cache_saved_usd,
+                    ..b.clone()
+                }
+    }
+    matches(&a.totals, &b.totals)
+        && [
+            (&a.by_provider, &b.by_provider),
+            (&a.by_group, &b.by_group),
+            (&a.by_agent, &b.by_agent),
+            (&a.by_model, &b.by_model),
+            (&a.by_client, &b.by_client),
+            (&a.by_account, &b.by_account),
+            (&a.by_target, &b.by_target),
+            (&a.by_caller, &b.by_caller),
+        ]
+        .into_iter()
+        .all(|(left, right)| {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((k, x), (l, y))| k == l && matches(x, y))
+        })
 }
 
 fn scan_jsonl_events(jsonl_path: &Path, mut visit: impl FnMut(UsageEvent)) -> JsonlReadStats {
@@ -2943,6 +2962,8 @@ fn read_snapshot_file(state_path: Option<&Path>) -> SnapshotLoad {
 }
 
 struct QuotaDiskScan {
+    snapshot: SnapshotLoad,
+    prefix_matches: bool,
     all_replayed: LedgerSnapshot,
     window_replayed: Option<LedgerSnapshot>,
     window_events: VecDeque<UsageEvent>,
@@ -2951,11 +2972,20 @@ struct QuotaDiskScan {
 }
 
 fn scan_ledger_for_quota(
+    state_path: Option<&Path>,
     jsonl_path: Option<&Path>,
     window: TimeWindow,
     now: u128,
 ) -> QuotaDiskScan {
     let mut all_replayed = LedgerSnapshot::default();
+    let snapshot = read_snapshot_file(state_path);
+    // Compare at the snapshot boundary. A legitimately appended tail can
+    // increase totals, but cannot account for a changed historical breakdown.
+    let matches_prefix = |prefix: &LedgerSnapshot| {
+        matches!(&snapshot, SnapshotLoad::Valid(saved)
+            if saved.totals.requests == prefix.totals.requests && same_usage(saved, prefix))
+    };
+    let mut prefix_matches = matches_prefix(&all_replayed);
     let window_since = window.since_ms(now);
     let mut window_replayed = window_since.map(|_| LedgerSnapshot::default());
     let mut window_events = VecDeque::new();
@@ -2966,6 +2996,7 @@ fn scan_ledger_for_quota(
     let stats = if let Some(path) = jsonl_path {
         scan_jsonl_events(path, |ev| {
             all_replayed.apply(&ev);
+            prefix_matches |= matches_prefix(&all_replayed);
             if let (Some(since), Some(ws)) = (window_since, window_replayed.as_mut())
                 && ev.time_unix_ms >= since
             {
@@ -2986,6 +3017,8 @@ fn scan_ledger_for_quota(
     };
 
     QuotaDiskScan {
+        snapshot,
+        prefix_matches,
         all_replayed,
         window_replayed,
         window_events,
@@ -2995,10 +3028,9 @@ fn scan_ledger_for_quota(
 }
 
 fn resolve_quota_snapshot_and_health(
-    state_path: Option<&Path>,
     scan: QuotaDiskScan,
 ) -> (LedgerSnapshot, VecDeque<UsageEvent>, Bucket, DiskReadHealth) {
-    let state_load = read_snapshot_file(state_path);
+    let state_load = scan.snapshot;
     let stats = scan.stats;
 
     // Evaluate disk health identically across all-time and windowed queries so
@@ -3025,24 +3057,8 @@ fn resolve_quota_snapshot_and_health(
                     } else {
                         DiskReadHealth::Healthy
                     }
-                } else if scan.all_replayed.totals.requests == snap.totals.requests {
-                    if buckets_exact_match(&scan.all_replayed.totals, &snap.totals) {
-                        DiskReadHealth::Healthy
-                    } else {
-                        DiskReadHealth::SnapshotMismatch {
-                            snapshot_requests: snap.totals.requests,
-                            replayed_requests: scan.all_replayed.totals.requests,
-                        }
-                    }
-                } else if scan.all_replayed.totals.requests > snap.totals.requests {
-                    if bucket_is_monotonic_superset(&scan.all_replayed.totals, &snap.totals) {
-                        DiskReadHealth::Healthy
-                    } else {
-                        DiskReadHealth::SnapshotMismatch {
-                            snapshot_requests: snap.totals.requests,
-                            replayed_requests: scan.all_replayed.totals.requests,
-                        }
-                    }
+                } else if scan.prefix_matches {
+                    DiskReadHealth::Healthy
                 } else {
                     DiskReadHealth::SnapshotMismatch {
                         snapshot_requests: snap.totals.requests,
@@ -3069,9 +3085,8 @@ fn resolve_quota_snapshot_and_health(
                 let replay_supersedes = !stats.unreadable
                     && stats.exists
                     && (scan.all_replayed.totals.requests > snap.totals.requests
-                        || (scan.all_replayed.totals.requests == snap.totals.requests
-                            && snap.totals.requests > 0
-                            && snap.by_client.is_empty()));
+                        || (stats.corrupt_lines == 0
+                            && scan.all_replayed.totals.requests == snap.totals.requests));
                 if replay_supersedes {
                     scan.all_replayed
                 } else {
@@ -3249,8 +3264,8 @@ fn collect_quota_report(
                 DiskReadHealth::Healthy,
             )
         } else {
-            let scan = scan_ledger_for_quota(jsonl.as_deref(), window, now);
-            resolve_quota_snapshot_and_health(state.as_deref(), scan)
+            let scan = scan_ledger_for_quota(state.as_deref(), jsonl.as_deref(), window, now);
+            resolve_quota_snapshot_and_health(scan)
         };
         for overlay in pending {
             if let Some(delta) = overlay.windows.get(window.as_str()) {
@@ -5227,8 +5242,8 @@ mod tests {
 
         // 1. Completely empty new ledger directory -> Healthy across All and Today.
         for win in [TimeWindow::All, TimeWindow::Today] {
-            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
-            let (snap, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            let scan = scan_ledger_for_quota(Some(&state), Some(&jsonl), win, now);
+            let (snap, _, _, health) = resolve_quota_snapshot_and_health(scan);
             assert_eq!(snap.totals.requests, 0);
             assert_eq!(health, DiskReadHealth::Healthy);
         }
@@ -5243,9 +5258,8 @@ mod tests {
 
         // 2. Non-empty snapshot with missing log -> LogMissing across both All (keeps 2) and Today (0).
         fs::remove_file(&jsonl).unwrap();
-        let scan_all = scan_ledger_for_quota(Some(&jsonl), TimeWindow::All, now);
-        let (snap_all, _, _, health_all) =
-            resolve_quota_snapshot_and_health(Some(&state), scan_all);
+        let scan_all = scan_ledger_for_quota(Some(&state), Some(&jsonl), TimeWindow::All, now);
+        let (snap_all, _, _, health_all) = resolve_quota_snapshot_and_health(scan_all);
         assert_eq!(snap_all.totals.requests, 2);
         assert_eq!(
             health_all,
@@ -5253,9 +5267,8 @@ mod tests {
                 snapshot_requests: 2
             }
         );
-        let scan_today = scan_ledger_for_quota(Some(&jsonl), TimeWindow::Today, now);
-        let (snap_today, _, _, health_today) =
-            resolve_quota_snapshot_and_health(Some(&state), scan_today);
+        let scan_today = scan_ledger_for_quota(Some(&state), Some(&jsonl), TimeWindow::Today, now);
+        let (snap_today, _, _, health_today) = resolve_quota_snapshot_and_health(scan_today);
         assert_eq!(snap_today.totals.requests, 0);
         assert_eq!(health_today, health_all);
 
@@ -5264,8 +5277,8 @@ mod tests {
         let first_line = orig_text.lines().next().unwrap();
         fs::write(&jsonl, format!("{first_line}\n")).unwrap();
         for (win, expected_req) in [(TimeWindow::All, 2u64), (TimeWindow::Today, 1u64)] {
-            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
-            let (snap, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            let scan = scan_ledger_for_quota(Some(&state), Some(&jsonl), win, now);
+            let (snap, _, _, health) = resolve_quota_snapshot_and_health(scan);
             assert_eq!(snap.totals.requests, expected_req);
             assert_eq!(
                 health,
@@ -5288,8 +5301,8 @@ mod tests {
             .set_modified(state_mtime)
             .unwrap();
         for win in [TimeWindow::All, TimeWindow::Today] {
-            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
-            let (_, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            let scan = scan_ledger_for_quota(Some(&state), Some(&jsonl), win, now);
+            let (_, _, _, health) = resolve_quota_snapshot_and_health(scan);
             assert_eq!(
                 health,
                 DiskReadHealth::SnapshotMismatch {
@@ -5299,14 +5312,42 @@ mod tests {
             );
         }
 
+        // Equal total counts do not imply equal per-provider or per-model attribution.
+        // An appended event must not conceal a change in the saved prefix either.
+        for (old, new) in [("prov-a", "prov-b"), ("m-a", "m-b")] {
+            let changed = orig_text.replacen(old, new, 1);
+            assert_ne!(changed, orig_text);
+            assert_eq!(changed.len(), orig_text.len());
+            for tail in ["".to_owned(), format!("{first_line}\n")] {
+                fs::write(&jsonl, format!("{changed}{tail}")).unwrap();
+                for win in [
+                    TimeWindow::All,
+                    TimeWindow::Today,
+                    TimeWindow::Days7,
+                    TimeWindow::Days30,
+                ] {
+                    let scan = scan_ledger_for_quota(Some(&state), Some(&jsonl), win, now);
+                    let (result, _, _, health) = resolve_quota_snapshot_and_health(scan);
+                    assert!(matches!(health, DiskReadHealth::SnapshotMismatch { .. }));
+                    let groups = if old == "prov-a" {
+                        &result.by_provider
+                    } else {
+                        &result.by_model
+                    };
+                    assert_eq!(groups[new].requests, 1);
+                    assert_eq!(groups[old].requests, if tail.is_empty() { 1 } else { 2 });
+                }
+            }
+        }
+
         // 5. Lagging snapshot (valid log legitimately grew to 3 lines while snapshot has 2) -> Healthy.
         let mut grown = orig_text.clone();
         grown.push_str(first_line);
         grown.push('\n');
         fs::write(&jsonl, &grown).unwrap();
         for win in [TimeWindow::All, TimeWindow::Today] {
-            let scan = scan_ledger_for_quota(Some(&jsonl), win, now);
-            let (snap, _, _, health) = resolve_quota_snapshot_and_health(Some(&state), scan);
+            let scan = scan_ledger_for_quota(Some(&state), Some(&jsonl), win, now);
+            let (snap, _, _, health) = resolve_quota_snapshot_and_health(scan);
             assert_eq!(snap.totals.requests, 3);
             assert_eq!(health, DiskReadHealth::Healthy);
         }
