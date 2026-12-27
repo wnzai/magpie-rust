@@ -2436,7 +2436,7 @@ fn handwritten_exact_match_entry_without_binding_record_is_never_claimed_or_remo
         assert_eq!(st["clients"][0]["connected"], false, "{client}: {st}");
         assert_eq!(st["clients"][0]["status"], "conflict", "{client}: {st}");
 
-        // 2. preview MUST report conflict (NEVER already_connected).
+        // 2. preview MUST report conflict (NEVER already_connected) and batch_executable == false.
         let prev = run_json(
             &[
                 "mcp-client",
@@ -2448,7 +2448,9 @@ fn handwritten_exact_match_entry_without_binding_record_is_never_claimed_or_remo
             ],
             &[],
         );
+        assert_eq!(prev["batch_executable"], false, "{client}: {prev}");
         assert_eq!(prev["clients"][0]["status"], "conflict", "{client}: {prev}");
+        assert_eq!(prev["clients"][0]["would_write"], false, "{client}: {prev}");
 
         // 3. connect MUST refuse and leave bytes untouched.
         let conn = run_cli(
@@ -2471,6 +2473,384 @@ fn handwritten_exact_match_entry_without_binding_record_is_never_claimed_or_remo
             "{client}: disconnect must not delete hand-written entry"
         );
         assert_eq!(fs::read(&target).unwrap(), orig_bytes, "{client}");
+    }
+}
+
+#[test]
+fn preview_all_detects_shared_file_and_shadowing_conflicts_and_allows_separate_dirs_and_individual_wiring()
+ {
+    // 1. Empty project directory: OpenWork and OpenCode share `<dir>/opencode.jsonc` with
+    //    incompatible layouts. `preview all` MUST NOT claim 6 added/would_write or executable batch,
+    //    MUST surface structured conflicts + resolutions, MUST write zero files, and `connect all`
+    //    MUST still refuse strictly.
+    let empty_proj = tempfile::tempdir().unwrap();
+    let empty_str = empty_proj.path().to_str().unwrap();
+
+    let prev = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "all",
+            "--project",
+            empty_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev["batch_executable"], false, "{prev}");
+    let conflicts = prev["batch_conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{prev}");
+    assert_eq!(conflicts[0]["clients"], json!(["openwork", "opencode"]));
+    assert!(
+        conflicts[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("opencode.jsonc"),
+        "{conflicts:?}"
+    );
+    assert!(
+        conflicts[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("same file"),
+        "{conflicts:?}"
+    );
+    let resolutions = conflicts[0]["resolutions"].as_array().unwrap();
+    assert!(
+        resolutions
+            .iter()
+            .any(|r| r.as_str().unwrap_or_default().contains("connect openwork"))
+            && resolutions
+                .iter()
+                .any(|r| r.as_str().unwrap_or_default().contains("connect opencode")),
+        "{resolutions:?}"
+    );
+
+    let clients = prev["clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 6);
+    for item in clients {
+        let name = item["client"].as_str().unwrap();
+        assert_eq!(
+            item["would_write"], false,
+            "{name} must not report would_write=true when batch_executable=false: {item}"
+        );
+        if name == "openwork" || name == "opencode" {
+            assert_eq!(item["status"], "conflict", "{name}: {item}");
+            assert!(item.get("preview_content").is_none(), "{name}: {item}");
+            assert!(
+                item["error"].as_str().unwrap().contains("same file"),
+                "{name}: {item}"
+            );
+            assert!(
+                item["resolution"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("connect {name}")),
+                "{name}: {item}"
+            );
+        } else {
+            assert_eq!(item["status"], "added", "{name}: {item}");
+            assert_eq!(item["would_write_individually"], true, "{name}: {item}");
+            assert_eq!(item["blocked_by_batch_conflict"], true, "{name}: {item}");
+        }
+    }
+
+    // Human-readable preview also warns clearly and writes zero files.
+    let prev_human = run_cli(
+        &["mcp-client", "preview", "all", "--project", empty_str],
+        &[],
+    );
+    assert!(prev_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&prev_human.stdout);
+    assert!(
+        human_stdout.contains("Batch connect CANNOT execute")
+            && human_stdout.contains("Batch conflict [openwork, opencode]")
+            && human_stdout.contains("Resolution:"),
+        "{human_stdout}"
+    );
+    assert!(
+        fs::read_dir(empty_proj.path()).unwrap().next().is_none(),
+        "preview must never write files"
+    );
+
+    // `connect all` MUST still refuse strictly with zero writes.
+    let conn_all = run_cli(
+        &["mcp-client", "connect", "all", "--project", empty_str],
+        &[],
+    );
+    assert!(!conn_all.status.success());
+    assert!(fs::read_dir(empty_proj.path()).unwrap().next().is_none());
+
+    // Individual per-client preview + connect in that exact same directory still works!
+    let prev_ow = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "openwork",
+            "--project",
+            empty_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev_ow["batch_executable"], true, "{prev_ow}");
+    assert_eq!(prev_ow["batch_conflicts"], json!([]));
+    assert_eq!(prev_ow["clients"][0]["status"], "added");
+    assert_eq!(prev_ow["clients"][0]["would_write"], true);
+    assert!(fs::read_dir(empty_proj.path()).unwrap().next().is_none());
+
+    let conn_ow = run_json(
+        &[
+            "mcp-client",
+            "connect",
+            "openwork",
+            "--project",
+            empty_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(conn_ow["clients"][0]["status"], "added");
+    let conn_claude = run_json(
+        &[
+            "mcp-client",
+            "connect",
+            "claude",
+            "--project",
+            empty_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(conn_claude["clients"][0]["status"], "added");
+
+    // 2. Existing root `opencode.json`: same-file collision on `opencode.json` detected in both
+    //    preview and connect without modifying the file.
+    let json_proj = tempfile::tempdir().unwrap();
+    let json_str = json_proj.path().to_str().unwrap();
+    let root_json = json_proj.path().join("opencode.json");
+    let orig_root_json = "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n";
+    fs::write(&root_json, orig_root_json).unwrap();
+
+    let prev_json = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "all",
+            "--project",
+            json_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev_json["batch_executable"], false, "{prev_json}");
+    assert!(
+        prev_json["batch_conflicts"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("opencode.json"),
+        "{prev_json}"
+    );
+    assert_eq!(fs::read_to_string(&root_json).unwrap(), orig_root_json);
+    assert!(
+        !run_cli(
+            &["mcp-client", "connect", "all", "--project", json_str],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&root_json).unwrap(), orig_root_json);
+
+    // 3. Existing `.opencode/opencode.json` (no root file): `preview all` & `connect all` reject
+    //    OpenCode creating root `opencode.jsonc` because upstream OpenWork prioritizes root
+    //    `opencode.jsonc` over `.opencode/opencode.json` (shadowing), while individual `openwork`
+    //    wiring succeeds cleanly!
+    let dot_proj = tempfile::tempdir().unwrap();
+    let dot_str = dot_proj.path().to_str().unwrap();
+    fs::create_dir_all(dot_proj.path().join(".opencode")).unwrap();
+    let dot_file = dot_proj.path().join(".opencode").join("opencode.json");
+    fs::write(&dot_file, orig_root_json).unwrap();
+
+    let prev_dot = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "all",
+            "--project",
+            dot_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev_dot["batch_executable"], false, "{prev_dot}");
+    assert!(
+        prev_dot["batch_conflicts"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shadow"),
+        "{prev_dot}"
+    );
+    assert!(!dot_proj.path().join("opencode.jsonc").exists());
+    assert!(
+        !run_cli(&["mcp-client", "connect", "all", "--project", dot_str], &[])
+            .status
+            .success()
+    );
+    assert!(!dot_proj.path().join("opencode.jsonc").exists());
+    assert_eq!(fs::read_to_string(&dot_file).unwrap(), orig_root_json);
+
+    let prev_dot_ow = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "openwork",
+            "--project",
+            dot_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev_dot_ow["batch_executable"], true, "{prev_dot_ow}");
+    assert_eq!(prev_dot_ow["clients"][0]["would_write"], true);
+    let conn_dot_ow = run_json(
+        &[
+            "mcp-client",
+            "connect",
+            "openwork",
+            "--project",
+            dot_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(conn_dot_ow["clients"][0]["status"], "added");
+    assert_eq!(
+        canon_no_verbatim(Path::new(
+            conn_dot_ow["clients"][0]["path"].as_str().unwrap()
+        )),
+        canon_no_verbatim(&dot_file)
+    );
+
+    // 4. Separate directories & `--home` batch: NO conflict!
+    let dir_ow = tempfile::tempdir().unwrap();
+    let dir_oc = tempfile::tempdir().unwrap();
+    let iso_home = tempfile::tempdir().unwrap();
+
+    let prev_sep_ow = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "openwork",
+            "--project",
+            dir_ow.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    let prev_sep_oc = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "opencode",
+            "--project",
+            dir_oc.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev_sep_ow["batch_executable"], true);
+    assert_eq!(prev_sep_ow["clients"][0]["would_write"], true);
+    assert_eq!(prev_sep_oc["batch_executable"], true);
+    assert_eq!(prev_sep_oc["clients"][0]["would_write"], true);
+    assert!(
+        run_json(
+            &[
+                "mcp-client",
+                "connect",
+                "openwork",
+                "--project",
+                dir_ow.path().to_str().unwrap(),
+                "--json",
+            ],
+            &[],
+        )["clients"][0]["status"]
+            == "added"
+    );
+    assert!(
+        run_json(
+            &[
+                "mcp-client",
+                "connect",
+                "opencode",
+                "--project",
+                dir_oc.path().to_str().unwrap(),
+                "--json",
+            ],
+            &[],
+        )["clients"][0]["status"]
+            == "added"
+    );
+
+    // `--home <ISO_HOME>`: openwork is unsupported_in_scope, other 5 clients have distinct paths,
+    // so `preview all --home` reports `batch_executable: true` and `connect all --home` succeeds.
+    let iso_str = iso_home.path().to_str().unwrap();
+    let prev_home = run_json(
+        &["--home", iso_str, "mcp-client", "preview", "all", "--json"],
+        &[],
+    );
+    assert_eq!(prev_home["batch_executable"], true, "{prev_home}");
+    assert_eq!(prev_home["batch_conflicts"], json!([]));
+    for item in prev_home["clients"].as_array().unwrap() {
+        if item["client"] == "openwork" {
+            assert_eq!(item["status"], "unsupported_in_scope");
+            assert_eq!(item["would_write"], false);
+        } else {
+            assert_eq!(item["status"], "added", "{item}");
+            assert_eq!(item["would_write"], true, "{item}");
+        }
+    }
+    assert!(fs::read_dir(iso_home.path()).unwrap().next().is_none());
+    let conn_home = run_json(
+        &["--home", iso_str, "mcp-client", "connect", "all", "--json"],
+        &[],
+    );
+    for item in conn_home["clients"].as_array().unwrap() {
+        if item["client"] != "openwork" {
+            assert_eq!(item["status"], "added", "{item}");
+        }
+    }
+
+    // 5. A single client conflict inside `--home` batch ALSO marks `batch_executable: false`
+    //    and suppresses `would_write` across sibling clients in `preview all`.
+    let blocked_home = tempfile::tempdir().unwrap();
+    let blocked_str = blocked_home.path().to_str().unwrap();
+    fs::write(
+        blocked_home.path().join(".claude.json"),
+        "{\"mcpServers\":{\"magpie-rust\":{\"command\":\"custom-user\",\"args\":[\"serve\"]}}}\n",
+    )
+    .unwrap();
+    let prev_blocked = run_json(
+        &[
+            "--home",
+            blocked_str,
+            "mcp-client",
+            "preview",
+            "all",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev_blocked["batch_executable"], false, "{prev_blocked}");
+    for item in prev_blocked["clients"].as_array().unwrap() {
+        assert_eq!(item["would_write"], false, "{item}");
+        let name = item["client"].as_str().unwrap();
+        if name == "claude" {
+            assert_eq!(item["status"], "conflict", "{item}");
+        } else if name != "openwork" {
+            assert_eq!(item["blocked_by_batch_conflict"], true, "{item}");
+            assert_eq!(item["would_write_individually"], true, "{item}");
+        }
     }
 }
 

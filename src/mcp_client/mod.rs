@@ -895,6 +895,213 @@ fn read_existing_utf8(scope: &Scope, path: &Path) -> Result<Option<(String, Vec<
     Ok(Some((text, bytes)))
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct BatchPathConflict {
+    clients: Vec<String>,
+    path: String,
+    reason: String,
+    resolutions: Vec<String>,
+}
+
+struct ClientPathConflict {
+    reason: String,
+    conflicting_clients: Vec<String>,
+    resolution: String,
+}
+
+fn build_individual_connect_command(
+    client: ClientKind,
+    scope: &Scope,
+    cli_home: Option<&Path>,
+    explicit_binary: Option<&Path>,
+) -> String {
+    let mut parts = vec!["magpie-rust".to_owned()];
+    if let Some(h) = cli_home {
+        parts.push("--home".to_owned());
+        parts.push(shell_quote(&h.display().to_string()));
+    }
+    parts.push("mcp-client".to_owned());
+    parts.push("connect".to_owned());
+    parts.push(client.as_str().to_owned());
+    match scope {
+        Scope::Project(p) => {
+            parts.push("--project".to_owned());
+            parts.push(shell_quote(&p.display().to_string()));
+        }
+        Scope::RealGlobal(_) => parts.push("--global".to_owned()),
+        Scope::IsolatedHome(_) => {}
+    }
+    if let Some(b) = explicit_binary {
+        parts.push("--binary".to_owned());
+        parts.push(shell_quote(&b.display().to_string()));
+    }
+    parts.join(" ")
+}
+
+fn build_conflict_resolutions(
+    first: ClientKind,
+    second: ClientKind,
+    scope: &Scope,
+    cli_home: Option<&Path>,
+    explicit_binary: Option<&Path>,
+) -> Vec<String> {
+    let cmd_first = build_individual_connect_command(first, scope, cli_home, explicit_binary);
+    let cmd_second = build_individual_connect_command(second, scope, cli_home, explicit_binary);
+    vec![
+        format!("Connect '{}' individually: {cmd_first}", first.as_str()),
+        format!("Connect '{}' individually: {cmd_second}", second.as_str()),
+        "Connect non-conflicting project clients individually (`claude`, `codex`, `gemini`, `cursor`), or keep OpenWork and OpenCode in separate directories (or bind `opencode` under `--home <DIR>`).".to_owned(),
+    ]
+}
+
+/// Shared batch path-conflict detector reused by both `preview` and `connect`.
+/// Detects both identical target files (e.g. OpenWork + OpenCode sharing `opencode.jsonc`)
+/// and OpenWork candidate-priority shadowing (OpenCode creating root `opencode.json(c)`
+/// when OpenWork resolved to `.opencode/opencode.json(c)` in the same project directory).
+fn detect_batch_path_conflicts(
+    targets: &[(ClientKind, PathBuf)],
+    scope: &Scope,
+    cli_home: Option<&Path>,
+    explicit_binary: Option<&Path>,
+) -> (
+    Vec<BatchPathConflict>,
+    std::collections::BTreeMap<ClientKind, ClientPathConflict>,
+) {
+    let mut conflicts = Vec::new();
+    let mut by_client: std::collections::BTreeMap<ClientKind, ClientPathConflict> =
+        std::collections::BTreeMap::new();
+    let mut seen: std::collections::BTreeMap<PathBuf, Vec<(ClientKind, PathBuf)>> =
+        std::collections::BTreeMap::new();
+
+    for (client, path) in targets {
+        let norm = normalize_for_lock(path);
+        seen.entry(norm).or_default().push((*client, path.clone()));
+    }
+
+    for group in seen.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let first = group[0].0;
+        let second = group[1].0;
+        let path = &group[0].1;
+        let reason = format!(
+            "cannot connect both '{}' and '{}' to the same file ({}) because they use different MCP layouts (flat `mcp.<name>` vs v2 `mcp.servers.<name>`). Connect either '{}' or '{}' individually.",
+            first.as_str(),
+            second.as_str(),
+            path.display(),
+            first.as_str(),
+            second.as_str(),
+        );
+        let resolutions =
+            build_conflict_resolutions(first, second, scope, cli_home, explicit_binary);
+        let all_names: Vec<String> = group.iter().map(|(c, _)| c.as_str().to_owned()).collect();
+        for (client, _) in group {
+            let conflicting_clients: Vec<String> = group
+                .iter()
+                .filter(|(other, _)| other != client)
+                .map(|(other, _)| other.as_str().to_owned())
+                .collect();
+            let resolution =
+                build_individual_connect_command(*client, scope, cli_home, explicit_binary);
+            by_client.insert(
+                *client,
+                ClientPathConflict {
+                    reason: reason.clone(),
+                    conflicting_clients,
+                    resolution,
+                },
+            );
+        }
+        conflicts.push(BatchPathConflict {
+            clients: all_names,
+            path: path.display().to_string(),
+            reason,
+            resolutions,
+        });
+    }
+
+    if let Scope::Project(project_dir) = scope
+        && !by_client.contains_key(&ClientKind::Openwork)
+        && !by_client.contains_key(&ClientKind::Opencode)
+    {
+        let ow = targets
+            .iter()
+            .find(|(c, _)| *c == ClientKind::Openwork)
+            .map(|(_, p)| p);
+        let oc = targets
+            .iter()
+            .find(|(c, _)| *c == ClientKind::Opencode)
+            .map(|(_, p)| p);
+        if let (Some(ow_path), Some(oc_path)) = (ow, oc) {
+            let candidates = [
+                normalize_for_lock(&project_dir.join("opencode.jsonc")),
+                normalize_for_lock(&project_dir.join("opencode.json")),
+                normalize_for_lock(&project_dir.join(".opencode").join("opencode.jsonc")),
+                normalize_for_lock(&project_dir.join(".opencode").join("opencode.json")),
+            ];
+            let ow_norm = normalize_for_lock(ow_path);
+            let oc_norm = normalize_for_lock(oc_path);
+            let ow_rank = candidates.iter().position(|c| c == &ow_norm);
+            let oc_rank = candidates.iter().position(|c| c == &oc_norm);
+            if let (Some(ow_r), Some(oc_r)) = (ow_rank, oc_rank)
+                && oc_r < ow_r
+            {
+                let reason = format!(
+                    "cannot connect both 'openwork' ({}) and 'opencode' ({}) in the same project directory because upstream OpenWork prioritizes {} over {}, so creating OpenCode's v2 config would shadow OpenWork's flat workspace config. Connect either 'openwork' or 'opencode' individually, or use separate directories.",
+                    ow_path.display(),
+                    oc_path.display(),
+                    oc_path.display(),
+                    ow_path.display(),
+                );
+                let resolutions = build_conflict_resolutions(
+                    ClientKind::Openwork,
+                    ClientKind::Opencode,
+                    scope,
+                    cli_home,
+                    explicit_binary,
+                );
+                let ow_cmd = build_individual_connect_command(
+                    ClientKind::Openwork,
+                    scope,
+                    cli_home,
+                    explicit_binary,
+                );
+                let oc_cmd = build_individual_connect_command(
+                    ClientKind::Opencode,
+                    scope,
+                    cli_home,
+                    explicit_binary,
+                );
+                by_client.insert(
+                    ClientKind::Openwork,
+                    ClientPathConflict {
+                        reason: reason.clone(),
+                        conflicting_clients: vec!["opencode".to_owned()],
+                        resolution: ow_cmd,
+                    },
+                );
+                by_client.insert(
+                    ClientKind::Opencode,
+                    ClientPathConflict {
+                        reason: reason.clone(),
+                        conflicting_clients: vec!["openwork".to_owned()],
+                        resolution: oc_cmd,
+                    },
+                );
+                conflicts.push(BatchPathConflict {
+                    clients: vec!["openwork".to_owned(), "opencode".to_owned()],
+                    path: oc_path.display().to_string(),
+                    reason,
+                    resolutions,
+                });
+            }
+        }
+    }
+
+    (conflicts, by_client)
+}
+
 fn run_preview(
     client_arg: ClientArg,
     scope_flags: ScopeFlags,
@@ -905,7 +1112,10 @@ fn run_preview(
     let binary = resolve_binary(scope_flags.binary.as_deref(), false)?;
     let clients = client_arg.expand();
 
-    let mut items = Vec::new();
+    // First pass: resolve all target paths and check shared-file / shadowing batch conflicts
+    // using the exact same detector that `connect` enforces (without touching disk).
+    let mut resolved = Vec::new();
+    let mut target_pairs = Vec::new();
     for client in clients {
         let resolution = resolve_target_path(client, &scope);
         match resolution {
@@ -913,23 +1123,49 @@ fn run_preview(
                 if client_arg.is_single_openwork() {
                     return Err(reason);
                 }
+                resolved.push((client, Err(reason)));
+            }
+            PathResolution::Target { path, notes } => {
+                if ensure_within_boundary(&scope, &path).is_ok() {
+                    target_pairs.push((client, path.clone()));
+                }
+                resolved.push((client, Ok((path, notes))));
+            }
+        }
+    }
+
+    let (batch_conflicts, client_path_conflicts) = detect_batch_path_conflicts(
+        &target_pairs,
+        &scope,
+        cli_home.as_deref(),
+        scope_flags.binary.as_deref(),
+    );
+
+    let mut items = Vec::new();
+    let mut any_client_blocked = !batch_conflicts.is_empty();
+    for (client, res) in resolved {
+        match res {
+            Err(reason) => {
                 items.push(json!({
                     "client": client.as_str(),
                     "status": "unsupported_in_scope",
+                    "would_write": false,
                     "reason": reason,
                 }));
             }
-            PathResolution::Target { path, mut notes } => {
+            Ok((path, mut notes)) => {
                 let spec = ServerSpec::new(client, binary.clone(), home_arg.as_deref());
                 if let Err(err) = ensure_within_boundary(&scope, &path) {
                     if client_arg != ClientArg::All {
                         return Err(err);
                     }
+                    any_client_blocked = true;
                     items.push(json!({
                         "client": client.as_str(),
                         "display_name": client.display_name(),
                         "path": path.display().to_string(),
                         "status": "boundary_error",
+                        "would_write": false,
                         "error": err,
                     }));
                     continue;
@@ -951,10 +1187,19 @@ fn run_preview(
                     "approval_note": client.approval_note(),
                     "proxy_managed": proxy.as_ref().is_some_and(|p| p.active),
                 });
-                if let Some(p) = &proxy {
+                if let Some(conflict) = client_path_conflicts.get(&client) {
+                    any_client_blocked = true;
+                    entry["status"] = json!("conflict");
+                    entry["would_write"] = json!(false);
+                    entry["error"] = json!(conflict.reason);
+                    entry["conflicting_clients"] = json!(conflict.conflicting_clients);
+                    entry["resolution"] = json!(conflict.resolution);
+                } else if let Some(p) = &proxy {
+                    any_client_blocked = true;
                     notes.push(proxy_conflict_message(client, &path, p));
                     entry["proxy_marker"] = serde_json::to_value(p).expect("serializable");
                     entry["status"] = json!("blocked_by_proxy_marker");
+                    entry["would_write"] = json!(false);
                 } else {
                     match plan_connect(
                         &spec,
@@ -970,12 +1215,14 @@ fn run_preview(
                             }
                         }
                         Err(err) => {
+                            any_client_blocked = true;
                             let status = if err.contains("UTF-8 BOM") {
                                 "invalid_config"
                             } else {
                                 "conflict"
                             };
                             entry["status"] = json!(status);
+                            entry["would_write"] = json!(false);
                             entry["error"] = json!(err);
                         }
                     }
@@ -986,10 +1233,41 @@ fn run_preview(
         }
     }
 
+    let batch_executable = !any_client_blocked;
+    if !batch_executable {
+        // Because `connect all` validates every client before writing any file,
+        // no file would be written by the batch command when any client is blocked.
+        for item in &mut items {
+            if item["would_write"] == json!(true) {
+                item["would_write"] = json!(false);
+                item["would_write_individually"] = json!(true);
+                item["blocked_by_batch_conflict"] = json!(true);
+                if let Some(client_name) = item["client"].as_str()
+                    && let Some(kind) = ClientKind::ALL.iter().find(|c| c.as_str() == client_name)
+                {
+                    let cmd = build_individual_connect_command(
+                        *kind,
+                        &scope,
+                        cli_home.as_deref(),
+                        scope_flags.binary.as_deref(),
+                    );
+                    item["resolution"] = json!(cmd);
+                    if let Some(notes_arr) = item["notes"].as_array_mut() {
+                        notes_arr.push(json!(format!(
+                            "Batch connect is blocked by another client's conflict; run `{cmd}` to connect this client individually."
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     let report = json!({
         "action": "preview",
         "scope": scope.label(),
         "defaulted_to_cwd_project": defaulted_project,
+        "batch_executable": batch_executable,
+        "batch_conflicts": batch_conflicts,
         "clients": items,
     });
     if scope_flags.json {
@@ -1227,14 +1505,8 @@ fn run_connect(
     };
     let clients = client_arg.expand();
 
-    let mut staged = Vec::new();
+    let mut resolved_targets = Vec::new();
     let mut skipped = Vec::new();
-    let mut _locks = Vec::new();
-    let mut created_dirs = Vec::new();
-    let mut seen_paths = std::collections::BTreeMap::<PathBuf, ClientKind>::new();
-
-    // Phase 1: Validate boundaries, locks, metadata, proxy markers, conflicts, AND stage every
-    // temp file before committing ANY target file. Any failure here leaves ZERO files or empty dirs.
     for client in clients {
         match resolve_target_path(client, &scope) {
             PathResolution::UnsupportedInScope { reason } => {
@@ -1247,149 +1519,156 @@ fn run_connect(
                     "reason": reason,
                 }));
             }
-            PathResolution::Target { path, mut notes } => {
-                if let Err(err) = ensure_within_boundary(&scope, &path) {
-                    drop(staged);
-                    cleanup_empty_dirs(&created_dirs);
-                    return Err(err);
-                }
-                let norm = normalize_for_lock(&path);
-                if let Some(prev) = seen_paths.insert(norm, client) {
-                    drop(staged);
-                    cleanup_empty_dirs(&created_dirs);
-                    return Err(format!(
-                        "cannot connect both '{}' and '{}' to the same file ({}) because they use different MCP layouts (flat `mcp.<name>` vs v2 `mcp.servers.<name>`). Connect either '{}' or '{}' individually.",
-                        prev.as_str(),
-                        client.as_str(),
-                        path.display(),
-                        prev.as_str(),
-                        client.as_str(),
-                    ));
-                }
-                match lock_target_path(&scope, &path) {
-                    Ok(guard) => _locks.push(guard),
-                    Err(e) => {
-                        return Err(emit_stage_failure(
-                            &batch_ctx,
-                            client,
-                            &path,
-                            e,
-                            staged,
-                            &created_dirs,
-                        ));
-                    }
-                }
-                if let Some(marker) = match detect_proxy_marker(&scope, &path) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        drop(staged);
-                        cleanup_empty_dirs(&created_dirs);
-                        return Err(e);
-                    }
-                } {
-                    drop(staged);
-                    cleanup_empty_dirs(&created_dirs);
-                    return Err(proxy_conflict_message(client, &path, &marker));
-                }
-                let original_binding_state = match read_binding_state(&scope, &path) {
-                    Ok(st) => st,
-                    Err(e) => {
-                        return Err(emit_stage_failure(
-                            &batch_ctx,
-                            client,
-                            &path,
-                            e,
-                            staged,
-                            &created_dirs,
-                        ));
-                    }
-                };
-                let verified_origin = original_binding_state
-                    .as_ref()
-                    .and_then(BindingState::verified_origin);
-                let existing = match read_existing_utf8(&scope, &path) {
-                    Ok(ex) => ex,
-                    Err(e) => {
-                        drop(staged);
-                        cleanup_empty_dirs(&created_dirs);
-                        return Err(e);
-                    }
-                };
-                let original_mode = existing.as_ref().and_then(|_| read_unix_mode(&path));
-                let spec = ServerSpec::new(client, binary.clone(), home_arg.as_deref());
-                let plan = match plan_connect(
-                    &spec,
-                    existing.as_ref().map(|(s, _)| s.as_str()),
-                    verified_origin.as_ref(),
-                ) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        drop(staged);
-                        cleanup_empty_dirs(&created_dirs);
-                        return Err(e);
-                    }
-                };
-                notes.extend(plan.notes);
-
-                let action = if let Some(content) = plan.next_content {
-                    let written_bytes = content.into_bytes();
-                    let created_flag = match (&existing, &original_binding_state) {
-                        (None, _) => true,
-                        (Some((_, orig_bytes)), Some(prev))
-                            if prev.created && sha256_hex(orig_bytes) == prev.installed_sha256 =>
-                        {
-                            true
-                        }
-                        _ => false,
-                    };
-                    let next_binding_state = Some(BindingState {
-                        created: created_flag,
-                        installed_sha256: sha256_hex(&written_bytes),
-                        registered_command: Some(spec.binary.clone()),
-                        registered_args: Some(spec.args.clone()),
-                    });
-                    let new_dirs = collect_missing_ancestors(&path);
-                    let (tmp, target) =
-                        match crate::paths::prepare_write(&path, &written_bytes, None) {
-                            Ok(pair) => {
-                                created_dirs.extend(new_dirs);
-                                pair
-                            }
-                            Err(e) => {
-                                return Err(emit_stage_failure(
-                                    &batch_ctx,
-                                    client,
-                                    &path,
-                                    format_path_err(client, &path, e),
-                                    staged,
-                                    &created_dirs,
-                                ));
-                            }
-                        };
-                    StagedAction::Write {
-                        tmp,
-                        target,
-                        written_bytes,
-                        next_binding_state,
-                    }
-                } else {
-                    StagedAction::NoOp
-                };
-
-                staged.push(StagedPlan {
-                    client,
-                    path,
-                    spec,
-                    outcome: plan.outcome,
-                    previous_spec: plan.previous_spec,
-                    notes,
-                    original_bytes: existing.map(|(_, b)| b),
-                    original_mode,
-                    original_binding_state,
-                    action,
-                });
+            PathResolution::Target { path, notes } => {
+                ensure_within_boundary(&scope, &path)?;
+                resolved_targets.push((client, path, notes));
             }
         }
+    }
+
+    // Reuse the shared batch path-conflict detector before acquiring locks or staging files.
+    let target_pairs: Vec<(ClientKind, PathBuf)> = resolved_targets
+        .iter()
+        .map(|(c, p, _)| (*c, p.clone()))
+        .collect();
+    let (batch_conflicts, _) = detect_batch_path_conflicts(
+        &target_pairs,
+        &scope,
+        cli_home.as_deref(),
+        scope_flags.binary.as_deref(),
+    );
+    if let Some(conflict) = batch_conflicts.first() {
+        return Err(conflict.reason.clone());
+    }
+
+    let mut staged = Vec::new();
+    let mut _locks = Vec::new();
+    let mut created_dirs = Vec::new();
+
+    // Phase 1: Validate locks, metadata, proxy markers, conflicts, AND stage every
+    // temp file before committing ANY target file. Any failure here leaves ZERO files or empty dirs.
+    for (client, path, mut notes) in resolved_targets {
+        match lock_target_path(&scope, &path) {
+            Ok(guard) => _locks.push(guard),
+            Err(e) => {
+                return Err(emit_stage_failure(
+                    &batch_ctx,
+                    client,
+                    &path,
+                    e,
+                    staged,
+                    &created_dirs,
+                ));
+            }
+        }
+        if let Some(marker) = match detect_proxy_marker(&scope, &path) {
+            Ok(m) => m,
+            Err(e) => {
+                drop(staged);
+                cleanup_empty_dirs(&created_dirs);
+                return Err(e);
+            }
+        } {
+            drop(staged);
+            cleanup_empty_dirs(&created_dirs);
+            return Err(proxy_conflict_message(client, &path, &marker));
+        }
+        let original_binding_state = match read_binding_state(&scope, &path) {
+            Ok(st) => st,
+            Err(e) => {
+                return Err(emit_stage_failure(
+                    &batch_ctx,
+                    client,
+                    &path,
+                    e,
+                    staged,
+                    &created_dirs,
+                ));
+            }
+        };
+        let verified_origin = original_binding_state
+            .as_ref()
+            .and_then(BindingState::verified_origin);
+        let existing = match read_existing_utf8(&scope, &path) {
+            Ok(ex) => ex,
+            Err(e) => {
+                drop(staged);
+                cleanup_empty_dirs(&created_dirs);
+                return Err(e);
+            }
+        };
+        let original_mode = existing.as_ref().and_then(|_| read_unix_mode(&path));
+        let spec = ServerSpec::new(client, binary.clone(), home_arg.as_deref());
+        let plan = match plan_connect(
+            &spec,
+            existing.as_ref().map(|(s, _)| s.as_str()),
+            verified_origin.as_ref(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                drop(staged);
+                cleanup_empty_dirs(&created_dirs);
+                return Err(e);
+            }
+        };
+        notes.extend(plan.notes);
+
+        let action = if let Some(content) = plan.next_content {
+            let written_bytes = content.into_bytes();
+            let created_flag = match (&existing, &original_binding_state) {
+                (None, _) => true,
+                (Some((_, orig_bytes)), Some(prev))
+                    if prev.created && sha256_hex(orig_bytes) == prev.installed_sha256 =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            let next_binding_state = Some(BindingState {
+                created: created_flag,
+                installed_sha256: sha256_hex(&written_bytes),
+                registered_command: Some(spec.binary.clone()),
+                registered_args: Some(spec.args.clone()),
+            });
+            let new_dirs = collect_missing_ancestors(&path);
+            let (tmp, target) = match crate::paths::prepare_write(&path, &written_bytes, None) {
+                Ok(pair) => {
+                    created_dirs.extend(new_dirs);
+                    pair
+                }
+                Err(e) => {
+                    return Err(emit_stage_failure(
+                        &batch_ctx,
+                        client,
+                        &path,
+                        format_path_err(client, &path, e),
+                        staged,
+                        &created_dirs,
+                    ));
+                }
+            };
+            StagedAction::Write {
+                tmp,
+                target,
+                written_bytes,
+                next_binding_state,
+            }
+        } else {
+            StagedAction::NoOp
+        };
+
+        staged.push(StagedPlan {
+            client,
+            path,
+            spec,
+            outcome: plan.outcome,
+            previous_spec: plan.previous_spec,
+            notes,
+            original_bytes: existing.map(|(_, b)| b),
+            original_mode,
+            original_binding_state,
+            action,
+        });
     }
 
     // Phase 2: Commit staged files with safe rollback & structured partial-failure reporting.
@@ -2258,6 +2537,31 @@ fn format_preview_human(report: &Value) -> String {
     if report["defaulted_to_cwd_project"] == true {
         out.push_str("  Note: defaulted to current working directory (--project .); connect requires explicit --project, --home, or --global.\n");
     }
+    if report["batch_executable"] == false {
+        out.push_str("  ! Batch connect CANNOT execute as a single command (0 files would be written until conflicts are resolved).\n");
+    }
+    if let Some(conflicts) = report["batch_conflicts"].as_array() {
+        for conflict in conflicts {
+            let clients: Vec<&str> = conflict["clients"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let path = conflict["path"].as_str().unwrap_or("-");
+            out.push_str(&format!(
+                "\nBatch conflict [{}] -> {path}\n",
+                clients.join(", ")
+            ));
+            if let Some(reason) = conflict["reason"].as_str() {
+                out.push_str(&format!("  ! {reason}\n"));
+            }
+            if let Some(resolutions) = conflict["resolutions"].as_array() {
+                out.push_str("  Resolution:\n");
+                for step in resolutions.iter().filter_map(Value::as_str) {
+                    out.push_str(&format!("    - {step}\n"));
+                }
+            }
+        }
+    }
     if let Some(clients) = report["clients"].as_array() {
         for item in clients {
             let name = item["client"].as_str().unwrap_or("?");
@@ -2266,6 +2570,9 @@ fn format_preview_human(report: &Value) -> String {
             out.push_str(&format!("\n[{name}] {status} -> {path}\n"));
             if let Some(reason) = item["reason"].as_str().or_else(|| item["error"].as_str()) {
                 out.push_str(&format!("  ! {reason}\n"));
+            }
+            if let Some(resolution) = item["resolution"].as_str() {
+                out.push_str(&format!("  Resolution: {resolution}\n"));
             }
             if let Some(preview) = item["preview_content"].as_str() {
                 out.push_str("  --- planned file ---\n");
