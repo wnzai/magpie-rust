@@ -50,6 +50,8 @@ const SYNTHETIC_PII = [
   "acct_secret_org_444",
   "secret-owner@example.invalid",
   "sk-synthetic-inline-777",
+  "sk-ext-argv-secret-666",
+  "/Users/synthetic-private/plugin-dir",
 ];
 
 // 1. Static check: 100% i18n key parity on site/ across all 8 languages + forbidden palette check
@@ -214,6 +216,23 @@ const dashboardAuditMock = {
     install_method: "homebrew",
     upgrade_command: "brew update && brew upgrade wnzai/tap/magpie-rust",
   },
+  extensions: {
+    ...structuredClone(runningMock.extensions),
+    mcp: {
+      ...structuredClone(runningMock.extensions.mcp),
+      servers: runningMock.extensions.mcp.servers.map((s) => ({
+        ...s,
+        argv: ["/usr/local/bin/server", `--key=${SYNTHETIC_PII[5]}`],
+      })),
+    },
+    plugin_host: {
+      ...structuredClone(runningMock.extensions.plugin_host),
+      plugins: runningMock.extensions.plugin_host.plugins.map((p) => ({
+        ...p,
+        path: SYNTHETIC_PII[6],
+      })),
+    },
+  },
 };
 
 const staticCheck = checkSiteStaticGuards();
@@ -321,11 +340,11 @@ try {
     }
   }
 
-  // Audit Web Dashboard (Dashboard + Settings tabs)
+  // Audit Web Dashboard (Dashboard + Extensions + Settings tabs)
   for (const vp of VIEWPORTS) {
     for (const theme of ["light", "dark"]) {
       for (const lang of ["en", "zh-CN"]) {
-        for (const tab of ["dashboard", "settings"]) {
+        for (const tab of ["dashboard", "extensions", "settings"]) {
           totalChecks += 1;
           const page = await browser.newPage();
           const errs = [];

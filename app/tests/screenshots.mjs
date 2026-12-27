@@ -52,7 +52,9 @@ async function frame(file, scheme, title) {
   await page.close();
 }
 
+const filter = process.env.MAGPIE_RUST_SHOT_FILTER || "";
 async function shot({ name, mock, scheme, lang, tab, width = 1120, height = 780, framed = false }) {
+  if (filter && !name.includes(filter)) return;
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
@@ -91,6 +93,10 @@ for (const scheme of ["light", "dark"]) {
 await shot({ name: "app-wizard-light", mock: firstRunMock, scheme: "light", lang: "en", height: 620 });
 await shot({ name: "app-connect-dark", mock: shotRunningMock, scheme: "dark", lang: "en", tab: "setup", height: 620 });
 await shot({ name: "app-settings-light", mock: shotRunningMock, scheme: "light", lang: "zh-CN", tab: "settings", height: 520 });
+await shot({ name: "app-extensions-light", mock: shotRunningMock, scheme: "light", lang: "en", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({ name: "app-extensions-dark", mock: shotRunningMock, scheme: "dark", lang: "en", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({ name: "app-extensions-zh-light", mock: shotRunningMock, scheme: "light", lang: "zh-CN", tab: "extensions", width: 1280, height: 900, framed: true });
+await shot({ name: "app-extensions-mobile-light", mock: shotRunningMock, scheme: "light", lang: "en", tab: "extensions", width: 390, height: 844 });
 await browser.close();
 server.close();
 if (failures.length) {

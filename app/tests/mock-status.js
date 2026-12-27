@@ -116,5 +116,100 @@ export const mockSetup = {
   settings: { max_request_bytes: 1048576, max_task_requests: 32, max_task_input_bytes: 8388608, duplicate_window_ms: 2000, max_identical_requests: 3, max_attempts: 1, retries: 0 },
 };
 
-export const runningMock = { clients: {claude:true, codex:true, opencode:true}, setup: mockSetup, running: true, status: mockStatus };
-export const firstRunMock = { setup: { ...mockSetup, configured: false, upstream: "" }, running: false, status: null };
+export const mockExtensions = {
+  clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
+  mcp: {
+    supported: true,
+    probe_supported: true,
+    offline_ok: true,
+    error: null,
+    servers: [
+      {
+        name: "docs-local",
+        transport: "stdio",
+        enabled: true,
+        all_clients: false,
+        clients: ["claude", "codex"],
+        visible_clients: ["claude", "codex"],
+      },
+      {
+        name: "search-http",
+        transport: "http",
+        enabled: true,
+        all_clients: true,
+        clients: [],
+        visible_clients: ["openwork", "opencode", "claude", "codex", "gemini", "cursor"],
+      },
+      {
+        name: "archive-off",
+        transport: "stdio",
+        enabled: false,
+        all_clients: false,
+        clients: ["opencode"],
+        visible_clients: [],
+      },
+    ],
+  },
+  plugin_host: {
+    supported: true,
+    error: null,
+    plugins: [
+      {
+        name: "calc",
+        status: "enabled",
+        package: "calc-tool",
+        version: "1.2.0",
+        entry: "index.ts",
+        digest_prefix: "a1b2c3d4e5f6",
+      },
+      {
+        name: "formatter",
+        status: "changed",
+        package: "fmt-plugin",
+        version: "0.4.1",
+        entry: "main.js",
+        digest_prefix: "998877665544",
+      },
+      {
+        name: "notes",
+        status: "disabled",
+        package: "notes-local",
+        version: "0.1.0",
+        entry: "index.js",
+        digest_prefix: "112233445566",
+      },
+    ],
+  },
+  plugin_routes: {
+    supported: true,
+    error: null,
+    routes: [
+      { model: "plugin/original/coder", gateway: "http://127.0.0.1:3425", key_required: true },
+    ],
+  },
+  probes: {
+    "docs-local": {
+      name: "docs-local",
+      state: "ok",
+      why: null,
+      protocol: "2025-06-18",
+      list_ms: 28,
+      tools: 4,
+      clients: { claude: 4, codex: 2 },
+      drift: false,
+    },
+    "search-http": {
+      name: "search-http",
+      state: "ok",
+      why: null,
+      protocol: "2025-11-25",
+      list_ms: 61,
+      tools: 3,
+      clients: { claude: 3, codex: 3, opencode: 3, gemini: 3, cursor: 3, openwork: 3 },
+      drift: true,
+    },
+  },
+};
+
+export const runningMock = { clients: {claude:true, codex:true, opencode:true}, setup: mockSetup, running: true, status: mockStatus, extensions: mockExtensions };
+export const firstRunMock = { setup: { ...mockSetup, configured: false, upstream: "" }, running: false, status: null, extensions: mockExtensions };
