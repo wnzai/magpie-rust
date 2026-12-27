@@ -367,6 +367,13 @@ fn cli_has_plugin_host(binary: &std::path::Path) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+fn cli_has_mcp_add_plugin(binary: &std::path::Path) -> bool {
+    std::process::Command::new(binary)
+        .args(["mcp", "add", "--help"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("--plugin"))
+}
+
 #[test]
 fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
     let Some(binary) = binary() else { return };
@@ -415,6 +422,7 @@ fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
     let expect_probe = cli_has_probe(&binary);
     let expect_mcp_client = cli_has_mcp_client(&binary);
     let expect_plugin_host = cli_has_plugin_host(&binary);
+    let expect_mcp_add_plugin = cli_has_mcp_add_plugin(&binary);
 
     let snap = extensions::handle(&binary, &config, &json!({"action": "snapshot"})).unwrap();
     let snap_text = snap.to_string();
@@ -427,6 +435,10 @@ fn extensions_snapshot_and_toggle_with_real_cli_isolated_home() {
     assert_eq!(snap["mcp"]["offline_ok"], true);
     assert_eq!(snap["mcp"]["probe_supported"], expect_probe);
     assert_eq!(snap["mcp"]["mcp_client_supported"], expect_mcp_client);
+    assert_eq!(
+        snap["mcp"]["mcp_add_plugin_supported"],
+        expect_mcp_add_plugin
+    );
     assert_eq!(snap["plugin_host"]["supported"], expect_plugin_host);
     assert_eq!(snap["mcp"]["servers"].as_array().unwrap().len(), 2);
     assert_eq!(snap["mcp"]["servers"][0]["name"], "local");
@@ -643,6 +655,76 @@ for line in sys.stdin:
         .unwrap_err(),
         "extPluginChanged"
     );
+
+    // When the real CLI supports `mcp add --plugin` (ae43d5f+), verify real plugin probe `detail`
+    // enums (`plugin_disabled`, `plugin_changed`, `plugin_unregistered`) without forwarding `hint`.
+    if cli_has_mcp_add_plugin(&binary) {
+        let calc_dir = home.join("calc-plugin");
+        std::fs::create_dir_all(&calc_dir).unwrap();
+        std::fs::write(
+            calc_dir.join("package.json"),
+            r#"{"name":"calc-pkg","version":"1.0.0","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(calc_dir.join("index.mjs"), "export default {};\n").unwrap();
+
+        let insp = run_cli(&["plugin", "host", "inspect", calc_dir.to_str().unwrap(), "--json"]);
+        let insp_doc: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+        let calc_sha = insp_doc["sha256"].as_str().unwrap();
+        run_cli(&[
+            "plugin",
+            "host",
+            "trust",
+            "--name",
+            "calc",
+            calc_dir.to_str().unwrap(),
+            "--sha256",
+            calc_sha,
+        ]);
+        run_cli(&["plugin", "host", "enable", "--name", "calc"]);
+        run_cli(&["mcp", "add", "math", "--plugin", "calc", "--client", "codex"]);
+
+        // 1) plugin_disabled
+        run_cli(&["plugin", "host", "disable", "--name", "calc"]);
+        let disabled_probe = extensions::handle(
+            &binary,
+            &config,
+            &json!({"action": "mcp_probe_server", "name": "math"}),
+        )
+        .unwrap();
+        assert_eq!(disabled_probe["results"][0]["state"], "error");
+        assert_eq!(disabled_probe["results"][0]["detail"], "plugin_disabled");
+        assert!(!disabled_probe.to_string().contains("\"hint\""));
+        assert!(!disabled_probe.to_string().contains(&home.display().to_string()));
+
+        // 2) plugin_changed
+        run_cli(&["plugin", "host", "enable", "--name", "calc"]);
+        std::fs::write(calc_dir.join("index.mjs"), "export default { v: 2 };\n").unwrap();
+        let changed_probe = extensions::handle(
+            &binary,
+            &config,
+            &json!({"action": "mcp_probe_server", "name": "math"}),
+        )
+        .unwrap();
+        assert_eq!(changed_probe["results"][0]["state"], "error");
+        assert_eq!(changed_probe["results"][0]["detail"], "plugin_changed");
+        assert!(!changed_probe.to_string().contains("\"hint\""));
+
+        // 3) plugin_unregistered
+        run_cli(&["plugin", "host", "uninstall", "--name", "calc"]);
+        let unreg_probe = extensions::handle(
+            &binary,
+            &config,
+            &json!({"action": "mcp_probe_server", "name": "math"}),
+        )
+        .unwrap();
+        assert_eq!(unreg_probe["results"][0]["state"], "error");
+        assert_eq!(
+            unreg_probe["results"][0]["detail"],
+            "plugin_unregistered"
+        );
+        assert!(!unreg_probe.to_string().contains("\"hint\""));
+    }
 }
 
 #[cfg(unix)]
@@ -668,6 +750,10 @@ case "$1 $2 $3" in
     echo "Usage: magpie-rust mcp doctor [--probe [<PROBE>]] [--json]"
     exit 0
     ;;
+  "mcp add --help")
+    echo "Usage: magpie-rust mcp add [--plugin <PLUGIN>] [--client <CLIENT>] <NAME>"
+    exit 0
+    ;;
   "mcp-client --help ")
     echo "Usage: magpie-rust mcp-client <COMMAND> (preview, connect, status, disconnect)"
     exit 0
@@ -677,11 +763,11 @@ case "$1 $2 $3" in
     exit 0
     ;;
   "mcp doctor --probe=all")
-    echo '[{{"name":"all","state":"ok","why":null,"protocol":"2025-06-18","list_ms":34,"tools":2,"clients":{{"codex":2}},"drift":true,"description":"SECRET_DESC","argv":["/secret/bin"]}}]'
+    echo '[{{"name":"all","state":"ok","why":null,"detail":"plugin_disabled","hint":"RAW_HINT_OK","protocol":"2025-06-18","list_ms":34,"tools":2,"clients":{{"codex":2}},"drift":true,"description":"SECRET_DESC","argv":["/secret/bin"]}}]'
     exit 0
     ;;
   "mcp doctor --probe")
-    echo '[{{"name":"all","state":"ok","why":null,"protocol":"2025-06-18","list_ms":34,"tools":2,"clients":{{"codex":2}}}},{{"name":"other","state":"ok","why":null,"protocol":"2025-06-18","list_ms":12,"tools":1,"clients":{{"claude":1}}}}]'
+    echo '[{{"name":"all","state":"error","why":"exited","detail":"bun_unavailable","hint":"RAW_HINT /Users/secret/bun","protocol":null,"list_ms":12,"tools":0,"clients":{{}}}},{{"name":"other","state":"error","why":"exited","detail":"arbitrary_error /etc/passwd","hint":"RAW_HINT_2","protocol":null,"list_ms":9,"tools":0,"clients":{{}}}}]'
     exit 0
     ;;
   "plugin host list")
@@ -714,6 +800,7 @@ esac
     let snap = extensions::handle(&future_bin, &cfg, &json!({"action": "snapshot"})).unwrap();
     assert_eq!(snap["mcp"]["probe_supported"], true);
     assert_eq!(snap["mcp"]["mcp_client_supported"], true);
+    assert_eq!(snap["mcp"]["mcp_add_plugin_supported"], true);
     assert_eq!(snap["plugin_host"]["supported"], true);
     assert_eq!(snap["plugin_host"]["plugins"].as_array().unwrap().len(), 2);
     assert_eq!(snap["plugin_host"]["plugins"][0]["package"], "@acme/calc");
@@ -749,10 +836,17 @@ esac
     assert!(!probe.to_string().contains("SECRET_DESC"));
     assert!(!probe.to_string().contains("/secret/bin"));
 
-    // Explicit `mcp_probe_all` passes `--probe --json` and returns both servers.
+    // Explicit `mcp_probe_all` passes `--probe --json`, keeps only allowed `detail` enum, and drops `hint`/unknown details.
     let probe_all =
         extensions::handle(&future_bin, &cfg, &json!({"action": "mcp_probe_all"})).unwrap();
     assert_eq!(probe_all["results"].as_array().unwrap().len(), 2);
+    assert_eq!(probe_all["results"][0]["detail"], "bun_unavailable");
+    assert!(probe_all["results"][1]["detail"].is_null());
+    let probe_all_str = probe_all.to_string();
+    assert!(!probe_all_str.contains("RAW_HINT"));
+    assert!(!probe_all_str.contains("/Users/secret"));
+    assert!(!probe_all_str.contains("/etc/passwd"));
+    assert!(!probe_all_str.contains("\"hint\""));
 
     // Plugin disable succeeds; changed plugin enable maps to sanitized error.
     let off = extensions::handle(
@@ -805,6 +899,7 @@ esac
     assert_eq!(main_snap["mcp"]["supported"], true);
     assert_eq!(main_snap["mcp"]["probe_supported"], false);
     assert_eq!(main_snap["mcp"]["mcp_client_supported"], false);
+    assert_eq!(main_snap["mcp"]["mcp_add_plugin_supported"], false);
     assert_eq!(main_snap["plugin_host"]["supported"], false);
     assert_eq!(
         extensions::handle(
@@ -828,6 +923,7 @@ esac
     let old_snap = extensions::handle(&old_bin, &cfg, &json!({"action": "snapshot"})).unwrap();
     assert_eq!(old_snap["mcp"]["supported"], false);
     assert_eq!(old_snap["mcp"]["mcp_client_supported"], false);
+    assert_eq!(old_snap["mcp"]["mcp_add_plugin_supported"], false);
     assert_eq!(old_snap["plugin_host"]["supported"], false);
     assert_eq!(old_snap["plugin_routes"]["supported"], false);
     assert_eq!(

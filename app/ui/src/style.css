@@ -247,6 +247,7 @@ summary { cursor: pointer; margin-block: .75rem; font-weight: 560; }
 .ext-confirm-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: .4rem; max-width: 100%; }
 .ext-confirm-actions button { padding: .22rem .68rem; font-size: .74rem; }
 .ext-probe { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .5rem; margin-left: 1.05rem; padding: .48rem .7rem; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); font-size: .76rem; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.ext-probe-detail { flex: 1 1 100%; color: var(--text); font-size: .78rem; line-height: 1.45; min-width: 0; overflow-wrap: anywhere; }
 .ext-row .ext-banner { margin-left: 1.05rem; }
 .ext-banner { padding: .62rem .8rem; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); font-size: .82rem; color: var(--muted); min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .ext-banner + .ext-banner, .ext-banner + .ext-toolbar, .ext-banner + .ext-list { margin-top: .55rem; }

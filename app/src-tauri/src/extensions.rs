@@ -27,6 +27,12 @@ const PROBE_STATES: &[&str] = &["ok", "auth", "error"];
 const PROBE_REASONS: &[&str] = &[
     "notfound", "start", "exited", "timeout", "refused", "auth", "http", "protocol",
 ];
+const PROBE_DETAILS: &[&str] = &[
+    "plugin_disabled",
+    "plugin_unregistered",
+    "plugin_changed",
+    "bun_unavailable",
+];
 const PLUGIN_STATUSES: &[&str] = &["enabled", "disabled", "changed", "unavailable"];
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -44,6 +50,7 @@ pub struct McpSnapshot {
     pub supported: bool,
     pub probe_supported: bool,
     pub mcp_client_supported: bool,
+    pub mcp_add_plugin_supported: bool,
     pub offline_ok: Option<bool>,
     pub error: Option<String>,
     pub servers: Vec<McpServerRow>,
@@ -93,6 +100,7 @@ pub struct McpProbeRow {
     pub name: String,
     pub state: String,
     pub why: Option<String>,
+    pub detail: Option<String>,
     pub protocol: Option<String>,
     pub list_ms: u64,
     pub tools: u64,
@@ -427,6 +435,14 @@ pub fn parse_mcp_probe(bytes: &[u8]) -> Result<Vec<McpProbeRow>, String> {
             .and_then(Value::as_str)
             .filter(|w| PROBE_REASONS.contains(w))
             .map(str::to_owned);
+        let detail = if state == "ok" {
+            None
+        } else {
+            item.get("detail")
+                .and_then(Value::as_str)
+                .filter(|d| PROBE_DETAILS.contains(d))
+                .map(str::to_owned)
+        };
         let protocol = sanitize_version(item.get("protocol").and_then(Value::as_str));
         let list_ms = item.get("list_ms").and_then(Value::as_u64).unwrap_or(0);
         let tools = item.get("tools").and_then(Value::as_u64).unwrap_or(0);
@@ -445,6 +461,7 @@ pub fn parse_mcp_probe(bytes: &[u8]) -> Result<Vec<McpProbeRow>, String> {
             name: name.to_owned(),
             state: state.to_owned(),
             why,
+            detail,
             protocol,
             list_ms,
             tools,
@@ -506,6 +523,17 @@ fn detect_mcp_client_support(binary: &Path, config: &Path) -> bool {
     text.contains("preview") && text.contains("connect")
 }
 
+fn detect_mcp_add_plugin_support(binary: &Path, config: &Path) -> bool {
+    let Ok(output) = run_cli(binary, config, &["mcp", "add", "--help"]) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.contains("--plugin")
+}
+
 /// Reads an offline snapshot of MCP backends, local plugin host trust state,
 /// and saved original-plugin bridge routes. Never launches backends or plugins.
 pub fn snapshot(binary: &Path, config: &Path) -> Result<ExtensionsSnapshot, String> {
@@ -516,6 +544,7 @@ pub fn snapshot(binary: &Path, config: &Path) -> Result<ExtensionsSnapshot, Stri
             supported: false,
             probe_supported: false,
             mcp_client_supported,
+            mcp_add_plugin_supported: false,
             offline_ok: None,
             error: None,
             servers: Vec::new(),
@@ -525,6 +554,7 @@ pub fn snapshot(binary: &Path, config: &Path) -> Result<ExtensionsSnapshot, Stri
             supported: true,
             probe_supported: detect_probe_support(binary, config),
             mcp_client_supported,
+            mcp_add_plugin_supported: detect_mcp_add_plugin_support(binary, config),
             offline_ok: Some(false),
             error: Some(map_cli_error(&list_out.stderr)),
             servers: Vec::new(),
@@ -543,6 +573,7 @@ pub fn snapshot(binary: &Path, config: &Path) -> Result<ExtensionsSnapshot, Stri
             supported: true,
             probe_supported: detect_probe_support(binary, config),
             mcp_client_supported,
+            mcp_add_plugin_supported: detect_mcp_add_plugin_support(binary, config),
             offline_ok,
             error,
             servers,
@@ -866,6 +897,8 @@ mod tests {
             "name": "local",
             "state": "ok",
             "why": null,
+            "detail": "plugin_disabled",
+            "hint": "NEVER_FORWARD_HINT",
             "protocol": "2025-06-18",
             "list_ms": 37,
             "tools": 3,
@@ -873,16 +906,44 @@ mod tests {
             "drift": true,
             "argv": ["/usr/bin/secret", "--token=sk-123"],
             "description": "private body"
+        }, {
+            "name": "math",
+            "state": "error",
+            "why": "exited",
+            "detail": "plugin_changed",
+            "hint": "raw hint /Users/secret/calc sk-secret",
+            "protocol": null,
+            "list_ms": 14,
+            "tools": 0,
+            "clients": {}
+        }, {
+            "name": "bad_detail",
+            "state": "error",
+            "why": "exited",
+            "detail": "/Users/secret/arbitrary error text",
+            "hint": "another raw hint",
+            "protocol": null,
+            "list_ms": 9,
+            "tools": 0,
+            "clients": {}
         }]);
         let rows = parse_mcp_probe(&raw.to_string().into_bytes()).unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].clients.len(), 1);
         assert_eq!(rows[0].clients["codex"], 2);
         assert_eq!(rows[0].drift, Some(true));
+        assert_eq!(rows[0].detail, None);
+        assert_eq!(rows[1].detail.as_deref(), Some("plugin_changed"));
+        assert_eq!(rows[2].detail, None);
         let serialized = serde_json::to_string(&rows).unwrap();
         assert!(!serialized.contains("sk-123"));
+        assert!(!serialized.contains("sk-secret"));
         assert!(!serialized.contains("private body"));
         assert!(!serialized.contains("evil_client"));
+        assert!(!serialized.contains("NEVER_FORWARD_HINT"));
+        assert!(!serialized.contains("raw hint"));
+        assert!(!serialized.contains("/Users/secret"));
+        assert!(!serialized.contains("\"hint\""));
     }
 
     #[test]

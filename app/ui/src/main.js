@@ -42,6 +42,12 @@ const SAFE_PROBE_WHY = new Set([
   "http",
   "protocol",
 ]);
+const PROBE_DETAIL_KEYS = {
+  plugin_disabled: "extProbeDetailPluginDisabled",
+  plugin_unregistered: "extProbeDetailPluginUnregistered",
+  plugin_changed: "extProbeDetailPluginChanged",
+  bun_unavailable: "extProbeDetailBunUnavailable",
+};
 const SAFE_PROTOCOL_RE = /^[0-9A-Za-z._-]{1,32}$/;
 const SAFE_DIGEST_PREFIX_RE = /^[0-9a-f]{6,16}$/i;
 const SAFE_LOOPBACK_RE = /^http:\/\/(127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}$/;
@@ -816,8 +822,13 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       } else if (row.drift === false) {
         parts.push(`<span class="tag ok">${escape(t("extProbePinnedOk"))}</span>`);
       }
-    } else if (typeof row.why === "string" && SAFE_PROBE_WHY.has(row.why)) {
-      parts.push(`<span class="mono bad">${escape(t("extProbeReason", { why: row.why }))}</span>`);
+    } else {
+      if (typeof row.why === "string" && SAFE_PROBE_WHY.has(row.why)) {
+        parts.push(`<span class="mono bad">${escape(t("extProbeReason", { why: row.why }))}</span>`);
+      }
+      if (typeof row.detail === "string" && Object.hasOwn(PROBE_DETAIL_KEYS, row.detail)) {
+        parts.push(`<span class="ext-probe-detail" data-testid="ext-probe-detail" data-probe-detail="${escape(row.detail)}">${escape(t(PROBE_DETAIL_KEYS[row.detail]))}</span>`);
+      }
     }
     return `<div class="ext-probe" data-testid="ext-probe-result">${parts.join("")}</div>`;
   }
@@ -1049,12 +1060,17 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         code: JSON.stringify({ mcpServers: { "magpie-rust": { command: cmd, args } } }, null, 2),
       };
     })();
+    const mcpAddPluginSupported = Boolean(mcp?.mcp_add_plugin_supported);
+    const pluginRegisterCmd = mcpAddPluginSupported
+      ? `magpie-rust mcp add math --plugin calc --client ${guideClient}`
+      : `magpie-rust mcp add calc --client ${guideClient} -- /abs/path/to/magpie-rust plugin host mcp --name calc`;
     const pluginCmd = [
       "magpie-rust plugin host inspect /abs/path/to/plugin --json",
       "magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST",
       "magpie-rust plugin host enable --name calc",
-      `magpie-rust mcp add calc --client ${guideClient} -- /abs/path/to/magpie-rust plugin host mcp --name calc`,
+      pluginRegisterCmd,
     ].join("\n");
+    const pluginNoteKey = mcpAddPluginSupported ? "extQuickstartPluginShortNote" : "extQuickstartPluginNote";
     const guidePills = MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${guideClient === c ? "on" : ""}" data-ext-guide-client="${c}">${escape(clientLabel(c))}</button>`).join("");
 
     return `
@@ -1108,7 +1124,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           <div class="ext-guide-step" data-testid="ext-guide-plugin">
             <div class="ext-guide-head"><span>${escape(t("extQuickstartPlugin", { client: clientLabel(guideClient) }))}</span>${ph && !ph.supported ? `<span class="tag">${escape(t("extQuickstartPluginPrereq"))}</span>` : ""}<button type="button" data-copy="ext-plugin">${t("copy")}</button></div>
             <pre><code data-code="ext-plugin">${escape(pluginCmd)}</code></pre>
-            <span class="muted small">${escape(t("extQuickstartPluginNote"))}</span>
+            <span class="muted small">${escape(t(pluginNoteKey))}</span>
           </div>
         </div>
       </section>`;
