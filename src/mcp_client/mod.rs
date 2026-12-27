@@ -3319,6 +3319,12 @@ fn format_status_human(report: &Value, explicit_home: bool) -> String {
                 }
             }
             if item["connected"] == true && scope == "project" {
+                if item["notes"]
+                    .as_array()
+                    .is_some_and(|notes| notes.iter().any(|n| n == LEGACY_TMP_NOTE))
+                {
+                    out.push_str(&format!("    Temporary registration record. Before clearing temporary files, review the preview and run `{cli} mcp-client connect {name} --project PROJECT` with the original home and project. Status alone does not migrate it.\n"));
+                }
                 match name {
                     "claude" => out.push_str("    Check project approval in Claude Code with `claude mcp list`.\n"),
                     "codex" => out.push_str("    Codex loads the project configuration only after you trust this project.\n"),
@@ -3339,7 +3345,7 @@ fn format_status_human(report: &Value, explicit_home: bool) -> String {
         {
             out.push_str(&format!("To start a reviewed server and list its tools, run `{cli} mcp doctor --probe NAME --json --strict`.\n"));
         }
-        if explicit_home && clients.iter().any(|row| row["status"] == "connected") {
+        if explicit_home && clients.iter().any(|row| row["connected"] == true) {
             out.push_str("Replace DIR with the same --home directory.\n");
         }
     }
