@@ -13,7 +13,29 @@ fn cli(home: &TempDir, args: &[&str]) -> Command {
         .arg(home.path())
         .arg("mcp")
         .args(args);
+    // Windows expands %SystemRoot% in registered DLL paths when opening sockets.
+    #[cfg(windows)]
+    cmd.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows requires SystemRoot for networking"),
+    );
     cmd
+}
+
+#[cfg(windows)]
+#[test]
+fn isolated_commands_preserve_only_windows_socket_environment() {
+    let home = TempDir::new().unwrap();
+    let root = std::env::var_os("SystemRoot").unwrap();
+    for args in [&["doctor"][..], &["serve", "--client", "codex"]] {
+        let command = cli(&home, args);
+        let mut env = command.get_envs();
+        assert_eq!(
+            env.next(),
+            Some((std::ffi::OsStr::new("SystemRoot"), Some(root.as_os_str())))
+        );
+        assert!(env.next().is_none());
+    }
 }
 
 #[test]

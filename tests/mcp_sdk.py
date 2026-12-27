@@ -50,6 +50,8 @@ async def exercise(binary):
                 await asyncio.sleep(0.01)
             args = ["--home", home, "mcp"]
             env = {"HOME": home, "MCP_TEST_SECRET": "synthetic"}
+            if os.name == "nt":
+                env["SystemRoot"] = os.environ["SystemRoot"]
 
             def cli(*command):
                 subprocess.run([binary, *args, *command], env=env, check=True)
