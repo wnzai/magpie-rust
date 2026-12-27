@@ -3836,3 +3836,243 @@ fn up_rejects_hardlinked_log_and_lease_files_without_mutating_config() {
     );
     fs::remove_file(&pid_path).unwrap();
 }
+
+#[test]
+fn http_200_cross_port_pid_spoof_and_empty_ledger_status_rejected_while_multi_serve_works() {
+    struct DownGuard(std::path::PathBuf);
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .arg("--home")
+                .arg(&self.0)
+                .arg("down")
+                .output();
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_for = |home: &std::path::Path, extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    // 1. Managed gateway A running on port A; mock B returns HTTP 200 with A's exact PID.
+    let home_a = tempfile::tempdir().unwrap();
+    let guard_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_a = guard_a.local_addr().unwrap().to_string();
+    drop(guard_a);
+
+    assert!(
+        run_for(
+            home_a.path(),
+            &[],
+            &[
+                "init",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--listen",
+                &addr_a
+            ],
+        )
+        .status
+        .success()
+    );
+    let _guard_a = DownGuard(home_a.path().to_path_buf());
+    assert!(run_for(home_a.path(), &[], &["up"]).status.success());
+    let pid_a: u64 = fs::read_to_string(home_a.path().join(".config/magpie-rust/magpie-rust.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let addr_b = listener_b.local_addr().unwrap().to_string();
+    let (stop_b_tx, stop_b_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_b_tx, ready_b_rx) = mpsc::channel();
+    let body_b = serde_json::json!({"pid": pid_a, "upstreams": []}).to_string();
+    let thread_b = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener_b).unwrap();
+            let app = axum::Router::new().route(
+                "/api/status",
+                axum::routing::get(move || {
+                    let body = body_b.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            );
+            let _ = ready_b_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_b_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_b_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let up_b = run_for(home_a.path(), &[], &["up", "--listen", &addr_b]);
+    assert!(
+        !up_b.status.success(),
+        "up --listen B must reject HTTP 200 cross-port PID spoof; stdout={} stderr={}",
+        String::from_utf8_lossy(&up_b.stdout),
+        String::from_utf8_lossy(&up_b.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&up_b.stdout).contains("Already running"),
+        "must not report Already running on port B"
+    );
+    // Gateway A on port A must still be healthy and recognized by `up --listen A`.
+    let up_a_again = run_for(home_a.path(), &[], &["up", "--listen", &addr_a]);
+    assert!(up_a_again.status.success());
+    assert!(
+        String::from_utf8_lossy(&up_a_again.stdout).contains("Already running"),
+        "{}",
+        String::from_utf8_lossy(&up_a_again.stdout)
+    );
+    assert!(run_for(home_a.path(), &[], &["down"]).status.success());
+    let _ = stop_b_tx.send(());
+    let _ = thread_b.join();
+
+    // 2. Unleased external service returning empty `totals: {}` and `state_path: null`
+    //    must report `running=false` and `pid=null` in `status --json`.
+    let listener_c = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener_c.set_nonblocking(true).unwrap();
+    let addr_c = listener_c.local_addr().unwrap().to_string();
+    let (stop_c_tx, stop_c_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_c_tx, ready_c_rx) = mpsc::channel();
+    let thread_c = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener_c).unwrap();
+            let app = axum::Router::new().route(
+                "/api/status",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"pid":42,"upstreams":[],"usage_ledger":{"totals":{},"state_path":null}}"#,
+                    )
+                }),
+            );
+            let _ = ready_c_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_c_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_c_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let home_c = tempfile::tempdir().unwrap();
+    let st_c = run_for(
+        home_c.path(),
+        &[("MAGPIE_RUST_LISTEN", &addr_c)],
+        &["status", "--json", "--offline"],
+    );
+    assert!(st_c.status.success());
+    let st_c_json: serde_json::Value = serde_json::from_slice(&st_c.stdout).unwrap();
+    assert_eq!(
+        st_c_json["running"], false,
+        "empty-ledger unleased external stub must not report running=true: {st_c_json}"
+    );
+    assert!(st_c_json["pid"].is_null(), "{st_c_json}");
+    let _ = stop_c_tx.send(());
+    let _ = thread_c.join();
+
+    // 3. Two foreground `serve` instances sharing the same HOME must both be recognized
+    //    on their respective ports by `status --json` via `live-gateways/`.
+    let home_multi = tempfile::tempdir().unwrap();
+    let spawn_fg = |home: &std::path::Path| -> (std::process::Child, String) {
+        use std::io::{BufRead, BufReader};
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        let mut child = cmd
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home)
+            .args([
+                "serve",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--listen",
+                "127.0.0.1:0",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn foreground serve");
+        let stderr = child.stderr.take().unwrap();
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ready["event"], "listening", "{line}");
+        let addr = ready["address"].as_str().unwrap().to_owned();
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while reader.read_line(&mut sink).is_ok_and(|n| n > 0) {
+                sink.clear();
+            }
+        });
+        (child, addr)
+    };
+    let (mut fg1, addr1) = spawn_fg(home_multi.path());
+    let (mut fg2, addr2) = spawn_fg(home_multi.path());
+    let pid1 = fg1.id();
+    let pid2 = fg2.id();
+
+    let st1 = run_for(
+        home_multi.path(),
+        &[("MAGPIE_RUST_LISTEN", &addr1)],
+        &["status", "--json", "--offline"],
+    );
+    let st2 = run_for(
+        home_multi.path(),
+        &[("MAGPIE_RUST_LISTEN", &addr2)],
+        &["status", "--json", "--offline"],
+    );
+    let _ = fg1.kill();
+    let _ = fg1.wait();
+    let _ = fg2.kill();
+    let _ = fg2.wait();
+
+    assert!(st1.status.success());
+    assert!(st2.status.success());
+    let j1: serde_json::Value = serde_json::from_slice(&st1.stdout).unwrap();
+    let j2: serde_json::Value = serde_json::from_slice(&st2.stdout).unwrap();
+    assert_eq!(j1["running"], true, "{j1}");
+    assert_eq!(j1["pid"], pid1, "{j1}");
+    assert_eq!(j2["running"], true, "{j2}");
+    assert_eq!(j2["pid"], pid2, "{j2}");
+}
