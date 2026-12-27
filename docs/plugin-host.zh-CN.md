@@ -1,5 +1,7 @@
 # 本地 Bun 中间件
 
+[第一次用插件？从下载 Calc 到接入 Claude Code 或 OpenWork，再到撤销](calc-quickstart.md)
+
 [English](plugin-host.md#gateway-middleware)
 
 ## 网关中间件

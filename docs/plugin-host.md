@@ -1,5 +1,7 @@
 # Local Bun plugins
 
+[Try Calc from download through disconnect](calc-quickstart.md)
+
 [Gateway middleware](#gateway-middleware) · [Offline middleware checks](#offline-middleware-checks) · [中文说明](plugin-host.zh-CN.md)
 
 The optional host exposes a single local OpenCode plugin over MCP stdio. It needs a separately installed Bun on an absolute PATH entry. Gateway middleware is off by default. The original Magpie inventory and loopback routes remain available under [plugin bridge](plugin-bridge.md).

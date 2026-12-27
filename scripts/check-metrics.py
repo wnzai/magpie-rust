@@ -320,6 +320,13 @@ def main() -> int:
         f"+{overhead['json_p50_us']['added']} µs p50",
     ]
 
+    # The active diagrams describe the local build. Historical figures on
+    # other surfaces remain tied to their original published measurements.
+    local_art = {
+        f"assets/{kind}-{theme}.svg"
+        for kind in ("banner", "showcase")
+        for theme in ("light", "dark")
+    }
     all_targets = README_FILES + SITE_FILES + BANNER_FILES
     for rel in all_targets:
         path = ROOT / rel
@@ -334,7 +341,14 @@ def main() -> int:
             if len(rows) != 1 or re.findall(r"`([^`]+)`", rows[0]) != readme_figures:
                 errors.append(f"{rel}: local benchmark row must match {readme_figures}")
 
+        if rel in local_art:
+            for figure in (*readme_figures[:2], readme_figures[2].removesuffix(" p50")):
+                if figure not in text:
+                    errors.append(f"{rel}: missing local measurement {figure}")
         for lineno, line in enumerate(lines, 1):
+            if rel in local_art:
+                for figure in readme_figures[:2]:
+                    line = line.replace(figure, "")
             if rel in README_FILES and line.startswith("**CLI** `"):
                 line = line.replace("\u00a0", " ")
                 for figure in readme_figures:
@@ -356,22 +370,13 @@ def main() -> int:
                         f"{rel}:{lineno}: unexpected multiplier '{m.group(0)}' (allowed: {sorted(allowed_ratios)})"
                     )
 
-        # Ensure our current headline binary size actually appears in every README, banner, and site
+        if rel in local_art:
+            continue
         if bench["cli_binary_mib"] not in text:
-            errors.append(
-                f"{rel}: missing current cli_binary_mib ({bench['cli_binary_mib']} MiB)"
-            )
-        if rel in README_FILES or rel in (
-            "assets/banner-light.svg",
-            "assets/banner-dark.svg",
-            "assets/showcase-light.svg",
-            "assets/showcase-dark.svg",
-        ):
+            errors.append(f"{rel}: missing historical CLI size")
+        if rel in README_FILES:
             if bench["idle_ram_mib"] not in text:
-                errors.append(
-                    f"{rel}: missing current idle_ram_mib ({bench['idle_ram_mib']} MiB)"
-                )
-        if rel in README_FILES or rel in ("assets/banner-light.svg", "assets/banner-dark.svg"):
+                errors.append(f"{rel}: missing historical idle RAM")
             if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(bench['cli_size_ratio'])}\s*(?:×|倍|배)", text):
                 errors.append(
                     f"{rel}: missing current cli_size_ratio ({bench['cli_size_ratio']}×)"
