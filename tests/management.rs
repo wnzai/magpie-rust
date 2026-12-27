@@ -5440,3 +5440,161 @@ fn quota_snapshot_preserved_flags_unreadable_missing_corrupt_and_post_restart_lo
     let _ = stop_up_tx.send(());
     let _ = up_thread.join();
 }
+
+#[test]
+fn opencode_jsonc_and_complex_multi_client_profiles_restore_byte_for_byte() {
+    let home = tempfile::tempdir().unwrap();
+    let opencode_path = home.path().join(".config/opencode/opencode.json");
+    let codex_path = home.path().join(".codex/config.toml");
+    let gemini_path = home.path().join(".gemini/settings.json");
+    let gemini_env_path = home.path().join(".gemini/.env");
+    let claude_path = home.path().join(".claude/settings.json");
+
+    fs::create_dir_all(opencode_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(gemini_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+
+    let opencode_orig = concat!(
+        "// OpenCode JSONC user config\n",
+        "{\n",
+        "  /* 3 existing providers + custom env */\n",
+        "  \"$schema\": \"https://opencode.ai/config.json\",\n",
+        "  \"env\": { \"MY_OPENCODE_VAR\": \"alpha-1\", \"DEBUG_FLAG\": \"true\" },\n",
+        "  \"model\": \"acme/acme-fast\",\n",
+        "  \"provider\": {\n",
+        "    \"acme\": { \"name\": \"Acme\", \"options\": { \"baseURL\": \"https://acme.example/v1\" }, \"models\": { \"acme-fast\": {} } },\n",
+        "    \"beta\": { \"name\": \"Beta\", \"options\": { \"baseURL\": \"https://beta.example/v1\" }, \"models\": { \"beta-pro\": {} } },\n",
+        "    \"gamma\": { \"name\": \"Gamma\", \"options\": { \"baseURL\": \"https://gamma.example/v1\" }, \"models\": { \"gamma-x\": {} } },\n",
+        "  },\n",
+        "}\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let codex_orig = concat!(
+        "# Codex multi-profile CRLF config\r\n",
+        "model = \"gpt-5\"\r\n",
+        "approval_policy = \"on-request\"\r\n",
+        "\r\n",
+        "[profiles.fast]\r\n",
+        "model = \"gpt-5-mini\"\r\n",
+        "\r\n",
+        "[profiles.deep]\r\n",
+        "model = \"gpt-5-pro\"\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let gemini_orig = br#"{
+  "theme": "Default",
+  "mcpServers": {
+    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"] }
+  }
+}
+"#
+    .to_vec();
+    let gemini_env_orig = b"# existing gemini env\nUSER_GEMINI_FLAG=keep\n".to_vec();
+    let claude_orig = br#"{
+  "env": { "MY_CLAUDE_CUSTOM": "stay-intact" },
+  "permissions": { "allow": ["Read"] }
+}
+"#
+    .to_vec();
+
+    fs::write(&opencode_path, &opencode_orig).unwrap();
+    fs::write(&codex_path, &codex_orig).unwrap();
+    fs::write(&gemini_path, &gemini_orig).unwrap();
+    fs::write(&gemini_env_path, &gemini_env_orig).unwrap();
+    fs::write(&claude_path, &claude_orig).unwrap();
+
+    let run_isolated = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("MAGPIE_RUST_LISTEN", "127.0.0.1:18399")
+            .env("DUMMY_JSONC_KEY", "sk-test-jsonc")
+            .env_remove("OPENCODE_CONFIG")
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("GEMINI_CONFIG_DIR")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_isolated(&[
+        "provider",
+        "add",
+        "prov-a",
+        "--protocol",
+        "anthropic",
+        "--base-url",
+        "http://127.0.0.1:18991",
+        "--api-key-env",
+        "DUMMY_JSONC_KEY",
+    ]);
+    run_isolated(&[
+        "provider",
+        "add",
+        "prov-b",
+        "--protocol",
+        "openai",
+        "--base-url",
+        "http://127.0.0.1:18992",
+        "--api-key-env",
+        "DUMMY_JSONC_KEY",
+    ]);
+
+    for client in ["opencode", "codex", "gemini", "claude"] {
+        run_isolated(&[client, "prov-a/model-a"]);
+    }
+
+    // Verify OpenCode JSONC kept comments, all 3 providers, and custom env while wired.
+    let oc_wired = fs::read_to_string(&opencode_path).unwrap();
+    for needle in [
+        "// OpenCode JSONC user config",
+        "/* 3 existing providers + custom env */",
+        "\"MY_OPENCODE_VAR\": \"alpha-1\"",
+        "\"acme\"",
+        "\"beta\"",
+        "\"gamma\"",
+        "\"magpie-rust/prov-a/model-a\"",
+    ] {
+        assert!(
+            oc_wired.contains(needle),
+            "opencode.json missing {needle} after bind:\n{oc_wired}"
+        );
+    }
+
+    run_isolated(&["profile", "save", "prof-a"]);
+    for client in ["opencode", "codex", "gemini", "claude"] {
+        run_isolated(&[client, "prov-b/model-b"]);
+    }
+    run_isolated(&["profile", "save", "prof-b"]);
+
+    // Switch profiles back and forth 3 times.
+    for _ in 0..3 {
+        run_isolated(&["profile", "use", "prof-a"]);
+        run_isolated(&["profile", "use", "prof-b"]);
+    }
+
+    let oc_after_switches = fs::read_to_string(&opencode_path).unwrap();
+    assert!(oc_after_switches.contains("// OpenCode JSONC user config"));
+    assert!(oc_after_switches.contains("\"magpie-rust/prov-b/model-b\""));
+    assert!(oc_after_switches.contains("\"acme\""));
+    assert!(oc_after_switches.contains("\"beta\""));
+    assert!(oc_after_switches.contains("\"gamma\""));
+
+    // Disconnect all and verify exact byte-for-byte restoration across every file.
+    run_isolated(&["disconnect", "all"]);
+    assert_eq!(fs::read(&opencode_path).unwrap(), opencode_orig);
+    assert_eq!(fs::read(&codex_path).unwrap(), codex_orig);
+    assert_eq!(fs::read(&gemini_path).unwrap(), gemini_orig);
+    assert_eq!(fs::read(&gemini_env_path).unwrap(), gemini_env_orig);
+    assert_eq!(fs::read(&claude_path).unwrap(), claude_orig);
+}
