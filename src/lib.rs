@@ -139,7 +139,7 @@ enum Command {
     },
     /// Run the gateway in the foreground.
     #[command(hide = true, after_help = QUICK_START)]
-    Serve(Config),
+    Serve(Box<Config>),
     /// Start the configured gateway in the background.
     Up {
         /// Address to listen on (overrides MAGPIE_RUST_LISTEN and configured address).
@@ -255,6 +255,8 @@ enum Command {
 
 #[derive(Args)]
 struct Config {
+    #[command(flatten)]
+    middleware: plugin::gateway::Settings,
     /// Address to listen on. Keep it on 127.0.0.1: the gateway has no client authentication.
     #[arg(long, env = "MAGPIE_RUST_LISTEN", default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
@@ -543,6 +545,7 @@ impl DuplicateTracker {
 }
 
 struct Gateway {
+    middleware: Option<plugin::gateway::Binding>,
     guard: Option<block_patterns::Guard>,
     gate: Option<tokio::sync::watch::Receiver<gate::Gate>>,
     config: Config,
@@ -871,7 +874,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            match runtime.block_on(serve(config, config_file)) {
+            match runtime.block_on(serve(*config, config_file)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => fatal(bin_name, &err.to_string()),
             }
@@ -891,6 +894,7 @@ async fn serve(
     // Reject invalid/mismatched/symlinked MAGPIE_RUST_BACKGROUND_LEASE before any side effects.
     background::validate_lease_env()?;
     let guard = block_patterns::load()?;
+    let middleware = plugin::gateway::Binding::start(&config).await?;
     let registry_path = registry::registry_path();
     let registry = Arc::new(registry::RegistryStore::open(registry_path.clone())?);
     let initial = registry.snapshot();
@@ -948,6 +952,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        middleware,
         guard,
         gate: config.control_dir.as_deref().map(gate::watch),
         health: config
@@ -1087,6 +1092,11 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
             "upstream did not send response headers within {limit}s (504 Gateway Timeout). Request was not replayed to avoid duplicate billing; retry or raise --upstream-timeout-secs (MAGPIE_RUST_UPSTREAM_TIMEOUT_SECS)."
         ),
         "invalid_upstream_json" => "the upstream returned a truncated or invalid JSON response body (502 Bad Gateway).".to_owned(),
+        "middleware_unsupported_request" => "middleware requires uncompressed Chat Completions with unique JSON keys. Use stream:true only with the event hook.".to_owned(),
+        "middleware_unsupported_route" => "middleware requires direct Chat Completions without a query, named routing or privacy mode.".to_owned(),
+        "middleware_rejected" => "the approved middleware rejected this request.".to_owned(),
+        "middleware_failed" => "middleware approval, execution or output validation failed. Check the enabled digest and hook. An upstream response may already have been billed.".to_owned(),
+        "middleware_timeout" => "middleware exceeded its one-second worker timeout. An upstream response may already have been billed.".to_owned(),
         "upstream_body_error" => "the upstream connection closed before the full response body arrived (502 Bad Gateway).".to_owned(),
         "upstream_body_timeout" => "the upstream stalled while sending the response body (502 Bad Gateway).".to_owned(),
         "upstream_decompression_budget_exceeded" => "the gateway response decoding budget is exhausted (502 Bad Gateway).".to_owned(),
@@ -1182,6 +1192,11 @@ fn static_reason(reason: &str) -> &'static str {
         "upstream_request_failed",
         "request_body_error",
         "invalid_request_json",
+        "middleware_rejected",
+        "middleware_failed",
+        "middleware_timeout",
+        "middleware_unsupported_request",
+        "middleware_unsupported_route",
         "invalid_task_id",
         "unsupported_sse_encoding",
         "unsupported_content_encoding",
@@ -3036,7 +3051,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 estimate,
             );
         }
-        if state.guard.is_some() {
+        if state.guard.is_some()
+            || (state.middleware.is_some() && raw_route == "/v1/chat/completions" && privacy_on)
+        {
             match block_patterns::parse_json_checking_duplicates(&body) {
                 Ok((val, dup)) if val.is_object() => {
                     parsed_json_body = Some(val);
@@ -3120,6 +3137,71 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     {
         return rejection;
     }
+    if state.middleware.is_some()
+        && parts.method == Method::POST
+        && raw_route == "/v1/chat/completions"
+        && (has_duplicate_keys || raw_json_index.as_ref().is_some_and(|idx| idx.has_dup))
+    {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "middleware_unsupported_request",
+            0,
+            0,
+            "request",
+        );
+    }
+    let middleware = state.middleware.as_ref().filter(|binding| {
+        parts.method == Method::POST
+            && raw_route == "/v1/chat/completions"
+            && binding.matches(
+                raw_json_index
+                    .as_ref()
+                    .and_then(|idx| idx.model.as_deref())
+                    .or_else(|| parsed_json_body.as_ref().and_then(|v| v["model"].as_str())),
+            )
+    });
+    let body = if let Some(binding) = middleware {
+        if parts.uri.query().is_some()
+            || privacy_on
+            || !reg_snap.providers.is_empty()
+            || !reg_snap.agent_routes.is_empty()
+            || !reg_snap.plugin_routes.is_empty()
+            || !reg_snap.groups.is_empty()
+            || authenticated_caller.is_some()
+        {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "middleware_unsupported_route",
+                0,
+                0,
+                "request",
+            );
+        }
+        let edited = match binding.request(&state, &parts.headers, &body).await {
+            Ok(edited) => edited,
+            Err(error) => return error,
+        };
+        if edited != body {
+            parsed_json_body = None;
+            raw_json_index = None;
+            if let Some(guard) = &state.guard
+                && let Some(rejection) = guard.reject(
+                    route,
+                    &parts.headers,
+                    &edited,
+                    &mut parsed_json_body,
+                    false,
+                    &state.sessions,
+                )
+            {
+                return rejection;
+            }
+        }
+        edited
+    } else {
+        body
+    };
+    let estimate = estimate.max(body.len() as u64);
     let duplicate_key = state.duplicate_key(
         &parts.method,
         path,
@@ -3141,6 +3223,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
     };
 
+    let event_worker = if let Some(binding) = middleware.filter(|b| b.event_enabled()) {
+        match binding.open_events().await {
+            Ok(worker) => Some(worker),
+            Err(reason) => return plugin::gateway::error(reason),
+        }
+    } else {
+        None
+    };
     let mut headers = end_to_end(&parts.headers);
     headers.remove(task::HEADER);
     headers.remove(legacy::LEGACY_TASK_HEADER);
@@ -5409,16 +5499,39 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if let Some(turn) = pending_responses_turn {
                 report = report.with_session_capture(Arc::clone(&state.sessions), turn);
             }
-            let chunk = usage::Chunk {
-                bytes,
+            // Account for the complete upstream body before awaiting a hook or handing
+            // the response to a client that can disconnect at any time.
+            report.observe(&usage::Chunk {
+                bytes: bytes.clone(),
                 tokens: upstream_tokens,
                 completed_response,
                 parsed: None,
-            };
-            report.observe(&chunk);
+            });
             report.eof();
             drop(report);
-            let body = Body::from(chunk.bytes);
+            if event_worker.is_some() {
+                return plugin::gateway::error("expected middleware SSE");
+            }
+            let bytes = if let Some(binding) = middleware.filter(|b| b.response_enabled()) {
+                match binding.response(&bytes).await {
+                    Ok(edited) => {
+                        if edited != bytes {
+                            headers.remove(header::ETAG);
+                            headers.remove(header::CONTENT_ENCODING);
+                            headers.remove("digest");
+                            headers.remove("content-digest");
+                            headers.remove("content-md5");
+                            headers.remove("repr-digest");
+                            headers.insert(header::CONTENT_LENGTH, edited.len().into());
+                        }
+                        edited
+                    }
+                    Err(reason) => return plugin::gateway::error(reason),
+                }
+            } else {
+                bytes
+            };
+            let body = Body::from(bytes);
             (status, headers, body)
         }
         UpstreamOutcome::Streaming(upstream, decoding) => {
@@ -5429,6 +5542,27 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             // sometimes omits the `Content-Type` response header.
             let is_sse = media_type == "text/event-stream"
                 || (active_is_codex_oauth && status == StatusCode::OK && media_type.is_empty());
+            if middleware.is_some() && status.is_success() && !(event_worker.is_some() && is_sse) {
+                return record_upstream_body_failure(
+                    &state,
+                    &parts.method,
+                    route,
+                    estimate,
+                    attempts,
+                    req_started,
+                    task_id_str,
+                    ticket,
+                    ledger_ctx,
+                    active_mode,
+                    "middleware_failed",
+                    did_failover,
+                    last_failover_from,
+                    last_failover_reason,
+                    redacted_count,
+                    did_oauth_refresh,
+                    &failover_diag_headers,
+                );
+            }
             let codex_sse_to_json = active_codex_collect_sse && status == StatusCode::OK && is_sse;
             if let Some(mode) = active_mode
                 && (status != StatusCode::OK || (!codex_sse_to_json && active_streaming != is_sse))
@@ -5729,7 +5863,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     let events = sse::validated(
                         decoding.stream(upstream, idle_timeout, max_decoded_bytes),
                         sse_mode,
-                        report_error,
+                        report_error.clone(),
                     );
                     let vault = restore_privacy.then(|| Arc::clone(&state.privacy));
                     macro_rules! finish_sse {
@@ -5741,24 +5875,43 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             }
                         };
                     }
-                    match active_mode {
-                        Some(bridge::Mode::MessagesToChat) => finish_sse!(bridge::stream(events)),
-                        Some(bridge::Mode::MessagesToResponses) => {
-                            finish_sse!(bridge::messages_from_responses_stream(events))
+                    if let Some(worker) = event_worker.filter(|_| status.is_success()) {
+                        for name in [
+                            "etag",
+                            "digest",
+                            "content-digest",
+                            "repr-digest",
+                            "content-md5",
+                        ] {
+                            headers.remove(name);
                         }
-                        Some(bridge::Mode::ChatToMessages) => {
-                            finish_sse!(bridge::chat_stream(events, active_include_usage))
+                        headers.insert("x-should-retry", "false".parse().unwrap());
+                        response_stream(
+                            worker.stream(Arc::clone(&state), events, report_error),
+                            report,
+                        )
+                    } else {
+                        match active_mode {
+                            Some(bridge::Mode::MessagesToChat) => {
+                                finish_sse!(bridge::stream(events))
+                            }
+                            Some(bridge::Mode::MessagesToResponses) => {
+                                finish_sse!(bridge::messages_from_responses_stream(events))
+                            }
+                            Some(bridge::Mode::ChatToMessages) => {
+                                finish_sse!(bridge::chat_stream(events, active_include_usage))
+                            }
+                            Some(bridge::Mode::ResponsesToMessages) => {
+                                finish_sse!(bridge::responses_stream(events))
+                            }
+                            Some(bridge::Mode::GeminiToMessages) => {
+                                finish_sse!(gemini::from_anthropic_stream(events))
+                            }
+                            Some(bridge::Mode::GeminiToChat) => {
+                                finish_sse!(gemini::from_openai_chat_stream(events))
+                            }
+                            None => finish_sse!(events),
                         }
-                        Some(bridge::Mode::ResponsesToMessages) => {
-                            finish_sse!(bridge::responses_stream(events))
-                        }
-                        Some(bridge::Mode::GeminiToMessages) => {
-                            finish_sse!(gemini::from_anthropic_stream(events))
-                        }
-                        Some(bridge::Mode::GeminiToChat) => {
-                            finish_sse!(gemini::from_openai_chat_stream(events))
-                        }
-                        None => finish_sse!(events),
                     }
                 } else {
                     let max_decoded_bytes = Some(if status.is_success() {

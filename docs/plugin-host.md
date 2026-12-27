@@ -1,6 +1,8 @@
-# Local Bun tool plugins
+# Local Bun plugins
 
-The optional host exposes a single local OpenCode plugin over MCP stdio. It needs a separately installed Bun on an absolute PATH entry. No plugin starts when the gateway starts. The original Magpie inventory and loopback routes remain available under [plugin bridge](plugin-bridge.md).
+[Gateway middleware](#gateway-middleware) · [Offline middleware checks](#offline-middleware-checks) · [中文说明](plugin-host.zh-CN.md)
+
+The optional host exposes a single local OpenCode plugin over MCP stdio. It needs a separately installed Bun on an absolute PATH entry. Gateway middleware is off by default. The original Magpie inventory and loopback routes remain available under [plugin bridge](plugin-bridge.md).
 
 **Trust the whole package before using it.** Bun runs with your OS privileges. The host clears the inherited environment, sets a temporary home and working directory, and disables automatic package installation and dotenv loading. These measures do not sandbox code. A plugin can access your files, network and subprocesses. Its descendants can outlive it. Review the source, imports and dependencies, and give the resulting MCP server only to callers you trust.
 
@@ -58,7 +60,7 @@ Uninstall removes the registration, leaving the source under your control.
 
 The host selects exports["./server"], main, exports["."] or an index file in that order. It accepts server factories exported as functions or as objects with a server function. A factory returns a tool map with description, args and execute. Supported argument forms are JSON Schema objects and common Zod v3/v4 shapes and objects. Zod parses arguments and applies defaults before execute. For plain JSON Schema the host checks required fields and the tool handles further validation.
 
-Strings, output strings, text content arrays and JSON results become MCP text. Calls have a temporary directory, worktree, abort signal and empty identity strings. There is no shared JS session, agent client API, skills library, media attachment conversion or per-agent policy. The host does not run gateway middleware, request/response or sign-in hooks, routing strategies, usage hooks, account login, refresh or credential migration.
+Strings, output strings, text content arrays and JSON results become MCP text. Calls have a temporary directory, worktree, abort signal and empty identity strings. There is no shared JS session, agent client API, skills library, media attachment conversion or per-agent policy. The MCP host supports tools only.
 
 ## Switch versions without updating Magpie-Rust / 单独更新与回退
 
@@ -82,6 +84,77 @@ Disabling, replacing or rolling back an approval invalidates existing MCP plugin
 
 更新只保留上一次的批准记录，不复制文件。新版损坏时，只要旧目录未变就能回退。再次更新会覆盖记录，回退、重新信任或卸载会清除记录。禁用或更换批准记录后，旧 MCP 插件会话及切换预览失效，即使回退到相同文件也需重新连接和预览。请自行核实来源及版本顺序，命令不会下载插件或安装依赖。已发出的请求仍可能完成。
 
+## Gateway middleware
+
+Review, inspect, trust and enable the entry as below. Start a foreground gateway with one explicit binding. Replace REVIEWED_DIGEST with the complete approved SHA-256. Use the same isolated home as the registration. The example assumes a local test upstream.
+
+~~~sh
+magpie-rust --home /tmp/check-home serve --listen 127.0.0.1:8787 --upstream http://127.0.0.1:9000 \
+  --middleware tags --middleware-sha256 REVIEWED_DIGEST --middleware-model demo --middleware-hook response
+~~~
+
+Choose `request`, `response` or `both`. For a reviewed system-prompt entry use `--middleware-hook request --middleware-options '{"system_prompt":"Be brief."}'`. Options are visible in the command line. Keep them free of secrets. The binding lasts for this process only. Restart without the middleware flags to restore ordinary forwarding. Disabling, removing, re-trusting or changing the source blocks further matching calls until an appropriate approval is restored. An invocation already in progress may finish. Review changes and restart with the new digest.
+
+Only exact `POST /v1/chat/completions` and the specified incoming model match. Other paths and models use normal forwarding. The listener must be loopback, with a direct upstream and no fallback or Anthropic override. Matching requests with a query, privacy mode, caller authentication or a registry containing named routes, providers or groups are rejected. For request and response hooks, successful responses must be buffered JSON.
+
+### Streaming chat
+
+Use `--middleware-hook event` with `stream:true` and a reviewed `onEvent` entry such as think-tags in strip mode. This mode requires successful SSE responses. Each stream starts one Bun process with fresh state. The host checks the enabled approval and its generation before and after each event. Disabling and re-enabling, re-trusting, updating or rolling back requires restarting the binding, even when the digest returns to its original value. An idle stream checks on the next event. Startup and each hook exchange have a one-second timeout. Closing the connection cancels the worker and releases its temporary copy.
+
+The stream uses the reviewed snapshot taken at startup of that worker. Source edits alone are checked on the next launch. The host limits each SSE event to 1 MiB before and after rewriting and each worker exchange to 4 MiB. Only string content in `choices[].delta.content` can change. A hook cannot rewrite the choice index or finish reason. An interrupted response is recorded as incomplete, without estimating missing tokens. The gateway keeps the existing completion rules for finish reasons and `[DONE]`.
+
+The native SSE scanner handles fragmented UTF-8, CRLF and multiline data. The hook receives only choice indices, text deltas and supported finish reasons. It can replace text or return undefined to keep the original. Tool arguments, usage, identifiers and headers stay in Rust. The host preserves termination and usage events. Event filters, dropped events, non-text content, other protocols and combined streaming and request hooks are unsupported. Startup failure blocks forwarding. Failure after HTTP headers closes the stream with a body error and records an incomplete response. No retry or synthetic finish is emitted.
+
+In a loopback run with the reviewed community think-tags 0.1.3, the first frame arrived in 33 ms before the next frame was released. Two overlapping streams kept separate state. The completed stream recorded 12 input and 3 output tokens. The cancelled worker disappeared within 40 ms of disconnect. These are single observations on the debug setup below.
+
+The worker runs with your OS privileges. It receives only the selected message data and non-secret options. Text itself may contain sensitive information. The host supplies no credentials, headers, inherited environment, model, route or account details. The request hook sees plain `messages` with only role and string content. The response hook sees `choices[].message.content` strings only. Reject unsupported shapes rather than passing arbitrary metadata through. The host replaces just the selected fields, keeps routing and upstream usage in Rust, and recalculates response length. Each hook runs in a fresh Bun process with independent state and a one-second execution timeout.
+
+For non-streaming bindings, the gateway checks the selected exports at startup. Both request and response-only modes require plain text messages with just role and string content. Duplicate top-level keys on this endpoint fail before model selection. Model-specific system-prompt rules lack model and provider context. think-tags can strip text but its to_content mode lacks reasoning fields. fix-tool-args requires tool arguments outside this projection. Responses with null content or tool-only choices fail validation.
+
+The native guard checks the original request and any rewrite. Request size and task admission use the larger byte count. A hook rejection returns 403, execution or validation failure returns 502, and timeout returns 504. The host suppresses plugin messages and signals `x-should-retry: false`. Request hook failures stop before forwarding. The gateway records the original buffered response once before awaiting the response hook, including when the hook fails or the client disconnects. An unexpected SSE response counts as a failed call with no invented tokens. The gateway does not replay the request.
+
+On Apple M5, macOS 26.5.1, Bun 1.5.0 and a Rust 1.100.1 debug build, we measured complete loopback HTTP calls to a synthetic upstream, 20 sequential samples after two warmups per setting. The pinned community revision below supplied system-prompt 0.2.1, block-patterns 0.1.1 and think-tags 0.1.3. The first inserted a system message, the second blocked the test phrase with zero upstream calls, and the third stripped a leading thinking block.
+
+| Setting | Median ms | p95 ms |
+| --- | ---: | ---: |
+| Disabled | 0.83 | 1.70 |
+| system-prompt request | 32.52 | 49.27 |
+| think-tags response | 23.27 | 33.50 |
+
+## Offline middleware checks
+
+Review the JS entry and its imports first. Use a single self-contained file for community packages that declare only `magpie.middleware`. Directory registrations use the host's usual entry selection. Use an isolated home consistently and replace REVIEWED_DIGEST with the inspected SHA-256 after review.
+
+~~~sh
+magpie-rust --home /tmp/check-home plugin host inspect ./think-tags.middleware.js --json
+magpie-rust --home /tmp/check-home plugin host trust --name tags ./think-tags.middleware.js --sha256 REVIEWED_DIGEST
+magpie-rust --home /tmp/check-home plugin host enable --name tags
+magpie-rust --home /tmp/check-home plugin host check-middleware --name tags --cases ./cases.json --json
+~~~
+
+The host checks the enabled approval against a private source copy and runs the suite in one fresh Bun process. It clears the environment, disables auto-install and dotenv loading, discards logs and kills the worker on timeout. The default is 30 seconds for the whole suite. Use `--timeout` with 1–600 seconds. **Bun runs with your OS privileges.** Offline means the host makes no gateway calls. Code can still access files, network and subprocesses, and descendants can survive the timeout. Use reviewed code and synthetic data.
+
+The cases file is a regular JSON file up to 4 MiB. The worker result has the same limit. Use a nonempty array with a nonblank `name` and at least one request, event or response per case. A separate file is data outside the approval digest. A file inside an approved directory participates in its digest.
+
+The runner follows the [community assertions](https://github.com/magpie-community/plugins/blob/3d180bdb8f7b914c62e73e4f6c5d784c27836cfe/scripts/middleware.mjs). It uses the default export or named exports, with at least one supported hook. Cases run in order, sharing module globals. Each case gets a fresh `ctx.state`, defaults for `protocol` (anthropic), `model` and `path` (empty), `stream` (false), then `ctx` overrides and case `options` (default empty object).
+
+- `request` runs `onRequest`. With `provider`, an accepted request continues through `onProvider`. The first `ctx.reject(status, message)` wins. Match `reject.status` and optionally a substring in `reject.message`.
+- `events` contains objects with `data` and optional `event`. Object data goes to `onEvent` in order, filtered by the module's optional `events` list. Strings such as `[DONE]` pass through. A null return drops the event.
+- `response` runs `onResponse` with `status` defaulting to 200. Hooks can be async. They receive JSON copies. Returning undefined keeps the original input, even if the copy was mutated. A null provider result also preserves the request.
+- `expect_request`, `expect_events` and `expect_response` use deep equality. Omitted expectations mean unchanged input. Missing hooks pass inputs through. This covers parsed JSON and JS numbers. Raw SSE framing, gateway routing, moejs, account hooks, usage and strategies are outside the check.
+
+The JSON report lists `name`, `sha256`, `total`, `passed`, `failed` and ordered `cases` with names and failure categories. Exit 0 means all passed. Exit 1 with a report on stdout means a mismatch or hook exception. An exception marks that case `hook_error` and the suite continues. A setup, import, timeout or worker failure returns exit 1 with a JSON error on stderr. Case names are printed, so keep secrets out of them.
+
+### Compatibility and cost
+
+We compared the original cases against the pinned community script above with Bun 1.5.0. All 101 matched. Changing one expected value per suite produced the same single failing case in both runners. The table shows whole-command wall time for a debug build on Apple M5, macOS 26.5.1, Rust 1.100.1. Each suite ran 20 times after two warmups. The timings include CLI startup, copy, hashing and Bun. RSS is the largest maximum resident set size reported by macOS `time -l`, in MiB.
+
+| Package | Cases | Median ms | p95 ms | RSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| think-tags 0.1.3 | 10 | 41.34 | 47.14 | 17.62 |
+| system-prompt 0.2.1 | 40 | 37.52 | 48.38 | 21.12 |
+| fix-tool-args 0.1.7 | 51 | 29.50 | 31.97 | 23.44 |
+
 ## Reproducing the compatibility check
 
 Reviewed @magpie-community/tools-calc 0.1.0 from the [npm release](https://registry.npmjs.org/@magpie-community/tools-calc/-/tools-calc-0.1.0.tgz), listed in the [community registry](https://github.com/magpie-community/plugins/blob/3d180bdb8f7b914c62e73e4f6c5d784c27836cfe/registry.json). The release contains index.mjs, calc.mjs, package.json and README.md, with no dependencies or lifecycle scripts. The release entry matches the pinned repository. The repository's newer date validation differs from the published implementation. The test used the published files unchanged.
@@ -98,7 +171,9 @@ Reviewed @magpie-community/tools-calc 0.1.0 from the [npm release](https://regis
 | calc_convert | {"value":"1","from":"GiB","to":"MB"} | {"exact":"16777216/15625","decimal":"1073.741824","unit":"MB"} |
 | calc_date | {"date":"2024-01-31","add":"1mo"} | 2024-02-29 |
 
-For the local regression suite, run cargo test --locked --test plugin_host --test mcp. Set MAGPIE_TEST_BUN to the absolute path of a trusted Bun binary to include process execution, timeout, failure recovery, stdout isolation and same-binary routing. The tests do not install dependencies.
+For the local regression suite, set `MAGPIE_TEST_BUN` to the absolute path of a trusted Bun binary and run `cargo test --locked --test plugin_host --test plugin_bridge --test mcp`. The Ubuntu pull request and main branch jobs verify Bun 1.5.0 and set this variable before running Cargo. Without it, tests that require Bun skip execution.
+
+The middleware tests cover offline assertions, request rejection, guard checks, expanded input budgets, response rewrites, and two independent SSE streams. They check usage after a successful flush and again after restarting the gateway. They also exercise cancellation, timeout and revocation after a version rollback. These checks use local fixtures and require no MCP Hub or external provider.
 
 For cancellation coverage, run python3 tests/plugin_queue.py target/debug/magpie-rust /absolute/path/to/bun after building. The loopback fixture checks the execution marker directly and through the router.
 

@@ -4,6 +4,7 @@ mod plugin_host;
 use crate::{Gateway, PreparedCandidate, registry, share};
 use axum::body::Bytes;
 use clap::{Args, Subcommand};
+pub(crate) use plugin_host::gateway;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -472,6 +473,10 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
 }
 
 pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
+    let check = matches!(
+        args.command,
+        PluginCmd::Host(plugin_host::Command::CheckMiddleware { .. })
+    );
     let stdio = matches!(
         args.command,
         PluginCmd::Host(plugin_host::Command::Mcp { .. })
@@ -500,7 +505,11 @@ pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
     } else {
         println!("{value:#}")
     }
-    ExitCode::SUCCESS
+    if check && value["failed"] != 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 pub(crate) fn models(reg: &registry::Registry) -> impl Iterator<Item = &String> {
