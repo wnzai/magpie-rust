@@ -1,0 +1,332 @@
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
+
+fn command(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    let bun = std::env::var_os("MAGPIE_TEST_BUN").unwrap();
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("PATH", Path::new(&bun).parent().unwrap())
+        .env("MAGPIE_PLUGIN_LOCAL_KEY", "sk-magpie-gateway-test")
+        .env("MAGPIE_PLUGIN_API_KEY", "fake-upstream-key")
+        .args(["--home"])
+        .arg(home)
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    cmd
+}
+
+async fn cli(home: &Path, args: &[&str]) -> Value {
+    let out = command(home)
+        .args(["plugin", "--json"])
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+async fn start(mut cmd: Command, key: &str) -> (Child, String) {
+    let mut child = cmd
+        .stderr(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(10), stderr.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!line.contains("fake-upstream-key"));
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let addr = ready[key].as_str().unwrap().to_owned();
+    (child, addr)
+}
+
+#[tokio::test]
+async fn anonymous_provider_uses_only_the_declared_loopback_api() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(
+            |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                assert!(!headers.contains_key("authorization"));
+                assert_eq!(body["model"], "echo");
+                axum::Json(json!({"choices":[{"message":{"content":"anonymous"}}]}))
+            },
+        ),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let source = home.join("anonymous.mjs");
+    fs::write(
+        &source,
+        format!(
+            r#"
+        export default () => ({{
+          config(c) {{ c.provider.demo = {{ api:"http://{address}/v1", models:{{echo:{{}}}} }} }},
+          auth: {{ provider:"demo", loader() {{ throw Error("unexpected login") }} }}
+        }})
+    "#
+        ),
+    )
+    .unwrap();
+    let path = source.to_str().unwrap();
+    let inspect = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "fixture",
+            path,
+            "--sha256",
+            inspect["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "fixture"]).await;
+    let mut host = command(home);
+    host.args([
+        "plugin",
+        "host",
+        "serve",
+        "--name",
+        "fixture",
+        "--provider",
+        "demo",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let (_host, origin) = start(host, "gateway").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!("{origin}/v1/chat/completions"))
+        .bearer_auth("magpie")
+        .json(&json!({"model":"demo/echo","messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "anonymous"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn provider_host_through_existing_plugin_routes() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = home.join("provider.mjs");
+    let marker = home.join("worker.pid");
+    fs::write(&source,r#"
+        import {writeFileSync} from "node:fs"
+        console.log("noise")
+        if (process.env.MAGPIE_PLUGIN_API_KEY || process.env.MAGPIE_PLUGIN_LOCAL_KEY) throw Error("env leak")
+        export const fixture = async () => ({
+          config(cfg) { cfg.provider.demo = {api:"http://127.0.0.1:1/v1"} },
+          provider: { id:"demo", models(info,{auth}) {
+            if (auth && auth.key !== "fake-upstream-key") throw Error("wrong key")
+            return { echo: {id:"upstream-echo",api:{npm:"@ai-sdk/openai"}},
+                     blocked: {provider:{npm:"@ai-sdk/anthropic"}} }
+          }},
+          auth: {provider:"demo", async loader(getAuth) {
+            writeFileSync(MARKER,String(process.pid))
+            const {key} = await getAuth()
+            return {fetch: async (url, init) => {
+              const body = JSON.parse(init.body)
+              if (url !== "http://127.0.0.1:1/v1/chat/completions" ||
+                  init.headers.get("authorization") !== "Bearer " + key ||
+                  body.model !== "upstream-echo" || init.headers.has("cookie")) throw Error("bad request")
+              console.log("noise")
+              if (body.messages[0].content === "hang") await Bun.sleep(10000)
+              if (body.messages[0].content === "fail") return new Response(key,{status:401})
+              if (body.stream) {
+                const stream = new ReadableStream({async start(controller) {
+                  const encoder = new TextEncoder()
+                  controller.enqueue(encoder.encode('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'))
+                  await Bun.sleep(body.messages[0].content === "stall" ? 10000 : 100)
+                  controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+                  controller.close()
+                }})
+                return new Response(stream,{headers:{"content-type":"text/event-stream"}})
+              }
+              return Response.json({choices:[{message:{role:"assistant",content:"ok"}}]})
+            }}
+          }}
+        })
+    "#.replace("MARKER",&json!(marker).to_string())).unwrap();
+    let path = source.to_str().unwrap();
+    let inspect = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "fixture",
+            path,
+            "--sha256",
+            inspect["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "fixture"]).await;
+    let mut host = command(home);
+    host.args([
+        "plugin",
+        "host",
+        "serve",
+        "--name",
+        "fixture",
+        "--provider",
+        "demo",
+        "--listen",
+        "127.0.0.1:0",
+        "--gateway-key-env",
+        "MAGPIE_PLUGIN_LOCAL_KEY",
+        "--api-key-env",
+        "MAGPIE_PLUGIN_API_KEY",
+        "--timeout",
+        "2",
+    ]);
+    let (_host, origin) = start(host, "gateway").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let catalog = client
+        .get(format!("{origin}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(catalog.status(), StatusCode::UNAUTHORIZED);
+    let catalog = client
+        .get(format!("{origin}/v1/models"))
+        .bearer_auth("sk-magpie-gateway-test")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["data"][0]["id"], "demo/echo");
+    assert!(
+        catalog["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported SDKs")
+    );
+    let direct = |model: &str, content: &str, stream: bool| {
+        client.post(format!("{origin}/v1/chat/completions"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":model,"messages":[{"role":"user","content":content}],"stream":stream}))
+            .send()
+    };
+    assert_eq!(
+        direct("demo/blocked", "blocked", false)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert!(!marker.exists(), "unsupported SDK reached the loader");
+    #[cfg(unix)]
+    {
+        let gone = || async {
+            let pid = fs::read_to_string(&marker).unwrap();
+            for _ in 0..25 {
+                let out = Command::new("/bin/ps")
+                    .args(["-p", &pid, "-o", "state="])
+                    .output()
+                    .await
+                    .unwrap();
+                if out.stdout.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("worker {pid} remained after cancellation");
+        };
+        let mut response = direct("demo/echo", "stall", true).await.unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        drop(response);
+        gone().await;
+        let response = direct("demo/echo", "stall", true).await.unwrap();
+        assert!(response.bytes().await.is_err());
+        gone().await;
+        assert_eq!(
+            direct("demo/echo", "hang", false).await.unwrap().status(),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        gone().await;
+    }
+    cli(
+        home,
+        &[
+            "add",
+            "--gateway",
+            &origin,
+            "--model",
+            "demo/echo",
+            "--key-env",
+            "MAGPIE_PLUGIN_LOCAL_KEY",
+        ],
+    )
+    .await;
+    let mut gateway = command(home);
+    gateway.args(["serve", "--listen", "127.0.0.1:0"]);
+    let (_gateway, addr) = start(gateway, "address").await;
+    let send = |stream: bool, content: &str| {
+        client.post(format!("http://{addr}/v1/chat/completions"))
+            .header("cookie","private")
+            .json(&json!({"model":"plugin/demo/echo","messages":[{"role":"user","content":content}],"stream":stream}))
+            .send()
+    };
+    let response = send(false, "hello").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "ok"
+    );
+    let response = send(true, "hello").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = response.text().await.unwrap();
+    assert!(events.contains("ok") && events.contains("[DONE]") && !events.contains("noise"));
+    let response = send(false, "fail").await.unwrap();
+    assert!(!response.status().is_success());
+    assert!(!response.text().await.unwrap().contains("fake-upstream-key"));
+    cli(home, &["host", "disable", "--name", "fixture"]).await;
+    assert!(!send(false, "hello").await.unwrap().status().is_success());
+}
