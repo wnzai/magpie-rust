@@ -1,7 +1,7 @@
 use super::{Approval, Result};
 use serde_json::Value;
 use std::{fs, path::PathBuf, process::Stdio, time::Duration};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 const IO: &str = "cannot prepare local plugin worker";
 const NO_BUN: &str = "Bun unavailable, install Bun separately and put it on PATH";
@@ -15,7 +15,13 @@ pub(super) fn bun() -> Result<PathBuf> {
         .ok_or(NO_BUN)
 }
 
-pub(super) async fn invoke(approval: &Approval, request: Value, timeout: u64) -> Result<Value> {
+pub(super) struct Worker {
+    child: Child,
+    _temp: tempfile::TempDir,
+    output: PathBuf,
+}
+
+pub(super) fn start(approval: &Approval, request: Value) -> Result<Worker> {
     let bun = bun()?;
     let temp = tempfile::tempdir().map_err(|_| IO)?;
     let root = temp.path().canonicalize().map_err(|_| IO)?;
@@ -28,7 +34,7 @@ pub(super) async fn invoke(approval: &Approval, request: Value, timeout: u64) ->
     fs::write(&input, request.to_string()).map_err(|_| IO)?;
 
     // A plugin can write arbitrary logs to stdout/stderr. Neither stream is a protocol.
-    let mut child = Command::new(bun)
+    let child = Command::new(bun)
         .env_clear()
         .env("HOME", &root)
         .env("USERPROFILE", &root)
@@ -48,18 +54,34 @@ pub(super) async fn invoke(approval: &Approval, request: Value, timeout: u64) ->
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| NO_BUN)?;
-    let status = match tokio::time::timeout(Duration::from_secs(timeout), child.wait()).await {
-        Ok(status) => status.map_err(|_| "cannot wait for Bun plugin")?,
-        Err(_) => {
-            let _ = child.kill().await;
-            return Err("Bun plugin timed out");
-        }
-    };
-    if !status.success() {
-        return Err("Bun plugin failed, check entry, hooks, dependencies and arguments");
+    Ok(Worker {
+        child,
+        _temp: temp,
+        output,
+    })
+}
+
+impl Worker {
+    pub async fn stop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
     }
-    super::super::metadata(&output)
-        .ok()
-        .flatten()
-        .ok_or("Bun exited without a valid plugin result")
+
+    pub async fn finish(&mut self, timeout: u64) -> Result<Value> {
+        let status =
+            match tokio::time::timeout(Duration::from_secs(timeout), self.child.wait()).await {
+                Ok(status) => status.map_err(|_| "cannot wait for Bun plugin")?,
+                Err(_) => {
+                    self.stop().await;
+                    return Err("Bun plugin timed out");
+                }
+            };
+        if !status.success() {
+            return Err("Bun plugin failed, check entry, hooks, dependencies and arguments");
+        }
+        super::super::metadata(&self.output)
+            .ok()
+            .flatten()
+            .ok_or("Bun exited without a valid plugin result")
+    }
 }

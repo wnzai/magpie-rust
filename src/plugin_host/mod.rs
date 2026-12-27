@@ -1,4 +1,5 @@
 mod mcp;
+mod queue;
 mod source;
 mod worker;
 

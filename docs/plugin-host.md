@@ -18,7 +18,9 @@ magpie-rust plugin host mcp --name calc
 
 Inspect reads files without loading JS. Compare the entry, package, version and SHA-256 to the source you reviewed. Replace REVIEWED_DIGEST with the full digest from that inspection. Trust records an approval and leaves it disabled. The local state lives in plugin-host.json beside magpie-rust.env. Use the same global --home DIR for every command and the server if you use an isolated home.
 
-Set the MCP client's stdio command to magpie-rust with arguments plugin host mcp --name calc. The server accepts newline-delimited JSON-RPC and supports initialize, ping, tools/list and tools/call. It ignores notifications. A client can call calc_eval with arguments {"expression":"0.1+0.2"}. The prefix is the registered name. Names are limited to 24 ASCII letters, digits, underscores or hyphens. Tool names are truncated to 64 characters and collisions fail.
+Set the MCP client's stdio command to magpie-rust with arguments plugin host mcp --name calc. The server accepts newline-delimited JSON-RPC and supports initialize, ping, tools/list and tools/call. A client can call calc_eval with arguments {"expression":"0.1+0.2"}. The prefix is the registered name. Names are limited to 24 ASCII letters, digits, underscores or hyphens. Tool names are truncated to 64 characters and collisions fail.
+
+The host runs one request at a time and queues up to 16 more. A notifications/cancelled message removes a queued request before execution or stops and waits for the running Bun child. IDs match by type and value. Cancellation cannot undo effects a tool already produced. Closing stdin discards queued work and stops the active child.
 
 To route the plugin through the [MCP router](mcp.md), use the same configuration root as the trust commands. Substitute the absolute path to your installed binary.
 
@@ -61,5 +63,7 @@ Reviewed @magpie-community/tools-calc 0.1.0 from the [npm release](https://regis
 | calc_date | {"date":"2024-01-31","add":"1mo"} | 2024-02-29 |
 
 For the local regression suite, run cargo test --locked --test plugin_host --test mcp. Set MAGPIE_TEST_BUN to the absolute path of a trusted Bun binary to include process execution, timeout, failure recovery, stdout isolation and same-binary routing. The tests do not install dependencies.
+
+For cancellation coverage, run python3 tests/plugin_queue.py target/debug/magpie-rust /absolute/path/to/bun after building. The loopback fixture checks the execution marker directly and through the router.
 
 The upstream reference is [host.js](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/internal/plugin/host.js) and [plugin tools](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/docs/subsystems/plugin-tools.md).

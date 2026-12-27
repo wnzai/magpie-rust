@@ -1,47 +1,48 @@
-use super::{Approval, Result, active};
+use super::{
+    Approval, Result, active,
+    queue::{self, Queue},
+    worker,
+};
 use serde_json::{Value, json};
-use std::io::{BufRead, Read, Write};
-
-const LIMIT: usize = 4 * 1024 * 1024;
-const IO: &str = "plugin MCP stdio failed";
-const INVALID: &str = "invalid Bun plugin response";
-
-async fn invoke(
-    name: &str,
-    approval: &Approval,
+struct Session<'a> {
+    name: &'a str,
+    approval: Approval,
     timeout: u64,
-    call: Option<&Value>,
-) -> Result<Value> {
-    if active(name)? != *approval {
-        return Err("plugin approval changed, restart the host");
-    }
-    let request = json!({"name":name,"timeout":timeout,"call":call});
-    let output = super::worker::invoke(approval, request, timeout).await?;
-    if call.is_none() && !output["tools"].is_array() {
-        return Err(INVALID);
-    }
-    if call.is_some() && !output["content"].is_array() && output["unknown"] != true {
-        return Err(INVALID);
-    }
-    Ok(output)
+    worker: Option<worker::Worker>,
 }
 
-fn error(id: &Value, code: i32, message: &str) -> Value {
+impl Session<'_> {
+    async fn stop(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.stop().await;
+        }
+    }
+
+    async fn invoke(&mut self, call: Option<&Value>) -> Result<Value> {
+        if active(self.name)? != self.approval {
+            return Err("plugin approval changed, restart the host");
+        }
+        let request = json!({"name":self.name,"timeout":self.timeout,"call":call});
+        let worker = worker::start(&self.approval, request)?;
+        let output = self.worker.insert(worker).finish(self.timeout).await;
+        self.worker = None;
+        let output = output?;
+        if (call.is_none() && !output["tools"].is_array())
+            || (call.is_some() && !output["content"].is_array() && output["unknown"] != true)
+        {
+            return Err("invalid Bun plugin response");
+        }
+        Ok(output)
+    }
+}
+
+pub(super) fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-async fn reply(name: &str, approval: &Approval, timeout: u64, request: Value) -> Option<Value> {
+async fn reply(session: &mut Session<'_>, request: Value) -> Option<Value> {
     let id = &request["id"];
     let method = request["method"].as_str();
-    if request["jsonrpc"] != "2.0"
-        || method.is_none()
-        || !(id.is_null() || id.is_string() || id.is_i64() || id.is_u64())
-    {
-        return Some(error(&Value::Null, -32600, "Invalid Request"));
-    }
-    if !request.as_object()?.contains_key("id") {
-        return None;
-    }
     let params = &request["params"];
     let result = match method? {
         "initialize" => {
@@ -53,7 +54,7 @@ async fn reply(name: &str, approval: &Approval, timeout: u64, request: Value) ->
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"magpie-rust-plugin-host","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => match invoke(name, approval, timeout, None).await {
+        "tools/list" => match session.invoke(None).await {
             Ok(tools) => tools,
             Err(e) => return Some(error(id, -32603, e)),
         },
@@ -65,7 +66,7 @@ async fn reply(name: &str, approval: &Approval, timeout: u64, request: Value) ->
             }
             let args = params["arguments"].as_object().cloned().unwrap_or_default();
             let call = json!({"name":params["name"],"arguments":args});
-            match invoke(name, approval, timeout, Some(&call)).await {
+            match session.invoke(Some(&call)).await {
                 Ok(value) if value["unknown"] == true => {
                     return Some(error(id, -32602, "unknown tool"));
                 }
@@ -78,34 +79,43 @@ async fn reply(name: &str, approval: &Approval, timeout: u64, request: Value) ->
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
+async fn run(session: &mut Session<'_>) -> Result<()> {
+    let mut queue = Queue::new();
+    let shutdown = crate::background::shutdown();
+    tokio::pin!(shutdown);
+    loop {
+        let request = tokio::select! {
+            _ = &mut shutdown => return Ok(()),
+            request=queue.next()=>match request? {Some(request)=>request,None=>return Ok(())},
+        };
+        let id = request["id"].clone();
+        let response = tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            control = queue.during(&id) => {
+                if control?.is_none() {return Ok(());}
+                session.stop().await;
+                Some(error(&id,-32800,"Request cancelled"))
+            }
+            response=reply(session,request)=>response,
+        };
+        if let Some(response) = response {
+            queue::send(&response)?;
+        }
+    }
+}
+
 pub(super) async fn serve(name: &str, timeout: u64) -> Result<()> {
     let approval = active(name)?;
     approval.check(None)?;
-    super::worker::bun()?;
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
-    loop {
-        let mut line = Vec::new();
-        if input
-            .by_ref()
-            .take(LIMIT as u64 + 1)
-            .read_until(b'\n', &mut line)
-            .map_err(|_| IO)?
-            == 0
-        {
-            return Ok(());
-        }
-        if line.len() > LIMIT {
-            return Err("plugin MCP request exceeds 4 MiB");
-        }
-        let response = match serde_json::from_slice(&line) {
-            Ok(request) => reply(name, &approval, timeout, request).await,
-            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
-        };
-        if let Some(response) = response {
-            writeln!(output, "{response}")
-                .and_then(|_| output.flush())
-                .map_err(|_| IO)?;
-        }
-    }
+    worker::bun()?;
+    let mut session = Session {
+        name,
+        approval,
+        timeout,
+        worker: None,
+    };
+    let result = run(&mut session).await;
+    session.stop().await;
+    result
 }

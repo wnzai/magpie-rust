@@ -208,19 +208,22 @@ fn bun_stdio_execution_and_failures() {
         r#"{{"jsonrpc":"2.0","id":"list","method":"tools/list"}}"#
     )
     .unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut read = || {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
+        assert!(!line.contains("sensitive"));
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let mut frames = vec![read(), read()];
     for op in ["exit", "throw", "wait", "ok"] {
         writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":op,"method":"tools/call","params":{"name":"local_run","arguments":{"op":op}}})).unwrap();
+        frames.push(read());
     }
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(!stdout.contains("sensitive"));
-    let frames: Vec<Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
     assert_eq!(frames.len(), 6);
     assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(frames[1]["result"]["tools"][0]["name"], "local_run");
