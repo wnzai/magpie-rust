@@ -199,6 +199,85 @@ async fn initialize(child: &mut Child) {
 }
 
 #[tokio::test]
+async fn routed_local_plugin_uses_the_same_binary_and_home() {
+    let Some(bun) = std::env::var_os("MAGPIE_TEST_BUN") else {
+        return;
+    };
+    let home = TempDir::new().unwrap();
+    let source = home.path().join("tool.mjs");
+    std::fs::write(
+        &source,
+        r#"
+        export default () => ({tool: {echo: {
+            args: {type:"object", properties:{text:{type:"string"}}, required:["text"]},
+            execute: ({text}) => text
+        }}})
+    "#,
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_magpie-rust");
+    let plugin = |args: &[&str]| {
+        let out = Command::new(binary)
+            .env_clear()
+            .arg("--home")
+            .arg(home.path())
+            .args(["plugin", "host", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let path = source.to_str().unwrap();
+    let inspected = plugin(&["inspect", path]);
+    plugin(&[
+        "trust",
+        "--name",
+        "sample",
+        path,
+        "--sha256",
+        inspected["sha256"].as_str().unwrap(),
+    ]);
+    plugin(&["enable", "--name", "sample"]);
+    assert!(
+        cli(
+            &home,
+            &[
+                "add", "local", "--client", "codex", "--", binary, "plugin", "host", "mcp",
+                "--name", "sample"
+            ]
+        )
+        .output()
+        .unwrap()
+        .status
+        .success()
+    );
+    let mut cmd = tokio::process::Command::from(cli(&home, &["serve", "--client", "codex"]));
+    let mut child = cmd
+        .env("PATH", std::path::Path::new(&bun).parent().unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    initialize(&mut child).await;
+    let list = request(&mut child, json!(1), "tools/list", json!({})).await;
+    assert_eq!(list["result"]["tools"][0]["name"], "local__sample_echo");
+    let call = json!({"name":"local__sample_echo","arguments":{"text":"hello"}});
+    let result = request(&mut child, json!(2), "tools/call", call.clone()).await;
+    assert_eq!(result["result"]["content"][0]["text"], "hello");
+    plugin(&["disable", "--name", "sample"]);
+    let denied = request(&mut child, json!(3), "tools/call", call).await;
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(child.wait().await.unwrap().success());
+}
+
+#[tokio::test]
 async fn empty_server_needs_no_model() {
     let home = TempDir::new().unwrap();
     let mut child = serve(&home);

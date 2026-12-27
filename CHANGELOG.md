@@ -5,6 +5,19 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.5] - 2026-12-27
+
+### Fixed
+
+- **Header-timeout `504 Gateway Timeout` failover diagnostics**:
+  - Attached `x-magpie-failover-skipped` (such as `header_timeout:requires_idempotency_or_failover_on_5xx` or `backup_skipped:<targets>`), `x-should-retry: false`, `x-magpie-provider`, `x-magpie-group`, `x-magpie-key-slot`, `x-magpie-skipped-targets`, and prior failover headers when an upstream header timeout returns `504 Gateway Timeout` without replaying to a backup candidate—covering same-protocol pools, cross-protocol bridges, and legacy `--upstream` + `--fallback` routes.
+  - Emitted the structured `failover_blocked` stderr diagnostic event when header-timeout failover is withheld due to non-retryable POST semantics.
+  - Added regression assertions in `tests/magpie_pool.rs` and `tests/matrix.rs`.
+
+### Changed
+
+- Updated the CLI, Desktop, installer, website, eight READMEs, and Android Companion to `0.13.5`. Android uses `versionCode` 47.
+
 ## [0.13.4] - 2026-12-27
 
 ### Fixed

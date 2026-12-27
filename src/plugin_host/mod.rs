@@ -1,0 +1,214 @@
+mod mcp;
+mod queue;
+mod source;
+mod worker;
+
+use crate::paths;
+use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Args)]
+pub(super) struct Named {
+    #[arg(long)]
+    name: String,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Command {
+    /// Show the local entry point, version and digest without running code.
+    Inspect { path: PathBuf },
+    /// List local registrations and their current trust status.
+    List,
+    /// Trust reviewed code with your OS privileges. Registers it disabled.
+    Trust {
+        #[command(flatten)]
+        plugin: Named,
+        path: PathBuf,
+        /// Exact SHA-256 from inspect. Re-trusting replaces the previous approval.
+        #[arg(long)]
+        sha256: String,
+    },
+    /// Enable a trusted, unchanged plugin.
+    Enable(Named),
+    /// Revoke permission to launch further calls.
+    Disable(Named),
+    /// Forget the registration and trust decision. Keep the source files.
+    Uninstall(Named),
+    /// Serve one trusted plugin as MCP over stdio.
+    Mcp {
+        #[command(flatten)]
+        plugin: Named,
+        /// Timeout for each Bun invocation, in seconds.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=600))]
+        timeout: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    path: PathBuf,
+    entry: PathBuf,
+    package: Option<String>,
+    version: Option<String>,
+    sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    approval: Approval,
+    enabled: bool,
+}
+
+type Registry = BTreeMap<String, Registration>;
+const BAD_STATE: &str = "cannot safely access plugin-host.json";
+
+fn state_path() -> Result<PathBuf> {
+    let config = paths::config_path().ok_or(BAD_STATE)?;
+    let dir = config.parent().ok_or(BAD_STATE)?;
+    if dir.file_name() != Some("magpie-rust".as_ref()) || dir.join("plugins.json").exists() {
+        return Err(BAD_STATE);
+    }
+    if dir.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+        return Err(BAD_STATE);
+    }
+    Ok(dir.join("plugin-host.json"))
+}
+
+fn load(path: &Path) -> Result<Registry> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Registry::new()),
+        Ok(meta) if meta.is_file() && meta.len() <= super::LIMIT as u64 => (),
+        _ => return Err(BAD_STATE),
+    }
+    let bytes = fs::read(path).map_err(|_| BAD_STATE)?;
+    serde_json::from_slice(&bytes).map_err(|_| BAD_STATE)
+}
+
+fn edit(path: &Path, command: Command) -> Result<Value> {
+    fs::create_dir_all(path.parent().ok_or(BAD_STATE)?).map_err(|_| BAD_STATE)?;
+    let lock = path.with_extension("lock");
+    if lock.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+        return Err(BAD_STATE);
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+        .map_err(|_| BAD_STATE)?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|_| BAD_STATE)?;
+    let mut entries = load(path)?;
+    let (name, action) = match command {
+        Command::Trust {
+            plugin,
+            path,
+            sha256,
+        } => {
+            if !valid_name(&plugin.name) {
+                return Err("expected 1–24 letters, digits, underscores or hyphens for --name");
+            }
+            let approval = source::inspect(&path, None)?;
+            if approval.sha256 != sha256 {
+                return Err("digest differs from --sha256, inspect and review the plugin again");
+            }
+            entries.insert(
+                plugin.name.clone(),
+                Registration {
+                    approval,
+                    enabled: false,
+                },
+            );
+            (plugin.name, "trusted_disabled")
+        }
+        Command::Enable(plugin) => {
+            let entry = entries
+                .get_mut(&plugin.name)
+                .ok_or("unknown local plugin")?;
+            entry.approval.check(None)?;
+            entry.enabled = true;
+            (plugin.name, "enabled")
+        }
+        Command::Disable(plugin) => {
+            entries
+                .get_mut(&plugin.name)
+                .ok_or("unknown local plugin")?
+                .enabled = false;
+            (plugin.name, "disabled")
+        }
+        Command::Uninstall(plugin) => {
+            entries.remove(&plugin.name).ok_or("unknown local plugin")?;
+            (plugin.name, "uninstalled")
+        }
+        _ => unreachable!(),
+    };
+    let data = serde_json::to_vec_pretty(&entries).map_err(|_| BAD_STATE)?;
+    if data.len() > super::LIMIT {
+        return Err(BAD_STATE);
+    }
+    paths::write_atomic(path, &data, false, Some(0o600)).map_err(|_| BAD_STATE)?;
+    Ok(json!({"name":name,"action":action}))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 24
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn active(name: &str) -> Result<Approval> {
+    if !valid_name(name) {
+        return Err("invalid local plugin name");
+    }
+    let entry = load(&state_path()?)?
+        .remove(name)
+        .ok_or("unknown local plugin, inspect and trust it first")?;
+    if !entry.enabled {
+        return Err("local plugin disabled, use plugin host enable");
+    }
+    Ok(entry.approval)
+}
+
+impl Approval {
+    fn check(&self, copy: Option<&Path>) -> Result<()> {
+        if source::inspect(&self.path, copy)? != *self {
+            return Err("plugin changed, inspect and trust the new digest before enabling");
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn run(command: Command) -> Result<Value> {
+    match command {
+        Command::Inspect { path } => Ok(json!(source::inspect(&path, None)?)),
+        Command::List => {
+            let mut rows = Vec::new();
+            for (name, row) in load(&state_path()?)? {
+                let status = match source::inspect(&row.approval.path, None) {
+                    Err(_) => "unavailable",
+                    Ok(current) if current != row.approval => "changed",
+                    Ok(_) if row.enabled => "enabled",
+                    Ok(_) => "disabled",
+                };
+                rows.push(json!({"name":name,"status":status,"approval":row.approval}));
+            }
+            Ok(json!({"plugins":rows}))
+        }
+        Command::Mcp { plugin, timeout } => {
+            mcp::serve(&plugin.name, timeout).await?;
+            Ok(Value::Null)
+        }
+        command => edit(&state_path()?, command),
+    }
+}
