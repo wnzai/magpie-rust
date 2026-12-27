@@ -5,6 +5,29 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-27
+
+### Added
+
+- **Token, OAuth & failover observability (#86)**:
+  - Added redacted `import_source` (`codex`, `claude`, `gemini`, `magpie`), signed `expires_in_seconds`, and live per-provider `OAuthRefreshHealth` (`state`, `success_count`, `failure_count`, `last_refresh_unix_ms`, `last_refresh_ok`, sanitized `last_error_code`) merged into `/api/status` and `magpie-rust auth status`, with `oauth_refresh` trace flags and `x-magpie-oauth-refreshed: 1`.
+  - Enriched usage breakdowns (`by_provider`, `by_model`, `by_client`, `by_account`, `by_group`, `by_agent`, `by_target`, `by_caller`) with additive `total_tokens`, `client_requests`, `upstream_attempts`, and `cache_hit_rate_pct`, plus per-window breakdowns under `usage_windows.{today,7d,30d,all}`.
+  - Enriched active task snapshots with additive `requests_used_percent`, `input_bytes_used_percent`, `total_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `cache_saved_usd`, and `unpriced_requests`.
+  - Recorded `current_provider`, `failover_from`, and `failover_reason` on traces and response headers (`x-magpie-failover-from`, `x-magpie-failover-reason`), ensuring OAuth refresh failures and timeouts mark failover accurately.
+  - Extended CLI observability across `magpie-rust status`, `magpie-rust quota` (`TOTAL` column, OAuth Subscription Accounts, Active Task Budgets, `--json` additive fields), `magpie-rust auth status`, and `magpie-rust tail`.
+- **Built-in Web Dashboard & Desktop Dashboard polish (#86)**:
+  - Aligned light mode to pure white (`#FFFFFF` + `#F8FAFC`) and dark mode to cool obsidian (`#0B0B0E` + `#121217`), and added active `Serving` pill, manual `Refresh` button, `By Provider` breakdown, `Providers, OAuth & Failover` panel, `Task budgets` progress cards, remaining/limit rate-limit readouts, and `All / Errors / Failovers / Blocked` trace filter pills.
+  - Added 8-language Desktop i18n parity and per-window breakdown switching (`Today` / `7d` / `All`).
+
+### Fixed
+
+- **Ledger flush, status snapshot, and rate-limit parsing hardening (#86)**:
+  - Batched pending `usage.jsonl` backlog flushes into a single write+flush with `set_len` rollback on error, consolidated `/api/status` ledger reads into `UsageLedger::status_bundle`, and rejected IEEE-754 `-0.0` alongside malformed values in rate-limit and reset headers.
+
+### Changed
+
+- Updated the CLI, Desktop, installer, website, eight READMEs, and Android Companion to `0.13.2`. Android uses `versionCode` 44.
+
 ## [0.13.1] - 2026-12-26
 
 ### Fixed
