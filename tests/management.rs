@@ -4587,6 +4587,7 @@ fn quota_lock_failure_distinguishes_readonly_recoverable_and_unsynchronized() {
         cmd.env("HOME", home)
             .env("USERPROFILE", home)
             .env("MAGPIE_RUST_HOME", home)
+            .env("MAGPIE_RUST_LISTEN", "127.0.0.1:1")
             .args(args)
             .output()
             .expect("run magpie-rust")
@@ -4663,4 +4664,460 @@ fn quota_lock_failure_distinguishes_readonly_recoverable_and_unsynchronized() {
         assert_eq!(j_ro["ledger_sync"], "readonly_unlocked", "{j_ro}");
         assert_eq!(j_ro["disk_synced"], false, "{j_ro}");
     }
+}
+
+#[test]
+fn quota_in_memory_and_unreadable_or_corrupt_jsonl_never_claim_disk_synced() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_env = |home: &std::path::Path, extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home).env("USERPROFILE", home).args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("run magpie-rust")
+    };
+
+    // 1. In-memory only (MAGPIE_RUST_CONFIG under nonexistent/local.env):
+    //    must NEVER report disk_synced=true, and must separate live in-memory requests from disk.
+    let mem_home = tempfile::tempdir().unwrap();
+    let nonexistent_dir = mem_home.path().join("nonexistent");
+    let mem_cfg = nonexistent_dir.join("local.env");
+    let mem_cfg_str = mem_cfg.to_string_lossy().into_owned();
+
+    // 1a. Offline (no live gateway): not_configured and disk_synced=false, no dir created.
+    let q_off = run_env(
+        mem_home.path(),
+        &[
+            ("MAGPIE_RUST_CONFIG", mem_cfg_str.as_str()),
+            ("MAGPIE_RUST_LISTEN", "127.0.0.1:1"),
+        ],
+        &["quota", "--offline", "--json"],
+    );
+    assert!(q_off.status.success());
+    let j_off: serde_json::Value = serde_json::from_slice(&q_off.stdout).unwrap();
+    assert_eq!(j_off["lock_status"], "not_configured", "{j_off}");
+    assert_eq!(j_off["ledger_sync"], "not_configured", "{j_off}");
+    assert_eq!(j_off["disk_synced"], false, "{j_off}");
+    assert!(!nonexistent_dir.exists(), "must not create nonexistent dir");
+
+    // 1b. Live foreground in-memory serve with 1 request: disk totals stay 0, in-memory totals show 1.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream_listener.set_nonblocking(true).unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (stop_up_tx, stop_up_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_up_tx, ready_up_rx) = mpsc::channel();
+    let up_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(upstream_listener).unwrap();
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_m","type":"message","role":"assistant","model":"claude-mem","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":4}}"#,
+                )
+            });
+            let _ = ready_up_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_up_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_up_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    use std::io::{BufRead, BufReader};
+    let mut fg_cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    for (k, _) in std::env::vars() {
+        if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+            fg_cmd.env_remove(k);
+        }
+    }
+    let mut fg_child = fg_cmd
+        .env("HOME", mem_home.path())
+        .env("USERPROFILE", mem_home.path())
+        .env("MAGPIE_RUST_CONFIG", &mem_cfg_str)
+        .args([
+            "serve",
+            "--upstream",
+            &format!("http://{upstream_addr}"),
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn in-memory serve");
+    let stderr = fg_child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&ready_line).unwrap();
+    assert_eq!(ready["event"], "listening", "{ready_line}");
+    let fg_addr = ready["address"].as_str().unwrap().to_owned();
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).is_ok_and(|n| n > 0) {
+            sink.clear();
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(format!("http://{fg_addr}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .header("x-api-key", "local")
+            .json(&serde_json::json!({
+                "model": "claude-mem",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "mem-1"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.bytes().await.unwrap();
+    });
+
+    let q_mem = run_env(
+        mem_home.path(),
+        &[
+            ("MAGPIE_RUST_CONFIG", mem_cfg_str.as_str()),
+            ("MAGPIE_RUST_LISTEN", fg_addr.as_str()),
+        ],
+        &["quota", "--offline", "--json"],
+    );
+    let q_mem_human = run_env(
+        mem_home.path(),
+        &[
+            ("MAGPIE_RUST_CONFIG", mem_cfg_str.as_str()),
+            ("MAGPIE_RUST_LISTEN", fg_addr.as_str()),
+        ],
+        &["quota", "--offline"],
+    );
+    let _ = fg_child.kill();
+    let _ = fg_child.wait();
+    let _ = stop_up_tx.send(());
+    let _ = up_thread.join();
+
+    assert!(q_mem.status.success());
+    let j_mem: serde_json::Value = serde_json::from_slice(&q_mem.stdout).unwrap();
+    assert_eq!(j_mem["lock_status"], "not_configured", "{j_mem}");
+    assert_eq!(j_mem["ledger_sync"], "in_memory", "{j_mem}");
+    assert_eq!(j_mem["disk_synced"], false, "{j_mem}");
+    assert_eq!(j_mem["totals"]["requests"], 0, "{j_mem}");
+    assert_eq!(j_mem["in_memory_only"], true, "{j_mem}");
+    assert_eq!(j_mem["in_memory_requests"], 1, "{j_mem}");
+    assert_eq!(j_mem["in_memory_totals"]["requests"], 1, "{j_mem}");
+    let mem_human_text = String::from_utf8_lossy(&q_mem_human.stdout);
+    assert!(
+        mem_human_text.contains("in-memory only")
+            && mem_human_text.contains("live in-memory requests: 1"),
+        "{mem_human_text}"
+    );
+    assert!(!nonexistent_dir.exists(), "must not create nonexistent dir");
+
+    // 2. Unreadable, wholly corrupt, and partially corrupt `usage.jsonl` without valid snapshot.
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join(".config").join("magpie-rust");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let jsonl_path = cfg_dir.join("usage.jsonl");
+    let valid_event = serde_json::json!({
+        "time_unix_ms": 1_750_000_000_000u64,
+        "provider": "mock-p",
+        "agent": "claude",
+        "client": "claude",
+        "model": "claude-test",
+        "route": "/v1/messages",
+        "status": 200,
+        "failed": false,
+        "failover": false,
+        "input_bytes": 32,
+        "output_bytes": 64,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "estimated_input_tokens": 0,
+        "estimated_output_tokens": 0,
+        "cost_usd": 0.0,
+        "priced": false,
+        "cache_saved_usd": 0.0,
+        "ttfb_ms": 1.0,
+        "duration_ms": 2.0
+    })
+    .to_string();
+
+    let run_q = |args: &[&str]| {
+        run_env(
+            home.path(),
+            &[
+                ("MAGPIE_RUST_HOME", home.path().to_str().unwrap()),
+                ("MAGPIE_RUST_LISTEN", "127.0.0.1:1"),
+            ],
+            args,
+        )
+    };
+
+    // 2a. Unreadable `usage.jsonl` (`chmod 000`) -> unsynchronized, disk_synced=false, warning printed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(&jsonl_path, format!("{valid_event}\n")).unwrap();
+        fs::set_permissions(&jsonl_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let q_unr = run_q(&["quota", "--offline", "--json"]);
+        let q_unr_human = run_q(&["quota", "--offline"]);
+        fs::set_permissions(&jsonl_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(q_unr.status.success());
+        let j_unr: serde_json::Value = serde_json::from_slice(&q_unr.stdout).unwrap();
+        assert_eq!(j_unr["disk_read_status"], "unreadable", "{j_unr}");
+        assert_eq!(j_unr["ledger_sync"], "unsynchronized", "{j_unr}");
+        assert_eq!(j_unr["disk_synced"], false, "{j_unr}");
+        assert!(
+            String::from_utf8_lossy(&q_unr_human.stdout).contains("unreadable"),
+            "{}",
+            String::from_utf8_lossy(&q_unr_human.stdout)
+        );
+
+        let q_rec = run_q(&["quota", "--offline", "--json"]);
+        let j_rec: serde_json::Value = serde_json::from_slice(&q_rec.stdout).unwrap();
+        assert_eq!(j_rec["totals"]["requests"], 1, "{j_rec}");
+        assert_eq!(j_rec["disk_synced"], true, "{j_rec}");
+    }
+
+    // 2b. Wholly corrupt `usage.jsonl` -> corrupt, unsynchronized, disk_synced=false.
+    fs::write(&jsonl_path, "not-json\n{broken\n").unwrap();
+    let q_corrupt = run_q(&["quota", "--offline", "--json"]);
+    let q_corrupt_human = run_q(&["quota", "--offline"]);
+    let j_corrupt: serde_json::Value = serde_json::from_slice(&q_corrupt.stdout).unwrap();
+    assert_eq!(j_corrupt["totals"]["requests"], 0, "{j_corrupt}");
+    assert_eq!(j_corrupt["corrupt_lines"], 2, "{j_corrupt}");
+    assert_eq!(j_corrupt["disk_read_status"], "corrupt", "{j_corrupt}");
+    assert_eq!(j_corrupt["ledger_sync"], "unsynchronized", "{j_corrupt}");
+    assert_eq!(j_corrupt["disk_synced"], false, "{j_corrupt}");
+    assert!(
+        String::from_utf8_lossy(&q_corrupt_human.stdout).contains("corrupt"),
+        "{}",
+        String::from_utf8_lossy(&q_corrupt_human.stdout)
+    );
+
+    // 2c. Partially corrupt `usage.jsonl` -> preserves valid row, partial_recovery, disk_synced=false.
+    fs::write(&jsonl_path, format!("{valid_event}\n{{broken-tail\n")).unwrap();
+    let q_part = run_q(&["quota", "--offline", "--json"]);
+    let q_part_human = run_q(&["quota", "--offline"]);
+    let j_part: serde_json::Value = serde_json::from_slice(&q_part.stdout).unwrap();
+    assert_eq!(j_part["totals"]["requests"], 1, "{j_part}");
+    assert_eq!(j_part["corrupt_lines"], 1, "{j_part}");
+    assert_eq!(j_part["disk_read_status"], "partial_recovery", "{j_part}");
+    assert_eq!(j_part["ledger_sync"], "partial_recovery", "{j_part}");
+    assert_eq!(j_part["disk_synced"], false, "{j_part}");
+    assert!(
+        String::from_utf8_lossy(&q_part_human.stdout).contains("partially recovered"),
+        "{}",
+        String::from_utf8_lossy(&q_part_human.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn down_reports_unknown_when_running_lock_missing_or_replaced() {
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run_for = |home: &std::path::Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") || k == "XDG_CONFIG_HOME" || k == "APPDATA" {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("MAGPIE_RUST_HOME", home)
+            .args(args)
+            .output()
+            .expect("run magpie-rust")
+    };
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream_listener.set_nonblocking(true).unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let (stop_up_tx, stop_up_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_up_tx, ready_up_rx) = mpsc::channel();
+    let up_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(upstream_listener).unwrap();
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_d","type":"message","role":"assistant","model":"claude-down","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#,
+                )
+            });
+            let _ = ready_up_tx.send(());
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_up_rx.await;
+                })
+                .await;
+        });
+    });
+    ready_up_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // 1. `.running` moved away / deleted while usage.jsonl is 0444 and 1 event is pending:
+    //    `down` must NOT recreate `.running`, must exit non-zero with unknown + pre-flush failure.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        assert!(
+            run_for(
+                home.path(),
+                &[
+                    "init",
+                    "--upstream",
+                    &format!("http://{upstream_addr}"),
+                    "--listen",
+                    &gw_addr,
+                ],
+            )
+            .status
+            .success()
+        );
+        assert!(run_for(home.path(), &["up"]).status.success());
+
+        let send_one = |tag: &str| {
+            rt.block_on(async {
+                let resp = http
+                    .post(format!("http://{gw_addr}/v1/messages"))
+                    .header("anthropic-version", "2023-06-01")
+                    .header("x-api-key", "local")
+                    .json(&serde_json::json!({
+                        "model": "claude-down",
+                        "max_tokens": 8,
+                        "messages": [{"role": "user", "content": tag}]
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200);
+                let _ = resp.bytes().await.unwrap();
+            });
+        };
+        send_one("before-ro");
+        let _ = rt.block_on(async {
+            http.get(format!("http://{gw_addr}/api/status?flush=true"))
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+        });
+        let cfg_dir = home.path().join(".config").join("magpie-rust");
+        let jsonl = cfg_dir.join("usage.jsonl");
+        let running = cfg_dir.join("magpie-rust.running");
+        fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o444)).unwrap();
+        send_one("pending-ro");
+        fs::remove_file(&running).unwrap();
+
+        let down_missing = run_for(home.path(), &["down"]);
+        fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            !running.exists(),
+            "down must not recreate an empty .running file when it was missing"
+        );
+        assert!(
+            !down_missing.status.success(),
+            "down must exit non-zero when .running is missing! stdout={} stderr={}",
+            String::from_utf8_lossy(&down_missing.stdout),
+            String::from_utf8_lossy(&down_missing.stderr)
+        );
+        let err = String::from_utf8_lossy(&down_missing.stderr);
+        assert!(
+            err.contains("missing") && err.contains("unknown") && err.contains("pending_events=1"),
+            "expected missing/unknown/pending_events=1 diagnostic: {err}"
+        );
+    }
+
+    // 2. `.running` replaced with a fresh empty file while daemon is running:
+    //    `down` must detect the unlocked replacement and exit non-zero as unknown.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        assert!(
+            run_for(
+                home.path(),
+                &[
+                    "init",
+                    "--upstream",
+                    &format!("http://{upstream_addr}"),
+                    "--listen",
+                    &gw_addr,
+                ],
+            )
+            .status
+            .success()
+        );
+        assert!(run_for(home.path(), &["up"]).status.success());
+
+        let cfg_dir = home.path().join(".config").join("magpie-rust");
+        let running = cfg_dir.join("magpie-rust.running");
+        let moved = cfg_dir.join("magpie-rust.running.old");
+        fs::rename(&running, &moved).unwrap();
+        fs::write(&running, b"").unwrap();
+
+        let down_replaced = run_for(home.path(), &["down"]);
+        assert!(
+            !down_replaced.status.success(),
+            "down must exit non-zero when .running was replaced! stdout={} stderr={}",
+            String::from_utf8_lossy(&down_replaced.stdout),
+            String::from_utf8_lossy(&down_replaced.stderr)
+        );
+        let err = String::from_utf8_lossy(&down_replaced.stderr);
+        assert!(
+            err.contains("replaced") && err.contains("unknown"),
+            "expected replaced/unknown diagnostic: {err}"
+        );
+    }
+
+    let _ = stop_up_tx.send(());
+    let _ = up_thread.join();
 }

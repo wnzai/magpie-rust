@@ -615,6 +615,220 @@ fn evaluate_shutdown_result(file: &mut fs::File, expected_pid: u32) -> Result<()
     ))
 }
 
+fn open_existing_running_lock(path: &std::path::Path) -> io::Result<Option<fs::File>> {
+    reject_relative_or_traversal(path, "lock file")?;
+    if let Some(parent) = path.parent() {
+        reject_symlink_dir(parent, "lock directory")?;
+    }
+    reject_symlink_or_non_file(path, "lock file")?;
+    reject_hardlink_or_protected_identity(path, &[], "lock file")?;
+    match fs::File::options().read(true).write(true).open(path) {
+        Ok(file) => {
+            verify_opened_file_identity(&file, path, &[], "lock file")?;
+            Ok(Some(file))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreDownFlush {
+    status: String,
+    persisted: bool,
+    pending_events: usize,
+    state_dirty: bool,
+    dropped_events: usize,
+}
+
+struct PreDownProbe {
+    daemon_alive: bool,
+    flush: Option<PreDownFlush>,
+}
+
+fn find_locked_live_endpoints_for_pid(
+    lease: &LeasePaths,
+    expected_pid: u32,
+) -> Vec<(SocketAddr, Option<String>)> {
+    let mut found = Vec::new();
+    let Some(dir) = lease.pid.parent() else {
+        return found;
+    };
+    let live_dir = dir.join("live-gateways");
+    if reject_symlink_dir(&live_dir, "live-gateways directory").is_err() {
+        return found;
+    }
+    let Ok(entries) = fs::read_dir(&live_dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let json_path = entry.path();
+        if json_path.extension().and_then(OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let lock_path = json_path.with_extension("lock");
+        if reject_symlink_or_non_file(&lock_path, "live-gateway lock").is_err()
+            || reject_symlink_or_non_file(&json_path, "live-gateway endpoint").is_err()
+        {
+            continue;
+        }
+        let Ok(lock_file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
+            continue;
+        };
+        if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&json_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if val.get("pid").and_then(Value::as_u64) != Some(u64::from(expected_pid)) {
+            continue;
+        }
+        let Some(ep_addr) = val
+            .get("address")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+        else {
+            continue;
+        };
+        let expected_stem = format!("{expected_pid}-{}", ep_addr.port());
+        if json_path.file_stem().and_then(OsStr::to_str) != Some(expected_stem.as_str()) {
+            continue;
+        }
+        let token = val
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        found.push((normalize_probe_addr(ep_addr), token));
+    }
+    found
+}
+
+fn has_any_locked_live_endpoint_for_pid(lease: &LeasePaths, expected_pid: u32) -> bool {
+    !find_locked_live_endpoints_for_pid(lease, expected_pid).is_empty()
+}
+
+fn probe_managed_before_down(lease: &LeasePaths, expected_pid: u32) -> PreDownProbe {
+    let mut targets = find_locked_live_endpoints_for_pid(lease, expected_pid);
+    let mut daemon_alive = !targets.is_empty();
+    if let Ok(raw_listen) = fs::read_to_string(&lease.listen)
+        && let Ok(addr) = raw_listen.trim().parse::<SocketAddr>()
+    {
+        let probe = normalize_probe_addr(addr);
+        if !targets.iter().any(|(a, _)| *a == probe) {
+            targets.push((probe, None));
+        }
+    }
+    let loopback_targets: Vec<_> = targets
+        .into_iter()
+        .filter(|(addr, _)| addr.ip().is_loopback())
+        .collect();
+    if loopback_targets.is_empty() {
+        return PreDownProbe {
+            daemon_alive,
+            flush: None,
+        };
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return PreDownProbe {
+            daemon_alive,
+            flush: None,
+        };
+    };
+    let Ok(http) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(300))
+        .timeout(Duration::from_millis(1500))
+        .build()
+    else {
+        return PreDownProbe {
+            daemon_alive,
+            flush: None,
+        };
+    };
+    let mut flush = None;
+    rt.block_on(async {
+        for (probe_addr, token) in loopback_targets {
+            let mut req = http.get(format!("http://{probe_addr}/api/status?flush=true"));
+            if let Some(tok) = token {
+                req = req.header(crate::ledger::LOCAL_CONTROL_TOKEN_HEADER, tok);
+            }
+            let Ok(resp) = req.send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(bytes) = resp.bytes().await else {
+                continue;
+            };
+            let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if data["pid"].as_u64() != Some(u64::from(expected_pid)) {
+                continue;
+            }
+            daemon_alive = true;
+            if let Some(f) = data.pointer("/usage_ledger/flush") {
+                let status = f
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let persisted = f.get("persisted").and_then(Value::as_bool).unwrap_or(false);
+                let pending_events =
+                    f.get("pending_events").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let state_dirty = f
+                    .get("state_dirty")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let dropped_events =
+                    f.get("dropped_events").and_then(Value::as_u64).unwrap_or(0) as usize;
+                flush = Some(PreDownFlush {
+                    status,
+                    persisted,
+                    pending_events,
+                    state_dirty,
+                    dropped_events,
+                });
+            }
+            break;
+        }
+    });
+    PreDownProbe {
+        daemon_alive,
+        flush,
+    }
+}
+
+fn format_unverified_down_error(
+    expected_pid: u32,
+    reason: &str,
+    flush: Option<PreDownFlush>,
+) -> String {
+    match flush {
+        Some(f) if !f.persisted => format!(
+            "gateway PID {expected_pid} stop requested, but `.running` lock file was {reason}; final shutdown outcome is unknown and pre-shutdown flush failed (status={}, pending_events={}, state_dirty={}, dropped_events={})",
+            f.status, f.pending_events, f.state_dirty, f.dropped_events
+        ),
+        Some(f) => format!(
+            "gateway PID {expected_pid} stop requested, but `.running` lock file was {reason}; final shutdown outcome is unknown (pre-shutdown flush status={}, pending_events=0)",
+            f.status
+        ),
+        None => format!(
+            "gateway PID {expected_pid} stop requested, but `.running` lock file was {reason}; final shutdown outcome is unknown"
+        ),
+    }
+}
+
 pub fn running_lock() -> io::Result<Option<fs::File>> {
     let Some(lease) = resolve_active_lease()? else {
         return Ok(None);
@@ -1139,22 +1353,65 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             println!("No managed gateway");
             return Ok(());
         };
-        let mut file = open_lock(&path.with_extension("running"))?;
-        fs::remove_file(&path)?;
-        let _ = fs::remove_file(listen_path(&path));
-        let _ = fs::remove_file(version_path(&path));
-        for _ in 0..100 {
-            if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+        let running_path = path.with_extension("running");
+        match open_existing_running_lock(&running_path)? {
+            Some(mut file) => {
+                // Before removing `.pid`, verify whether the running daemon holds the
+                // exclusive lock on THIS exact `.running` file (both current and legacy).
+                if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+                    fs::remove_file(&path)?;
+                    let _ = fs::remove_file(listen_path(&path));
+                    let _ = fs::remove_file(version_path(&path));
+                    for _ in 0..100 {
+                        if fs2::FileExt::try_lock_exclusive(&file).is_ok() {
+                            evaluate_shutdown_result(&mut file, id)?;
+                            println!("Released gateway PID {id}");
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    return Err(
+                        "shutdown requested, still draining. Wait a moment and check `magpie-rust status`."
+                            .into(),
+                    );
+                }
+                // `.running` exists but was NOT held by the daemon before stopping:
+                // either `.running` was replaced while the daemon is live, or `.pid` is stale.
+                let pre = probe_managed_before_down(&lease, id);
+                fs::remove_file(&path)?;
+                let _ = fs::remove_file(listen_path(&path));
+                let _ = fs::remove_file(version_path(&path));
+                if pre.daemon_alive {
+                    for _ in 0..60 {
+                        if !has_any_locked_live_endpoint_for_pid(&lease, id) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    return Err(format_unverified_down_error(id, "replaced", pre.flush).into());
+                }
                 evaluate_shutdown_result(&mut file, id)?;
                 println!("Released gateway PID {id}");
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(50));
+            None => {
+                // `.running` is missing (deleted or moved away). Never recreate an empty
+                // file and mistake it for a legacy clean exit.
+                let pre = probe_managed_before_down(&lease, id);
+                fs::remove_file(&path)?;
+                let _ = fs::remove_file(listen_path(&path));
+                let _ = fs::remove_file(version_path(&path));
+                if pre.daemon_alive {
+                    for _ in 0..60 {
+                        if !has_any_locked_live_endpoint_for_pid(&lease, id) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                return Err(format_unverified_down_error(id, "missing", pre.flush).into());
+            }
         }
-        return Err(
-            "shutdown requested, still draining. Wait a moment and check `magpie-rust status`."
-                .into(),
-        );
     }
     let listen_override = match &cmd {
         Command::Up { listen } => *listen,
@@ -1838,9 +2095,10 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
 #[cfg(test)]
 mod tests {
     use super::{
-        LeaseCheck, check_lease_state, derive_lease_paths_from_config, evaluate_shutdown_result,
-        extract_startup_error, format_startup_failure_detail, format_version_mismatch_warning,
-        is_own_managed_status, is_recognized_gateway_status, is_version_mismatch,
+        LeaseCheck, PreDownFlush, check_lease_state, derive_lease_paths_from_config,
+        evaluate_shutdown_result, extract_startup_error, format_startup_failure_detail,
+        format_unverified_down_error, format_version_mismatch_warning, is_own_managed_status,
+        is_recognized_gateway_status, is_version_mismatch, open_existing_running_lock,
         record_shutdown_result, resolve_active_lease_from,
     };
     use serde_json::json;
@@ -1902,6 +2160,34 @@ mod tests {
         fs::write(&running, "corrupted-non-json").unwrap();
         let corrupt_err = evaluate_shutdown_result(&mut file, my_pid).unwrap_err();
         assert!(corrupt_err.contains("unreadable"), "{corrupt_err}");
+
+        // 6. Missing `.running` must return Ok(None) without creating a new empty file,
+        //    and unverified down errors surface both unknown outcome and pre-flush failure counts.
+        let missing = dir.path().join("missing.running");
+        assert!(open_existing_running_lock(&missing).unwrap().is_none());
+        assert!(!missing.exists(), "must not create missing .running file");
+        let err_with_flush = format_unverified_down_error(
+            my_pid,
+            "missing",
+            Some(PreDownFlush {
+                status: "pending_retry".into(),
+                persisted: false,
+                pending_events: 1,
+                state_dirty: true,
+                dropped_events: 0,
+            }),
+        );
+        assert!(
+            err_with_flush.contains("missing")
+                && err_with_flush.contains("unknown")
+                && err_with_flush.contains("pending_events=1"),
+            "{err_with_flush}"
+        );
+        let err_replaced = format_unverified_down_error(my_pid, "replaced", None);
+        assert!(
+            err_replaced.contains("replaced") && err_replaced.contains("unknown"),
+            "{err_replaced}"
+        );
     }
 
     #[test]

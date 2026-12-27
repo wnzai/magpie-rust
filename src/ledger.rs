@@ -2771,29 +2771,124 @@ fn replay_jsonl(jsonl_path: &Path) -> Option<LedgerSnapshot> {
     replay_jsonl_since(jsonl_path, None)
 }
 
-fn for_each_jsonl_event(jsonl_path: &Path, mut visit: impl FnMut(UsageEvent)) -> bool {
-    let Ok(bytes) = fs::read(jsonl_path) else {
-        return false;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct JsonlReadStats {
+    exists: bool,
+    unreadable: bool,
+    valid_lines: usize,
+    corrupt_lines: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskReadHealth {
+    Healthy,
+    Unreadable,
+    Corrupt {
+        corrupt_lines: usize,
+    },
+    PartialRecovery {
+        valid_lines: usize,
+        corrupt_lines: usize,
+    },
+}
+
+impl DiskReadHealth {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "ok",
+            Self::Unreadable => "unreadable",
+            Self::Corrupt { .. } => "corrupt",
+            Self::PartialRecovery { .. } => "partial_recovery",
+        }
+    }
+
+    fn corrupt_lines(self) -> usize {
+        match self {
+            Self::Healthy | Self::Unreadable => 0,
+            Self::Corrupt { corrupt_lines } | Self::PartialRecovery { corrupt_lines, .. } => {
+                corrupt_lines
+            }
+        }
+    }
+
+    fn from_jsonl_stats(stats: JsonlReadStats) -> Self {
+        if stats.unreadable {
+            Self::Unreadable
+        } else if stats.corrupt_lines > 0 && stats.valid_lines == 0 {
+            Self::Corrupt {
+                corrupt_lines: stats.corrupt_lines,
+            }
+        } else if stats.corrupt_lines > 0 {
+            Self::PartialRecovery {
+                valid_lines: stats.valid_lines,
+                corrupt_lines: stats.corrupt_lines,
+            }
+        } else {
+            Self::Healthy
+        }
+    }
+}
+
+fn scan_jsonl_events(jsonl_path: &Path, mut visit: impl FnMut(UsageEvent)) -> JsonlReadStats {
+    let bytes = match fs::read(jsonl_path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return JsonlReadStats::default();
+        }
+        Err(_) => {
+            return JsonlReadStats {
+                exists: true,
+                unreadable: true,
+                valid_lines: 0,
+                corrupt_lines: 0,
+            };
+        }
+    };
+    let mut stats = JsonlReadStats {
+        exists: true,
+        unreadable: false,
+        valid_lines: 0,
+        corrupt_lines: 0,
     };
     for raw_line in bytes.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
             continue;
         }
-        if let Ok(ev) = serde_json::from_slice::<UsageEvent>(line) {
-            visit(ev);
+        match serde_json::from_slice::<UsageEvent>(line) {
+            Ok(ev) => {
+                stats.valid_lines += 1;
+                visit(ev);
+            }
+            Err(_) => {
+                stats.corrupt_lines += 1;
+            }
         }
     }
-    true
+    stats
 }
 
-pub fn replay_jsonl_since(jsonl_path: &Path, since_ms: Option<u128>) -> Option<LedgerSnapshot> {
+fn for_each_jsonl_event(jsonl_path: &Path, visit: impl FnMut(UsageEvent)) -> bool {
+    let stats = scan_jsonl_events(jsonl_path, visit);
+    stats.exists && !stats.unreadable
+}
+
+fn replay_jsonl_since_with_stats(
+    jsonl_path: &Path,
+    since_ms: Option<u128>,
+) -> (LedgerSnapshot, JsonlReadStats) {
     let mut snap = LedgerSnapshot::default();
-    if !for_each_jsonl_event(jsonl_path, |ev| {
+    let stats = scan_jsonl_events(jsonl_path, |ev| {
         if since_ms.is_none_or(|cutoff| ev.time_unix_ms >= cutoff) {
             snap.apply(&ev);
         }
-    }) {
+    });
+    (snap, stats)
+}
+
+pub fn replay_jsonl_since(jsonl_path: &Path, since_ms: Option<u128>) -> Option<LedgerSnapshot> {
+    let (snap, stats) = replay_jsonl_since_with_stats(jsonl_path, since_ms);
+    if !stats.exists || stats.unreadable {
         return None;
     }
     Some(snap)
@@ -2813,36 +2908,72 @@ pub fn load_recent_usage_events(jsonl_path: &Path, limit: usize) -> Vec<UsageEve
     buf.into_iter().collect()
 }
 
-fn load_snapshot(state_path: Option<&Path>, jsonl_path: Option<&Path>) -> LedgerSnapshot {
-    if let Some(path) = state_path
-        && let Ok(text) = fs::read_to_string(path)
-        && let Ok(snap) = serde_json::from_str::<LedgerSnapshot>(&text)
-    {
-        // If `usage.jsonl` grew after `usage-state.json` was written (e.g. burst coalescing
-        // interrupted by SIGKILL, or atomic temp-file replacement failed in a read-only dir),
-        // or if an older state file lacks `by_client`/`by_model` dimensions, replay `usage.jsonl`.
-        if let Some(jsonl) = jsonl_path
-            && let (Ok(state_meta), Ok(jsonl_meta)) = (fs::metadata(path), fs::metadata(jsonl))
-        {
-            let bytes_behind = snap
-                .jsonl_bytes
-                .is_some_and(|recorded| jsonl_meta.len() != recorded);
-            let mtime_newer = state_meta
-                .modified()
-                .ok()
-                .zip(jsonl_meta.modified().ok())
-                .is_some_and(|(sm, jm)| jm > sm);
-            let missing_new_dims = snap.totals.requests > 0 && snap.by_client.is_empty();
-            if (bytes_behind || mtime_newer || missing_new_dims)
-                && let Some(replayed) = replay_jsonl(jsonl)
-                && replayed.totals.requests >= snap.totals.requests
-            {
-                return replayed;
+fn load_snapshot_with_health(
+    state_path: Option<&Path>,
+    jsonl_path: Option<&Path>,
+) -> (LedgerSnapshot, DiskReadHealth) {
+    let mut state_existed_but_invalid = false;
+    if let Some(path) = state_path {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                if let Ok(snap) = serde_json::from_str::<LedgerSnapshot>(&text) {
+                    // If `usage.jsonl` grew after `usage-state.json` was written (e.g. burst
+                    // coalescing interrupted by SIGKILL, or atomic temp-file replacement failed
+                    // in a read-only dir), or if an older state file lacks `by_client`/`by_model`
+                    // dimensions, replay `usage.jsonl`.
+                    if let Some(jsonl) = jsonl_path
+                        && let (Ok(state_meta), Ok(jsonl_meta)) =
+                            (fs::metadata(path), fs::metadata(jsonl))
+                    {
+                        let bytes_behind = snap
+                            .jsonl_bytes
+                            .is_some_and(|recorded| jsonl_meta.len() != recorded);
+                        let mtime_newer = state_meta
+                            .modified()
+                            .ok()
+                            .zip(jsonl_meta.modified().ok())
+                            .is_some_and(|(sm, jm)| jm > sm);
+                        let missing_new_dims =
+                            snap.totals.requests > 0 && snap.by_client.is_empty();
+                        if bytes_behind || mtime_newer || missing_new_dims {
+                            let (replayed, stats) = replay_jsonl_since_with_stats(jsonl, None);
+                            let health = DiskReadHealth::from_jsonl_stats(stats);
+                            if !stats.unreadable && replayed.totals.requests >= snap.totals.requests
+                            {
+                                return (replayed, health);
+                            }
+                            return (snap, health);
+                        }
+                    }
+                    return (snap, DiskReadHealth::Healthy);
+                }
+                state_existed_but_invalid = true;
             }
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                state_existed_but_invalid = true;
+            }
+            Err(_) => {}
         }
-        return snap;
     }
-    jsonl_path.and_then(replay_jsonl).unwrap_or_default()
+    if let Some(jsonl) = jsonl_path {
+        let (replayed, stats) = replay_jsonl_since_with_stats(jsonl, None);
+        let health = if !stats.exists && state_existed_but_invalid {
+            DiskReadHealth::Unreadable
+        } else {
+            DiskReadHealth::from_jsonl_stats(stats)
+        };
+        return (replayed, health);
+    }
+    let health = if state_existed_but_invalid {
+        DiskReadHealth::Unreadable
+    } else {
+        DiskReadHealth::Healthy
+    };
+    (LedgerSnapshot::default(), health)
+}
+
+fn load_snapshot(state_path: Option<&Path>, jsonl_path: Option<&Path>) -> LedgerSnapshot {
+    load_snapshot_with_health(state_path, jsonl_path).0
 }
 
 fn write_snapshot(path: &Path, snap: &LedgerSnapshot) -> io::Result<()> {
@@ -2888,8 +3019,12 @@ struct QuotaReport {
     state: Option<PathBuf>,
     ledger_sync: &'static str,
     lock_status: &'static str,
+    disk_read_status: &'static str,
+    disk_health: DiskReadHealth,
     disk_synced: bool,
     pending_events: usize,
+    corrupt_lines: usize,
+    in_memory_totals: Option<Value>,
 }
 
 fn collect_quota_report(
@@ -2911,7 +3046,16 @@ fn collect_quota_report(
     // Flush before taking usage.lock. A gateway's in-memory snapshot can omit
     // other writers, so use the shared disk prefix plus only uncommitted events.
     let mut attempts = 0;
-    let (live_status, snap, today_totals, window_events, dir_exists, lock_state, live_flush) = loop {
+    let (
+        live_status,
+        snap,
+        today_totals,
+        window_events,
+        dir_exists,
+        lock_state,
+        live_flush,
+        disk_health,
+    ) = loop {
         let (live_status, pending, live_flush) = probe_live_status();
         let dir_exists = dir.as_deref().is_some_and(Path::is_dir);
         let (lock_file, mut lock_state) = if let Some(d) = dir.as_deref().filter(|d| d.is_dir()) {
@@ -2954,13 +3098,17 @@ fn collect_quota_report(
             }
         }
         let window_events = load_window_events(jsonl.as_deref());
-        let mut snap = if let Some(since) = window.since_ms(now) {
-            jsonl
-                .as_deref()
-                .and_then(|j| replay_jsonl_since(j, Some(since)))
-                .unwrap_or_default()
+        let (mut snap, disk_health) = if !dir_exists {
+            (LedgerSnapshot::default(), DiskReadHealth::Healthy)
+        } else if let Some(since) = window.since_ms(now) {
+            if let Some(j) = jsonl.as_deref() {
+                let (s, stats) = replay_jsonl_since_with_stats(j, Some(since));
+                (s, DiskReadHealth::from_jsonl_stats(stats))
+            } else {
+                (LedgerSnapshot::default(), DiskReadHealth::Healthy)
+            }
         } else {
-            load_snapshot(state.as_deref(), jsonl.as_deref())
+            load_snapshot_with_health(state.as_deref(), jsonl.as_deref())
         };
         let mut today_totals = Bucket::default();
         let today_since = TimeWindow::Today.since_ms(now).unwrap_or_default();
@@ -2988,23 +3136,60 @@ fn collect_quota_report(
             dir_exists,
             lock_state,
             live_flush,
+            disk_health,
         );
     };
+    let in_memory_live = (!dir_exists)
+        .then(|| {
+            live_status.as_ref().filter(|s| {
+                s.get("usage_ledger").is_some_and(|ul| {
+                    ul.get("persistence_status").and_then(Value::as_str) == Some("in_memory")
+                        && ul.get("state_path").is_none_or(Value::is_null)
+                })
+            })
+        })
+        .flatten();
+    let in_memory_totals = in_memory_live.and_then(|s| {
+        s.pointer(&format!("/usage_windows/{}", window.as_str()))
+            .filter(|v| v.is_object())
+            .or_else(|| s.pointer("/usage_ledger/totals").filter(|v| v.is_object()))
+            .cloned()
+    });
     let lock_status = if dir_exists {
         lock_state.as_str()
     } else {
         "not_configured"
     };
-    let disk_synced = lock_state == LockState::Locked
+    let disk_read_status = if dir_exists {
+        disk_health.as_str()
+    } else {
+        "not_configured"
+    };
+    let corrupt_lines = disk_health.corrupt_lines();
+    let disk_synced = dir_exists
+        && lock_state == LockState::Locked
+        && disk_health == DiskReadHealth::Healthy
         && !live_flush.unpersisted
         && live_flush.pending_events == 0
         && live_flush.dropped_events == 0;
-    let ledger_sync = if live_flush.unpersisted
+    let ledger_sync = if !dir_exists {
+        if in_memory_live.is_some() {
+            "in_memory"
+        } else {
+            "not_configured"
+        }
+    } else if live_flush.unpersisted
         || live_flush.pending_events > 0
         || live_flush.dropped_events > 0
         || lock_state == LockState::Unsynchronized
+        || matches!(
+            disk_health,
+            DiskReadHealth::Unreadable | DiskReadHealth::Corrupt { .. }
+        )
     {
         "unsynchronized"
+    } else if matches!(disk_health, DiskReadHealth::PartialRecovery { .. }) {
+        "partial_recovery"
     } else if lock_state == LockState::ReadOnlyRecoverable {
         "readonly_unlocked"
     } else {
@@ -3134,8 +3319,12 @@ fn collect_quota_report(
         state,
         ledger_sync,
         lock_status,
+        disk_read_status,
+        disk_health,
         disk_synced,
         pending_events: live_flush.pending_events,
+        corrupt_lines,
+        in_memory_totals,
     })
 }
 
@@ -3183,7 +3372,7 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             .and_then(|s| s.get("current_provider"))
             .cloned()
             .unwrap_or(Value::Null);
-        let out = json!({
+        let mut out = json!({
             "window": report.window.as_str(),
             "current_provider": current_provider,
             "totals": bucket_with_cache_metrics(&report.snap.totals),
@@ -3208,9 +3397,17 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             "state_path": report.state.as_ref().map(|p| p.display().to_string()),
             "ledger_sync": report.ledger_sync,
             "lock_status": report.lock_status,
+            "disk_read_status": report.disk_read_status,
             "disk_synced": report.disk_synced,
             "pending_events": report.pending_events,
+            "corrupt_lines": report.corrupt_lines,
         });
+        if let Some(in_mem) = &report.in_memory_totals {
+            let in_mem_requests = in_mem.get("requests").and_then(Value::as_u64).unwrap_or(0);
+            out["in_memory_only"] = json!(true);
+            out["in_memory_requests"] = json!(in_mem_requests);
+            out["in_memory_totals"] = in_mem.clone();
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
@@ -3226,17 +3423,62 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
     let snap = &report.snap;
     let tty = io::stdout().is_terminal();
 
-    if report.ledger_sync == "unsynchronized" {
-        println!(
-            "! Usage ledger is unsynchronized (lock_status={}, pending_events={}, disk_synced=false).",
-            report.lock_status, report.pending_events
-        );
-        println!();
-    } else if report.ledger_sync == "readonly_unlocked" {
-        println!(
-            "! Usage ledger opened read-only without lock (lock_status=readonly_recoverable, disk_synced=false)."
-        );
-        println!();
+    match report.disk_health {
+        DiskReadHealth::Unreadable => {
+            println!(
+                "! Usage ledger log is unreadable (ledger_sync={}, disk_read_status=unreadable, disk_synced=false); counts below may be incomplete.",
+                report.ledger_sync
+            );
+            println!();
+        }
+        DiskReadHealth::Corrupt { corrupt_lines } => {
+            println!(
+                "! Usage ledger log is corrupt ({corrupt_lines} invalid line(s), 0 readable; ledger_sync={}, disk_synced=false).",
+                report.ledger_sync
+            );
+            println!();
+        }
+        DiskReadHealth::PartialRecovery {
+            valid_lines,
+            corrupt_lines,
+        } => {
+            println!(
+                "! Usage ledger partially recovered ({valid_lines} readable, {corrupt_lines} corrupt line(s) skipped; ledger_sync={}, disk_synced=false).",
+                report.ledger_sync
+            );
+            println!();
+        }
+        DiskReadHealth::Healthy => {
+            if report.ledger_sync == "in_memory" {
+                let in_mem_req = report
+                    .in_memory_totals
+                    .as_ref()
+                    .and_then(|v| v.get("requests"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                println!(
+                    "! Usage ledger is running in-memory only (disk_synced=false; live in-memory requests: {in_mem_req}, disk requests: {}).",
+                    snap.totals.requests
+                );
+                println!();
+            } else if report.ledger_sync == "not_configured" {
+                println!(
+                    "! Usage ledger directory is not configured on disk (lock_status=not_configured, disk_synced=false)."
+                );
+                println!();
+            } else if report.ledger_sync == "unsynchronized" {
+                println!(
+                    "! Usage ledger is unsynchronized (lock_status={}, pending_events={}, disk_synced=false).",
+                    report.lock_status, report.pending_events
+                );
+                println!();
+            } else if report.ledger_sync == "readonly_unlocked" {
+                println!(
+                    "! Usage ledger opened read-only without lock (lock_status=readonly_recoverable, disk_synced=false)."
+                );
+                println!();
+            }
+        }
     }
 
     if !report.alerts.is_empty() {
