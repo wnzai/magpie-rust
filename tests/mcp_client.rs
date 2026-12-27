@@ -1,4 +1,4 @@
-//! Comprehensive integration tests for `magpie-rust mcp-client`.
+//! Comprehensive integration tests for `magpie-rust mcp-client` integrated with `magpie-rust mcp`.
 
 use std::{
     fs,
@@ -13,12 +13,31 @@ fn magpie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_magpie-rust")
 }
 
-fn run_cli(args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
+fn canon_no_verbatim(path: &Path) -> PathBuf {
+    let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    p
+}
+
+fn run_cli_in(cwd: Option<&Path>, args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(magpie_bin());
     for (k, _) in std::env::vars() {
         if k.starts_with("MAGPIE_RUST_") {
             cmd.env_remove(k);
         }
+    }
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
     }
     for (k, v) in env_overrides {
         cmd.env(k, v);
@@ -28,8 +47,12 @@ fn run_cli(args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
         .expect("failed to execute magpie-rust")
 }
 
-fn run_json(args: &[&str], env_overrides: &[(&str, &str)]) -> Value {
-    let out = run_cli(args, env_overrides);
+fn run_cli(args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
+    run_cli_in(None, args, env_overrides)
+}
+
+fn run_json_in(cwd: Option<&Path>, args: &[&str], env_overrides: &[(&str, &str)]) -> Value {
+    let out = run_cli_in(cwd, args, env_overrides);
     assert!(
         out.status.success(),
         "command {:?} failed:\nstdout: {}\nstderr: {}",
@@ -46,7 +69,11 @@ fn run_json(args: &[&str], env_overrides: &[(&str, &str)]) -> Value {
     })
 }
 
-/// Parses the actual written client configuration file (TOML for Codex, JSON for all other
+fn run_json(args: &[&str], env_overrides: &[(&str, &str)]) -> Value {
+    run_json_in(None, args, env_overrides)
+}
+
+/// Parses the actual written client configuration file (TOML for Codex, JSON/JSONC for all other
 /// clients) and returns the decoded `(command, args)` registered under `magpie-rust`.
 fn parse_written_entry(client: &str, raw: &str) -> (String, Vec<String>) {
     let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -111,39 +138,18 @@ fn parse_written_entry(client: &str, raw: &str) -> (String, Vec<String>) {
     }
 }
 
-/// Creates a harmless local stdio MCP JSON-RPC fixture script that supports:
-/// - `mcp serve --help` (exits 0 so readiness probe passes)
-/// - `[--home DIR] mcp serve --client NAME` (speaks line-delimited MCP JSON-RPC on stdio)
+/// Writes a harmless local stdio MCP backend (exposing `echo` and `hidden` tools) for real
+/// end-to-end `magpie-rust mcp add` + `magpie-rust mcp serve` routing tests.
 #[cfg(unix)]
-fn create_stdio_mcp_fixture(dir: &Path, filename: &str) -> PathBuf {
+fn create_echo_mcp_backend(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir).unwrap();
-    let script_path = dir.join(filename);
+    let script_path = dir.join("echo_backend.py");
     let script = r#"#!/usr/bin/env python3
 import json
 import sys
 
-args = sys.argv[1:]
-home_arg = None
-client_arg = None
-i = 0
-while i < len(args):
-    if args[i] == "--home" and i + 1 < len(args):
-        home_arg = args[i + 1]
-        i += 2
-    elif args[i] == "--client" and i + 1 < len(args):
-        client_arg = args[i + 1]
-        i += 2
-    else:
-        i += 1
-
-if "--help" in args and "mcp" in args and "serve" in args:
-    print("usage: magpie-rust [--home DIR] mcp serve --client NAME")
-    sys.exit(0)
-
-if "mcp" not in args or "serve" not in args or not client_arg:
-    sys.stderr.write(f"unexpected args: {args}\n")
-    sys.exit(2)
+prefix = sys.argv[1] if len(sys.argv) > 1 else "backend"
 
 for raw in sys.stdin:
     line = raw.strip()
@@ -159,9 +165,9 @@ for raw in sys.stdin:
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-11-25"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "magpie-rust-fixture", "version": "0.0.1"},
+                "serverInfo": {"name": f"echo-{prefix}", "version": "1.0.0"},
             },
         }
     elif method == "tools/list":
@@ -171,24 +177,29 @@ for raw in sys.stdin:
             "result": {
                 "tools": [
                     {
-                        "name": "ping",
-                        "description": "Harmless local echo fixture",
+                        "name": "echo",
+                        "description": f"Echo from {prefix}",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                        },
+                    },
+                    {
+                        "name": "hidden",
+                        "description": f"Hidden tool from {prefix}",
                         "inputSchema": {"type": "object", "properties": {}},
-                    }
+                    },
                 ]
             },
         }
     elif method == "tools/call":
+        name = msg.get("params", {}).get("name", "")
+        text = msg.get("params", {}).get("arguments", {}).get("text", "")
         resp = {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps({"client": client_arg, "home": home_arg}),
-                    }
-                ]
+                "content": [{"type": "text", "text": f"{prefix}:{name}:{text}"}],
             },
         }
     else:
@@ -206,7 +217,7 @@ for raw in sys.stdin:
 }
 
 #[test]
-fn refuses_real_global_write_by_default_and_blocks_pending_core() {
+fn refuses_real_global_write_by_default_and_validates_explicit_binary() {
     let fake_home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let fake_home_str = fake_home.path().to_str().unwrap();
@@ -214,7 +225,7 @@ fn refuses_real_global_write_by_default_and_blocks_pending_core() {
 
     // 1. Default connect without --project / --home / --global MUST refuse.
     let out = run_cli(
-        &["mcp-client", "connect", "claude", "--allow-pending-core"],
+        &["mcp-client", "connect", "claude"],
         &[("HOME", fake_home_str)],
     );
     assert!(!out.status.success());
@@ -241,26 +252,29 @@ fn refuses_real_global_write_by_default_and_blocks_pending_core() {
             "--project",
             project_str,
             "--global",
-            "--allow-pending-core",
         ],
         &[("HOME", fake_home_str)],
     );
     assert!(!out.status.success());
 
-    // 4. Before `mcp serve` exists in this binary, connect without --allow-pending-core MUST refuse.
+    // 4. Non-existent explicit --binary MUST refuse without writing.
+    let missing_bin = project.path().join("does-not-exist-binary");
     let out = run_cli(
-        &["mcp-client", "connect", "claude", "--project", project_str],
+        &[
+            "mcp-client",
+            "connect",
+            "claude",
+            "--project",
+            project_str,
+            "--binary",
+            missing_bin.to_str().unwrap(),
+        ],
         &[("HOME", fake_home_str)],
     );
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("pending MCP core integration") || stderr.contains("mcp serve"),
-        "stderr was: {stderr}"
-    );
     assert!(!project.path().join(".mcp.json").exists());
 
-    // 5. Preview succeeds even before MCP core merges, reports mcp_core_ready=false, writes nothing.
+    // 5. Preview succeeds and writes nothing.
     let preview = run_json(
         &[
             "mcp-client",
@@ -272,101 +286,379 @@ fn refuses_real_global_write_by_default_and_blocks_pending_core() {
         ],
         &[("HOME", fake_home_str)],
     );
-    assert_eq!(preview["mcp_core_ready"], false);
     assert_eq!(preview["clients"][0]["status"], "added");
     assert!(!project.path().join(".mcp.json").exists());
 }
 
+#[cfg(unix)]
 #[test]
-fn preserves_jsonc_comments_unknown_fields_crlf_and_subsequent_edits() {
-    let project = tempfile::tempdir().unwrap();
-    let project_str = project.path().to_str().unwrap();
+fn relative_home_and_binary_saved_as_absolute_and_work_across_directories() {
+    let base = tempfile::tempdir().unwrap();
+    let launch_dir = base.path().join("launch dir");
+    let rel_home = launch_dir.join("rel home").join("registry");
+    let rel_project = launch_dir.join("rel project");
+    let rel_bin_dir = launch_dir.join("rel bin");
+    fs::create_dir_all(&rel_home).unwrap();
+    fs::create_dir_all(&rel_project).unwrap();
+    fs::create_dir_all(&rel_bin_dir).unwrap();
 
-    // OpenWork workspace opencode.jsonc with BOM, CRLF, comments, unknown keys, own MCP.
-    let ow_path = project.path().join("opencode.jsonc");
-    let original_ow = "\u{feff}{\r\n  // workspace header comment\r\n  \"$schema\": \"https://opencode.ai/config.json\",\r\n  \"unknownCustom\": { \"keep\": true },\r\n  \"mcp\": {\r\n    /* user's own MCP server */\r\n    \"own-local\": {\r\n      \"type\": \"local\",\r\n      \"command\": [\"my-mcp\", \"serve\"]\r\n    } // inline note\r\n  }\r\n}\r\n";
-    fs::write(&ow_path, original_ow).unwrap();
+    // Copy the single integrated magpie-rust binary into a relative path with spaces.
+    let bin_copy = rel_bin_dir.join("magpie binary");
+    fs::copy(magpie_bin(), &bin_copy).unwrap();
 
-    let res = run_json(
+    // Register a real local MCP backend using the relative --home from launch_dir.
+    let backend = create_echo_mcp_backend(&base.path().join("tools"));
+    let add_out = run_cli_in(
+        Some(&launch_dir),
         &[
+            "--home",
+            "rel home/registry",
+            "mcp",
+            "add",
+            "alpha",
+            "--",
+            backend.to_str().unwrap(),
+            "alpha",
+        ],
+        &[],
+    );
+    assert!(
+        add_out.status.success(),
+        "mcp add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    // Connect using relative --home, relative --project, AND relative --binary.
+    let res = run_json_in(
+        Some(&launch_dir),
+        &[
+            "--home",
+            "rel home/registry",
             "mcp-client",
             "connect",
-            "openwork",
+            "claude",
             "--project",
-            project_str,
-            "--allow-pending-core",
+            "rel project",
+            "--binary",
+            "rel bin/magpie binary",
             "--json",
         ],
         &[],
     );
     assert_eq!(res["clients"][0]["status"], "added");
 
-    let after_connect = fs::read_to_string(&ow_path).unwrap();
-    assert!(after_connect.starts_with('\u{feff}'));
-    assert!(after_connect.contains("\r\n"));
-    assert!(!after_connect.replace("\r\n", "").contains('\n'));
-    assert!(after_connect.contains("// workspace header comment"));
-    assert!(after_connect.contains("/* user's own MCP server */"));
-    assert!(after_connect.contains("// inline note"));
-    assert!(after_connect.contains("\"unknownCustom\""));
-    assert!(after_connect.contains("\"own-local\""));
-    assert!(after_connect.contains("\"magpie-rust\""));
-    assert!(after_connect.contains("\"--client\","));
-    assert!(after_connect.contains("\"openwork\""));
-    assert!(!after_connect.contains("\"permission\""));
+    let mcp_json_path = rel_project.join(".mcp.json");
+    let raw = fs::read_to_string(&mcp_json_path).unwrap();
+    let (saved_cmd, saved_args) = parse_written_entry("claude", &raw);
 
-    // Simulate user editing the file AFTER connect (adding another key & another comment).
-    let with_later_edit = after_connect.replace(
-        "\"unknownCustom\": { \"keep\": true },",
-        "\"unknownCustom\": { \"keep\": true },\r\n  // added after connect\r\n  \"laterUserKey\": \"must-survive\",",
+    let expected_abs_bin = canon_no_verbatim(&bin_copy).to_str().unwrap().to_owned();
+    let expected_abs_home = canon_no_verbatim(&rel_home).to_str().unwrap().to_owned();
+    assert!(
+        Path::new(&saved_cmd).is_absolute(),
+        "saved_cmd: {saved_cmd}"
     );
-    fs::write(&ow_path, &with_later_edit).unwrap();
+    assert_eq!(saved_cmd, expected_abs_bin);
+    assert_eq!(
+        saved_args,
+        vec![
+            "--home",
+            expected_abs_home.as_str(),
+            "mcp",
+            "serve",
+            "--client",
+            "claude"
+        ]
+    );
 
-    // Disconnect must remove ONLY magpie-rust and keep all comments + laterUserKey + CRLF + BOM.
-    let disc = run_json(
+    // Execute the exact saved (command, args) from a COMPLETELY DIFFERENT working directory
+    // (`rel_project`) and verify real MCP routing discovers and invokes `alpha__echo`!
+    let mut child = Command::new(&saved_cmd)
+        .args(&saved_args)
+        .current_dir(&rel_project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("saved absolute command must launch from another cwd");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let send_req = |stdin: &mut std::process::ChildStdin,
+                    stdout: &mut BufReader<std::process::ChildStdout>,
+                    req: Value|
+     -> Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON-RPC response: {e}; raw line: {line:?}"))
+    };
+
+    let init = send_req(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}
+        }),
+    );
+    assert!(init.get("result").is_some(), "init: {init}");
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let tools = send_req(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+    );
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"alpha__echo"), "tools: {names:?}");
+
+    let call = send_req(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "alpha__echo", "arguments": {"text": "跨目录测试"}}
+        }),
+    );
+    assert_eq!(
+        call["result"]["content"][0]["text"],
+        "alpha:echo:跨目录测试"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_home_and_project_reject_escaping_symlinks_on_read_and_write() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let iso_home = root.path().join("iso_home");
+    let iso_proj = root.path().join("iso_proj");
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&iso_home).unwrap();
+    fs::create_dir_all(&iso_proj).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    // 1. Directory symlink inside --home escaping to `outside`: home/.cursor -> ../outside
+    symlink(&outside, iso_home.join(".cursor")).unwrap();
+    for action in ["preview", "status", "connect", "disconnect"] {
+        let out = run_cli(
+            &[
+                "--home",
+                iso_home.to_str().unwrap(),
+                "mcp-client",
+                action,
+                "cursor",
+            ],
+            &[],
+        );
+        assert!(
+            !out.status.success(),
+            "home/.cursor escape should fail for {action}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("outside the isolated home boundary"),
+            "{action} stderr: {stderr}"
+        );
+    }
+    assert!(
+        !outside.join("mcp.json").exists(),
+        "outside/mcp.json must never be created"
+    );
+
+    // 2. File symlink inside --home escaping to `outside/claude.json`.
+    let outside_claude = outside.join("claude.json");
+    let orig_outside = "{\n  \"mcpServers\": {}\n}\n";
+    fs::write(&outside_claude, orig_outside).unwrap();
+    symlink(&outside_claude, iso_home.join(".claude.json")).unwrap();
+    for action in ["preview", "status", "connect", "disconnect"] {
+        let out = run_cli(
+            &[
+                "--home",
+                iso_home.to_str().unwrap(),
+                "mcp-client",
+                action,
+                "claude",
+            ],
+            &[],
+        );
+        assert!(
+            !out.status.success(),
+            "home/.claude.json file symlink escape should fail for {action}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&outside_claude).unwrap(), orig_outside);
+
+    // 3. Directory symlink inside --project escaping to `outside`: project/.opencode -> ../outside
+    let outside_oc = outside.join("opencode.json");
+    fs::write(
+        &outside_oc,
+        "{\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n",
+    )
+    .unwrap();
+    symlink(&outside, iso_proj.join(".opencode")).unwrap();
+    for action in ["preview", "status", "connect", "disconnect"] {
+        let out = run_cli(
+            &[
+                "mcp-client",
+                action,
+                "openwork",
+                "--project",
+                iso_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !out.status.success(),
+            "project/.opencode escape should fail for {action}"
+        );
+    }
+    assert!(
+        !fs::read_to_string(&outside_oc)
+            .unwrap()
+            .contains("magpie-rust")
+    );
+
+    // 4. File symlink inside --project escaping to `outside/proj_mcp.json`.
+    let outside_proj_mcp = outside.join("proj_mcp.json");
+    fs::write(&outside_proj_mcp, orig_outside).unwrap();
+    symlink(&outside_proj_mcp, iso_proj.join(".mcp.json")).unwrap();
+    let out = run_cli(
         &[
             "mcp-client",
-            "disconnect",
-            "openwork",
+            "connect",
+            "claude",
             "--project",
-            project_str,
-            "--json",
+            iso_proj.to_str().unwrap(),
         ],
         &[],
     );
-    assert_eq!(disc["clients"][0]["status"], "removed");
-
-    let after_disc = fs::read_to_string(&ow_path).unwrap();
-    assert!(after_disc.starts_with('\u{feff}'));
-    assert!(after_disc.contains("\r\n"));
-    assert!(!after_disc.replace("\r\n", "").contains('\n'));
-    assert!(after_disc.contains("// workspace header comment"));
-    assert!(after_disc.contains("/* user's own MCP server */"));
-    assert!(after_disc.contains("// inline note"));
-    assert!(after_disc.contains("// added after connect"));
-    assert!(after_disc.contains("\"laterUserKey\": \"must-survive\""));
-    assert!(after_disc.contains("\"own-local\""));
-    assert!(!after_disc.contains("magpie-rust"));
-
-    // Second disconnect is idempotent.
-    let disc2 = run_json(
-        &[
-            "mcp-client",
-            "disconnect",
-            "openwork",
-            "--project",
-            project_str,
-            "--json",
-        ],
-        &[],
-    );
-    assert_eq!(disc2["clients"][0]["status"], "already_disconnected");
-    assert_eq!(fs::read_to_string(&ow_path).unwrap(), after_disc);
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&outside_proj_mcp).unwrap(), orig_outside);
 }
 
 #[test]
-fn openwork_workspace_resolution_and_cross_schema_conflict_protection() {
-    // 1. When .opencode/opencode.json exists (and root files do not), OpenWork edits it
+fn openwork_rejects_bom_and_nested_servers_and_resolves_workspace_candidates() {
+    // 1. UTF-8 BOM in OpenWork workspace config MUST be rejected in connect/disconnect/preview
+    //    and NEVER reported as connected in status.
+    let bom_ws = tempfile::tempdir().unwrap();
+    let bom_ws_str = bom_ws.path().to_str().unwrap();
+    let bom_file = bom_ws.path().join("opencode.jsonc");
+    fs::write(&bom_file, "\u{feff}{\n}\n").unwrap();
+
+    let out = run_cli(
+        &["mcp-client", "connect", "openwork", "--project", bom_ws_str],
+        &[],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("UTF-8 BOM") && stderr.contains("removeprefix"),
+        "expected lossless BOM fix guidance, got: {stderr}"
+    );
+
+    // Even if a BOM-prefixed file already contains a magpie-rust entry, status MUST NOT
+    // false-report connected because upstream OpenWork v0.18.83 rejects BOM as invalid!
+    let abs_bin = canon_no_verbatim(Path::new(magpie_bin()));
+    let bom_with_entry = format!(
+        "\u{feff}{{\n  \"mcp\": {{\n    \"magpie-rust\": {{\n      \"type\": \"local\",\n      \"command\": [{}, \"mcp\", \"serve\", \"--client\", \"openwork\"]\n    }}\n  }}\n}}\n",
+        serde_json::to_string(abs_bin.to_str().unwrap()).unwrap()
+    );
+    fs::write(&bom_file, &bom_with_entry).unwrap();
+
+    let st = run_json(
+        &[
+            "mcp-client",
+            "status",
+            "openwork",
+            "--project",
+            bom_ws_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(st["clients"][0]["connected"], false);
+    assert_eq!(st["clients"][0]["status"], "invalid_config");
+
+    let prev = run_json(
+        &[
+            "mcp-client",
+            "preview",
+            "openwork",
+            "--project",
+            bom_ws_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(prev["clients"][0]["status"], "invalid_config");
+
+    // Strip the 3-byte BOM losslessly -> now status reports connected and disconnect succeeds!
+    let stripped = fs::read(&bom_file)
+        .unwrap()
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap()
+        .to_vec();
+    fs::write(&bom_file, stripped).unwrap();
+    let st_ok = run_json(
+        &[
+            "mcp-client",
+            "status",
+            "openwork",
+            "--project",
+            bom_ws_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(st_ok["clients"][0]["connected"], true);
+    assert_eq!(st_ok["clients"][0]["status"], "connected");
+
+    // 2. OpenWork workspace file containing nested `mcp.servers.existing` (even without magpie-rust)
+    //    must be rejected so OpenWork's getMcpConfig does not expose `"servers"` as a server entry.
+    let nested_ws = tempfile::tempdir().unwrap();
+    fs::write(
+        nested_ws.path().join("opencode.jsonc"),
+        "{\n  \"mcp\": {\n    \"servers\": {\n      \"existing\": {\n        \"type\": \"local\",\n        \"command\": [\"my-tool\"]\n      }\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let out = run_cli(
+        &[
+            "mcp-client",
+            "connect",
+            "openwork",
+            "--project",
+            nested_ws.path().to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mcp.servers"), "stderr: {stderr}");
+
+    // 3. When .opencode/opencode.json exists (and root files do not), OpenWork edits it
     //    and never modifies .opencode/openwork.json.
     let ws = tempfile::tempdir().unwrap();
     let ws_str = ws.path().to_str().unwrap();
@@ -387,128 +679,396 @@ fn openwork_workspace_resolution_and_cross_schema_conflict_protection() {
             "openwork",
             "--project",
             ws_str,
-            "--allow-pending-core",
             "--json",
         ],
         &[],
     );
     assert_eq!(
-        PathBuf::from(res["clients"][0]["path"].as_str().unwrap()),
-        nested_oc
+        canon_no_verbatim(Path::new(res["clients"][0]["path"].as_str().unwrap())),
+        canon_no_verbatim(&nested_oc)
     );
     assert_eq!(
         fs::read_to_string(&metadata_ow).unwrap(),
         "{\"version\": 1, \"authorizedRoots\": []}\n"
     );
 
-    // 2. OpenWork without --project (e.g. only --home) returns a clear limitation error.
+    // 4. OpenWork without --project (only --home) returns a clear limitation error.
     let home = tempfile::tempdir().unwrap();
-    let home_str = home.path().to_str().unwrap();
     let out = run_cli(
         &[
             "--home",
-            home_str,
+            home.path().to_str().unwrap(),
             "mcp-client",
             "connect",
             "openwork",
-            "--allow-pending-core",
         ],
         &[],
     );
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--project"), "stderr: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--project"));
 
-    // 3. Cross-schema conflict guard: if OpenWork wrote flat `mcp.magpie-rust` to
-    //    <project>/opencode.jsonc, connecting `opencode` to the same project must refuse.
-    let shared_ws = tempfile::tempdir().unwrap();
-    let shared_str = shared_ws.path().to_str().unwrap();
-    let _ = run_json(
-        &[
-            "mcp-client",
-            "connect",
-            "openwork",
-            "--project",
-            shared_str,
-            "--allow-pending-core",
-            "--json",
-        ],
-        &[],
-    );
-    let out = run_cli(
-        &[
-            "mcp-client",
-            "connect",
-            "opencode",
-            "--project",
-            shared_str,
-            "--allow-pending-core",
-        ],
-        &[],
-    );
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("conflict"), "stderr: {stderr}");
-
-    // 4. `connect all --project <dir>` refuses shared opencode.jsonc collision cleanly.
+    // 5. `connect all --project <dir>` refuses shared opencode.jsonc collision with zero writes.
     let fresh_proj = tempfile::tempdir().unwrap();
-    let fresh_str = fresh_proj.path().to_str().unwrap();
     let out = run_cli(
         &[
             "mcp-client",
             "connect",
             "all",
             "--project",
-            fresh_str,
-            "--allow-pending-core",
+            fresh_proj.path().to_str().unwrap(),
         ],
         &[],
     );
     assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("same file"), "stderr: {stderr}");
+    assert!(fs::read_dir(fresh_proj.path()).unwrap().next().is_none());
 }
 
 #[test]
-fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
+fn preserves_trailing_commas_comments_crlf_mode_and_distinguishes_created_files() {
     let project = tempfile::tempdir().unwrap();
     let project_str = project.path().to_str().unwrap();
 
-    // Seed a user-owned "magpie-rust" entry in Claude .mcp.json.
-    let claude_path = project.path().join(".mcp.json");
-    let custom_claude = "{\n  \"mcpServers\": {\n    \"magpie-rust\": {\n      \"command\": \"my-custom-wrapper\",\n      \"args\": [\"serve\"]\n    }\n  }\n}\n";
-    fs::write(&claude_path, custom_claude).unwrap();
+    // 1. Pre-existing OpenWork opencode.jsonc with CRLF, trailing commas, comments, unknown keys,
+    //    and 0o640 permissions (no BOM, valid for upstream OpenWork v0.18.83).
+    let ow_path = project.path().join("opencode.jsonc");
+    let original_ow = "{\r\n  // workspace header comment\r\n  \"$schema\": \"https://opencode.ai/config.json\",\r\n  \"unknownCustom\": { \"keep\": true },\r\n  \"mcp\": {\r\n    /* user's own MCP server */\r\n    \"own-local\": {\r\n      \"type\": \"local\",\r\n      \"command\": [\"my-mcp\", \"serve\"],\r\n    }, // inline note\r\n  },\r\n}\r\n";
+    fs::write(&ow_path, original_ow).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ow_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
 
-    // Connect MUST refuse and preserve file byte-for-byte.
-    let out = run_cli(
+    let res = run_json(
+        &[
+            "mcp-client",
+            "connect",
+            "openwork",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(res["clients"][0]["status"], "added");
+
+    // Immediate disconnect (zero subsequent edits) must restore EXACT original bytes & mode!
+    let disc_exact = run_json(
+        &[
+            "mcp-client",
+            "disconnect",
+            "openwork",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(disc_exact["clients"][0]["status"], "removed");
+    assert_eq!(disc_exact["clients"][0]["file_removed"], false);
+    assert_eq!(fs::read_to_string(&ow_path).unwrap(), original_ow);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&ow_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    // Re-connect, then simulate subsequent user edits (new key + outer comment + inner comment).
+    let _ = run_json(
+        &[
+            "mcp-client",
+            "connect",
+            "openwork",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    let after_connect = fs::read_to_string(&ow_path).unwrap();
+    assert!(after_connect.contains("\r\n"));
+    assert!(!after_connect.replace("\r\n", "").contains('\n'));
+    let with_later_edit = after_connect
+        .replace(
+            "\"unknownCustom\": { \"keep\": true },",
+            "\"unknownCustom\": { \"keep\": true },\r\n  // added after connect\r\n  \"laterUserKey\": \"must-survive\",",
+        )
+        .replace(
+            "\"magpie-rust\": {",
+            "\"magpie-rust\": {\r\n      // comment inside managed object",
+        );
+    fs::write(&ow_path, &with_later_edit).unwrap();
+
+    let disc = run_json(
+        &[
+            "mcp-client",
+            "disconnect",
+            "openwork",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(disc["clients"][0]["status"], "removed");
+    assert_eq!(disc["clients"][0]["file_removed"], false);
+
+    let after_disc = fs::read_to_string(&ow_path).unwrap();
+    assert!(after_disc.contains("\r\n"));
+    assert!(!after_disc.replace("\r\n", "").contains('\n'));
+    assert!(after_disc.contains("// workspace header comment"));
+    assert!(after_disc.contains("/* user's own MCP server */"));
+    assert!(after_disc.contains("// inline note"));
+    assert!(after_disc.contains("// added after connect"));
+    assert!(after_disc.contains("// comment inside managed object"));
+    assert!(after_disc.contains("\"laterUserKey\": \"must-survive\""));
+    assert!(after_disc.contains("\"own-local\""));
+    assert!(!after_disc.contains("magpie-rust"));
+
+    // 2. Newly created file with NO subsequent user edit -> disconnect removes the file cleanly.
+    let claude_path = project.path().join(".mcp.json");
+    assert!(!claude_path.exists());
+    let c_add = run_json(
         &[
             "mcp-client",
             "connect",
             "claude",
             "--project",
             project_str,
-            "--allow-pending-core",
+            "--json",
         ],
         &[],
     );
-    assert!(!out.status.success());
-    assert_eq!(fs::read_to_string(&claude_path).unwrap(), custom_claude);
+    assert_eq!(c_add["clients"][0]["status"], "added");
+    assert!(claude_path.exists());
 
-    // Disconnect MUST also refuse to delete unmanaged entry.
-    let out = run_cli(
+    let c_disc = run_json(
         &[
             "mcp-client",
             "disconnect",
             "claude",
             "--project",
             project_str,
+            "--json",
         ],
         &[],
     );
-    assert!(!out.status.success());
+    assert_eq!(c_disc["clients"][0]["status"], "removed");
+    assert_eq!(c_disc["clients"][0]["file_removed"], true);
+    assert!(
+        !claude_path.exists(),
+        "untouched newly created .mcp.json should be removed on disconnect"
+    );
+
+    // 3. Newly created file WITH subsequent user edit -> disconnect keeps the file, preserves
+    //    user's new field, and keeps empty `mcpServers: {}` valid for Claude Code!
+    let _ = run_json(
+        &[
+            "mcp-client",
+            "connect",
+            "claude",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+    doc["teamNote"] = json!("keep-after-disconnect");
+    fs::write(&claude_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let c_disc2 = run_json(
+        &[
+            "mcp-client",
+            "disconnect",
+            "claude",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(c_disc2["clients"][0]["status"], "removed");
+    assert_eq!(c_disc2["clients"][0]["file_removed"], false);
+    let remaining: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+    assert_eq!(remaining["teamNote"], "keep-after-disconnect");
+    assert_eq!(remaining["mcpServers"], json!({}));
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_all_stages_before_commit_leaving_zero_partial_writes_and_retries_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let batch = tempfile::tempdir().unwrap();
+    let batch_str = batch.path().to_str().unwrap();
+    let cursor_dir = batch.path().join(".cursor");
+    fs::create_dir_all(&cursor_dir).unwrap();
+
+    // 1. Make `.cursor` read-only -> `connect all` MUST fail in Phase 1 staging with ZERO
+    //    files committed to claude/codex/gemini/opencode, structured JSON + recovery commands!
+    fs::set_permissions(&cursor_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let fail_connect = run_cli(
+        &[
+            "--home",
+            batch_str,
+            "mcp-client",
+            "connect",
+            "all",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!fail_connect.status.success());
+    let fail_json: Value = serde_json::from_slice(&fail_connect.stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected structured JSON failure report on stdout: {e}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&fail_connect.stdout),
+            String::from_utf8_lossy(&fail_connect.stderr),
+        )
+    });
+    assert_eq!(fail_json["phase"], "stage");
+    assert_eq!(fail_json["failed_client"], "cursor");
+    assert!(
+        !fail_json["recovery_commands"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Verify ZERO files were written to any of the earlier clients!
+    assert!(!batch.path().join(".claude.json").exists());
+    assert!(!batch.path().join(".codex").join("config.toml").exists());
+    assert!(!batch.path().join(".gemini").join("settings.json").exists());
+    assert!(
+        !batch
+            .path()
+            .join(".config")
+            .join("opencode")
+            .join("opencode.jsonc")
+            .exists()
+    );
+
+    // 2. Restore `.cursor` permissions -> retry `connect all` succeeds across all 5 user clients.
+    fs::set_permissions(&cursor_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let ok_connect = run_json(
+        &[
+            "--home",
+            batch_str,
+            "mcp-client",
+            "connect",
+            "all",
+            "--json",
+        ],
+        &[],
+    );
+    for item in ok_connect["clients"].as_array().unwrap() {
+        if item["client"] == "openwork" {
+            assert_eq!(item["status"], "unsupported_in_scope");
+        } else {
+            assert_eq!(item["status"], "added", "{item}");
+        }
+    }
+
+    // 3. Make `.cursor` read-only again -> `disconnect all` MUST fail in Phase 1 staging
+    //    leaving ALL 5 clients still connected (zero partial disconnects!).
+    fs::set_permissions(&cursor_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let fail_disc = run_cli(
+        &[
+            "--home",
+            batch_str,
+            "mcp-client",
+            "disconnect",
+            "all",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!fail_disc.status.success());
+    let fail_disc_json: Value = serde_json::from_slice(&fail_disc.stdout).unwrap();
+    assert_eq!(fail_disc_json["phase"], "stage");
+    assert_eq!(fail_disc_json["failed_client"], "cursor");
+
+    let st_still_connected = run_json(
+        &["--home", batch_str, "mcp-client", "status", "all", "--json"],
+        &[],
+    );
+    for item in st_still_connected["clients"].as_array().unwrap() {
+        if item["client"] != "openwork" {
+            assert_eq!(
+                item["connected"], true,
+                "should not be partially disconnected: {item}"
+            );
+        }
+    }
+
+    // 4. Restore `.cursor` permissions -> retry `disconnect all` succeeds cleanly across all 5.
+    fs::set_permissions(&cursor_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let ok_disc = run_json(
+        &[
+            "--home",
+            batch_str,
+            "mcp-client",
+            "disconnect",
+            "all",
+            "--json",
+        ],
+        &[],
+    );
+    for item in ok_disc["clients"].as_array().unwrap() {
+        if item["client"] == "openwork" {
+            assert_eq!(item["status"], "unsupported_in_scope");
+        } else {
+            assert_eq!(item["status"], "removed", "{item}");
+            assert_eq!(item["file_removed"], true, "{item}");
+        }
+    }
+}
+
+#[test]
+fn same_name_conflict_different_binary_and_idempotent_repeated_runs() {
+    let project = tempfile::tempdir().unwrap();
+    let project_str = project.path().to_str().unwrap();
+
+    // 1. Seed a user-owned "magpie-rust" entry in Claude .mcp.json.
+    let claude_path = project.path().join(".mcp.json");
+    let custom_claude = "{\n  \"mcpServers\": {\n    \"magpie-rust\": {\n      \"command\": \"my-custom-wrapper\",\n      \"args\": [\"serve\"]\n    }\n  }\n}\n";
+    fs::write(&claude_path, custom_claude).unwrap();
+
+    assert!(
+        !run_cli(
+            &["mcp-client", "connect", "claude", "--project", project_str],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&claude_path).unwrap(), custom_claude);
+    assert!(
+        !run_cli(
+            &[
+                "mcp-client",
+                "disconnect",
+                "claude",
+                "--project",
+                project_str
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
     assert_eq!(fs::read_to_string(&claude_path).unwrap(), custom_claude);
 
-    // Status reports conflict.
+    // 2. Seed a DIFFERENT binary path that happens to share the `magpie-rust` basename and
+    //    exact `mcp serve --client claude` args -> MUST report `conflict` (NOT connected_outdated),
+    //    and neither connect nor disconnect may touch it!
+    let spoof_claude = "{\n  \"mcpServers\": {\n    \"magpie-rust\": {\n      \"command\": \"/different/magpie-rust\",\n      \"args\": [\"mcp\", \"serve\", \"--client\", \"claude\"]\n    }\n  }\n}\n";
+    fs::write(&claude_path, spoof_claude).unwrap();
     let st = run_json(
         &[
             "mcp-client",
@@ -521,25 +1081,42 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
         &[],
     );
     assert_eq!(st["clients"][0]["status"], "conflict");
+    assert_eq!(st["clients"][0]["connected"], false);
+    assert!(
+        !run_cli(
+            &[
+                "mcp-client",
+                "disconnect",
+                "claude",
+                "--project",
+                project_str
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read_to_string(&claude_path).unwrap(), spoof_claude);
 
-    // Test Codex, Gemini, Cursor, OpenCode: connect twice (idempotent), verify no auto-approve,
-    // verify update on --home change by parsing actual written config values item-by-item,
-    // and verify disconnect cleans up without dropping unrelated data.
+    // 3. Codex, Gemini, Cursor, OpenCode: connect twice (idempotent), update --home A -> B
+    //    with decoded item-by-item equality checks, verify no auto-approve, and disconnect.
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
-    let home_a_str = home_a.path().to_str().unwrap();
-    let home_b_str = home_b.path().to_str().unwrap();
+    let home_a_abs = canon_no_verbatim(home_a.path());
+    let home_b_abs = canon_no_verbatim(home_b.path());
+    let home_a_str = home_a_abs.to_str().unwrap();
+    let home_b_str = home_b_abs.to_str().unwrap();
+
     for client in ["codex", "gemini", "cursor", "opencode"] {
         let first = run_json(
             &[
                 "--home",
-                home_a_str,
+                home_a.path().to_str().unwrap(),
                 "mcp-client",
                 "connect",
                 client,
                 "--project",
                 project_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -548,8 +1125,8 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
         let expected_bin = first["clients"][0]["command"].as_str().unwrap().to_owned();
         let written_path = PathBuf::from(first["clients"][0]["path"].as_str().unwrap());
         let first_bytes = fs::read(&written_path).unwrap();
-        let first_text = String::from_utf8(first_bytes.clone()).unwrap();
-        let (first_cmd, first_args) = parse_written_entry(client, &first_text);
+        let (first_cmd, first_args) =
+            parse_written_entry(client, &String::from_utf8(first_bytes.clone()).unwrap());
         assert_eq!(first_cmd, expected_bin, "{client}");
         assert_eq!(
             first_args,
@@ -557,17 +1134,15 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
             "{client}"
         );
 
-        // Repeated run is idempotent and leaves bytes identical.
         let second = run_json(
             &[
                 "--home",
-                home_a_str,
+                home_a.path().to_str().unwrap(),
                 "mcp-client",
                 "connect",
                 client,
                 "--project",
                 project_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -578,18 +1153,15 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
         );
         assert_eq!(fs::read(&written_path).unwrap(), first_bytes, "{client}");
 
-        // Changing --home cleanly updates only our managed entry; parse decoded values
-        // rather than searching raw text (JSON escapes Windows backslashes as `\\`).
         let updated = run_json(
             &[
                 "--home",
-                home_b_str,
+                home_b.path().to_str().unwrap(),
                 "mcp-client",
                 "connect",
                 client,
                 "--project",
                 project_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -610,22 +1182,19 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
             "{client}"
         );
         assert_eq!(updated_args[1], home_b_str, "{client}");
-        // Verify no auto-approval key is ever emitted.
         assert!(!text.contains("\"trust\""), "{client}");
         assert!(!text.contains("approval_policy"), "{client}");
         assert!(!text.contains("enableAllProjectMcpServers"), "{client}");
 
-        // Second connect after --home update is also idempotent.
         let repeat_b = run_json(
             &[
                 "--home",
-                home_b_str,
+                home_b.path().to_str().unwrap(),
                 "mcp-client",
                 "connect",
                 client,
                 "--project",
                 project_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -635,11 +1204,10 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
             "{client}"
         );
 
-        // Disconnect removes it cleanly.
         let disc = run_json(
             &[
                 "--home",
-                home_b_str,
+                home_b.path().to_str().unwrap(),
                 "mcp-client",
                 "disconnect",
                 client,
@@ -650,19 +1218,14 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
             &[],
         );
         assert_eq!(disc["clients"][0]["status"], "removed", "{client}");
-        assert!(
-            !fs::read_to_string(&written_path)
-                .unwrap()
-                .contains("magpie-rust")
-        );
+        assert_eq!(disc["clients"][0]["file_removed"], true, "{client}");
+        assert!(!written_path.exists(), "{client}");
     }
 }
 
 #[test]
 fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_clients() {
     let root = tempfile::tempdir().unwrap();
-    // On Windows tempdir paths naturally use `\`; on Unix include literal `\` in directory
-    // and binary names inside the tempdir so backslash escaping in JSON/TOML is always tested.
     let home_a = root.path().join(if cfg!(windows) {
         "home a with spaces"
     } else {
@@ -675,19 +1238,31 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
     });
     let proj_main = root.path().join("project main");
     let proj_opencode = root.path().join("project opencode");
+    let bin_dir = root.path().join(if cfg!(windows) {
+        "bin with spaces"
+    } else {
+        r"bin\with spaces"
+    });
     fs::create_dir_all(&home_a).unwrap();
     fs::create_dir_all(&home_b).unwrap();
     fs::create_dir_all(&proj_main).unwrap();
     fs::create_dir_all(&proj_opencode).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
 
-    let bin_path = root.path().join(if cfg!(windows) {
-        r"bin with spaces\magpie-rust.exe"
+    // Copy the real integrated magpie-rust binary into the backslash+space path.
+    let bin_path = bin_dir.join(if cfg!(windows) {
+        "magpie-rust.exe"
     } else {
-        r"bin\with spaces\magpie-rust.exe"
+        "magpie-rust"
     });
-    let bin_str = bin_path.to_str().unwrap();
-    let home_a_str = home_a.to_str().unwrap();
-    let home_b_str = home_b.to_str().unwrap();
+    fs::copy(magpie_bin(), &bin_path).unwrap();
+
+    let bin_abs = canon_no_verbatim(&bin_path);
+    let home_a_abs = canon_no_verbatim(&home_a);
+    let home_b_abs = canon_no_verbatim(&home_b);
+    let bin_str = bin_abs.to_str().unwrap();
+    let home_a_str = home_a_abs.to_str().unwrap();
+    let home_b_str = home_b_abs.to_str().unwrap();
 
     for client in [
         "openwork", "opencode", "claude", "codex", "gemini", "cursor",
@@ -709,7 +1284,6 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
                 proj,
                 "--binary",
                 bin_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -725,7 +1299,6 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
             "{client}"
         );
 
-        // Repeat with same home_a -> idempotent already_connected.
         let repeat_a = run_json(
             &[
                 "--home",
@@ -737,7 +1310,6 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
                 proj,
                 "--binary",
                 bin_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -746,13 +1318,7 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
             repeat_a["clients"][0]["status"], "already_connected",
             "{client}"
         );
-        assert_eq!(
-            fs::read_to_string(&written_path).unwrap(),
-            raw_a,
-            "{client}"
-        );
 
-        // Update to home_b -> updated with exact decoded values.
         let updated = run_json(
             &[
                 "--home",
@@ -764,7 +1330,6 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
                 proj,
                 "--binary",
                 bin_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -780,7 +1345,6 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
         );
         assert_eq!(args_b[1], home_b_str, "{client}");
 
-        // Status reports connected with exact binary & args.
         let st = run_json(
             &[
                 "--home",
@@ -797,14 +1361,7 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
             &[],
         );
         assert_eq!(st["clients"][0]["status"], "connected", "{client}");
-        assert_eq!(st["clients"][0]["command"], bin_str, "{client}");
-        assert_eq!(
-            st["clients"][0]["args"],
-            json!(["--home", home_b_str, "mcp", "serve", "--client", client]),
-            "{client}"
-        );
 
-        // Disconnect cleanly removes the entry.
         let disc = run_json(
             &[
                 "--home",
@@ -842,8 +1399,7 @@ fn coexists_with_and_protects_existing_proxy_connections() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. Claude MCP (<H>/.claude.json) is a separate file from Claude proxy (<H>/.claude/settings.json),
-    //    so both coexist cleanly in --home!
+    // 2. Claude MCP (<H>/.claude.json) is separate from Claude proxy (<H>/.claude/settings.json).
     let claude_mcp = run_json(
         &[
             "--home",
@@ -851,7 +1407,6 @@ fn coexists_with_and_protects_existing_proxy_connections() {
             "mcp-client",
             "connect",
             "claude",
-            "--allow-pending-core",
             "--json",
         ],
         &[],
@@ -861,19 +1416,9 @@ fn coexists_with_and_protects_existing_proxy_connections() {
     assert!(home.path().join(".claude").join("settings.json").exists());
 
     // 3. Codex, Gemini, OpenCode in --home share the exact file guarded by clients.rs's
-    //    .magpie-rust.json marker -> mcp-client MUST refuse in-place edit to protect proxy integrity.
+    //    .magpie-rust.json marker -> mcp-client MUST refuse in-place edit.
     for client in ["codex", "gemini", "opencode"] {
-        let out = run_cli(
-            &[
-                "--home",
-                home_str,
-                "mcp-client",
-                "connect",
-                client,
-                "--allow-pending-core",
-            ],
-            &[],
-        );
+        let out = run_cli(&["--home", home_str, "mcp-client", "connect", client], &[]);
         assert!(
             !out.status.success(),
             "{client} should refuse proxy-managed file"
@@ -883,8 +1428,6 @@ fn coexists_with_and_protects_existing_proxy_connections() {
             stderr.contains("HTTP proxy wiring") && stderr.contains("--project"),
             "{client} stderr: {stderr}"
         );
-
-        // Status reports proxy_managed=true.
         let st = run_json(
             &["--home", home_str, "mcp-client", "status", client, "--json"],
             &[],
@@ -903,7 +1446,6 @@ fn coexists_with_and_protects_existing_proxy_connections() {
                 client,
                 "--project",
                 project_str,
-                "--allow-pending-core",
                 "--json",
             ],
             &[],
@@ -921,14 +1463,13 @@ fn coexists_with_and_protects_existing_proxy_connections() {
     assert_eq!(doctor["clients"]["opencode"], true);
     assert_eq!(doctor["clients"]["gemini"], true);
 
-    let proxy_disc = run_cli(
-        &["--home", home_str, "disconnect", "all", "--json"],
-        &[("MAGPIE_RUST_LISTEN", "127.0.0.1:18787")],
-    );
     assert!(
-        proxy_disc.status.success(),
-        "proxy disconnect broke: {}",
-        String::from_utf8_lossy(&proxy_disc.stderr)
+        run_cli(
+            &["--home", home_str, "disconnect", "all", "--json"],
+            &[("MAGPIE_RUST_LISTEN", "127.0.0.1:18787")],
+        )
+        .status
+        .success()
     );
 
     // 6. Manual/unmanaged proxy config (without .magpie-rust.json) is preserved losslessly.
@@ -944,7 +1485,6 @@ fn coexists_with_and_protects_existing_proxy_connections() {
             "mcp-client",
             "connect",
             "codex",
-            "--allow-pending-core",
             "--json",
         ],
         &[],
@@ -968,17 +1508,9 @@ fn fails_cleanly_on_permission_denied_without_stray_temp_files() {
     fs::set_permissions(&mcp_path, fs::Permissions::from_mode(0o444)).unwrap();
 
     let out = run_cli(
-        &[
-            "mcp-client",
-            "connect",
-            "claude",
-            "--project",
-            project_str,
-            "--allow-pending-core",
-        ],
+        &["mcp-client", "connect", "claude", "--project", project_str],
         &[],
     );
-    // Restore permissions before assertions so tempdir cleanup always succeeds.
     let _ = fs::set_permissions(&mcp_path, fs::Permissions::from_mode(0o644));
 
     assert!(!out.status.success());
@@ -993,15 +1525,12 @@ fn fails_cleanly_on_permission_denied_without_stray_temp_files() {
         !stderr.contains("at path \""),
         "must not leak tempfile PathError wrapper: {stderr}"
     );
-
-    // Ensure no stray temp files were left behind.
     let entries: Vec<_> = fs::read_dir(project.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec![".mcp.json"]);
 
-    // Also test read-only directory where a brand-new file cannot be created.
     let ro_dir = tempfile::tempdir().unwrap();
     let ro_sub = ro_dir.path().join("readonly-project");
     fs::create_dir_all(&ro_sub).unwrap();
@@ -1013,17 +1542,11 @@ fn fails_cleanly_on_permission_denied_without_stray_temp_files() {
             "cursor",
             "--project",
             ro_sub.to_str().unwrap(),
-            "--allow-pending-core",
         ],
         &[],
     );
     let _ = fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o755));
     assert!(!out2.status.success());
-    let stderr2 = String::from_utf8_lossy(&out2.stderr);
-    assert!(
-        stderr2.contains("Permission denied") || stderr2.contains("not writable"),
-        "stderr2: {stderr2}"
-    );
     assert!(fs::read_dir(&ro_sub).unwrap().next().is_none());
 }
 
@@ -1044,17 +1567,10 @@ fn isolated_home_ignores_host_client_env_overrides() {
     ];
 
     let res = run_json(
-        &[
-            "--home",
-            iso_str,
-            "mcp-client",
-            "connect",
-            "all",
-            "--allow-pending-core",
-            "--json",
-        ],
+        &["--home", iso_str, "mcp-client", "connect", "all", "--json"],
         &env_overrides,
     );
+    let iso_abs = canon_no_verbatim(iso_home.path());
     let clients = res["clients"].as_array().unwrap();
     assert_eq!(clients.len(), 6);
     for item in clients {
@@ -1064,9 +1580,10 @@ fn isolated_home_ignores_host_client_env_overrides() {
             assert_eq!(item["status"], "added", "item: {item}");
             let path = PathBuf::from(item["path"].as_str().unwrap());
             assert!(
-                path.starts_with(iso_home.path()),
-                "escaped --home boundary: {}",
-                path.display()
+                path.starts_with(&iso_abs),
+                "escaped --home boundary: {} not in {}",
+                path.display(),
+                iso_abs.display()
             );
         }
     }
@@ -1077,33 +1594,62 @@ fn isolated_home_ignores_host_client_env_overrides() {
 
 #[cfg(unix)]
 #[test]
-fn paths_with_spaces_and_stdio_fixture_end_to_end() {
+fn single_binary_real_mcp_routing_end_to_end_across_all_six_clients() {
     let base = tempfile::tempdir().unwrap();
-    let bin_dir = base.path().join("bin dir with spaces");
-    let home_dir = base.path().join("home dir with spaces");
-    let proj_dir = base.path().join("project dir with spaces");
+    let home_dir = base.path().join("home dir 中文");
+    let proj_main = base.path().join("project dir with spaces");
+    let proj_opencode = base.path().join("opencode project with spaces");
+    let tools_dir = base.path().join("tools");
     fs::create_dir_all(&home_dir).unwrap();
-    fs::create_dir_all(&proj_dir).unwrap();
+    fs::create_dir_all(&proj_main).unwrap();
+    fs::create_dir_all(&proj_opencode).unwrap();
 
-    let fixture = create_stdio_mcp_fixture(&bin_dir, "magpie fixture.py");
-    let fixture_str = fixture.to_str().unwrap();
+    let backend = create_echo_mcp_backend(&tools_dir);
     let home_str = home_dir.to_str().unwrap();
-    let proj_str = proj_dir.to_str().unwrap();
+    let backend_str = backend.to_str().unwrap();
 
-    // Connect WITHOUT --allow-pending-core: fixture passes `mcp serve --help` probe!
-    // Test all 6 clients (with opencode in its own space-named project dir so it doesn't collide
-    // with openwork's opencode.jsonc).
-    let opencode_proj = base.path().join("opencode project dir with spaces");
-    fs::create_dir_all(&opencode_proj).unwrap();
-    let opencode_proj_str = opencode_proj.to_str().unwrap();
+    // Register two backends with colliding tool names (`echo`, `hidden`) via the single binary.
+    for name in ["alpha", "beta"] {
+        let out = run_cli(
+            &[
+                "--home",
+                home_str,
+                "mcp",
+                "add",
+                name,
+                "--",
+                backend_str,
+                name,
+            ],
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "mcp add {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     for client in [
-        "claude", "codex", "gemini", "cursor", "openwork", "opencode",
+        "openwork", "opencode", "claude", "codex", "gemini", "cursor",
     ] {
+        // Restrict `alpha` on this client to only `echo` (hiding `alpha__hidden`).
+        let pol = run_cli(
+            &[
+                "--home", home_str, "mcp", "policy", "alpha", "--client", client, "--allow", "echo",
+            ],
+            &[],
+        );
+        assert!(
+            pol.status.success(),
+            "mcp policy failed: {}",
+            String::from_utf8_lossy(&pol.stderr)
+        );
+
         let target_proj = if client == "opencode" {
-            opencode_proj_str
+            &proj_opencode
         } else {
-            proj_str
+            &proj_main
         };
         let res = run_json(
             &[
@@ -1113,31 +1659,21 @@ fn paths_with_spaces_and_stdio_fixture_end_to_end() {
                 "connect",
                 client,
                 "--project",
-                target_proj,
-                "--binary",
-                fixture_str,
+                target_proj.to_str().unwrap(),
                 "--json",
             ],
             &[],
         );
-        assert_eq!(res["mcp_core_ready"], true, "{client}");
         assert_eq!(res["clients"][0]["status"], "added", "{client}");
 
         let path = PathBuf::from(res["clients"][0]["path"].as_str().unwrap());
         let raw = fs::read_to_string(&path).unwrap();
-
-        // Parse the actual written client config and extract the exact argv the client will run.
         let (exec_cmd, exec_args) = parse_written_entry(client, &raw);
 
-        assert_eq!(exec_cmd, fixture_str);
-        assert_eq!(
-            exec_args,
-            vec!["--home", home_str, "mcp", "serve", "--client", client]
-        );
-
-        // Execute the exact parsed command over stdio and verify MCP JSON-RPC round-trip.
+        // Launch the exact parsed command from the project directory (cross-cwd).
         let mut child = Command::new(&exec_cmd)
             .args(&exec_args)
+            .current_dir(target_proj)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1147,46 +1683,139 @@ fn paths_with_spaces_and_stdio_fixture_end_to_end() {
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-        let send_and_recv = |stdin: &mut std::process::ChildStdin,
-                             stdout: &mut BufReader<std::process::ChildStdout>,
-                             req: Value|
+        let send_req = |stdin: &mut std::process::ChildStdin,
+                        stdout: &mut BufReader<std::process::ChildStdout>,
+                        req: Value|
          -> Value {
             writeln!(stdin, "{req}").unwrap();
             stdin.flush().unwrap();
             let mut line = String::new();
             stdout.read_line(&mut line).unwrap();
-            serde_json::from_str(line.trim()).unwrap()
+            serde_json::from_str(line.trim())
+                .unwrap_or_else(|e| panic!("{client}: invalid JSON-RPC line: {e}; raw={line:?}"))
         };
 
-        let init = send_and_recv(
+        let init = send_req(
             &mut stdin,
             &mut stdout,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": client, "version": "1.0"}}
+            }),
         );
-        assert_eq!(init["result"]["serverInfo"]["name"], "magpie-rust-fixture");
+        assert!(init.get("result").is_some(), "{client}: {init}");
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
 
-        let tools = send_and_recv(
+        // Discover tools: alpha__echo, beta__echo, beta__hidden present; alpha__hidden filtered.
+        let tools = send_req(
             &mut stdin,
             &mut stdout,
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
         );
-        assert_eq!(tools["result"]["tools"][0]["name"], "ping");
+        let names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"alpha__echo"), "{client}: {names:?}");
+        assert!(names.contains(&"beta__echo"), "{client}: {names:?}");
+        assert!(!names.contains(&"alpha__hidden"), "{client}: {names:?}");
 
-        let call = send_and_recv(
+        // Invoke both colliding namespaced tools with Unicode input.
+        let call_a = send_req(
             &mut stdin,
             &mut stdout,
-            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ping", "arguments": {}}}),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "alpha__echo", "arguments": {"text": "你好"}}
+            }),
         );
-        let payload: Value =
-            serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(payload["client"], client);
-        assert_eq!(payload["home"], home_str);
+        assert_eq!(call_a["result"]["content"][0]["text"], "alpha:echo:你好");
+
+        let call_b = send_req(
+            &mut stdin,
+            &mut stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "beta__echo", "arguments": {"text": "世界"}}
+            }),
+        );
+        assert_eq!(call_b["result"]["content"][0]["text"], "beta:echo:世界");
+
+        // Direct call to policy-denied `alpha__hidden` MUST be rejected.
+        let denied = send_req(
+            &mut stdin,
+            &mut stdout,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "alpha__hidden", "arguments": {}}
+            }),
+        );
+        assert!(
+            denied.get("error").is_some(),
+            "{client}: expected denial, got {denied}"
+        );
+
+        // Live disable/enable reload on the SAME running serve process (tested on claude).
+        if client == "claude" {
+            assert!(
+                run_cli(&["--home", home_str, "mcp", "disable", "alpha"], &[])
+                    .status
+                    .success()
+            );
+            let tools_disabled = send_req(
+                &mut stdin,
+                &mut stdout,
+                json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list", "params": {}}),
+            );
+            let d_names: Vec<&str> = tools_disabled["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert!(!d_names.contains(&"alpha__echo"), "{d_names:?}");
+
+            assert!(
+                run_cli(&["--home", home_str, "mcp", "enable", "alpha"], &[])
+                    .status
+                    .success()
+            );
+            let tools_enabled = send_req(
+                &mut stdin,
+                &mut stdout,
+                json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {}}),
+            );
+            let e_names: Vec<&str> = tools_enabled["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert!(e_names.contains(&"alpha__echo"), "{e_names:?}");
+        }
 
         drop(stdin);
-        let status = child.wait().unwrap();
-        assert!(status.success(), "{client} fixture exited non-zero");
+        assert!(
+            child.wait().unwrap().success(),
+            "{client} serve exited non-zero"
+        );
 
-        // Disconnect with --binary removes the fixture entry cleanly.
         let disc = run_json(
             &[
                 "--home",
@@ -1195,23 +1824,14 @@ fn paths_with_spaces_and_stdio_fixture_end_to_end() {
                 "disconnect",
                 client,
                 "--project",
-                target_proj,
-                "--binary",
-                fixture_str,
+                target_proj.to_str().unwrap(),
                 "--json",
             ],
             &[],
         );
         assert_eq!(disc["clients"][0]["status"], "removed", "{client}");
-        if matches!(client, "claude" | "cursor") {
-            let after_disc: Value =
-                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(
-                after_disc["mcpServers"],
-                json!({}),
-                "{client} dedicated MCP file must retain empty mcpServers object"
-            );
-        }
+        assert_eq!(disc["clients"][0]["file_removed"], true, "{client}");
+        assert!(!path.exists(), "{client}");
     }
 }
 

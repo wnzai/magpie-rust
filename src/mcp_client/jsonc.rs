@@ -272,6 +272,24 @@ pub(crate) fn remove_path(
         parse_document(&current).map_err(|e| format!("internal JSONC verification failed: {e}"))?;
 
         if !prune_empty_ancestors || active_len <= 1 {
+            // If we kept an empty container with no comments inside (e.g. `"mcpServers": {\n  }`),
+            // collapse its empty multiline interior back to `{}` for clean round-trip fidelity.
+            if active_len > 1 {
+                let reparsed = parse_document(&current)?;
+                if let Some(container) = reparsed.get_path(&path[..active_len - 1])
+                    && let JsonKind::Object(members) = &container.kind
+                    && members.is_empty()
+                    && !has_comments_inside(&current, container.span)
+                    && container.span.end > container.span.start + 2
+                {
+                    let mut collapsed = String::with_capacity(current.len());
+                    collapsed.push_str(&current[..container.span.start + 1]);
+                    collapsed.push_str(&current[container.span.end - 1..]);
+                    parse_document(&collapsed)
+                        .map_err(|e| format!("internal JSONC verification failed: {e}"))?;
+                    current = collapsed;
+                }
+            }
             break;
         }
         // Prune parent container only if it is now empty AND contains no comments.
@@ -292,12 +310,110 @@ pub(crate) fn remove_path(
     Ok(Some(restore_input(current, &meta)))
 }
 
+/// Returns `true` when `raw` parses as an empty JSON object (or an object whose only key
+/// is an empty `mcpServers` / `mcp` / `mcp.servers` container) AND contains zero comments.
+pub(crate) fn has_no_user_content(raw: &str) -> bool {
+    let (_, normalized) = normalize_input(raw);
+    if normalized.trim().is_empty() {
+        return true;
+    }
+    if !extract_comments(
+        &normalized,
+        Span {
+            start: 0,
+            end: normalized.len(),
+        },
+    )
+    .is_empty()
+    {
+        return false;
+    }
+    let Ok(val) = parse_value(&normalized) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    if obj.is_empty() {
+        return true;
+    }
+    if obj.len() == 1 {
+        if let Some(servers) = obj.get("mcpServers").and_then(Value::as_object) {
+            return servers.is_empty();
+        }
+        if let Some(mcp) = obj.get("mcp").and_then(Value::as_object) {
+            if mcp.is_empty() {
+                return true;
+            }
+            if mcp.len() == 1
+                && let Some(servers) = mcp.get("servers").and_then(Value::as_object)
+            {
+                return servers.is_empty();
+            }
+        }
+    }
+    false
+}
+
 fn has_comments_inside(src: &str, span: Span) -> bool {
     if span.end <= span.start + 2 {
         return false;
     }
-    let inner = &src[span.start + 1..span.end - 1];
-    !inner.trim().is_empty()
+    !extract_comments(
+        src,
+        Span {
+            start: span.start + 1,
+            end: span.end - 1,
+        },
+    )
+    .is_empty()
+}
+
+/// Collects all `// ...` and `/* ... */` comments within `span`, skipping string literals.
+fn extract_comments(src: &str, span: Span) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let mut pos = span.start;
+    let end = span.end.min(bytes.len());
+    let mut comments = Vec::new();
+    while pos < end {
+        match bytes[pos] {
+            b'"' => {
+                pos += 1;
+                while pos < end {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(end);
+                    } else if bytes[pos] == b'"' {
+                        pos += 1;
+                        break;
+                    } else {
+                        pos += 1;
+                    }
+                }
+            }
+            b'/' if pos + 1 < end && bytes[pos + 1] == b'/' => {
+                let start = pos;
+                pos += 2;
+                while pos < end && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                comments.push(src[start..pos].trim_end().to_owned());
+            }
+            b'/' if pos + 1 < end && bytes[pos + 1] == b'*' => {
+                let start = pos;
+                pos += 2;
+                while pos + 1 < end {
+                    if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        pos += 2;
+                        break;
+                    }
+                    pos += 1;
+                }
+                comments.push(src[start..pos].to_owned());
+            }
+            _ => pos += 1,
+        }
+    }
+    comments
 }
 
 fn insert_object_member(
@@ -359,8 +475,11 @@ fn insert_object_member(
     let formatted_val = format_json_value(value, &child_indent, indent_unit)?;
 
     // Build output in two steps: optionally append `,` right after `last.value.span.end`,
-    // then insert the new property before `close_brace`.
-    let needs_comma = last.comma_span.is_none();
+    // then insert the new property before `close_brace`. If the existing last member already
+    // uses a JSONC trailing comma, keep trailing-comma style on the inserted member so
+    // disconnect can restore the pre-existing trailing comma byte-for-byte.
+    let keep_trailing_comma = last.comma_span.is_some();
+    let needs_comma = !keep_trailing_comma;
     let comma_pos = last.value.span.end;
     let (insert_pos, prefix_nl) = insertion_point_before_close(src, close_brace);
 
@@ -379,6 +498,9 @@ fn insert_object_member(
     out.push_str(&key_json);
     out.push_str(": ");
     out.push_str(&formatted_val);
+    if keep_trailing_comma {
+        out.push(',');
+    }
     out.push('\n');
     if prefix_nl {
         out.push_str(&obj_indent);
@@ -411,26 +533,38 @@ fn remove_object_member(src: &str, obj: &JsonNode, key: &str) -> Result<String, 
     let member = &members[idx];
     let member_start = member.key_span.start;
     let member_end = member.comma_span.map_or(member.value.span.end, |c| c.end);
+    let inner_comments = extract_comments(src, member.value.span);
+    let member_indent = line_indent_at(src, member_start);
 
     // Expand removal to the whole line(s) ONLY when there is no other content (e.g. comments
     // or another member) sharing the start or end line.
     let (del_start, del_end) = expand_clean_line_span(src, member_start, member_end);
 
-    // If we are removing the last member and there is a previous member with a comma,
-    // remove that previous comma so strict JSON stays valid (no dangling trailing comma).
-    let prev_comma = if idx > 0 && idx + 1 == members.len() {
+    // Preserve a pre-existing trailing comma when the removed last member itself had a
+    // trailing comma (JSONC trailing-comma style). Otherwise remove the separator comma
+    // after the previous member so strict JSON stays valid.
+    let prev_comma = if idx > 0 && idx + 1 == members.len() && member.comma_span.is_none() {
         members[idx - 1].comma_span
     } else {
         None
     };
 
-    let mut out = String::with_capacity(src.len());
+    let mut preserved = String::new();
+    for comment in inner_comments {
+        preserved.push_str(&member_indent);
+        preserved.push_str(&comment);
+        preserved.push('\n');
+    }
+
+    let mut out = String::with_capacity(src.len() + preserved.len());
     if let Some(comma) = prev_comma {
         out.push_str(&src[..comma.start]);
         out.push_str(&src[comma.end..del_start]);
+        out.push_str(&preserved);
         out.push_str(&src[del_end..]);
     } else {
         out.push_str(&src[..del_start]);
+        out.push_str(&preserved);
         out.push_str(&src[del_end..]);
     }
     Ok(out)
@@ -882,5 +1016,47 @@ mod tests {
         let raw = "{\"mcpServers\": []}\n";
         let err = set_path(raw, &["mcpServers", "magpie-rust"], &json!({})).unwrap_err();
         assert!(err.contains("expected JSON object"));
+    }
+
+    #[test]
+    fn preserves_existing_trailing_comma_and_exact_bytes_on_roundtrip() {
+        let raw = "{\n  \"mcp\": {\n    // keep me\n    \"own\": {\n      \"type\": \"local\",\n      \"command\": [\"my-mcp\"],\n    },\n  },\n}\n";
+        let added = set_path(
+            raw,
+            &["mcp", "magpie-rust"],
+            &json!({"type": "local", "command": ["magpie-rust", "mcp", "serve", "--client", "openwork"]}),
+        )
+        .unwrap();
+        let removed = remove_path(&added, &["mcp", "magpie-rust"], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed, raw);
+    }
+
+    #[test]
+    fn preserves_comments_added_inside_managed_entry_on_remove() {
+        let raw = "{\n  \"mcp\": {\n    \"own\": {\n      \"type\": \"local\",\n      \"command\": [\"my-mcp\"]\n    },\n    \"magpie-rust\": {\n      // user note inside entry\n      \"type\": \"local\",\n      \"command\": [\"magpie-rust\"]\n    }\n  }\n}\n";
+        let removed = remove_path(raw, &["mcp", "magpie-rust"], true)
+            .unwrap()
+            .unwrap();
+        assert!(removed.contains("// user note inside entry"));
+        assert!(!removed.contains("magpie-rust"));
+        let val = parse_value(&removed).unwrap();
+        assert!(val["mcp"]["own"].is_object());
+    }
+
+    #[test]
+    fn collapses_empty_container_back_to_original_braces() {
+        let raw = "{\n  \"mcpServers\": {}\n}\n";
+        let added = set_path(
+            raw,
+            &["mcpServers", "magpie-rust"],
+            &json!({"command": "magpie-rust", "args": ["mcp", "serve", "--client", "claude"]}),
+        )
+        .unwrap();
+        let removed = remove_path(&added, &["mcpServers", "magpie-rust"], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed, raw);
     }
 }

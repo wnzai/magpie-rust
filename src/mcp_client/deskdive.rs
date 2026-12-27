@@ -49,7 +49,7 @@ fn snippet_for(client: ClientKind) -> DeskDiveClientSnippet {
             client: "openwork".to_owned(),
             config_path_hint: "<workspace>/opencode.jsonc (or opencode.json / .opencode/opencode.json(c))"
                 .to_owned(),
-            format: "jsonc (OpenWork v0.18.83 flat mcp.<name>)".to_owned(),
+            format: "jsonc (OpenWork v0.18.83 flat mcp.<name>; manual example)".to_owned(),
             snippet: serde_json::to_string_pretty(&json!({
                 "mcp": {
                     "deskdive": {
@@ -60,8 +60,8 @@ fn snippet_for(client: ClientKind) -> DeskDiveClientSnippet {
             }))
             .expect("valid json"),
             notes: vec![
-                "Matches different-ai/openwork v0.18.83 apps/server/src/mcp.ts (`getMcpConfig` reads flat `mcp.<name>`).".to_owned(),
-                "Reload the OpenWork engine after editing the workspace file; do not edit OpenWork's private runtime.sqlite directly.".to_owned(),
+                "Manual snippet aligned with different-ai/openwork v0.18.83 `apps/server/src/mcp.ts` (`getMcpConfig` enumerates flat `mcp.<name>` objects; DeskDive v0.5.2 does not ship a dedicated `openwork` descriptor).".to_owned(),
+                "Save without UTF-8 BOM (OpenWork v0.18.83 `readJsoncFile` marks BOM-prefixed files invalid) and reload the OpenWork engine after edits.".to_owned(),
                 "Keep OpenWork tool permissions at default/ask; never set `permission: \"allow\"` for desktop actions.".to_owned(),
             ],
         },
@@ -69,7 +69,8 @@ fn snippet_for(client: ClientKind) -> DeskDiveClientSnippet {
             client: "opencode".to_owned(),
             config_path_hint: "<project>/opencode.jsonc or ~/.config/opencode/opencode.json(c)"
                 .to_owned(),
-            format: "jsonc (OpenCode v2 mcp.servers.<name>, matching DeskDive v0.5.2)".to_owned(),
+            format: "jsonc (OpenCode v2 mcp.servers.<name>, aligned with DeskDive v0.5.2)"
+                .to_owned(),
             snippet: serde_json::to_string_pretty(&json!({
                 "mcp": {
                     "servers": {
@@ -82,7 +83,7 @@ fn snippet_for(client: ClientKind) -> DeskDiveClientSnippet {
             }))
             .expect("valid json"),
             notes: vec![
-                "Matches lymvista/DeskDive v0.5.2 `edit_opencode_json` and opencode.ai/config.json v2.".to_owned(),
+                "Minimal portable snippet valid against opencode.ai/config.json v2; DeskDive v0.5.2's own `deskdive connect opencode` (`edit_opencode_json`) also adds `\"pool\": true` (and `\"cwd\"` when given an absolute binary path).".to_owned(),
                 "You can also run `deskdive mcp --print-config` locally to print DeskDive's own official snippet.".to_owned(),
             ],
         },
@@ -116,8 +117,9 @@ fn snippet_for(client: ClientKind) -> DeskDiveClientSnippet {
         },
         ClientKind::Gemini => DeskDiveClientSnippet {
             client: "gemini".to_owned(),
-            config_path_hint: "<project>/.gemini/settings.json or ~/.gemini/settings.json".to_owned(),
-            format: "json (mcpServers.<name>)".to_owned(),
+            config_path_hint: "<project>/.gemini/settings.json or ~/.gemini/settings.json"
+                .to_owned(),
+            format: "json (mcpServers.<name>; manual example)".to_owned(),
             snippet: serde_json::to_string_pretty(&json!({
                 "mcpServers": {
                     "deskdive": {
@@ -128,6 +130,7 @@ fn snippet_for(client: ClientKind) -> DeskDiveClientSnippet {
             }))
             .expect("valid json"),
             notes: vec![
+                "Manual snippet (DeskDive v0.5.2 ships descriptors for claude-code, codex, opencode, cursor, antigravity, and github-copilot, not gemini).".to_owned(),
                 "Leave `trust` unset (never set `\"trust\": true`) so Gemini CLI prompts before tool calls.".to_owned(),
                 "DeskDive's local HUD `Confirm` gate remains enforced on the host.".to_owned(),
             ],
@@ -162,9 +165,7 @@ pub(crate) fn format_human(guide: &DeskDiveGuide) -> String {
     for line in &guide.local_confirmation_boundary {
         out.push_str(&format!("  - {line}\n"));
     }
-    out.push_str(
-        "\nOption A — Register DeskDive behind Magpie-Rust MCP router (once MCP core is merged):\n",
-    );
+    out.push_str("\nOption A — Register DeskDive behind Magpie-Rust MCP router:\n");
     out.push_str(&format!("  {}\n", guide.magpie_add_command));
     out.push_str(
         "\nOption B — Direct host snippets (read-only reference; not written automatically):\n",

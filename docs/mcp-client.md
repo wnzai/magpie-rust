@@ -9,13 +9,13 @@
 - `gemini` (Gemini CLI)
 - `cursor` (Cursor)
 
-Each client entry launches the shared Magpie-Rust MCP stdio command:
+Each client entry launches Magpie-Rust's built-in MCP stdio router (see [docs/mcp.md](mcp.md)):
 
 ```text
-magpie-rust [--home DIR] mcp serve --client <openwork|opencode|claude|codex|gemini|cursor>
+magpie-rust [--home /abs/path] mcp serve --client <openwork|opencode|claude|codex|gemini|cursor>
 ```
 
-> **Pending MCP core integration note:** This module ships independently of the `mcp` core server branch. Before `magpie-rust mcp serve` is merged into the same binary, `mcp-client preview` and `mcp-client status` work normally (reporting `mcp_core_ready: false`), while `mcp-client connect` **blocks writing an unrunnable configuration by default**. You can test end-to-end against a local stdio MCP fixture via `--binary <PATH>`, or stage a config explicitly with `--allow-pending-core`. Once `magpie-rust mcp serve` is merged into `main`, `mcp-client connect` automatically detects it with no extra flag.
+Relative `--home`, `--project`, and `--binary` arguments are normalized to stable absolute paths before saving so client launches work identically regardless of the client's working directory.
 
 ---
 
@@ -26,7 +26,7 @@ magpie-rust [--home DIR] mcp serve --client <openwork|opencode|claude|codex|gemi
 magpie-rust mcp-client preview <client|all> [--project DIR | --home DIR | --global] [--binary PATH] [--json]
 
 # Register only the `"magpie-rust"` MCP entry (refuses real global writes by default)
-magpie-rust mcp-client connect <client|all> (--project DIR | --home DIR | --global) [--binary PATH] [--allow-pending-core] [--json]
+magpie-rust mcp-client connect <client|all> (--project DIR | --home DIR | --global) [--binary PATH] [--json]
 
 # Inspect registration state, paths, conflicts, and proxy markers
 magpie-rust mcp-client status [client|all] [--project DIR | --home DIR | --global] [--binary PATH] [--json]
@@ -34,43 +34,43 @@ magpie-rust mcp-client status [client|all] [--project DIR | --home DIR | --globa
 # Surgically remove only the managed `"magpie-rust"` entry without losing subsequent user edits
 magpie-rust mcp-client disconnect <client|all> (--project DIR | --home DIR | --global) [--binary PATH] [--json]
 
-# Print optional read-only DeskDive v0.5.2 / OpenWork v0.18.83 snippets
+# Print optional read-only DeskDive v0.5.2 / OpenWork v0.18.83 MCP connection snippets
 magpie-rust mcp-client deskdive-guide [client|all] [--json]
 ```
 
-### Shared Interface Ecosystem
+### Integrated MCP Router Workflow
 
-Once the companion branches merge, the full workflow connects together via the shared CLI contract:
-
-- **Configure upstream MCP backends** (stored in `mcp.json` adjacent to `paths::config_path()`):
-  ```bash
-  magpie-rust mcp add <NAME> -- <COMMAND> [ARG...]
-  magpie-rust mcp add <NAME> --url <URL>
-  ```
-- **Attach a standalone plugin tool host** as a stdio MCP backend:
-  ```bash
-  magpie-rust plugin host mcp --name <NAME>
-  ```
-- **Bind a client to Magpie-Rust's MCP stdio server**:
-  ```bash
-  magpie-rust mcp-client connect <NAME> --project <DIR>
-  ```
+1. **Register upstream MCP backends** (stored in `mcp.json` adjacent to `paths::config_path()`):
+   ```bash
+   magpie-rust --home ./demo mcp add alpha -- /abs/path/to/server --stdio
+   magpie-rust --home ./demo mcp add remote --url http://127.0.0.1:9000/mcp
+   magpie-rust --home ./demo mcp policy alpha --client claude --allow search --limit 10
+   ```
+2. **Attach a standalone plugin tool host** (when enabled) as a stdio MCP backend:
+   ```bash
+   magpie-rust --home ./demo mcp add my-plugin -- magpie-rust --home /abs/path/demo plugin host mcp --name my-plugin
+   ```
+3. **Bind a client to Magpie-Rust's MCP stdio server**:
+   ```bash
+   magpie-rust --home ./demo mcp-client connect claude --project ./my-project
+   ```
 
 ---
 
-## Scope Boundaries (`--project` vs `--home` vs `--global`)
+## Scope & Isolation Boundaries (`--project` vs `--home` vs `--global`)
 
 `magpie-rust mcp-client` **never writes to your real global home directory by default**.
 
 | Scope flag(s) | Config files touched | Command registered | Host env overrides (`CODEX_HOME`, `XDG_CONFIG_HOME`, etc.) |
 | --- | --- | --- | --- |
 | *(none)* | Read-only `preview`/`status` inspect `--project .`; **`connect`/`disconnect` refuse** | — | Ignored |
-| `--project <DIR>` | Project/workspace files inside `<DIR>` | `magpie-rust mcp serve --client <NAME>` | Ignored |
-| `--project <DIR> --home <HOME>` | Project/workspace files inside `<DIR>` | `magpie-rust --home <HOME> mcp serve --client <NAME>` | Ignored |
-| `--home <HOME>` | Isolated user-level files strictly inside `<HOME>` | `magpie-rust --home <HOME> mcp serve --client <NAME>` | Ignored |
-| `--global` *(explicit opt-in)* | Real user-global files under `$HOME` | `magpie-rust mcp serve --client <NAME>` | Respected per upstream client |
+| `--project <DIR>` | Project/workspace files strictly inside `<DIR>` | `/abs/magpie-rust mcp serve --client <NAME>` | Ignored |
+| `--project <DIR> --home <HOME>` | Project/workspace files strictly inside `<DIR>` | `/abs/magpie-rust --home /abs/<HOME> mcp serve --client <NAME>` | Ignored |
+| `--home <HOME>` | Isolated user-level files strictly inside `<HOME>` | `/abs/magpie-rust --home /abs/<HOME> mcp serve --client <NAME>` | Ignored |
+| `--global` *(explicit opt-in)* | Real user-global files under `$HOME` | `/abs/magpie-rust mcp serve --client <NAME>` | Respected per upstream client |
 
-`--global` is mutually exclusive with both `--project` and `--home`.
+- `--global` is mutually exclusive with both `--project` and `--home`.
+- **Symlink boundary enforcement:** In `--project` and `--home` modes, `mcp-client` inspects every existing parent directory, symlink, and final target path (including `.magpie-rust.json` proxy markers and lock directories). Any symlink resolving outside the isolated root — or any dangling symlink — is rejected on both reads (`preview`/`status`) and writes (`connect`/`disconnect`).
 
 ---
 
@@ -81,7 +81,7 @@ No client configuration ever sets tool auto-approval (`trust: true`, `permission
 | Client (`NAME`) | `--project <DIR>` path | `--home <DIR>` / `--global` path | Config key & format | Approval & runtime notes |
 | --- | --- | --- | --- | --- |
 | `openwork` | `<DIR>/opencode.jsonc` *(or existing `opencode.json`, `.opencode/opencode.jsonc`, `.opencode/opencode.json`)* | Unsupported (requires `--project <WORKSPACE>`) | Flat `mcp["magpie-rust"]`: `{ "type": "local", "command": [...] }` | See [OpenWork vs OpenCode](#openwork-vs-opencode-upstream-path--format-differences) below. |
-| `opencode` | `<DIR>/opencode.jsonc` *(or existing `opencode.json`)* | `<HOME>/.config/opencode/opencode.jsonc` *(or existing `opencode.json`)* | OpenCode v2 `mcp.servers["magpie-rust"]`: `{ "type": "local", "command": [...] }` | Matches `opencode.ai/config.json` v2 and DeskDive v0.5.2. |
+| `opencode` | `<DIR>/opencode.jsonc` *(or existing `opencode.json`)* | `<HOME>/.config/opencode/opencode.jsonc` *(or existing `opencode.json`)* | OpenCode v2 `mcp.servers["magpie-rust"]`: `{ "type": "local", "command": [...] }` | Matches `opencode.ai/config.json` v2 and OpenCode `v2.4.6`. |
 | `claude` | `<DIR>/.mcp.json` | `<HOME>/.claude.json` | `mcpServers["magpie-rust"]`: `{ "command": ..., "args": [...] }` | Separate from `~/.claude/settings.json`; project `.mcp.json` entries stay `Pending approval` until approved in Claude Code. |
 | `codex` | `<DIR>/.codex/config.toml` | `<HOME>/.codex/config.toml` | `[mcp_servers.magpie-rust]` (`command`, `args`) | Project `.codex/config.toml` loads only after you mark the project trusted in Codex. |
 | `gemini` | `<DIR>/.gemini/settings.json` | `<HOME>/.gemini/settings.json` | `mcpServers["magpie-rust"]`: `{ "command": ..., "args": [...] }` | `trust` is intentionally omitted; server alias `magpie-rust` uses a hyphen (no `_`), matching Gemini CLI policy parsing. |
@@ -105,29 +105,38 @@ Verified directly against upstream `different-ai/openwork` (`v0.18.83` and pre-P
    - `~/.config/openwork/server.json` stores `openwork-server` host/workspace settings (not MCP servers).
    - `~/.config/openwork/runtime.sqlite` (`$XDG_CONFIG_HOME/openwork/runtime.sqlite` or `$APPDATA/openwork/runtime.sqlite`) is OpenWork `v0.18.83`'s private SQLite database for UI-added MCP entries (`addMcp`/`removeMcp`/`setMcpEnabled`, introduced in PR `#2066`). **Magpie-Rust intentionally does not mutate `runtime.sqlite`** to avoid locking or corrupting live OpenWork state.
 
-3. **Flat `mcp.<name>` (OpenWork) vs nested `mcp.servers.<name>` (OpenCode v2):**
-   - In `different-ai/openwork` `v0.18.83` (`apps/server/src/mcp.ts`), `getMcpConfig()` reads `config.mcp.<name>` directly and validates `type: "local"` + `command: [...]`. The same flat layout was used by pre-`v0.18` OpenWork (`1e74bee9`).
-   - In OpenCode v2 (`opencode.ai/docs/mcp-servers`, `opencode.ai/config.json`, and `lymvista/DeskDive` `v0.5.2`), servers live under `mcp.servers.<name>`.
-   - Because writing `mcp.servers` into an OpenWork workspace `opencode.jsonc` would cause OpenWork `v0.18.83` to treat `"servers"` as a malformed MCP server entry, `mcp-client` keeps `openwork` flat (`mcp.magpie-rust`) and `opencode` v2 (`mcp.servers.magpie-rust`), and blocks cross-schema collisions in the same file.
+3. **UTF-8 BOM incompatibility in OpenWork `v0.18.83`:**
+   - Upstream OpenWork `v0.18.83` (`apps/server/src/jsonc.ts` `readJsoncFile`) passes raw file text directly to `jsonc-parser` without stripping a leading UTF-8 BOM (`EF BB BF`), causing BOM-prefixed `opencode.json(c)` files to be marked `invalid` with an empty MCP inventory.
+   - `mcp-client` **explicitly refuses** UTF-8 BOM OpenWork workspace configs in `connect`, `disconnect`, `preview`, and `status` (never false-reporting `connected`), and prints a lossless BOM-removal command so you can fix the file safely without losing comments or formatting.
 
-4. **Known OpenWork `v0.18.83` operational limits:**
-   - Static workspace `opencode.json(c)` entries merge at highest precedence (`config.project` > `runtime.sqlite` `config.remote` > `config.global`), **unless** an organization/cloud managed policy enables `isolateProjectConfig` (`projectConfigDisabled`).
+4. **Flat `mcp.<name>` (OpenWork) vs nested `mcp.servers.<name>` (OpenCode v2):**
+   - In `different-ai/openwork` `v0.18.83` (`apps/server/src/mcp.ts`), `getMcpConfig()` enumerates every object-valued key directly under `config.mcp` without unpacking `mcp.servers`, while `validateMcpConfig()` validates entries on write/toggle paths (`addMcp`, `setMcpEnabled`). Pre-`v0.18` OpenWork (`1e74bee9`) used the same flat layout.
+   - In OpenCode v2 (`opencode.ai/docs/mcp-servers`, `opencode.ai/config.json`, OpenCode `v2.4.6`), servers live under `mcp.servers.<name>`.
+   - Mixing flat `mcp.magpie-rust` into a file that already has an OpenCode v2 `mcp.servers` map causes OpenWork's inventory to list `"servers"` as a server entry alongside `"magpie-rust"`. `mcp-client` rejects flat/nested layout mixing in the same file.
+
+5. **Known OpenWork `v0.18.83` operational limits:**
+   - In static inventory inspection (`listMcpFromRuntimeSnapshot` / `inspectMcpLayersFromRuntimeSnapshot`), when a same-name entry exists in both `runtime.sqlite` (`config.remote`) and the static workspace file (`config.project`), `listMcpFromRuntimeSnapshot` returns `config.remote` and `inspectMcpLayersFromRuntimeSnapshot` reports a `config.remote`/`config.project` collision. (Full OpenWork runtime engine precedence when org policies like `isolateProjectConfig` are active depends on deployment configuration.)
    - After editing workspace `opencode.json(c)`, trigger **Reload engine** in OpenWork so the engine picks up the static config change.
    - OpenWork UI's per-server enable/disable toggle (`setMcpEnabled`) only toggles entries in `runtime.sqlite`, not static workspace file entries.
    - OpenWork's global fallback (`resolveGlobalOpencodeConfigPath`) shares OpenCode's `~/.config/opencode/opencode.json(c)`. Use `--project <WORKSPACE>` for an OpenWork workspace, or bind `opencode` for the shared global layer.
 
 ---
 
-## Safety, Preservation & Coexistence Guarantees
+## Safety, Preservation & Batch Guarantees
 
-- **Lossless JSONC & TOML editing:** Preserves `//` and `/* ... */` JSONC comments, trailing commas, TOML `#` comments, unknown fields, key ordering, user-owned MCP servers, UTF-8 BOM, and CRLF (`\r\n`) line endings.
-- **Atomic writes & file locking:** Uses `tempfile` staging + `sync_all` + atomic rename (`paths::write_atomic`) with exclusive advisory locks stored outside `--project` (never leaves stray files in your repository or leaks temp paths on permission errors).
-- **Non-destructive disconnect:** `disconnect` surgically removes only the managed `"magpie-rust"` entry instead of rolling back a whole-file backup, so any edits you make to other fields, comments, or MCP servers after `connect` are preserved.
-- **Same-name conflict protection:** If `"magpie-rust"` already exists with a custom command, wrapper script, remote URL, extra user fields (such as custom `env`), or a different `--client`, both `connect` and `disconnect` refuse to touch it.
+- **Lossless JSONC & TOML editing:** Preserves `//` and `/* ... */` JSONC comments (including comments added inside the managed entry), existing trailing commas, TOML `#` comments, unknown fields, key ordering, user-owned MCP servers, original file bytes, CRLF (`\r\n`) line endings, and Unix file permissions (e.g. `0o640`).
+- **Two-phase batch `all` commits & safe rollback:**
+  - `connect all` and `disconnect all` pre-check every target and **stage all temporary files before committing any target**. If any target fails staging (for example, a read-only `.cursor` directory), zero target files are modified and no stray temporary files or empty directories are left behind.
+  - If a failure occurs mid-commit, already-committed targets are rolled back automatically when safe (restoring exact original bytes and permissions, or deleting newly created files). If a file was modified concurrently by the user after commit, rollback never clobbers the user's edit (it either surgically removes only the managed entry or skips rollback). Any item that cannot be safely rolled back is reported in a secret-free partial manifest alongside exact `status` and retry recovery commands.
+- **Newly created vs pre-existing/user-modified files on `disconnect`:**
+  - If `connect` created a brand-new config file and you have not modified it since, `disconnect` removes that file cleanly (no leftover empty `{}` or empty container).
+  - If the file already existed before `connect`, or if you added comments, keys, or other MCP servers after `connect`, `disconnect` keeps the file, surgically removes only `"magpie-rust"`, preserves all subsequent edits, and retains `"mcpServers": {}` in dedicated MCP files (`.mcp.json` / `.cursor/mcp.json`) so strict client schemas (such as Claude Code) remain valid.
+- **Exact binary ownership & same-name conflict protection:**
+  - `"magpie-rust"` is recognized as managed only when its keys, `--client` arguments, and resolved executable path match the target `magpie-rust` binary (basename-only matches such as `/different/magpie-rust` are treated as conflicts, never overwritten or deleted unless explicitly targeted via `--binary`).
 - **Coexistence with v0.13.4 HTTP proxy wiring (`src/clients.rs`):**
-  - Project-scoped MCP wiring (`--project <DIR>`) and Claude/Cursor home MCP files (`~/.claude.json`, `~/.cursor/mcp.json`) are completely separate from `src/clients.rs` proxy files and coexist with zero conflict.
+  - Project-scoped MCP wiring (`--project <DIR>`) and Claude/Cursor home MCP files (`~/.claude.json`, `~/.cursor/mcp.json`) are separate from `src/clients.rs` proxy files and coexist with zero conflict.
   - If a home/global file (`~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.config/opencode/opencode.json`) has an active `src/clients.rs` proxy marker (`<file>.magpie-rust.json`), `mcp-client` detects it and refuses in-place edits so `magpie-rust doctor` and `magpie-rust disconnect` remain 100% intact. Use `--project <DIR>` or disconnect the proxy before wiring global MCP.
-  - Manual/unmanaged proxy fields in `config.toml`, `opencode.json`, or `settings.json` (without a `.magpie-rust.json` marker) are preserved losslessly.
+  - Manual/unmanaged proxy fields (without a `.magpie-rust.json` marker) are preserved losslessly.
 
 ---
 
@@ -149,7 +158,7 @@ magpie-rust mcp-client deskdive-guide
 - MCP tool calls **cannot** approve `Confirm`, override physical mouse takeover, or bypass the emergency stop.
 - Magpie-Rust **never** automatically connects DeskDive, **never** passes unattended/auto-approve flags, and **never** observes or clicks the host desktop.
 
-### Option A: Register DeskDive Behind Magpie-Rust MCP Router (Once MCP Core Merges)
+### Option A: Register DeskDive Behind Magpie-Rust MCP Router
 
 ```bash
 magpie-rust mcp add deskdive -- deskdive mcp
@@ -157,7 +166,9 @@ magpie-rust mcp add deskdive -- deskdive mcp
 
 ### Option B: Direct Official Snippets (Read-Only Reference)
 
-- **Claude Code / Cursor / Gemini CLI** (`mcpServers`, omit `trust` in Gemini CLI):
+DeskDive `v0.5.2` ships automatic descriptors for `claude-code`, `codex`, `opencode`, `cursor`, `antigravity`, and `github-copilot`; the `gemini` and `openwork` snippets below are manual examples.
+
+- **Claude Code / Cursor / Gemini CLI** (`mcpServers`; omit `trust` in Gemini CLI):
   ```json
   {
     "mcpServers": {
@@ -174,8 +185,8 @@ magpie-rust mcp add deskdive -- deskdive mcp
   command = "deskdive"
   args = ["mcp"]
   ```
-  *(On Linux, DeskDive `v0.5.2` also forwards desktop session variable names via `env_vars` without storing values.)*
-- **OpenCode v2** (`opencode.jsonc` / `opencode.json`, matching DeskDive `v0.5.2`):
+  *(On Linux, DeskDive `v0.5.2`'s automatic registration also forwards desktop session variable names via `env_vars` without storing values.)*
+- **OpenCode v2** (`opencode.jsonc` / `opencode.json`):
   ```json
   {
     "mcp": {
@@ -188,7 +199,8 @@ magpie-rust mcp add deskdive -- deskdive mcp
     }
   }
   ```
-- **OpenWork `v0.18.83` workspace** (`<workspace>/opencode.jsonc`, flat `mcp.<name>`):
+  *(DeskDive `v0.5.2`'s own `deskdive connect opencode` additionally sets `"pool": true` and `"cwd"` when given an absolute binary path.)*
+- **OpenWork `v0.18.83` workspace** (`<workspace>/opencode.jsonc`, manual flat `mcp.<name>` example, UTF-8 without BOM):
   ```jsonc
   {
     "mcp": {
@@ -202,23 +214,23 @@ magpie-rust mcp add deskdive -- deskdive mcp
 
 ---
 
-## Isolated Headless Verification (No Model Spend, No Desktop UI)
-
-To verify a real client reads a `magpie-rust mcp-client` config without touching your real `$HOME` or spending model tokens:
+## Isolated Headless Verification (Single Binary, No Model Spend, No Desktop UI)
 
 ```bash
 TMP_HOME="$(mktemp -d)"
 TMP_PROJ="$(mktemp -d)"
 
-# 1. Connect Claude Code to a harmless local stdio MCP fixture
-magpie-rust --home "$TMP_HOME" mcp-client connect claude \
-  --project "$TMP_PROJ" \
-  --binary /path/to/harmless-stdio-fixture
+# 1. Register a harmless local stdio backend in the isolated home
+magpie-rust --home "$TMP_HOME" mcp add alpha -- python3 /path/to/local-echo-mcp.py alpha
 
-# 2. Verify real Claude Code reads .mcp.json and keeps it Pending approval (no auto-approve)
-(cd "$TMP_PROJ" && HOME="$TMP_HOME" claude mcp get magpie-rust)
+# 2. Connect Claude Code directly to the integrated magpie-rust binary
+magpie-rust --home "$TMP_HOME" mcp-client connect claude --project "$TMP_PROJ"
 
-# 3. Verify real Claude Code spawns the stdio fixture in isolated user scope (no model calls)
-magpie-rust --home "$TMP_HOME" mcp-client connect claude --binary /path/to/harmless-stdio-fixture
-(cd "$TMP_PROJ" && HOME="$TMP_HOME" claude mcp get magpie-rust)
+# 3. Verify real Claude Code reads .mcp.json and keeps it Pending approval (no auto-approve)
+(cd "$TMP_PROJ" && env -i PATH="$PATH" HOME="$TMP_HOME" claude mcp get magpie-rust)
+
+# 4. Verify real Claude Code spawns magpie-rust mcp serve in isolated user scope (zero model calls)
+magpie-rust --home "$TMP_HOME" mcp-client disconnect claude --project "$TMP_PROJ"
+magpie-rust --home "$TMP_HOME" mcp-client connect claude
+(cd "$TMP_PROJ" && env -i PATH="$PATH" HOME="$TMP_HOME" claude mcp get magpie-rust)
 ```

@@ -14,7 +14,7 @@
 //! `trust: true`, `permission: "allow"`, or sandbox bypasses.
 
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -176,7 +176,7 @@ pub(crate) fn resolve_target_path(client: ClientKind, scope: &Scope) -> PathReso
                     .unwrap_or_else(|| candidates[0].clone());
                 let notes = vec![
                     "OpenWork workspace MCP config uses opencode.jsonc / opencode.json / .opencode/opencode.json(c) (not .opencode/openwork.json or runtime.sqlite).".to_owned(),
-                    "OpenWork v0.18.83 merges static workspace MCP at highest precedence unless org policy sets isolateProjectConfig; reload the engine after edits.".to_owned(),
+                    "In OpenWork v0.18.83 inventory inspection, same-name runtime.sqlite entries (config.remote) shadow static config.project and report a collision; reload the engine after editing static workspace config.".to_owned(),
                 ];
                 PathResolution::Target { path, notes }
             }
@@ -357,6 +357,9 @@ pub(crate) fn inspect_entry(
     let Some(raw) = raw else {
         return Ok((EntryState::Absent, Vec::new()));
     };
+    if spec.client == ClientKind::Openwork && raw.starts_with('\u{feff}') {
+        return Err(openwork_bom_error());
+    }
     if raw.trim().is_empty() {
         return Ok((EntryState::Absent, Vec::new()));
     }
@@ -367,6 +370,28 @@ pub(crate) fn inspect_entry(
         }
         ClientKind::Opencode => inspect_opencode_json(spec, raw),
         ClientKind::Openwork => inspect_openwork_json(spec, raw),
+    }
+}
+
+pub(crate) fn openwork_bom_error() -> String {
+    "UTF-8 BOM (EF BB BF) detected in OpenWork workspace config: upstream OpenWork v0.18.83 `readJsoncFile` does not strip UTF-8 BOM and marks the file `invalid` (ignoring all MCP servers). Remove the BOM losslessly before connecting, e.g. `python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_bytes(p.read_bytes().removeprefix(b\"\\xef\\xbb\\xbf\"))' <path>` (or save as UTF-8 without BOM in your editor).".to_owned()
+}
+
+/// Returns `true` when `raw` has no remaining user keys, servers, or comments.
+pub(crate) fn has_no_user_content(client: ClientKind, raw: &str) -> bool {
+    match client {
+        ClientKind::Codex => {
+            let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+            if body.contains('#') {
+                return false;
+            }
+            body.trim().is_empty()
+                || body
+                    .parse::<DocumentMut>()
+                    .ok()
+                    .is_some_and(|doc| doc.is_empty())
+        }
+        _ => jsonc::has_no_user_content(raw),
     }
 }
 
@@ -455,18 +480,22 @@ pub(crate) fn keep_empty_container_for(client: ClientKind, scope: &Scope) -> boo
     )
 }
 
-fn is_magpie_binary_path(command: &str) -> bool {
-    let path = Path::new(command);
-    if let Ok(exe) = env::current_exe()
-        && exe == path
-    {
+fn same_binary(existing: &str, expected: &str) -> bool {
+    if existing == expected {
         return true;
     }
-    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    file_name.eq_ignore_ascii_case("magpie-rust")
-        || file_name.eq_ignore_ascii_case("magpie-rust.exe")
+    let existing_path = Path::new(existing);
+    let expected_path = Path::new(expected);
+    if existing_path.is_absolute()
+        && expected_path.is_absolute()
+        && let (Ok(a), Ok(b)) = (
+            fs::canonicalize(existing_path),
+            fs::canonicalize(expected_path),
+        )
+    {
+        return a == b;
+    }
+    false
 }
 
 fn matches_managed_args(args: &[String], client: ClientKind) -> bool {
@@ -489,17 +518,16 @@ fn classify_command_and_args(spec: &ServerSpec, command: &str, args: &[String]) 
     if command == spec.binary && args == spec.args {
         return EntryState::ManagedExact;
     }
-    if matches_managed_args(args, spec.client)
-        && (command == spec.binary || is_magpie_binary_path(command))
-    {
+    if matches_managed_args(args, spec.client) && same_binary(command, &spec.binary) {
         return EntryState::ManagedUpdateable {
             existing_command: command.to_owned(),
         };
     }
     EntryState::Conflict {
         reason: format!(
-            "existing '{}' entry points to `{command}` with args {args:?}, which is not owned by magpie-rust for client '{}'",
+            "existing '{}' entry points to `{command}` with args {args:?}, which does not match the target binary `{}` for client '{}'",
             SERVER_ENTRY_KEY,
+            spec.binary,
             spec.client.as_str()
         ),
     }
@@ -642,6 +670,9 @@ fn inspect_openwork_json(
     spec: &ServerSpec,
     raw: &str,
 ) -> Result<(EntryState, Vec<String>), String> {
+    if raw.starts_with('\u{feff}') {
+        return Err(openwork_bom_error());
+    }
     let root = jsonc::parse_value(raw)?;
     let Some(obj) = root.as_object() else {
         return Err("expected top-level JSON object".to_owned());
@@ -652,31 +683,22 @@ fn inspect_openwork_json(
     let Some(mcp) = mcp_val.as_object() else {
         return Err("expected `mcp` to be a JSON object".to_owned());
     };
-    let mut notes = Vec::new();
     if let Some(servers_val) = mcp.get("servers")
         && is_nested_servers_map(servers_val)
     {
-        if servers_val
-            .as_object()
-            .is_some_and(|s| s.contains_key(SERVER_ENTRY_KEY))
-        {
-            return Ok((
-                EntryState::Conflict {
-                    reason: format!(
-                        "found OpenCode v2 `mcp.servers.{SERVER_ENTRY_KEY}` in this workspace config; OpenWork v0.18.83 reads flat `mcp.<name>` directly and treats `mcp.servers` as a server key. Disconnect `opencode` first or keep OpenWork in a dedicated workspace."
-                    ),
-                },
-                notes,
-            ));
-        }
-        notes.push(
-            "Warning: this file contains an OpenCode v2 `mcp.servers` block, which OpenWork v0.18.83's flat `mcp.<name>` parser does not unpack.".to_owned(),
-        );
+        return Ok((
+            EntryState::Conflict {
+                reason: format!(
+                    "found OpenCode v2 nested `mcp.servers` map in this workspace config; upstream OpenWork v0.18.83 `getMcpConfig` enumerates object keys directly under `mcp` without unpacking `mcp.servers` (mixing flat `mcp.{SERVER_ENTRY_KEY}` here would expose `servers` as a bogus MCP entry). Use a flat OpenWork workspace file or bind `opencode` instead."
+                ),
+            },
+            Vec::new(),
+        ));
     }
     let Some(entry) = mcp.get(SERVER_ENTRY_KEY) else {
-        return Ok((EntryState::Absent, notes));
+        return Ok((EntryState::Absent, Vec::new()));
     };
-    Ok((classify_opencode_entry(spec, entry), notes))
+    Ok((classify_opencode_entry(spec, entry), Vec::new()))
 }
 
 fn inspect_codex_toml(spec: &ServerSpec, raw: &str) -> Result<(EntryState, Vec<String>), String> {
@@ -976,6 +998,34 @@ mod tests {
         let oc_val = jsonc::parse_value(&oc).unwrap();
         assert_eq!(oc_val["mcp"]["servers"]["magpie-rust"]["type"], "local");
         assert!(oc_val["mcp"].get("magpie-rust").is_none());
+    }
+
+    #[test]
+    fn rejects_different_binary_with_same_basename_as_conflict() {
+        let raw = r#"{"mcpServers":{"magpie-rust":{"command":"/different/magpie-rust","args":["mcp","serve","--client","claude"]}}}"#;
+        let s = spec(ClientKind::Claude);
+        let (state, _) = inspect_entry(&s, Some(raw)).unwrap();
+        assert!(
+            matches!(state, EntryState::Conflict { .. }),
+            "state: {state:?}"
+        );
+        assert!(plan_connect(&s, Some(raw)).is_err());
+        assert!(plan_disconnect(&s, Some(raw), false).is_err());
+    }
+
+    #[test]
+    fn openwork_rejects_utf8_bom_and_nested_mcp_servers() {
+        let s = spec(ClientKind::Openwork);
+        let bom_raw = "\u{feff}{\n  \"mcp\": {\n    \"magpie-rust\": {\n      \"type\": \"local\",\n      \"command\": [\"/opt/bin/magpie-rust\", \"mcp\", \"serve\", \"--client\", \"openwork\"]\n    }\n  }\n}\n";
+        let err = inspect_entry(&s, Some(bom_raw)).unwrap_err();
+        assert!(err.contains("UTF-8 BOM"), "err: {err}");
+        assert!(plan_connect(&s, Some(bom_raw)).is_err());
+        assert!(plan_disconnect(&s, Some(bom_raw), false).is_err());
+
+        let nested_raw = "{\n  \"mcp\": {\n    \"servers\": {\n      \"existing\": {\n        \"type\": \"local\",\n        \"command\": [\"other\"]\n      }\n    }\n  }\n}\n";
+        let (state, _) = inspect_entry(&s, Some(nested_raw)).unwrap();
+        assert!(matches!(state, EntryState::Conflict { .. }));
+        assert!(plan_connect(&s, Some(nested_raw)).is_err());
     }
 
     #[test]
