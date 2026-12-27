@@ -928,6 +928,8 @@ pub struct OAuthRefreshHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_code: Option<String>,
 }
 
@@ -938,10 +940,21 @@ impl OAuthRefreshHealth {
         }
         if self.last_refresh_ok == Some(false) {
             if !cfg.has_refresh_token()
+                || matches!(self.last_http_status, Some(401 | 403))
                 || matches!(
                     self.last_error_code.as_deref(),
                     Some(
-                        "invalid_grant" | "no_refresh_token" | "http_400" | "http_401" | "http_403"
+                        "invalid_grant"
+                            | "invalid_token"
+                            | "expired_token"
+                            | "revoked_token"
+                            | "unauthorized_client"
+                            | "invalid_client"
+                            | "access_denied"
+                            | "no_refresh_token"
+                            | "http_400"
+                            | "http_401"
+                            | "http_403"
                     )
                 )
             {
@@ -975,6 +988,12 @@ impl OAuthRefreshHealth {
             "last_error_code": self.last_error_code,
         })
     }
+}
+
+fn parse_refresh_http_status(err: &str) -> Option<u16> {
+    let rest = err.split("OAuth token refresh rejected (HTTP ").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u16>().ok()
 }
 
 fn classify_refresh_error_code(err: &str) -> String {
@@ -1082,11 +1101,13 @@ impl OAuthManager {
             Ok(_) => {
                 entry.success_count = entry.success_count.saturating_add(1);
                 entry.last_refresh_ok = Some(true);
+                entry.last_http_status = None;
                 entry.last_error_code = None;
             }
             Err(err) => {
                 entry.failure_count = entry.failure_count.saturating_add(1);
                 entry.last_refresh_ok = Some(false);
+                entry.last_http_status = parse_refresh_http_status(err);
                 entry.last_error_code = Some(classify_refresh_error_code(err));
             }
         }
@@ -2242,10 +2263,37 @@ mod tests {
             failure_count: 1,
             last_refresh_unix_ms: Some(1_800_000_000_000),
             last_refresh_ok: Some(false),
+            last_http_status: Some(400),
             last_error_code: Some("invalid_grant".into()),
         };
         assert_eq!(failed_health.state_label(&valid, now), "relogin_required");
+
+        // L1: HTTP 401 with non-invalid_grant error code (e.g. invalid_token or custom code) -> relogin_required
+        let err_401_invalid_token =
+            "OAuth token refresh rejected (HTTP 401 (invalid_token)). Run `codex login`.";
+        assert_eq!(parse_refresh_http_status(err_401_invalid_token), Some(401));
+        assert_eq!(
+            classify_refresh_error_code(err_401_invalid_token),
+            "invalid_token"
+        );
+        let auth_401_custom = OAuthRefreshHealth {
+            last_http_status: Some(401),
+            last_error_code: Some("session_revoked".into()),
+            ..failed_health.clone()
+        };
+        assert_eq!(auth_401_custom.state_label(&valid, now), "relogin_required");
+        let auth_401_invalid_token = OAuthRefreshHealth {
+            last_http_status: None,
+            last_error_code: Some("invalid_token".into()),
+            ..failed_health.clone()
+        };
+        assert_eq!(
+            auth_401_invalid_token.state_label(&valid, now),
+            "relogin_required"
+        );
+
         let degraded = OAuthRefreshHealth {
+            last_http_status: Some(503),
             last_error_code: Some("timeout".into()),
             ..failed_health
         };
@@ -2255,6 +2303,7 @@ mod tests {
             failure_count: 0,
             last_refresh_unix_ms: Some(1_800_000_000_000),
             last_refresh_ok: Some(true),
+            last_http_status: None,
             last_error_code: None,
         };
         assert_eq!(healthy.state_label(&valid, now), "healthy");

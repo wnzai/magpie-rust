@@ -145,43 +145,51 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 let win="today",errOnly=false,traceFilter="all",traces=[],quota={},statusData={},cooldowns=[],connected=false;
 const $=id=>document.getElementById(id);
 const labels={
-  today:["Today","今天"],all:["All","全部"],errors:["Errors only","仅错误"],export:["Export CSV","导出 CSV"],
-  refresh:["Refresh","刷新"],provider:["By Provider","按 Provider"],model:["By Model","按模型"],client:["By Client","按客户端"],
-  pool:["Providers, OAuth & Failover","Provider、订阅 OAuth 与故障转移"],tasks:["Task budgets","单任务预算进度"],
-  windows:["Upstream quotas & rate limits","上游配额与限流"],thresholds:["80% warn / 90% crit","80% 警告 / 90% 严重"],
-  stream:["Live requests","实时请求"],filterAll:["All","全部"],filterErrors:["Errors","错误"],
-  filterFailover:["Failovers","故障转移"],filterBlocked:["Blocked","拦截"],
-  local:["Local time","本地时间"],clientCol:["Client","客户端"],route:["Route","路由"],status:["Status","状态"],
-  duration:["TTFB / Total","首字节 / 总耗时"],tokens:["Tokens (In / Out / Cache)","Token（输入 / 输出 / 缓存）"],
-  cost:["Cost","费用"],flags:["Flags","标记"],empty:["No traffic in this window.","此时段暂无请求。"],
-  noRequests:["No requests yet.","暂无请求。"],noLimits:["No quota or rate-limit data yet.","暂无配额或限流数据。"],
-  spend:["Estimated cost","估算费用"],estimate:["Costs are estimates for reference only and may differ from actual billing.","费用仅供估算参考，不等同于实际账单扣款。"],
-  unpriced:["Unpriced","未定价"],requests:["client requests","次客户端请求"],attempts:["upstream attempts","次上游尝试"],
-  io:["Tokens (In / Out)","Token（输入 / 输出）"],total:["Total","总计"],cache:["Cache savings","缓存节省"],hit:["Hit rate","命中率"],
-  burn:["Burn rate","消耗速率"],observed:["Observed","观察时长"],cooldown:["429 cooldown","429 冷却"],
-  resets:["Resets in","重置倒计时"],left:["left","剩余"],connected:["SSE connected","SSE 已连接"],reconnecting:["Reconnecting…","正在重连…"],
-  light:["Light","亮色"],dark:["Dark","暗色"],read:["Read","读取"],write:["Write","写入"],
-  serving:["Serving","当前服务"],disabled:["Disabled","已停用"],hybrid:["Hybrid · Sub → API","混合 · 订阅→API"],
-  valid:["Valid","有效"],expiring:["Expiring soon","即将过期"],expired:["Expired","已过期"],
-  refreshReq:["Refresh needed","待刷新"],relogin:["Relogin required","需重新登录"],healthy:["Refresh ok","刷新健康"],
-  ready:["Auto-refresh ready","自动刷新就绪"],manual:["Re-import only","仅手动导入"],
-  expIn:["expires in","过期倒计时"],expAgo:["expired","已过期"],src:["source","来源"],
-  reqBudget:["Requests","请求预算"],bytesBudget:["Input bytes","输入字节"]
+  today:["Today","今天","今天"],all:["All","全部","全部"],errors:["Errors only","仅错误","僅錯誤"],export:["Export CSV","导出 CSV","匯出 CSV"],
+  refresh:["Refresh","刷新","重新整理"],provider:["By Provider","按 Provider","按 Provider"],model:["By Model","按模型","按模型"],client:["By Client","按客户端","按用戶端"],
+  pool:["Providers, OAuth & Failover","Provider、订阅 OAuth 与故障转移","Provider、訂閱 OAuth 與容錯移轉"],tasks:["Task budgets","单任务预算进度","單任務預算進度"],
+  windows:["Upstream quotas & rate limits","上游配额与限流","上游額度與限流"],thresholds:["80% warn / 90% crit","80% 警告 / 90% 严重","80% 警告 / 90% 嚴重"],
+  stream:["Live requests","实时请求","即時請求"],filterAll:["All","全部","全部"],filterErrors:["Errors","错误","錯誤"],
+  filterFailover:["Failovers","故障转移","容錯移轉"],filterBlocked:["Blocked","拦截","攔截"],
+  local:["Local time","本地时间","本地時間"],clientCol:["Client","客户端","用戶端"],route:["Route","路由","路由"],status:["Status","状态","狀態"],
+  duration:["TTFB / Total","首字节 / 总耗时","首字節 / 總耗時"],tokens:["Tokens (In / Out / Cache)","Token（输入 / 输出 / 缓存）","Token（輸入 / 輸出 / 快取）"],
+  cost:["Cost","费用","費用"],flags:["Flags","标记","標記"],empty:["No traffic in this window.","此时段暂无请求。","此時段暫無請求。"],
+  noRequests:["No requests yet.","暂无请求。","暫無請求。"],noLimits:["No quota or rate-limit data yet.","暂无配额或限流数据。","暫無額度或限流資料。"],
+  spend:["Estimated cost","估算费用","估算費用"],estimate:["Costs are estimates for reference only and may differ from actual billing.","费用仅供估算参考，不等同于实际账单扣款。","費用僅供估算參考，不等同於實際帳單扣款。"],
+  unpriced:["Unpriced","未定价","未定價"],requests:["client requests","次客户端请求","次用戶端請求"],attempts:["upstream attempts","次上游尝试","次上游嘗試"],
+  io:["Tokens (In / Out)","Token（输入 / 输出）","Token（輸入 / 輸出）"],total:["Total","总计","總計"],cache:["Cache savings","缓存节省","快取節省"],hit:["Hit rate","命中率","命中率"],
+  burn:["Burn rate","消耗速率","消耗速率"],observed:["Observed","观察时长","觀察時間"],cooldown:["429 cooldown","429 冷却","429 冷卻"],
+  resets:["Resets in","重置倒计时","重置倒數"],left:["left","剩余","剩餘"],connected:["SSE connected","SSE 已连接","SSE 已連線"],reconnecting:["Reconnecting…","正在重连…","正在重連…"],
+  light:["Light","亮色","淺色"],dark:["Dark","暗色","深色"],read:["Read","读取","讀取"],write:["Write","写入","寫入"],
+  serving:["Serving","当前服务","目前服務"],disabled:["Disabled","已停用","已停用"],hybrid:["Hybrid · Sub → API","混合 · 订阅→API","混合 · 訂閱→API"],
+  valid:["Valid","有效","有效"],expiring:["Expiring soon","即将过期","即將過期"],expired:["Expired","已过期","已過期"],
+  refreshReq:["Refresh needed","待刷新","待更新"],relogin:["Relogin required","需重新登录","需重新登入"],healthy:["Refresh ok","刷新健康","更新健康"],
+  ready:["Auto-refresh ready","自动刷新就绪","自動更新就緒"],manual:["Re-import only","仅手动导入","僅手動匯入"],
+  expIn:["expires in","过期倒计时","過期倒數"],expAgo:["expired","已过期","已過期"],src:["source","来源","來源"],
+  reqBudget:["Requests","请求预算","請求預算"],bytesBudget:["Input bytes","输入字节","輸入位元組"]
 };
 const system=matchMedia("(prefers-color-scheme:dark)");
 function stored(key){try{return localStorage.getItem("magpie.dashboard."+key)}catch{return null}}
 function save(key,value){try{localStorage.setItem("magpie.dashboard."+key,value)}catch{}}
-let zh=(stored("lang")||navigator.language).startsWith("zh");
-const t=key=>labels[key][zh?1:0];
+function detectLang(raw){
+  const s=String(raw||"en").toLowerCase();
+  if(s.startsWith("zh")){return /-(tw|hk|mo|hant)/.test(s)?"zh-TW":"zh-CN";}
+  return "en";
+}
+const LANGS=["en","zh-CN","zh-TW"];
+const LANG_NEXT={"en":"中文","zh-CN":"繁體","zh-TW":"English"};
+let lang=detectLang(stored("lang")||navigator.language);
+const langIdx=()=>lang==="zh-TW"?2:lang==="zh-CN"?1:0;
+const t=key=>labels[key][langIdx()];
 function theme(value){
   const dark=value?value==="dark":system.matches;
   document.documentElement.dataset.theme=dark?"dark":"light";
   $("theme").textContent=t(dark?"light":"dark");
 }
 function language(){
-  document.documentElement.lang=zh?"zh-CN":"en";
+  document.documentElement.lang=lang;
   document.querySelectorAll("[data-label]").forEach(el=>el.textContent=t(el.dataset.label));
-  $("language").textContent=zh?"English":"中文";
+  $("language").textContent=LANG_NEXT[lang]||"English";
   theme(stored("theme"));
   renderQuota();
   renderStatusPanels();
@@ -191,7 +199,7 @@ function language(){
 }
 $("theme").onclick=()=>{const value=document.documentElement.dataset.theme==="dark"?"light":"dark";save("theme",value);theme(value);};
 system.addEventListener("change",()=>theme(stored("theme")));
-$("language").onclick=()=>{zh=!zh;save("lang",zh?"zh-CN":"en");language()};
+$("language").onclick=()=>{lang=LANGS[(LANGS.indexOf(lang)+1)%LANGS.length];save("lang",lang);language()};
 $("refresh-btn").onclick=()=>refresh();
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtTok=n=>!Number.isFinite(n)?"0":n>=1e6?(n/1e6).toFixed(2)+"M":n>=1e3?(n/1e3).toFixed(1)+"k":String(n||0);
@@ -329,7 +337,7 @@ function renderQuota(){
   const attempts=tot.upstream_attempts??tot.requests??0;
   const requests=tot.client_requests??Math.max(0,attempts-(tot.failovers||0));
   const totalTok=tot.total_tokens??((tot.input_tokens||0)+(tot.output_tokens||0));
-  const count=(n,key)=>n+" "+(n===1&&!zh?t(key).slice(0,-1):t(key));
+  const count=(n,key)=>n+" "+(n===1&&lang==="en"?t(key).slice(0,-1):t(key));
   const rateAvailable=b.samples==null||b.samples>=2||b.observed_seconds>=60;
   const rateCost=b.unpriced_requests&&!b.usd_per_hour?t("unpriced"):fmtUsd(b.usd_per_hour)+"/hr"+(b.unpriced_requests?" + "+t("unpriced"):"");
   const observation=fmtSec(b.observed_seconds??(b.window_minutes||0)*60);

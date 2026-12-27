@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, OpenOptions},
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
@@ -509,10 +509,35 @@ fn open_jsonl_for_append(path: &Path) -> io::Result<fs::File> {
     if resolved.is_symlink {
         crate::paths::ensure_writable(&resolved.write_path)?;
     }
-    OpenOptions::new()
+    match OpenOptions::new()
         .create(!resolved.exists)
+        .read(true)
         .append(true)
-        .open(resolved.write_path)
+        .open(&resolved.write_path)
+    {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => OpenOptions::new()
+            .create(!resolved.exists)
+            .append(true)
+            .open(resolved.write_path),
+        Err(err) => Err(err),
+    }
+}
+
+/// Returns `true` when `file` is non-empty and its final byte is NOT `b'\n'`
+/// (e.g. an incomplete trailing line left behind by a power loss or crash).
+fn file_missing_trailing_newline(file: &mut fs::File, orig_len: Option<u64>) -> bool {
+    let Some(len) = orig_len.filter(|&n| n > 0) else {
+        return false;
+    };
+    let _ = len;
+    if file.seek(SeekFrom::End(-1)).is_err() {
+        return false;
+    }
+    let mut last = [0u8; 1];
+    let missing = file.read_exact(&mut last).is_ok() && last[0] != b'\n';
+    let _ = file.seek(SeekFrom::End(0));
+    missing
 }
 
 /// Atomically clears persisted usage ledger files and bumps the reset epoch under
@@ -574,6 +599,7 @@ struct LedgerState {
     state_dirty: bool,
     last_state_flush: Option<Instant>,
     jsonl_bytes_on_disk: Option<u64>,
+    tail_newline_verified: bool,
 }
 
 pub struct UsageLedger {
@@ -625,6 +651,7 @@ impl UsageLedger {
                 state_dirty: false,
                 last_state_flush: None,
                 jsonl_bytes_on_disk,
+                tail_newline_verified: false,
             }),
         }
     }
@@ -638,6 +665,7 @@ impl UsageLedger {
             state.state_dirty = false;
             state.last_state_flush = None;
             state.jsonl_bytes_on_disk = Some(0);
+            state.tail_newline_verified = false;
             state.seen_epoch = disk_epoch;
         }
     }
@@ -661,9 +689,18 @@ impl UsageLedger {
                 match open_jsonl_for_append(jsonl) {
                     Ok(mut file) => {
                         let orig_len = file.metadata().map(|m| m.len()).ok();
-                        let total_bytes: usize =
-                            state.pending_jsonl.iter().map(|line| line.len() + 1).sum();
+                        let need_leading_nl = !state.tail_newline_verified
+                            && file_missing_trailing_newline(&mut file, orig_len);
+                        let total_bytes: usize = usize::from(need_leading_nl)
+                            + state
+                                .pending_jsonl
+                                .iter()
+                                .map(|line| line.len() + 1)
+                                .sum::<usize>();
                         let mut buf = Vec::with_capacity(total_bytes);
+                        if need_leading_nl {
+                            buf.push(b'\n');
+                        }
                         for line in &state.pending_jsonl {
                             buf.extend_from_slice(line.as_bytes());
                             buf.push(b'\n');
@@ -671,6 +708,7 @@ impl UsageLedger {
                         match file.write_all(&buf).and_then(|()| file.flush()) {
                             Ok(()) => {
                                 state.pending_jsonl.clear();
+                                state.tail_newline_verified = true;
                                 if let Some(len) = orig_len {
                                     state.jsonl_bytes_on_disk =
                                         Some(len.saturating_add(buf.len() as u64));
@@ -683,6 +721,7 @@ impl UsageLedger {
                                     let _ = file.set_len(len);
                                     state.jsonl_bytes_on_disk = Some(len);
                                 }
+                                state.tail_newline_verified = false;
                                 state.state_dirty = true;
                                 if log_errors {
                                     crate::paths::write_stderr_line(json!({
@@ -2939,5 +2978,54 @@ mod tests {
             windows["today"]["by_client"]["Codex"]["total_tokens"],
             4_500
         );
+    }
+
+    #[test]
+    fn truncated_jsonl_tail_without_newline_separates_next_batch_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl_path = dir.path().join("usage.jsonl");
+        let state_path = dir.path().join("usage-state.json");
+        let make_ctx = || {
+            test_ctx(
+                "anthropic",
+                None,
+                "claude",
+                None,
+                Some("claude-sonnet-4-6"),
+                pricing::resolve_price(&BTreeMap::new(), "anthropic", Some("claude-sonnet-4-6")),
+            )
+        };
+
+        {
+            let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+            let ctx = make_ctx();
+            ledger.record_completion(&ctx, 200, false, 100, Some(100), Some(20));
+        }
+
+        // Simulate a mid-write crash / power loss that left a partial JSON line with NO '\n'.
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&jsonl_path)
+                .unwrap();
+            f.write_all(br#"{"time_unix_ms":123,"provider":"broken-partial"#)
+                .unwrap();
+        }
+
+        // Reopen ledger and record two new completions; the first append must insert a leading
+        // newline so the new events are NOT concatenated onto the truncated line.
+        {
+            let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+            let ctx = make_ctx();
+            ledger.record_completion(&ctx, 200, false, 100, Some(200), Some(30));
+            ledger.record_completion(&ctx, 200, false, 100, Some(300), Some(40));
+        }
+
+        // Remove cached snapshot to force full JSONL replay and verify both post-restart events survived.
+        let _ = fs::remove_file(&state_path);
+        let replayed = replay_jsonl(&jsonl_path).expect("replay jsonl");
+        assert_eq!(replayed.totals.requests, 3);
+        assert_eq!(replayed.totals.input_tokens, 600);
+        assert_eq!(replayed.totals.output_tokens, 90);
     }
 }

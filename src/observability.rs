@@ -64,12 +64,21 @@ pub struct RateLimitWindow {
     pub captured_unix_ms: u128,
 }
 
+/// Maximum future horizon accepted for passively captured rate-limit reset timestamps
+/// (365 days in milliseconds). Guarantees `reset_unix_ms` stays far below `u64::MAX`
+/// and JS `Number.MAX_SAFE_INTEGER`, preventing JSON serialization panics or wraparound
+/// if an upstream sends an absurd reset header (e.g. `999999999999999999999999999s`).
+pub const MAX_RESET_HORIZON_MS: u128 = 365 * 86_400 * 1_000;
+
 impl RateLimitWindow {
     pub fn with_dynamic_countdown(&self, now_ms: u128) -> Self {
         let mut out = self.clone();
-        out.reset_in_seconds = out
-            .reset_unix_ms
-            .map(|reset| (reset.saturating_sub(now_ms).div_ceil(1_000)) as u64);
+        out.reset_in_seconds = out.reset_unix_ms.map(|reset| {
+            reset
+                .saturating_sub(now_ms)
+                .div_ceil(1_000)
+                .min(u128::from(u64::MAX)) as u64
+        });
         out
     }
 
@@ -385,32 +394,56 @@ fn header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
 fn header_f64(headers: &HeaderMap, names: &[&str]) -> Option<f64> {
     header_str(headers, names)
         .and_then(|s| s.trim_end_matches('%').trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// Parses RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`), unix epoch seconds/millis, or duration
-/// strings (`1m30s`, `450ms`, `2h5m`, `60s`, `60`) into a UNIX millisecond timestamp.
+/// strings (`1m30s`, `450ms`, `2h5m`, `60s`, `60`) into a bounded UNIX millisecond timestamp.
 pub fn parse_reset_timestamp_ms(raw: &str, now_ms: u128) -> Option<u128> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
+    let max_ts = now_ms
+        .saturating_add(MAX_RESET_HORIZON_MS)
+        .min(u128::from(u64::MAX));
     if let Some(ts) = parse_rfc3339_utc_ms(s) {
-        return Some(ts);
+        return Some(ts.min(max_ts));
     }
     if let Ok(num) = s.parse::<f64>()
         && num.is_finite()
         && num >= 0.0
     {
         if num >= 1_000_000_000_000.0 {
-            return Some(num as u128);
+            let clamped = if num >= max_ts as f64 {
+                max_ts
+            } else {
+                num.round() as u128
+            };
+            return Some(clamped);
         }
         if num >= 1_000_000_000.0 {
-            return Some((num * 1000.0) as u128);
+            let ms = num * 1000.0;
+            let clamped = if !ms.is_finite() || ms >= max_ts as f64 {
+                max_ts
+            } else {
+                ms.round() as u128
+            };
+            return Some(clamped);
         }
-        return Some(now_ms.saturating_add((num * 1000.0).round() as u128));
+        let dur_ms = num * 1000.0;
+        let clamped_dur = if !dur_ms.is_finite() || dur_ms >= MAX_RESET_HORIZON_MS as f64 {
+            MAX_RESET_HORIZON_MS
+        } else {
+            dur_ms.round() as u128
+        };
+        return Some(now_ms.saturating_add(clamped_dur).min(max_ts));
     }
-    parse_duration_ms(s).map(|dur| now_ms.saturating_add(dur))
+    parse_duration_ms(s).map(|dur| {
+        now_ms
+            .saturating_add(dur.min(MAX_RESET_HORIZON_MS))
+            .min(max_ts)
+    })
 }
 
 fn parse_rfc3339_utc_ms(s: &str) -> Option<u128> {
@@ -476,6 +509,9 @@ fn parse_duration_ms(s: &str) -> Option<u128> {
             return None;
         }
         let val: f64 = s[num_start..i].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
         let unit_start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
             i += 1;
@@ -489,20 +525,36 @@ fn parse_duration_ms(s: &str) -> Option<u128> {
             "d" => 86_400_000.0,
             _ => return None,
         };
-        total_ms += val * mult_ms;
+        let seg_ms = val * mult_ms;
+        if !seg_ms.is_finite() || seg_ms < 0.0 {
+            total_ms = MAX_RESET_HORIZON_MS as f64;
+        } else {
+            total_ms = (total_ms + seg_ms).min(MAX_RESET_HORIZON_MS as f64);
+        }
         matched_any = true;
     }
-    matched_any.then_some(total_ms.round() as u128)
+    if !matched_any || !total_ms.is_finite() || total_ms < 0.0 {
+        return None;
+    }
+    if total_ms >= MAX_RESET_HORIZON_MS as f64 {
+        Some(MAX_RESET_HORIZON_MS)
+    } else {
+        Some(total_ms.round() as u128)
+    }
 }
 
 fn compute_used_percent(limit: Option<f64>, remaining: Option<f64>) -> Option<f64> {
     match (limit, remaining) {
-        (Some(l), Some(r)) if l > 0.0 => {
+        (Some(l), Some(r)) if l > 0.0 && r >= 0.0 => {
             let pct = (((l - r).max(0.0) / l) * 100.0).clamp(0.0, 100.0);
             Some((pct * 10.0).round() / 10.0)
         }
         _ => None,
     }
+}
+
+fn saturating_countdown_secs(reset_unix_ms: Option<u128>, now_ms: u128) -> Option<u64> {
+    reset_unix_ms.map(|r| (r.saturating_sub(now_ms) / 1_000).min(u128::from(u64::MAX)) as u64)
 }
 
 /// Passively parses well-known upstream rate-limit and subscription headers.
@@ -520,8 +572,7 @@ pub fn parse_rate_limit_headers(
                 header_str(headers, reset_hdrs).and_then(|v| parse_reset_timestamp_ms(v, now_ms));
             if limit.is_some() || remaining.is_some() {
                 let used_percent = compute_used_percent(limit, remaining);
-                let reset_in_seconds =
-                    reset_unix_ms.map(|r| (r.saturating_sub(now_ms) / 1_000) as u64);
+                let reset_in_seconds = saturating_countdown_secs(reset_unix_ms, now_ms);
                 out.push(RateLimitWindow {
                     provider: provider.to_owned(),
                     window: window.to_owned(),
@@ -623,7 +674,7 @@ pub fn parse_rate_limit_headers(
                 used_percent: Some(pct),
                 unit: Some("%".to_owned()),
                 reset_unix_ms,
-                reset_in_seconds: reset_unix_ms.map(|r| (r.saturating_sub(now_ms) / 1_000) as u64),
+                reset_in_seconds: saturating_countdown_secs(reset_unix_ms, now_ms),
                 captured_unix_ms: now_ms,
             });
         }
@@ -662,7 +713,7 @@ pub fn parse_rate_limit_headers(
                 used_percent: Some(pct),
                 unit: Some("%".to_owned()),
                 reset_unix_ms,
-                reset_in_seconds: reset_unix_ms.map(|r| (r.saturating_sub(now_ms) / 1_000) as u64),
+                reset_in_seconds: saturating_countdown_secs(reset_unix_ms, now_ms),
                 captured_unix_ms: now_ms,
             });
         }
@@ -769,9 +820,11 @@ pub fn evaluate_alerts(
         let Some((severity, threshold_percent)) = classify_threshold(pct) else {
             continue;
         };
-        let reset_in = w
-            .reset_unix_ms
-            .map(|r| r.saturating_sub(now_ms).div_ceil(1_000) as u64);
+        let reset_in = w.reset_unix_ms.map(|r| {
+            r.saturating_sub(now_ms)
+                .div_ceil(1_000)
+                .min(u128::from(u64::MAX)) as u64
+        });
         let reset_suffix = reset_in
             .map(|s| format!(", resets in {}", format_countdown(s)))
             .unwrap_or_default();
@@ -1201,5 +1254,98 @@ mod tests {
         // Automatically recovers once deadline passes.
         assert_eq!(store.remaining_ms_at("acct-a", now + 60_000), None);
         assert!(store.snapshot_at(now + 60_000).is_empty());
+    }
+
+    #[test]
+    fn huge_reset_headers_are_clamped_and_serialize_safely_without_panic() {
+        let now = 1_798_200_000_000u128;
+        let max_ts = now + MAX_RESET_HORIZON_MS;
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-ratelimit-limit-tokens",
+            HeaderValue::from_static("100000"),
+        );
+        h.insert(
+            "x-ratelimit-remaining-tokens",
+            HeaderValue::from_static("50000"),
+        );
+        h.insert(
+            "x-ratelimit-reset-tokens",
+            HeaderValue::from_static("999999999999999999999999999s"),
+        );
+        h.insert(
+            "x-ratelimit-limit-requests",
+            HeaderValue::from_static("100"),
+        );
+        h.insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("50"),
+        );
+        h.insert(
+            "x-ratelimit-reset-requests",
+            HeaderValue::from_static("1e20"),
+        );
+        h.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("40"),
+        );
+        h.insert(
+            "x-codex-primary-reset-after-seconds",
+            HeaderValue::from_static("1e308"),
+        );
+        h.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("0.5"),
+        );
+        h.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            HeaderValue::from_static("999999999999999999999999999999999999999d"),
+        );
+
+        let wins = parse_rate_limit_headers("evil-upstream", &h, now);
+        assert_eq!(wins.len(), 4);
+        for w in &wins {
+            let reset = w.reset_unix_ms.expect("clamped reset timestamp");
+            assert!(reset <= max_ts, "reset {reset} exceeded horizon {max_ts}");
+            assert!(reset <= u128::from(u64::MAX), "reset must fit in u64/JSON");
+            let dyn_win = w.with_dynamic_countdown(now);
+            assert!(dyn_win.reset_in_seconds.unwrap() <= (MAX_RESET_HORIZON_MS / 1_000) as u64 + 1);
+            // Must serialize via serde_json::json! without panicking ("number out of range").
+            let serialized = serde_json::json!({ "window": dyn_win });
+            assert!(serialized["window"]["reset_unix_ms"].as_u64().is_some());
+        }
+
+        // Direct parse_reset_timestamp_ms edge cases
+        assert_eq!(
+            parse_reset_timestamp_ms("9999-12-31T23:59:59Z", now),
+            Some(max_ts)
+        );
+        assert_eq!(parse_reset_timestamp_ms("1e20", now), Some(max_ts));
+        assert_eq!(parse_reset_timestamp_ms("-50s", now), None);
+        assert_eq!(parse_reset_timestamp_ms("NaNs", now), None);
+    }
+
+    #[test]
+    fn negative_rate_limit_headers_are_rejected() {
+        let now = 1_798_200_000_000u128;
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-limit-tokens", HeaderValue::from_static("-100"));
+        h.insert(
+            "x-ratelimit-remaining-tokens",
+            HeaderValue::from_static("-50"),
+        );
+        h.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            HeaderValue::from_static("-0.5"),
+        );
+        h.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("-12.5"),
+        );
+        let wins = parse_rate_limit_headers("bad-neg", &h, now);
+        assert!(
+            wins.is_empty(),
+            "negative headers must be rejected: {wins:?}"
+        );
     }
 }

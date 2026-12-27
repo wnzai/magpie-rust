@@ -230,16 +230,47 @@ pub async fn managed_gateway_info(
     None
 }
 
+async fn termination_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
 pub async fn shutdown() {
     let Some(path) = env::var_os(LEASE) else {
-        return std::future::pending().await;
+        termination_signal().await;
+        return;
     };
     let pid = std::process::id().to_string();
-    loop {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if fs::read_to_string(&path).as_deref().ok() != Some(&pid) {
-            return;
+    let lease_watcher = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if fs::read_to_string(&path).as_deref().ok() != Some(&pid) {
+                return;
+            }
         }
+    };
+    tokio::select! {
+        () = lease_watcher => {}
+        () = termination_signal() => {}
     }
 }
 

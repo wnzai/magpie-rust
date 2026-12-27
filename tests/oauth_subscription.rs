@@ -1081,3 +1081,90 @@ fn readmes_document_subscription_import_and_storage() {
         assert!(!readme.contains("不支持 OAuth 订阅登录"));
     }
 }
+
+#[tokio::test]
+async fn oauth_401_non_invalid_grant_refresh_failure_marks_relogin_required() {
+    let home = tempfile::tempdir().unwrap();
+    let expired_exp = now_unix_s().saturating_sub(60);
+    let expired_tok = mock_jwt(expired_exp, "acct-401-l1", "plus");
+
+    // Token endpoint returns HTTP 401 with {"error":"invalid_token"} (not invalid_grant).
+    let tok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tok_addr = tok_listener.local_addr().unwrap();
+    let tok_task = tokio::spawn(async move {
+        let app = Router::new().fallback(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "invalid_token"})),
+            )
+        });
+        axum::serve(tok_listener, app).await.unwrap();
+    });
+
+    let auth_path = home.path().join("codex-auth.json");
+    fs::write(
+        &auth_path,
+        serde_json::to_string(&json!({
+            "tokens": {
+                "access_token": expired_tok,
+                "refresh_token": "rt-revoked-l1",
+                "account_id": "acct-401-l1"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    run_ok(
+        home.path(),
+        &[
+            "auth",
+            "import",
+            "codex",
+            "--from",
+            auth_path.to_str().unwrap(),
+            "--base-url",
+            "http://127.0.0.1:1/backend-api/codex",
+            "--token-url",
+            &format!("http://{tok_addr}/oauth/token"),
+        ],
+    );
+
+    let gw = RunningGateway::start(home.path(), &[]).await;
+    let client = http_client();
+    let r = client
+        .post(gw.url("/v1/responses"))
+        .json(&json!({
+            "model": "codex-oauth/gpt-5.3-codex",
+            "input": "trigger refresh"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let st: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_p = st["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "codex-oauth")
+        .unwrap();
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["state"],
+        "relogin_required"
+    );
+    assert_eq!(
+        codex_p["oauth"]["refresh_health"]["last_error_code"],
+        "invalid_token"
+    );
+
+    tok_task.abort();
+}

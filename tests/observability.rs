@@ -116,8 +116,17 @@ impl Drop for RunningGateway {
     }
 }
 
+fn utc_day_number() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 86_400
+}
+
 #[tokio::test]
 async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_csv() {
+    let start_day = utc_day_number();
     let home = tempfile::tempdir().unwrap();
     let secret_ant = "sk-ant-obs-secret-99999999999999999999";
     let secret_oai = "sk-oai-obs-secret-88888888888888888888";
@@ -380,12 +389,21 @@ async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_c
         "/api/status leaked oai secret"
     );
     let status_json: Value = serde_json::from_str(&status_text).unwrap();
-    assert!(
-        status_json["usage_windows"]["today"]["requests"]
-            .as_u64()
-            .unwrap()
-            >= 6
-    );
+    if utc_day_number() == start_day {
+        assert!(
+            status_json["usage_windows"]["today"]["requests"]
+                .as_u64()
+                .unwrap()
+                >= 6
+        );
+    } else {
+        assert!(
+            status_json["usage_windows"]["all"]["requests"]
+                .as_u64()
+                .unwrap()
+                >= 6
+        );
+    }
     assert!(
         status_json["usage_ledger"]["totals"]["cache_read_tokens"]
             .as_u64()
@@ -526,7 +544,7 @@ async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_c
     );
 
     let api_csv = client
-        .get(gw.url("/api/quota?window=today&format=csv"))
+        .get(gw.url("/api/quota?window=all&format=csv"))
         .send()
         .await
         .unwrap()
@@ -534,13 +552,39 @@ async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_c
         .await
         .unwrap();
     assert!(api_csv.starts_with("window,dimension,name,requests,"));
-    assert!(api_csv.contains("today,model,claude-sonnet-4-6,"));
-    assert!(api_csv.contains("today,client,Claude Code,"));
+    assert!(api_csv.contains("all,model,claude-sonnet-4-6,"));
+    assert!(api_csv.contains("all,client,Claude Code,"));
     assert!(!api_csv.contains(secret_ant));
     assert!(!api_csv.contains(secret_oai));
+    if utc_day_number() == start_day {
+        let api_today_csv = client
+            .get(gw.url("/api/quota?window=today&format=csv"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(api_today_csv.contains("today,model,claude-sonnet-4-6,"));
+        assert!(api_today_csv.contains("today,client,Claude Code,"));
+    }
 
     let dash = client.get(gw.url("/dashboard")).send().await.unwrap();
     assert_eq!(dash.status(), StatusCode::OK);
+    assert_eq!(
+        dash.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(
+        dash.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(
+                |csp| csp.contains("default-src 'none'") && csp.contains("connect-src 'self'")
+            )
+    );
     let dash_html = dash.text().await.unwrap();
     assert!(dash_html.contains("Magpie-Rust") && dash_html.contains("/api/events"));
 
@@ -561,6 +605,15 @@ async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_c
     assert!(q_human.contains("Upstream Rate-Limit Windows"), "{q_human}");
     assert!(q_human.contains("CRITICAL"), "{q_human}");
 
+    let q_csv_all = run_ok(
+        home.path(),
+        &["quota", "--by-model", "--export", "csv", "--offline"],
+        &cli_env,
+    );
+    assert!(q_csv_all.starts_with("window,dimension,name,requests,"));
+    assert!(q_csv_all.contains("all,model,claude-sonnet-4-6,"));
+    assert!(!q_csv_all.contains(",client,"));
+
     let q_csv = run_ok(
         home.path(),
         &[
@@ -574,7 +627,9 @@ async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_c
         &cli_env,
     );
     assert!(q_csv.starts_with("window,dimension,name,requests,"));
-    assert!(q_csv.contains("today,model,claude-sonnet-4-6,"));
+    if utc_day_number() == start_day {
+        assert!(q_csv.contains("today,model,claude-sonnet-4-6,"));
+    }
     assert!(!q_csv.contains(",client,"));
 
     let q_watch = run_ok(
@@ -620,6 +675,7 @@ async fn full_observability_pipeline_cache_failover_ratelimits_alerts_tail_and_c
 
 #[tokio::test]
 async fn track_b_token_breakdown_task_budget_failover_trace_and_cli_status() {
+    let start_day = utc_day_number();
     let home = tempfile::tempdir().unwrap();
 
     // Primary returns 429 with standard OpenAI/generic rate-limit headers + Retry-After: 45
@@ -812,9 +868,15 @@ async fn track_b_token_breakdown_task_budget_failover_trace_and_cli_status() {
         31_000
     );
     assert_eq!(
-        st["usage_windows"]["today"]["by_provider"]["prov-backup"]["total_tokens"],
+        st["usage_windows"]["all"]["by_provider"]["prov-backup"]["total_tokens"],
         31_000
     );
+    if utc_day_number() == start_day {
+        assert_eq!(
+            st["usage_windows"]["today"]["by_provider"]["prov-backup"]["total_tokens"],
+            31_000
+        );
+    }
 
     // Per-task budget progress + tokens + USD cost
     let task = st["tasks"]
@@ -883,4 +945,235 @@ async fn track_b_token_breakdown_task_budget_failover_trace_and_cli_status() {
         cli_tail.contains("failover:prov-primary(http_429)"),
         "{cli_tail}"
     );
+}
+
+#[tokio::test]
+async fn audit_regressions_h1_m1_l2_extreme_and_negative_headers_and_dashboard_security() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Upstream sends extreme reset headers (H1) AND negative rate-limit headers (M1).
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let mut h = HeaderMap::new();
+            h.insert(
+                "x-ratelimit-limit-tokens",
+                HeaderValue::from_static("100000"),
+            );
+            h.insert(
+                "x-ratelimit-remaining-tokens",
+                HeaderValue::from_static("50000"),
+            );
+            h.insert(
+                "x-ratelimit-reset-tokens",
+                HeaderValue::from_static("999999999999999999999999999s"),
+            );
+            h.insert(
+                "x-ratelimit-limit-requests",
+                HeaderValue::from_static("-10"),
+            );
+            h.insert(
+                "x-ratelimit-remaining-requests",
+                HeaderValue::from_static("-5"),
+            );
+            h.insert(
+                "x-ratelimit-reset-requests",
+                HeaderValue::from_static("1e20"),
+            );
+            h.insert(
+                "anthropic-ratelimit-unified-5h-utilization",
+                HeaderValue::from_static("-0.5"),
+            );
+            (
+                StatusCode::OK,
+                h,
+                Json(json!({
+                    "id": "msg_h1_m1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 100, "output_tokens": 20}
+                })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "edge-prov",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{addr}"),
+            "--api-key",
+            "sk-edge-secret",
+            "--models",
+            "claude-sonnet-4-6",
+        ],
+        &[],
+    );
+
+    let gw = RunningGateway::start(home.path(), &[]).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(gw.url("/v1/messages"))
+        .json(&json!({
+            "model": "edge-prov/claude-sonnet-4-6",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.text().await.unwrap();
+
+    // H1: /api/status and /api/quota must NOT panic on extreme reset timestamps.
+    for ep in ["/api/status", "/api/quota?window=all&offline=true"] {
+        let r = client.get(gw.url(ep)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{ep} failed");
+        let doc: Value = r.json().await.unwrap();
+        let rls = doc["rate_limits"].as_array().unwrap();
+        // M1: negative requests & unified_5h windows rejected; only valid tokens window remains.
+        assert_eq!(rls.len(), 1, "unexpected windows on {ep}: {rls:?}");
+        assert_eq!(rls[0]["window"], "tokens");
+        assert!(rls[0]["reset_unix_ms"].as_u64().is_some());
+        assert!(
+            rls[0]["reset_in_seconds"].as_u64().unwrap() <= 365 * 86_400 + 5,
+            "reset countdown must be clamped: {:?}",
+            rls[0]
+        );
+        assert!(doc["alerts"].as_array().unwrap().is_empty());
+    }
+
+    // L2: /dashboard security headers + zh-TW support.
+    let dash = client.get(gw.url("/dashboard")).send().await.unwrap();
+    assert_eq!(dash.status(), StatusCode::OK);
+    assert_eq!(
+        dash.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        dash.headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        dash.headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let csp = dash
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(csp.contains("connect-src 'self'"), "{csp}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    let body = dash.text().await.unwrap();
+    assert!(body.contains("zh-TW") && body.contains("單任務預算進度"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn audit_regression_m2_direct_serve_sigterm_flushes_ledger_cleanly() {
+    let home = tempfile::tempdir().unwrap();
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            Json(json!({
+                "id": "msg_m2",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "sig-prov",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{addr}"),
+            "--api-key",
+            "sk-sig-secret",
+            "--models",
+            "claude-sonnet-4-6",
+        ],
+        &[],
+    );
+
+    // Start direct `serve` (no MAGPIE_RUST_BACKGROUND_LEASE).
+    let mut gw =
+        RunningGateway::start(home.path(), &[("MAGPIE_RUST_DUPLICATE_WINDOW_MS", "0")]).await;
+    let client = reqwest::Client::new();
+
+    // Send 4 rapid requests within the 100ms state-flush coalescing window so usage-state.json is dirty.
+    for i in 0..4 {
+        let r = client
+            .post(gw.url("/v1/messages"))
+            .json(&json!({
+                "model": "sig-prov/claude-sonnet-4-6",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": format!("msg {i}")}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = r.text().await.unwrap();
+    }
+
+    let pid = gw.child.id().expect("child pid");
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+
+    let exit_status = tokio::time::timeout(Duration::from_secs(5), gw.child.wait())
+        .await
+        .expect("gateway must exit gracefully on SIGTERM")
+        .expect("wait child");
+    assert!(
+        exit_status.success(),
+        "direct serve must exit cleanly (code 0) on SIGTERM, got {exit_status}"
+    );
+
+    // Drop for UsageLedger must have flushed usage-state.json with all 4 requests.
+    let state_path = home
+        .path()
+        .join(".config")
+        .join("magpie-rust")
+        .join("usage-state.json");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["totals"]["requests"], 4);
+    assert_eq!(saved["totals"]["input_tokens"], 40);
+    assert_eq!(saved["totals"]["output_tokens"], 20);
 }
