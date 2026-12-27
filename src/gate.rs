@@ -67,7 +67,7 @@ fn stat_stamp(path: &Path) -> Option<GateStamp> {
 fn gate_stamp(dir: &Path) -> (Option<GateStamp>, Option<GateStamp>) {
     (
         stat_stamp(&dir.join("magpie-rust.gate")),
-        stat_stamp(&dir.join("kestrel.gate")),
+        stat_stamp(&crate::legacy::legacy_gate_path(dir)),
     )
 }
 
