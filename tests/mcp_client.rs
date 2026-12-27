@@ -46,6 +46,71 @@ fn run_json(args: &[&str], env_overrides: &[(&str, &str)]) -> Value {
     })
 }
 
+/// Parses the actual written client configuration file (TOML for Codex, JSON for all other
+/// clients) and returns the decoded `(command, args)` registered under `magpie-rust`.
+fn parse_written_entry(client: &str, raw: &str) -> (String, Vec<String>) {
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    match client {
+        "codex" => {
+            let doc: toml_edit::DocumentMut = body.parse().expect("valid Codex TOML");
+            let entry = doc["mcp_servers"]["magpie-rust"]
+                .as_table()
+                .expect("expected [mcp_servers.magpie-rust] table");
+            let cmd = entry["command"]
+                .as_str()
+                .expect("expected string command")
+                .to_owned();
+            let args = entry["args"]
+                .as_array()
+                .expect("expected array args")
+                .iter()
+                .map(|v| v.as_str().expect("expected string arg").to_owned())
+                .collect();
+            (cmd, args)
+        }
+        "openwork" => {
+            let val: Value = serde_json::from_str(body).expect("valid OpenWork JSON");
+            let entry = &val["mcp"]["magpie-rust"];
+            assert_eq!(entry["type"], "local");
+            let parts: Vec<String> = entry["command"]
+                .as_array()
+                .expect("expected command array")
+                .iter()
+                .map(|v| v.as_str().expect("expected string command part").to_owned())
+                .collect();
+            (parts[0].clone(), parts[1..].to_vec())
+        }
+        "opencode" => {
+            let val: Value = serde_json::from_str(body).expect("valid OpenCode JSON");
+            let entry = &val["mcp"]["servers"]["magpie-rust"];
+            assert_eq!(entry["type"], "local");
+            let parts: Vec<String> = entry["command"]
+                .as_array()
+                .expect("expected command array")
+                .iter()
+                .map(|v| v.as_str().expect("expected string command part").to_owned())
+                .collect();
+            (parts[0].clone(), parts[1..].to_vec())
+        }
+        "claude" | "gemini" | "cursor" => {
+            let val: Value = serde_json::from_str(body).expect("valid standard MCP JSON");
+            let entry = &val["mcpServers"]["magpie-rust"];
+            let cmd = entry["command"]
+                .as_str()
+                .expect("expected string command")
+                .to_owned();
+            let args = entry["args"]
+                .as_array()
+                .expect("expected array args")
+                .iter()
+                .map(|v| v.as_str().expect("expected string arg").to_owned())
+                .collect();
+            (cmd, args)
+        }
+        other => panic!("unexpected client: {other}"),
+    }
+}
+
 /// Creates a harmless local stdio MCP JSON-RPC fixture script that supports:
 /// - `mcp serve --help` (exits 0 so readiness probe passes)
 /// - `[--home DIR] mcp serve --client NAME` (speaks line-delimited MCP JSON-RPC on stdio)
@@ -458,14 +523,17 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
     assert_eq!(st["clients"][0]["status"], "conflict");
 
     // Test Codex, Gemini, Cursor, OpenCode: connect twice (idempotent), verify no auto-approve,
-    // verify update on --home change, verify disconnect preserves subsequent edits.
+    // verify update on --home change by parsing actual written config values item-by-item,
+    // and verify disconnect cleans up without dropping unrelated data.
     let home_a = tempfile::tempdir().unwrap();
     let home_b = tempfile::tempdir().unwrap();
+    let home_a_str = home_a.path().to_str().unwrap();
+    let home_b_str = home_b.path().to_str().unwrap();
     for client in ["codex", "gemini", "cursor", "opencode"] {
         let first = run_json(
             &[
                 "--home",
-                home_a.path().to_str().unwrap(),
+                home_a_str,
                 "mcp-client",
                 "connect",
                 client,
@@ -477,14 +545,23 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
             &[],
         );
         assert_eq!(first["clients"][0]["status"], "added", "{client}");
+        let expected_bin = first["clients"][0]["command"].as_str().unwrap().to_owned();
         let written_path = PathBuf::from(first["clients"][0]["path"].as_str().unwrap());
         let first_bytes = fs::read(&written_path).unwrap();
+        let first_text = String::from_utf8(first_bytes.clone()).unwrap();
+        let (first_cmd, first_args) = parse_written_entry(client, &first_text);
+        assert_eq!(first_cmd, expected_bin, "{client}");
+        assert_eq!(
+            first_args,
+            vec!["--home", home_a_str, "mcp", "serve", "--client", client],
+            "{client}"
+        );
 
         // Repeated run is idempotent and leaves bytes identical.
         let second = run_json(
             &[
                 "--home",
-                home_a.path().to_str().unwrap(),
+                home_a_str,
                 "mcp-client",
                 "connect",
                 client,
@@ -501,11 +578,12 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
         );
         assert_eq!(fs::read(&written_path).unwrap(), first_bytes, "{client}");
 
-        // Changing --home cleanly updates only our managed entry.
+        // Changing --home cleanly updates only our managed entry; parse decoded values
+        // rather than searching raw text (JSON escapes Windows backslashes as `\\`).
         let updated = run_json(
             &[
                 "--home",
-                home_b.path().to_str().unwrap(),
+                home_b_str,
                 "mcp-client",
                 "connect",
                 client,
@@ -517,18 +595,51 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
             &[],
         );
         assert_eq!(updated["clients"][0]["status"], "updated", "{client}");
+        assert_eq!(updated["clients"][0]["command"], expected_bin, "{client}");
+        assert_eq!(
+            updated["clients"][0]["args"],
+            json!(["--home", home_b_str, "mcp", "serve", "--client", client]),
+            "{client}"
+        );
         let text = fs::read_to_string(&written_path).unwrap();
-        assert!(text.contains(home_b.path().to_str().unwrap()), "{client}");
+        let (updated_cmd, updated_args) = parse_written_entry(client, &text);
+        assert_eq!(updated_cmd, expected_bin, "{client}");
+        assert_eq!(
+            updated_args,
+            vec!["--home", home_b_str, "mcp", "serve", "--client", client],
+            "{client}"
+        );
+        assert_eq!(updated_args[1], home_b_str, "{client}");
         // Verify no auto-approval key is ever emitted.
         assert!(!text.contains("\"trust\""), "{client}");
         assert!(!text.contains("approval_policy"), "{client}");
         assert!(!text.contains("enableAllProjectMcpServers"), "{client}");
 
+        // Second connect after --home update is also idempotent.
+        let repeat_b = run_json(
+            &[
+                "--home",
+                home_b_str,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                project_str,
+                "--allow-pending-core",
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            repeat_b["clients"][0]["status"], "already_connected",
+            "{client}"
+        );
+
         // Disconnect removes it cleanly.
         let disc = run_json(
             &[
                 "--home",
-                home_b.path().to_str().unwrap(),
+                home_b_str,
                 "mcp-client",
                 "disconnect",
                 client,
@@ -544,6 +655,172 @@ fn same_name_conflict_and_idempotent_repeated_runs_across_clients() {
                 .unwrap()
                 .contains("magpie-rust")
         );
+    }
+}
+
+#[test]
+fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_clients() {
+    let root = tempfile::tempdir().unwrap();
+    // On Windows tempdir paths naturally use `\`; on Unix include literal `\` in directory
+    // and binary names inside the tempdir so backslash escaping in JSON/TOML is always tested.
+    let home_a = root.path().join(if cfg!(windows) {
+        "home a with spaces"
+    } else {
+        r"home\a with spaces"
+    });
+    let home_b = root.path().join(if cfg!(windows) {
+        "home b with spaces"
+    } else {
+        r"home\b with spaces"
+    });
+    let proj_main = root.path().join("project main");
+    let proj_opencode = root.path().join("project opencode");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    fs::create_dir_all(&proj_main).unwrap();
+    fs::create_dir_all(&proj_opencode).unwrap();
+
+    let bin_path = root.path().join(if cfg!(windows) {
+        r"bin with spaces\magpie-rust.exe"
+    } else {
+        r"bin\with spaces\magpie-rust.exe"
+    });
+    let bin_str = bin_path.to_str().unwrap();
+    let home_a_str = home_a.to_str().unwrap();
+    let home_b_str = home_b.to_str().unwrap();
+
+    for client in [
+        "openwork", "opencode", "claude", "codex", "gemini", "cursor",
+    ] {
+        let proj = if client == "opencode" {
+            proj_opencode.to_str().unwrap()
+        } else {
+            proj_main.to_str().unwrap()
+        };
+
+        let added = run_json(
+            &[
+                "--home",
+                home_a_str,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                proj,
+                "--binary",
+                bin_str,
+                "--allow-pending-core",
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(added["clients"][0]["status"], "added", "{client}");
+        let written_path = PathBuf::from(added["clients"][0]["path"].as_str().unwrap());
+        let raw_a = fs::read_to_string(&written_path).unwrap();
+        let (cmd_a, args_a) = parse_written_entry(client, &raw_a);
+        assert_eq!(cmd_a, bin_str, "{client}");
+        assert_eq!(
+            args_a,
+            vec!["--home", home_a_str, "mcp", "serve", "--client", client],
+            "{client}"
+        );
+
+        // Repeat with same home_a -> idempotent already_connected.
+        let repeat_a = run_json(
+            &[
+                "--home",
+                home_a_str,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                proj,
+                "--binary",
+                bin_str,
+                "--allow-pending-core",
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            repeat_a["clients"][0]["status"], "already_connected",
+            "{client}"
+        );
+        assert_eq!(
+            fs::read_to_string(&written_path).unwrap(),
+            raw_a,
+            "{client}"
+        );
+
+        // Update to home_b -> updated with exact decoded values.
+        let updated = run_json(
+            &[
+                "--home",
+                home_b_str,
+                "mcp-client",
+                "connect",
+                client,
+                "--project",
+                proj,
+                "--binary",
+                bin_str,
+                "--allow-pending-core",
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(updated["clients"][0]["status"], "updated", "{client}");
+        let raw_b = fs::read_to_string(&written_path).unwrap();
+        let (cmd_b, args_b) = parse_written_entry(client, &raw_b);
+        assert_eq!(cmd_b, bin_str, "{client}");
+        assert_eq!(
+            args_b,
+            vec!["--home", home_b_str, "mcp", "serve", "--client", client],
+            "{client}"
+        );
+        assert_eq!(args_b[1], home_b_str, "{client}");
+
+        // Status reports connected with exact binary & args.
+        let st = run_json(
+            &[
+                "--home",
+                home_b_str,
+                "mcp-client",
+                "status",
+                client,
+                "--project",
+                proj,
+                "--binary",
+                bin_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(st["clients"][0]["status"], "connected", "{client}");
+        assert_eq!(st["clients"][0]["command"], bin_str, "{client}");
+        assert_eq!(
+            st["clients"][0]["args"],
+            json!(["--home", home_b_str, "mcp", "serve", "--client", client]),
+            "{client}"
+        );
+
+        // Disconnect cleanly removes the entry.
+        let disc = run_json(
+            &[
+                "--home",
+                home_b_str,
+                "mcp-client",
+                "disconnect",
+                client,
+                "--project",
+                proj,
+                "--binary",
+                bin_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(disc["clients"][0]["status"], "removed", "{client}");
     }
 }
 
@@ -850,48 +1127,7 @@ fn paths_with_spaces_and_stdio_fixture_end_to_end() {
         let raw = fs::read_to_string(&path).unwrap();
 
         // Parse the actual written client config and extract the exact argv the client will run.
-        let (exec_cmd, exec_args): (String, Vec<String>) = match client {
-            "codex" => {
-                let doc: toml_edit::DocumentMut = raw.parse().unwrap();
-                let entry = doc["mcp_servers"]["magpie-rust"].as_table().unwrap();
-                let cmd = entry["command"].as_str().unwrap().to_owned();
-                let args = entry["args"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_str().unwrap().to_owned())
-                    .collect();
-                (cmd, args)
-            }
-            "openwork" => {
-                let val: Value = serde_json::from_str(&raw).unwrap();
-                let arr = val["mcp"]["magpie-rust"]["command"].as_array().unwrap();
-                let parts: Vec<String> =
-                    arr.iter().map(|v| v.as_str().unwrap().to_owned()).collect();
-                (parts[0].clone(), parts[1..].to_vec())
-            }
-            "opencode" => {
-                let val: Value = serde_json::from_str(&raw).unwrap();
-                let arr = val["mcp"]["servers"]["magpie-rust"]["command"]
-                    .as_array()
-                    .unwrap();
-                let parts: Vec<String> =
-                    arr.iter().map(|v| v.as_str().unwrap().to_owned()).collect();
-                (parts[0].clone(), parts[1..].to_vec())
-            }
-            _ => {
-                let val: Value = serde_json::from_str(&raw).unwrap();
-                let entry = &val["mcpServers"]["magpie-rust"];
-                let cmd = entry["command"].as_str().unwrap().to_owned();
-                let args = entry["args"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| v.as_str().unwrap().to_owned())
-                    .collect();
-                (cmd, args)
-            }
-        };
+        let (exec_cmd, exec_args) = parse_written_entry(client, &raw);
 
         assert_eq!(exec_cmd, fixture_str);
         assert_eq!(

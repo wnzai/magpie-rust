@@ -977,4 +977,95 @@ mod tests {
         assert_eq!(oc_val["mcp"]["servers"]["magpie-rust"]["type"], "local");
         assert!(oc_val["mcp"].get("magpie-rust").is_none());
     }
+
+    #[test]
+    fn windows_backslash_paths_roundtrip_and_update_across_all_clients() {
+        let win_bin = r"C:\Users\Alice Smith\AppData\Local\Magpie Rust\magpie-rust.exe";
+        let win_home_a = Path::new(r"C:\Users\Alice Smith\.magpie-home-a");
+        let win_home_b = Path::new(r"C:\Users\Alice Smith\Profiles\home b");
+
+        for client in ClientKind::ALL {
+            let spec_a = ServerSpec::new(client, win_bin.to_owned(), Some(win_home_a));
+            let spec_b = ServerSpec::new(client, win_bin.to_owned(), Some(win_home_b));
+
+            let first = plan_connect(&spec_a, None).unwrap();
+            assert_eq!(first.outcome, EditOutcome::Added, "{client:?}");
+            let content_a = first.next_content.unwrap();
+
+            // Repeated connect with identical Windows backslash paths is idempotent.
+            let repeat = plan_connect(&spec_a, Some(&content_a)).unwrap();
+            assert_eq!(repeat.outcome, EditOutcome::AlreadyConnected, "{client:?}");
+            assert!(repeat.next_content.is_none());
+
+            // Update --home to a second Windows backslash path and verify decoded values match.
+            let updated = plan_connect(&spec_b, Some(&content_a)).unwrap();
+            assert_eq!(updated.outcome, EditOutcome::Updated, "{client:?}");
+            let content_b = updated.next_content.unwrap();
+
+            let (parsed_cmd, parsed_args) = match client {
+                ClientKind::Codex => {
+                    let doc: DocumentMut = content_b.parse().unwrap();
+                    let tbl = doc["mcp_servers"]["magpie-rust"].as_table().unwrap();
+                    let cmd = tbl["command"].as_str().unwrap().to_owned();
+                    let args: Vec<String> = tbl["args"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect();
+                    (cmd, args)
+                }
+                ClientKind::Openwork => {
+                    let v = jsonc::parse_value(&content_b).unwrap();
+                    let arr: Vec<String> = v["mcp"]["magpie-rust"]["command"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_str().unwrap().to_owned())
+                        .collect();
+                    (arr[0].clone(), arr[1..].to_vec())
+                }
+                ClientKind::Opencode => {
+                    let v = jsonc::parse_value(&content_b).unwrap();
+                    let arr: Vec<String> = v["mcp"]["servers"]["magpie-rust"]["command"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_str().unwrap().to_owned())
+                        .collect();
+                    (arr[0].clone(), arr[1..].to_vec())
+                }
+                ClientKind::Claude | ClientKind::Gemini | ClientKind::Cursor => {
+                    let v = jsonc::parse_value(&content_b).unwrap();
+                    let entry = &v["mcpServers"]["magpie-rust"];
+                    let cmd = entry["command"].as_str().unwrap().to_owned();
+                    let args: Vec<String> = entry["args"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_str().unwrap().to_owned())
+                        .collect();
+                    (cmd, args)
+                }
+            };
+
+            assert_eq!(parsed_cmd, win_bin, "{client:?}");
+            assert_eq!(
+                parsed_args,
+                vec![
+                    "--home",
+                    win_home_b.to_str().unwrap(),
+                    "mcp",
+                    "serve",
+                    "--client",
+                    client.as_str(),
+                ],
+                "{client:?}"
+            );
+
+            // Disconnect cleanly removes the Windows-path entry.
+            let disc = plan_disconnect(&spec_b, Some(&content_b), false).unwrap();
+            assert_eq!(disc.outcome, EditOutcome::Removed, "{client:?}");
+        }
+    }
 }
