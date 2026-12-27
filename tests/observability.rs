@@ -31,11 +31,6 @@ fn magpie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_magpie-rust")
 }
 
-fn free_loopback_addr() -> SocketAddr {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
-}
-
 fn run_cli(home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(magpie_bin());
     cmd.arg("--home").arg(home).args(args);
@@ -68,13 +63,15 @@ struct RunningGateway {
 
 impl RunningGateway {
     async fn start(home: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let addr = free_loopback_addr();
+        // Let the gateway bind once. Releasing a probe socket before spawn
+        // left its port available to the other parallel gateway fixtures.
         let mut cmd = tokio::process::Command::new(magpie_bin());
         cmd.arg("--home")
             .arg(home)
             .arg("serve")
             .arg("--listen")
-            .arg(addr.to_string());
+            .arg("127.0.0.1:0")
+            .kill_on_drop(true);
         cmd.env_remove("MAGPIE_RUST_CONFIG");
         cmd.env_remove("MAGPIE_RUST_UPSTREAM");
         cmd.env_remove("MAGPIE_RUST_LISTEN");
@@ -85,22 +82,24 @@ impl RunningGateway {
         let mut child = cmd.spawn().expect("spawn gateway");
         let stderr = child.stderr.take().unwrap();
         let mut lines = BufReader::new(stderr).lines();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut ready = false;
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await {
-                Ok(Ok(Some(line))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&line)
-                        && v["event"] == "listening"
-                    {
-                        ready = true;
-                        break;
-                    }
+        let addr = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(line) = lines.next_line().await.expect("read gateway startup event") {
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && v["event"] == "listening"
+                {
+                    return serde_json::from_value::<SocketAddr>(v["address"].clone())
+                        .expect("listening event must contain a socket address");
                 }
-                _ => break,
             }
-        }
-        assert!(ready, "gateway did not become ready on {addr}");
+            panic!(
+                "gateway stderr closed before listening, exit status: {:?}",
+                child.try_wait()
+            );
+        })
+        .await
+        .expect("gateway did not report its listening address within 10 seconds");
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(addr.port(), 0);
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         Self { addr, child }
     }
