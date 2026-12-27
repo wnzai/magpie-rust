@@ -124,7 +124,7 @@ Verified directly against upstream `different-ai/openwork` (`v0.18.83` and pre-P
 
 ## Safety, Preservation & Batch Guarantees
 
-- **Lossless JSONC & TOML editing:** Preserves `//` and `/* ... */` JSONC comments (including comments added inside the managed entry), existing trailing commas, TOML `#` comments, unknown fields, key ordering, user-owned MCP servers, original file bytes, CRLF (`\r\n`) line endings, and Unix file permissions (e.g. `0o640`).
+- **Lossless JSONC & TOML editing:** Preserves `//` and `/* ... */` JSONC comments (including comments added inside the managed entry), existing trailing commas, TOML `#` comments (including comments inside Codex `args = [...]` arrays across updates, rollbacks, and disconnects), unknown fields, key ordering, user-owned MCP servers, original file bytes, CRLF (`\r\n`) line endings, and Unix file permissions (e.g. `0o640`).
 - **Two-phase batch `all` commits & safe rollback:**
   - `connect all` and `disconnect all` pre-check every target and **stage all temporary files before committing any target**. If any target fails staging (for example, a read-only `.cursor` directory), staged temp files are dropped first, newly created empty parent directories are cleaned up, and zero target files are modified.
   - If a failure occurs mid-commit, already-committed targets are rolled back automatically when safe, distinguishing **first-time additions** (removes the newly added entry) from **updates to an existing binding** (restores the previous binding). If a file was modified or chmod'd concurrently by the user after commit, rollback preserves the user's edits and permissions; if reliable restoration is not possible, the file is left untouched and explicitly listed in `remaining_committed` (never falsely reported as rolled back) alongside secret-free `status` and retry recovery commands.
@@ -134,7 +134,7 @@ Verified directly against upstream `different-ai/openwork` (`v0.18.83` and pre-P
 - **Exact binary ownership & package upgrade resilience:**
   - Invoking via a stable symlink (such as Homebrew `bin/magpie-rust`) records the stable symlink path rather than a versioned Cellar path.
   - When a previously registered versioned path (recorded in Magpie-Rust's verified binding metadata) is replaced by an upgrade, `status` reports `connected_outdated` and `connect` migrates it cleanly.
-  - Unverified entries pointing to a different path (even with the same `magpie-rust` basename, such as `/different/magpie-rust`) are always reported as `conflict` and never overwritten or deleted unless explicitly targeted via `--binary <old-path>`.
+  - Any pre-existing `"magpie-rust"` entry without a matching Magpie-Rust binding record — including a hand-written entry with the exact binary and arguments, or a different binary sharing the `magpie-rust` basename — is always reported as `conflict` and never auto-claimed, overwritten, or deleted.
 - **Coexistence with v0.13.4 HTTP proxy wiring (`src/clients.rs`):**
   - Project-scoped MCP wiring (`--project <DIR>`) and Claude/Cursor home MCP files (`~/.claude.json`, `~/.cursor/mcp.json`) are separate from `src/clients.rs` proxy files and coexist with zero conflict.
   - If a home/global file (`~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.config/opencode/opencode.json`) has an active `src/clients.rs` proxy marker (`<file>.magpie-rust.json`), `mcp-client` detects it and refuses in-place edits so `magpie-rust doctor` and `magpie-rust disconnect` remain 100% intact. Use `--project <DIR>` or disconnect the proxy before wiring global MCP.

@@ -456,13 +456,28 @@ fn verify_explicit_binary(bin: &Path) -> Result<(), String> {
     }
 }
 
+fn is_executable_busy(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
+}
+
 fn probe_binary_mcp_serve(bin: &Path) -> io::Result<bool> {
-    let mut child = Command::new(bin)
-        .args(["mcp", "serve", "--help"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut attempt = 0usize;
+    let mut child = loop {
+        match Command::new(bin)
+            .args(["mcp", "serve", "--help"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(err) if is_executable_busy(&err) && attempt < 25 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -1889,8 +1904,17 @@ fn rollback_committed(
                     match op.outcome {
                         EditOutcome::Added => {
                             let keep_empty = keep_empty_container_for(op.client, scope);
+                            let our_origin = VerifiedOrigin {
+                                command: op.spec.binary.clone(),
+                                args: op.spec.args.clone(),
+                            };
                             let surgical = (|| -> Result<(), String> {
-                                let plan = plan_disconnect(&op.spec, Some(&cur_text), keep_empty, None)?;
+                                let plan = plan_disconnect(
+                                    &op.spec,
+                                    Some(&cur_text),
+                                    keep_empty,
+                                    Some(&our_origin),
+                                )?;
                                 let Some(next) = plan.next_content else {
                                     return Err("managed entry no longer present".to_owned());
                                 };
@@ -1900,7 +1924,7 @@ fn rollback_committed(
                                 // Verify entry is actually absent after surgical rollback.
                                 let verify = fs::read_to_string(&op.path)
                                     .map_err(|e| format!("post-rollback read failed: {e}"))?;
-                                match inspect_entry(&op.spec, Some(&verify), None)? {
+                                match inspect_entry(&op.spec, Some(&verify), Some(&our_origin))? {
                                     (EntryState::Absent, _) => {}
                                     _ => {
                                         return Err(
@@ -1946,7 +1970,11 @@ fn rollback_committed(
                                 // Verify the previous binding is genuinely restored on disk!
                                 let verify = fs::read_to_string(&op.path)
                                     .map_err(|e| format!("post-rollback read failed: {e}"))?;
-                                match inspect_entry(prev_spec, Some(&verify), None)? {
+                                let prev_origin = VerifiedOrigin {
+                                    command: prev_spec.binary.clone(),
+                                    args: prev_spec.args.clone(),
+                                };
+                                match inspect_entry(prev_spec, Some(&verify), Some(&prev_origin))? {
                                     (EntryState::ManagedExact, _) => {}
                                     _ => {
                                         return Err(
@@ -2454,13 +2482,24 @@ mod tests {
         fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
         fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
 
-        // Pre-populate existing Codex binding pointing to old_home!
+        // Pre-populate existing Codex binding pointing to old_home (with real BindingState)!
         let old_spec = ServerSpec::new(ClientKind::Codex, binary.to_owned(), Some(&old_home));
         let initial_codex = plan_connect(&old_spec, None, None)
             .unwrap()
             .next_content
             .unwrap();
         fs::write(&codex_path, &initial_codex).unwrap();
+        write_binding_state(
+            &scope,
+            &codex_path,
+            &BindingState {
+                created: true,
+                installed_sha256: sha256_hex(initial_codex.as_bytes()),
+                registered_command: Some(old_spec.binary.clone()),
+                registered_args: Some(old_spec.args.clone()),
+            },
+        )
+        .unwrap();
 
         let plans = vec![
             build_stage_for_test(
@@ -2491,10 +2530,13 @@ mod tests {
 
         let err = commit_staged_plans(plans, &ctx, move |c| {
             if c == ClientKind::Cursor {
-                // Concurrently append a user comment AND change mode to 0o600 on Codex!
-                let mut cur = fs::read_to_string(&codex_for_hook).unwrap();
-                cur.push_str("# later user edit\n");
-                fs::write(&codex_for_hook, cur).unwrap();
+                // Concurrently add a comment INSIDE `args = [...]`, append a trailing comment,
+                // AND change mode to 0o600 on Codex!
+                let cur = fs::read_to_string(&codex_for_hook).unwrap();
+                let mut edited =
+                    cur.replacen("args = [", "args = [\n  # concurrent-array-note\n  ", 1);
+                edited.push_str("# later user edit\n");
+                fs::write(&codex_for_hook, edited).unwrap();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -2510,10 +2552,19 @@ mod tests {
         assert!(err.contains("rolled_back_preserving_user_edit"), "{err}");
         assert!(!err.contains("Still committed"), "{err}");
 
-        // Codex MUST still have its OLD binding (`old_home`), keep `# later user edit`, AND keep 0600!
+        // Codex MUST still have its OLD binding (`old_home`), keep BOTH `# concurrent-array-note`
+        // and `# later user edit`, AND keep 0600!
         let codex_after = fs::read_to_string(&codex_path).unwrap();
+        assert!(
+            codex_after.contains("# concurrent-array-note"),
+            "{codex_after}"
+        );
         assert!(codex_after.contains("# later user edit"), "{codex_after}");
-        let (state, _) = inspect_entry(&old_spec, Some(&codex_after), None).unwrap();
+        let old_origin = VerifiedOrigin {
+            command: old_spec.binary.clone(),
+            args: old_spec.args.clone(),
+        };
+        let (state, _) = inspect_entry(&old_spec, Some(&codex_after), Some(&old_origin)).unwrap();
         assert_eq!(state, EntryState::ManagedExact, "{codex_after}");
         #[cfg(unix)]
         {
@@ -2544,6 +2595,17 @@ mod tests {
             .next_content
             .unwrap();
         fs::write(&codex_path, &initial_codex).unwrap();
+        write_binding_state(
+            &scope,
+            &codex_path,
+            &BindingState {
+                created: true,
+                installed_sha256: sha256_hex(initial_codex.as_bytes()),
+                registered_command: Some(old_spec.binary.clone()),
+                registered_args: Some(old_spec.args.clone()),
+            },
+        )
+        .unwrap();
 
         let plans = vec![
             build_stage_for_test(

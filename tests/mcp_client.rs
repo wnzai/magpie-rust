@@ -4,13 +4,65 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
 
 fn magpie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_magpie-rust")
+}
+
+fn is_executable_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
+}
+
+/// Copies an executable into `dst` atomically via a closed sibling temp file so concurrent
+/// `fork()`/`execve()` calls in sibling test threads do not hold a writable fd on `dst`.
+fn copy_executable_atomic(src: impl AsRef<Path>, dst: impl AsRef<Path>) {
+    let src = src.as_ref();
+    let dst = dst.as_ref();
+    let parent = dst.parent().expect("destination must have a parent dir");
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).expect("create sibling temp executable");
+    let mut reader = fs::File::open(src).expect("open source executable");
+    std::io::copy(&mut reader, tmp.as_file_mut()).expect("copy executable bytes");
+    let perms = fs::metadata(src)
+        .expect("stat source executable")
+        .permissions();
+    tmp.as_file()
+        .set_permissions(perms)
+        .expect("set executable permissions");
+    tmp.as_file().sync_all().expect("sync copied executable");
+    tmp.persist(dst).expect("persist copied executable");
+}
+
+fn output_retry_etxtbsy(cmd: &mut Command) -> Output {
+    let mut attempt = 0usize;
+    loop {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(err) if is_executable_busy(&err) && attempt < 25 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => panic!("failed to execute command {:?}: {err}", cmd),
+        }
+    }
+}
+
+fn spawn_retry_etxtbsy(cmd: &mut Command) -> Child {
+    let mut attempt = 0usize;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return child,
+            Err(err) if is_executable_busy(&err) && attempt < 25 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => panic!("failed to spawn command {:?}: {err}", cmd),
+        }
+    }
 }
 
 fn canon_no_verbatim(path: &Path) -> PathBuf {
@@ -304,7 +356,7 @@ fn relative_home_and_binary_saved_as_absolute_and_work_across_directories() {
 
     // Copy the single integrated magpie-rust binary into a relative path with spaces.
     let bin_copy = rel_bin_dir.join("magpie binary");
-    fs::copy(magpie_bin(), &bin_copy).unwrap();
+    copy_executable_atomic(magpie_bin(), &bin_copy);
 
     // Register a real local MCP backend using the relative --home from launch_dir.
     let backend = create_echo_mcp_backend(&base.path().join("tools"));
@@ -372,14 +424,14 @@ fn relative_home_and_binary_saved_as_absolute_and_work_across_directories() {
 
     // Execute the exact saved (command, args) from a COMPLETELY DIFFERENT working directory
     // (`rel_project`) and verify real MCP routing discovers and invokes `alpha__echo`!
-    let mut child = Command::new(&saved_cmd)
+    let mut child_cmd = Command::new(&saved_cmd);
+    child_cmd
         .args(&saved_args)
         .current_dir(&rel_project)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("saved absolute command must launch from another cwd");
+        .stderr(Stdio::piped());
+    let mut child = spawn_retry_etxtbsy(&mut child_cmd);
 
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -579,14 +631,25 @@ fn openwork_rejects_bom_and_nested_servers_and_resolves_workspace_candidates() {
         "expected lossless BOM fix guidance, got: {stderr}"
     );
 
-    // Even if a BOM-prefixed file already contains a magpie-rust entry, status MUST NOT
-    // false-report connected because upstream OpenWork v0.18.83 rejects BOM as invalid!
-    let abs_bin = canon_no_verbatim(Path::new(magpie_bin()));
-    let bom_with_entry = format!(
-        "\u{feff}{{\n  \"mcp\": {{\n    \"magpie-rust\": {{\n      \"type\": \"local\",\n      \"command\": [{}, \"mcp\", \"serve\", \"--client\", \"openwork\"]\n    }}\n  }}\n}}\n",
-        serde_json::to_string(abs_bin.to_str().unwrap()).unwrap()
+    // Even if a genuinely Magpie-Rust-connected OpenWork file later gets re-saved with a UTF-8 BOM,
+    // status MUST NOT false-report connected because upstream OpenWork v0.18.83 rejects BOM as invalid!
+    let connected_bom_ws = tempfile::tempdir().unwrap();
+    let connected_bom_str = connected_bom_ws.path().to_str().unwrap();
+    let connected_bom_file = connected_bom_ws.path().join("opencode.jsonc");
+    let conn_ok = run_json(
+        &[
+            "mcp-client",
+            "connect",
+            "openwork",
+            "--project",
+            connected_bom_str,
+            "--json",
+        ],
+        &[],
     );
-    fs::write(&bom_file, &bom_with_entry).unwrap();
+    assert_eq!(conn_ok["clients"][0]["status"], "added");
+    let original_connected = fs::read_to_string(&connected_bom_file).unwrap();
+    fs::write(&connected_bom_file, format!("\u{feff}{original_connected}")).unwrap();
 
     let st = run_json(
         &[
@@ -594,7 +657,7 @@ fn openwork_rejects_bom_and_nested_servers_and_resolves_workspace_candidates() {
             "status",
             "openwork",
             "--project",
-            bom_ws_str,
+            connected_bom_str,
             "--json",
         ],
         &[],
@@ -608,7 +671,7 @@ fn openwork_rejects_bom_and_nested_servers_and_resolves_workspace_candidates() {
             "preview",
             "openwork",
             "--project",
-            bom_ws_str,
+            connected_bom_str,
             "--json",
         ],
         &[],
@@ -616,25 +679,37 @@ fn openwork_rejects_bom_and_nested_servers_and_resolves_workspace_candidates() {
     assert_eq!(prev["clients"][0]["status"], "invalid_config");
 
     // Strip the 3-byte BOM losslessly -> now status reports connected and disconnect succeeds!
-    let stripped = fs::read(&bom_file)
+    let stripped = fs::read(&connected_bom_file)
         .unwrap()
         .strip_prefix(b"\xef\xbb\xbf")
         .unwrap()
         .to_vec();
-    fs::write(&bom_file, stripped).unwrap();
+    fs::write(&connected_bom_file, stripped).unwrap();
     let st_ok = run_json(
         &[
             "mcp-client",
             "status",
             "openwork",
             "--project",
-            bom_ws_str,
+            connected_bom_str,
             "--json",
         ],
         &[],
     );
     assert_eq!(st_ok["clients"][0]["connected"], true);
     assert_eq!(st_ok["clients"][0]["status"], "connected");
+    let disc_ok = run_json(
+        &[
+            "mcp-client",
+            "disconnect",
+            "openwork",
+            "--project",
+            connected_bom_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(disc_ok["clients"][0]["status"], "removed");
 
     // 2. OpenWork workspace file containing nested `mcp.servers.existing` (even without magpie-rust)
     //    must be rejected so OpenWork's getMcpConfig does not expose `"servers"` as a server entry.
@@ -1275,7 +1350,7 @@ fn backslash_and_space_paths_parse_exact_command_args_and_home_across_all_client
     } else {
         "magpie-rust"
     });
-    fs::copy(magpie_bin(), &bin_path).unwrap();
+    copy_executable_atomic(magpie_bin(), &bin_path);
 
     let bin_abs = canon_no_verbatim(&bin_path);
     let home_a_abs = canon_no_verbatim(&home_a);
@@ -1987,8 +2062,8 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
 
     let bin_old = cellar_old.join("magpie-rust");
     let bin_new = cellar_new.join("magpie-rust");
-    fs::copy(magpie_bin(), &bin_old).unwrap();
-    fs::copy(magpie_bin(), &bin_new).unwrap();
+    copy_executable_atomic(magpie_bin(), &bin_old);
+    copy_executable_atomic(magpie_bin(), &bin_new);
 
     let stable_link = brew_bin.join("magpie-rust");
     symlink("../Cellar/magpie-rust/0.13.4/bin/magpie-rust", &stable_link).unwrap();
@@ -2007,17 +2082,16 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
     ] {
         let proj = root.path().join(format!("proj-{client}"));
         fs::create_dir_all(&proj).unwrap();
-        let out = Command::new(&stable_link)
-            .args([
-                "mcp-client",
-                "connect",
-                client,
-                "--project",
-                proj.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap();
+        let mut cmd = Command::new(&stable_link);
+        cmd.args([
+            "mcp-client",
+            "connect",
+            client,
+            "--project",
+            proj.to_str().unwrap(),
+            "--json",
+        ]);
+        let out = output_retry_etxtbsy(&mut cmd);
         assert!(
             out.status.success(),
             "{client} connect via symlink failed: {}",
@@ -2025,9 +2099,9 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
         );
         let res: Value = serde_json::from_slice(&out.stdout).unwrap();
         let written_path = PathBuf::from(res["clients"][0]["path"].as_str().unwrap());
-        let (cmd, _) = parse_written_entry(client, &fs::read_to_string(&written_path).unwrap());
+        let (cmd_str, _) = parse_written_entry(client, &fs::read_to_string(&written_path).unwrap());
         assert_eq!(
-            cmd, expected_stable,
+            cmd_str, expected_stable,
             "{client} must record stable symlink path, not versioned Cellar path"
         );
         projects.push((client, proj));
@@ -2045,17 +2119,16 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
     .unwrap();
 
     for (client, proj) in &projects {
-        let st_out = Command::new(&stable_link)
-            .args([
-                "mcp-client",
-                "status",
-                client,
-                "--project",
-                proj.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap();
+        let mut st_cmd = Command::new(&stable_link);
+        st_cmd.args([
+            "mcp-client",
+            "status",
+            client,
+            "--project",
+            proj.to_str().unwrap(),
+            "--json",
+        ]);
+        let st_out = output_retry_etxtbsy(&mut st_cmd);
         assert!(
             st_out.status.success(),
             "{client} status after upgrade failed"
@@ -2063,17 +2136,16 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
         let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
         assert_eq!(st["clients"][0]["status"], "connected", "{client}: {st}");
 
-        let disc_out = Command::new(&stable_link)
-            .args([
-                "mcp-client",
-                "disconnect",
-                client,
-                "--project",
-                proj.to_str().unwrap(),
-                "--json",
-            ])
-            .output()
-            .unwrap();
+        let mut disc_cmd = Command::new(&stable_link);
+        disc_cmd.args([
+            "mcp-client",
+            "disconnect",
+            client,
+            "--project",
+            proj.to_str().unwrap(),
+            "--json",
+        ]);
+        let disc_out = output_retry_etxtbsy(&mut disc_cmd);
         assert!(
             disc_out.status.success(),
             "{client} disconnect after upgrade failed"
@@ -2091,21 +2163,20 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
         .join("bin");
     fs::create_dir_all(&cellar_v1).unwrap();
     let bin_v1 = cellar_v1.join("magpie-rust");
-    fs::copy(magpie_bin(), &bin_v1).unwrap();
+    copy_executable_atomic(magpie_bin(), &bin_v1);
     let direct_proj = root.path().join("proj-direct-cellar");
     fs::create_dir_all(&direct_proj).unwrap();
 
-    let out = Command::new(&bin_v1)
-        .args([
-            "mcp-client",
-            "connect",
-            "claude",
-            "--project",
-            direct_proj.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let mut v1_cmd = Command::new(&bin_v1);
+    v1_cmd.args([
+        "mcp-client",
+        "connect",
+        "claude",
+        "--project",
+        direct_proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let out = output_retry_etxtbsy(&mut v1_cmd);
     assert!(out.status.success());
 
     // Delete 0.13.4b completely and invoke 0.13.5!
@@ -2116,31 +2187,29 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
             .join("0.13.4b"),
     )
     .unwrap();
-    let st_out = Command::new(&bin_new)
-        .args([
-            "mcp-client",
-            "status",
-            "claude",
-            "--project",
-            direct_proj.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let mut st_cmd = Command::new(&bin_new);
+    st_cmd.args([
+        "mcp-client",
+        "status",
+        "claude",
+        "--project",
+        direct_proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let st_out = output_retry_etxtbsy(&mut st_cmd);
     let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
     assert_eq!(st["clients"][0]["status"], "connected_outdated", "{st}");
 
-    let mig_out = Command::new(&bin_new)
-        .args([
-            "mcp-client",
-            "connect",
-            "claude",
-            "--project",
-            direct_proj.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let mut mig_cmd = Command::new(&bin_new);
+    mig_cmd.args([
+        "mcp-client",
+        "connect",
+        "claude",
+        "--project",
+        direct_proj.to_str().unwrap(),
+        "--json",
+    ]);
+    let mig_out = output_retry_etxtbsy(&mut mig_cmd);
     assert!(
         mig_out.status.success(),
         "verified Cellar migration failed: {}",
@@ -2153,6 +2222,256 @@ fn homebrew_cellar_symlink_upgrade_and_verified_cellar_migration() {
         &fs::read_to_string(direct_proj.join(".mcp.json")).unwrap(),
     );
     assert_eq!(migrated_cmd, canon_no_verbatim(&bin_new).to_str().unwrap());
+}
+
+#[test]
+fn codex_preserves_args_array_comments_across_update_and_disconnect() {
+    let project = tempfile::tempdir().unwrap();
+    let home_1 = tempfile::tempdir().unwrap();
+    let home_2 = tempfile::tempdir().unwrap();
+    let project_str = project.path().to_str().unwrap();
+    let home_1_str = home_1.path().to_str().unwrap();
+    let home_2_abs = canon_no_verbatim(home_2.path());
+    let home_2_str = home_2_abs.to_str().unwrap();
+
+    let codex_path = project.path().join(".codex").join("config.toml");
+    fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+    fs::write(&codex_path, "# user header\nmodel = \"o3\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let first = run_json(
+        &[
+            "--home",
+            home_1_str,
+            "mcp-client",
+            "connect",
+            "codex",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(first["clients"][0]["status"], "added");
+    let expected_bin = first["clients"][0]["command"].as_str().unwrap().to_owned();
+
+    // User adds comments both at table level AND inside `args = [...]`.
+    let after_first = fs::read_to_string(&codex_path).unwrap();
+    let with_array_comments = after_first
+        .replace(
+            "[mcp_servers.magpie-rust]\n",
+            "[mcp_servers.magpie-rust]\n# table-level-note\n",
+        )
+        .replace("args = [", "args = [\n  # inner-array-note\n  ")
+        .replace(
+            "\"codex\"]",
+            "\"codex\", # inline-codex-note\n  # trailing-array-note\n]",
+        );
+    fs::write(&codex_path, &with_array_comments).unwrap();
+
+    // Update --home to home_2 -> ALL comments inside `args` and mode MUST survive!
+    let updated = run_json(
+        &[
+            "--home",
+            home_2_str,
+            "mcp-client",
+            "connect",
+            "codex",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(updated["clients"][0]["status"], "updated");
+    let after_update = fs::read_to_string(&codex_path).unwrap();
+    assert!(
+        after_update.contains("# table-level-note"),
+        "{after_update}"
+    );
+    assert!(
+        after_update.contains("# inner-array-note"),
+        "{after_update}"
+    );
+    assert!(
+        after_update.contains("# inline-codex-note"),
+        "{after_update}"
+    );
+    assert!(
+        after_update.contains("# trailing-array-note"),
+        "{after_update}"
+    );
+    let (upd_cmd, upd_args) = parse_written_entry("codex", &after_update);
+    assert_eq!(upd_cmd, expected_bin);
+    assert_eq!(
+        upd_args,
+        vec!["--home", home_2_str, "mcp", "serve", "--client", "codex"]
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&codex_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    // Disconnect -> `[mcp_servers.magpie-rust]` removed, ALL comments & mode survive!
+    let disc = run_json(
+        &[
+            "--home",
+            home_2_str,
+            "mcp-client",
+            "disconnect",
+            "codex",
+            "--project",
+            project_str,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(disc["clients"][0]["status"], "removed");
+    assert_eq!(disc["clients"][0]["file_removed"], false);
+    let after_disc = fs::read_to_string(&codex_path).unwrap();
+    assert!(
+        !after_disc.contains("mcp_servers.magpie-rust"),
+        "{after_disc}"
+    );
+    assert!(after_disc.contains("# user header"), "{after_disc}");
+    assert!(after_disc.contains("model = \"o3\""), "{after_disc}");
+    assert!(after_disc.contains("# table-level-note"), "{after_disc}");
+    assert!(after_disc.contains("# inner-array-note"), "{after_disc}");
+    assert!(after_disc.contains("# inline-codex-note"), "{after_disc}");
+    assert!(after_disc.contains("# trailing-array-note"), "{after_disc}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&codex_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+}
+
+#[test]
+fn handwritten_exact_match_entry_without_binding_record_is_never_claimed_or_removed() {
+    let abs_bin = canon_no_verbatim(Path::new(magpie_bin()));
+    let bin_str = abs_bin.to_str().unwrap();
+
+    for client in [
+        "openwork", "opencode", "claude", "codex", "gemini", "cursor",
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let project_str = project.path().to_str().unwrap();
+
+        let (rel_path, handwritten) = match client {
+            "openwork" => (
+                PathBuf::from("opencode.jsonc"),
+                format!(
+                    "{{\n  // hand-written openwork entry\n  \"mcp\": {{\n    \"magpie-rust\": {{\n      \"type\": \"local\",\n      \"command\": [{}, \"mcp\", \"serve\", \"--client\", \"openwork\"]\n    }}\n  }}\n}}\n",
+                    serde_json::to_string(bin_str).unwrap()
+                ),
+            ),
+            "opencode" => (
+                PathBuf::from("opencode.jsonc"),
+                format!(
+                    "{{\n  // hand-written opencode entry\n  \"mcp\": {{\n    \"servers\": {{\n      \"magpie-rust\": {{\n        \"type\": \"local\",\n        \"command\": [{}, \"mcp\", \"serve\", \"--client\", \"opencode\"]\n      }}\n    }}\n  }}\n}}\n",
+                    serde_json::to_string(bin_str).unwrap()
+                ),
+            ),
+            "claude" => (
+                PathBuf::from(".mcp.json"),
+                format!(
+                    "{{\n  \"mcpServers\": {{\n    \"magpie-rust\": {{\n      \"command\": {},\n      \"args\": [\"mcp\", \"serve\", \"--client\", \"claude\"]\n    }}\n  }}\n}}\n",
+                    serde_json::to_string(bin_str).unwrap()
+                ),
+            ),
+            "codex" => (
+                PathBuf::from(".codex").join("config.toml"),
+                format!(
+                    "# hand-written codex entry\n[mcp_servers.magpie-rust]\ncommand = {}\nargs = [\"mcp\", \"serve\", \"--client\", \"codex\"]\n",
+                    serde_json::to_string(bin_str).unwrap()
+                ),
+            ),
+            "gemini" => (
+                PathBuf::from(".gemini").join("settings.json"),
+                format!(
+                    "{{\n  \"mcpServers\": {{\n    \"magpie-rust\": {{\n      \"command\": {},\n      \"args\": [\"mcp\", \"serve\", \"--client\", \"gemini\"]\n    }}\n  }}\n}}\n",
+                    serde_json::to_string(bin_str).unwrap()
+                ),
+            ),
+            "cursor" => (
+                PathBuf::from(".cursor").join("mcp.json"),
+                format!(
+                    "{{\n  \"mcpServers\": {{\n    \"magpie-rust\": {{\n      \"command\": {},\n      \"args\": [\"mcp\", \"serve\", \"--client\", \"cursor\"]\n    }}\n  }}\n}}\n",
+                    serde_json::to_string(bin_str).unwrap()
+                ),
+            ),
+            _ => unreachable!(),
+        };
+
+        let target = project.path().join(&rel_path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&target, &handwritten).unwrap();
+        let orig_bytes = fs::read(&target).unwrap();
+
+        // 1. status MUST report conflict (NEVER auto-claim as connected).
+        let st = run_json(
+            &[
+                "mcp-client",
+                "status",
+                client,
+                "--project",
+                project_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(st["clients"][0]["connected"], false, "{client}: {st}");
+        assert_eq!(st["clients"][0]["status"], "conflict", "{client}: {st}");
+
+        // 2. preview MUST report conflict (NEVER already_connected).
+        let prev = run_json(
+            &[
+                "mcp-client",
+                "preview",
+                client,
+                "--project",
+                project_str,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(prev["clients"][0]["status"], "conflict", "{client}: {prev}");
+
+        // 3. connect MUST refuse and leave bytes untouched.
+        let conn = run_cli(
+            &["mcp-client", "connect", client, "--project", project_str],
+            &[],
+        );
+        assert!(
+            !conn.status.success(),
+            "{client}: connect must not auto-claim hand-written entry"
+        );
+        assert_eq!(fs::read(&target).unwrap(), orig_bytes, "{client}");
+
+        // 4. disconnect MUST refuse and leave bytes untouched.
+        let disc = run_cli(
+            &["mcp-client", "disconnect", client, "--project", project_str],
+            &[],
+        );
+        assert!(
+            !disc.status.success(),
+            "{client}: disconnect must not delete hand-written entry"
+        );
+        assert_eq!(fs::read(&target).unwrap(), orig_bytes, "{client}");
+    }
 }
 
 #[test]

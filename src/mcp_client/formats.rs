@@ -14,7 +14,7 @@
 //! `trust: true`, `permission: "allow"`, or sandbox bypasses.
 
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 
@@ -462,7 +462,11 @@ pub(crate) fn restore_updated_entry(
     previous_spec: &ServerSpec,
     raw: &str,
 ) -> Result<String, String> {
-    let (state, _) = inspect_entry(current_spec, Some(raw), None)?;
+    let current_origin = VerifiedOrigin {
+        command: current_spec.binary.clone(),
+        args: current_spec.args.clone(),
+    };
+    let (state, _) = inspect_entry(current_spec, Some(raw), Some(&current_origin))?;
     if state != EntryState::ManagedExact {
         return Err(
             "managed entry was modified concurrently; cannot safely restore previous binding"
@@ -530,24 +534,6 @@ pub(crate) fn keep_empty_container_for(client: ClientKind, scope: &Scope) -> boo
     )
 }
 
-fn same_binary(existing: &str, expected: &str) -> bool {
-    if existing == expected {
-        return true;
-    }
-    let existing_path = Path::new(existing);
-    let expected_path = Path::new(expected);
-    if existing_path.is_absolute()
-        && expected_path.is_absolute()
-        && let (Ok(a), Ok(b)) = (
-            fs::canonicalize(existing_path),
-            fs::canonicalize(expected_path),
-        )
-    {
-        return a == b;
-    }
-    false
-}
-
 fn matches_managed_args(args: &[String], client: ClientKind) -> bool {
     let expected = client.as_str();
     match args {
@@ -570,22 +556,25 @@ fn classify_command_and_args(
     args: &[String],
     verified_origin: Option<&VerifiedOrigin>,
 ) -> EntryState {
-    if command == spec.binary && args == spec.args {
-        return EntryState::ManagedExact;
-    }
-    let verified_previous =
+    let verified_matches =
         verified_origin.is_some_and(|origin| origin.command == command && origin.args == args);
-    if matches_managed_args(args, spec.client)
-        && (same_binary(command, &spec.binary) || verified_previous)
-    {
-        return EntryState::ManagedUpdateable {
-            existing_command: command.to_owned(),
-            existing_args: args.to_vec(),
-        };
+    if verified_matches {
+        if command == spec.binary && args == spec.args {
+            return EntryState::ManagedExact;
+        }
+        if matches_managed_args(args, spec.client) {
+            return EntryState::ManagedUpdateable {
+                existing_command: command.to_owned(),
+                existing_args: args.to_vec(),
+            };
+        }
     }
-    let migration_hint = if matches_managed_args(args, spec.client) {
+    let hint = if command == spec.binary && args == spec.args {
+        " (no Magpie-Rust binding record exists for this file; refusing to auto-claim or remove a manually written entry)"
+            .to_owned()
+    } else if matches_managed_args(args, spec.client) {
         format!(
-            " (if this belongs to a previous Magpie-Rust installation such as an upgraded Homebrew Cellar path, verify ownership and migrate explicitly via `magpie-rust mcp-client disconnect {} ... --binary <old-path>` then `connect`)",
+            " (no matching Magpie-Rust binding record exists for this entry; refusing to auto-claim, overwrite, or remove an unmanaged entry for client '{}')",
             spec.client.as_str()
         )
     } else {
@@ -593,11 +582,11 @@ fn classify_command_and_args(
     };
     EntryState::Conflict {
         reason: format!(
-            "existing '{}' entry points to `{command}` with args {args:?}, which does not match the target binary `{}` for client '{}'{}",
+            "existing '{}' entry points to `{command}` with args {args:?}, which does not match a Magpie-Rust-managed binding for `{}` ({}){}",
             SERVER_ENTRY_KEY,
             spec.binary,
             spec.client.as_str(),
-            migration_hint
+            hint
         ),
     }
 }
@@ -980,6 +969,39 @@ fn set_toml_value_preserving_decor(
     if let Some(slot) = table.get_mut(key) {
         if let Some(existing_val) = slot.as_value() {
             *next_val.decor_mut() = existing_val.decor().clone();
+            if let Some(old_arr) = existing_val.as_array()
+                && let Some(new_arr) = next_val.as_array_mut()
+            {
+                let mut inner_comments = Vec::new();
+                extract_toml_array_comments(old_arr, &mut inner_comments);
+                if !inner_comments.is_empty() {
+                    if let Some(first) = new_arr.get_mut(0) {
+                        let mut prefix = String::from("\n");
+                        for c in &inner_comments {
+                            prefix.push_str("  ");
+                            prefix.push_str(c);
+                            prefix.push('\n');
+                        }
+                        prefix.push_str("  ");
+                        first.decor_mut().set_prefix(prefix);
+                        for idx in 1..new_arr.len() {
+                            if let Some(elem) = new_arr.get_mut(idx) {
+                                elem.decor_mut().set_prefix("\n  ");
+                            }
+                        }
+                        new_arr.set_trailing_comma(true);
+                        new_arr.set_trailing("\n");
+                    } else {
+                        let mut trailing = String::from("\n");
+                        for c in &inner_comments {
+                            trailing.push_str("  ");
+                            trailing.push_str(c);
+                            trailing.push('\n');
+                        }
+                        new_arr.set_trailing(trailing);
+                    }
+                }
+            }
         }
         *slot = Item::Value(next_val);
     } else {
@@ -997,6 +1019,14 @@ fn collect_toml_comment_lines(decor_str: Option<&str>, out: &mut Vec<String>) {
             out.push(trimmed.to_owned());
         }
     }
+}
+
+fn extract_toml_array_comments(arr: &Array, out: &mut Vec<String>) {
+    for elem in arr.iter() {
+        collect_toml_comment_lines(elem.decor().prefix().and_then(|r| r.as_str()), out);
+        collect_toml_comment_lines(elem.decor().suffix().and_then(|r| r.as_str()), out);
+    }
+    collect_toml_comment_lines(arr.trailing().as_str(), out);
 }
 
 fn extract_toml_item_comments(item: &Item) -> Vec<String> {
@@ -1018,11 +1048,17 @@ fn extract_toml_item_comments(item: &Item) -> Vec<String> {
             if let Some(val) = v.as_value() {
                 collect_toml_comment_lines(val.decor().prefix().and_then(|r| r.as_str()), &mut out);
                 collect_toml_comment_lines(val.decor().suffix().and_then(|r| r.as_str()), &mut out);
+                if let Some(arr) = val.as_array() {
+                    extract_toml_array_comments(arr, &mut out);
+                }
             }
         }
     } else if let Some(val) = item.as_value() {
         collect_toml_comment_lines(val.decor().prefix().and_then(|r| r.as_str()), &mut out);
         collect_toml_comment_lines(val.decor().suffix().and_then(|r| r.as_str()), &mut out);
+        if let Some(arr) = val.as_array() {
+            extract_toml_array_comments(arr, &mut out);
+        }
         if let Some(inline) = val.as_inline_table() {
             for (k, v) in inline.iter() {
                 if let Some(key) = inline.key(k) {
@@ -1037,6 +1073,9 @@ fn extract_toml_item_comments(item: &Item) -> Vec<String> {
                 }
                 collect_toml_comment_lines(v.decor().prefix().and_then(|r| r.as_str()), &mut out);
                 collect_toml_comment_lines(v.decor().suffix().and_then(|r| r.as_str()), &mut out);
+                if let Some(arr) = v.as_array() {
+                    extract_toml_array_comments(arr, &mut out);
+                }
             }
         }
     }
@@ -1116,10 +1155,18 @@ mod tests {
         ServerSpec::new(client, "/opt/bin/magpie-rust".to_owned(), None)
     }
 
+    fn origin_for(spec: &ServerSpec) -> VerifiedOrigin {
+        VerifiedOrigin {
+            command: spec.binary.clone(),
+            args: spec.args.clone(),
+        }
+    }
+
     #[test]
     fn codex_preserves_comments_proxy_fields_crlf_and_subsequent_edits() {
         let raw = "# user header\r\nmodel = \"o3\"\r\nmodel_provider = \"magpie-rust\"\r\n\r\n[model_providers.magpie-rust]\r\nname = \"Magpie-Rust\"\r\nbase_url = \"http://127.0.0.1:8787/v1\"\r\n\r\n[mcp_servers.own]\r\ncommand = \"my-mcp\"\r\nargs = [\"serve\"]\r\n";
         let s = spec(ClientKind::Codex);
+        let orig_s = origin_for(&s);
         let plan = plan_connect(&s, Some(raw), None).unwrap();
         assert_eq!(plan.outcome, EditOutcome::Added);
         let connected = plan.next_content.unwrap();
@@ -1131,24 +1178,30 @@ mod tests {
         assert!(connected.contains("[mcp_servers.magpie-rust]"));
         assert!(!connected.contains("approval_policy"));
 
-        // Second connect is idempotent.
-        let second = plan_connect(&s, Some(&connected), None).unwrap();
+        // Second connect is idempotent when verified provenance matches.
+        let second = plan_connect(&s, Some(&connected), Some(&orig_s)).unwrap();
         assert_eq!(second.outcome, EditOutcome::AlreadyConnected);
         assert!(second.next_content.is_none());
 
-        // Subsequent user edit + comment added inside [mcp_servers.magpie-rust] survive update AND disconnect!
+        // Subsequent user edit + table-level comment + comments INSIDE `args = [...]`
+        // survive update, rollback, AND disconnect!
         let with_inner_comment = connected
             .replace("model = \"o3\"", "model = \"gpt-5\"")
             .replace(
                 "[mcp_servers.magpie-rust]\r\n",
                 "[mcp_servers.magpie-rust]\r\n# added inside managed table\r\n",
+            )
+            .replace(
+                "args = [\"mcp\", \"serve\", \"--client\", \"codex\"]",
+                "args = [\r\n  # inner-array-note\r\n  \"mcp\", # inline-arg-note\r\n  \"serve\",\r\n  \"--client\",\r\n  \"codex\",\r\n  # trailing-array-note\r\n]",
             );
         let s_new = ServerSpec::new(
             ClientKind::Codex,
             "/opt/bin/magpie-rust".to_owned(),
             Some(Path::new("/tmp/new-home")),
         );
-        let updated = plan_connect(&s_new, Some(&with_inner_comment), None)
+        let orig_new = origin_for(&s_new);
+        let updated = plan_connect(&s_new, Some(&with_inner_comment), Some(&orig_s))
             .unwrap()
             .next_content
             .unwrap();
@@ -1156,9 +1209,26 @@ mod tests {
             updated.contains("# added inside managed table"),
             "{updated}"
         );
+        assert!(updated.contains("# inner-array-note"), "{updated}");
+        assert!(updated.contains("# inline-arg-note"), "{updated}");
+        assert!(updated.contains("# trailing-array-note"), "{updated}");
         assert!(updated.contains("/tmp/new-home"), "{updated}");
 
-        let disc = plan_disconnect(&s_new, Some(&updated), false, None).unwrap();
+        // Surgical rollback back to `s` also preserves every comment inside `args`!
+        let rolled_back = restore_updated_entry(&s_new, &s, &updated).unwrap();
+        assert!(
+            rolled_back.contains("# added inside managed table"),
+            "{rolled_back}"
+        );
+        assert!(rolled_back.contains("# inner-array-note"), "{rolled_back}");
+        assert!(rolled_back.contains("# inline-arg-note"), "{rolled_back}");
+        assert!(
+            rolled_back.contains("# trailing-array-note"),
+            "{rolled_back}"
+        );
+        assert!(!rolled_back.contains("/tmp/new-home"), "{rolled_back}");
+
+        let disc = plan_disconnect(&s_new, Some(&updated), false, Some(&orig_new)).unwrap();
         assert_eq!(disc.outcome, EditOutcome::Removed);
         let disconnected = disc.next_content.unwrap();
         assert!(disconnected.contains("model = \"gpt-5\""));
@@ -1167,10 +1237,40 @@ mod tests {
             disconnected.contains("# added inside managed table"),
             "{disconnected}"
         );
+        assert!(
+            disconnected.contains("# inner-array-note"),
+            "{disconnected}"
+        );
+        assert!(disconnected.contains("# inline-arg-note"), "{disconnected}");
+        assert!(
+            disconnected.contains("# trailing-array-note"),
+            "{disconnected}"
+        );
         assert!(disconnected.contains("[model_providers.magpie-rust]"));
         assert!(disconnected.contains("[mcp_servers.own]"));
         assert!(!disconnected.contains("mcp_servers.magpie-rust"));
         assert!(disconnected.contains("\r\n"));
+    }
+
+    #[test]
+    fn handwritten_exact_match_without_binding_record_is_never_claimed_or_removed() {
+        for client in ClientKind::ALL {
+            let s = spec(client);
+            let handwritten = plan_connect(&s, None, None).unwrap().next_content.unwrap();
+            let (state, _) = inspect_entry(&s, Some(&handwritten), None).unwrap();
+            assert!(
+                matches!(state, EntryState::Conflict { .. }),
+                "{client:?}: expected Conflict without binding record, got {state:?}"
+            );
+            assert!(
+                plan_connect(&s, Some(&handwritten), None).is_err(),
+                "{client:?}: connect must not auto-claim hand-written entry"
+            );
+            assert!(
+                plan_disconnect(&s, Some(&handwritten), false, None).is_err(),
+                "{client:?}: disconnect must not remove hand-written entry"
+            );
+        }
     }
 
     #[test]
@@ -1268,18 +1368,20 @@ mod tests {
         for client in ClientKind::ALL {
             let spec_a = ServerSpec::new(client, win_bin.to_owned(), Some(win_home_a));
             let spec_b = ServerSpec::new(client, win_bin.to_owned(), Some(win_home_b));
+            let origin_a = origin_for(&spec_a);
+            let origin_b = origin_for(&spec_b);
 
             let first = plan_connect(&spec_a, None, None).unwrap();
             assert_eq!(first.outcome, EditOutcome::Added, "{client:?}");
             let content_a = first.next_content.unwrap();
 
             // Repeated connect with identical Windows backslash paths is idempotent.
-            let repeat = plan_connect(&spec_a, Some(&content_a), None).unwrap();
+            let repeat = plan_connect(&spec_a, Some(&content_a), Some(&origin_a)).unwrap();
             assert_eq!(repeat.outcome, EditOutcome::AlreadyConnected, "{client:?}");
             assert!(repeat.next_content.is_none());
 
             // Update --home to a second Windows backslash path and verify decoded values match.
-            let updated = plan_connect(&spec_b, Some(&content_a), None).unwrap();
+            let updated = plan_connect(&spec_b, Some(&content_a), Some(&origin_a)).unwrap();
             assert_eq!(updated.outcome, EditOutcome::Updated, "{client:?}");
             let content_b = updated.next_content.unwrap();
 
@@ -1345,7 +1447,7 @@ mod tests {
             );
 
             // Disconnect cleanly removes the Windows-path entry.
-            let disc = plan_disconnect(&spec_b, Some(&content_b), false, None).unwrap();
+            let disc = plan_disconnect(&spec_b, Some(&content_b), false, Some(&origin_b)).unwrap();
             assert_eq!(disc.outcome, EditOutcome::Removed, "{client:?}");
         }
     }
