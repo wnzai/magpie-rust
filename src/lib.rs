@@ -81,6 +81,7 @@ Start:
   auth           Import and inspect official subscription OAuth accounts (Codex / Claude / Gemini)
   up             Start the configured gateway in the background
   down           Stop the managed gateway
+  reset          Restore client settings, keeping accounts and usage (try --dry-run)
 
 Routing:
   provider    Manage named upstream providers and multi-account pools
@@ -177,7 +178,18 @@ enum Command {
     /// Back up client files and set local API endpoints.
     #[command(hide = true)]
     Connect(clients::Client),
-    /// Restore client files if they have not changed since connect.
+    /// Undo built-in client bindings. Keep providers, accounts, usage, MCP and plugins.
+    Reset {
+        /// Restore one client or all four. A conflict stops the whole reset.
+        #[arg(default_value="all",value_parser=["claude","codex","opencode","gemini","all"])]
+        client: String,
+        /// Check for conflicts without writing files or testing write permissions.
+        #[arg(long, visible_alias = "preview")]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore client files after checking for conflicts.
     #[command(hide = true)]
     Disconnect(clients::Client),
     /// Diagnose client wiring, configuration, port and TCP reachability.
@@ -656,7 +668,10 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         }
         let home_path = normalize_home_path(&std::path::PathBuf::from(&home));
         let cfg_base = home_path.join(".config");
-        if !matches!(cmd, Some("plugin" | "agent" | "mcp" | "mcp-client")) {
+        if !matches!(
+            cmd,
+            Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
+        ) {
             legacy::migrate_config_dir(&cfg_base);
         }
         let cfg = paths::config_path_in_config_dir(&cfg_base);
@@ -675,7 +690,10 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 }
             }
         }
-        if !matches!(cmd, Some("plugin" | "agent" | "mcp" | "mcp-client")) {
+        if !matches!(
+            cmd,
+            Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
+        ) {
             legacy::migrate_default_config_dir();
         }
     }
@@ -689,6 +707,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         Some(
             "configure"
                 | "disconnect"
+                | "reset"
                 | "down"
                 | "update"
                 | "upgrade"
@@ -860,6 +879,24 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             ));
             let json = c.json;
             done(clients::run(cli.home, Some((c, true)), false, json, false))
+        }
+        Command::Reset {
+            client,
+            dry_run,
+            json,
+        } => {
+            let c = clients::Client {
+                client,
+                json,
+                listen: None,
+            };
+            done(clients::run(
+                cli.home,
+                Some((c, false)),
+                false,
+                json,
+                dry_run,
+            ))
         }
         Command::Disconnect(c) => {
             let json = c.json;

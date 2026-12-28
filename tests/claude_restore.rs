@@ -371,3 +371,44 @@ fn disconnect_all_is_all_or_nothing() {
     );
     assert_eq!(h.json(), original_with(|v| v["theme"] = json!("dark")));
 }
+
+#[test]
+fn reset_preview_is_read_only_and_reset_is_repeatable() {
+    let h = connected(Some(ORIGINAL));
+    h.edit(|v| v["theme"] = json!("light"));
+    let before = h.read();
+    let markers = h.sidecars();
+    let preview: Value =
+        serde_json::from_str(&ok(&h.path, &["reset", "--dry-run", "--json"])).unwrap();
+    assert_eq!(preview["would_restore"], json!(["claude"]));
+    assert!(ok(&h.path, &["reset", "claude", "--preview"]).contains("Would restore claude"));
+    assert_eq!(h.read(), before);
+    assert_eq!(h.sidecars(), markers);
+    ok(&h.path, &["reset"]);
+    assert_eq!(h.json()["theme"], "light");
+    assert_eq!(
+        h.json()["env"]["ANTHROPIC_BASE_URL"],
+        "https://relay.example.invalid"
+    );
+    let restored = h.read();
+    assert_eq!(h.sidecars(), 0);
+    ok(&h.path, &["reset"]);
+    assert_eq!(h.read(), restored);
+    assert!(ok(&h.path, &["provider", "list"]).contains("demo"));
+}
+
+#[test]
+fn reset_refuses_managed_changes_even_in_preview() {
+    let h = connected(Some(ORIGINAL));
+    h.edit(|v| v["env"]["ANTHROPIC_MODEL"] = json!("changed"));
+    let before = h.read();
+    for args in [
+        &["reset", "--dry-run"][..],
+        &["reset"],
+        &["reset", "claude"],
+    ] {
+        assert!(fails(&h.path, args).contains("ANTHROPIC_MODEL"));
+        assert_eq!(h.read(), before);
+        assert_eq!(h.sidecars(), 2);
+    }
+}

@@ -244,10 +244,23 @@ you need:
    magpie-rust disconnect claude
    ```
 
-   `disconnect` restores the original client config bytes and permissions from
-   `.magpie-rust.bak` (or removes a file created from scratch). If the file or
-   backup was edited after connecting, reconcile those edits first. Imported
-   providers and groups remain in the Magpie-Rust registry. Stop the background
+   Run `magpie-rust reset --dry-run` to check Claude, Codex, OpenCode and Gemini
+   without writing. Use `magpie-rust reset` to restore all four or
+   `magpie-rust reset claude` for Claude alone. Restart the affected clients.
+   A conflict stops the entire reset before any client is changed. The preview
+   checks content only. The actual reset rechecks under lock and tests permissions.
+
+   Unchanged files are restored byte for byte or removed if created by the gateway.
+   Claude also keeps later edits such as theme and permissions when the backup
+   and managed values still match. A changed proxy list or picker options can
+   require manual reconciliation. Keep the backup and run `magpie-rust doctor`
+   to inspect conflicts. Providers, logins, groups, usage and plugin bindings stay intact.
+
+   一键还原前可用 `magpie-rust reset --dry-run` 只读预览。运行 `magpie-rust reset`
+   还原四个内置客户端，或用 `magpie-rust reset claude` 只还原 Claude。重启相应客户端后生效。
+   遇到配置冲突会整批停止。订阅、供应商和用量记录都会保留。
+
+   Stop the background
    gateway with `magpie-rust down` only if you started it for this trial and no other clients are using it.
 
    For MCP client bindings, preview and roll back independently with

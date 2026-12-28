@@ -735,16 +735,21 @@ impl File {
         Ok(())
     }
 
-    fn plan(&self, connect: bool, addr: SocketAddr) -> io::Result<Option<Vec<u8>>> {
+    fn plan(&self, connect: bool, addr: SocketAddr, preview: bool) -> io::Result<Option<Vec<u8>>> {
         if connect {
             self.check_codex_profile()?;
         }
         if self.meta.is_some() || self.saved.is_some() {
             if !self.intact() && !connect && self.name == "claude" {
                 let restored = self.drift_restore().map_err(io::Error::other)?;
-                self.preflight_disconnect()?;
+                if !preview {
+                    self.preflight_disconnect()?;
+                }
                 return Ok(Some(match restored {
                     claude_restore::Restored::Write(bytes) => {
+                        if preview {
+                            return Ok(Some(bytes));
+                        }
                         self.ensure_writable()?;
                         crate::paths::preflight_dir_writable(
                             self.write_path.parent().unwrap_or(Path::new(".")),
@@ -771,7 +776,7 @@ impl File {
                     "run `magpie-rust disconnect all` before changing the gateway address",
                 ));
             }
-            if !connect {
+            if !connect && !preview {
                 self.preflight_disconnect()?;
             }
             return Ok((!connect).then(Vec::new));
@@ -914,6 +919,22 @@ pub fn run(
     let data = report(home, action, clients_only, preview)?;
     if json_output {
         println!("{data}");
+    } else if let Some(names) = data["would_restore"].as_array() {
+        println!("Preview only. No files changed.");
+        if names.is_empty() {
+            println!("No client bindings to restore.");
+        }
+        for name in names.iter().filter_map(Value::as_str) {
+            println!("  Would restore {name}");
+        }
+        for note in data["client_notices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            println!("  {note}");
+        }
     } else {
         print!("{}", format_human(&data, mode, clients_only));
     }
@@ -1695,7 +1716,7 @@ pub fn report(
         report["gateway_running"] = json!(true);
     }
     let mut _locks = Vec::new();
-    if let Some((client, _)) = &action {
+    if !preview && let Some((client, _)) = &action {
         for (name, path) in &files {
             if matches_client(name, &client.client) {
                 _locks.push(
@@ -1733,7 +1754,7 @@ pub fn report(
                 return Err("connect requires a fixed loopback address".into());
             }
             if let Some(data) = file
-                .plan(*connect, addr)
+                .plan(*connect, addr, preview)
                 .map_err(|e| format!("{name}: {e}"))?
             {
                 if !*connect {
@@ -1786,6 +1807,11 @@ pub fn report(
     }
     if !mismatched_clients.is_empty() {
         report["client_port_mismatches"] = json!(mismatched_clients);
+    }
+    if preview && action.is_some() {
+        return Ok(
+            json!({"dry_run":true, "would_restore": restored_clients, "client_notices":report["client_notices"]}),
+        );
     }
     let mut applied_snapshots = Vec::with_capacity(plans.len());
     for (file, connect, data) in plans {
