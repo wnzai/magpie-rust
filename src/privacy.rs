@@ -1234,11 +1234,43 @@ struct SseRestorer {
     renumbering: bool,
 }
 
-/// Borrows ordinary JSON strings and only materializes a DOM for events that
-/// need inspection. Structural identifiers cannot affect these decisions.
+#[derive(Clone, Copy)]
+enum SseField {
+    Structural,
+    EventType,
+    Arguments,
+    Delta,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for SseField {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = SseField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON field name")
+            }
+
+            fn visit_str<E>(self, key: &str) -> Result<SseField, E> {
+                Ok(match key {
+                    "type" => SseField::EventType,
+                    "arguments" | "partial_json" => SseField::Arguments,
+                    "content" | "text" | "delta" | "thinking" => SseField::Delta,
+                    key if is_structural_key(key) => SseField::Structural,
+                    _ => SseField::Other,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+/// Inspects JSON fields and strings without allocating owned keys or a DOM.
 struct EventScan<'a> {
     vault: &'a PrivacyVault,
-    key: Option<&'a str>,
+    field: SseField,
 }
 
 impl<'de> de::DeserializeSeed<'de> for EventScan<'_> {
@@ -1256,18 +1288,20 @@ impl<'de> Visitor<'de> for EventScan<'_> {
     }
 
     fn visit_str<E>(self, text: &str) -> Result<bool, E> {
-        if self.key == Some("type") {
-            // Responses tool arguments use "delta", including the opening JSON
-            // punctuation that must reach the inner string lexer.
-            return Ok(text == "response.function_call_arguments.delta");
-        }
-        if self.key.is_some_and(is_structural_key) || text.is_empty() {
+        if text.is_empty() {
             return Ok(false);
         }
-        let delta = matches!(self.key, Some("content" | "text" | "delta" | "thinking"));
-        Ok(matches!(self.key, Some("arguments" | "partial_json"))
-            || may_rewrite(self.vault, text)
-            || (delta && pending_start(self.vault, text) < text.len()))
+        Ok(match self.field {
+            // Responses tool arguments use "delta", including the opening JSON
+            // punctuation that must reach the inner string lexer.
+            SseField::EventType => text == "response.function_call_arguments.delta",
+            SseField::Structural => false,
+            SseField::Arguments => true,
+            SseField::Delta => {
+                may_rewrite(self.vault, text) || pending_start(self.vault, text) < text.len()
+            }
+            SseField::Other => may_rewrite(self.vault, text),
+        })
     }
 
     fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
@@ -1293,7 +1327,7 @@ impl<'de> Visitor<'de> for EventScan<'_> {
         let mut found = false;
         while let Some(item) = seq.next_element_seed(EventScan {
             vault: self.vault,
-            key: None,
+            field: SseField::Other,
         })? {
             found |= item;
         }
@@ -1302,13 +1336,13 @@ impl<'de> Visitor<'de> for EventScan<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
         let mut found = false;
-        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-            if found || (key != "type" && is_structural_key(&key)) {
+        while let Some(field) = map.next_key::<SseField>()? {
+            if found || matches!(field, SseField::Structural) {
                 map.next_value::<IgnoredAny>()?;
             } else {
                 found = map.next_value_seed(EventScan {
                     vault: self.vault,
-                    key: Some(&key),
+                    field,
                 })?;
             }
         }
@@ -1385,7 +1419,7 @@ impl SseRestorer {
                         de::DeserializeSeed::deserialize(
                             EventScan {
                                 vault: &self.vault,
-                                key: None,
+                                field: SseField::Other,
                             },
                             &mut de,
                         )
