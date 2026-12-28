@@ -297,3 +297,17 @@ gh release download v0.12.7 -R wnzai/magpie-rust -p magpie-rust-macos-arm64.tar.
 shasum -a 256 magpie-rust-macos-arm64.tar.gz
 tar -xOf magpie-rust-macos-arm64.tar.gz magpie-rust | wc -c
 ```
+
+## Keeping subscriptions signed in
+
+This renews OAuth logins, not paid plans. Requests already trigger renewal near expiry and on an authentication failure. For an idle account, first verify the provider name with `magpie-rust auth status`. Only after you decide which app owns renewal, you can start the gateway with a named provider.
+
+```sh
+magpie-rust serve --renew-idle codex-oauth
+```
+
+For a managed gateway, set `MAGPIE_RUST_RENEW_IDLE=codex-oauth` in its configuration file and restart it. Separate multiple provider names with commas. Remove the setting and restart to stop idle checks. The default is off. The gateway checks selected, enabled providers at startup and every minute. Accounts with known expiry and a refresh token are renewed within two minutes of expiry, without sending a model prompt. A failed idle check waits five minutes before retrying, or one hour for a permanent authentication error. Check `/api/status` for `renew_idle` and the provider's refresh health.
+
+Gateways and manual refreshes using one writable Magpie-Rust registry coordinate per provider. Separate registries, aliases of the same account, the original Magpie and the vendor's own CLI do not share this lock. A provider can replace a refresh token when it is used. Do not keep two independent apps renewing the same login. Importing copies credentials and does not write new tokens back to the source. Restoring an old file cannot undo server-side rotation. Keep the source sign-in available and be prepared to sign in again if you switch back.
+
+订阅续期指更新登录状态，不会续费。平时有请求时会自动检查登录。确认只由 Magpie-Rust 管理续期后，可用上面的命令为指定账号开启空闲检查。试用期间不要让原版和 Rust 版同时刷新同一份登录。原版文件不会被写回，服务端若已轮换凭据，切回时可能需要重新登录。

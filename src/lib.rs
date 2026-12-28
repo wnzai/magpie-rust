@@ -272,6 +272,10 @@ enum Command {
 struct Config {
     #[command(flatten)]
     middleware: plugin::gateway::Settings,
+    /// Renew these enabled OAuth providers near expiry even without requests.
+    /// Only use after other apps have stopped renewing the same sign-in.
+    #[arg(long, env = "MAGPIE_RUST_RENEW_IDLE", value_delimiter = ',')]
+    renew_idle: Vec<String>,
     /// Address to listen on. Keep it on 127.0.0.1: the gateway has no client authentication.
     #[arg(long, env = "MAGPIE_RUST_LISTEN", default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
@@ -968,6 +972,27 @@ async fn serve(
     let registry = Arc::new(registry::RegistryStore::open(registry_path.clone())?);
     let initial = registry.snapshot();
     plugin::validate_listener(&initial, config.listen)?;
+    config.renew_idle.sort();
+    config.renew_idle.dedup();
+    for name in &config.renew_idle {
+        if !initial.providers.get(name).is_some_and(|provider| {
+            provider.enabled
+                && provider.auth == registry::AuthMode::Oauth
+                && provider
+                    .oauth
+                    .as_ref()
+                    .is_some_and(|c| c.has_refresh_token() && c.effective_expires_at().is_some())
+        }) {
+            return Err("--renew-idle needs an enabled OAuth provider with a known expiry and refresh token. Check auth status.".into());
+        }
+    }
+    if !config.renew_idle.is_empty() {
+        let path = registry_path
+            .as_deref()
+            .ok_or("Idle renewal needs a writable registry")?;
+        paths::preflight_atomic_write(path)
+            .map_err(|_| "Idle renewal needs a writable registry")?;
+    }
     if config.upstream.is_none() && initial.plugin_routes.is_empty() {
         return Err("no upstream configured. Run magpie-rust setup or add a provider.".into());
     }
@@ -1066,6 +1091,12 @@ async fn serve(
     for (health, url) in state.health.iter().zip(state.config.targets(None)) {
         tokio::spawn(Arc::clone(health).watch(url.clone(), state.upstream_proxy.clone()));
     }
+    let renewal = if state.config.renew_idle.is_empty() {
+        None
+    } else {
+        let (stop, rx) = tokio::sync::oneshot::channel();
+        Some((stop, tokio::spawn(oauth::renew_idle(state.clone(), rx))))
+    };
     let shutdown_ledger = Arc::clone(&state.usage_ledger);
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
@@ -1088,6 +1119,11 @@ async fn serve(
     )
     .with_graceful_shutdown(background::shutdown())
     .await;
+    if let Some((stop, task)) = renewal {
+        let _ = stop.send(());
+        // Do not drop a token rotation between exchange and persistence.
+        let _ = task.await;
+    }
     let shutdown_outcome = shutdown_ledger.shutdown();
     background::record_shutdown_result(_managed.as_mut(), &shutdown_outcome);
     drop(_managed);

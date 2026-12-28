@@ -729,6 +729,7 @@ pub async fn handler(
         "latency": latency,
         "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes),
         "recent_requests": requests,
+        "renew_idle":state.config.renew_idle,
         "providers": status_providers_live(&registry, Some(&state.oauth)),
         "groups": registry.groups_public_json(),
         "profiles": registry.profiles_public_json(),
