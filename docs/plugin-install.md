@@ -52,3 +52,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Offline plugin pages · 离线插件页面](plugin-pages.md)
 
 [Connect Aider using the reviewed original package · 使用原版 Aider 插件接线](agent-aider.md)
+
+[Connect the Freefall vision planner · 接入 Freefall 视觉规划器](agent-freefall.md)

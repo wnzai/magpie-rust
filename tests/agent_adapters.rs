@@ -1,4 +1,4 @@
-//! MAGPIE_TEST_AIDER_TGZ optionally supplies the unmodified community tarball.
+//! MAGPIE_TEST_AIDER_TGZ and MAGPIE_TEST_FREEFALL_TGZ optionally supply the original archives.
 //! No network, Bun, installed Aider or daily configuration required.
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
@@ -111,4 +111,66 @@ fn original_aider_package_and_removal() {
     fs::remove_dir_all(pkg).unwrap();
     cli(h, &["agent", "aider", "disconnect"], true);
     assert!(!target.exists());
+}
+
+#[test]
+fn original_freefall_package_and_removal() {
+    let Some(tar) = std::env::var_os("MAGPIE_TEST_FREEFALL_TGZ") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let pin = "c47e9cc94d4111f985ad98445305578747fd7bac23f2118084593d1c2df6fd90";
+    let sri = "sha512-L7u0vESDbTXIRlE6NQW3UwibItRzPw0XzyMHwlbwwlPiCAIKA4G4+QGaKbqzFMePrtVRYp4Ev2Z+PC5G4YVbZA==";
+    let pkg = h.join(".config/magpie-rust/plugin-packages").join(pin);
+    fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+    let report = cli(
+        h,
+        &[
+            "plugin",
+            "host",
+            "unpack",
+            Path::new(&tar).to_str().unwrap(),
+            "--integrity",
+            sri,
+            "--dir",
+            pkg.to_str().unwrap(),
+            "--json",
+        ],
+        true,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&report).unwrap()["source"]["sha256"],
+        pin
+    );
+    let config = h.join(".config/freefall/config.toml");
+    let request = |action: &str, ok: bool| {
+        cli(
+            h,
+            &[
+                "agent",
+                "freefall",
+                action,
+                "--model",
+                "demo/alpha",
+                "--listen",
+                "127.0.0.1:9887",
+            ],
+            ok,
+        )
+    };
+    request("preview", true);
+    assert!(!config.exists());
+    request("connect", true);
+    let wired = fs::read_to_string(&config).unwrap();
+    assert!(
+        wired.contains("openai-compatible:demo/alpha")
+            && wired.contains("127.0.0.1:9887/agent/freefall/v1")
+    );
+    fs::write(pkg.join("freefall.agent.js"), "changed").unwrap();
+    request("connect", false);
+    assert_eq!(fs::read_to_string(&config).unwrap(), wired);
+    fs::remove_dir_all(pkg).unwrap();
+    cli(h, &["agent", "freefall", "disconnect"], true);
+    assert!(!config.exists());
 }
