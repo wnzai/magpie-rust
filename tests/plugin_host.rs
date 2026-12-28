@@ -518,6 +518,12 @@ fn bun_stdio_execution_and_failures() {
               if (op === "stock") return {isError:false, structuredContent:{available:42}, content:[{type:"text",text:"42 left"},{type:"text",text:"in stock"}]}
               if (op === "structured") return {structuredContent:{available:0},content:[], debug:"sensitive"}
               if (op === "emptyError") return {isError:true,content:[]}
+              if (op === "doc") return {isError:false,id:7,content:{body:"hello"}}
+              if (op === "lines") return {isError:false,content:["a","b"]}
+              if (op === "mix") return {isError:true,content:[{type:"text",text:"caption"},{type:"image",data:"abc"}]}
+              if (op === "bare") return {isError:true,debug:"sensitive"}
+              if (op === "blank") return {output:"",structuredContent:{available:3}}
+              if (op === "body") return {isError:false,id:7,content:"hello"}
               if (op === "plain") return {isError:false,available:5}
               return {op}
             }}
@@ -600,6 +606,12 @@ fn bun_stdio_execution_and_failures() {
         "stock",
         "structured",
         "emptyError",
+        "doc",
+        "lines",
+        "mix",
+        "bare",
+        "blank",
+        "body",
         "plain",
     ] {
         writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":op,"method":"tools/call","params":{"name":"local_run","arguments":{"op":op}}})).unwrap();
@@ -622,7 +634,7 @@ fn bun_stdio_execution_and_failures() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
-    assert_eq!(frames.len(), 13);
+    assert_eq!(frames.len(), 19);
     assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(frames[1]["result"]["tools"][0]["name"], "local_run");
     for frame in &frames[2..7] {
@@ -651,6 +663,19 @@ fn bun_stdio_execution_and_failures() {
         by_id("structured")["content"][0]["text"],
         r#"{"available":0}"#
     );
+    for (op, content) in [
+        ("doc", json!({"body":"hello"})),
+        ("lines", json!(["a", "b"])),
+        ("body", json!("hello")),
+    ] {
+        let record: Value =
+            serde_json::from_str(by_id(op)["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(record["content"], content);
+    }
+    assert_eq!(by_id("mix")["content"][0]["text"], "caption");
+    assert_eq!(by_id("mix")["isError"], true);
+    assert_eq!(by_id("bare")["isError"], true);
+    assert_eq!(by_id("blank")["content"][0]["text"], r#"{"available":3}"#);
     assert_eq!(by_id("emptyError")["isError"], true);
     assert_eq!(
         by_id("plain")["content"][0]["text"],

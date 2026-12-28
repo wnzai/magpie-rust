@@ -103,23 +103,22 @@ async function load(entry, directory) {
 // Never stringify the whole envelope: it may contain private plugin metadata.
 function toolResult(output) {
   const blocks = output?.content
-  const textBlocks = Array.isArray(blocks) && blocks.length > 0 &&
-    blocks.every(p => p?.type === "text" && typeof p.text === "string")
   const structured = record(output?.structuredContent) ? output.structuredContent : undefined
   const error = typeof output?.isError === "boolean" ? output.isError : undefined
-  if (textBlocks || structured || (error !== undefined && (blocks !== undefined || typeof output.output === "string"))) {
+  const texts = Array.isArray(blocks) ? blocks.filter(p => p?.type === "text" && typeof p.text === "string") : []
+  // A business record can have both content and isError fields.
+  const envelope = structured || error === true ||
+    (texts.length && (texts.length === blocks.length || error !== undefined)) ||
+    (error === false && (typeof output.output === "string" || (Array.isArray(blocks) && !blocks.length)))
+  if (envelope) {
     const result = {}
     if (error !== undefined) result.isError = error
     if (structured) result.structuredContent = structured
-    if (textBlocks) {
-      result.content = blocks
-    } else {
-      const text = typeof output.output === "string" ? output.output
-        : typeof blocks === "string" && blocks ? blocks
-        : structured ? JSON.stringify(structured)
-        : error ? "Plugin reported an error" : ""
-      result.content = [{ type: "text", text }]
-    }
+    const fallback = typeof output.output === "string" && output.output ? output.output
+      : typeof blocks === "string" && blocks ? blocks
+      : structured ? JSON.stringify(structured)
+      : error ? "Plugin reported an error" : ""
+    result.content = texts.length ? texts : [{ type: "text", text: fallback }]
     return result
   }
   const text = typeof output === "string" ? output : typeof output?.output === "string" ? output.output : JSON.stringify(output) ?? ""
