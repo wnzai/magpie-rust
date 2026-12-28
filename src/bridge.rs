@@ -1,7 +1,439 @@
 //! Explicit Messages <-> Chat and Messages <-> Responses adapters. Unknown semantics fail closed.
 use crate::{sessions::SessionStore, usage::Chunk, *};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as V;
 use std::{borrow::Cow, fmt::Write as _, io};
+
+/// Writes a JSON string literal directly into `out`, skipping allocation and
+/// `serde_json` overhead for the 95%+ common case of strings needing no escapes.
+#[inline(never)]
+fn push_json_str(out: &mut String, s: &str) {
+    if !s
+        .as_bytes()
+        .iter()
+        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+    {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
+    if let Ok(encoded) = serde_json::to_string(s) {
+        out.push_str(&encoded);
+    } else {
+        out.push_str("\"\"");
+    }
+}
+
+#[inline]
+fn emit_anthropic_block_stop(out: &mut String, index: usize) {
+    let _ = write!(
+        out,
+        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{index}}}\n\n"
+    );
+}
+
+#[inline]
+fn emit_anthropic_text_start(out: &mut String, index: usize) {
+    let _ = write!(
+        out,
+        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+    );
+}
+
+#[inline]
+fn emit_anthropic_thinking_start(out: &mut String, index: usize) {
+    let _ = write!(
+        out,
+        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n"
+    );
+}
+
+#[inline]
+fn emit_anthropic_text_delta(out: &mut String, index: usize, text: &str) {
+    out.reserve(text.len() + 112);
+    let _ = write!(
+        out,
+        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"text_delta\",\"text\":"
+    );
+    push_json_str(out, text);
+    out.push_str("}}\n\n");
+}
+
+#[inline]
+fn emit_anthropic_thinking_delta(out: &mut String, index: usize, thinking: &str) {
+    out.reserve(thinking.len() + 120);
+    let _ = write!(
+        out,
+        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":"
+    );
+    push_json_str(out, thinking);
+    out.push_str("}}\n\n");
+}
+
+#[inline]
+fn emit_anthropic_input_json_delta(out: &mut String, index: usize, fragment: &str) {
+    out.reserve(fragment.len() + 128);
+    let _ = write!(
+        out,
+        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{index},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":"
+    );
+    push_json_str(out, fragment);
+    out.push_str("}}\n\n");
+}
+
+/// Zero-DOM deserializer for hot-path OpenAI Chat SSE text/thinking delta chunks.
+struct NonNullPresence(bool);
+
+impl<'de> de::Deserialize<'de> for NonNullPresence {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = NonNullPresence;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NonNullPresence(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NonNullPresence(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonNullPresence(true))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonNullPresence(true))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonNullPresence(true))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonNullPresence(true))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NonNullPresence(true))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NonNullPresence(true))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(NonNullPresence(true))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct OptCowStr<'de>(Option<Cow<'de, str>>);
+
+impl<'de> de::Deserialize<'de> for OptCowStr<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptCowStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptCowStr(Some(Cow::Owned(v))))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptCowStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptCowStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ChatDeltaFast<'de> {
+    content: Option<Cow<'de, str>>,
+    reasoning_content: Option<Cow<'de, str>>,
+    reasoning: Option<Cow<'de, str>>,
+    has_tool_calls: bool,
+}
+
+impl<'de> de::Deserialize<'de> for ChatDeltaFast<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ChatDeltaFast<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("delta object")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ChatDeltaFast::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut d = ChatDeltaFast::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "content" => d.content = map.next_value::<OptCowStr<'de>>()?.0,
+                        "reasoning_content" => {
+                            d.reasoning_content = map.next_value::<OptCowStr<'de>>()?.0;
+                        }
+                        "reasoning" => d.reasoning = map.next_value::<OptCowStr<'de>>()?.0,
+                        "tool_calls" => d.has_tool_calls |= map.next_value::<NonNullPresence>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(d)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ChatChoiceFast<'de> {
+    delta: ChatDeltaFast<'de>,
+    has_finish_reason: bool,
+}
+
+impl<'de> de::Deserialize<'de> for ChatChoiceFast<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ChatChoiceFast<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("choice object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut c = ChatChoiceFast::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "delta" => c.delta = map.next_value::<ChatDeltaFast<'de>>()?,
+                        "finish_reason" => {
+                            c.has_finish_reason |= map.next_value::<NonNullPresence>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(c)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+#[derive(Default)]
+struct SmallChatChoices<'de> {
+    present: bool,
+    count: usize,
+    first: Option<ChatChoiceFast<'de>>,
+}
+
+impl<'de> de::Deserialize<'de> for SmallChatChoices<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SmallChatChoices<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("choices array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = SmallChatChoices {
+                    present: true,
+                    count: 0,
+                    first: None,
+                };
+                if let Some(first) = seq.next_element::<ChatChoiceFast<'de>>()? {
+                    out.count = 1;
+                    out.first = Some(first);
+                    while seq.next_element::<IgnoredAny>()?.is_some() {
+                        out.count += 1;
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
+#[derive(Default)]
+struct ChatFastEvent<'de> {
+    has_error: bool,
+    has_usage: bool,
+    choices: SmallChatChoices<'de>,
+}
+
+impl<'de> de::Deserialize<'de> for ChatFastEvent<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ChatFastEvent<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("chat completion chunk object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = ChatFastEvent::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "error" => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                            out.has_error = true;
+                        }
+                        "usage" => out.has_usage |= map.next_value::<NonNullPresence>()?.0,
+                        "choices" => out.choices = map.next_value::<SmallChatChoices<'de>>()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+#[derive(Default)]
+struct ResponsesFastEvent<'de> {
+    kind: Option<Cow<'de, str>>,
+    output_index: Option<u64>,
+    delta: Option<Cow<'de, str>>,
+}
+
+impl<'de> de::Deserialize<'de> for ResponsesFastEvent<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ResponsesFastEvent<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("responses SSE event")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = ResponsesFastEvent::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
+                        "output_index" => out.output_index = map.next_value::<Option<u64>>()?,
+                        "delta" => out.delta = map.next_value::<OptCowStr<'de>>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+#[derive(Default)]
+struct AnthropicInnerDeltaFast<'de> {
+    kind: Option<Cow<'de, str>>,
+    text: Option<Cow<'de, str>>,
+    thinking: Option<Cow<'de, str>>,
+    signature: Option<Cow<'de, str>>,
+    partial_json: Option<Cow<'de, str>>,
+}
+
+impl<'de> de::Deserialize<'de> for AnthropicInnerDeltaFast<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = AnthropicInnerDeltaFast<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("anthropic delta object")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(AnthropicInnerDeltaFast::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = AnthropicInnerDeltaFast::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
+                        "text" => out.text = map.next_value::<OptCowStr<'de>>()?.0,
+                        "thinking" => out.thinking = map.next_value::<OptCowStr<'de>>()?.0,
+                        "signature" => out.signature = map.next_value::<OptCowStr<'de>>()?.0,
+                        "partial_json" => out.partial_json = map.next_value::<OptCowStr<'de>>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct AnthropicFastEvent<'de> {
+    kind: Option<Cow<'de, str>>,
+    index: Option<u64>,
+    delta: Option<AnthropicInnerDeltaFast<'de>>,
+}
+
+impl<'de> de::Deserialize<'de> for AnthropicFastEvent<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = AnthropicFastEvent<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("anthropic SSE event")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = AnthropicFastEvent::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
+                        "index" => out.index = map.next_value::<Option<u64>>()?,
+                        "delta" => {
+                            out.delta = Some(map.next_value::<AnthropicInnerDeltaFast<'de>>()?)
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
 
 fn extract_sse_data(raw: &[u8]) -> Option<Cow<'_, str>> {
     let s = std::str::from_utf8(raw)
@@ -1150,16 +1582,18 @@ struct Tool {
 }
 impl Tool {
     fn start(&self, out: &mut String, index: usize) {
-        emit(
+        out.reserve(self.id.len() + self.name.len() + 128);
+        let _ = write!(
             out,
-            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":self.id,"name":self.name,"input":{}}}),
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{{\"type\":\"tool_use\",\"id\":"
         );
+        push_json_str(out, &self.id);
+        out.push_str(",\"name\":");
+        push_json_str(out, &self.name);
+        out.push_str(",\"input\":{}}}\n\n");
     }
     fn delta(out: &mut String, index: usize, fragment: &str) {
-        emit(
-            out,
-            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":fragment}}),
-        );
+        emit_anthropic_input_json_delta(out, index, fragment);
     }
 }
 
@@ -1193,16 +1627,13 @@ impl Events {
     }
     fn close_thinking(&mut self, out: &mut String) {
         if self.thinking && !self.thinking_closed {
-            emit(out, json!({"type":"content_block_stop","index":0}));
+            emit_anthropic_block_stop(out, 0);
             self.thinking_closed = true;
         }
     }
     fn close_text(&mut self, out: &mut String) {
         if self.text && !self.text_closed {
-            emit(
-                out,
-                json!({"type":"content_block_stop","index":self.text_block_index()}),
-            );
+            emit_anthropic_block_stop(out, self.text_block_index());
             self.text_closed = true;
         }
     }
@@ -1227,6 +1658,53 @@ impl Events {
             emit(&mut out, json!({"type":"message_stop"}));
             self.done = true;
             return Some(out);
+        }
+        if self.started
+            && self.stop.is_none()
+            && let Ok(fast) = serde_json::from_str::<ChatFastEvent<'_>>(&data)
+            && !fast.has_error
+            && !fast.has_usage
+            && fast.choices.present
+        {
+            if fast.choices.count == 0 {
+                return Some(String::new());
+            }
+            if fast.choices.count == 1
+                && let Some(choice) = fast.choices.first
+                && !choice.has_finish_reason
+                && !choice.delta.has_tool_calls
+            {
+                let mut out = String::new();
+                let reasoning = choice
+                    .delta
+                    .reasoning_content
+                    .as_deref()
+                    .or(choice.delta.reasoning.as_deref())
+                    .filter(|s| !s.is_empty());
+                if let Some(r) = reasoning {
+                    if self.text || !self.tools.is_empty() {
+                        return None;
+                    }
+                    if !self.thinking {
+                        emit_anthropic_thinking_start(&mut out, 0);
+                        self.thinking = true;
+                    }
+                    emit_anthropic_thinking_delta(&mut out, 0, r);
+                }
+                if let Some(t) = choice.delta.content.as_deref().filter(|s| !s.is_empty()) {
+                    if !self.tools.is_empty() {
+                        return None;
+                    }
+                    self.close_thinking(&mut out);
+                    let idx = self.text_block_index();
+                    if !self.text {
+                        emit_anthropic_text_start(&mut out, idx);
+                        self.text = true;
+                    }
+                    emit_anthropic_text_delta(&mut out, idx, t);
+                }
+                return Some(out);
+            }
         }
         let v: V = serde_json::from_str(&data).ok()?;
         self.push_value(v)
@@ -1928,6 +2406,81 @@ impl MessagesFromResponsesEvents {
         let data = extract_sse_data(raw)?;
         if data.is_empty() {
             return Some(String::new());
+        }
+        if self.started
+            && let Ok(fast) = serde_json::from_str::<ResponsesFastEvent<'_>>(&data)
+            && let Some(kind) = fast.kind.as_deref()
+        {
+            match kind {
+                "response.output_text.delta" => {
+                    let out_idx = fast.output_index?;
+                    let delta = fast.delta.as_deref()?;
+                    let Some(OpenFromResponsesItem::Message {
+                        block_index,
+                        saw_text,
+                    }) = self.open.get_mut(&out_idx)
+                    else {
+                        return None;
+                    };
+                    let mut out = String::new();
+                    if !delta.is_empty() {
+                        *saw_text = true;
+                        emit_anthropic_text_delta(&mut out, *block_index, delta);
+                    }
+                    return Some(out);
+                }
+                "response.reasoning_summary_text.delta" => {
+                    let out_idx = fast.output_index?;
+                    let delta = fast.delta.as_deref()?;
+                    let Some(OpenFromResponsesItem::Reasoning {
+                        block_index,
+                        saw_text,
+                    }) = self.open.get_mut(&out_idx)
+                    else {
+                        return None;
+                    };
+                    let mut out = String::new();
+                    if !delta.is_empty() {
+                        *saw_text = true;
+                        emit_anthropic_thinking_delta(&mut out, *block_index, delta);
+                    }
+                    return Some(out);
+                }
+                "response.function_call_arguments.delta" => {
+                    let out_idx = fast.output_index?;
+                    let delta = fast.delta.as_deref()?;
+                    if !delta.is_empty() {
+                        self.tool_bytes += delta.len();
+                        self.fragments += 1;
+                        if self.tool_bytes > 1_048_576 || self.fragments > 16384 {
+                            return None;
+                        }
+                    }
+                    let Some(OpenFromResponsesItem::FunctionCall { block_index, args }) =
+                        self.open.get_mut(&out_idx)
+                    else {
+                        return None;
+                    };
+                    let mut out = String::new();
+                    if !delta.is_empty() {
+                        args.push_str(delta);
+                        emit_anthropic_input_json_delta(&mut out, *block_index, delta);
+                    }
+                    return Some(out);
+                }
+                "response.in_progress"
+                | "response.queued"
+                | "response.content_part.added"
+                | "response.content_part.done"
+                | "response.output_text.done"
+                | "response.reasoning_summary_part.added"
+                | "response.reasoning_summary_part.done"
+                | "response.reasoning_summary_text.done"
+                | "response.function_call_arguments.done" => {
+                    return Some(String::new());
+                }
+                _ => {}
+            }
         }
         let v: V = serde_json::from_str(&data).ok()?;
         self.push_value(v)
@@ -2900,6 +3453,7 @@ struct ChatEvents {
     started: bool,
     id: String,
     model: String,
+    chunk_prefix: String,
     next_block: usize,
     active: Option<ActiveBlock>,
     has_text: bool,
@@ -2921,6 +3475,7 @@ impl ChatEvents {
             started: false,
             id: String::new(),
             model: String::new(),
+            chunk_prefix: String::new(),
             next_block: 0,
             active: None,
             has_text: false,
@@ -2935,6 +3490,42 @@ impl ChatEvents {
             include_usage,
             done: false,
         }
+    }
+
+    fn init_chunk_prefix(&mut self) {
+        self.chunk_prefix.clear();
+        self.chunk_prefix
+            .reserve(self.id.len() + self.model.len() + 96);
+        self.chunk_prefix.push_str("data: {\"id\":");
+        push_json_str(&mut self.chunk_prefix, &self.id);
+        self.chunk_prefix
+            .push_str(",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":");
+        push_json_str(&mut self.chunk_prefix, &self.model);
+        self.chunk_prefix
+            .push_str(",\"choices\":[{\"index\":0,\"delta\":");
+    }
+
+    #[inline]
+    fn emit_str_delta(&self, out: &mut String, field: &str, value: &str) {
+        out.reserve(self.chunk_prefix.len() + field.len() + value.len() + 40);
+        out.push_str(&self.chunk_prefix);
+        out.push_str("{\"");
+        out.push_str(field);
+        out.push_str("\":");
+        push_json_str(out, value);
+        out.push_str("},\"finish_reason\":null}]}\n\n");
+    }
+
+    #[inline]
+    fn emit_tool_arg_delta(&self, out: &mut String, tool_index: usize, part: &str) {
+        out.reserve(self.chunk_prefix.len() + part.len() + 88);
+        out.push_str(&self.chunk_prefix);
+        let _ = write!(
+            out,
+            "{{\"tool_calls\":[{{\"index\":{tool_index},\"function\":{{\"arguments\":"
+        );
+        push_json_str(out, part);
+        out.push_str("}}]},\"finish_reason\":null}]}\n\n");
     }
 
     fn emit_chunk(&self, out: &mut String, delta: V, finish_reason: Option<&str>) {
@@ -2964,6 +3555,84 @@ impl ChatEvents {
         if data.is_empty() {
             return Some(String::new());
         }
+        if let Ok(fast) = serde_json::from_str::<AnthropicFastEvent<'_>>(&data)
+            && let Some(kind) = fast.kind.as_deref()
+        {
+            match kind {
+                "ping" => return Some(String::new()),
+                "content_block_delta" => {
+                    if !self.started || self.stop.is_some() {
+                        return None;
+                    }
+                    let idx = usize::try_from(fast.index?).ok()?;
+                    let delta = fast.delta?;
+                    let delta_kind = delta.kind.as_deref()?;
+                    let mut out = String::new();
+                    let active = self.active.as_mut()?;
+                    match (active, delta_kind) {
+                        (ActiveBlock::Thinking { block_index }, "thinking_delta")
+                            if *block_index == idx =>
+                        {
+                            if let Some(t) = delta.thinking.as_deref().filter(|s| !s.is_empty()) {
+                                self.emit_str_delta(&mut out, "reasoning_content", t);
+                            }
+                            return Some(out);
+                        }
+                        (ActiveBlock::Thinking { block_index }, "signature_delta")
+                            if *block_index == idx =>
+                        {
+                            return Some(out);
+                        }
+                        (ActiveBlock::Ignored { block_index }, _) if *block_index == idx => {
+                            return Some(out);
+                        }
+                        (ActiveBlock::Text { block_index }, "text_delta")
+                            if *block_index == idx =>
+                        {
+                            let text = delta.text.as_deref()?;
+                            if !text.is_empty() {
+                                self.emit_str_delta(&mut out, "content", text);
+                            }
+                            return Some(out);
+                        }
+                        (ActiveBlock::Text { block_index }, "citations_delta")
+                            if *block_index == idx =>
+                        {
+                            return Some(out);
+                        }
+                        (
+                            ActiveBlock::Tool {
+                                block_index,
+                                tool_index,
+                                args,
+                                initial_input,
+                                saw_delta,
+                            },
+                            "input_json_delta",
+                        ) if *block_index == idx => {
+                            let part = delta.partial_json.as_deref()?;
+                            if !part.is_empty() {
+                                if !initial_input.as_object().is_some_and(|m| m.is_empty()) {
+                                    return None;
+                                }
+                                self.tool_bytes += part.len();
+                                self.fragments += 1;
+                                if self.tool_bytes > 1_048_576 || self.fragments > 16384 {
+                                    return None;
+                                }
+                                *saw_delta = true;
+                                args.push_str(part);
+                                let ti = *tool_index;
+                                self.emit_tool_arg_delta(&mut out, ti, part);
+                            }
+                            return Some(out);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {}
+            }
+        }
         let v: V = serde_json::from_str(&data).ok()?;
         self.push_value(v)
     }
@@ -2986,6 +3655,7 @@ impl ChatEvents {
                 }
                 self.id = msg["id"].as_str()?.to_owned();
                 self.model = msg["model"].as_str()?.to_owned();
+                self.init_chunk_prefix();
                 if let Some(u) = msg.get("usage").filter(|x| !x.is_null()) {
                     if let Some(i) = u["input_tokens"].as_u64() {
                         self.input_tokens = Some(i);
@@ -4170,6 +4840,178 @@ impl ResponsesEvents {
         let data = extract_sse_data(raw)?;
         if data.is_empty() {
             return Some(String::new());
+        }
+        if let Ok(fast) = serde_json::from_str::<AnthropicFastEvent<'_>>(&data)
+            && let Some(kind) = fast.kind.as_deref()
+        {
+            match kind {
+                "ping" => return Some(String::new()),
+                "content_block_delta" => {
+                    if !self.started || self.stop.is_some() {
+                        return None;
+                    }
+                    let idx = usize::try_from(fast.index?).ok()?;
+                    let delta = fast.delta?;
+                    let delta_kind = delta.kind.as_deref()?;
+                    let mut out = String::new();
+                    let active = self.active.as_mut()?;
+                    match (active, delta_kind) {
+                        (
+                            ActiveResponsesBlock::Thinking {
+                                block_index,
+                                output_index,
+                                item_id,
+                                text,
+                                redacted: false,
+                                ..
+                            },
+                            "thinking_delta",
+                        ) if *block_index == idx => {
+                            let part = delta.thinking.as_deref()?;
+                            if !part.is_empty() {
+                                self.text_bytes += part.len();
+                                if self.text_bytes > 4 * 1024 * 1024 {
+                                    return None;
+                                }
+                                text.push_str(part);
+                                let seq = self.seq;
+                                self.seq += 1;
+                                out.reserve(item_id.len() + part.len() + 160);
+                                let _ = write!(
+                                    out,
+                                    "event: response.reasoning_summary_text.delta\ndata: {{\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":{seq},\"item_id\":"
+                                );
+                                push_json_str(&mut out, item_id);
+                                let _ = write!(
+                                    out,
+                                    ",\"output_index\":{},\"summary_index\":0,\"delta\":",
+                                    *output_index
+                                );
+                                push_json_str(&mut out, part);
+                                out.push_str("}\n\n");
+                            }
+                            return Some(out);
+                        }
+                        (
+                            ActiveResponsesBlock::Thinking {
+                                block_index,
+                                signature,
+                                ..
+                            },
+                            "signature_delta",
+                        ) if *block_index == idx => {
+                            if let Some(sig) = delta.signature.as_deref() {
+                                self.text_bytes += sig.len();
+                                if self.text_bytes > 4 * 1024 * 1024 {
+                                    return None;
+                                }
+                                signature.push_str(sig);
+                            }
+                            return Some(out);
+                        }
+                        (
+                            ActiveResponsesBlock::WebSearch {
+                                block_index, args, ..
+                            },
+                            "input_json_delta",
+                        ) if *block_index == idx => {
+                            if let Some(part) = delta.partial_json.as_deref() {
+                                self.tool_bytes += part.len();
+                                if self.tool_bytes > 1_048_576 {
+                                    return None;
+                                }
+                                args.push_str(part);
+                            }
+                            return Some(out);
+                        }
+                        (ActiveResponsesBlock::Ignored { block_index }, _)
+                            if *block_index == idx =>
+                        {
+                            return Some(out);
+                        }
+                        (
+                            ActiveResponsesBlock::Text {
+                                block_index,
+                                output_index,
+                                item_id,
+                                text,
+                            },
+                            "text_delta",
+                        ) if *block_index == idx => {
+                            let part = delta.text.as_deref()?;
+                            if !part.is_empty() {
+                                self.text_bytes += part.len();
+                                if self.text_bytes > 4 * 1024 * 1024 {
+                                    return None;
+                                }
+                                text.push_str(part);
+                                let seq = self.seq;
+                                self.seq += 1;
+                                out.reserve(item_id.len() + part.len() + 144);
+                                let _ = write!(
+                                    out,
+                                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"sequence_number\":{seq},\"item_id\":"
+                                );
+                                push_json_str(&mut out, item_id);
+                                let _ = write!(
+                                    out,
+                                    ",\"output_index\":{},\"content_index\":0,\"delta\":",
+                                    *output_index
+                                );
+                                push_json_str(&mut out, part);
+                                out.push_str("}\n\n");
+                            }
+                            return Some(out);
+                        }
+                        (ActiveResponsesBlock::Text { block_index, .. }, "citations_delta")
+                            if *block_index == idx =>
+                        {
+                            return Some(out);
+                        }
+                        (
+                            ActiveResponsesBlock::Tool {
+                                block_index,
+                                output_index,
+                                item_id,
+                                args,
+                                initial_input,
+                                saw_delta,
+                                ..
+                            },
+                            "input_json_delta",
+                        ) if *block_index == idx => {
+                            let part = delta.partial_json.as_deref()?;
+                            if !part.is_empty() {
+                                if !initial_input.as_object().is_some_and(|m| m.is_empty()) {
+                                    return None;
+                                }
+                                self.tool_bytes += part.len();
+                                self.fragments += 1;
+                                if self.tool_bytes > 1_048_576 || self.fragments > 16384 {
+                                    return None;
+                                }
+                                *saw_delta = true;
+                                args.push_str(part);
+                                let seq = self.seq;
+                                self.seq += 1;
+                                out.reserve(item_id.len() + part.len() + 152);
+                                let _ = write!(
+                                    out,
+                                    "event: response.function_call_arguments.delta\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":{seq},\"item_id\":"
+                                );
+                                push_json_str(&mut out, item_id);
+                                let _ =
+                                    write!(out, ",\"output_index\":{},\"delta\":", *output_index);
+                                push_json_str(&mut out, part);
+                                out.push_str("}\n\n");
+                            }
+                            return Some(out);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {}
+            }
         }
         let v: V = serde_json::from_str(&data).ok()?;
         self.push_value(v)

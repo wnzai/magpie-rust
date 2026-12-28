@@ -213,13 +213,15 @@ impl Recent {
             failover_reason: start.failover_reason,
             flags: start.flags,
         };
+        let broadcast = broadcast_now && self.tx.receiver_count() > 0;
+        let to_send = broadcast.then(|| entry.clone());
         let mut entries = self.entries.lock().expect("request log poisoned");
         if entries.len() == RECENT {
             entries.pop_front();
         }
-        entries.push_back(entry.clone());
+        entries.push_back(entry);
         drop(entries);
-        if broadcast_now {
+        if let Some(entry) = to_send {
             let _ = self.tx.send(entry);
         }
         seq
@@ -228,6 +230,7 @@ impl Recent {
     /// Updates an existing ring-buffer trace when its response stream finishes,
     /// then broadcasts the finalized entry to SSE subscribers.
     pub fn complete_trace(&self, seq: u64, completion: TraceCompletion) {
+        let need_broadcast = self.tx.receiver_count() > 0;
         let mut updated: Option<TraceEntry> = None;
         {
             let mut entries = self.entries.lock().expect("request log poisoned");
@@ -245,7 +248,9 @@ impl Recent {
                 {
                     entry.flags.push("incomplete_stream".to_owned());
                 }
-                updated = Some(entry.clone());
+                if need_broadcast {
+                    updated = Some(entry.clone());
+                }
             }
         }
         if let Some(entry) = updated {
@@ -313,9 +318,14 @@ impl Recent {
         (filtered[start..].to_vec(), latest_seq)
     }
 
-    fn json(&self) -> (Vec<Value>, Value) {
-        let entries = self.entries.lock().expect("request log poisoned");
-        let mut forwarded: Vec<f64> = entries
+    fn json(&self) -> (Vec<TraceEntry>, Value) {
+        // Clone entries under the lock, then release before sorting and serialization
+        // so concurrent proxy requests never block on `/api/status` polling.
+        let snapshot: Vec<TraceEntry> = {
+            let entries = self.entries.lock().expect("request log poisoned");
+            entries.iter().cloned().collect()
+        };
+        let mut forwarded: Vec<f64> = snapshot
             .iter()
             .filter(|entry| !entry.blocked)
             .map(|entry| entry.duration_ms)
@@ -330,11 +340,7 @@ impl Recent {
             "p50_ms": pick(0.5),
             "p99_ms": pick(0.99),
         });
-        let rows = entries
-            .iter()
-            .map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null))
-            .collect();
-        (rows, latency)
+        (snapshot, latency)
     }
 }
 

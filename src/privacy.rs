@@ -10,13 +10,18 @@
 //! logs, or `/api/status`.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::body::Bytes;
 use futures_util::{Stream, StreamExt, pin_mut};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -35,6 +40,26 @@ pub enum SecretKind {
 }
 
 impl SecretKind {
+    const ALL: [Self; 6] = [
+        Self::PrivateKey,
+        Self::ApiKey,
+        Self::Token,
+        Self::Email,
+        Self::Card,
+        Self::IdNumber,
+    ];
+
+    const fn idx(self) -> usize {
+        match self {
+            Self::PrivateKey => 0,
+            Self::ApiKey => 1,
+            Self::Token => 2,
+            Self::Email => 3,
+            Self::Card => 4,
+            Self::IdNumber => 5,
+        }
+    }
+
     pub fn tag(self) -> &'static str {
         match self {
             Self::PrivateKey => "PRIVATE_KEY",
@@ -49,17 +74,18 @@ impl SecretKind {
 
 #[derive(Default)]
 struct VaultInner {
-    forward: HashMap<(SecretKind, String), String>,
+    forward: [HashMap<String, String>; 6],
     reverse: HashMap<String, String>,
-    redacted_count: u64,
-    restored_count: u64,
-    by_kind: BTreeMap<&'static str, u64>,
 }
 
 /// Process-local, in-memory-only vault mapping sensitive strings to stable placeholders.
 pub struct PrivacyVault {
     salt: [u8; 32],
-    inner: Mutex<VaultInner>,
+    has_entries: AtomicBool,
+    redacted_count: AtomicU64,
+    restored_count: AtomicU64,
+    by_kind: [AtomicU64; 6],
+    inner: RwLock<VaultInner>,
 }
 
 impl Default for PrivacyVault {
@@ -84,19 +110,30 @@ impl PrivacyVault {
         let salt: [u8; 32] = hasher.finalize().into();
         Self {
             salt,
-            inner: Mutex::new(VaultInner::default()),
+            has_entries: AtomicBool::new(false),
+            redacted_count: AtomicU64::new(0),
+            restored_count: AtomicU64::new(0),
+            by_kind: std::array::from_fn(|_| AtomicU64::new(0)),
+            inner: RwLock::new(VaultInner::default()),
         }
     }
 
     /// Returns a stable placeholder for `(kind, raw)` within this session.
     pub fn intern(&self, kind: SecretKind, raw: &str) -> String {
-        let mut inner = self.inner.lock().expect("privacy vault poisoned");
-        let key = (kind, raw.to_owned());
-        if let Some(existing) = inner.forward.get(&key) {
-            let ph = existing.clone();
-            inner.redacted_count = inner.redacted_count.saturating_add(1);
-            *inner.by_kind.entry(kind.tag()).or_insert(0) += 1;
-            return ph;
+        let kidx = kind.idx();
+        {
+            let inner = self.inner.read().expect("privacy vault poisoned");
+            if let Some(existing) = inner.forward[kidx].get(raw) {
+                self.redacted_count.fetch_add(1, Ordering::Relaxed);
+                self.by_kind[kidx].fetch_add(1, Ordering::Relaxed);
+                return existing.clone();
+            }
+        }
+        let mut inner = self.inner.write().expect("privacy vault poisoned");
+        if let Some(existing) = inner.forward[kidx].get(raw) {
+            self.redacted_count.fetch_add(1, Ordering::Relaxed);
+            self.by_kind[kidx].fetch_add(1, Ordering::Relaxed);
+            return existing.clone();
         }
         let mut nonce = 0u32;
         let placeholder = loop {
@@ -122,48 +159,69 @@ impl PrivacyVault {
                 _ => break candidate,
             }
         };
-        inner.forward.insert(key, placeholder.clone());
+        inner.forward[kidx].insert(raw.to_owned(), placeholder.clone());
         inner.reverse.insert(placeholder.clone(), raw.to_owned());
-        inner.redacted_count = inner.redacted_count.saturating_add(1);
-        *inner.by_kind.entry(kind.tag()).or_insert(0) += 1;
+        self.has_entries.store(true, Ordering::Release);
+        self.redacted_count.fetch_add(1, Ordering::Relaxed);
+        self.by_kind[kidx].fetch_add(1, Ordering::Relaxed);
         placeholder
     }
 
     pub fn lookup(&self, placeholder: &str) -> Option<String> {
-        let mut inner = self.inner.lock().expect("privacy vault poisoned");
+        if !self.has_entries() {
+            return None;
+        }
+        let inner = self.inner.read().expect("privacy vault poisoned");
         let val = inner.reverse.get(placeholder).cloned()?;
-        inner.restored_count = inner.restored_count.saturating_add(1);
+        drop(inner);
+        self.restored_count.fetch_add(1, Ordering::Relaxed);
         Some(val)
     }
 
     pub fn has_entries(&self) -> bool {
-        !self
-            .inner
-            .lock()
-            .expect("privacy vault poisoned")
-            .reverse
-            .is_empty()
+        self.has_entries.load(Ordering::Acquire)
     }
 
     pub fn stats_json(&self, enabled: bool) -> Value {
-        let inner = self.inner.lock().expect("privacy vault poisoned");
+        let unique_values = self
+            .inner
+            .read()
+            .expect("privacy vault poisoned")
+            .reverse
+            .len();
+        let mut by_kind: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for kind in SecretKind::ALL {
+            let count = self.by_kind[kind.idx()].load(Ordering::Relaxed);
+            if count > 0 {
+                by_kind.insert(kind.tag(), count);
+            }
+        }
         json!({
             "enabled": enabled,
-            "redacted_count": inner.redacted_count,
-            "restored_count": inner.restored_count,
-            "unique_values": inner.reverse.len(),
-            "by_kind": inner.by_kind,
+            "redacted_count": self.redacted_count.load(Ordering::Relaxed),
+            "restored_count": self.restored_count.load(Ordering::Relaxed),
+            "unique_values": unique_values,
+            "by_kind": by_kind,
         })
     }
 
     /// Redacts sensitive values in a plain text string and returns `(output, count)`.
+    #[cfg(test)]
     pub fn redact_text(&self, input: &str) -> (String, u64) {
+        if let Some((out, count)) = self.redact_text_if_changed(input) {
+            (out, count)
+        } else {
+            (input.to_owned(), 0)
+        }
+    }
+
+    fn redact_text_if_changed(&self, input: &str) -> Option<(String, u64)> {
         if input.len() < 6 {
-            return (input.to_owned(), 0);
+            return None;
         }
         let spans = find_sensitive_spans(input);
         if spans.is_empty() {
-            return (input.to_owned(), 0);
+            return None;
         }
         let mut out = String::with_capacity(input.len());
         let mut cursor = 0usize;
@@ -178,8 +236,11 @@ impl PrivacyVault {
             cursor = end;
             count += 1;
         }
+        if count == 0 {
+            return None;
+        }
         out.push_str(&input[cursor..]);
-        (out, count)
+        Some((out, count))
     }
 
     /// Redacts sensitive strings inside an already-parsed JSON request `Value` in-place.
@@ -210,8 +271,7 @@ impl PrivacyVault {
                 if parent_key.is_some_and(is_structural_key) {
                     return;
                 }
-                let (redacted, count) = self.redact_text(s);
-                if count > 0 {
+                if let Some((redacted, count)) = self.redact_text_if_changed(s) {
                     *s = redacted;
                     *total += count;
                 }
@@ -492,62 +552,78 @@ fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SecretKind)> {
             .any(|&(s, e)| start < e && end > s)
     };
 
-    // 3. API keys & tokens (JWT, Bearer).
+    // 3. API keys & tokens (JWT, Bearer), dispatched by first ASCII trigger byte
+    // so ordinary text skips prefix checks in a single branch.
     let mut i = 0;
     while i < n {
-        if !text.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        // JWT: eyJ...\.eyJ...\....
-        if bytes[i..].starts_with(b"eyJ")
-            && is_token_start_boundary(bytes, i)
-            && let Some(end) = match_jwt(bytes, i)
-            && !overlaps(&spans, i, end)
-            && !in_placeholder(i, end)
-        {
-            spans.push((i, end, SecretKind::Token));
-            i = end;
-            continue;
-        }
-        // Bearer <token>
-        if bytes[i..].starts_with(b"Bearer ") && is_word_boundary_before(bytes, i) {
-            let tok_start = i + 7;
-            let tok_end = scan_token_chars(bytes, tok_start, true);
-            if tok_end - tok_start >= 20
-                && !overlaps(&spans, tok_start, tok_end)
-                && !in_placeholder(tok_start, tok_end)
-            {
-                let tok_str = &text[tok_start..tok_end];
-                if !is_placeholder_syntax(tok_str) {
-                    let kind = if match_api_key(bytes, tok_start).is_some() {
-                        SecretKind::ApiKey
-                    } else {
-                        SecretKind::Token
-                    };
-                    spans.push((tok_start, tok_end, kind));
-                    i = tok_end;
+        match bytes[i] {
+            b'e' => {
+                // JWT: eyJ...\.eyJ...\....
+                if bytes[i..].starts_with(b"eyJ")
+                    && is_token_start_boundary(bytes, i)
+                    && let Some(end) = match_jwt(bytes, i)
+                    && !overlaps(&spans, i, end)
+                    && !in_placeholder(i, end)
+                {
+                    spans.push((i, end, SecretKind::Token));
+                    i = end;
                     continue;
                 }
             }
-        }
-        if bytes[i..].starts_with(b"rt_") && is_token_start_boundary(bytes, i) {
-            let end = scan_token_chars(bytes, i, false);
-            if end - i >= 20 && !overlaps(&spans, i, end) && !in_placeholder(i, end) {
-                spans.push((i, end, SecretKind::Token));
-                i = end;
-                continue;
+            b'B' => {
+                // Bearer <token>
+                if bytes[i..].starts_with(b"Bearer ") && is_word_boundary_before(bytes, i) {
+                    let tok_start = i + 7;
+                    let tok_end = scan_token_chars(bytes, tok_start, true);
+                    if tok_end - tok_start >= 20
+                        && !overlaps(&spans, tok_start, tok_end)
+                        && !in_placeholder(tok_start, tok_end)
+                    {
+                        let tok_str = &text[tok_start..tok_end];
+                        if !is_placeholder_syntax(tok_str) {
+                            let kind = if match_api_key(bytes, tok_start).is_some() {
+                                SecretKind::ApiKey
+                            } else {
+                                SecretKind::Token
+                            };
+                            spans.push((tok_start, tok_end, kind));
+                            i = tok_end;
+                            continue;
+                        }
+                    }
+                }
             }
-        }
-        // Known API key prefixes
-        if is_token_start_boundary(bytes, i)
-            && let Some(end) = match_api_key(bytes, i)
-            && !overlaps(&spans, i, end)
-            && !in_placeholder(i, end)
-        {
-            spans.push((i, end, SecretKind::ApiKey));
-            i = end;
-            continue;
+            b'r' => {
+                if bytes[i..].starts_with(b"rt_") && is_token_start_boundary(bytes, i) {
+                    let end = scan_token_chars(bytes, i, false);
+                    if end - i >= 20 && !overlaps(&spans, i, end) && !in_placeholder(i, end) {
+                        spans.push((i, end, SecretKind::Token));
+                        i = end;
+                        continue;
+                    }
+                }
+                if is_token_start_boundary(bytes, i)
+                    && let Some(end) = match_api_key(bytes, i)
+                    && !overlaps(&spans, i, end)
+                    && !in_placeholder(i, end)
+                {
+                    spans.push((i, end, SecretKind::ApiKey));
+                    i = end;
+                    continue;
+                }
+            }
+            b's' | b'p' | b'g' | b'x' | b'h' | b'n' | b'S' | b'A' => {
+                if is_token_start_boundary(bytes, i)
+                    && let Some(end) = match_api_key(bytes, i)
+                    && !overlaps(&spans, i, end)
+                    && !in_placeholder(i, end)
+                {
+                    spans.push((i, end, SecretKind::ApiKey));
+                    i = end;
+                    continue;
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -782,11 +858,9 @@ fn match_email_at(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     if domain.len() < 4 || domain.len() > 253 || !domain.contains(&b'.') {
         return None;
     }
-    let labels: Vec<&[u8]> = domain.split(|&b| b == b'.').collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    for label in &labels {
+    let mut label_count = 0usize;
+    let mut tld: &[u8] = &[];
+    for label in domain.split(|&b| b == b'.') {
         if label.is_empty()
             || label.len() > 63
             || label[0] == b'-'
@@ -794,8 +868,12 @@ fn match_email_at(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
         {
             return None;
         }
+        label_count += 1;
+        tld = label;
     }
-    let tld = labels[labels.len() - 1];
+    if label_count < 2 {
+        return None;
+    }
     if tld.len() < 2 || tld.len() > 24 || !tld.iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
@@ -875,17 +953,19 @@ fn match_cn_id(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn match_payment_card(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut digits = Vec::with_capacity(20);
+    let mut digits = [0u8; 21];
+    let mut digits_len = 0usize;
     let mut i = start;
     let mut last_was_sep = false;
     let mut sep_char: Option<u8> = None;
-    while i < bytes.len() && digits.len() <= 20 {
+    while i < bytes.len() && digits_len <= 20 {
         let b = bytes[i];
         if b.is_ascii_digit() {
-            digits.push(b - b'0');
+            digits[digits_len] = b - b'0';
+            digits_len += 1;
             last_was_sep = false;
             i += 1;
-        } else if matches!(b, b' ' | b'-') && !last_was_sep && !digits.is_empty() {
+        } else if matches!(b, b' ' | b'-') && !last_was_sep && digits_len > 0 {
             // Require consistent separator if one was already used, and next byte must be a digit.
             if sep_char.is_some_and(|prev| prev != b) {
                 break;
@@ -900,13 +980,14 @@ fn match_payment_card(bytes: &[u8], start: usize) -> Option<usize> {
             break;
         }
     }
-    if digits.len() < 13 || digits.len() > 19 {
+    if !(13..=19).contains(&digits_len) {
         return None;
     }
     if !is_num_boundary_after(bytes, i) {
         return None;
     }
-    if !valid_card_iin(&digits) || !luhn_valid(&digits) {
+    let slice = &digits[..digits_len];
+    if !valid_card_iin(slice) || !luhn_valid(slice) {
         return None;
     }
     Some(i)
@@ -995,6 +1076,104 @@ pub struct SseRestorer {
     slots: HashMap<SlotKey, PendingSlot>,
 }
 
+/// Zero-allocation JSON scanner checking whether any unescaped string value
+/// contains `"{{"` or ends with `'{'` (the exact necessary condition for a
+/// placeholder match or a cross-chunk placeholder prefix hold).
+struct PlaceholderScan(bool);
+
+impl<'de> de::Deserialize<'de> for PlaceholderScan {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = PlaceholderScan;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(PlaceholderScan(v.ends_with('{') || v.contains("{{")))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PlaceholderScan(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PlaceholderScan(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PlaceholderScan(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PlaceholderScan(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PlaceholderScan(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PlaceholderScan(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(item) = seq.next_element::<PlaceholderScan>()? {
+                    found |= item.0;
+                }
+                Ok(PlaceholderScan(found))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while map.next_key::<IgnoredAny>()?.is_some() {
+                    found |= map.next_value::<PlaceholderScan>()?.0;
+                }
+                Ok(PlaceholderScan(found))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+fn chunk_may_need_restore(text: &str) -> bool {
+    // Fast path: when no raw `{{`, `{` inside a string, or `\u007b`/`\u007B` can occur.
+    // Run the exact zero-alloc JSON string scanner on each SSE event's `data:` payload
+    // so even unicode-escaped `\u007b` is detected with zero false negatives.
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let scan_event = |raw_event: &str| -> bool {
+        let Some((_, data_str)) = parse_sse_event(raw_event) else {
+            return false;
+        };
+        let trimmed = data_str.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return false;
+        }
+        serde_json::from_str::<PlaceholderScan>(trimmed).is_ok_and(|s| s.0)
+    };
+    while i < bytes.len() {
+        if i + 1 < bytes.len()
+            && ((bytes[i] == b'\n' && bytes[i + 1] == b'\n')
+                || (bytes[i] == b'\r' && bytes[i + 1] == b'\r'))
+        {
+            if scan_event(&text[start..i + 2]) {
+                return true;
+            }
+            start = i + 2;
+            i += 2;
+        } else if i + 3 < bytes.len()
+            && bytes[i] == b'\r'
+            && bytes[i + 1] == b'\n'
+            && bytes[i + 2] == b'\r'
+            && bytes[i + 3] == b'\n'
+        {
+            if scan_event(&text[start..i + 4]) {
+                return true;
+            }
+            start = i + 4;
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    start < bytes.len() && scan_event(&text[start..])
+}
+
 impl SseRestorer {
     pub fn new(vault: Arc<PrivacyVault>) -> Self {
         Self {
@@ -1011,9 +1190,36 @@ impl SseRestorer {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return bytes.clone();
         };
+        if self.slots.is_empty() && !chunk_may_need_restore(text) {
+            return bytes.clone();
+        }
         let mut output = String::with_capacity(text.len());
-        for event in split_sse_events(text) {
-            self.process_event(event, &mut output);
+        let raw_bytes = text.as_bytes();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < raw_bytes.len() {
+            if i + 1 < raw_bytes.len()
+                && ((raw_bytes[i] == b'\n' && raw_bytes[i + 1] == b'\n')
+                    || (raw_bytes[i] == b'\r' && raw_bytes[i + 1] == b'\r'))
+            {
+                self.process_event(&text[start..i + 2], &mut output);
+                start = i + 2;
+                i += 2;
+            } else if i + 3 < raw_bytes.len()
+                && raw_bytes[i] == b'\r'
+                && raw_bytes[i + 1] == b'\n'
+                && raw_bytes[i + 2] == b'\r'
+                && raw_bytes[i + 3] == b'\n'
+            {
+                self.process_event(&text[start..i + 4], &mut output);
+                start = i + 4;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        if start < raw_bytes.len() {
+            self.process_event(&text[start..], &mut output);
         }
         Bytes::from(output)
     }
@@ -1066,7 +1272,7 @@ impl SseRestorer {
         incoming: &str,
         is_json_fragment: bool,
         event_name: Option<&str>,
-        template_json: &Value,
+        make_template: impl FnOnce() -> Value,
     ) -> String {
         let combined = if let Some(slot) = self.slots.get_mut(&key) {
             let mut s = std::mem::take(&mut slot.buf);
@@ -1081,15 +1287,16 @@ impl SseRestorer {
             let split_at = restored.len() - hold_len;
             let emit = restored[..split_at].to_owned();
             let hold = restored[split_at..].to_owned();
+            let template_json = make_template();
             let entry = self.slots.entry(key).or_insert_with(|| PendingSlot {
                 buf: String::new(),
                 is_json_fragment,
-                template_event: event_name.map(str::to_owned),
-                template_json: template_json.clone(),
+                template_event: None,
+                template_json: Value::Null,
             });
             entry.buf = hold;
             entry.template_event = event_name.map(str::to_owned);
-            entry.template_json = template_json.clone();
+            entry.template_json = template_json;
             emit
         } else {
             self.slots.remove(&key);
@@ -1142,18 +1349,15 @@ impl SseRestorer {
                         _ => None,
                     };
                     if let Some((key, incoming, is_json)) = slot_info {
-                        let emit = self.feed_slot(
-                            key.clone(),
-                            &incoming,
-                            is_json,
-                            event_name.as_deref(),
-                            &json_val,
-                        );
+                        let emit =
+                            self.feed_slot(key.clone(), &incoming, is_json, event_name, || {
+                                json_val.clone()
+                            });
                         if emit.is_empty() && !incoming.is_empty() {
                             return;
                         }
                         set_slot_delta(&mut json_val, &key, &emit);
-                        emit_sse_event(output, event_name.as_deref(), &json_val);
+                        emit_sse_event(output, event_name, &json_val);
                         return;
                     }
                 }
@@ -1191,18 +1395,15 @@ impl SseRestorer {
                     let part_idx = json_val["content_index"].as_u64().unwrap_or(0);
                     if let Some(incoming) = json_val["delta"].as_str().map(str::to_owned) {
                         let key = SlotKey::ResponsesText(out_idx, part_idx);
-                        let emit = self.feed_slot(
-                            key.clone(),
-                            &incoming,
-                            false,
-                            event_name.as_deref(),
-                            &json_val,
-                        );
+                        let emit =
+                            self.feed_slot(key.clone(), &incoming, false, event_name, || {
+                                json_val.clone()
+                            });
                         if emit.is_empty() && !incoming.is_empty() {
                             return;
                         }
                         set_slot_delta(&mut json_val, &key, &emit);
-                        emit_sse_event(output, event_name.as_deref(), &json_val);
+                        emit_sse_event(output, event_name, &json_val);
                         return;
                     }
                 }
@@ -1210,18 +1411,14 @@ impl SseRestorer {
                     let out_idx = json_val["output_index"].as_u64().unwrap_or(0);
                     if let Some(incoming) = json_val["delta"].as_str().map(str::to_owned) {
                         let key = SlotKey::ResponsesFnArgs(out_idx);
-                        let emit = self.feed_slot(
-                            key.clone(),
-                            &incoming,
-                            true,
-                            event_name.as_deref(),
-                            &json_val,
-                        );
+                        let emit = self.feed_slot(key.clone(), &incoming, true, event_name, || {
+                            json_val.clone()
+                        });
                         if emit.is_empty() && !incoming.is_empty() {
                             return;
                         }
                         set_slot_delta(&mut json_val, &key, &emit);
-                        emit_sse_event(output, event_name.as_deref(), &json_val);
+                        emit_sse_event(output, event_name, &json_val);
                         return;
                     }
                 }
@@ -1279,13 +1476,15 @@ impl SseRestorer {
                 {
                     touched_delta = true;
                     let key = SlotKey::OpenAiContent(choice_idx);
-                    let mut tmpl = json_val.clone();
-                    tmpl["choices"] = json!([{
-                        "index": choice_idx,
-                        "delta": { "content": "" },
-                        "finish_reason": Value::Null,
-                    }]);
-                    let emit = self.feed_slot(key, &incoming, false, event_name.as_deref(), &tmpl);
+                    let emit = self.feed_slot(key, &incoming, false, event_name, || {
+                        let mut tmpl = json_val.clone();
+                        tmpl["choices"] = json!([{
+                            "index": choice_idx,
+                            "delta": { "content": "" },
+                            "finish_reason": Value::Null,
+                        }]);
+                        tmpl
+                    });
                     json_val["choices"][ci]["delta"]["content"] = json!(emit);
                     if !emit.is_empty() {
                         suppressed_all = false;
@@ -1315,19 +1514,20 @@ impl SseRestorer {
                     {
                         touched_delta = true;
                         let key = SlotKey::OpenAiToolArgs(choice_idx, tool_idx);
-                        let mut tmpl = json_val.clone();
-                        tmpl["choices"] = json!([{
-                            "index": choice_idx,
-                            "delta": {
-                                "tool_calls": [{
-                                    "index": tool_idx,
-                                    "function": { "arguments": "" }
-                                }]
-                            },
-                            "finish_reason": Value::Null,
-                        }]);
-                        let emit =
-                            self.feed_slot(key, &incoming, true, event_name.as_deref(), &tmpl);
+                        let emit = self.feed_slot(key, &incoming, true, event_name, || {
+                            let mut tmpl = json_val.clone();
+                            tmpl["choices"] = json!([{
+                                "index": choice_idx,
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": tool_idx,
+                                        "function": { "arguments": "" }
+                                    }]
+                                },
+                                "finish_reason": Value::Null,
+                            }]);
+                            tmpl
+                        });
                         json_val["choices"][ci]["delta"]["tool_calls"][ti]["function"]["arguments"] =
                             json!(emit);
                         if !emit.is_empty() {
@@ -1343,7 +1543,7 @@ impl SseRestorer {
                 if suppressed_all {
                     return;
                 }
-                emit_sse_event(output, event_name.as_deref(), &json_val);
+                emit_sse_event(output, event_name, &json_val);
                 return;
             }
         }
@@ -1378,12 +1578,13 @@ impl SseRestorer {
                     {
                         touched_text = true;
                         let key = SlotKey::GeminiText(ci as u64, pi as u64);
-                        let mut tmpl = json_val.clone();
-                        tmpl["candidates"] = json!([{
-                            "content": { "role": "model", "parts": [{ "text": "" }] }
-                        }]);
-                        let emit =
-                            self.feed_slot(key, &incoming, false, event_name.as_deref(), &tmpl);
+                        let emit = self.feed_slot(key, &incoming, false, event_name, || {
+                            let mut tmpl = json_val.clone();
+                            tmpl["candidates"] = json!([{
+                                "content": { "role": "model", "parts": [{ "text": "" }] }
+                            }]);
+                            tmpl
+                        });
                         json_val["candidates"][ci]["content"]["parts"][pi]["text"] = json!(emit);
                         if !emit.is_empty() {
                             suppressed_all = false;
@@ -1407,14 +1608,14 @@ impl SseRestorer {
                 if suppressed_all {
                     return;
                 }
-                emit_sse_event(output, event_name.as_deref(), &json_val);
+                emit_sse_event(output, event_name, &json_val);
                 return;
             }
         }
 
         // Fallback: restore any complete placeholders in non-delta JSON SSE events
         if self.vault.restore_value(&mut json_val, None) {
-            emit_sse_event(output, event_name.as_deref(), &json_val);
+            emit_sse_event(output, event_name, &json_val);
         } else {
             output.push_str(raw_event);
         }
@@ -1437,6 +1638,7 @@ fn set_slot_delta(val: &mut Value, key: &SlotKey, text: &str) {
     }
 }
 
+#[cfg(test)]
 fn split_sse_events(text: &str) -> Vec<&str> {
     let mut events = Vec::new();
     let bytes = text.as_bytes();
@@ -1469,23 +1671,26 @@ fn split_sse_events(text: &str) -> Vec<&str> {
     events
 }
 
-fn parse_sse_event(raw: &str) -> Option<(Option<String>, String)> {
+fn parse_sse_event(raw: &str) -> Option<(Option<&str>, Cow<'_, str>)> {
     let mut event_name = None;
-    let mut data = String::new();
-    let mut saw_data = false;
+    let mut data: Option<Cow<'_, str>> = None;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     for line in raw.split(['\r', '\n']) {
         if let Some(ev) = line.strip_prefix("event:") {
-            event_name = Some(ev.trim().to_owned());
+            event_name = Some(ev.trim());
         } else if let Some(d) = line.strip_prefix("data:") {
-            if saw_data {
-                data.push('\n');
+            let trimmed = d.strip_prefix(' ').unwrap_or(d);
+            match &mut data {
+                None => data = Some(Cow::Borrowed(trimmed)),
+                Some(existing) => {
+                    let buf = existing.to_mut();
+                    buf.push('\n');
+                    buf.push_str(trimmed);
+                }
             }
-            data.push_str(d.strip_prefix(' ').unwrap_or(d));
-            saw_data = true;
         }
     }
-    saw_data.then_some((event_name, data))
+    data.map(|d| (event_name, d))
 }
 
 fn emit_sse_event(out: &mut String, event_name: Option<&str>, data: &Value) {

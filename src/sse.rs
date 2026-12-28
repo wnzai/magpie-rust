@@ -45,8 +45,52 @@ struct ResponsesState {
     seen_indices: HashSet<u64>,
 }
 
+struct JsonObjectCheck(bool);
+
+impl<'de> de::Deserialize<'de> for JsonObjectCheck {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = JsonObjectCheck;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(JsonObjectCheck(true))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(JsonObjectCheck(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(JsonObjectCheck(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(JsonObjectCheck(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(JsonObjectCheck(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(JsonObjectCheck(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(JsonObjectCheck(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(JsonObjectCheck(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(JsonObjectCheck(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn valid_json_object(s: &str) -> bool {
-    serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object())
+    serde_json::from_str::<JsonObjectCheck>(s).is_ok_and(|c| c.0)
 }
 
 fn valid_function_call_item(item: &serde_json::Map<String, Value>) -> bool {
@@ -66,8 +110,12 @@ fn valid_function_call_item(item: &serde_json::Map<String, Value>) -> bool {
 }
 
 impl ResponsesState {
-    fn observe(&mut self, event_name: Option<&str>, chunk: &Value) -> Result<(), &'static str> {
-        let kind = chunk["type"].as_str().ok_or("invalid_responses_sse")?;
+    fn observe_scan(
+        &mut self,
+        event_name: Option<&str>,
+        scan: &ResponsesEventScan<'_>,
+    ) -> Result<(), &'static str> {
+        let kind = scan.kind.as_deref().ok_or("invalid_responses_sse")?;
         if let Some(ev) = event_name.filter(|s| !s.is_empty())
             && ev != kind
         {
@@ -85,10 +133,7 @@ impl ResponsesState {
                 if self.created {
                     return Err("responses_lifecycle_error");
                 }
-                if !chunk["response"]["id"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-                {
+                if !scan.response_id_nonempty {
                     return Err("invalid_responses_sse");
                 }
                 self.created = true;
@@ -104,25 +149,22 @@ impl ResponsesState {
                 if !self.created {
                     return Err("responses_lifecycle_error");
                 }
-                let idx = chunk["output_index"]
-                    .as_u64()
-                    .ok_or("invalid_responses_sse")?;
-                let item = chunk["item"].as_object().ok_or("invalid_responses_sse")?;
+                let idx = scan.output_index.ok_or("invalid_responses_sse")?;
+                let item = scan.item.as_ref().ok_or("invalid_responses_sse")?;
                 let item_type = item
-                    .get("type")
-                    .and_then(Value::as_str)
+                    .item_type
+                    .as_deref()
                     .filter(|s| !s.is_empty())
                     .ok_or("invalid_responses_sse")?;
                 if self.seen_indices.len() >= MAX_RESPONSES_ITEMS || !self.seen_indices.insert(idx)
                 {
                     return Err("responses_lifecycle_error");
                 }
-                let item_id = item.get("id").and_then(Value::as_str).map(str::to_owned);
                 self.open_items.insert(
                     idx,
                     OpenItem {
                         kind: item_type.to_owned(),
-                        id: item_id,
+                        id: item.id.as_deref().map(str::to_owned),
                     },
                 );
                 Ok(())
@@ -131,9 +173,7 @@ impl ResponsesState {
                 if !self.created {
                     return Err("responses_lifecycle_error");
                 }
-                let idx = chunk["output_index"]
-                    .as_u64()
-                    .ok_or("invalid_responses_sse")?;
+                let idx = scan.output_index.ok_or("invalid_responses_sse")?;
                 let open = self
                     .open_items
                     .get(&idx)
@@ -142,16 +182,16 @@ impl ResponsesState {
                     return Err("responses_lifecycle_error");
                 }
                 if let (Some(expected), Some(actual)) =
-                    (open.id.as_deref(), chunk["item_id"].as_str())
+                    (open.id.as_deref(), scan.item_id.as_deref())
                     && expected != actual
                 {
                     return Err("responses_lifecycle_error");
                 }
                 if kind == "response.function_call_arguments.delta" {
-                    if chunk["delta"].as_str().is_none() {
+                    if !scan.delta_is_str {
                         return Err("invalid_responses_sse");
                     }
-                } else if !chunk["arguments"].as_str().is_some_and(valid_json_object) {
+                } else if !scan.arguments_valid_obj {
                     return Err("invalid_responses_sse");
                 }
                 Ok(())
@@ -166,9 +206,7 @@ impl ResponsesState {
                 if !self.created {
                     return Err("responses_lifecycle_error");
                 }
-                let idx = chunk["output_index"]
-                    .as_u64()
-                    .ok_or("invalid_responses_sse")?;
+                let idx = scan.output_index.ok_or("invalid_responses_sse")?;
                 let open = self
                     .open_items
                     .get(&idx)
@@ -177,7 +215,7 @@ impl ResponsesState {
                     return Err("responses_lifecycle_error");
                 }
                 if let (Some(expected), Some(actual)) =
-                    (open.id.as_deref(), chunk["item_id"].as_str())
+                    (open.id.as_deref(), scan.item_id.as_deref())
                     && expected != actual
                 {
                     return Err("responses_lifecycle_error");
@@ -191,9 +229,7 @@ impl ResponsesState {
                 if !self.created {
                     return Err("responses_lifecycle_error");
                 }
-                let idx = chunk["output_index"]
-                    .as_u64()
-                    .ok_or("invalid_responses_sse")?;
+                let idx = scan.output_index.ok_or("invalid_responses_sse")?;
                 let open = self
                     .open_items
                     .get(&idx)
@@ -202,7 +238,7 @@ impl ResponsesState {
                     return Err("responses_lifecycle_error");
                 }
                 if let (Some(expected), Some(actual)) =
-                    (open.id.as_deref(), chunk["item_id"].as_str())
+                    (open.id.as_deref(), scan.item_id.as_deref())
                     && expected != actual
                 {
                     return Err("responses_lifecycle_error");
@@ -215,9 +251,7 @@ impl ResponsesState {
                 if !self.created {
                     return Err("responses_lifecycle_error");
                 }
-                let idx = chunk["output_index"]
-                    .as_u64()
-                    .ok_or("invalid_responses_sse")?;
+                let idx = scan.output_index.ok_or("invalid_responses_sse")?;
                 let open = self
                     .open_items
                     .get(&idx)
@@ -226,7 +260,7 @@ impl ResponsesState {
                     return Err("responses_lifecycle_error");
                 }
                 if let (Some(expected), Some(actual)) =
-                    (open.id.as_deref(), chunk["item_id"].as_str())
+                    (open.id.as_deref(), scan.item_id.as_deref())
                     && expected != actual
                 {
                     return Err("responses_lifecycle_error");
@@ -237,14 +271,9 @@ impl ResponsesState {
                 if !self.created {
                     return Err("responses_lifecycle_error");
                 }
-                let idx = chunk["output_index"]
-                    .as_u64()
-                    .ok_or("invalid_responses_sse")?;
-                let item = chunk["item"].as_object().ok_or("invalid_responses_sse")?;
-                let item_type = item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .ok_or("invalid_responses_sse")?;
+                let idx = scan.output_index.ok_or("invalid_responses_sse")?;
+                let item = scan.item.as_ref().ok_or("invalid_responses_sse")?;
+                let item_type = item.item_type.as_deref().ok_or("invalid_responses_sse")?;
                 let open = self
                     .open_items
                     .remove(&idx)
@@ -252,17 +281,50 @@ impl ResponsesState {
                 if open.kind != item_type {
                     return Err("responses_lifecycle_error");
                 }
-                if let (Some(expected), Some(actual)) =
-                    (open.id.as_deref(), item.get("id").and_then(Value::as_str))
+                if let (Some(expected), Some(actual)) = (open.id.as_deref(), item.id.as_deref())
                     && expected != actual
                 {
                     return Err("responses_lifecycle_error");
                 }
-                if item_type == "function_call" && !valid_function_call_item(item) {
+                if item_type == "function_call"
+                    && !(item.call_id_nonempty && item.name_nonempty && item.arguments_valid_obj)
+                {
                     return Err("invalid_responses_sse");
                 }
                 Ok(())
             }
+            "response.failed" | "response.cancelled" => {
+                if !self.created {
+                    return Err("responses_lifecycle_error");
+                }
+                self.terminated = true;
+                Ok(())
+            }
+            other if other.starts_with("response.") => {
+                if !self.created {
+                    return Err("responses_lifecycle_error");
+                }
+                Ok(())
+            }
+            _ => Err("invalid_responses_sse"),
+        }
+    }
+
+    fn observe_terminal(
+        &mut self,
+        event_name: Option<&str>,
+        chunk: &Value,
+    ) -> Result<(), &'static str> {
+        let kind = chunk["type"].as_str().ok_or("invalid_responses_sse")?;
+        if let Some(ev) = event_name.filter(|s| !s.is_empty())
+            && ev != kind
+        {
+            return Err("responses_lifecycle_error");
+        }
+        if self.terminated {
+            return Err("responses_lifecycle_error");
+        }
+        match kind {
             "response.completed" => {
                 if !self.created || !self.open_items.is_empty() {
                     return Err("responses_lifecycle_error");
@@ -288,20 +350,14 @@ impl ResponsesState {
                 self.terminated = true;
                 Ok(())
             }
-            "response.incomplete" | "response.failed" | "response.cancelled" => {
+            "response.incomplete" => {
                 if !self.created {
                     return Err("responses_lifecycle_error");
                 }
                 self.terminated = true;
                 Ok(())
             }
-            other if other.starts_with("response.") => {
-                if !self.created {
-                    return Err("responses_lifecycle_error");
-                }
-                Ok(())
-            }
-            _ => Err("invalid_responses_sse"),
+            _ => Err("responses_lifecycle_error"),
         }
     }
 }
@@ -1553,6 +1609,361 @@ impl<'de> de::Deserialize<'de> for ChatChunkScan {
     }
 }
 
+struct LenientCowStr<'de>(Option<Cow<'de, str>>);
+
+impl<'de> de::Deserialize<'de> for LenientCowStr<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientCowStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(Some(Cow::Owned(v))))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientCowStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientCowStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientCowStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct IsStrFlag(bool);
+
+impl<'de> de::Deserialize<'de> for IsStrFlag {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = IsStrFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsStrFlag(true))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsStrFlag(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsStrFlag(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsStrFlag(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsStrFlag(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(IsStrFlag(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(IsStrFlag(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(IsStrFlag(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(IsStrFlag(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct ValidJsonObjectStr(bool);
+
+impl<'de> de::Deserialize<'de> for ValidJsonObjectStr {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ValidJsonObjectStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ValidJsonObjectStr(valid_json_object(v)))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ValidJsonObjectStr(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ValidJsonObjectStr(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ValidJsonObjectStr(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ValidJsonObjectStr(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJsonObjectStr(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ValidJsonObjectStr(false))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ValidJsonObjectStr(false))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ValidJsonObjectStr(false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ResponsesItemScan<'de> {
+    item_type: Option<Cow<'de, str>>,
+    id: Option<Cow<'de, str>>,
+    call_id_nonempty: bool,
+    name_nonempty: bool,
+    arguments_valid_obj: bool,
+}
+
+struct LenientResponsesItem<'de>(Option<ResponsesItemScan<'de>>);
+
+impl<'de> de::Deserialize<'de> for LenientResponsesItem<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientResponsesItem<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientResponsesItem(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut item = ResponsesItemScan::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => item.item_type = map.next_value::<LenientCowStr<'de>>()?.0,
+                        "id" => item.id = map.next_value::<LenientCowStr<'de>>()?.0,
+                        "call_id" => item.call_id_nonempty = map.next_value::<NonEmptyStrFlag>()?.0,
+                        "name" => item.name_nonempty = map.next_value::<NonEmptyStrFlag>()?.0,
+                        "arguments" => {
+                            item.arguments_valid_obj = map.next_value::<ValidJsonObjectStr>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(LenientResponsesItem(Some(item)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct LenientResponseHeader {
+    id_nonempty: bool,
+    usage: Option<RawUsage>,
+}
+
+impl<'de> de::Deserialize<'de> for LenientResponseHeader {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = LenientResponseHeader;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LenientResponseHeader::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut hdr = LenientResponseHeader::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => hdr.id_nonempty = map.next_value::<NonEmptyStrFlag>()?.0,
+                        "usage" => hdr.usage = map.next_value::<LenientRawUsage>()?.0,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(hdr)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct ResponsesEventScan<'de> {
+    kind: Option<Cow<'de, str>>,
+    output_index: Option<u64>,
+    item_id: Option<Cow<'de, str>>,
+    delta_is_str: bool,
+    arguments_valid_obj: bool,
+    item: Option<ResponsesItemScan<'de>>,
+    response_id_nonempty: bool,
+    usage: Option<RawUsage>,
+    response_usage: Option<RawUsage>,
+    message_usage: Option<RawUsage>,
+    gemini_usage: Option<RawGeminiUsage>,
+}
+
+impl ResponsesEventScan<'_> {
+    fn tokens(self) -> Tokens {
+        if let Some(u) = self.usage.or(self.response_usage).or(self.message_usage) {
+            u.into_tokens()
+        } else if let Some(g) = self.gemini_usage {
+            g.into_tokens()
+        } else {
+            Tokens::default()
+        }
+    }
+}
+
+impl<'de> de::Deserialize<'de> for ResponsesEventScan<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ResponsesEventScan<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ResponsesEventScan::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ResponsesEventScan::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ResponsesEventScan::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ResponsesEventScan::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ResponsesEventScan::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ResponsesEventScan::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ResponsesEventScan::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = ResponsesEventScan::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => out.kind = map.next_value::<LenientCowStr<'de>>()?.0,
+                        "output_index" => out.output_index = map.next_value::<LenientU64>()?.0,
+                        "item_id" => out.item_id = map.next_value::<LenientCowStr<'de>>()?.0,
+                        "delta" => out.delta_is_str = map.next_value::<IsStrFlag>()?.0,
+                        "arguments" => {
+                            out.arguments_valid_obj = map.next_value::<ValidJsonObjectStr>()?.0;
+                        }
+                        "item" => out.item = map.next_value::<LenientResponsesItem<'de>>()?.0,
+                        "usage" => out.usage = map.next_value::<LenientRawUsage>()?.0,
+                        "response" => {
+                            let hdr = map.next_value::<LenientResponseHeader>()?;
+                            out.response_id_nonempty = hdr.id_nonempty;
+                            out.response_usage = hdr.usage;
+                        }
+                        "message" => {
+                            out.message_usage = map.next_value::<LenientNestedUsage>()?.0;
+                        }
+                        "usageMetadata" => {
+                            out.gemini_usage = map.next_value::<LenientGeminiUsage>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn finish_event(
     event: Bytes,
     mode: Mode,
@@ -1607,12 +2018,42 @@ fn finish_event(
         if data.is_empty() || (responses.terminated && data == b"[DONE]") {
             return Ok(event.into());
         }
+        // Zero-allocation scanner for all non-terminal Responses SSE events (98%+ of chunks).
+        // Only materialize `serde_json::Value` for terminal `response.completed` / `response.incomplete`
+        // so session capture and final `response.output` validation remain exact.
+        let need_dom = matches!(
+            event_name,
+            Some("response.completed" | "response.incomplete")
+        );
+        if !need_dom {
+            let Ok(scan) = serde_json::from_slice::<ResponsesEventScan<'_>>(data) else {
+                let reason = "invalid_responses_sse";
+                report_error(reason);
+                return Err(io::Error::other(reason));
+            };
+            if !matches!(
+                scan.kind.as_deref(),
+                Some("response.completed" | "response.incomplete")
+            ) {
+                if let Err(reason) = responses.observe_scan(event_name, &scan) {
+                    report_error(reason);
+                    return Err(io::Error::other(reason));
+                }
+                let tokens = scan.tokens();
+                return Ok(Chunk {
+                    bytes: event,
+                    tokens,
+                    completed_response: None,
+                    parsed: None,
+                });
+            }
+        }
         let Ok(chunk) = serde_json::from_slice::<Value>(data) else {
             let reason = "invalid_responses_sse";
             report_error(reason);
             return Err(io::Error::other(reason));
         };
-        if let Err(reason) = responses.observe(event_name, &chunk) {
+        if let Err(reason) = responses.observe_terminal(event_name, &chunk) {
             report_error(reason);
             return Err(io::Error::other(reason));
         }
