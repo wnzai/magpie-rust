@@ -42,6 +42,10 @@ brew trust wnzai/tap &&
 ```
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.3/scripts/install.sh | sh -s -- v0.14.3
+```
+
+```sh
 magpie-rust setup
 magpie-rust quota
 ```

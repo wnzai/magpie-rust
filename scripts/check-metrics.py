@@ -344,14 +344,23 @@ def main() -> int:
     # Keep the current local benchmark row separate from published baselines.
     # Translated labels may vary but the three figures and their order may not.
     overhead = local["overhead"]
+    local_cli_mib = f"{local['cli_binary_bytes'] / 1048576:.2f}"
+    local_dmg_mib = f"{local['release_dmg_bytes'] / 1048576:.2f}"
     readme_figures = [
-        f"{local['cli_binary_bytes'] / 1048576:.2f} MiB",
+        f"{local_cli_mib} MiB",
         f"{overhead['idle_ram_mib']} MiB",
         f"+{overhead['json_p50_us']['added']} µs p50",
     ]
+    site_allowed_mib = {
+        local_cli_mib,
+        local_dmg_mib,
+        overhead["idle_ram_mib"],
+        overhead["loaded_ram_mib"],
+        *bench.get("allowed_non_benchmark_mib", []),
+    }
 
-    # The active diagrams describe the local build. Historical figures on
-    # other surfaces remain tied to their original published measurements.
+    # The active diagrams and website describe the current local/release build.
+    # Historical figures in README comparison tables remain tied to their original measurements.
     local_art = {
         f"assets/{kind}-{theme}.svg"
         for kind in ("banner", "showcase")
@@ -373,6 +382,7 @@ def main() -> int:
 
         if rel in local_art:
             errors.extend(check_diagram(rel, text, readme_figures))
+        target_allowed_mib = site_allowed_mib if rel in SITE_FILES else allowed_mib
         for lineno, line in enumerate(lines, 1):
             if rel in local_art:
                 for figure in readme_figures[:2]:
@@ -383,9 +393,9 @@ def main() -> int:
                     line = line.replace(f"`{figure}`", "")
             for m in mib_re.finditer(line):
                 val = m.group(1)
-                if val not in allowed_mib:
+                if val not in target_allowed_mib:
                     errors.append(
-                        f"{rel}:{lineno}: unexpected MiB figure '{m.group(0)}' (allowed: {sorted(allowed_mib)})"
+                        f"{rel}:{lineno}: unexpected MiB figure '{m.group(0)}' (allowed: {sorted(target_allowed_mib)})"
                     )
             for m in ratio_re.finditer(line):
                 val = m.group(1)
@@ -399,6 +409,16 @@ def main() -> int:
                     )
 
         if rel in local_art:
+            continue
+        if rel in SITE_FILES:
+            for label, needed in (
+                ("local CLI size", local_cli_mib),
+                ("release DMG size", local_dmg_mib),
+                ("local idle RAM", overhead["idle_ram_mib"]),
+                ("local loaded RAM", overhead["loaded_ram_mib"]),
+            ):
+                if needed not in text:
+                    errors.append(f"{rel}: missing current {label} ({needed} MiB)")
             continue
         if bench["cli_binary_mib"] not in text:
             errors.append(f"{rel}: missing historical CLI size")

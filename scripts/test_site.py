@@ -92,6 +92,11 @@ class SiteRegressionTests(unittest.TestCase):
             "headline",
             "chg0130Title",
             "chg0130Body",
+            "chg0127Title",
+            "chg0127Body",
+            "linkReleaseNotesPrev",
+            "verified",
+            "verifiedDetail",
             "whyTitle",
             "scopeCanBadge",
             "scopeManualBadge",
@@ -193,12 +198,14 @@ class SiteRegressionTests(unittest.TestCase):
             ):
                 for term in terms:
                     self.assertIn(term, strings[key], f"{lang}.{key}")
-                    self.assertIn(term, strings["chg0130Body"], lang)
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
-            self.assertIn("v0.12.7", strings["chg0127Title"])
-            self.assertIn("v0.12.7 macOS arm64 CLI", strings["verifiedDetail"])
-            self.assertIn("v0.9.1 macOS DMG", strings["verifiedDetail"])
-            self.assertIn("v0.5.0 Apple M5", strings["verifiedDetail"])
+            for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
+                self.assertIn(term, strings["chg0130Body"], lang)
+            self.assertIn("v0.14.2", strings["chg0127Title"])
+            for term in ("OpenCode", "JSONC", "mcp relink", "Bun", "SHA256SUMS.txt"):
+                self.assertIn(term, strings["chg0127Body"], lang)
+            for term in ("v0.14.3", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
+                self.assertIn(term, strings["verifiedDetail"], lang)
 
     def test_429_503_example_simulation_markers_and_reversible_scope(self) -> None:
         for needle in (
@@ -245,11 +252,12 @@ class SiteRegressionTests(unittest.TestCase):
 
     def test_version_changes_and_community_links(self) -> None:
         tag = SITE_RELEASE_TAG
-        self.assertNotIn("v0.13.5", self.html + "\n" + self.js)
-        self.assertNotIn("vc47", self.html + "\n" + self.js)
+        for stale in ("v0.13.5", "vc47", "v0.12.7", "v0.9.1", "v0.5.0"):
+            self.assertNotIn(stale, self.html + "\n" + self.js, f"stale version {stale} still present in site/")
         for url in (
             f"https://github.com/wnzai/magpie-rust/releases/tag/{tag}",
-            "https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.12.7.md",
+            "https://github.com/wnzai/magpie-rust/releases/tag/v0.14.2",
+            "https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.14.2.md",
             "https://github.com/wnzai/magpie-rust/blob/main/CHANGELOG.md",
             "https://github.com/wnzai/magpie-rust/issues",
             "https://github.com/wnzai/magpie-rust/issues/new?template=bug_report.yml",
@@ -320,7 +328,8 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(friend, self.html, f"missing friend link: {friend}")
 
         reqs = pages_gate.extract_requirements(SITE_DIR)
-        self.assertEqual(list(reqs.keys()), [SITE_RELEASE_TAG])
+        self.assertEqual(set(reqs.keys()), {SITE_RELEASE_TAG, "v0.14.2"})
+        self.assertEqual(reqs["v0.14.2"], {"SHA256SUMS.txt"})
         expected_site_assets = (
             SITE_ANDROID_APK,
             SITE_ANDROID_APK + ".sha256",

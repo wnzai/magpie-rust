@@ -884,17 +884,18 @@ footer a:hover { color: var(--text); }
             <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.3" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotes">v0.14.3 Release Notes</span> ↗</a>
           </div>
           <h2 data-i18n="chg0130Title">What changed in v0.14.3</h2>
-          <p data-i18n-rich="chg0130Body">Adds pure-Rust MCP stdio/Hub routing (`mcp-client`, `--on-demand`, `mcp doctor --probe`, `mcp pin`), opt-in local Bun plugins (MCP tools, Chat Completions/SSE provider host, offline &amp; loopback Chat middleware), and the Desktop Extensions tab — building on `provider update`, native `block-patterns` (`guard on rules.json`), and original Magpie loopback bridging.</p>
+          <p data-i18n-rich="chg0130Body">Cleans up orphaned `live-gateways/` entries and stale lease files after `SIGKILL` across `up`, `down`, `status`, `doctor`, and `quota` on Unix and Windows; auto-discovers `~/.config/opencode/opencode.jsonc` without `OPENCODE_CONFIG` (with byte-for-byte restore on `disconnect`) and fixes the APK `SHA256SUMS.txt` upload race; hardens OAuth singleflight token refresh, hybrid failover, and subscription refresh-health visibility.</p>
         </article>
 
         <article class="change-card">
           <div class="change-meta">
-            <span class="change-tag">v0.12.7</span>
-            <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.12.7.md" target="_blank" rel="noopener">docs/releases/v0.12.7.md ↗</a>
+            <span class="change-tag">v0.14.2</span>
+            <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.2" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotesPrev">v0.14.2 Release Notes</span> ↗</a>
           </div>
-          <h3 data-i18n="chg0127Title">Previous patch · v0.12.7</h3>
-          <p data-i18n-rich="chg0127Body">After an upgrade, `status`, `doctor`, and `up` warn if an older gateway daemon is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 requires `brew trust wnzai/tap` before installation.</p>
+          <h3 data-i18n="chg0127Title">Previous patch · v0.14.2</h3>
+          <p data-i18n-rich="chg0127Body">Persists MCP project registration records across temporary-directory cleanup, checks client files, local server visibility, and live tool discovery separately, preserves OpenCode JSONC while wiring models, adds `mcp relink` to restore approved plugin routes after moving the binary, improves macOS Bun discovery, and includes the signed APK in `SHA256SUMS.txt`.</p>
           <div class="change-links">
+            <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.14.2.md" target="_blank" rel="noopener">docs/releases/v0.14.2.md ↗</a>
             <a href="https://github.com/wnzai/magpie-rust/blob/main/CHANGELOG.md" target="_blank" rel="noopener"><span data-i18n="linkChangelog">Full CHANGELOG</span> ↗</a>
           </div>
         </article>
@@ -1670,10 +1671,10 @@ magpie-rust serve --max-task-requests 16 --duplicate-window-ms 2000</code></pre>
   </section>
 
   <section id="verified" class="block reveal">
-    <h2><span data-i18n="verified">Historical measurements</span></h2>
+    <h2><span data-i18n="verified">Local measurements</span></h2>
     <div class="card">
-      <h3><a href="https://github.com/wnzai/magpie-rust/blob/main/docs/migration.md#cli-size-check">macOS arm64 · v0.12.7</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.9.1.md#local-verification-macos-arm64">v0.9.1</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.5.0.md#local-verification">v0.5.0</a></h3>
-      <p data-i18n="verifiedDetail">v0.12.7 macOS arm64 CLI 6.7 MiB (7,045,040 B) · v0.9.1 macOS DMG 6.1 MiB, RSS 4.6 MiB · v0.5.0 Apple M5 loopback mock, JSON p50 +61 µs, SSE p50 +91 µs, RSS 3.8 → 5.6 MiB.</p>
+      <h3><a href="https://github.com/wnzai/magpie-rust/blob/main/docs/benchmarks.json">macOS arm64 · v0.14.3</a> · <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.3">v0.14.3 Release</a></h3>
+      <p data-i18n="verifiedDetail">v0.14.3 macOS arm64 local build: CLI 7.78 MiB (8,154,656 B), idle RSS 5.4 MiB (12.3 MiB loaded), Apple M5 loopback mock JSON p50 +62 µs, SSE p50 +78 µs · v0.14.3 Release macOS arm64 DMG 7.79 MiB (8,168,253 B).</p>
       <pre><code>cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust
 cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_or_explicit_opt_in</code></pre>
