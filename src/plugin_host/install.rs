@@ -6,8 +6,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 const DIST: &str = "https://raw.githubusercontent.com/magpie-community/plugins/dist";
 const INDEX_LIMIT: usize = 32 * 1024 * 1024;
-const INVALID: &str =
-    "expected an npm package name with optional exact version or latest, or an existing path";
+const INVALID: &str = "expected an npm package name with optional exact version or latest, or an explicit local path (./package)";
 const BAD_INDEX: &str = "invalid plugin catalog entry";
 const TRANSPORT: &str = "cannot download plugin metadata or archive";
 #[derive(Deserialize)]
@@ -142,9 +141,19 @@ fn npm(bytes: &[u8], name: &str, v: &str) -> Result<(String, String, String)> {
     Ok((meta.version, url.to_string(), meta.dist.integrity))
 }
 
+// Registry lookup must not depend on the contents of the current project.
+fn explicit_local(path: &Path) -> bool {
+    use std::path::Component;
+    path.is_absolute()
+        || matches!(
+            path.components().next(),
+            Some(Component::CurDir | Component::ParentDir)
+        )
+}
+
 pub(in crate::plugin) async fn run(input: &str, pin: Option<&str>, dry: bool) -> Result<Value> {
     let path = Path::new(input);
-    if path.is_absolute() || input.starts_with('.') || path.exists() {
+    if explicit_local(path) {
         if pin.is_some() {
             return Err(
                 "--integrity is only for registry packages; use plugin host unpack for local tarballs",
@@ -256,6 +265,16 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha512};
+
+    #[test]
+    fn package_lookup_is_independent_of_local_names() {
+        for name in ["src", "tests", "@magpie-community/tools-calc"] {
+            assert!(!explicit_local(Path::new(name)));
+        }
+        for path in ["./src", "../tests", "./@magpie-community/tools-calc"] {
+            assert!(explicit_local(Path::new(path)));
+        }
+    }
 
     #[test]
     fn registry_specs_and_catalog_are_bounded() {
