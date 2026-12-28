@@ -461,6 +461,22 @@ pub fn validate_lease_env() -> io::Result<()> {
     Ok(())
 }
 
+fn io_err_with_path(op: &str, path: &Path, err: io::Error) -> io::Error {
+    let clean = crate::paths::strip_temp_path(&err);
+    let msg = clean.to_string();
+    let path_str = path.display().to_string();
+    if msg.contains(&path_str) {
+        clean
+    } else {
+        io::Error::new(clean.kind(), format!("{op} {path_str}: {clean}"))
+    }
+}
+
+pub(crate) fn managed_runtime_paths_for_config(config_path: &Path) -> Option<[PathBuf; 3]> {
+    let lease = derive_lease_paths_from_config(config_path).ok()?;
+    Some([lease.lock, lease.log, lease.running])
+}
+
 fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
     reject_relative_or_traversal(path, "lock file")?;
     if let Some(parent) = path.parent() {
@@ -473,7 +489,8 @@ fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)
+        .map_err(|e| io_err_with_path("cannot write", path, e))?;
     verify_opened_file_identity(&file, path, &[], "lock file")?;
     Ok(file)
 }
@@ -489,7 +506,8 @@ fn open_log_file(log_path: &Path, config_path: &Path) -> io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_path)?;
+        .open(log_path)
+        .map_err(|e| io_err_with_path("cannot write", log_path, e))?;
     verify_opened_file_identity(&file, log_path, &protected_ids, "background log")?;
     Ok(file)
 }
@@ -503,10 +521,11 @@ fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
     reject_symlink_dir(dir, "lease directory")?;
     reject_symlink_or_non_file(path, "lease file")?;
     reject_hardlink_or_protected_identity(path, &[], "lease file")?;
-    fs::create_dir_all(dir)?;
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(dir).map_err(|e| crate::paths::strip_temp_path(&e))?;
-    tmp.write_all(data)?;
+    fs::create_dir_all(dir).map_err(|e| io_err_with_path("cannot create directory", dir, e))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| io_err_with_path("cannot write", path, e))?;
+    tmp.write_all(data)
+        .map_err(|e| io_err_with_path("cannot write", path, e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -533,7 +552,7 @@ fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
                         attempt += 1;
                         continue;
                     }
-                    return Err(err);
+                    return Err(io_err_with_path("cannot write", path, err));
                 }
             }
         }
@@ -542,7 +561,7 @@ fn write_lease_file(path: &Path, data: &[u8]) -> io::Result<()> {
     {
         tmp.persist(path)
             .map(|_| ())
-            .map_err(|e| crate::paths::strip_temp_path(&e.error))
+            .map_err(|e| io_err_with_path("cannot write", path, e.error))
     }
 }
 
@@ -628,7 +647,7 @@ fn open_existing_running_lock(path: &std::path::Path) -> io::Result<Option<fs::F
             Ok(Some(file))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+        Err(err) => Err(io_err_with_path("cannot write", path, err)),
     }
 }
 
@@ -1272,10 +1291,11 @@ pub fn running_lock() -> io::Result<Option<fs::File>> {
         return Ok(None);
     };
     if let Some(dir) = lease.running.parent() {
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(dir).map_err(|e| io_err_with_path("cannot create directory", dir, e))?;
     }
     let mut file = open_lock(&lease.running)?;
-    fs2::FileExt::try_lock_exclusive(&file)?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|e| io_err_with_path("cannot lock", &lease.running, e))?;
     // Clear any leftover shutdown record only after exclusive lock acquisition succeeds.
     let _ = file.set_len(0);
     let _ = file.seek(SeekFrom::Start(0));
@@ -1454,7 +1474,92 @@ pub fn active_managed_listen() -> Option<SocketAddr> {
     if !lease.pid.exists() || !is_running_lock_held(&lease.pid) {
         return None;
     }
-    fs::read_to_string(&lease.listen).ok()?.trim().parse().ok()
+    if let Ok(raw) = fs::read_to_string(&lease.listen)
+        && let Ok(addr) = raw.trim().parse::<SocketAddr>()
+    {
+        return Some(addr);
+    }
+    let managed_pid = fs::read_to_string(&lease.pid)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())?;
+    let mut endpoints = find_locked_live_endpoints_for_pid(&lease, managed_pid);
+    if endpoints.len() == 1 {
+        Some(endpoints.remove(0).0)
+    } else {
+        None
+    }
+}
+
+fn find_single_locked_live_gateway_addr(lease: &LeasePaths) -> Option<SocketAddr> {
+    let dir = lease.pid.parent()?;
+    let live_dir = dir.join("live-gateways");
+    if reject_symlink_dir(&live_dir, "live-gateways directory").is_err() {
+        return None;
+    }
+    let entries = fs::read_dir(&live_dir).ok()?;
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for entry in entries.flatten() {
+        let json_path = entry.path();
+        if json_path.extension().and_then(OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let lock_path = json_path.with_extension("lock");
+        if reject_symlink_or_non_file(&lock_path, "live-gateway lock").is_err()
+            || reject_symlink_or_non_file(&json_path, "live-gateway endpoint").is_err()
+        {
+            continue;
+        }
+        let Ok(lock_file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
+            continue;
+        };
+        if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&json_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(ep_pid_u64) = val.get("pid").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Ok(ep_pid) = u32::try_from(ep_pid_u64) else {
+            continue;
+        };
+        let Some(ep_addr) = val
+            .get("address")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+        else {
+            continue;
+        };
+        let expected_stem = format!("{ep_pid}-{}", ep_addr.port());
+        if json_path.file_stem().and_then(OsStr::to_str) != Some(expected_stem.as_str()) {
+            continue;
+        }
+        let normalized = normalize_probe_addr(ep_addr);
+        if !addrs.contains(&normalized) {
+            addrs.push(normalized);
+        }
+    }
+    if addrs.len() == 1 {
+        Some(addrs[0])
+    } else {
+        None
+    }
+}
+
+/// Returns the listen address of the currently active gateway for this home:
+/// prefers the managed gateway lease (`.pid`/`.running`/`.listen` or its
+/// locked `live-gateways/` entry), and falls back to a single unambiguous
+/// OS-locked entry in `<config_dir>/live-gateways/`.
+pub fn active_gateway_listen() -> Option<SocketAddr> {
+    if let Some(addr) = active_managed_listen() {
+        return Some(addr);
+    }
+    let lease = resolve_lease_paths().ok()?;
+    find_single_locked_live_gateway_addr(&lease)
 }
 
 fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
@@ -1684,6 +1789,45 @@ pub async fn managed_gateway_info(
     None
 }
 
+/// Returns PID and version metadata for a foreground gateway registered under
+/// `<config_dir>/live-gateways/` on `addr`, verified via its OS `.lock` and
+/// authenticated `/api/status` probe.
+pub async fn live_gateway_info(addr: SocketAddr) -> Option<ManagedGatewayInfo> {
+    let lease = resolve_lease_paths().ok()?;
+    let probe_addr = normalize_probe_addr(addr);
+    if !probe_addr.ip().is_loopback() {
+        return None;
+    }
+    let (ep_pid, token) = find_locked_live_endpoint_for_addr(&lease, probe_addr)?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(500))
+        .build()
+        .ok()?;
+    let resp = http
+        .get(format!("http://{probe_addr}/api/status"))
+        .header(crate::ledger::LOCAL_CONTROL_TOKEN_HEADER, token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let data: Value = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
+    data["upstreams"].as_array()?;
+    if data["pid"].as_u64() != Some(u64::from(ep_pid)) {
+        return None;
+    }
+    let daemon_version = status_version(&data);
+    let version_mismatch = is_version_mismatch(daemon_version.as_deref(), CLI_VERSION);
+    Some(ManagedGatewayInfo {
+        pid: ep_pid,
+        daemon_version,
+        version_mismatch,
+    })
+}
+
 async fn termination_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -1780,9 +1924,12 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
         || reg_for_share.as_ref().is_some_and(|r| r.share.enabled);
     let lease = resolve_lease_paths()?;
     let path = lease.pid.clone();
-    fs::create_dir_all(path.parent().unwrap())?;
+    let lease_dir = path.parent().unwrap();
+    fs::create_dir_all(lease_dir)
+        .map_err(|e| io_err_with_path("cannot create directory", lease_dir, e))?;
     let lock = open_lock(&lease.lock)?;
-    fs2::FileExt::try_lock_exclusive(&lock)?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|e| io_err_with_path("cannot lock", &lease.lock, e))?;
     let pid = fs::read_to_string(&path)
         .ok()
         .and_then(|p| p.parse::<u32>().ok());
@@ -1799,7 +1946,8 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 // Before removing `.pid`, verify whether the running daemon holds the
                 // exclusive lock on THIS exact `.running` file (both current and legacy).
                 if fs2::FileExt::try_lock_exclusive(&file).is_err() {
-                    fs::remove_file(&path)?;
+                    fs::remove_file(&path)
+                        .map_err(|e| io_err_with_path("cannot remove", &path, e))?;
                     let _ = fs::remove_file(listen_path(&path));
                     let _ = fs::remove_file(version_path(&path));
                     for _ in 0..100 {
@@ -1819,7 +1967,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 // `.running` exists but was NOT held by the daemon before stopping:
                 // either `.running` was replaced while the daemon is live, or `.pid` is stale.
                 let pre = probe_managed_before_down(&lease, id);
-                fs::remove_file(&path)?;
+                fs::remove_file(&path).map_err(|e| io_err_with_path("cannot remove", &path, e))?;
                 let _ = fs::remove_file(listen_path(&path));
                 let _ = fs::remove_file(version_path(&path));
                 if pre.daemon_alive {
@@ -1841,7 +1989,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 // `.running` is missing (deleted or moved away). Never recreate an empty
                 // file and mistake it for a legacy clean exit.
                 let pre = probe_managed_before_down(&lease, id);
-                fs::remove_file(&path)?;
+                fs::remove_file(&path).map_err(|e| io_err_with_path("cannot remove", &path, e))?;
                 let _ = fs::remove_file(listen_path(&path));
                 let _ = fs::remove_file(version_path(&path));
                 if pre.daemon_alive {

@@ -644,6 +644,8 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             legacy::migrate_default_config_dir();
         }
     }
+    let explicit_env_listen = std::env::var_os("MAGPIE_RUST_LISTEN").is_some_and(|v| !v.is_empty());
+    clients::set_explicit_listen_env(explicit_env_listen);
     let replace = cmd == Some("configure") || (cmd == Some("doctor") && preview);
     let config = if matches!(
         cmd,
