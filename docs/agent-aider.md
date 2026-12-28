@@ -15,6 +15,8 @@ magpie-rust agent aider status
 magpie-rust agent aider disconnect
 ~~~
 
+只支持常见的顶层 YAML 配置。遇到制表符、混合换行、重复键、缩进歧义或顶层锚点等情况时会拒绝写入。
+
 断开后重启 Aider。即使已移除插件，仍能断开。更换模型前先断开。若手动改过接线项，请先备份配置并核对冲突，程序不会强行覆盖。
 
 ## What changes
@@ -30,6 +32,6 @@ Install the exact original package above. It remains marked `review_only` for Bu
 
 The private recovery file `~/.magpie-rust-aider.restore.json` contains the original and applied settings, which can include secrets. Keep it private and in place until disconnect. Writes use mode 0600 on Unix. The separate `.magpie-rust-aider.lock` coordinates concurrent changes and may remain after disconnect. Use the same home throughout. Close editors before changing the binding.
 
-If no other changes occurred, disconnect restores the original bytes or removes the file created by connect. Otherwise it restores the managed keys while keeping unrelated edits. Manual changes to managed keys cause a conflict. The adapter supports a conservative YAML subset. Files with literal tabs, mixed line endings, duplicate keys or multiple YAML documents are refused. Review these manually.
+If no other changes occurred, disconnect restores the original bytes or removes the file created by connect. Otherwise it restores the managed keys while keeping unrelated edits. Manual changes to managed keys cause a conflict. The adapter supports a conservative YAML subset. Files with literal tabs, mixed line endings, duplicate keys, ambiguous indentation or multiple YAML documents are refused. Even valid YAML features such as top-level anchors and aliases can be outside the supported subset. Review these manually.
 
 **恢复文件包含原配置，可能有密钥，请勿上传或分享。** 仅使用无需调用方密钥的本地网关。原包仍标记为 `review_only`。接线由 Rust 内置适配器完成，校验指定版本后才允许修改，不会运行包里的 JavaScript，也无需 Bun。
