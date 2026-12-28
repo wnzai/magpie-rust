@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url"
 
 const [entry, input, output] = process.argv.slice(2)
 try {
-  const { hook, body, options } = JSON.parse(readFileSync(input, "utf8"))
+  const { hook, body, options, model } = JSON.parse(readFileSync(input, "utf8"))
   const mod = await import(pathToFileURL(entry).href)
   const middleware = mod.default ?? mod
   if (hook === "check") {
@@ -15,6 +15,7 @@ try {
     protocol: "chat", stream: false, state: {}, options,
     reject(status) { rejected ??= { status } },
   }
+  if (typeof model === "string") ctx.model = model
   if (hook === "onResponse") ctx.status = 200
   const result = await middleware[hook](body, ctx)
   const reply = rejected ? { rejected: rejected.status } :

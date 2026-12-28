@@ -1,3 +1,5 @@
+mod scope;
+
 use super::{Approval, Result, registration, worker};
 use crate::{Config, Gateway, block_patterns, failure, inspect_json_object};
 use axum::{
@@ -6,6 +8,7 @@ use axum::{
     response::Response,
 };
 use clap::{Args, ValueEnum};
+use scope::{RequestScope, RequestScopes};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -34,6 +37,9 @@ pub(crate) struct Settings {
     /// Non-secret JSON object passed as ctx.options.
     #[arg(long, requires = "middleware")]
     middleware_options: Option<String>,
+    /// Opt into extra non-streaming Chat onRequest fields or read-only model context (repeatable).
+    #[arg(long = "middleware-scope", requires = "middleware", value_enum)]
+    middleware_scope: Vec<RequestScope>,
 }
 
 pub(crate) struct Binding {
@@ -43,6 +49,7 @@ pub(crate) struct Binding {
     model: String,
     hook: Hook,
     options: Value,
+    scopes: RequestScopes,
 }
 
 impl Binding {
@@ -78,13 +85,19 @@ impl Binding {
         if !options.is_object() {
             return Err("expected a middleware options object");
         }
+        let hook = settings.middleware_hook.ok_or("missing middleware hook")?;
+        let scopes = RequestScopes::from_list(&settings.middleware_scope);
+        if scopes.any() && !matches!(hook, Hook::Request | Hook::Both) {
+            return Err("--middleware-scope requires --middleware-hook request or both");
+        }
         let binding = Self {
             name: name.clone(),
             approval,
             generation: entry.generation,
             model: model.clone(),
-            hook: settings.middleware_hook.ok_or("missing middleware hook")?,
+            hook,
             options,
+            scopes,
         };
         // Event mode checks the export in its single per-stream handshake.
         if !binding.event_enabled() {
@@ -125,9 +138,13 @@ impl Binding {
         Ok(())
     }
 
-    async fn invoke(&self, hook: &str, body: Value) -> Result<Option<Value>> {
+    async fn invoke(&self, hook: &str, body: Value, model: Option<&str>) -> Result<Option<Value>> {
         self.check_active()?;
-        let input = json!({"hook":hook,"body":body,"options":self.options}).to_string();
+        let mut payload = json!({"hook":hook,"body":body,"options":self.options});
+        if let Some(model) = model {
+            payload["model"] = json!(model);
+        }
+        let input = payload.to_string();
         if input.len() > super::super::LIMIT {
             return Err("middleware input too large");
         }
@@ -190,28 +207,58 @@ impl Binding {
                 .map_err(error)?;
             return Ok(bytes.clone());
         }
+        if !self.scopes.any() {
+            let Some(output) = self
+                .invoke("onRequest", json!({"messages":messages}), None)
+                .await
+                .map_err(error)?
+            else {
+                return Ok(bytes.clone());
+            };
+            if output.as_object().is_none_or(|o| o.len() != 1)
+                || !text_messages(&output["messages"])
+            {
+                return Err(error("invalid middleware output"));
+            }
+            if output["messages"] == *messages {
+                return Ok(bytes.clone());
+            }
+            let idx = inspect_json_object(bytes).map_err(|_| unsupported())?;
+            let range = &idx
+                .entries
+                .iter()
+                .find(|(key, _)| key == "messages")
+                .ok_or_else(unsupported)?
+                .1;
+            let mut out = bytes.to_vec();
+            out.splice(range.clone(), output["messages"].to_string().bytes());
+            if out.len() as u64 > state.config.max_request_bytes {
+                return Err(crate::body_failure(
+                    "/v1/chat/completions",
+                    crate::REJECTED,
+                    "request_bytes_exceeded",
+                    out.len() as u64,
+                    state.config.max_request_bytes,
+                ));
+            }
+            return Ok(out.into());
+        }
+
+        let projected =
+            scope::project_request(&body, &self.model, self.scopes).map_err(|_| unsupported())?;
+        let ctx_model = self.scopes.model_context.then_some(self.model.as_str());
         let Some(output) = self
-            .invoke("onRequest", json!({"messages":messages}))
+            .invoke("onRequest", projected.body.clone(), ctx_model)
             .await
             .map_err(error)?
         else {
             return Ok(bytes.clone());
         };
-        if output.as_object().is_none_or(|o| o.len() != 1) || !text_messages(&output["messages"]) {
-            return Err(error("invalid middleware output"));
-        }
-        if output["messages"] == *messages {
+        let patch = scope::validate_output(&projected, &output).map_err(error)?;
+        if patch.is_empty() {
             return Ok(bytes.clone());
         }
-        let idx = inspect_json_object(bytes).map_err(|_| unsupported())?;
-        let range = &idx
-            .entries
-            .iter()
-            .find(|(key, _)| key == "messages")
-            .ok_or_else(unsupported)?
-            .1;
-        let mut out = bytes.to_vec();
-        out.splice(range.clone(), output["messages"].to_string().bytes());
+        let out = scope::apply_patch(bytes, &patch).map_err(|_| unsupported())?;
         if out.len() as u64 > state.config.max_request_bytes {
             return Err(crate::body_failure(
                 "/v1/chat/completions",
@@ -251,7 +298,10 @@ impl Binding {
             let content = choice["message"]["content"].as_str().ok_or(invalid)?;
             text.push(json!({"message":{"content":content}}));
         }
-        let Some(output) = self.invoke("onResponse", json!({"choices":text})).await? else {
+        let Some(output) = self
+            .invoke("onResponse", json!({"choices":text}), None)
+            .await?
+        else {
             return Ok(bytes.clone());
         };
         let edited = output["choices"]
@@ -282,7 +332,7 @@ impl Binding {
     }
 }
 
-fn text_messages(messages: &Value) -> bool {
+pub(super) fn text_messages(messages: &Value) -> bool {
     messages.as_array().is_some_and(|a| {
         !a.is_empty()
             && a.iter().all(|m| {
