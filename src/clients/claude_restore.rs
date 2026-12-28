@@ -124,7 +124,9 @@ pub(super) fn wire_settings(original: &[u8], generated: &[u8]) -> Result<Vec<u8>
 // rounding. Do not replace a user-supplied spelling with the old text.
 fn canonical_numbers(node: &JsonNode) -> bool {
     match &node.kind {
-        JsonKind::Number(n) => node.to_value().is_ok_and(|v| v.to_string() == *n),
+        JsonKind::Number(n) => node
+            .to_value()
+            .is_ok_and(|v| serde_json::to_string(&v).is_ok_and(|raw| raw == *n)),
         JsonKind::Object(m) => m.iter().all(|m| canonical_numbers(&m.value)),
         JsonKind::Array(items) => items.iter().all(canonical_numbers),
         _ => true,
