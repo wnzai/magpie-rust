@@ -15,13 +15,10 @@ use reqwest::Url;
 
 pub const ENV_VAR: &str = "MAGPIE_RUST_UPSTREAM_PROXY";
 
-const SHELL_PROXY_VARS: &[&str] = &[
-    "HTTPS_PROXY",
-    "https_proxy",
-    "HTTP_PROXY",
-    "http_proxy",
-    "ALL_PROXY",
-    "all_proxy",
+const SHELL_PROXY_VAR_PAIRS: &[(&str, &str)] = &[
+    ("HTTPS_PROXY", "https_proxy"),
+    ("HTTP_PROXY", "http_proxy"),
+    ("ALL_PROXY", "all_proxy"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -194,12 +191,21 @@ pub fn redact_proxy_url(url: &Url) -> String {
 
 /// Lists shell proxy environment variable names currently set to a non-empty value.
 /// Never returns variable values so proxy credentials cannot leak.
+/// On Windows (where env var names are case-insensitive), each proxy variable is reported
+/// once under its canonical uppercase name instead of duplicating upper/lowercase forms.
 pub fn detected_shell_proxy_vars() -> Vec<&'static str> {
     let mut found = Vec::new();
-    for &key in SHELL_PROXY_VARS {
-        if env::var_os(key).is_some_and(|v| !v.is_empty()) {
-            found.push(key);
+    for &(upper, lower) in SHELL_PROXY_VAR_PAIRS {
+        let upper_set = env::var_os(upper).is_some_and(|v| !v.is_empty());
+        if upper_set {
+            found.push(upper);
         }
+        #[cfg(not(windows))]
+        if env::var_os(lower).is_some_and(|v| !v.is_empty()) {
+            found.push(lower);
+        }
+        #[cfg(windows)]
+        let _ = lower;
     }
     found
 }
