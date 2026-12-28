@@ -4,6 +4,8 @@
 
 [English](plugin-host.md#gateway-middleware)
 
+自包含的社区包可在 `package.json` 的 `magpie.middleware` 指定包内 JS/TS 文件。宿主会优先查找原有的 exports、main 和 index 入口。授权前请核对实际入口和摘要。解包不会执行安装脚本、应用插件选项或自动授权。离线样例通过后，还需要用真实请求验证流式行为。
+
 ## Bun 可执行文件查找与恢复
 
 插件宿主始终优先查找 `PATH` 中的绝对路径目录，不会全局修改 `PATH`，也不会向插件工作进程或普通 stdio MCP 子进程披露 `HOME`。

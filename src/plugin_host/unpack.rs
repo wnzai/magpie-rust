@@ -285,6 +285,7 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
         "bundledDependencies",
         "bundleDependencies",
         "bin",
+        "magpie",
     ]
     .into_iter()
     .filter(|field| manifest.get(field).is_some())
