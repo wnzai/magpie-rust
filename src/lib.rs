@@ -6434,7 +6434,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     macro_rules! finish_sse {
                         ($stream:expr) => {
                             if let Some(v) = vault {
-                                response_stream(privacy::protect_sse_stream($stream, v), report)
+                                response_stream(
+                                    privacy::protect_sse_stream(Box::pin($stream), v),
+                                    report,
+                                )
                             } else {
                                 response_stream($stream, report)
                             }

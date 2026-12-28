@@ -13,6 +13,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
     io,
+    pin::Pin,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,7 +22,7 @@ use std::{
 };
 
 use axum::body::Bytes;
-use futures_util::{Stream, StreamExt, pin_mut};
+use futures_util::{Stream, StreamExt};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -263,6 +264,7 @@ impl PrivacyVault {
     }
 
     /// Redacts sensitive strings inside an already-parsed JSON request `Value` in-place.
+    #[inline(never)]
     pub fn redact_request_value(&self, val: &mut Value) -> u64 {
         let mut total = 0u64;
         self.redact_value(val, None, &mut total);
@@ -407,6 +409,7 @@ impl PrivacyVault {
     }
 
     /// Restores placeholders in a complete JSON response body.
+    #[inline(never)]
     pub fn restore_json_bytes(&self, bytes: &Bytes) -> Bytes {
         if !self.has_entries() || !bytes.windows(2).any(|w| w == b"{{") {
             return bytes.clone();
@@ -2015,12 +2018,11 @@ fn emit_sse_event(out: &mut String, event_name: Option<&str>, data: &Value) {
 
 /// Protects raw upstream secrets and restores placeholders originally sent by the gateway.
 pub fn protect_sse_stream(
-    stream: impl Stream<Item = io::Result<Chunk>> + Send + 'static,
+    mut stream: Pin<Box<dyn Stream<Item = io::Result<Chunk>> + Send>>,
     vault: Arc<PrivacyVault>,
 ) -> impl Stream<Item = io::Result<Chunk>> + Send + 'static {
     async_stream::try_stream! {
         let mut restorer = SseRestorer::new(Arc::clone(&vault));
-        pin_mut!(stream);
         while let Some(item) = stream.next().await {
             match item {
                 Ok(mut chunk) => {

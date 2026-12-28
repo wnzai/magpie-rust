@@ -105,7 +105,15 @@ fn fragments(text: &str, mode: usize) -> Vec<&str> {
     let cuts = match mode {
         0 => (0..=n).collect(),
         1 => (0..n).step_by(2).chain([n]).collect(),
-        2 => vec![0, (n / 3).saturating_sub(3), n * 2 / 3 + 1, n],
+        2 if n >= 3 => {
+            // Derive two reproducible pseudorandom cuts from the fixture bytes.
+            let seed = text.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            });
+            let first = 1 + seed as usize % (n - 2);
+            let second = first + 1 + seed.rotate_left(13) as usize % (n - first - 1);
+            vec![0, first, second, n]
+        }
         _ => vec![0, n],
     };
     cuts.windows(2)
