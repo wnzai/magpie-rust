@@ -82,17 +82,21 @@ impl Host {
             return Err("provider returned no models");
         }
         let mut rows = Vec::new();
-        for id in models {
-            let protocol = match id["protocol"].as_str() {
+        for entry in models {
+            let protocol = match entry["protocol"].as_str() {
                 Some(p @ ("chat" | "responses")) => p,
                 _ => return Err("invalid provider protocol"),
             };
-            let id = id["id"].as_str().ok_or("invalid provider model")?;
+            let id = entry["id"].as_str().ok_or("invalid provider model")?;
             let model = format!("{}/{id}", self.options.provider);
             if !super::super::qualified(&model) {
                 return Err("invalid provider model");
             }
-            rows.push(json!({"object":"model","id":model,"owned_by":self.options.provider,"magpie_label":id,"magpie_protocol":protocol}));
+            let mut row = json!({"object":"model","id":model,"owned_by":self.options.provider,"magpie_label":id,"magpie_protocol":protocol});
+            if let Some(caps) = crate::model_caps::ModelCaps::from_row(entry) {
+                caps.publish(&mut row);
+            }
+            rows.push(row);
         }
         let mut catalog = json!({"object":"list","data":rows,"has_more":false});
         if unsupported > 0 {

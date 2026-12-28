@@ -172,6 +172,8 @@ pub struct Provider {
     pub oauth: Option<crate::oauth::OAuthConfig>,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_caps: BTreeMap<String, crate::model_caps::ModelCaps>,
     #[serde(default = "default_priority")]
     pub priority: u32,
     #[serde(default = "default_weight")]
@@ -446,6 +448,9 @@ pub struct Registry {
     pub providers: BTreeMap<String, Provider>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_routes: BTreeMap<String, crate::plugin::Route>,
+    // Keep the strict Route schema readable by earlier gateways.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_model_caps: BTreeMap<String, crate::model_caps::ModelCaps>,
     #[serde(default)]
     pub groups: BTreeMap<String, Group>,
     #[serde(default)]
@@ -472,6 +477,7 @@ impl Default for Registry {
             schema_version: SCHEMA_VERSION,
             providers: BTreeMap::new(),
             plugin_routes: BTreeMap::new(),
+            plugin_model_caps: BTreeMap::new(),
             groups: BTreeMap::new(),
             agent_routes: BTreeMap::new(),
             profiles: BTreeMap::new(),
@@ -1361,6 +1367,8 @@ pub(crate) fn update_plugin_routes(
                 "schema_version"
                     | "providers"
                     | "plugin_routes"
+                    | "plugin_model_caps"
+                    | "upstream_proxy"
                     | "groups"
                     | "agent_routes"
                     | "profiles"
@@ -1377,6 +1385,13 @@ pub(crate) fn update_plugin_routes(
     let result = mutate(&mut reg);
     if dry_run || result.is_err() {
         return Ok(result);
+    }
+    if reg.plugin_model_caps.is_empty() {
+        document.remove("plugin_model_caps");
+    } else {
+        let caps =
+            serde_json::value::to_raw_value(&reg.plugin_model_caps).map_err(|e| e.to_string())?;
+        document.insert("plugin_model_caps".into(), caps);
     }
     if reg.plugin_routes.is_empty() {
         document.remove("plugin_routes");
@@ -1819,6 +1834,13 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
                     .get(&args.name)
                     .map(|p| p.quota_groups.clone())
                     .unwrap_or_default();
+                let mut model_caps = reg
+                    .providers
+                    .get(&args.name)
+                    .filter(|p| p.protocol == protocol && p.base_url == base_url)
+                    .map(|p| p.model_caps.clone())
+                    .unwrap_or_default();
+                model_caps.retain(|id, _| models.contains(id));
                 let provider = Provider {
                     name: args.name.clone(),
                     protocol,
@@ -1828,6 +1850,7 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
                     api_keys,
                     api_key_env,
                     oauth: None,
+                    model_caps,
                     models,
                     priority: args.priority,
                     weight: args.weight,
@@ -2141,6 +2164,7 @@ pub fn bind_agent(
                         api_keys: Vec::new(),
                         api_key_env: None,
                         oauth: None,
+                        model_caps: Default::default(),
                         models: Vec::new(),
                         priority: default_priority(),
                         weight: default_weight(),
@@ -2405,6 +2429,7 @@ mod tests {
                 api_keys: Vec::new(),
                 api_key_env: None,
                 oauth: None,
+                model_caps: Default::default(),
                 models: vec!["m1".into()],
                 priority: 10,
                 weight: 2,
@@ -2427,6 +2452,7 @@ mod tests {
                 api_keys: Vec::new(),
                 api_key_env: None,
                 oauth: None,
+                model_caps: Default::default(),
                 models: vec!["m2".into()],
                 priority: 20,
                 weight: 1,
@@ -2488,6 +2514,7 @@ mod tests {
             api_keys: Vec::new(),
             api_key_env: None,
             oauth: None,
+            model_caps: Default::default(),
             models: vec!["gpt-5.2".into()],
             priority: 10,
             weight: 1,
@@ -2521,6 +2548,7 @@ mod tests {
                 api_keys: Vec::new(),
                 api_key_env: None,
                 oauth: None,
+                model_caps: Default::default(),
                 models: vec!["m".into()],
                 priority: 10,
                 weight: 1,
@@ -2543,6 +2571,7 @@ mod tests {
                 api_keys: Vec::new(),
                 api_key_env: None,
                 oauth: None,
+                model_caps: Default::default(),
                 models: vec!["m".into()],
                 priority: 20,
                 weight: 1,
@@ -2795,6 +2824,7 @@ mod tests {
                         api_keys: Vec::new(),
                         api_key_env: None,
                         oauth: None,
+                        model_caps: Default::default(),
                         models: vec!["m".into()],
                         priority: 100,
                         weight: 1,

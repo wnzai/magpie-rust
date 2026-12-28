@@ -40,3 +40,22 @@ Both interfaces acquire `magpie.lock`, read the latest registry, validate the re
 - Named routes use the new registry on subsequent requests. In-flight requests retain their original snapshot. If the change selects a different registry-derived default upstream, restart the gateway to refresh its startup default. An explicit upstream in the environment or command line takes precedence.
 
 For an isolated trial, pass `--home <temporary-directory>` to each CLI command. The registry is stored under that directory in `.config/magpie-rust/magpie.json`.
+
+## Model capabilities
+
+For an existing provider, save its OpenAI-style `/v1/models` response in a local JSON file. Use the IDs as the provider returns them, including any organization prefix. For example, if `work` already lists `alpha`, save this as `models.json`.
+
+```json
+{"data":[{"id":"alpha","context_window":65536,"max_output_tokens":4096,"modalities":{"input":["text","image"]},"reasoning_levels":["low","high"]}]}
+```
+
+```sh
+magpie-rust provider update work --model-catalog models.json
+curl http://127.0.0.1:8787/v1/models
+```
+
+The file must be a regular file up to 4 MiB with unique IDs. Only matching model IDs with recognized capability fields replace their previous hints. Other models keep their hints. To replace the list at the same time, add `--models alpha,beta`. A file without a usable match fails before saving. Removing a model drops its hints. Changing the upstream URL or protocol clears prior hints. To remove all saved hints for this provider, run `magpie-rust provider update work --clear-model-catalog`.
+
+`import-magpie` reads model objects and the original provider's `contexts` map. An exact model override takes precedence. A wildcard cannot raise a known limit. Both response formats carry available hints. The gateway limits the advertised output size to the known window and omits unknown limits. A fallback group does not inherit one member's capabilities. These values inform model pickers and do not change request budgets.
+
+已有供应商可用上面的命令导入本地模型目录。请使用上游返回的模型 ID，网关会自行加上供应商前缀。目录只更新匹配的模型，不会添加其他模型或导入密钥。客户端重新读取模型列表后即可看到已声明的上下文、输出上限、输入类型和推理档位。

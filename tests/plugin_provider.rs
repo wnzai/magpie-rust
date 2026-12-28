@@ -157,7 +157,7 @@ async fn provider_host_through_existing_plugin_routes() {
           config(cfg) { cfg.provider.demo = {api:"http://127.0.0.1:1/v1"} },
           provider: { id:"demo", models(info,{auth}) {
             if (auth && auth.key !== "fake-upstream-key") throw Error("wrong key")
-            return { echo: {id:"upstream-echo",protocol:"chat",api:{npm:"@ai-sdk/openai"}},
+            return { echo: {id:"upstream-echo",limit:{context:65536,output:2048},variants:{fast:{reasoningEffort:"low"},deep:{reasoningEffort:"high"}},modalities:{input:["text","image"]},protocol:"chat",api:{npm:"@ai-sdk/openai"}},
                      native: {id:"upstream-native",protocol:"responses",api:{npm:"@ai-sdk/openai"}},
                      implicit: {id:"upstream-implicit",api:{npm:"@ai-sdk/openai"}},
                      full: {id:"upstream-full",protocol:"responses",api:{url:"http://127.0.0.1:1/v1/responses",npm:"@ai-sdk/openai"}},
@@ -272,6 +272,10 @@ async fn provider_host_through_existing_plugin_routes() {
     )
     .await;
     assert_eq!(discovery["protocols"]["demo/echo"], "chat");
+    assert_eq!(
+        discovery["capabilities"]["demo/echo"]["context_window"],
+        65536
+    );
     assert_eq!(discovery["protocols"]["demo/implicit"], "responses");
     let direct = |model: &str, content: &str, stream: bool| {
         client.post(format!("{origin}/v1/chat/completions"))
@@ -393,6 +397,23 @@ async fn provider_host_through_existing_plugin_routes() {
     let mut gateway = command(home);
     gateway.args(["serve", "--listen", "127.0.0.1:0"]);
     let (_gateway, addr) = start(gateway, "address").await;
+    let catalog: Value = client
+        .get(format!("http://{addr}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let echo = catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "plugin/demo/echo")
+        .unwrap();
+    assert_eq!(echo["max_output_tokens"], 2048);
+    assert_eq!(echo["reasoning_levels"], json!(["low", "high"]));
+    assert_eq!(echo["modalities"]["input"], json!(["text", "image"]));
     let native = client
         .post(format!("http://{addr}/v1/responses"))
         .header("cookie", "private")
