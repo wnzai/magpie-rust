@@ -229,8 +229,11 @@ class PagesReleaseGateTests(unittest.TestCase):
 
     def test_real_repo_site_extracts_current_release_assets(self):
         reqs = gate.extract_requirements(ROOT / "site")
-        self.assertEqual(len(reqs), 1, f"expected single release tag in site/, got {reqs.keys()}")
-        tag, assets = next(iter(reqs.items()))
+        self.assertGreaterEqual(len(reqs), 1, f"expected at least one release tag in site/, got {reqs.keys()}")
+        primary_tags = [t for t, a in reqs.items() if "magpie-rust-desktop-macos-arm64.dmg" in a]
+        self.assertEqual(len(primary_tags), 1, f"expected single primary release tag in site/, got {reqs.keys()}")
+        tag = primary_tags[0]
+        assets = reqs[tag]
         self.assertTrue(tag.startswith("v0."))
         for expected in (
             "magpie-rust-desktop-macos-arm64.dmg",
@@ -244,6 +247,9 @@ class PagesReleaseGateTests(unittest.TestCase):
             self.assertIn(expected, assets)
         self.assertTrue(any(a.endswith(".apk") for a in assets))
         self.assertTrue(any(a.endswith(".apk.sha256") for a in assets))
+        for other_tag, other_assets in reqs.items():
+            if other_tag != tag:
+                self.assertEqual(other_assets, {"SHA256SUMS.txt"}, f"unexpected assets on secondary tag {other_tag}: {other_assets}")
 
     def test_workflows_enforce_main_checkout_and_auto_redeploy_without_rollback(self):
         pages_yml = (ROOT / ".github/workflows/pages.yml").read_text("utf-8")
