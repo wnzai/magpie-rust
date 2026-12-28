@@ -163,7 +163,7 @@ impl Snapshot {
         }
         if matches!(
             relative.extension().and_then(|ext| ext.to_str()),
-            Some("html" | "js" | "mjs")
+            Some("html" | "js" | "mjs" | "ts" | "mts")
         ) {
             self.review_files.insert(relative.to_owned());
         }
@@ -266,8 +266,11 @@ impl Snapshot {
         let mut files = serde_json::Map::new();
         for (key, suffixes) in [
             ("agent", &[".agent.js", ".agent.mjs"][..]),
-            ("hooks", &[".hooks.js", ".hooks.mjs"][..]),
-            ("gateway", &[".gateway.js"][..]),
+            (
+                "hooks",
+                &[".hooks.js", ".hooks.mjs", ".hooks.ts", ".hooks.mts"][..],
+            ),
+            ("gateway", &[".gateway.js", ".gateway.mjs"][..]),
         ] {
             let Some(value) = magpie.get(key) else {
                 continue;

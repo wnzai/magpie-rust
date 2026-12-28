@@ -29,7 +29,7 @@ To review your own source, pass an explicit local path, e.g. `plugin add ./packa
 
 ### Review-only packages
 
-For packages without a Bun entry, `plugin add` (alias `install`), `plugin host unpack` and `plugin host inspect` recognize `magpie.agent` (`.agent.js` or `.agent.mjs`), `magpie.hooks` (`.hooks.js` or `.hooks.mjs`) and `magpie.gateway` (`.gateway.js`). Each declaration must name a regular file inside the package. Check `source.review_only: true`, `source.review_files` and `source.sha256` (top-level fields on inspect). Review these files offline. The host refuses Bun trust and execution for these packages. Static pages retain their separate `page_only` flow.
+For packages without a Bun entry, `plugin add` (alias `install`), `plugin host unpack` and `plugin host inspect` recognize `magpie.agent` (`.agent.js` or `.agent.mjs`), `magpie.hooks` (`.hooks.js`, `.hooks.mjs`, `.hooks.ts`, `.hooks.mts`) and `magpie.gateway` (`.gateway.js` or `.gateway.mjs`). Each declaration must name a regular file inside the package. Check `source.review_only: true`, `source.review_files` and `source.sha256` (top-level fields on inspect). Review these files offline. The host refuses Bun trust and execution for these packages. Static pages retain their separate `page_only` flow.
 
 ## Execution boundaries
 
@@ -47,6 +47,6 @@ Installation verifies the archive and manifest before publishing a new directory
 
 安装时不运行脚本、不安装依赖、不自动授权。Bun 使用当前用户的系统权限，临时目录和清理环境变量不能阻止文件和网络访问。仅运行可信插件。页面、代理程序、特殊登录流程和需要额外依赖的包可能仍需要原版。传入 `./package` 只检查本地目录，授权时需带路径。更新时先下载新版，再把目录传给 `plugin host update`。注销插件不会删除下载的文件，以免影响其他注册。
 
-无 Bun 入口时，`plugin add`（别名 `install`）、`plugin host unpack` 和 `plugin host inspect` 可审阅 `magpie.agent`（`.agent.js` 或 `.agent.mjs`）、`magpie.hooks`（`.hooks.js` 或 `.hooks.mjs`）和 `magpie.gateway`（`.gateway.js`）声明的包内普通文件。逐项核对 `source.review_only: true`、`source.review_files` 和 `source.sha256`（inspect 直接返回这些字段）。此类包仅供离线审阅，宿主拒绝 Bun 授权和执行。静态页面仍使用 `page_only` 流程。
+无 Bun 入口时，`plugin add`（别名 `install`）、`plugin host unpack` 和 `plugin host inspect` 可审阅 `magpie.agent`（`.agent.js` 或 `.agent.mjs`）、`magpie.hooks`（`.hooks.js`、`.hooks.mjs`、`.hooks.ts`、`.hooks.mts`）和 `magpie.gateway`（`.gateway.js` 或 `.gateway.mjs`）声明的包内普通文件。逐项核对 `source.review_only: true`、`source.review_files` 和 `source.sha256`（inspect 直接返回这些字段）。此类包仅供离线审阅，宿主拒绝 Bun 授权和执行。静态页面仍使用 `page_only` 流程。
 
 [Offline plugin pages · 离线插件页面](plugin-pages.md)

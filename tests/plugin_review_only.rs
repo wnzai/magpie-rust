@@ -132,6 +132,30 @@ fn only_real_declared_files_are_reviewable_and_host_entries_take_priority() {
         manifest(bad);
         cli(home, &["add", "./pkg"], false);
     }
+    for (key, name) in [
+        ("hooks", "test.hooks.ts"),
+        ("hooks", "test.hooks.mts"),
+        ("gateway", "test.gateway.mjs"),
+    ] {
+        fs::write(pkg.join(name), "throw Error('not a Bun entry')").unwrap();
+        manifest(json!({(key):name}));
+        let report = cli(home, &["host", "inspect", "./pkg"], true);
+        assert_eq!(report["review_files"][key], name);
+        assert_eq!(report["review_only"], true);
+        cli(
+            home,
+            &[
+                "host",
+                "trust",
+                "--name",
+                "sample",
+                "./pkg",
+                "--sha256",
+                report["sha256"].as_str().unwrap(),
+            ],
+            false,
+        );
+    }
     manifest(json!({"agent":"test.agent.js"}));
     assert_eq!(
         cli(home, &["add", "./pkg"], true)["source"]["review_only"],
