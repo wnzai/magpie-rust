@@ -1492,6 +1492,57 @@ fn anthropic_bridge_headers(api_key: &str, idem: Option<&HeaderValue>) -> Option
     Some(headers)
 }
 
+fn is_target_using_unreachable_proxy(
+    upstream_proxy: &upstream_proxy::UpstreamProxy,
+    target: &Url,
+    unreachable_proxies: &[String],
+) -> bool {
+    if unreachable_proxies.is_empty() {
+        return false;
+    }
+    upstream_proxy
+        .proxy_for_url(target)
+        .map(|u| upstream_proxy::redact_proxy_url(&u))
+        .is_some_and(|key| unreachable_proxies.iter().any(|p| p == &key))
+}
+
+#[derive(Clone, Copy)]
+enum LegacyNext {
+    Target(usize),
+    Cross,
+}
+
+fn find_next_legacy<'a>(
+    used_cross: bool,
+    index: usize,
+    targets: &[&'a Url],
+    cross_plan: Option<&'a CrossPlan<'a>>,
+    skip_target: Option<&Url>,
+    upstream_proxy: &upstream_proxy::UpstreamProxy,
+    unreachable_proxies: &[String],
+) -> Option<(LegacyNext, &'a Url)> {
+    if used_cross {
+        return None;
+    }
+    if let Some(next_i) = ((index + 1)..targets.len()).find(|&i| {
+        let cand = targets[i];
+        skip_target.is_none_or(|skip| cand != skip)
+            && !is_target_using_unreachable_proxy(upstream_proxy, cand, unreachable_proxies)
+    }) {
+        return Some((LegacyNext::Target(next_i), targets[next_i]));
+    }
+    cross_plan
+        .filter(|plan| {
+            skip_target.is_none_or(|skip| plan.target != skip)
+                && !is_target_using_unreachable_proxy(
+                    upstream_proxy,
+                    plan.target,
+                    unreachable_proxies,
+                )
+        })
+        .map(|plan| (LegacyNext::Cross, plan.target))
+}
+
 struct CrossPlan<'a> {
     target: &'a Url,
     path: &'static str,
@@ -3763,6 +3814,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         let mut local_attempts = 0u32;
         let mut oauth_ready_for_idx = false;
         let mut oauth_refreshed_for_idx = false;
+        let mut unreachable_proxies: Vec<String> = Vec::new();
         let total_targets = prepared.len();
         let chosen_response = loop {
             let cand_provider_name = prepared[idx].provider_name.clone();
@@ -3777,9 +3829,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let cand_target = prepared[idx].target.clone();
             let cand_path = prepared[idx].path.clone();
             let cand_mode = prepared[idx].mode;
-            let next_meta = prepared
-                .get(idx + 1)
-                .map(|n| (n.provider_name.clone(), n.key_slot, n.target.clone()));
+            let next_usable_idx = prepared[(idx + 1)..]
+                .iter()
+                .position(|c| {
+                    !is_target_using_unreachable_proxy(
+                        &state.upstream_proxy,
+                        &c.target,
+                        &unreachable_proxies,
+                    )
+                })
+                .map(|off| idx + 1 + off);
+            let next_meta = next_usable_idx.map(|i| {
+                let n = &prepared[i];
+                (n.provider_name.clone(), n.key_slot, n.target.clone())
+            });
             let cand_ctx = ledger::RecordContext {
                 provider: cand_provider_name.clone(),
                 group: cand_group_name.clone(),
@@ -3853,7 +3916,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     &cand_provider_name,
                                     next_provider,
                                 );
-                                idx += 1;
+                                idx = next_usable_idx.unwrap();
                                 local_attempts = 0;
                                 oauth_ready_for_idx = false;
                                 oauth_refreshed_for_idx = false;
@@ -3899,7 +3962,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 &cand_provider_name,
                                 next_provider,
                             );
-                            idx += 1;
+                            idx = next_usable_idx.unwrap();
                             local_attempts = 0;
                             oauth_ready_for_idx = false;
                             oauth_refreshed_for_idx = false;
@@ -3971,7 +4034,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             &cand_provider_name,
                             next_provider,
                         );
-                        idx += 1;
+                        idx = next_usable_idx.unwrap();
                         local_attempts = 0;
                         oauth_ready_for_idx = false;
                         oauth_refreshed_for_idx = false;
@@ -4143,7 +4206,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         &cand_provider_name,
                                         next_provider,
                                     );
-                                    idx += 1;
+                                    idx = next_usable_idx.unwrap();
                                     local_attempts = 0;
                                     oauth_ready_for_idx = false;
                                     oauth_refreshed_for_idx = false;
@@ -4272,7 +4335,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 &from_label,
                                 &to_label,
                             );
-                            idx += 1;
+                            idx = next_usable_idx.unwrap();
                             local_attempts = 0;
                             oauth_ready_for_idx = false;
                             oauth_refreshed_for_idx = false;
@@ -4371,7 +4434,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 &from_label,
                                 &to_label,
                             );
-                            idx += 1;
+                            idx = next_usable_idx.unwrap();
                             local_attempts = 0;
                             oauth_ready_for_idx = false;
                             oauth_refreshed_for_idx = false;
@@ -4500,7 +4563,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                             &from_label,
                                             &to_label,
                                         );
-                                        idx += 1;
+                                        idx = next_usable_idx.unwrap();
                                         local_attempts = 0;
                                         oauth_ready_for_idx = false;
                                         oauth_refreshed_for_idx = false;
@@ -4596,7 +4659,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         &from_label,
                                         &to_label,
                                     );
-                                    idx += 1;
+                                    idx = next_usable_idx.unwrap();
                                     local_attempts = 0;
                                     oauth_ready_for_idx = false;
                                     oauth_refreshed_for_idx = false;
@@ -4651,19 +4714,46 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 Err(err) if err.is_connect() && local_attempts < attempt_limit => continue,
                 Err(err) => {
+                    let proxy_unreachable = upstream_proxy::is_proxy_connect_error(&err)
+                        .then(|| state.upstream_proxy.proxy_for_url(&cand_target))
+                        .flatten()
+                        .map(|u| upstream_proxy::redact_proxy_url(&u));
+                    if let Some(ref dead_proxy) = proxy_unreachable
+                        && !unreachable_proxies.iter().any(|p| p == dead_proxy)
+                    {
+                        unreachable_proxies.push(dead_proxy.clone());
+                    }
                     let next_distinct_idx = if err.is_connect() {
                         prepared[(idx + 1)..]
                             .iter()
-                            .position(|c| c.target != cand_target)
+                            .position(|c| {
+                                c.target != cand_target
+                                    && !is_target_using_unreachable_proxy(
+                                        &state.upstream_proxy,
+                                        &c.target,
+                                        &unreachable_proxies,
+                                    )
+                            })
                             .map(|off| idx + 1 + off)
                     } else {
-                        next_meta.as_ref().map(|_| idx + 1)
+                        prepared[(idx + 1)..]
+                            .iter()
+                            .position(|c| {
+                                !is_target_using_unreachable_proxy(
+                                    &state.upstream_proxy,
+                                    &c.target,
+                                    &unreachable_proxies,
+                                )
+                            })
+                            .map(|off| idx + 1 + off)
                     };
                     if let Some(next_i) = next_distinct_idx
                         && (err.is_connect() || (allow_5xx_replay && err.is_timeout()))
                     {
                         let next_cand = &prepared[next_i];
-                        let reason = if err.is_timeout() {
+                        let reason = if proxy_unreachable.is_some() {
+                            "upstream_proxy_unreachable"
+                        } else if err.is_timeout() {
                             "timeout"
                         } else {
                             "connect_failed"
@@ -4689,10 +4779,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if err.is_connect() {
                         state.release_duplicate(duplicate_key);
                     }
-                    let proxy_unreachable = upstream_proxy::is_proxy_connect_error(&err)
-                        .then(|| state.upstream_proxy.proxy_for_url(&cand_target))
-                        .flatten()
-                        .map(|u| upstream_proxy::redact_proxy_url(&u));
                     let reason = if proxy_unreachable.is_some() {
                         "upstream_proxy_unreachable"
                     } else if err.is_connect() {
@@ -5032,6 +5118,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         let mut index = 0;
         let mut used_cross = false;
         let mut local_attempts = 0;
+        let mut unreachable_proxies: Vec<String> = Vec::new();
         let total_targets = targets.len() + usize::from(cross_plan.is_some());
         let (resp, final_target) = loop {
             let target = if used_cross {
@@ -5039,14 +5126,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             } else {
                 targets[index]
             };
-            let next = if used_cross {
-                None
-            } else {
-                targets
-                    .get(index + 1)
-                    .copied()
-                    .or_else(|| cross_plan.as_ref().map(|plan| plan.target))
-            };
+            let next_usable = find_next_legacy(
+                used_cross,
+                index,
+                &targets,
+                cross_plan.as_ref(),
+                None,
+                &state.upstream_proxy,
+                &unreachable_proxies,
+            );
+            let next = next_usable.map(|(_, url)| url);
             attempts += 1;
             local_attempts += 1;
             let request = state
@@ -5088,16 +5177,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             .lock()
                             .unwrap()
                             .change(target, next, "header_timeout");
-                        if index + 1 < targets.len() {
-                            index += 1;
-                        } else if let Some(plan) = cross_plan.as_ref() {
-                            used_cross = true;
-                            active_mode = Some(plan.mode);
-                            active_streaming = plan.streaming;
-                            active_include_usage = plan.include_usage;
-                            req_path = plan.path;
-                            req_body = plan.body.clone();
-                            req_headers = plan.headers.clone();
+                        match next_usable.unwrap().0 {
+                            LegacyNext::Target(next_i) => {
+                                index = next_i;
+                            }
+                            LegacyNext::Cross => {
+                                let plan = cross_plan.as_ref().unwrap();
+                                used_cross = true;
+                                active_mode = Some(plan.mode);
+                                active_streaming = plan.streaming;
+                                active_include_usage = plan.include_usage;
+                                req_path = plan.path;
+                                req_body = plan.body.clone();
+                                req_headers = plan.headers.clone();
+                            }
                         }
                         local_attempts = 0;
                         continue;
@@ -5188,16 +5281,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         };
                         state.usage_ledger.record_failover(&ctx, status_code);
                         state.history.lock().unwrap().change(target, next, reason);
-                        if index + 1 < targets.len() {
-                            index += 1;
-                        } else if let Some(plan) = cross_plan.as_ref() {
-                            used_cross = true;
-                            active_mode = Some(plan.mode);
-                            active_streaming = plan.streaming;
-                            active_include_usage = plan.include_usage;
-                            req_path = plan.path;
-                            req_body = plan.body.clone();
-                            req_headers = plan.headers.clone();
+                        match next_usable.unwrap().0 {
+                            LegacyNext::Target(next_i) => {
+                                index = next_i;
+                            }
+                            LegacyNext::Cross => {
+                                let plan = cross_plan.as_ref().unwrap();
+                                used_cross = true;
+                                active_mode = Some(plan.mode);
+                                active_streaming = plan.streaming;
+                                active_include_usage = plan.include_usage;
+                                req_path = plan.path;
+                                req_body = plan.body.clone();
+                                req_headers = plan.headers.clone();
+                            }
                         }
                         local_attempts = 0;
                         continue;
@@ -5240,16 +5337,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             last_failover_reason = Some(reason.to_owned());
                             state.usage_ledger.record_failover(&legacy_ctx, 502);
                             state.history.lock().unwrap().change(target, next, reason);
-                            if index + 1 < targets.len() {
-                                index += 1;
-                            } else if let Some(plan) = cross_plan.as_ref() {
-                                used_cross = true;
-                                active_mode = Some(plan.mode);
-                                active_streaming = plan.streaming;
-                                active_include_usage = plan.include_usage;
-                                req_path = plan.path;
-                                req_body = plan.body.clone();
-                                req_headers = plan.headers.clone();
+                            match next_usable.unwrap().0 {
+                                LegacyNext::Target(next_i) => {
+                                    index = next_i;
+                                }
+                                LegacyNext::Cross => {
+                                    let plan = cross_plan.as_ref().unwrap();
+                                    used_cross = true;
+                                    active_mode = Some(plan.mode);
+                                    active_streaming = plan.streaming;
+                                    active_include_usage = plan.include_usage;
+                                    req_path = plan.path;
+                                    req_body = plan.body.clone();
+                                    req_headers = plan.headers.clone();
+                                }
                             }
                             local_attempts = 0;
                             continue;
@@ -5353,16 +5454,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         last_failover_reason = Some(reason.to_owned());
                                         state.usage_ledger.record_failover(&legacy_ctx(), 502);
                                         state.history.lock().unwrap().change(target, next, reason);
-                                        if index + 1 < targets.len() {
-                                            index += 1;
-                                        } else if let Some(plan) = cross_plan.as_ref() {
-                                            used_cross = true;
-                                            active_mode = Some(plan.mode);
-                                            active_streaming = plan.streaming;
-                                            active_include_usage = plan.include_usage;
-                                            req_path = plan.path;
-                                            req_body = plan.body.clone();
-                                            req_headers = plan.headers.clone();
+                                        match next_usable.unwrap().0 {
+                                            LegacyNext::Target(next_i) => {
+                                                index = next_i;
+                                            }
+                                            LegacyNext::Cross => {
+                                                let plan = cross_plan.as_ref().unwrap();
+                                                used_cross = true;
+                                                active_mode = Some(plan.mode);
+                                                active_streaming = plan.streaming;
+                                                active_include_usage = plan.include_usage;
+                                                req_path = plan.path;
+                                                req_body = plan.body.clone();
+                                                req_headers = plan.headers.clone();
+                                            }
                                         }
                                         local_attempts = 0;
                                         continue;
@@ -5415,16 +5520,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     last_failover_reason = Some(reason.to_owned());
                                     state.usage_ledger.record_failover(&legacy_ctx(), 502);
                                     state.history.lock().unwrap().change(target, next, reason);
-                                    if index + 1 < targets.len() {
-                                        index += 1;
-                                    } else if let Some(plan) = cross_plan.as_ref() {
-                                        used_cross = true;
-                                        active_mode = Some(plan.mode);
-                                        active_streaming = plan.streaming;
-                                        active_include_usage = plan.include_usage;
-                                        req_path = plan.path;
-                                        req_body = plan.body.clone();
-                                        req_headers = plan.headers.clone();
+                                    match next_usable.unwrap().0 {
+                                        LegacyNext::Target(next_i) => {
+                                            index = next_i;
+                                        }
+                                        LegacyNext::Cross => {
+                                            let plan = cross_plan.as_ref().unwrap();
+                                            used_cross = true;
+                                            active_mode = Some(plan.mode);
+                                            active_streaming = plan.streaming;
+                                            active_include_usage = plan.include_usage;
+                                            req_path = plan.path;
+                                            req_body = plan.body.clone();
+                                            req_headers = plan.headers.clone();
+                                        }
                                     }
                                     local_attempts = 0;
                                     continue;
@@ -5460,11 +5569,31 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 Err(err) if err.is_connect() && local_attempts < attempt_limit => continue,
                 Err(err) => {
-                    if let Some(next) = next
+                    let proxy_unreachable = upstream_proxy::is_proxy_connect_error(&err)
+                        .then(|| state.upstream_proxy.proxy_for_url(target))
+                        .flatten()
+                        .map(|u| upstream_proxy::redact_proxy_url(&u));
+                    if let Some(ref dead_proxy) = proxy_unreachable
+                        && !unreachable_proxies.iter().any(|p| p == dead_proxy)
+                    {
+                        unreachable_proxies.push(dead_proxy.clone());
+                    }
+                    let next_candidate = find_next_legacy(
+                        used_cross,
+                        index,
+                        &targets,
+                        cross_plan.as_ref(),
+                        err.is_connect().then_some(target),
+                        &state.upstream_proxy,
+                        &unreachable_proxies,
+                    );
+                    if let Some((next_slot, next_url)) = next_candidate
                         && (err.is_connect() || (replay && err.is_timeout()))
                     {
                         did_failover = true;
-                        let reason = if err.is_timeout() {
+                        let reason = if proxy_unreachable.is_some() {
+                            "upstream_proxy_unreachable"
+                        } else if err.is_timeout() {
                             "timeout"
                         } else {
                             "connect_failed"
@@ -5487,17 +5616,25 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ttfb_ms: None,
                         };
                         state.usage_ledger.record_failover(&ctx, 502);
-                        state.history.lock().unwrap().change(target, next, reason);
-                        if index + 1 < targets.len() {
-                            index += 1;
-                        } else if let Some(plan) = cross_plan.as_ref() {
-                            used_cross = true;
-                            active_mode = Some(plan.mode);
-                            active_streaming = plan.streaming;
-                            active_include_usage = plan.include_usage;
-                            req_path = plan.path;
-                            req_body = plan.body.clone();
-                            req_headers = plan.headers.clone();
+                        state
+                            .history
+                            .lock()
+                            .unwrap()
+                            .change(target, next_url, reason);
+                        match next_slot {
+                            LegacyNext::Target(next_i) => {
+                                index = next_i;
+                            }
+                            LegacyNext::Cross => {
+                                let plan = cross_plan.as_ref().unwrap();
+                                used_cross = true;
+                                active_mode = Some(plan.mode);
+                                active_streaming = plan.streaming;
+                                active_include_usage = plan.include_usage;
+                                req_path = plan.path;
+                                req_body = plan.body.clone();
+                                req_headers = plan.headers.clone();
+                            }
                         }
                         local_attempts = 0;
                         continue;
@@ -5505,10 +5642,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if err.is_connect() {
                         state.release_duplicate(duplicate_key);
                     }
-                    let proxy_unreachable = upstream_proxy::is_proxy_connect_error(&err)
-                        .then(|| state.upstream_proxy.proxy_for_url(target))
-                        .flatten()
-                        .map(|u| upstream_proxy::redact_proxy_url(&u));
                     let reason = if proxy_unreachable.is_some() {
                         "upstream_proxy_unreachable"
                     } else if err.is_connect() {
@@ -5516,6 +5649,29 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     } else {
                         "upstream_request_failed"
                     };
+                    let origin = target.origin().ascii_serialization();
+                    let ctx = ledger::RecordContext {
+                        provider: origin,
+                        group: None,
+                        agent: resolved_agent.clone(),
+                        client: client_name.clone(),
+                        caller: authenticated_caller.as_ref().map(|c| c.name.clone()),
+                        model: request_model.clone(),
+                        request_model: request_model.clone(),
+                        account: None,
+                        route: public_path(route).to_owned(),
+                        input_bytes: estimate,
+                        price: None,
+                        ttfb_ms: None,
+                    };
+                    state.usage_ledger.record_completion(
+                        &ctx,
+                        StatusCode::BAD_GATEWAY.as_u16(),
+                        true,
+                        0,
+                        None,
+                        None,
+                    );
                     log(
                         route,
                         StatusCode::BAD_GATEWAY,

@@ -843,3 +843,431 @@ async fn up_persists_upstream_proxy_across_restart_and_doctor_hints_shell_proxy(
             .success()
     );
 }
+
+#[tokio::test]
+async fn unreachable_proxy_skips_same_proxy_candidates_and_fails_over_to_direct_backup() {
+    let (local_up_addr, local_hits, _stop_local) = start_mock_upstream().await;
+    let closed_port = free_closed_port();
+    let redacted_proxy = format!("http://127.0.0.1:{closed_port}");
+    let raw_proxy = format!("http://u:secret@{}:{}", "127.0.0.1", closed_port);
+    let client = http_client();
+
+    // --- 1. Main path Scenario A: primary via dead proxy -> backup is loopback -> 200 OK ---
+    {
+        let home = tempfile::tempdir().unwrap();
+        for args in [
+            vec![
+                "provider",
+                "add",
+                "remote-a",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                "https://primary.upstream.invalid",
+                "--api-key",
+                "sk-a",
+                "--models",
+                "m",
+            ],
+            vec![
+                "provider",
+                "add",
+                "remote-b",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                "https://secondary.upstream.invalid",
+                "--api-key",
+                "sk-b",
+                "--models",
+                "m",
+            ],
+            vec![
+                "provider",
+                "add",
+                "local-backup",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                &format!("http://{local_up_addr}"),
+                "--api-key",
+                "sk-local",
+                "--models",
+                "m",
+            ],
+            vec![
+                "group",
+                "add",
+                "scen-a",
+                "models=remote-a/m,local-backup/m",
+                "routing=failover",
+            ],
+            vec![
+                "group",
+                "add",
+                "scen-a-skip-mid",
+                "models=remote-a/m,remote-b/m,local-backup/m",
+                "routing=failover",
+            ],
+        ] {
+            let out = clean_cmd(home.path()).args(&args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let (_gw, gw_addr) = spawn_gateway(
+            home.path(),
+            &[("MAGPIE_RUST_UPSTREAM_PROXY", &raw_proxy)],
+            &["--duplicate-window-ms", "0"],
+        );
+
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&sample_anthropic_body("group/scen-a"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-magpie-provider")
+                .and_then(|v| v.to_str().ok()),
+            Some("local-backup")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-magpie-failover-from")
+                .and_then(|v| v.to_str().ok()),
+            Some("remote-a")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-magpie-failover-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("upstream_proxy_unreachable")
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["content"][0]["text"], "direct-local");
+        assert_eq!(*local_hits.lock().unwrap(), 1);
+
+        let quota: Value = client
+            .get(format!("http://{gw_addr}/api/quota"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(quota["totals"]["failovers"], 1, "{quota}");
+        assert_eq!(quota["totals"]["requests"], 2, "{quota}");
+        assert_eq!(quota["totals"]["success"], 1, "{quota}");
+
+        // 3-candidate variant: [remote-a (dead proxy), remote-b (same dead proxy), local-backup (loopback)].
+        // remote-b must be skipped without hitting the dead proxy again (only +1 failover, +2 attempts).
+        let resp_mid = client
+            .post(format!("http://{gw_addr}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&sample_anthropic_body("group/scen-a-skip-mid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_mid.status(), 200);
+        assert_eq!(
+            resp_mid
+                .headers()
+                .get("x-magpie-provider")
+                .and_then(|v| v.to_str().ok()),
+            Some("local-backup")
+        );
+        let quota2: Value = client
+            .get(format!("http://{gw_addr}/api/quota"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            quota2["totals"]["failovers"], 2,
+            "middle same-proxy candidate must be skipped (1 failover per request): {quota2}"
+        );
+        assert_eq!(
+            quota2["totals"]["requests"], 4,
+            "middle same-proxy candidate must not add an extra attempt: {quota2}"
+        );
+    }
+
+    // --- 2. Main path Scenario B: primary & backup both use the same dead proxy -> 502 with 1 attempt, 0 failovers ---
+    {
+        let home = tempfile::tempdir().unwrap();
+        for args in [
+            vec![
+                "provider",
+                "add",
+                "remote-a",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                "https://primary.upstream.invalid",
+                "--api-key",
+                "sk-a",
+                "--models",
+                "m",
+            ],
+            vec![
+                "provider",
+                "add",
+                "remote-b",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                "https://secondary.upstream.invalid",
+                "--api-key",
+                "sk-b",
+                "--models",
+                "m",
+            ],
+            vec![
+                "group",
+                "add",
+                "scen-b",
+                "models=remote-a/m,remote-b/m",
+                "routing=failover",
+            ],
+        ] {
+            let out = clean_cmd(home.path()).args(&args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let (_gw, gw_addr) = spawn_gateway(
+            home.path(),
+            &[("MAGPIE_RUST_UPSTREAM_PROXY", &raw_proxy)],
+            &["--duplicate-window-ms", "0"],
+        );
+
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&sample_anthropic_body("group/scen-b"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 502);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"]["code"], "upstream_proxy_unreachable",
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["reason"], "upstream_proxy_unreachable",
+            "{body}"
+        );
+        assert_eq!(body["error"]["proxy"], redacted_proxy, "{body}");
+        assert_eq!(
+            body["error"]["estimate"], 1,
+            "second candidate sharing the same unreachable proxy must be skipped: {body}"
+        );
+
+        let status: Value = client
+            .get(format!("http://{gw_addr}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["failover_count"], 0, "{status}");
+
+        let quota: Value = client
+            .get(format!("http://{gw_addr}/api/quota"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(quota["totals"]["failovers"], 0, "{quota}");
+        assert_eq!(quota["totals"]["requests"], 1, "{quota}");
+        assert_eq!(quota["totals"]["errors"], 1, "{quota}");
+    }
+
+    // --- 3. Single provider multi-key pool via dead proxy -> 502 with 1 attempt, 0 failovers ---
+    {
+        let home = tempfile::tempdir().unwrap();
+        let out = clean_cmd(home.path())
+            .args([
+                "provider",
+                "add",
+                "key-pool",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                "https://pool.upstream.invalid",
+                "--api-key",
+                "sk-k1",
+                "--models",
+                "m",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let reg_path = home.path().join(".config/magpie-rust/magpie.json");
+        let mut reg: Value = serde_json::from_str(&fs::read_to_string(&reg_path).unwrap()).unwrap();
+        reg["providers"]["key-pool"]["api_keys"] = json!(["sk-k2", "sk-k3"]);
+        fs::write(&reg_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
+
+        let (_gw, gw_addr) = spawn_gateway(
+            home.path(),
+            &[("MAGPIE_RUST_UPSTREAM_PROXY", &raw_proxy)],
+            &["--duplicate-window-ms", "0"],
+        );
+
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&sample_anthropic_body("key-pool/m"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 502);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"]["code"], "upstream_proxy_unreachable",
+            "{body}"
+        );
+        assert_eq!(body["error"]["proxy"], redacted_proxy, "{body}");
+        assert_eq!(
+            body["error"]["estimate"], 1,
+            "multi-key pool must not retry remaining keys on dead proxy: {body}"
+        );
+
+        let quota: Value = client
+            .get(format!("http://{gw_addr}/api/quota"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(quota["totals"]["failovers"], 0, "{quota}");
+        assert_eq!(quota["totals"]["requests"], 1, "{quota}");
+        assert_eq!(quota["totals"]["errors"], 1, "{quota}");
+    }
+
+    // --- 4. Legacy fallback path Scenario A: remote primary (dead proxy) -> loopback fallback -> 200 OK ---
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (_gw, gw_addr) = spawn_gateway(
+            home.path(),
+            &[("MAGPIE_RUST_UPSTREAM_PROXY", &raw_proxy)],
+            &[
+                "--upstream",
+                "https://legacy-primary.invalid",
+                "--fallback",
+                &format!("https://legacy-mid.invalid,http://{local_up_addr}"),
+                "--duplicate-window-ms",
+                "0",
+            ],
+        );
+
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/messages"))
+            .header("x-api-key", "sk-test")
+            .header("anthropic-version", "2023-06-01")
+            .json(&sample_anthropic_body("claude-sonnet-4-6"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers()
+                .get("x-magpie-failover-reason")
+                .and_then(|v| v.to_str().ok()),
+            Some("upstream_proxy_unreachable")
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["content"][0]["text"], "direct-local");
+
+        let quota: Value = client
+            .get(format!("http://{gw_addr}/api/quota"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            quota["totals"]["failovers"], 1,
+            "legacy path must skip legacy-mid (same dead proxy) and fail over once to loopback: {quota}"
+        );
+        assert_eq!(quota["totals"]["requests"], 2, "{quota}");
+        assert_eq!(quota["totals"]["success"], 1, "{quota}");
+    }
+
+    // --- 5. Legacy fallback path Scenario B: all upstreams share the same dead proxy -> 502, 1 attempt, 0 failovers ---
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (_gw, gw_addr) = spawn_gateway(
+            home.path(),
+            &[("MAGPIE_RUST_UPSTREAM_PROXY", &raw_proxy)],
+            &[
+                "--upstream",
+                "https://legacy-a.invalid",
+                "--fallback",
+                "https://legacy-b.invalid",
+                "--duplicate-window-ms",
+                "0",
+            ],
+        );
+
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/messages"))
+            .header("x-api-key", "sk-test")
+            .header("anthropic-version", "2023-06-01")
+            .json(&sample_anthropic_body("claude-sonnet-4-6"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 502);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"]["code"], "upstream_proxy_unreachable",
+            "{body}"
+        );
+        assert_eq!(body["error"]["proxy"], redacted_proxy, "{body}");
+        assert_eq!(
+            body["error"]["estimate"], 1,
+            "legacy fallback sharing dead proxy must be skipped: {body}"
+        );
+
+        let status: Value = client
+            .get(format!("http://{gw_addr}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["failover_count"], 0, "{status}");
+
+        let quota: Value = client
+            .get(format!("http://{gw_addr}/api/quota"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(quota["totals"]["failovers"], 0, "{quota}");
+        assert_eq!(quota["totals"]["requests"], 1, "{quota}");
+        assert_eq!(quota["totals"]["errors"], 1, "{quota}");
+    }
+}
