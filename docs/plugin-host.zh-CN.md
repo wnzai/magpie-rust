@@ -1,5 +1,7 @@
 # 本地 Bun 中间件
 
+[社区包入口、技能授权和 Chat 参数](community-compatibility.md)
+
 [第一次用插件？从下载 Calc 到接入 Claude Code 或 OpenWork，再到撤销](calc-quickstart.md)
 
 [English](plugin-host.md#gateway-middleware)

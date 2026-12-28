@@ -1,5 +1,7 @@
 # Local Bun plugins
 
+[Community packages, skill grants and Chat scopes](community-compatibility.md)
+
 [Try Calc from download through disconnect](calc-quickstart.md)
 
 [Gateway middleware](#gateway-middleware) · [Offline middleware checks](#offline-middleware-checks) · [中文说明](plugin-host.zh-CN.md)
