@@ -99,12 +99,30 @@ async function load(entry, directory) {
   return hooks
 }
 
-function content(output) {
-  if (Array.isArray(output?.content) && output.content.length && output.content.every(p => p?.type === "text" && typeof p.text === "string")) {
-    return output.content
+// Keep the MCP result envelope separate from an ordinary JSON return value.
+// Never stringify the whole envelope: it may contain private plugin metadata.
+function toolResult(output) {
+  const blocks = output?.content
+  const structured = record(output?.structuredContent) ? output.structuredContent : undefined
+  const error = typeof output?.isError === "boolean" ? output.isError : undefined
+  const texts = Array.isArray(blocks) ? blocks.filter(p => p?.type === "text" && typeof p.text === "string") : []
+  // A business record can have both content and isError fields.
+  const envelope = structured || error === true ||
+    (texts.length && texts.length === blocks.length) ||
+    (error === false && typeof output.output === "string")
+  if (envelope) {
+    const result = {}
+    if (error !== undefined) result.isError = error
+    if (structured) result.structuredContent = structured
+    const fallback = typeof output.output === "string" && output.output ? output.output
+      : typeof blocks === "string" && blocks ? blocks
+      : structured ? JSON.stringify(structured)
+      : error ? "Plugin reported an error" : ""
+    result.content = texts.length ? texts : [{ type: "text", text: fallback }]
+    return result
   }
   const text = typeof output === "string" ? output : typeof output?.output === "string" ? output.output : JSON.stringify(output) ?? ""
-  return [{ type: "text", text }]
+  return { content: [{ type: "text", text }] }
 }
 
 async function tools(hooks, request, directory) {
@@ -133,7 +151,7 @@ async function tools(hooks, request, directory) {
     sessionID: "", messageID: "", callID: "", agent: "", directory, worktree: directory,
     abort: AbortSignal.timeout(request.timeout * 1000), metadata() {},
   })
-  return { content: content(output) }
+  return toolResult(output)
 }
 
 const [entry, outputPath] = process.argv.slice(2)

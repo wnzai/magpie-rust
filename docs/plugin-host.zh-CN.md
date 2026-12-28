@@ -18,6 +18,10 @@
 
 宿主绝不会从项目当前目录、`--home` / `MAGPIE_RUST_HOME`、`MAGPIE_RUST_CONFIG`、相对 `PATH` 项或插件目录声明中查找 Bun。每个 macOS 回退候选都会校验归属与权限：须由当前用户或 `root` 拥有、非全局可写、非 setuid/setgid 的常规可执行文件，且相关目录非全局可写、符号链接不得跳出对应安装前缀（`~/.bun`、`/opt/homebrew` 或 `/usr/local`）。若无法安全确认，宿主不会自动启动，并返回 `bun_unavailable` 提示：请修复对应目录与文件的归属、权限或外部符号链接，或将可信 Bun 目录加入 `PATH` 后重试。
 
+## 工具返回值
+
+查不到商品和库存为零是两种结果。查不到时，可返回 `{ isError: true, content: [{ type: "text", text: "无此商品" }] }`，让客户端识别失败。查到时，可同时返回文字和 `structuredContent: { available: 0 }`。只提供结构化对象时，宿主还会生成一份 JSON 文本，供只读文字的客户端使用。普通 JSON 返回值仍按文本传递。
+
 ## 网关中间件
 
 默认关闭。先按下文审阅并注册插件，再用同一个隔离目录启动前台网关。将 REVIEWED_DIGEST 换成已批准的完整摘要，示例使用回环假上游。
