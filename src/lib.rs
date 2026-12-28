@@ -1438,7 +1438,6 @@ fn digest(fields: &[&[u8]]) -> [u8; 32] {
     digest.finalize().into()
 }
 
-<<<<<<< HEAD
 const GATEWAY_UA: &str = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
 
 fn caller_user_agent(headers: &HeaderMap) -> Option<HeaderValue> {
@@ -1562,16 +1561,6 @@ fn user_agent_policy() {
     );
 }
 
-fn end_to_end(headers: &HeaderMap) -> HeaderMap {
-    let mut forwarded = headers.clone();
-    for name in headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-    {
-        forwarded.remove(name.trim());
-=======
 fn strip_hop_by_hop(forwarded: &mut HeaderMap) {
     if forwarded.contains_key(header::CONNECTION) {
         let extra: Vec<axum::http::HeaderName> = forwarded
@@ -1584,7 +1573,6 @@ fn strip_hop_by_hop(forwarded: &mut HeaderMap) {
         for name in extra {
             forwarded.remove(name);
         }
->>>>>>> 6030d35 (perf(hotpath,tests): zero-DOM SSE validation/bridging, lock-reduced ledger/privacy hot paths, and concurrent adversarial CI suite)
     }
     for name in [
         "connection",
@@ -3559,14 +3547,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         None
     };
-<<<<<<< HEAD
-    let mut headers = end_to_end(&parts.headers);
+    let mut headers = end_to_end_owned(parts.headers);
     headers.remove("x-magpie-user-agent");
     let caller_ua = caller_user_agent(&headers);
     headers.remove(header::USER_AGENT);
-=======
-    let mut headers = end_to_end_owned(parts.headers);
->>>>>>> 6030d35 (perf(hotpath,tests): zero-DOM SSE validation/bridging, lock-reduced ledger/privacy hot paths, and concurrent adversarial CI suite)
     headers.remove(task::HEADER);
     headers.remove(legacy::LEGACY_TASK_HEADER);
     headers.remove("x-magpie-agent");

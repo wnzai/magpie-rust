@@ -6,12 +6,67 @@ use std::{
 
 use axum::body::Bytes;
 use futures_util::{Stream, StreamExt, pin_mut};
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::usage::{Chunk, RawGeminiUsage, RawUsage, RawUsageDetails, Tokens};
 
 pub(crate) const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
+/// Zero-DOM JSON deserializer that retains serde_json::Value's strict scalar validation.
+/// Unlike serde::de::IgnoredAny, this forces strings and numbers through serde_json's
+/// normal decoding paths, rejecting unpaired UTF-16 surrogates and non-finite floats.
+struct StrictIgnored;
+
+impl<'de> de::Deserialize<'de> for StrictIgnored {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictIgnored;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                if value.is_finite() {
+                    Ok(StrictIgnored)
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(StrictIgnored)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
+                Ok(StrictIgnored)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 const MAX_RESPONSES_ITEMS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,11 +111,11 @@ impl<'de> de::Deserialize<'de> for JsonObjectCheck {
                 f.write_str("any JSON value")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(JsonObjectCheck(true))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(JsonObjectCheck(false))
             }
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
@@ -622,7 +677,7 @@ fn has_truncated_json_data(event: &[u8]) -> bool {
         return false;
     }
     trimmed.first().is_some_and(|&b| b == b'{' || b == b'[')
-        && serde_json::from_slice::<IgnoredAny>(trimmed).is_err()
+        && serde_json::from_slice::<StrictIgnored>(trimmed).is_err()
 }
 
 // ---------- Zero-allocation SSE JSON scanners ----------
@@ -659,11 +714,11 @@ impl<'de> de::Deserialize<'de> for LenientU64 {
                 Ok(LenientU64(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientU64(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(LenientU64(None))
             }
         }
@@ -703,11 +758,11 @@ impl<'de> de::Deserialize<'de> for NonEmptyStrFlag {
                 Ok(NonEmptyStrFlag(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(NonEmptyStrFlag(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(NonEmptyStrFlag(false))
             }
         }
@@ -747,11 +802,11 @@ impl<'de> de::Deserialize<'de> for NonNullFlag {
                 Ok(NonNullFlag(true))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(NonNullFlag(true))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(NonNullFlag(true))
             }
         }
@@ -791,7 +846,7 @@ impl<'de> de::Deserialize<'de> for LenientUsageDetails {
                 Ok(LenientUsageDetails(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientUsageDetails(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -800,7 +855,7 @@ impl<'de> de::Deserialize<'de> for LenientUsageDetails {
                     if key.as_ref() == "cached_tokens" {
                         cached_tokens = map.next_value::<LenientU64>()?.0;
                     } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
+                        let _ = map.next_value::<StrictIgnored>()?;
                     }
                 }
                 Ok(LenientUsageDetails(Some(RawUsageDetails { cached_tokens })))
@@ -842,7 +897,7 @@ impl<'de> de::Deserialize<'de> for LenientRawUsage {
                 Ok(LenientRawUsage(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientRawUsage(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -869,7 +924,7 @@ impl<'de> de::Deserialize<'de> for LenientRawUsage {
                             u.input_tokens_details = map.next_value::<LenientUsageDetails>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -912,7 +967,7 @@ impl<'de> de::Deserialize<'de> for LenientNestedUsage {
                 Ok(LenientNestedUsage(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientNestedUsage(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -921,7 +976,7 @@ impl<'de> de::Deserialize<'de> for LenientNestedUsage {
                     if key.as_ref() == "usage" {
                         usage = map.next_value::<LenientRawUsage>()?.0;
                     } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
+                        let _ = map.next_value::<StrictIgnored>()?;
                     }
                 }
                 Ok(LenientNestedUsage(usage))
@@ -963,7 +1018,7 @@ impl<'de> de::Deserialize<'de> for LenientGeminiUsage {
                 Ok(LenientGeminiUsage(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientGeminiUsage(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -983,7 +1038,7 @@ impl<'de> de::Deserialize<'de> for LenientGeminiUsage {
                             g.cached_content_token_count = map.next_value::<LenientU64>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1026,11 +1081,11 @@ impl<'de> de::Deserialize<'de> for MessagesStopOrError {
                 Ok(MessagesStopOrError(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(MessagesStopOrError(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(MessagesStopOrError(false))
             }
         }
@@ -1086,7 +1141,7 @@ impl<'de> de::Deserialize<'de> for MessagesChunkScan {
                 Ok(MessagesChunkScan::default())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(MessagesChunkScan::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1109,7 +1164,7 @@ impl<'de> de::Deserialize<'de> for MessagesChunkScan {
                             out.gemini_usage = map.next_value::<LenientGeminiUsage>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1164,11 +1219,11 @@ impl<'de> de::Deserialize<'de> for FinishKind {
                 Ok(FinishKind::None)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(FinishKind::None)
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(FinishKind::None)
             }
         }
@@ -1208,7 +1263,7 @@ impl<'de> de::Deserialize<'de> for ToolFunctionHasData {
                 Ok(ToolFunctionHasData(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(ToolFunctionHasData(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1221,7 +1276,7 @@ impl<'de> de::Deserialize<'de> for ToolFunctionHasData {
                             }
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1264,7 +1319,7 @@ impl<'de> de::Deserialize<'de> for ToolCallHasData {
                 Ok(ToolCallHasData(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(ToolCallHasData(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1282,7 +1337,7 @@ impl<'de> de::Deserialize<'de> for ToolCallHasData {
                             }
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1325,7 +1380,7 @@ impl<'de> de::Deserialize<'de> for ToolCallsHasData {
                 Ok(ToolCallsHasData(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(ToolCallsHasData(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -1372,7 +1427,7 @@ impl<'de> de::Deserialize<'de> for DeltaHasTools {
                 Ok(DeltaHasTools(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(DeltaHasTools(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1383,7 +1438,7 @@ impl<'de> de::Deserialize<'de> for DeltaHasTools {
                             seen = true;
                         }
                     } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
+                        let _ = map.next_value::<StrictIgnored>()?;
                     }
                 }
                 Ok(DeltaHasTools(seen))
@@ -1430,7 +1485,7 @@ impl<'de> de::Deserialize<'de> for ChoiceSummary {
                 Ok(ChoiceSummary::default())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(ChoiceSummary::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1441,7 +1496,7 @@ impl<'de> de::Deserialize<'de> for ChoiceSummary {
                         "delta" => c.saw_tool |= map.next_value::<DeltaHasTools>()?.0,
                         "finish_reason" => c.finish = map.next_value::<FinishKind>()?,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1509,7 +1564,7 @@ impl<'de> DeserializeSeed<'de> for SmallChoicesSeed<'_> {
                 Ok(())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
@@ -1572,7 +1627,7 @@ impl<'de> de::Deserialize<'de> for ChatChunkScan {
                 Ok(ChatChunkScan::default())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(ChatChunkScan::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1598,7 +1653,7 @@ impl<'de> de::Deserialize<'de> for ChatChunkScan {
                             out.gemini_usage = map.next_value::<LenientGeminiUsage>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1647,11 +1702,11 @@ impl<'de> de::Deserialize<'de> for LenientCowStr<'de> {
                 Ok(LenientCowStr(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientCowStr(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(LenientCowStr(None))
             }
         }
@@ -1691,11 +1746,11 @@ impl<'de> de::Deserialize<'de> for IsStrFlag {
                 Ok(IsStrFlag(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(IsStrFlag(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(IsStrFlag(false))
             }
         }
@@ -1735,11 +1790,11 @@ impl<'de> de::Deserialize<'de> for ValidJsonObjectStr {
                 Ok(ValidJsonObjectStr(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(ValidJsonObjectStr(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(ValidJsonObjectStr(false))
             }
         }
@@ -1788,7 +1843,7 @@ impl<'de> de::Deserialize<'de> for LenientResponsesItem<'de> {
                 Ok(LenientResponsesItem(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientResponsesItem(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1803,7 +1858,7 @@ impl<'de> de::Deserialize<'de> for LenientResponsesItem<'de> {
                             item.arguments_valid_obj = map.next_value::<ValidJsonObjectStr>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1850,7 +1905,7 @@ impl<'de> de::Deserialize<'de> for LenientResponseHeader {
                 Ok(LenientResponseHeader::default())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(LenientResponseHeader::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1860,7 +1915,7 @@ impl<'de> de::Deserialize<'de> for LenientResponseHeader {
                         "id" => hdr.id_nonempty = map.next_value::<NonEmptyStrFlag>()?.0,
                         "usage" => hdr.usage = map.next_value::<LenientRawUsage>()?.0,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -1925,7 +1980,7 @@ impl<'de> de::Deserialize<'de> for ResponsesEventScan<'de> {
                 Ok(ResponsesEventScan::default())
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(ResponsesEventScan::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -1953,7 +2008,7 @@ impl<'de> de::Deserialize<'de> for ResponsesEventScan<'de> {
                             out.gemini_usage = map.next_value::<LenientGeminiUsage>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -2135,6 +2190,31 @@ fn finish_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_ignored_rejects_non_value_scalars_without_dom() {
+        for json in [
+            r#"{"meta":"\ud800"}"#,
+            r#"{"meta":"\udc00"}"#,
+            r#"{"meta":1e999}"#,
+            r#"{"meta":-1e999}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<StrictIgnored>(json).is_err(),
+                "accepted {json}"
+            );
+        }
+        for json in [
+            r#"{"meta":"😀"}"#,
+            r#"{"meta":1e-999}"#,
+            r#"{"meta":[{"nested":true}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<StrictIgnored>(json).is_ok(),
+                "rejected {json}"
+            );
+        }
+    }
     use std::sync::{Arc, Mutex};
 
     async fn run_responses(chunks: Vec<io::Result<Bytes>>) -> (Vec<Bytes>, Option<&'static str>) {

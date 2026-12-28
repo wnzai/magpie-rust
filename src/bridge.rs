@@ -1,8 +1,60 @@
 //! Explicit Messages <-> Chat and Messages <-> Responses adapters. Unknown semantics fail closed.
 use crate::{sessions::SessionStore, usage::Chunk, *};
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as V;
 use std::{borrow::Cow, fmt::Write as _, io};
+
+/// Zero-DOM JSON deserializer with serde_json::Value-compatible scalar validation.
+struct StrictIgnored;
+
+impl<'de> de::Deserialize<'de> for StrictIgnored {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictIgnored;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                if value.is_finite() {
+                    Ok(StrictIgnored)
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(StrictIgnored)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(StrictIgnored)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
+                Ok(StrictIgnored)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
 
 /// Writes a JSON string literal directly into `out`, skipping allocation and
 /// `serde_json` overhead for the 95%+ common case of strings needing no escapes.
@@ -115,11 +167,11 @@ impl<'de> de::Deserialize<'de> for NonNullPresence {
                 Ok(NonNullPresence(true))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(NonNullPresence(true))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(NonNullPresence(true))
             }
         }
@@ -165,11 +217,11 @@ impl<'de> de::Deserialize<'de> for OptCowStr<'de> {
                 Ok(OptCowStr(None))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
                 Ok(OptCowStr(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
                 Ok(OptCowStr(None))
             }
         }
@@ -207,7 +259,7 @@ impl<'de> de::Deserialize<'de> for ChatDeltaFast<'de> {
                         "reasoning" => d.reasoning = map.next_value::<OptCowStr<'de>>()?.0,
                         "tool_calls" => d.has_tool_calls |= map.next_value::<NonNullPresence>()?.0,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -241,7 +293,7 @@ impl<'de> de::Deserialize<'de> for ChatChoiceFast<'de> {
                             c.has_finish_reason |= map.next_value::<NonNullPresence>()?.0;
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -276,7 +328,7 @@ impl<'de> de::Deserialize<'de> for SmallChatChoices<'de> {
                 if let Some(first) = seq.next_element::<ChatChoiceFast<'de>>()? {
                     out.count = 1;
                     out.first = Some(first);
-                    while seq.next_element::<IgnoredAny>()?.is_some() {
+                    while seq.next_element::<StrictIgnored>()?.is_some() {
                         out.count += 1;
                     }
                 }
@@ -307,13 +359,13 @@ impl<'de> de::Deserialize<'de> for ChatFastEvent<'de> {
                 while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     match key.as_ref() {
                         "error" => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                             out.has_error = true;
                         }
                         "usage" => out.has_usage |= map.next_value::<NonNullPresence>()?.0,
                         "choices" => out.choices = map.next_value::<SmallChatChoices<'de>>()?,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -347,7 +399,7 @@ impl<'de> de::Deserialize<'de> for ResponsesFastEvent<'de> {
                         "output_index" => out.output_index = map.next_value::<Option<u64>>()?,
                         "delta" => out.delta = map.next_value::<OptCowStr<'de>>()?.0,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -388,7 +440,7 @@ impl<'de> de::Deserialize<'de> for AnthropicInnerDeltaFast<'de> {
                         "signature" => out.signature = map.next_value::<OptCowStr<'de>>()?.0,
                         "partial_json" => out.partial_json = map.next_value::<OptCowStr<'de>>()?.0,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
@@ -424,7 +476,7 @@ impl<'de> de::Deserialize<'de> for AnthropicFastEvent<'de> {
                             out.delta = Some(map.next_value::<AnthropicInnerDeltaFast<'de>>()?)
                         }
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<StrictIgnored>()?;
                         }
                     }
                 }
