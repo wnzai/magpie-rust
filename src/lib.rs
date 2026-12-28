@@ -336,6 +336,9 @@ struct Config {
     /// Enable in-memory privacy redaction (also controlled by `magpie-rust privacy on|off`).
     #[arg(long, env = "MAGPIE_RUST_PRIVACY", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     privacy: bool,
+    /// Additional exact, case-sensitive secrets. Use the environment for sensitive values.
+    #[arg(long = "privacy-literal", env = "MAGPIE_RUST_PRIVACY_LITERALS", value_delimiter = ',', hide_env_values = true, value_parser = privacy::parse_literal)]
+    privacy_literals: Vec<String>,
     /// Enable LAN sharing authentication enforcement (also controlled by `magpie-rust share on|off`).
     #[arg(long, env = "MAGPIE_RUST_SHARE", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     share: bool,
@@ -954,7 +957,7 @@ fn fatal(bin_name: &str, message: &str) -> ExitCode {
 }
 
 async fn serve(
-    config: Config,
+    mut config: Config,
     config_file: Option<std::path::PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
     // Reject invalid/mismatched/symlinked MAGPIE_RUST_BACKGROUND_LEASE before any side effects.
@@ -1030,6 +1033,9 @@ async fn serve(
             .iter()
             .map(|_| Arc::default())
             .collect(),
+        privacy: Arc::new(privacy::PrivacyVault::with_literals(std::mem::take(
+            &mut config.privacy_literals,
+        ))),
         config,
         listen: address,
         started: Instant::now(),
@@ -1045,7 +1051,6 @@ async fn serve(
         oauth,
         usage_ledger,
         sessions,
-        privacy: Arc::new(privacy::PrivacyVault::new()),
         local_control_token_hash,
     });
     paths::write_stderr_line(json!({
@@ -3708,18 +3713,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 inspect_json_object(&body).ok().and_then(|idx| idx.model)
             }
         });
-    let pending_responses_turn = if parts.method == Method::POST
-        && matches!(route, "/v1/responses" | "/bridge/v1/responses")
-    {
-        if let Some(v) = &parsed_json_body {
-            sessions::capture_request_turn_from_value(v)
-        } else {
-            sessions::capture_request_turn(&body)
-        }
-    } else {
-        None
-    };
-
     let (body, redacted_count) = if privacy_on && parts.method == Method::POST {
         if let Some(val) = parsed_json_body.as_mut() {
             let count = state.privacy.redact_request_value(val);
@@ -3736,6 +3729,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
     } else {
         (body, 0)
+    };
+
+    let pending_responses_turn = if parts.method == Method::POST
+        && matches!(route, "/v1/responses" | "/bridge/v1/responses")
+    {
+        if let Some(v) = &parsed_json_body {
+            sessions::capture_request_turn_from_value(v)
+        } else {
+            sessions::capture_request_turn(&body)
+        }
+    } else {
+        None
     };
 
     let replay = matches!(parts.method, Method::GET | Method::HEAD)
@@ -6017,9 +6022,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             status,
             headers: resp_headers,
             bytes,
-            completed_response,
+            mut completed_response,
             upstream_tokens,
         } => {
+            if privacy_on && let Some(response) = &mut completed_response {
+                state.privacy.redact_request_value(response);
+            }
             let header_tokens = usage::Tokens::from_headers(&resp_headers);
             let translating = active_mode.is_some();
             let bytes = if restore_privacy {
@@ -6311,8 +6319,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 if let Some(turn) = pending_responses_turn {
                     report = report.with_session_capture(Arc::clone(&state.sessions), turn);
                 }
-                let completed_response = parsed_collected
+                let mut completed_response = parsed_collected
                     .filter(|v| v.get("object").and_then(Value::as_str) == Some("response"));
+                if privacy_on && let Some(response) = &mut completed_response {
+                    state.privacy.redact_request_value(response);
+                }
                 let chunk = usage::Chunk {
                     bytes,
                     tokens: upstream_tokens,
@@ -6453,11 +6464,25 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         sse_mode,
                         report_error.clone(),
                     );
-                    let vault = restore_privacy.then(|| Arc::clone(&state.privacy));
+                    let vault = privacy_on.then(|| Arc::clone(&state.privacy));
+                    if vault.is_some() {
+                        for name in [
+                            "etag",
+                            "digest",
+                            "content-digest",
+                            "repr-digest",
+                            "content-md5",
+                        ] {
+                            headers.remove(name);
+                        }
+                    }
                     macro_rules! finish_sse {
                         ($stream:expr) => {
                             if let Some(v) = vault {
-                                response_stream(privacy::restore_sse_stream($stream, v), report)
+                                response_stream(
+                                    privacy::protect_sse_stream(Box::pin($stream), v),
+                                    report,
+                                )
                             } else {
                                 response_stream($stream, report)
                             }

@@ -12,6 +12,8 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    io,
+    pin::Pin,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -20,12 +22,16 @@ use std::{
 };
 
 use axum::body::Bytes;
-use futures_util::{Stream, StreamExt, pin_mut};
+use futures_util::{Stream, StreamExt};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::usage::Chunk;
+
+mod window;
+
+use window::{DeltaWindow, may_rewrite, pending_start, rewrite_complete};
 
 const MAX_PLACEHOLDER_LEN: usize = 32;
 
@@ -86,16 +92,29 @@ pub struct PrivacyVault {
     restored_count: AtomicU64,
     by_kind: [AtomicU64; 6],
     inner: RwLock<VaultInner>,
+    literals: Vec<String>,
+}
+
+pub fn parse_literal(input: &str) -> Result<String, &'static str> {
+    if input.is_empty() || input.len() > window::MAX_PENDING_BYTES {
+        return Err("privacy literals must contain 1 to 16384 UTF-8 bytes");
+    }
+    Ok(input.to_owned())
 }
 
 impl Default for PrivacyVault {
     fn default() -> Self {
-        Self::new()
+        Self::with_literals(Vec::new())
     }
 }
 
 impl PrivacyVault {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_literals(Vec::new())
+    }
+
+    pub fn with_literals(literals: Vec<String>) -> Self {
         let mut hasher = Sha256::new();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -115,6 +134,7 @@ impl PrivacyVault {
             restored_count: AtomicU64::new(0),
             by_kind: std::array::from_fn(|_| AtomicU64::new(0)),
             inner: RwLock::new(VaultInner::default()),
+            literals,
         }
     }
 
@@ -216,10 +236,10 @@ impl PrivacyVault {
     }
 
     fn redact_text_if_changed(&self, input: &str) -> Option<(String, u64)> {
-        if input.len() < 6 {
+        if input.len() < 6 && self.literals.is_empty() {
             return None;
         }
-        let spans = find_sensitive_spans(input);
+        let spans = find_sensitive_spans(input, &self.literals, 0);
         if spans.is_empty() {
             return None;
         }
@@ -244,6 +264,7 @@ impl PrivacyVault {
     }
 
     /// Redacts sensitive strings inside an already-parsed JSON request `Value` in-place.
+    #[inline(never)]
     pub fn redact_request_value(&self, val: &mut Value) -> u64 {
         let mut total = 0u64;
         self.redact_value(val, None, &mut total);
@@ -269,6 +290,18 @@ impl PrivacyVault {
         match val {
             Value::String(s) => {
                 if parent_key.is_some_and(is_structural_key) {
+                    return;
+                }
+                if matches!(parent_key, Some("arguments" | "partial_json"))
+                    && let Ok(mut nested) = serde_json::from_str::<Value>(s)
+                {
+                    let before = *total;
+                    self.redact_value(&mut nested, None, total);
+                    if *total != before
+                        && let Ok(encoded) = serde_json::to_string(&nested)
+                    {
+                        *s = encoded;
+                    }
                     return;
                 }
                 if let Some((redacted, count)) = self.redact_text_if_changed(s) {
@@ -376,6 +409,7 @@ impl PrivacyVault {
     }
 
     /// Restores placeholders in a complete JSON response body.
+    #[inline(never)]
     pub fn restore_json_bytes(&self, bytes: &Bytes) -> Bytes {
         if !self.has_entries() || !bytes.windows(2).any(|w| w == b"{{") {
             return bytes.clone();
@@ -417,7 +451,9 @@ fn is_structural_key(k: &str) -> bool {
 }
 
 fn push_json_escaped(out: &mut String, text: &str) {
-    if let Ok(quoted) = serde_json::to_string(text)
+    if !text.bytes().any(|b| b < 0x20 || matches!(b, b'\\' | b'"')) {
+        out.push_str(text);
+    } else if let Ok(quoted) = serde_json::to_string(text)
         && quoted.len() >= 2
     {
         out.push_str(&quoted[1..quoted.len() - 1]);
@@ -500,7 +536,11 @@ fn could_be_placeholder_prefix(s: &str) -> bool {
 
 // ---------- Sensitive pattern scanners (zero external regex dependencies) ----------
 
-fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SecretKind)> {
+fn find_sensitive_spans(
+    text: &str,
+    literals: &[String],
+    url_suffix_end: usize,
+) -> Vec<(usize, usize, SecretKind)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let n = bytes.len();
@@ -551,6 +591,18 @@ fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SecretKind)> {
             .iter()
             .any(|&(s, e)| start < e && end > s)
     };
+
+    // Match URL userinfo before tokens and emails so the entire credential is replaced.
+    let mut urls = Vec::new();
+    for url in urls_in(text) {
+        if let Some(at) = url.userinfo_end
+            && !overlaps(&spans, url.authority.start, at)
+            && !in_placeholder(url.authority.start, at)
+        {
+            spans.push((url.authority.start, at, SecretKind::Token));
+        }
+        urls.push(url);
+    }
 
     // 3. API keys & tokens (JWT, Bearer), dispatched by first ASCII trigger byte
     // so ordinary text skips prefix checks in a single branch.
@@ -633,7 +685,11 @@ fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SecretKind)> {
     while let Some(rel) = text[at_pos..].find('@') {
         let at = at_pos + rel;
         at_pos = at + 1;
-        if let Some((start, end)) = match_email_at(bytes, at)
+        if at >= url_suffix_end
+            && !urls
+                .iter()
+                .any(|url| (url.authority.start..url.end).contains(&at))
+            && let Some((start, end)) = match_email_at(bytes, at)
             && !overlaps(&spans, start, end)
             && !in_placeholder(start, end)
         {
@@ -676,8 +732,119 @@ fn find_sensitive_spans(text: &str) -> Vec<(usize, usize, SecretKind)> {
         j += 1;
     }
 
-    spans.sort_by_key(|&(start, _, _)| start);
+    for literal in literals {
+        for (start, matched) in text.match_indices(literal) {
+            let end = start + matched.len();
+            if !in_placeholder(start, end) {
+                spans.push((start, end, SecretKind::Token));
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+    let mut write = 0;
+    for read in 0..spans.len() {
+        let span = spans[read];
+        if write > 0 && span.0 < spans[write - 1].1 {
+            spans[write - 1].1 = spans[write - 1].1.max(span.1);
+        } else {
+            spans[write] = span;
+            write += 1;
+        }
+    }
+    spans.truncate(write);
     spans
+}
+
+const URL_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mysql2",
+    "mariadb",
+    "redis",
+    "rediss",
+    "mongodb",
+    "mongodb+srv",
+    "amqp",
+    "amqps",
+    "ws",
+    "wss",
+    "ftp",
+    "ftps",
+    "sftp",
+    "ssh",
+    "ldap",
+    "ldaps",
+    "smtp",
+    "smtps",
+    "imap",
+    "imaps",
+    "nats",
+    "mqtt",
+    "mqtts",
+];
+
+struct UrlRegion {
+    start: usize,
+    authority: std::ops::Range<usize>,
+    end: usize,
+    userinfo_end: Option<usize>,
+}
+
+impl UrlRegion {
+    fn has_suffix(&self) -> bool {
+        self.authority.end < self.end
+    }
+
+    fn suffix_covers(&self, offset: usize) -> bool {
+        self.has_suffix() && (self.authority.end..=self.end).contains(&offset)
+    }
+}
+
+fn url_scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn url_delimiter(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`' | '\\')
+}
+
+fn urls_in(text: &str) -> impl Iterator<Item = UrlRegion> {
+    text.match_indices("://").filter_map(move |(separator, _)| {
+        let scheme_start = text.as_bytes()[..separator]
+            .iter()
+            .rposition(|&b| !url_scheme_byte(b))
+            .map_or(0, |i| i + 1);
+        let scheme = &text[scheme_start..separator];
+        if !URL_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
+            return None;
+        }
+        let authority_start = separator + 3;
+        let remainder = &text[authority_start..];
+        // RFC 3986 §3.2 ends authority at the first slash, question mark, or hash.
+        // In prose it can also end at a whitespace or other URL delimiter.
+        let authority_len = remainder
+            .find(|c| matches!(c, '/' | '?' | '#') || url_delimiter(c))
+            .unwrap_or(remainder.len());
+        let authority_end = authority_start + authority_len;
+        let suffix = &text[authority_end..];
+        let end = suffix
+            .find(url_delimiter)
+            .map_or(text.len(), |i| authority_end + i);
+        // Tolerate unescaped @ inside userinfo by using the last @ in the authority.
+        let userinfo_end = remainder[..authority_len]
+            .rfind('@')
+            .filter(|&at| at > 0)
+            .map(|at| authority_start + at);
+        Some(UrlRegion {
+            start: scheme_start,
+            authority: authority_start..authority_end,
+            end,
+            userinfo_end,
+        })
+    })
 }
 
 fn is_word_boundary_before(bytes: &[u8], i: usize) -> bool {
@@ -711,41 +878,42 @@ fn scan_token_chars(bytes: &[u8], start: usize, allow_extra: bool) -> usize {
     i
 }
 
+// (prefix, min_total_len, allow_dots)
+const API_KEY_PREFIXES: &[(&[u8], usize, bool)] = &[
+    (b"sk-ant-", 24, false),
+    (b"sk-proj-", 24, false),
+    (b"sk-svcacct-", 24, false),
+    (b"sk-admin-", 24, false),
+    (b"sk-or-v1-", 24, false),
+    (b"sk_live_", 20, false),
+    (b"sk_test_", 20, false),
+    (b"pk_live_", 20, false),
+    (b"pk_test_", 20, false),
+    (b"rk_live_", 20, false),
+    (b"rk_test_", 20, false),
+    (b"github_pat_", 30, false),
+    (b"ghp_", 24, false),
+    (b"gho_", 24, false),
+    (b"ghu_", 24, false),
+    (b"ghs_", 24, false),
+    (b"ghr_", 24, false),
+    (b"glpat-", 20, false),
+    (b"xoxb-", 20, false),
+    (b"xoxp-", 20, false),
+    (b"xoxa-", 20, false),
+    (b"xoxr-", 20, false),
+    (b"xoxs-", 20, false),
+    (b"hf_", 24, false),
+    (b"gsk_", 24, false),
+    (b"npm_", 24, false),
+    (b"pypi-", 24, false),
+    (b"SG.", 36, true),
+    (b"sk-", 20, false),
+];
+
 fn match_api_key(bytes: &[u8], start: usize) -> Option<usize> {
     let rest = &bytes[start..];
-    // (prefix, min_total_len, allow_dots)
-    const PREFIXES: &[(&[u8], usize, bool)] = &[
-        (b"sk-ant-", 24, false),
-        (b"sk-proj-", 24, false),
-        (b"sk-svcacct-", 24, false),
-        (b"sk-admin-", 24, false),
-        (b"sk-or-v1-", 24, false),
-        (b"sk_live_", 20, false),
-        (b"sk_test_", 20, false),
-        (b"pk_live_", 20, false),
-        (b"pk_test_", 20, false),
-        (b"rk_live_", 20, false),
-        (b"rk_test_", 20, false),
-        (b"github_pat_", 30, false),
-        (b"ghp_", 24, false),
-        (b"gho_", 24, false),
-        (b"ghu_", 24, false),
-        (b"ghs_", 24, false),
-        (b"ghr_", 24, false),
-        (b"glpat-", 20, false),
-        (b"xoxb-", 20, false),
-        (b"xoxp-", 20, false),
-        (b"xoxa-", 20, false),
-        (b"xoxr-", 20, false),
-        (b"xoxs-", 20, false),
-        (b"hf_", 24, false),
-        (b"gsk_", 24, false),
-        (b"npm_", 24, false),
-        (b"pypi-", 24, false),
-        (b"SG.", 36, true),
-        (b"sk-", 20, false),
-    ];
-    for &(prefix, min_len, allow_dots) in PREFIXES {
+    for &(prefix, min_len, allow_dots) in API_KEY_PREFIXES {
         if rest.starts_with(prefix) {
             let end = if allow_dots {
                 let mut k = start;
@@ -1052,7 +1220,7 @@ fn luhn_valid(digits: &[u8]) -> bool {
 
 // ---------- SSE streaming restoration ----------
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SlotKey {
     AnthropicText(u64),
     AnthropicThinking(u64),
@@ -1064,114 +1232,179 @@ enum SlotKey {
     GeminiText(u64, u64),
 }
 
+const MAX_PENDING_SLOTS: usize = 64;
+const INVALID_SSE_DATA: &str = "invalid_privacy_sse_data";
+
 struct PendingSlot {
-    buf: String,
-    is_json_fragment: bool,
+    window: DeltaWindow,
     template_event: Option<String>,
     template_json: Value,
 }
 
-pub struct SseRestorer {
+struct SseRestorer {
     vault: Arc<PrivacyVault>,
     slots: HashMap<SlotKey, PendingSlot>,
+    last_sequence: Option<u64>,
+    renumbering: bool,
 }
 
-/// Zero-allocation JSON scanner checking whether any unescaped string value
-/// contains `"{{"` or ends with `'{'` (the exact necessary condition for a
-/// placeholder match or a cross-chunk placeholder prefix hold).
-struct PlaceholderScan(bool);
+#[derive(Clone, Copy)]
+enum SseField {
+    Structural,
+    EventType,
+    Arguments,
+    Delta,
+    Other,
+}
 
-impl<'de> de::Deserialize<'de> for PlaceholderScan {
+impl<'de> serde::Deserialize<'de> for SseField {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = PlaceholderScan;
+        struct FieldVisitor;
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = SseField;
+
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
+                f.write_str("a JSON field name")
             }
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(PlaceholderScan(v.ends_with('{') || v.contains("{{")))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(PlaceholderScan(false))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(PlaceholderScan(false))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(PlaceholderScan(false))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(PlaceholderScan(false))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(PlaceholderScan(false))
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(PlaceholderScan(false))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut found = false;
-                while let Some(item) = seq.next_element::<PlaceholderScan>()? {
-                    found |= item.0;
-                }
-                Ok(PlaceholderScan(found))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut found = false;
-                while map.next_key::<IgnoredAny>()?.is_some() {
-                    found |= map.next_value::<PlaceholderScan>()?.0;
-                }
-                Ok(PlaceholderScan(found))
+
+            fn visit_str<E>(self, key: &str) -> Result<SseField, E> {
+                Ok(match key {
+                    "type" => SseField::EventType,
+                    "arguments" | "partial_json" => SseField::Arguments,
+                    "content" | "text" | "delta" | "thinking" => SseField::Delta,
+                    key if is_structural_key(key) => SseField::Structural,
+                    _ => SseField::Other,
+                })
             }
         }
-        deserializer.deserialize_any(V)
+        deserializer.deserialize_identifier(FieldVisitor)
     }
 }
 
-fn chunk_may_need_restore(text: &str) -> bool {
-    // Fast path: when no raw `{{`, `{` inside a string, or `\u007b`/`\u007B` can occur.
-    // Run the exact zero-alloc JSON string scanner on each SSE event's `data:` payload
-    // so even unicode-escaped `\u007b` is detected with zero false negatives.
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let scan_event = |raw_event: &str| -> bool {
-        let Some((_, data_str)) = parse_sse_event(raw_event) else {
-            return false;
-        };
-        let trimmed = data_str.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
-            return false;
-        }
-        serde_json::from_str::<PlaceholderScan>(trimmed).is_ok_and(|s| s.0)
-    };
-    while i < bytes.len() {
-        if i + 1 < bytes.len()
-            && ((bytes[i] == b'\n' && bytes[i + 1] == b'\n')
-                || (bytes[i] == b'\r' && bytes[i + 1] == b'\r'))
-        {
-            if scan_event(&text[start..i + 2]) {
-                return true;
-            }
-            start = i + 2;
-            i += 2;
-        } else if i + 3 < bytes.len()
-            && bytes[i] == b'\r'
-            && bytes[i + 1] == b'\n'
-            && bytes[i + 2] == b'\r'
-            && bytes[i + 3] == b'\n'
-        {
-            if scan_event(&text[start..i + 4]) {
-                return true;
-            }
-            start = i + 4;
-            i += 4;
-        } else {
-            i += 1;
-        }
+/// Inspects JSON fields and strings without allocating owned keys or a DOM.
+struct EventScan<'a> {
+    vault: &'a PrivacyVault,
+    field: SseField,
+}
+
+impl<'de> de::DeserializeSeed<'de> for EventScan<'_> {
+    type Value = bool;
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
     }
-    start < bytes.len() && scan_event(&text[start..])
+}
+
+impl<'de> Visitor<'de> for EventScan<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<bool, E> {
+        if text.is_empty() {
+            return Ok(false);
+        }
+        Ok(match self.field {
+            // Responses tool arguments use "delta", including the opening JSON
+            // punctuation that must reach the inner string lexer.
+            SseField::EventType => text == "response.function_call_arguments.delta",
+            SseField::Structural => false,
+            SseField::Arguments => true,
+            SseField::Delta => {
+                may_rewrite(self.vault, text) || pending_start(self.vault, text) < text.len()
+            }
+            SseField::Other => may_rewrite(self.vault, text),
+        })
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_none<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut found = false;
+        while let Some(item) = seq.next_element_seed(EventScan {
+            vault: self.vault,
+            field: SseField::Other,
+        })? {
+            found |= item;
+        }
+        Ok(found)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut found = false;
+        while let Some(field) = map.next_key::<SseField>()? {
+            if found || matches!(field, SseField::Structural) {
+                map.next_value::<IgnoredAny>()?;
+            } else {
+                found = map.next_value_seed(EventScan {
+                    vault: self.vault,
+                    field,
+                })?;
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn rewrite_sse_value(
+    vault: &PrivacyVault,
+    val: &mut Value,
+    key: Option<&str>,
+    restore: bool,
+) -> bool {
+    match val {
+        Value::String(s) if !key.is_some_and(is_structural_key) => {
+            if matches!(key, Some("arguments" | "partial_json"))
+                && let Ok(mut parsed) = serde_json::from_str::<Value>(s)
+            {
+                if rewrite_sse_value(vault, &mut parsed, None, restore)
+                    && let Ok(encoded) = serde_json::to_string(&parsed)
+                {
+                    *s = encoded;
+                    return true;
+                }
+                return false;
+            }
+            if let Some(text) = rewrite_complete(vault, s, restore) {
+                *s = text;
+                return true;
+            }
+            false
+        }
+        Value::Array(values) => {
+            let mut changed = false;
+            for item in values {
+                changed |= rewrite_sse_value(vault, item, None, restore);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for (key, value) in map {
+                changed |= rewrite_sse_value(vault, value, Some(key), restore);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 impl SseRestorer {
@@ -1179,149 +1412,166 @@ impl SseRestorer {
         Self {
             vault,
             slots: HashMap::new(),
+            last_sequence: None,
+            renumbering: false,
         }
     }
 
     /// Processes a chunk of one or more SSE events and returns restored SSE bytes.
-    pub fn process_chunk(&mut self, bytes: &Bytes) -> Bytes {
-        if !self.vault.has_entries() && self.slots.is_empty() {
-            return bytes.clone();
-        }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return bytes.clone();
-        };
-        if self.slots.is_empty() && !chunk_may_need_restore(text) {
-            return bytes.clone();
-        }
-        let mut output = String::with_capacity(text.len());
-        let raw_bytes = text.as_bytes();
-        let mut start = 0usize;
-        let mut i = 0usize;
-        while i < raw_bytes.len() {
-            if i + 1 < raw_bytes.len()
-                && ((raw_bytes[i] == b'\n' && raw_bytes[i + 1] == b'\n')
-                    || (raw_bytes[i] == b'\r' && raw_bytes[i + 1] == b'\r'))
-            {
-                self.process_event(&text[start..i + 2], &mut output);
-                start = i + 2;
-                i += 2;
-            } else if i + 3 < raw_bytes.len()
-                && raw_bytes[i] == b'\r'
-                && raw_bytes[i + 1] == b'\n'
-                && raw_bytes[i + 2] == b'\r'
-                && raw_bytes[i + 3] == b'\n'
-            {
-                self.process_event(&text[start..i + 4], &mut output);
-                start = i + 4;
-                i += 4;
-            } else {
-                i += 1;
+    pub fn process_chunk(&mut self, bytes: &Bytes) -> io::Result<Bytes> {
+        let text = std::str::from_utf8(bytes).map_err(|_| io::Error::other("invalid_sse_utf8"))?;
+        let mut output = None;
+        let mut offset = 0;
+        for raw in SseFrames::new(text) {
+            let frame_start = offset;
+            offset += raw.len();
+            let data = parse_sse_event(raw);
+            if self.slots.is_empty() && !self.renumbering {
+                let needs_edit = match &data {
+                    Some((_, data)) if !matches!(data.trim(), "" | "[DONE]") => {
+                        let mut de = serde_json::Deserializer::from_str(data.trim());
+                        de::DeserializeSeed::deserialize(
+                            EventScan {
+                                vault: &self.vault,
+                                field: SseField::Other,
+                            },
+                            &mut de,
+                        )
+                        .and_then(|found| {
+                            de.end()?;
+                            Ok(found)
+                        })
+                        .map_err(|_| io::Error::other(INVALID_SSE_DATA))?
+                    }
+                    _ => false,
+                };
+                if !needs_edit {
+                    if let Some(out) = &mut output {
+                        String::push_str(out, raw);
+                    }
+                    continue;
+                }
             }
+            let out = output.get_or_insert_with(|| {
+                let mut out = String::with_capacity(text.len());
+                out.push_str(&text[..frame_start]);
+                out
+            });
+            self.process_event(raw, data, out)?;
         }
-        if start < raw_bytes.len() {
-            self.process_event(&text[start..], &mut output);
-        }
-        Bytes::from(output)
+        Ok(output.map_or_else(|| bytes.clone(), Bytes::from))
     }
 
-    /// Flushes any buffered trailing text (e.g. an unmatched `{{...` at stream EOF).
-    pub fn flush_all(&mut self) -> Option<Bytes> {
-        if self.slots.is_empty() {
-            return None;
-        }
+    fn flush_all(&mut self) -> io::Result<Option<Bytes>> {
         let mut output = String::new();
-        let keys: Vec<SlotKey> = self.slots.keys().cloned().collect();
-        for key in keys {
-            self.flush_slot(&key, &mut output);
-        }
-        if output.is_empty() {
-            None
-        } else {
-            Some(Bytes::from(output))
-        }
+        self.flush_matching(|_| true, &mut output)?;
+        Ok((!output.is_empty()).then(|| Bytes::from(output)))
     }
 
-    fn flush_slot(&mut self, key: &SlotKey, output: &mut String) {
-        let Some(slot) = self.slots.remove(key) else {
-            return;
+    fn flush_slot(&mut self, key: SlotKey, output: &mut String) -> io::Result<()> {
+        let Some(mut slot) = self.slots.remove(&key) else {
+            return Ok(());
         };
-        if slot.buf.is_empty() {
-            return;
+        let text = slot
+            .window
+            .feed(&self.vault, "", true)
+            .map_err(window_limit)?;
+        if !text.is_empty() {
+            let mut json_val = slot.template_json;
+            set_slot_delta(&mut json_val, &key, text.into_owned());
+            if let Some(seq) = json_val["sequence_number"].as_u64() {
+                let seq = self
+                    .last_sequence
+                    .map_or(seq, |prev| prev.saturating_add(1).max(seq));
+                self.last_sequence = Some(seq);
+                json_val["sequence_number"] = json!(seq);
+            }
+            emit_sse_event(output, slot.template_event.as_deref(), &json_val);
         }
-        let (restored, _) = self.vault.restore_text(&slot.buf, slot.is_json_fragment);
-        let mut json_val = slot.template_json;
-        set_slot_delta(&mut json_val, key, &restored);
-        emit_sse_event(output, slot.template_event.as_deref(), &json_val);
+        Ok(())
     }
 
-    fn flush_matching(&mut self, predicate: impl Fn(&SlotKey) -> bool, output: &mut String) {
-        let keys: Vec<SlotKey> = self
+    fn flush_matching(
+        &mut self,
+        predicate: impl Fn(&SlotKey) -> bool,
+        output: &mut String,
+    ) -> io::Result<()> {
+        if self.slots.is_empty() {
+            return Ok(());
+        }
+        let mut keys: Vec<SlotKey> = self
             .slots
             .keys()
             .filter(|k| predicate(k))
             .cloned()
             .collect();
+        keys.sort_unstable();
         for key in keys {
-            self.flush_slot(&key, output);
+            self.flush_slot(key, output)?;
         }
+        Ok(())
     }
 
-    fn feed_slot(
+    fn feed_slot<'a>(
         &mut self,
         key: SlotKey,
-        incoming: &str,
-        is_json_fragment: bool,
+        incoming: &'a str,
+        arguments: bool,
         event_name: Option<&str>,
         make_template: impl FnOnce() -> Value,
-    ) -> String {
-        let combined = if let Some(slot) = self.slots.get_mut(&key) {
-            let mut s = std::mem::take(&mut slot.buf);
-            s.push_str(incoming);
-            s
-        } else {
-            incoming.to_owned()
-        };
-        let (restored, _) = self.vault.restore_text(&combined, is_json_fragment);
-        let hold_len = trailing_placeholder_prefix_len(&restored);
-        if hold_len > 0 {
-            let split_at = restored.len() - hold_len;
-            let emit = restored[..split_at].to_owned();
-            let hold = restored[split_at..].to_owned();
-            let template_json = make_template();
-            let entry = self.slots.entry(key).or_insert_with(|| PendingSlot {
-                buf: String::new(),
-                is_json_fragment,
-                template_event: None,
-                template_json: Value::Null,
-            });
-            entry.buf = hold;
-            entry.template_event = event_name.map(str::to_owned);
-            entry.template_json = template_json;
-            emit
-        } else {
-            self.slots.remove(&key);
-            restored
+    ) -> io::Result<Cow<'a, str>> {
+        if let Some(slot) = self.slots.get_mut(&key) {
+            let emit = slot
+                .window
+                .feed(&self.vault, incoming, false)
+                .map_err(window_limit)?;
+            if !slot.window.is_pending() {
+                self.slots.remove(&key);
+            }
+            return Ok(emit);
         }
+
+        let mut window = DeltaWindow::new(arguments);
+        let emit = window
+            .feed(&self.vault, incoming, false)
+            .map_err(window_limit)?;
+        if window.is_pending() {
+            if self.slots.len() == MAX_PENDING_SLOTS {
+                return Err(window_limit(()));
+            }
+            self.slots.insert(
+                key,
+                PendingSlot {
+                    window,
+                    template_event: event_name.map(str::to_owned),
+                    template_json: make_template(),
+                },
+            );
+        }
+        Ok(emit)
     }
 
-    fn process_event(&mut self, raw_event: &str, output: &mut String) {
-        let Some((event_name, data_str)) = parse_sse_event(raw_event) else {
+    fn process_event(
+        &mut self,
+        raw_event: &str,
+        data: Option<(Option<&str>, Cow<'_, str>)>,
+        output: &mut String,
+    ) -> io::Result<()> {
+        let Some((event_name, data_str)) = data else {
             output.push_str(raw_event);
-            return;
+            return Ok(());
         };
         let trimmed_data = data_str.trim();
         if trimmed_data.is_empty() || trimmed_data == "[DONE]" {
             // Flush all pending slots before [DONE].
             if trimmed_data == "[DONE]" {
-                self.flush_matching(|_| true, output);
+                self.flush_matching(|_| true, output)?;
             }
             output.push_str(raw_event);
-            return;
+            return Ok(());
         }
-        let Ok(mut json_val) = serde_json::from_str::<Value>(trimmed_data) else {
-            output.push_str(raw_event);
-            return;
-        };
+        let mut json_val = serde_json::from_str::<Value>(trimmed_data)
+            .map_err(|_| io::Error::other(INVALID_SSE_DATA))?;
 
         // 1. Anthropic Messages SSE
         if let Some(ev_type) = json_val
@@ -1339,26 +1589,28 @@ impl SseRestorer {
                     let slot_info = match delta_type.as_str() {
                         "text_delta" => json_val["delta"]["text"]
                             .as_str()
-                            .map(|s| (SlotKey::AnthropicText(index), s.to_owned(), false)),
+                            .map(|s| (SlotKey::AnthropicText(index), s, false)),
                         "thinking_delta" => json_val["delta"]["thinking"]
                             .as_str()
-                            .map(|s| (SlotKey::AnthropicThinking(index), s.to_owned(), false)),
+                            .map(|s| (SlotKey::AnthropicThinking(index), s, false)),
                         "input_json_delta" => json_val["delta"]["partial_json"]
                             .as_str()
-                            .map(|s| (SlotKey::AnthropicJson(index), s.to_owned(), true)),
+                            .map(|s| (SlotKey::AnthropicJson(index), s, true)),
                         _ => None,
                     };
                     if let Some((key, incoming, is_json)) = slot_info {
                         let emit =
-                            self.feed_slot(key.clone(), &incoming, is_json, event_name, || {
-                                json_val.clone()
-                            });
+                            self.feed_slot(key.clone(), incoming, is_json, event_name, || {
+                                delta_template(&json_val, &key)
+                            })?;
                         if emit.is_empty() && !incoming.is_empty() {
-                            return;
+                            return Ok(());
                         }
-                        set_slot_delta(&mut json_val, &key, &emit);
+                        let emit = emit.into_owned();
+                        set_slot_delta(&mut json_val, &key, emit);
+                        self.renumber(&mut json_val);
                         emit_sse_event(output, event_name, &json_val);
-                        return;
+                        return Ok(());
                     }
                 }
                 "content_block_stop" => {
@@ -1374,9 +1626,9 @@ impl SseRestorer {
                             )
                         },
                         output,
-                    );
+                    )?;
                 }
-                "message_stop" | "message_delta" => {
+                "message_stop" | "message_delta" | "error" => {
                     self.flush_matching(
                         |k| {
                             matches!(
@@ -1387,60 +1639,67 @@ impl SseRestorer {
                             )
                         },
                         output,
-                    );
+                    )?;
                 }
                 // 2. OpenAI Responses SSE
                 "response.output_text.delta" => {
                     let out_idx = json_val["output_index"].as_u64().unwrap_or(0);
                     let part_idx = json_val["content_index"].as_u64().unwrap_or(0);
-                    if let Some(incoming) = json_val["delta"].as_str().map(str::to_owned) {
+                    if let Some(incoming) = json_val["delta"].as_str() {
                         let key = SlotKey::ResponsesText(out_idx, part_idx);
                         let emit =
-                            self.feed_slot(key.clone(), &incoming, false, event_name, || {
-                                json_val.clone()
-                            });
+                            self.feed_slot(key.clone(), incoming, false, event_name, || {
+                                delta_template(&json_val, &key)
+                            })?;
                         if emit.is_empty() && !incoming.is_empty() {
-                            return;
+                            return Ok(());
                         }
-                        set_slot_delta(&mut json_val, &key, &emit);
+                        let emit = emit.into_owned();
+                        set_slot_delta(&mut json_val, &key, emit);
+                        self.renumber(&mut json_val);
                         emit_sse_event(output, event_name, &json_val);
-                        return;
+                        return Ok(());
                     }
                 }
                 "response.function_call_arguments.delta" => {
                     let out_idx = json_val["output_index"].as_u64().unwrap_or(0);
-                    if let Some(incoming) = json_val["delta"].as_str().map(str::to_owned) {
+                    if let Some(incoming) = json_val["delta"].as_str() {
                         let key = SlotKey::ResponsesFnArgs(out_idx);
-                        let emit = self.feed_slot(key.clone(), &incoming, true, event_name, || {
-                            json_val.clone()
-                        });
+                        let emit =
+                            self.feed_slot(key.clone(), incoming, true, event_name, || {
+                                delta_template(&json_val, &key)
+                            })?;
                         if emit.is_empty() && !incoming.is_empty() {
-                            return;
+                            return Ok(());
                         }
-                        set_slot_delta(&mut json_val, &key, &emit);
+                        let emit = emit.into_owned();
+                        set_slot_delta(&mut json_val, &key, emit);
+                        self.renumber(&mut json_val);
                         emit_sse_event(output, event_name, &json_val);
-                        return;
+                        return Ok(());
                     }
                 }
                 "response.output_text.done"
                 | "response.function_call_arguments.done"
                 | "response.output_item.done"
                 | "response.completed"
-                | "response.incomplete" => {
+                | "response.incomplete"
+                | "response.failed"
+                | "response.cancelled" => {
                     let out_idx = json_val["output_index"].as_u64();
+                    let part_idx = json_val["content_index"].as_u64();
                     self.flush_matching(
-                        |k| match (k, out_idx) {
-                            (
-                                SlotKey::ResponsesText(i, _) | SlotKey::ResponsesFnArgs(i),
-                                Some(t),
-                            ) => *i == t,
-                            (SlotKey::ResponsesText(_, _) | SlotKey::ResponsesFnArgs(_), None) => {
-                                true
+                        |k| match k {
+                            SlotKey::ResponsesText(i, p) => {
+                                out_idx.is_none_or(|t| t == *i) && part_idx.is_none_or(|t| t == *p)
+                            }
+                            SlotKey::ResponsesFnArgs(i) => {
+                                out_idx.is_none_or(|t| t == *i) && part_idx.is_none()
                             }
                             _ => false,
                         },
                         output,
-                    );
+                    )?;
                 }
                 _ => {}
             }
@@ -1457,38 +1716,29 @@ impl SseRestorer {
                     .unwrap_or(ci as u64);
                 let has_finish = !json_val["choices"][ci]["finish_reason"].is_null();
                 if has_finish {
-                    self.flush_matching(
-                        |k| {
-                            matches!(
-                                k,
-                                SlotKey::OpenAiContent(c) | SlotKey::OpenAiToolArgs(c, _)
-                                    if *c == choice_idx
-                            )
-                        },
-                        output,
-                    );
                     suppressed_all = false;
                 }
-                if let Some(incoming) = json_val["choices"][ci]["delta"]["content"]
-                    .as_str()
-                    .map(str::to_owned)
+                if !json_val["choices"][ci]["delta"]["role"].is_null() {
+                    suppressed_all = false;
+                }
+                if let Some(incoming) = json_val["choices"][ci]["delta"]["content"].as_str()
                     && !incoming.is_empty()
                 {
                     touched_delta = true;
                     let key = SlotKey::OpenAiContent(choice_idx);
-                    let emit = self.feed_slot(key, &incoming, false, event_name, || {
-                        let mut tmpl = json_val.clone();
+                    let emit = self.feed_slot(key.clone(), incoming, false, event_name, || {
+                        let mut tmpl = delta_template(&json_val, &key);
                         tmpl["choices"] = json!([{
                             "index": choice_idx,
                             "delta": { "content": "" },
                             "finish_reason": Value::Null,
                         }]);
                         tmpl
-                    });
-                    json_val["choices"][ci]["delta"]["content"] = json!(emit);
+                    })?;
                     if !emit.is_empty() {
                         suppressed_all = false;
                     }
+                    json_val["choices"][ci]["delta"]["content"] = Value::String(emit.into_owned());
                 }
                 let tc_len = json_val["choices"][ci]["delta"]["tool_calls"]
                     .as_array()
@@ -1509,31 +1759,57 @@ impl SseRestorer {
                     if let Some(incoming) =
                         json_val["choices"][ci]["delta"]["tool_calls"][ti]["function"]["arguments"]
                             .as_str()
-                            .map(str::to_owned)
                         && !incoming.is_empty()
                     {
                         touched_delta = true;
                         let key = SlotKey::OpenAiToolArgs(choice_idx, tool_idx);
-                        let emit = self.feed_slot(key, &incoming, true, event_name, || {
-                            let mut tmpl = json_val.clone();
-                            tmpl["choices"] = json!([{
-                                "index": choice_idx,
-                                "delta": {
-                                    "tool_calls": [{
-                                        "index": tool_idx,
-                                        "function": { "arguments": "" }
-                                    }]
-                                },
-                                "finish_reason": Value::Null,
-                            }]);
-                            tmpl
-                        });
-                        json_val["choices"][ci]["delta"]["tool_calls"][ti]["function"]["arguments"] =
-                            json!(emit);
+                        let emit =
+                            self.feed_slot(key.clone(), incoming, true, event_name, || {
+                                let mut tmpl = delta_template(&json_val, &key);
+                                tmpl["choices"] = json!([{
+                                    "index": choice_idx,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": tool_idx,
+                                            "function": { "arguments": "" }
+                                        }]
+                                    },
+                                    "finish_reason": Value::Null,
+                                }]);
+                                tmpl
+                            })?;
                         if !emit.is_empty() {
                             suppressed_all = false;
                         }
+                        json_val["choices"][ci]["delta"]["tool_calls"][ti]["function"]["arguments"] =
+                            Value::String(emit.into_owned());
                     }
+                }
+                if has_finish {
+                    // A final event can contain both a finish reason and a content delta.
+                    // Append any buffered tail to that delta before emitting the finish.
+                    let choice = &mut json_val["choices"][ci]["delta"];
+                    if let Some(content) = choice.get_mut("content").filter(|v| v.is_string()) {
+                        self.finish_chat_slot(SlotKey::OpenAiContent(choice_idx), content)?;
+                    }
+                    for ti in 0..tc_len {
+                        let tool = &mut choice["tool_calls"][ti];
+                        let tool_idx = tool["index"].as_u64().unwrap_or(ti as u64);
+                        if let Some(args) = tool
+                            .get_mut("function")
+                            .and_then(|fun| fun.get_mut("arguments"))
+                            .filter(|v| v.is_string())
+                        {
+                            self.finish_chat_slot(
+                                SlotKey::OpenAiToolArgs(choice_idx, tool_idx),
+                                args,
+                            )?;
+                        }
+                    }
+                    self.flush_matching(
+                        |k| matches!(k, SlotKey::OpenAiContent(c) | SlotKey::OpenAiToolArgs(c, _) if *c == choice_idx),
+                        output,
+                    )?;
                 }
             }
             if !json_val.get("usage").is_none_or(Value::is_null) {
@@ -1541,10 +1817,10 @@ impl SseRestorer {
             }
             if touched_delta {
                 if suppressed_all {
-                    return;
+                    return Ok(());
                 }
                 emit_sse_event(output, event_name, &json_val);
-                return;
+                return Ok(());
             }
         }
 
@@ -1563,7 +1839,7 @@ impl SseRestorer {
                     self.flush_matching(
                         |k| matches!(k, SlotKey::GeminiText(c, _) if *c == ci as u64),
                         output,
-                    );
+                    )?;
                     suppressed_all = false;
                 }
                 let p_len = json_val["candidates"][ci]["content"]["parts"]
@@ -1571,31 +1847,33 @@ impl SseRestorer {
                     .map_or(0, Vec::len);
                 for pi in 0..p_len {
                     if let Some(incoming) =
-                        json_val["candidates"][ci]["content"]["parts"][pi]["text"]
-                            .as_str()
-                            .map(str::to_owned)
+                        json_val["candidates"][ci]["content"]["parts"][pi]["text"].as_str()
                         && !incoming.is_empty()
                     {
                         touched_text = true;
                         let key = SlotKey::GeminiText(ci as u64, pi as u64);
-                        let emit = self.feed_slot(key, &incoming, false, event_name, || {
-                            let mut tmpl = json_val.clone();
-                            tmpl["candidates"] = json!([{
-                                "content": { "role": "model", "parts": [{ "text": "" }] }
-                            }]);
-                            tmpl
-                        });
-                        json_val["candidates"][ci]["content"]["parts"][pi]["text"] = json!(emit);
+                        let emit =
+                            self.feed_slot(key.clone(), incoming, false, event_name, || {
+                                let mut tmpl = delta_template(&json_val, &key);
+                                tmpl["candidates"] = json!([{
+                                    "content": { "role": "model", "parts": [{ "text": "" }] }
+                                }]);
+                                tmpl
+                            })?;
                         if !emit.is_empty() {
                             suppressed_all = false;
                         }
+                        json_val["candidates"][ci]["content"]["parts"][pi]["text"] =
+                            Value::String(emit.into_owned());
                     } else if json_val["candidates"][ci]["content"]["parts"][pi]
                         .get("functionCall")
                         .is_some()
                     {
-                        self.vault.restore_value(
+                        rewrite_sse_value(
+                            &self.vault,
                             &mut json_val["candidates"][ci]["content"]["parts"][pi],
                             None,
+                            true,
                         );
                         suppressed_all = false;
                     }
@@ -1606,69 +1884,149 @@ impl SseRestorer {
             }
             if touched_text {
                 if suppressed_all {
-                    return;
+                    return Ok(());
                 }
                 emit_sse_event(output, event_name, &json_val);
-                return;
+                return Ok(());
             }
         }
 
-        // Fallback: restore any complete placeholders in non-delta JSON SSE events
-        if self.vault.restore_value(&mut json_val, None) {
+        let changed = rewrite_sse_value(&self.vault, &mut json_val, None, true);
+        let renumbered = self.renumber(&mut json_val);
+        if changed || renumbered {
             emit_sse_event(output, event_name, &json_val);
         } else {
             output.push_str(raw_event);
         }
+        Ok(())
+    }
+
+    fn finish_chat_slot(&mut self, key: SlotKey, value: &mut Value) -> io::Result<()> {
+        if let Some(mut slot) = self.slots.remove(&key) {
+            let tail = slot
+                .window
+                .feed(&self.vault, "", true)
+                .map_err(window_limit)?;
+            if !tail.is_empty()
+                && let Value::String(text) = value
+            {
+                text.push_str(&tail);
+            }
+        }
+        Ok(())
+    }
+
+    fn renumber(&mut self, json: &mut Value) -> bool {
+        let Some(current) = json["sequence_number"].as_u64() else {
+            return false;
+        };
+        let sequence = self
+            .last_sequence
+            .map_or(current, |last| current.max(last.saturating_add(1)));
+        self.last_sequence = Some(sequence);
+        self.renumbering = sequence > current;
+        if sequence > current {
+            json["sequence_number"] = json!(sequence);
+        }
+        sequence > current
     }
 }
 
-fn set_slot_delta(val: &mut Value, key: &SlotKey, text: &str) {
+fn window_limit(_: ()) -> io::Error {
+    io::Error::other("privacy_sse_window_limit")
+}
+
+fn delta_template(source: &Value, key: &SlotKey) -> Value {
+    let fields: &[&str] = match key {
+        SlotKey::OpenAiContent(_) | SlotKey::OpenAiToolArgs(_, _) => {
+            &["id", "object", "created", "model"]
+        }
+        SlotKey::AnthropicText(_) | SlotKey::AnthropicThinking(_) | SlotKey::AnthropicJson(_) => {
+            &["type", "index"]
+        }
+        SlotKey::ResponsesText(..) | SlotKey::ResponsesFnArgs(_) => &[
+            "type",
+            "output_index",
+            "content_index",
+            "item_id",
+            "sequence_number",
+        ],
+        SlotKey::GeminiText(..) => &[],
+    };
+    let mut template = Value::Object(serde_json::Map::new());
+    for name in fields {
+        if let Some(value) = source.get(name) {
+            template[*name] = value.clone();
+        }
+    }
+    if matches!(
+        key,
+        SlotKey::AnthropicText(_) | SlotKey::AnthropicThinking(_) | SlotKey::AnthropicJson(_)
+    ) {
+        template["delta"] = json!({"type": source["delta"]["type"]});
+    }
+    template
+}
+
+fn set_slot_delta(val: &mut Value, key: &SlotKey, text: String) {
     match key {
-        SlotKey::AnthropicText(_) => val["delta"]["text"] = json!(text),
-        SlotKey::AnthropicThinking(_) => val["delta"]["thinking"] = json!(text),
-        SlotKey::AnthropicJson(_) => val["delta"]["partial_json"] = json!(text),
-        SlotKey::OpenAiContent(_) => val["choices"][0]["delta"]["content"] = json!(text),
+        SlotKey::AnthropicText(_) => val["delta"]["text"] = Value::String(text),
+        SlotKey::AnthropicThinking(_) => val["delta"]["thinking"] = Value::String(text),
+        SlotKey::AnthropicJson(_) => val["delta"]["partial_json"] = Value::String(text),
+        SlotKey::OpenAiContent(_) => val["choices"][0]["delta"]["content"] = Value::String(text),
         SlotKey::OpenAiToolArgs(_, _) => {
-            val["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] = json!(text);
+            val["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] =
+                Value::String(text);
         }
-        SlotKey::ResponsesText(_, _) | SlotKey::ResponsesFnArgs(_) => val["delta"] = json!(text),
+        SlotKey::ResponsesText(_, _) | SlotKey::ResponsesFnArgs(_) => {
+            val["delta"] = Value::String(text)
+        }
         SlotKey::GeminiText(_, _) => {
-            val["candidates"][0]["content"]["parts"][0]["text"] = json!(text);
+            val["candidates"][0]["content"]["parts"][0]["text"] = Value::String(text);
         }
     }
 }
 
-#[cfg(test)]
-fn split_sse_events(text: &str) -> Vec<&str> {
-    let mut events = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len()
-            && ((bytes[i] == b'\n' && bytes[i + 1] == b'\n')
-                || (bytes[i] == b'\r' && bytes[i + 1] == b'\r'))
-        {
-            events.push(&text[start..i + 2]);
-            start = i + 2;
-            i += 2;
-        } else if i + 3 < bytes.len()
-            && bytes[i] == b'\r'
-            && bytes[i + 1] == b'\n'
-            && bytes[i + 2] == b'\r'
-            && bytes[i + 3] == b'\n'
-        {
-            events.push(&text[start..i + 4]);
-            start = i + 4;
-            i += 4;
-        } else {
-            i += 1;
+struct SseFrames<'a> {
+    remaining: &'a str,
+}
+
+impl<'a> SseFrames<'a> {
+    fn new(remaining: &'a str) -> Self {
+        Self { remaining }
+    }
+}
+
+impl<'a> Iterator for SseFrames<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining.is_empty() {
+            return None;
         }
+        let bytes = self.remaining.as_bytes();
+        let mut line_empty = true;
+        let mut pos = 0;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'\r' | b'\n' => {
+                    let crlf = bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n');
+                    pos += if crlf { 2 } else { 1 };
+                    if line_empty {
+                        break;
+                    }
+                    line_empty = true;
+                }
+                _ => {
+                    line_empty = false;
+                    pos += 1;
+                }
+            }
+        }
+        let (frame, remaining) = self.remaining.split_at(pos);
+        self.remaining = remaining;
+        Some(frame)
     }
-    if start < bytes.len() {
-        events.push(&text[start..]);
-    }
-    events
 }
 
 fn parse_sse_event(raw: &str) -> Option<(Option<&str>, Cow<'_, str>)> {
@@ -1706,39 +2064,44 @@ fn emit_sse_event(out: &mut String, event_name: Option<&str>, data: &Value) {
     out.push_str("\n\n");
 }
 
-/// Wraps an SSE `Chunk` stream to restore redacted placeholders across chunk boundaries.
-pub fn restore_sse_stream<E>(
-    stream: impl Stream<Item = Result<Chunk, E>> + Send + 'static,
+/// Protects raw upstream secrets and restores placeholders originally sent by the gateway.
+pub fn protect_sse_stream(
+    mut stream: Pin<Box<dyn Stream<Item = io::Result<Chunk>> + Send>>,
     vault: Arc<PrivacyVault>,
-) -> impl Stream<Item = Result<Chunk, E>> + Send + 'static
-where
-    E: Send + 'static,
-{
-    async_stream::stream! {
+) -> impl Stream<Item = io::Result<Chunk>> + Send + 'static {
+    async_stream::try_stream! {
         let mut restorer = SseRestorer::new(Arc::clone(&vault));
-        pin_mut!(stream);
         while let Some(item) = stream.next().await {
             match item {
                 Ok(mut chunk) => {
-                    chunk.bytes = restorer.process_chunk(&chunk.bytes);
+                    chunk.bytes = match restorer.process_chunk(&chunk.bytes) {
+                        Ok(bytes) => bytes,
+                        Err(err) if err.get_ref().is_some_and(|inner| inner.to_string() == INVALID_SSE_DATA) => {
+                            if let Some(flushed) = restorer.flush_all()? {
+                                yield Chunk::from(flushed);
+                            }
+                            Err(err)?
+                        }
+                        Err(err) => Err(err)?,
+                    };
                     if let Some(resp) = &mut chunk.completed_response {
-                        vault.restore_value(resp, None);
+                        // This sidecar can be persisted for Responses session chaining.
+                        rewrite_sse_value(&vault, resp, None, false);
                     }
-                    if !chunk.bytes.is_empty() || chunk.completed_response.is_some() || chunk.tokens.input().is_some() || chunk.tokens.output().is_some() {
-                        yield Ok(chunk);
+                    if !chunk.bytes.is_empty() || chunk.completed_response.is_some() || !chunk.tokens.is_empty() {
+                        yield chunk;
                     }
                 }
                 Err(err) => {
-                    if let Some(flushed) = restorer.flush_all() {
-                        yield Ok(Chunk::from(flushed));
+                    if let Some(flushed) = restorer.flush_all()? {
+                        yield Chunk::from(flushed);
                     }
-                    yield Err(err);
-                    return;
+                    Err(err)?;
                 }
             }
         }
-        if let Some(flushed) = restorer.flush_all() {
-            yield Ok(Chunk::from(flushed));
+        if let Some(flushed) = restorer.flush_all()? {
+            yield Chunk::from(flushed);
         }
     }
 }
@@ -1746,6 +2109,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_credentials_are_confined_to_authority() {
+        let vault = PrivacyVault::new();
+        for url in [
+            "https://example.com/pkg@1.2.3/index.js",
+            "https://cdn.jsdelivr.net/npm/@scope/pkg@1.2.3/dist/index.mjs",
+            "https://example.com/path/user@domain",
+            "https://example.com/?tag=v1@beta",
+            "https://example.com/#user@section",
+            "https://example.com?tag=user@example.test",
+            "https://example.com#user@example.test",
+        ] {
+            let region = urls_in(url).next().unwrap();
+            assert!(region.userinfo_end.is_none(), "{url}");
+            assert_eq!(vault.redact_text(url), (url.to_owned(), 0));
+        }
+
+        for (scheme, authority, suffix) in [
+            ("HTTP://", "user:secret@localhost", "/a@b.test"),
+            ("HTTPS://", "Admin:P@ss@host:8443", "/pkg@1.2.3"),
+            (
+                "POSTGRES://",
+                ":secret@[::1]:5432",
+                "?tag=user@example.test",
+            ),
+            ("postgres://", ":secret@[::1]:5432", "#user@example.test"),
+            ("https://", "user:secret@host", "\u{2003} trailing"),
+        ] {
+            let url = format!("{scheme}{authority}{suffix}");
+            let region = urls_in(&url).next().unwrap();
+            assert_eq!(&url[region.authority.clone()], authority);
+            let at = region.userinfo_end.unwrap();
+            let (redacted, count) = vault.redact_text(&url);
+            assert_eq!(count, 1, "{url}");
+            assert!(
+                redacted.starts_with(&format!("{scheme}{{{{TOKEN_")),
+                "{redacted}"
+            );
+            assert!(redacted.ends_with(&url[at..]), "{redacted}");
+            assert_eq!(vault.restore_text(&redacted, false).0, url);
+        }
+    }
 
     #[test]
     fn redacts_oauth_refresh_tokens_in_text() {
@@ -1825,16 +2231,16 @@ mod tests {
                 "event: content_block_delta\ndata: {}\n\n",
                 json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":frag}})
             );
-            let out = restorer.process_chunk(&Bytes::from(ev));
+            let out = restorer.process_chunk(&Bytes::from(ev)).unwrap();
             combined.push_str(std::str::from_utf8(&out).unwrap());
         }
         let stop =
             "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
-        let out = restorer.process_chunk(&Bytes::from(stop));
+        let out = restorer.process_chunk(&Bytes::from(stop)).unwrap();
         combined.push_str(std::str::from_utf8(&out).unwrap());
 
         let mut text = String::new();
-        for ev in split_sse_events(&combined) {
+        for ev in SseFrames::new(&combined) {
             if let Some((_, data)) = parse_sse_event(ev)
                 && let Ok(v) = serde_json::from_str::<Value>(&data)
                 && let Some(t) = v["delta"]["text"].as_str()
@@ -1855,8 +2261,8 @@ mod tests {
                 "data: {}\n\n",
                 json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":frag}}]},"finish_reason":null}]})
             );
-            let out = restorer.process_chunk(&Bytes::from(ev));
-            for part in split_sse_events(std::str::from_utf8(&out).unwrap()) {
+            let out = restorer.process_chunk(&Bytes::from(ev)).unwrap();
+            for part in SseFrames::new(std::str::from_utf8(&out).unwrap()) {
                 if let Some((_, data)) = parse_sse_event(part)
                     && let Ok(v) = serde_json::from_str::<Value>(&data)
                     && let Some(a) =
