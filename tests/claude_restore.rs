@@ -1,0 +1,373 @@
+//! Disconnecting Claude Code after settings.json changed since connect.
+//! Synthetic temporary homes only; the provider key is a placeholder.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+fn run(home: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    cmd.env_clear();
+    // Windows needs these to start a process; they hold no user settings.
+    for key in ["SystemRoot", "windir", "SystemDrive"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let out = cmd
+        .env("HOME", home)
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("USERPROFILE", home)
+        .env("TMPDIR", home)
+        .env("PATH", home)
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .output()
+        .unwrap();
+    for bytes in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("TEST_PRIVATE"), "{args:?} leaked: {text}");
+        assert!(
+            !text.contains("relay.example.invalid"),
+            "{args:?} leaked: {text}"
+        );
+        assert!(!text.contains("/opt/helper"), "{args:?} leaked: {text}");
+    }
+    out
+}
+fn ok(home: &Path, args: &[&str]) -> String {
+    let out = run(home, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn fails(home: &Path, args: &[&str]) -> String {
+    let out = run(home, args);
+    assert!(!out.status.success(), "{args:?} succeeded");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// A Claude settings.json with a custom relay, model defaults, compaction,
+/// permissions, a key helper and a number serde_json cannot keep.
+const ORIGINAL: &str = r#"{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://relay.example.invalid",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80",
+    "NO_PROXY": "corp.internal"
+  },
+  "apiKeyHelper": "/opt/helper --profile work",
+  "permissions": {"allow": ["Bash(git status)"], "deny": ["Read(./.env)"]},
+  "autoCompactEnabled": true,
+  "cleanupPeriodDays": 123456789012345678901234567890
+}
+"#;
+
+struct Home {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+impl Home {
+    fn settings(&self) -> PathBuf {
+        self.path.join(".claude/settings.json")
+    }
+    fn read(&self) -> String {
+        fs::read_to_string(self.settings()).unwrap()
+    }
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.read()).unwrap()
+    }
+    fn edit(&self, f: impl FnOnce(&mut Value)) {
+        let mut v = self.json();
+        f(&mut v);
+        fs::write(self.settings(), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+    fn sidecars(&self) -> usize {
+        fs::read_dir(self.path.join(".claude"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("magpie-rust")
+            })
+            .count()
+    }
+}
+
+fn connected(original: Option<&str>) -> Home {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    fs::create_dir_all(path.join(".claude")).unwrap();
+    if let Some(text) = original {
+        fs::write(path.join(".claude/settings.json"), text).unwrap();
+    }
+    let args = [
+        "provider",
+        "add",
+        "demo",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "TEST_PRIVATE",
+        "--models",
+        "claude-opus-5-5,claude-haiku-4-5",
+    ];
+    ok(&path, &args);
+    ok(&path, &["claude", "demo/claude-opus-5-5"]);
+    let home = Home { _dir: dir, path };
+    let wired = home.json();
+    assert_eq!(wired["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787");
+    assert!(wired.get("apiKeyHelper").is_none());
+    home
+}
+
+/// The original document with the user's later changes applied.
+fn original_with(f: impl FnOnce(&mut Value)) -> Value {
+    let mut v: Value = serde_json::from_str(ORIGINAL).unwrap();
+    f(&mut v);
+    v
+}
+
+#[test]
+fn an_untouched_file_comes_back_byte_for_byte() {
+    let h = connected(Some(ORIGINAL));
+    ok(&h.path, &["disconnect", "claude"]);
+    assert_eq!(h.read(), ORIGINAL);
+    assert_eq!(h.sidecars(), 0);
+}
+
+#[test]
+fn later_unmanaged_changes_are_kept_and_managed_settings_come_back() {
+    let h = connected(Some(ORIGINAL));
+    h.edit(|v| {
+        v["theme"] = json!("dark");
+        v["permissions"]["allow"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("Bash(ls)"));
+        v["env"]["MY_TOOL_HOME"] = json!("/tmp/x");
+    });
+    ok(&h.path, &["disconnect", "claude"]);
+    assert_eq!(
+        h.json(),
+        original_with(|v| {
+            v["theme"] = json!("dark");
+            v["permissions"]["allow"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("Bash(ls)"));
+            v["env"]["MY_TOOL_HOME"] = json!("/tmp/x");
+        })
+    );
+    let text = h.read();
+    // The key helper is back with its exact text; the large number survived.
+    assert!(
+        text.contains("\"apiKeyHelper\": \"/opt/helper --profile work\""),
+        "{text}"
+    );
+    assert!(text.contains("123456789012345678901234567890"), "{text}");
+    assert!(!text.contains("ANTHROPIC_AUTH_TOKEN") && !text.contains("127.0.0.1"));
+    assert_eq!(h.sidecars(), 0);
+}
+
+#[test]
+fn a_reformat_by_claude_restores_the_original_values() {
+    let h = connected(Some(ORIGINAL));
+    let compact: Value = h.json();
+    fs::write(h.settings(), serde_json::to_string(&compact).unwrap()).unwrap();
+    ok(&h.path, &["disconnect", "claude"]);
+    let text = h.read();
+    assert_eq!(h.json(), serde_json::from_str::<Value>(ORIGINAL).unwrap());
+    assert!(text.contains("123456789012345678901234567890"), "{text}");
+}
+
+/// One way the file or its backup changed after connect.
+type Change = Box<dyn Fn(&Home)>;
+
+#[test]
+fn managed_changes_bad_files_and_backup_drift_are_refused_without_writing() {
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "env.ANTHROPIC_MODEL",
+            Box::new(|h| h.edit(|v| v["env"]["ANTHROPIC_MODEL"] = json!("demo/other"))),
+        ),
+        (
+            "env.ANTHROPIC_BASE_URL",
+            Box::new(|h| {
+                h.edit(|v| v["env"]["ANTHROPIC_BASE_URL"] = json!("http://127.0.0.1:9999"))
+            }),
+        ),
+        (
+            "env.NO_PROXY",
+            Box::new(|h| {
+                h.edit(|v| {
+                    v["env"]["NO_PROXY"] =
+                        json!("corp.internal,127.0.0.1,localhost,::1,more.internal")
+                })
+            }),
+        ),
+        (
+            "env.ANTHROPIC_AUTH_TOKEN",
+            Box::new(|h| {
+                h.edit(|v| {
+                    v["env"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("ANTHROPIC_AUTH_TOKEN");
+                })
+            }),
+        ),
+        (
+            "apiKeyHelper",
+            Box::new(|h| h.edit(|v| v["apiKeyHelper"] = json!("/usr/local/bin/other"))),
+        ),
+        (
+            "structure",
+            Box::new(|h| h.edit(|v| v["env"] = json!("flattened"))),
+        ),
+        (
+            "repeated keys",
+            Box::new(|h| {
+                let t = h.read().replacen('{', "{\"theme\": 1, \"theme\": 2,", 1);
+                fs::write(h.settings(), t).unwrap();
+            }),
+        ),
+        (
+            "plain JSON",
+            Box::new(|h| {
+                let t = h.read().replacen('{', "{ // note\n", 1);
+                fs::write(h.settings(), t).unwrap();
+            }),
+        ),
+        (
+            "backup changed",
+            Box::new(|h| {
+                fs::write(h.path.join(".claude/settings.json.magpie-rust.bak"), "{}").unwrap();
+                h.edit(|v| v["theme"] = json!("dark"));
+            }),
+        ),
+        (
+            "removed after connect",
+            Box::new(|h| fs::remove_file(h.settings()).unwrap()),
+        ),
+    ];
+    for (why, change) in cases {
+        let h = connected(Some(ORIGINAL));
+        change(&h);
+        let before = fs::read(h.settings()).ok();
+        let err = fails(&h.path, &["disconnect", "claude"]);
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!(fs::read(h.settings()).ok(), before, "{why}");
+        assert_eq!(h.sidecars(), 2, "{why}");
+        // status names the conflict instead of "not connected"
+        let status: Value = serde_json::from_str(&ok(&h.path, &["status", "--json"])).unwrap();
+        assert_eq!(
+            status["client_conflicts"]["claude"]["state"], "conflict",
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_marker_that_cannot_be_rebuilt_is_refused() {
+    // An older or altered marker whose installed digest no longer matches.
+    let h = connected(Some(ORIGINAL));
+    let marker = h.path.join(".claude/settings.json.magpie-rust.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    meta["target"] = json!("demo/claude-haiku-4-5");
+    meta["installed"] = json!("0".repeat(64));
+    fs::write(&marker, serde_json::to_vec(&meta).unwrap()).unwrap();
+    h.edit(|v| v["theme"] = json!("dark"));
+    let before = h.read();
+    let err = fails(&h.path, &["disconnect", "claude"]);
+    assert!(
+        err.contains("cannot be verified") || err.contains("backup changed"),
+        "{err}"
+    );
+    assert_eq!(h.read(), before);
+    // a marker without a target from an older version
+    meta.as_object_mut().unwrap().remove("target");
+    fs::write(&marker, serde_json::to_vec(&meta).unwrap()).unwrap();
+    assert!(!fails(&h.path, &["disconnect", "claude"]).is_empty());
+    assert_eq!(h.read(), before);
+}
+
+#[test]
+fn a_file_connect_created_keeps_only_later_user_members() {
+    let h = connected(None);
+    h.edit(|v| v["theme"] = json!("dark"));
+    ok(&h.path, &["disconnect", "claude"]);
+    assert_eq!(h.json(), json!({"theme": "dark"}));
+    let h = connected(None);
+    let compact = h.json();
+    fs::write(h.settings(), serde_json::to_string(&compact).unwrap()).unwrap();
+    ok(&h.path, &["disconnect", "claude"]);
+    assert!(!h.settings().exists());
+    assert_eq!(h.sidecars(), 0);
+}
+
+#[test]
+fn status_and_doctor_show_the_change_and_rebinding_still_refuses() {
+    let h = connected(Some(ORIGINAL));
+    h.edit(|v| v["theme"] = json!("dark"));
+    let status: Value = serde_json::from_str(&ok(&h.path, &["status", "--json"])).unwrap();
+    assert_eq!(status["clients"]["claude"], false);
+    assert_eq!(status["client_conflicts"]["claude"]["state"], "modified");
+    let doctor = String::from_utf8(run(&h.path, &["doctor"]).stdout).unwrap();
+    assert!(
+        doctor.contains("claude    modified since connect"),
+        "{doctor}"
+    );
+    assert!(!doctor.contains("claude    not connected"), "{doctor}");
+    let before = h.read();
+    let err = fails(&h.path, &["claude", "demo/claude-haiku-4-5"]);
+    assert!(err.contains("disconnect claude"), "{err}");
+    assert_eq!(h.read(), before);
+    let h = connected(Some(ORIGINAL));
+    h.edit(|v| v["env"]["ANTHROPIC_MODEL"] = json!("demo/other"));
+    let doctor = String::from_utf8(run(&h.path, &["doctor"]).stdout).unwrap();
+    assert!(
+        doctor.contains("claude    conflict since connect: env.ANTHROPIC_MODEL"),
+        "{doctor}"
+    );
+}
+
+#[test]
+fn disconnect_all_is_all_or_nothing() {
+    let wire_codex = |h: &Home| {
+        fs::create_dir_all(h.path.join(".codex")).unwrap();
+        fs::write(h.path.join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
+        ok(&h.path, &["connect", "codex"]);
+        fs::read(h.path.join(".codex/config.toml")).unwrap()
+    };
+    // A claude conflict stops every client, codex stays wired.
+    let h = connected(Some(ORIGINAL));
+    let codex = wire_codex(&h);
+    h.edit(|v| v["env"]["ANTHROPIC_MODEL"] = json!("demo/other"));
+    let claude = h.read();
+    fails(&h.path, &["disconnect", "all"]);
+    assert_eq!(fs::read(h.path.join(".codex/config.toml")).unwrap(), codex);
+    assert_eq!(h.read(), claude);
+    // A restorable change goes with the others.
+    let h = connected(Some(ORIGINAL));
+    wire_codex(&h);
+    h.edit(|v| v["theme"] = json!("dark"));
+    let out: Value = serde_json::from_str(&ok(&h.path, &["disconnect", "all", "--json"])).unwrap();
+    assert_eq!(out["restored"]["claude"], true);
+    assert_eq!(out["restored"]["codex"], true);
+    assert_eq!(
+        fs::read_to_string(h.path.join(".codex/config.toml")).unwrap(),
+        "model = \"o3\"\n"
+    );
+    assert_eq!(h.json(), original_with(|v| v["theme"] = json!("dark")));
+}

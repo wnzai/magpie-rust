@@ -46,6 +46,8 @@ pub struct Client {
     #[arg(long)]
     pub listen: Option<SocketAddr>,
 }
+mod claude_restore;
+
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
@@ -601,6 +603,53 @@ impl File {
                 && m["existed"].is_boolean()
         })
     }
+    /// Claude's settings changed since connect, but the backup and marker are
+    /// as written. Rebuilds what connect wrote from the backup and the
+    /// marker's listen and target, checks it against the recorded digest, and
+    /// returns the file with managed settings put back and other changes kept.
+    /// Any check that fails refuses; older markers that cannot be verified too.
+    fn drift_restore(&self) -> Result<claude_restore::Restored, String> {
+        const BACKUP: &str = "configuration or backup changed; review .magpie-rust.bak and run `magpie-rust doctor` before restoring";
+        let meta = self.meta.as_ref().ok_or(BACKUP)?;
+        let saved = self.saved.as_deref().ok_or(BACKUP)?;
+        let existed = meta["existed"].as_bool().ok_or(BACKUP)?;
+        if self.name != "claude"
+            || meta["managed"] != "magpie-rust"
+            || digest(saved) != meta["original"]
+        {
+            return Err(BACKUP.into());
+        }
+        let Some(current) = self.before.as_deref() else {
+            return Err("settings.json was removed after connect; nothing was restored. Review .magpie-rust.bak, then remove the .magpie-rust.* files beside it".into());
+        };
+        let listen: SocketAddr = meta["listen"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or(BACKUP)?;
+        let target = match meta.get("target").map(Value::as_str) {
+            None | Some(Some("passthrough")) => None,
+            Some(Some(t)) => Some(t),
+            Some(None) => return Err(BACKUP.into()),
+        };
+        let original = existed.then_some(saved);
+        let installed = patch(self.name, original, listen, target).map_err(|_| BACKUP)?;
+        if digest(&installed) != meta["installed"] {
+            return Err("settings.json changed since connect and this connection cannot be verified; review .magpie-rust.bak and restore it by hand".into());
+        }
+        claude_restore::restore(original, &installed, current)
+    }
+    /// Why a managed file is not intact, for status and doctor.
+    fn drift(&self) -> Option<Value> {
+        if (self.meta.is_none() && self.saved.is_none()) || self.intact() {
+            return None;
+        }
+        Some(match self.drift_restore() {
+            Ok(_) => {
+                json!({"state":"modified","message":"disconnect restores Magpie-Rust's settings and keeps your other changes"})
+            }
+            Err(e) => json!({"state":"conflict","message":e}),
+        })
+    }
     fn ensure_writable(&self) -> io::Result<()> {
         if self.name == "codex-profile" && self.before.is_some() && self.meta.is_none() {
             return Err(io::Error::other(
@@ -617,6 +666,11 @@ impl File {
         self.verify_unchanged()?;
         self.ensure_writable()?;
         if (self.meta.is_some() || self.saved.is_some()) && !self.intact() {
+            if self.name == "claude" && self.drift_restore().is_ok() {
+                return Err(io::Error::other(
+                    "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then bind again",
+                ));
+            }
             return Err(io::Error::other(
                 "configuration or backup changed; review .magpie-rust.bak before restoring",
             ));
@@ -686,7 +740,28 @@ impl File {
             self.check_codex_profile()?;
         }
         if self.meta.is_some() || self.saved.is_some() {
+            if !self.intact() && !connect && self.name == "claude" {
+                let restored = self.drift_restore().map_err(io::Error::other)?;
+                self.preflight_disconnect()?;
+                return Ok(Some(match restored {
+                    claude_restore::Restored::Write(bytes) => {
+                        self.ensure_writable()?;
+                        crate::paths::preflight_dir_writable(
+                            self.write_path.parent().unwrap_or(Path::new(".")),
+                        )?;
+                        bytes
+                    }
+                    // An empty plan writes the backup back, or removes a file
+                    // connect created.
+                    claude_restore::Restored::Remove => Vec::new(),
+                }));
+            }
             if !self.intact() {
+                if self.name == "claude" && self.drift_restore().is_ok() {
+                    return Err(io::Error::other(
+                        "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then connect again",
+                    ));
+                }
                 return Err(io::Error::other(
                     "configuration or backup changed; review .magpie-rust.bak and run `magpie-rust doctor` before restoring",
                 ));
@@ -714,6 +789,11 @@ impl File {
         self.ensure_writable()?;
         if self.meta.is_some() || self.saved.is_some() {
             if !self.intact() {
+                if self.name == "claude" && self.drift_restore().is_ok() {
+                    return Err(io::Error::other(
+                        "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then bind again",
+                    ));
+                }
                 return Err(io::Error::other(
                     "configuration or backup changed; review .magpie-rust.bak before restoring",
                 ));
@@ -774,7 +854,7 @@ impl File {
     }
     fn apply(&self, connect: bool, data: &[u8], addr: SocketAddr) -> io::Result<()> {
         self.verify_unchanged()?;
-        if connect || self.meta.as_ref().is_some_and(|m| m["existed"] == true) {
+        if connect || !data.is_empty() || self.meta.as_ref().is_some_and(|m| m["existed"] == true) {
             self.ensure_writable()?;
         }
         if connect {
@@ -800,7 +880,10 @@ impl File {
                 return Err(err);
             }
         } else {
-            if self.meta.as_ref().unwrap()["existed"] == true {
+            if !data.is_empty() {
+                // Drift-aware restore: managed settings back, other changes kept.
+                write_with_mode(&self.write_path, data, false, self.target_mode())?;
+            } else if self.meta.as_ref().unwrap()["existed"] == true {
                 write_with_mode(
                     &self.write_path,
                     self.saved.as_ref().unwrap(),
@@ -1089,6 +1172,17 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                                     "  ! {name:<9} points to http://{wired} (gateway is on http://{listen}){path_suffix}\n"
                                 ));
                             }
+                        } else if let Some(c) = data["client_conflicts"].get(name) {
+                            let mark = if c["state"] == "conflict" { "✗" } else { "!" };
+                            out.push_str(&format!(
+                                "  {mark} {name:<9} {} since connect: {}{path_suffix}\n",
+                                if c["state"] == "conflict" {
+                                    "conflict"
+                                } else {
+                                    "modified"
+                                },
+                                c["message"].as_str().unwrap_or_default()
+                            ));
                         } else {
                             out.push_str(&format!("  ✗ {name:<9} not connected\n"));
                         }
@@ -1670,6 +1764,9 @@ pub fn report(
                 })
                 .flatten();
             let active = bound_listen.as_deref() == Some(&addr.to_string());
+            if let Some(drift) = file.drift() {
+                report["client_conflicts"][name] = drift;
+            }
             if active {
                 any_client_connected = true;
             } else if let Some(wired_addr) = bound_listen {
