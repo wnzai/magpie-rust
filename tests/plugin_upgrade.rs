@@ -158,3 +158,70 @@ fn competing_reviewed_versions_have_one_winner() {
     assert_eq!(row(home)["previous"]["version"], "1");
     assert_eq!(row(home)["status"], "disabled");
 }
+
+#[test]
+fn tool_settings_are_private_version_scoped_and_revoke_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (_, second) = fixture(home);
+    let state = home.join(".config/magpie-rust/plugin-host.json");
+    let file = home.join("options.json");
+    let configure = [
+        "configure",
+        "--name",
+        "calc",
+        "--file",
+        file.to_str().unwrap(),
+    ];
+    let preview = ["update", "--name", "calc", &second];
+    let initial = fs::read(&state).unwrap();
+    for bad in [
+        b"[]".to_vec(),
+        b"null".to_vec(),
+        b"not-json".to_vec(),
+        vec![b' '; 65537],
+    ] {
+        fs::write(&file, bad).unwrap();
+        run(home, &configure, false);
+        assert_eq!(fs::read(&state).unwrap(), initial);
+    }
+    let old = run(home, &preview, true);
+    fs::write(&file, r#"{"status_file":"private-fixture"}"#).unwrap();
+    let out = run(home, &configure, true);
+    assert_eq!(out["restart_required"], true);
+    let saved = fs::read(&state).unwrap();
+    assert_ne!(
+        serde_json::from_slice::<Value>(&saved).unwrap()["calc"]["generation"],
+        serde_json::from_slice::<Value>(&initial).unwrap()["calc"]["generation"]
+    );
+    assert_eq!(run(home, &configure, true)["restart_required"], false);
+    assert_eq!(fs::read(&state).unwrap(), saved);
+    let plan = run(home, &preview, true);
+    for result in [out, plan.clone(), row(home)] {
+        assert!(!result.to_string().contains("private-fixture"));
+    }
+    let accept = |plan: &Value, ok| {
+        run(
+            home,
+            &[
+                "update",
+                "--name",
+                "calc",
+                &second,
+                "--accept",
+                plan["review"].as_str().unwrap(),
+            ],
+            ok,
+        )
+    };
+    accept(&old, false);
+    accept(&plan, true);
+    assert!(
+        !fs::read_to_string(&state)
+            .unwrap()
+            .contains("private-fixture")
+    );
+    run(home, &configure, true);
+    run(home, &["configure", "--name", "calc", "--clear"], true);
+    assert!(!fs::read_to_string(&state).unwrap().contains("tool_options"));
+}
