@@ -6,6 +6,7 @@ mod dashboard_html;
 mod decompress;
 mod gate;
 mod gemini;
+mod http_server;
 mod import;
 mod ledger;
 mod legacy;
@@ -46,15 +47,15 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes},
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use bytes::BytesMut;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::{Stream, StreamExt, pin_mut};
-use http_body_util::LengthLimitError;
 use reqwest::Url;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json, value::RawValue};
@@ -1150,12 +1151,7 @@ async fn serve(
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .fallback(logged_proxy)
         .with_state(state);
-    let result = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(background::shutdown())
-    .await;
+    let result = http_server::serve(listener, app, background::shutdown()).await;
     if let Some((stop, task)) = renewal {
         let _ = stop.send(());
         // Do not drop a token rotation between exchange and persistence.
@@ -1273,6 +1269,9 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "all_accounts_in_cooldown" => "all accounts in the routing group are cooling down after HTTP 429; retry after Retry-After.".to_owned(),
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
         "request_body_error" => "the request body could not be read. Retry the request or check `magpie-rust status`.".to_owned(),
+        "request_body_timeout" => format!(
+            "the client stopped sending the request body for {limit}s (408 Request Timeout). Nothing was forwarded upstream; retry the request."
+        ),
         "invalid_request_json" => "request body must be a valid non-empty JSON object.".to_owned(),
         "invalid_task_id" => "X-Magpie-Task-Id must be sent once, as 1-64 characters of A-Z, a-z, 0-9, '.', '_' or '-'.".to_owned(),
         "unsupported_sse_encoding" => "the upstream compressed an SSE stream with an unsupported Content-Encoding that Magpie-Rust cannot decode (502 Bad Gateway).".to_owned(),
@@ -1385,6 +1384,7 @@ fn static_reason(reason: &str) -> &'static str {
         "all_accounts_in_cooldown",
         "upstream_request_failed",
         "request_body_error",
+        "request_body_timeout",
         "invalid_request_json",
         "middleware_rejected",
         "middleware_failed",
@@ -1528,6 +1528,35 @@ fn digest(fields: &[&[u8]]) -> [u8; 32] {
 }
 
 const GATEWAY_UA: &str = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
+
+enum RequestBodyError {
+    Limit,
+    Read,
+    Timeout,
+}
+
+/// Reads the request body within `limit`. `http_server` wraps every body in a
+/// per-frame idle timer, so a client that advertises a larger body and then
+/// stalls gets a 408 and is disconnected, while a slow upload that keeps
+/// making progress still finishes.
+async fn read_request_body(body: Body, limit: usize) -> Result<Bytes, RequestBodyError> {
+    let mut stream = body.into_data_stream();
+    let mut out = BytesMut::new();
+    while let Some(frame) = stream.next().await {
+        let chunk = frame.map_err(|err| {
+            if http_server::is_client_read_timeout(&err) {
+                RequestBodyError::Timeout
+            } else {
+                RequestBodyError::Read
+            }
+        })?;
+        if chunk.len() > limit.saturating_sub(out.len()) {
+            return Err(RequestBodyError::Limit);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out.freeze())
+}
 
 fn caller_user_agent(headers: &HeaderMap) -> Option<HeaderValue> {
     let value = headers.get(header::USER_AGENT)?;
@@ -3512,16 +3541,21 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     if let Some(size) = declared.filter(|size| *size > limit) {
         return body_failure(route, REJECTED, "request_bytes_exceeded", size, limit);
     }
-    let body = match to_bytes(body, limit as usize).await {
+    let body = match read_request_body(body, limit as usize).await {
         Ok(body) => body,
-        Err(err)
-            if err
-                .source()
-                .is_some_and(|source| source.is::<LengthLimitError>()) =>
-        {
+        Err(RequestBodyError::Limit) => {
             return body_failure(route, REJECTED, "request_bytes_exceeded", limit + 1, limit);
         }
-        Err(_) => {
+        Err(RequestBodyError::Timeout) => {
+            return body_failure(
+                route,
+                StatusCode::REQUEST_TIMEOUT,
+                "request_body_timeout",
+                0,
+                http_server::client_read_timeout().as_secs(),
+            );
+        }
+        Err(RequestBodyError::Read) => {
             return body_failure(
                 route,
                 StatusCode::BAD_REQUEST,

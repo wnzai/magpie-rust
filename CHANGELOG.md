@@ -11,6 +11,7 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ### Fixed
 
+- **Client read timeout on every listener** — The gateway, `mcp hub` and plugin provider host now close a connection whose request head is not complete within 30 seconds, and answer `408 request_body_timeout` (or close) when a request body stops arriving for 30 seconds. A stalled body is never forwarded or counted as a success. The timer restarts on every body chunk, so slow uploads that keep sending still finish, and response streams such as SSE are never cut off by it. Override with `MAGPIE_RUST_CLIENT_READ_TIMEOUT_SECS` (1-3600).
 - **`doctor` exit status on `✗`-level errors** — `magpie-rust doctor` now exits non-zero (after printing the full checklist or JSON report) whenever it detects `✗`-level failures such as corrupt `magpie.json`, unwritable config directories, port conflicts, missing upstream configuration, or unreachable upstreams.
 - **Multi-gateway `connect --listen` and `disconnect` feedback** — When multiple foreground `serve` instances are running, `connect <client> --listen <addr>` now recognizes that `<addr>` is already running instead of suggesting `magpie-rust up --listen <addr>`, and `disconnect <client>` reports the client's actual wired address in its header instead of falling back to `127.0.0.1:8787`.
 
