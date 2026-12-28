@@ -310,6 +310,11 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
             "Integrity checks bytes only. HTML and linked assets may contain active content."
         );
     }
+    if result["source"]["review_only"] == true {
+        result["next"] = json!(source::REVIEW_NEXT);
+        result["risk"] =
+            json!("Integrity verifies bytes only. Review files as text without executing them.");
+    }
     publish(stage.path(), &dest)?;
     stage.disable_cleanup(true);
     Ok(result)

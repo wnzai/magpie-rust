@@ -269,7 +269,7 @@ fn middleware_only_unpack_and_non_executable_manifest_rejection() {
     );
     assert!(!unpacked.to_string().contains("SYNTH_MW_OPT_SECRET"));
 
-    // 2. Static pages are reviewable. Agents, hooks and page services still require another host.
+    // 2. Static pages and declared files can be reviewed. Page services remain unsupported.
     for (name, magpie_obj, extra_file) in [
         (
             "agent-only",
@@ -285,6 +285,11 @@ fn middleware_only_unpack_and_non_executable_manifest_rejection() {
             "page-service",
             json!({"page":{"file":"page/index.html","service":{"port":3000}}}),
             ("package/page/index.html", "<h1>service</h1>"),
+        ),
+        (
+            "mail-watch",
+            json!({ "hooks": "./mail-watch.hooks.js" }),
+            ("package/mail-watch.hooks.js", "throw Error('never run')"),
         ),
         (
             "hooks-only",
@@ -308,23 +313,31 @@ fn middleware_only_unpack_and_non_executable_manifest_rejection() {
         let inspected = cli(
             home,
             &["inspect", dir.to_str().unwrap()],
-            name == "page-only",
+            name != "page-service",
         );
+        if name == "page-service" {
+            assert!(inspected["error"].is_string());
+            continue;
+        }
         if name == "page-only" {
             assert_eq!(inspected["page_only"], true);
             assert_eq!(inspected["page_file"], "page/index.html");
-            cli(
-                home,
-                &[
-                    "trust",
-                    "--name",
-                    "page",
-                    dir.to_str().unwrap(),
-                    "--sha256",
-                    inspected["sha256"].as_str().unwrap(),
-                ],
-                false,
-            );
+        } else {
+            assert_eq!(inspected["review_only"], true);
+            assert_eq!(inspected["manifest"]["executable"]["hosts"], json!([]));
+            assert_eq!(inspected["manifest"]["executable_declared"], json!([]));
         }
+        cli(
+            home,
+            &[
+                "trust",
+                "--name",
+                "sample",
+                dir.to_str().unwrap(),
+                "--sha256",
+                inspected["sha256"].as_str().unwrap(),
+            ],
+            false,
+        );
     }
 }

@@ -162,6 +162,8 @@ pub(in crate::plugin) async fn run(input: &str, pin: Option<&str>, dry: bool) ->
         let report = source::inspect_report(path, false)?;
         let next = if report["page_only"] == true {
             source::PAGE_NEXT
+        } else if report["review_only"] == true {
+            source::REVIEW_NEXT
         } else {
             "Review this path, then use plugin host trust and enable."
         };
@@ -259,6 +261,8 @@ fn install_bytes(
         "Preview only. Run without --dry-run to install."
     } else if result["source"]["page_only"] == true {
         source::PAGE_NEXT
+    } else if result["source"]["review_only"] == true {
+        source::REVIEW_NEXT
     } else {
         "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed."
     });
