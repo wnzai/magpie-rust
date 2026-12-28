@@ -272,6 +272,9 @@ fn changing_tool_options_invalidates_live_mcp_sessions() {
             run(home, &configure, true);
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
             cmd.env_clear()
+                .envs(std::env::vars_os().filter(|(k, _)| {
+                    cfg!(windows) && k.eq_ignore_ascii_case(std::ffi::OsStr::new("SystemRoot"))
+                }))
                 .env("HOME", home)
                 .env("TMPDIR", home)
                 .env("PATH", Path::new(&bun).parent().unwrap())

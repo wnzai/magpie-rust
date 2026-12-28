@@ -85,6 +85,15 @@ impl<'a> Session<'a> {
         {
             return Err("plugin approval changed, restart the host");
         }
+        // Decide whether to restart before preparing the new worker's grant.
+        if self.socket.is_some() {
+            self.approval.check(None)?;
+            if Instant::now() >= self.idle_until
+                || !skills::snapshot_intact(&state_path()?, self.skills.as_ref())
+            {
+                self.stop().await;
+            }
+        }
         let mut deadline = Instant::now() + self.timeout;
         let mut request = json!({"name":self.name,"timeout":self.timeout.as_secs(),"call":call});
         if let Some(options) = current.tool_options {
@@ -103,15 +112,6 @@ impl<'a> Session<'a> {
         if self.idle.is_none() {
             let worker = self.start(request, deadline).await?;
             return worker::finish(worker, deadline).await;
-        }
-        if self.socket.is_some() {
-            self.approval.check(None)?;
-            if !skills::snapshot_intact(&state_path()?, self.skills.as_ref()) {
-                self.stop().await;
-            }
-            if Instant::now() >= self.idle_until {
-                self.stop().await;
-            }
         }
         self.requests += 1;
         if self.socket.is_none() {

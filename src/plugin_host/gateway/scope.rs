@@ -204,8 +204,18 @@ fn validate_tools_output(
 ) -> std::result::Result<(), &'static str> {
     let Some(orig_tools) = &projected.original_tools else {
         // Cannot invent `tools` or `tool_choice` when the request declared no tools.
-        if out_obj.contains_key("tools") || out_obj.contains_key("tool_choice") {
+        if out_obj.contains_key("tools") {
             return Err(INVALID_OUTPUT);
+        }
+        match (
+            projected.original_tool_choice.as_ref(),
+            out_obj.get("tool_choice"),
+        ) {
+            (Some(_), None) => {
+                patch.insert("tool_choice".into(), None);
+            }
+            (before, after) if before == after => {}
+            _ => return Err(INVALID_OUTPUT),
         }
         return Ok(());
     };

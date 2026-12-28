@@ -187,3 +187,19 @@ fn apply_patch_preserves_untouched_raw_bytes_and_large_integers() {
     assert_eq!(parsed["max_tokens"], 4096);
     assert_eq!(parsed["messages"][0]["content"], "hi");
 }
+
+#[test]
+fn tool_choice_without_tools_round_trips_or_is_explicitly_removed() {
+    for mode in ["none", "auto"] {
+        let mut body = json!({"messages":[{"role":"user","content":"hi"}],"tool_choice":mode});
+        let proj = project_request(&body, "demo", scopes(&[RequestScope::Tools])).unwrap();
+        assert!(validate_output(&proj, &body).unwrap().is_empty());
+        body.as_object_mut().unwrap().remove("tool_choice");
+        assert_eq!(
+            validate_output(&proj, &body).unwrap().get("tool_choice"),
+            Some(&None)
+        );
+        body["tool_choice"] = json!("required");
+        assert_eq!(validate_output(&proj, &body), Err(INVALID_OUTPUT));
+    }
+}

@@ -10,6 +10,9 @@ fn command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
     command
         .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| {
+            cfg!(windows) && k.eq_ignore_ascii_case(std::ffi::OsStr::new("SystemRoot"))
+        }))
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("TMPDIR", home)
@@ -69,6 +72,9 @@ impl McpClient {
     fn spawn(home: &Path, bun: &Path, name: &str, extra: &[&str]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
         cmd.env_clear()
+            .envs(std::env::vars_os().filter(|(k, _)| {
+                cfg!(windows) && k.eq_ignore_ascii_case(std::ffi::OsStr::new("SystemRoot"))
+            }))
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -724,10 +730,12 @@ fn skills_runtime_contract_revocation_tamper_and_no_client_spoofing() {
         ".config/magpie-rust/plugin-skills/{}.json",
         reimported["sha256"].as_str().unwrap()
     ));
-    fs::write(&snapshot_file, "{\"tampered\":true}").unwrap();
     {
-        let mut client = McpClient::spawn(home, bun, "reader", &[]);
+        let mut client = McpClient::spawn(home, bun, "reader", &["--reuse-idle-ms", "1000"]);
         client.initialize_as("claude");
+        let before = client.call_tool("reader_inspect_ctx", json!({}));
+        assert!(before.to_string().contains("pdf"));
+        fs::write(&snapshot_file, "{\"tampered\":true}").unwrap();
         let reply = client.call_tool("reader_inspect_ctx", json!({}));
         let data: Value =
             serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -949,6 +957,9 @@ fn real_community_tools_skills_package_end_to_end() {
     );
     let add_out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
         .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| {
+            cfg!(windows) && k.eq_ignore_ascii_case(std::ffi::OsStr::new("SystemRoot"))
+        }))
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("TMPDIR", home)
@@ -967,6 +978,9 @@ fn real_community_tools_skills_package_end_to_end() {
     );
     let probe_out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
         .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| {
+            cfg!(windows) && k.eq_ignore_ascii_case(std::ffi::OsStr::new("SystemRoot"))
+        }))
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("TMPDIR", home)
@@ -989,6 +1003,9 @@ fn real_community_tools_skills_package_end_to_end() {
     {
         let mut child = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
             .env_clear()
+            .envs(std::env::vars_os().filter(|(k, _)| {
+                cfg!(windows) && k.eq_ignore_ascii_case(std::ffi::OsStr::new("SystemRoot"))
+            }))
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("TMPDIR", home)
