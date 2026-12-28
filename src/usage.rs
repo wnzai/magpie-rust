@@ -241,6 +241,14 @@ impl Tokens {
     pub fn cache_write(self) -> Option<u64> {
         self.cache_write
     }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.input.is_none()
+            && self.output.is_none()
+            && self.total.is_none()
+            && self.cache_read.is_none()
+            && self.cache_write.is_none()
+    }
 }
 
 pub struct Chunk {
