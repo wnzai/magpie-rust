@@ -6299,3 +6299,605 @@ fn kill9_cleans_stale_live_gateways_and_leases_while_preserving_live_and_concurr
         assert!(list_names(&live_dir).is_empty());
     }
 }
+
+#[test]
+fn connect_uses_active_custom_listen_port_and_doctor_suggests_custom_up_when_stopped() {
+    struct DownGuard(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for DownGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .env("HOME", &self.0)
+                .env("USERPROFILE", &self.0)
+                .env("XDG_CONFIG_HOME", &self.1)
+                .arg("down")
+                .output();
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join("xdg-config");
+    let data_dir = home.path().join("xdg-data");
+
+    let alloc_port = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let custom_addr = alloc_port();
+    let env_override_addr = alloc_port();
+    let flag_override_addr = alloc_port();
+
+    let run_cmd = |extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_")
+                || k == "XDG_CONFIG_HOME"
+                || k == "XDG_DATA_HOME"
+                || k == "APPDATA"
+                || k == "CLAUDE_CONFIG_DIR"
+                || k == "CODEX_HOME"
+                || k == "OPENCODE_CONFIG"
+                || k == "OPENCODE_CONFIG_DIR"
+                || k == "GEMINI_CONFIG_DIR"
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env("XDG_DATA_HOME", &data_dir)
+            .env("MOCK_KEY", "sk-test-connect-custom-listen");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    let add_out = run_cmd(
+        &[],
+        &[
+            "provider",
+            "add",
+            "pa",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--api-key-env",
+            "MOCK_KEY",
+        ],
+    );
+    assert!(
+        add_out.status.success(),
+        "provider add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    // Also seed a default MAGPIE_RUST_LISTEN=127.0.0.1:8787 in magpie-rust.env to ensure
+    // the active gateway's runtime port still beats the config file default.
+    let magpie_dir = cfg_dir.join("magpie-rust");
+    fs::create_dir_all(&magpie_dir).unwrap();
+    fs::write(
+        magpie_dir.join("magpie-rust.env"),
+        "MAGPIE_RUST_LISTEN=127.0.0.1:8787\n",
+    )
+    .unwrap();
+
+    let up_out = run_cmd(&[], &["up", "--listen", &custom_addr]);
+    let _guard = DownGuard(home.path().to_path_buf(), cfg_dir.clone());
+    assert!(
+        up_out.status.success(),
+        "up --listen failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up_out.stdout),
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+
+    // 1. `connect claude` without MAGPIE_RUST_LISTEN or --listen must use the active custom port.
+    let connect_claude = run_cmd(&[], &["connect", "claude"]);
+    assert!(
+        connect_claude.status.success(),
+        "connect claude failed: {}",
+        String::from_utf8_lossy(&connect_claude.stderr)
+    );
+    let connect_claude_out = String::from_utf8_lossy(&connect_claude.stdout);
+    assert!(
+        connect_claude_out.contains(&format!("Magpie-Rust Connect ({custom_addr})")),
+        "expected Connect header with {custom_addr}, got:\n{connect_claude_out}"
+    );
+    assert!(
+        !connect_claude_out.contains("127.0.0.1:8787"),
+        "{connect_claude_out}"
+    );
+    let claude_cfg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        claude_cfg["env"]["ANTHROPIC_BASE_URL"],
+        format!("http://{custom_addr}"),
+        "{claude_cfg}"
+    );
+    let doc_claude: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&[], &["doctor", "--offline", "--json"]).stdout).unwrap();
+    assert_eq!(doc_claude["listen"], custom_addr, "{doc_claude}");
+    assert_eq!(doc_claude["clients"]["claude"], true, "{doc_claude}");
+    assert!(
+        doc_claude.get("client_port_mismatches").is_none(),
+        "doctor must not report port mismatch after connect: {doc_claude}"
+    );
+    assert!(run_cmd(&[], &["disconnect", "claude"]).status.success());
+
+    // 2. `connect all` must wire claude, codex, opencode, and gemini to the active custom port.
+    let connect_all = run_cmd(&[], &["connect", "all"]);
+    assert!(
+        connect_all.status.success(),
+        "connect all failed: {}",
+        String::from_utf8_lossy(&connect_all.stderr)
+    );
+    let connect_all_out = String::from_utf8_lossy(&connect_all.stdout);
+    assert!(
+        connect_all_out.contains(&format!("Magpie-Rust Connect ({custom_addr})")),
+        "{connect_all_out}"
+    );
+    let claude_raw = fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
+    let codex_raw = fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
+    let opencode_raw = fs::read_to_string(cfg_dir.join("opencode/opencode.json")).unwrap();
+    let gemini_env_raw = fs::read_to_string(home.path().join(".gemini/.env")).unwrap();
+    for (name, content) in [
+        ("claude", &claude_raw),
+        ("codex", &codex_raw),
+        ("opencode", &opencode_raw),
+        ("gemini-env", &gemini_env_raw),
+    ] {
+        assert!(
+            content.contains(&format!("http://{custom_addr}")),
+            "{name} should point to http://{custom_addr}, got:\n{content}"
+        );
+        assert!(
+            !content.contains("127.0.0.1:8787"),
+            "{name} should not point to 8787, got:\n{content}"
+        );
+    }
+    let doc_all: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&[], &["doctor", "--offline", "--json"]).stdout).unwrap();
+    for name in ["claude", "codex", "opencode", "gemini"] {
+        assert_eq!(doc_all["clients"][name], true, "{name}: {doc_all}");
+    }
+    assert!(doc_all.get("client_port_mismatches").is_none(), "{doc_all}");
+    assert!(run_cmd(&[], &["disconnect", "all"]).status.success());
+
+    // 3. Explicit MAGPIE_RUST_LISTEN env var takes precedence over the active gateway port.
+    let connect_env = run_cmd(
+        &[("MAGPIE_RUST_LISTEN", &env_override_addr)],
+        &["connect", "codex", "--json"],
+    );
+    assert!(
+        connect_env.status.success(),
+        "connect codex with MAGPIE_RUST_LISTEN failed: {}",
+        String::from_utf8_lossy(&connect_env.stderr)
+    );
+    let connect_env_json: serde_json::Value = serde_json::from_slice(&connect_env.stdout).unwrap();
+    assert_eq!(
+        connect_env_json["listen"], env_override_addr,
+        "{connect_env_json}"
+    );
+    let codex_override_raw = fs::read_to_string(home.path().join(".codex/config.toml")).unwrap();
+    assert!(
+        codex_override_raw.contains(&format!("http://{env_override_addr}/v1")),
+        "{codex_override_raw}"
+    );
+    assert!(run_cmd(&[], &["disconnect", "codex"]).status.success());
+
+    // 4. Explicit --listen flag takes precedence over BOTH MAGPIE_RUST_LISTEN and active gateway.
+    let connect_flag = run_cmd(
+        &[("MAGPIE_RUST_LISTEN", &env_override_addr)],
+        &["connect", "gemini", "--listen", &flag_override_addr],
+    );
+    assert!(
+        connect_flag.status.success(),
+        "connect gemini --listen failed: {}",
+        String::from_utf8_lossy(&connect_flag.stderr)
+    );
+    let connect_flag_out = String::from_utf8_lossy(&connect_flag.stdout);
+    assert!(
+        connect_flag_out.contains(&format!("Magpie-Rust Connect ({flag_override_addr})")),
+        "{connect_flag_out}"
+    );
+    let gemini_flag_raw = fs::read_to_string(home.path().join(".gemini/.env")).unwrap();
+    assert!(
+        gemini_flag_raw.contains(&format!(
+            "GOOGLE_GEMINI_BASE_URL=http://{flag_override_addr}"
+        )),
+        "{gemini_flag_raw}"
+    );
+    assert!(run_cmd(&[], &["disconnect", "gemini"]).status.success());
+
+    // 5. Connect claude + opencode to the active custom port, then abruptly kill (Unix) or stop
+    //    the gateway. Remove magpie-rust.env so default is 8787. `doctor` must suggest
+    //    `magpie-rust up --listen <custom_addr>` and must NOT suggest reverting clients to 8787.
+    let _ = fs::remove_file(magpie_dir.join("magpie-rust.env"));
+    assert!(run_cmd(&[], &["connect", "claude"]).status.success());
+    assert!(run_cmd(&[], &["connect", "opencode"]).status.success());
+
+    #[cfg(unix)]
+    {
+        let pid: i32 = fs::read_to_string(magpie_dir.join("magpie-rust.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert_eq!(rc, 0, "SIGKILL failed");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if TcpListener::bind(&custom_addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(run_cmd(&[], &["down"]).status.success());
+    }
+
+    let doc_after_kill_json: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&[], &["doctor", "--offline", "--json"]).stdout).unwrap();
+    assert_eq!(
+        doc_after_kill_json["gateway_running"], false,
+        "{doc_after_kill_json}"
+    );
+    let fixes: Vec<&str> = doc_after_kill_json["fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        fixes.contains(&format!("magpie-rust up --listen {custom_addr}").as_str()),
+        "doctor should suggest starting gateway on the shared custom port {custom_addr}: {fixes:?}"
+    );
+    assert!(
+        !fixes.contains(&"magpie-rust up"),
+        "doctor must not suggest bare `magpie-rust up` (8787): {fixes:?}"
+    );
+    assert!(
+        fixes
+            .iter()
+            .all(|f| !f.contains("127.0.0.1:8787") && !f.contains("re-bind")),
+        "doctor must not suggest re-binding clients back to 8787: {fixes:?}"
+    );
+
+    let doc_after_kill_human =
+        String::from_utf8(run_cmd(&[], &["doctor", "--offline"]).stdout).unwrap();
+    assert!(
+        doc_after_kill_human.contains(&format!("magpie-rust up --listen {custom_addr}")),
+        "{doc_after_kill_human}"
+    );
+    assert!(
+        !doc_after_kill_human.contains("MAGPIE_RUST_LISTEN=127.0.0.1:8787"),
+        "{doc_after_kill_human}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_config_dir_doctor_warns_without_up_and_up_error_includes_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn chmod_recursive(root: &std::path::Path, dir_mode: u32, file_mode: u32) {
+        if !root.exists() {
+            return;
+        }
+        // When making writable, chmod directories top-down first so we can traverse them;
+        // when making read-only, chmod children first so we can still enter directories.
+        let making_writable = (dir_mode & 0o200) != 0;
+        if making_writable && root.is_dir() {
+            let _ = fs::set_permissions(root, fs::Permissions::from_mode(dir_mode));
+        }
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    chmod_recursive(&p, dir_mode, file_mode);
+                } else {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(file_mode));
+                }
+            }
+        }
+        if !making_writable && root.is_dir() {
+            let _ = fs::set_permissions(root, fs::Permissions::from_mode(dir_mode));
+        }
+    }
+
+    struct CleanupGuard {
+        home: std::path::PathBuf,
+        cfg_dir: std::path::PathBuf,
+        pid: Option<i32>,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            chmod_recursive(&self.cfg_dir.join("magpie-rust"), 0o755, 0o644);
+            if let Some(pid) = self.pid {
+                unsafe {
+                    let _ = libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            let _ = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+                .env("HOME", &self.home)
+                .env("USERPROFILE", &self.home)
+                .env("XDG_CONFIG_HOME", &self.cfg_dir)
+                .arg("down")
+                .output();
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join("xdg-config");
+    let data_dir = home.path().join("xdg-data");
+    let magpie_dir = cfg_dir.join("magpie-rust");
+
+    // Start a tiny mock upstream so we can verify forwarding continues while config dir is 0555.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    upstream_listener.set_nonblocking(true).unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let upstream_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(upstream_listener).unwrap();
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_ro","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}"#,
+                )
+            });
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+    });
+
+    let alloc_port = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let listen_1 = alloc_port();
+    let listen_2 = alloc_port();
+
+    let run_cmd = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_")
+                || k == "XDG_CONFIG_HOME"
+                || k == "XDG_DATA_HOME"
+                || k == "APPDATA"
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env("XDG_DATA_HOME", &data_dir)
+            .env("MOCK_KEY", "sk-test-readonly-diag")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(
+        run_cmd(&[
+            "provider",
+            "add",
+            "pa",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{upstream_addr}"),
+            "--api-key-env",
+            "MOCK_KEY",
+        ])
+        .status
+        .success()
+    );
+
+    let up_out = run_cmd(&["up", "--listen", &listen_1]);
+    assert!(
+        up_out.status.success(),
+        "up failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&up_out.stdout),
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+    let pid: i32 = fs::read_to_string(magpie_dir.join("magpie-rust.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut guard = CleanupGuard {
+        home: home.path().to_path_buf(),
+        cfg_dir: cfg_dir.clone(),
+        pid: Some(pid),
+    };
+
+    // 1. Make config dir tree 0555 while gateway is running: forwarding must still work cleanly!
+    chmod_recursive(&magpie_dir, 0o555, 0o555);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fwd_status = rt.block_on(async {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .post(format!("http://{listen_1}/v1/messages"))
+            .header("x-api-key", "sk-client")
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": "pa/claude-test",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert_eq!(
+        fwd_status,
+        reqwest::StatusCode::OK,
+        "live gateway must keep forwarding while config dir is read-only"
+    );
+
+    // 2. SIGKILL the gateway while config dir is still 0555.
+    let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert_eq!(rc, 0, "SIGKILL failed");
+    guard.pid = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if TcpListener::bind(&listen_1).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    // 3. `doctor` must flag unwritable config dir with ✗, include the path & chmod hint,
+    //    and MUST NOT suggest `magpie-rust up`.
+    let doc_human_out = run_cmd(&["doctor", "--offline"]);
+    assert!(doc_human_out.status.success());
+    let doc_human = String::from_utf8_lossy(&doc_human_out.stdout);
+    let magpie_dir_str = magpie_dir.display().to_string();
+    assert!(
+        doc_human.contains("✗")
+            && doc_human.contains(&magpie_dir_str)
+            && doc_human.contains("not writable"),
+        "expected ✗ unwritable config dir item with path in doctor output:\n{doc_human}"
+    );
+    assert!(
+        doc_human.contains("chmod") && doc_human.contains("u+w"),
+        "expected permission recovery hint in doctor output:\n{doc_human}"
+    );
+    assert!(
+        !doc_human.contains("\n  magpie-rust up"),
+        "doctor must not suggest `magpie-rust up` when config dir is read-only:\n{doc_human}"
+    );
+
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&["doctor", "--offline", "--json"]).stdout).unwrap();
+    assert_eq!(doc_json["config_dir_writable"], false, "{doc_json}");
+    assert!(
+        doc_json["config_dir_error"]
+            .as_str()
+            .is_some_and(|s| s.contains(&magpie_dir_str)),
+        "{doc_json}"
+    );
+    let fixes: Vec<&str> = doc_json["fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        fixes
+            .iter()
+            .any(|f| f.contains(&magpie_dir_str) && f.contains("chmod")),
+        "expected chmod fix referencing config dir: {fixes:?}"
+    );
+    assert!(
+        fixes.iter().all(|f| !f.starts_with("magpie-rust up")),
+        "doctor must not suggest `magpie-rust up` when read-only: {fixes:?}"
+    );
+
+    // 4. `up --listen` must fail with concrete path and operation (not bare Permission denied).
+    let up_ro = run_cmd(&["up", "--listen", &listen_2]);
+    assert!(
+        !up_ro.status.success(),
+        "up must fail on read-only config dir"
+    );
+    let up_ro_err = String::from_utf8_lossy(&up_ro.stderr);
+    assert!(
+        up_ro_err.contains("cannot write ")
+            && up_ro_err.contains(&magpie_dir_str)
+            && (up_ro_err.contains("Permission denied") || up_ro_err.contains("os error 13")),
+        "expected `cannot write <path>: Permission denied` in up stderr, got:\n{up_ro_err}"
+    );
+
+    // 5. Sub-case: writable config dir, read-only live-gateways/ -> doctor flags live-gateways/
+    //    and omits `magpie-rust up`.
+    chmod_recursive(&magpie_dir, 0o755, 0o644);
+    let live_dir = magpie_dir.join("live-gateways");
+    fs::create_dir_all(&live_dir).unwrap();
+    fs::set_permissions(&live_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let doc_live_ro: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&["doctor", "--offline", "--json"]).stdout).unwrap();
+    assert_eq!(doc_live_ro["config_dir_writable"], false, "{doc_live_ro}");
+    assert!(
+        doc_live_ro["config_dir_error"]
+            .as_str()
+            .is_some_and(|s| s.contains(&live_dir.display().to_string())),
+        "{doc_live_ro}"
+    );
+    assert!(
+        doc_live_ro["fixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .all(|f| !f.starts_with("magpie-rust up")),
+        "{doc_live_ro}"
+    );
+
+    // 6. Sub-case: writable dirs, read-only ledger file `usage.jsonl` -> doctor flags it and omits `up`.
+    fs::set_permissions(&live_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let jsonl = magpie_dir.join("usage.jsonl");
+    fs::write(&jsonl, "").unwrap();
+    fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o444)).unwrap();
+    let doc_jsonl_ro: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&["doctor", "--offline", "--json"]).stdout).unwrap();
+    assert_eq!(doc_jsonl_ro["config_dir_writable"], false, "{doc_jsonl_ro}");
+    assert!(
+        doc_jsonl_ro["config_dir_error"]
+            .as_str()
+            .is_some_and(|s| s.contains(&jsonl.display().to_string())),
+        "{doc_jsonl_ro}"
+    );
+    assert!(
+        doc_jsonl_ro["fixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .all(|f| !f.starts_with("magpie-rust up")),
+        "{doc_jsonl_ro}"
+    );
+
+    // 7. Restore permissions -> doctor recovers (`config_dir_writable=true`) and `up` succeeds.
+    fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o644)).unwrap();
+    let doc_recovered: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&["doctor", "--offline", "--json"]).stdout).unwrap();
+    assert_eq!(
+        doc_recovered["config_dir_writable"], true,
+        "{doc_recovered}"
+    );
+    let up_recovered = run_cmd(&["up", "--listen", &listen_2]);
+    assert!(
+        up_recovered.status.success(),
+        "up should succeed after restoring permissions: stdout={} stderr={}",
+        String::from_utf8_lossy(&up_recovered.stdout),
+        String::from_utf8_lossy(&up_recovered.stderr)
+    );
+    assert!(run_cmd(&["down"]).status.success());
+
+    let _ = stop_tx.send(());
+    let _ = upstream_thread.join();
+}

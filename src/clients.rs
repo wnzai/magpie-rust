@@ -8,7 +8,32 @@ use std::{
     env, fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU8, Ordering},
 };
+
+const EXPLICIT_LISTEN_UNKNOWN: u8 = 0;
+const EXPLICIT_LISTEN_NO: u8 = 1;
+const EXPLICIT_LISTEN_YES: u8 = 2;
+static EXPLICIT_LISTEN_ENV: AtomicU8 = AtomicU8::new(EXPLICIT_LISTEN_UNKNOWN);
+
+pub(crate) fn set_explicit_listen_env(explicit: bool) {
+    EXPLICIT_LISTEN_ENV.store(
+        if explicit {
+            EXPLICIT_LISTEN_YES
+        } else {
+            EXPLICIT_LISTEN_NO
+        },
+        Ordering::Relaxed,
+    );
+}
+
+fn is_explicit_listen_env() -> bool {
+    match EXPLICIT_LISTEN_ENV.load(Ordering::Relaxed) {
+        EXPLICIT_LISTEN_YES => true,
+        EXPLICIT_LISTEN_NO => false,
+        _ => env::var_os("MAGPIE_RUST_LISTEN").is_some_and(|v| !v.is_empty()),
+    }
+}
 
 #[derive(Args)]
 pub struct Client {
@@ -17,6 +42,9 @@ pub struct Client {
     /// Print raw machine-readable JSON instead of the human checklist.
     #[arg(long)]
     pub json: bool,
+    /// Explicit gateway listen address (overrides active gateway detection and MAGPIE_RUST_LISTEN).
+    #[arg(long)]
+    pub listen: Option<SocketAddr>,
 }
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -834,7 +862,15 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                     out.push_str(&format!("  {notice}\n"));
                 }
             }
-            out.push_str("\nNext:\n  magpie-rust up && magpie-rust doctor\n");
+            if data["gateway_running"].as_bool() == Some(true) {
+                out.push_str("\nNext:\n  magpie-rust doctor\n");
+            } else if listen != "127.0.0.1:8787" {
+                out.push_str(&format!(
+                    "\nNext:\n  magpie-rust up --listen {listen} && magpie-rust doctor\n"
+                ));
+            } else {
+                out.push_str("\nNext:\n  magpie-rust up && magpie-rust doctor\n");
+            }
         }
         Some(false) => {
             out.push_str(&format!("Magpie-Rust Disconnect ({listen})\n"));
@@ -895,6 +931,9 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                     out.push_str("  ✗ No upstream or provider configured\n");
                 }
                 if let Some(err) = registry_error {
+                    out.push_str(&format!("  ✗ {err}\n"));
+                }
+                if let Some(err) = data["config_dir_error"].as_str() {
                     out.push_str(&format!("  ✗ {err}\n"));
                 }
                 if data["registry_permissions_insecure"].as_bool() == Some(true) {
@@ -987,9 +1026,15 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                         } else if let Some(wired) =
                             mismatches.and_then(|m| m.get(name)).and_then(Value::as_str)
                         {
-                            out.push_str(&format!(
-                                "  ! {name:<9} points to http://{wired} (gateway is on http://{listen}){path_suffix}\n"
-                            ));
+                            if data["gateway_running"].as_bool() == Some(false) {
+                                out.push_str(&format!(
+                                    "  ! {name:<9} points to http://{wired} (gateway not running; default is http://{listen}){path_suffix}\n"
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "  ! {name:<9} points to http://{wired} (gateway is on http://{listen}){path_suffix}\n"
+                                ));
+                            }
                         } else {
                             out.push_str(&format!("  ✗ {name:<9} not connected\n"));
                         }
@@ -1062,6 +1107,7 @@ fn resolve_opencode_path(dir: &Path) -> (PathBuf, Option<String>) {
 
 fn client_files(
     home: Option<PathBuf>,
+    explicit_listen: Option<SocketAddr>,
 ) -> Result<(SocketAddr, ClientPaths, Option<String>), String> {
     let isolated = home.is_some();
     let var = |key: &str| {
@@ -1073,10 +1119,13 @@ fn client_files(
         .or_else(|| var("HOME"))
         .or_else(|| var("USERPROFILE"))
         .ok_or("set --home")?;
-    let addr = env::var("MAGPIE_RUST_LISTEN")
-        .unwrap_or_else(|_| "127.0.0.1:8787".into())
-        .parse::<SocketAddr>()
-        .map_err(|_| "invalid MAGPIE_RUST_LISTEN")?;
+    let addr = match explicit_listen {
+        Some(listen) => listen,
+        None => env::var("MAGPIE_RUST_LISTEN")
+            .unwrap_or_else(|_| "127.0.0.1:8787".into())
+            .parse::<SocketAddr>()
+            .map_err(|_| "invalid MAGPIE_RUST_LISTEN")?,
+    };
     let gemini_dir = var("GEMINI_CONFIG_DIR").unwrap_or_else(|| root.join(".gemini"));
     let (opencode_path, opencode_notice) = if let Some(explicit) = var("OPENCODE_CONFIG") {
         (explicit, None)
@@ -1249,7 +1298,8 @@ pub(crate) fn wire_batch_with_rollback(
     bindings: &[(&str, Option<&str>)],
 ) -> Result<ClientWireTransaction, String> {
     let lock_home = home.clone();
-    let (addr, files, opencode_notice) = client_files(home)?;
+    let (configured_addr, files, opencode_notice) = client_files(home, None)?;
+    let addr = resolve_listen(None, configured_addr);
     if !addr.ip().is_loopback() || addr.port() == 0 {
         return Err("wiring requires a fixed loopback address".into());
     }
@@ -1315,8 +1365,148 @@ pub(crate) fn wire_batch_with_rollback(
     Ok(tx)
 }
 
-fn resolve_active_listen(configured_addr: SocketAddr) -> SocketAddr {
-    crate::background::active_managed_listen().unwrap_or(configured_addr)
+fn resolve_listen(explicit_listen: Option<SocketAddr>, configured_addr: SocketAddr) -> SocketAddr {
+    if let Some(listen) = explicit_listen {
+        return listen;
+    }
+    if is_explicit_listen_env() {
+        return configured_addr;
+    }
+    crate::background::active_gateway_listen().unwrap_or(configured_addr)
+}
+
+fn common_wired_addr(
+    any_client_connected: bool,
+    mismatched_clients: &std::collections::BTreeMap<String, String>,
+    current_addr: SocketAddr,
+) -> Option<SocketAddr> {
+    if any_client_connected || mismatched_clients.is_empty() {
+        return None;
+    }
+    let mut iter = mismatched_clients.values();
+    let first = iter.next()?;
+    if iter.all(|v| v == first) {
+        let parsed = first.parse::<SocketAddr>().ok()?;
+        (parsed != current_addr).then_some(parsed)
+    } else {
+        None
+    }
+}
+
+struct ConfigWritabilityIssue {
+    message: String,
+    paths: Vec<String>,
+    fix: String,
+}
+
+fn format_permission_fix(paths: &[PathBuf], recursive: bool) -> String {
+    #[cfg(unix)]
+    {
+        let flag = if recursive { "-R u+w" } else { "u+w" };
+        let joined = paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("Check permissions and restore write access: chmod {flag} {joined}")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = recursive;
+        let joined = paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Check permissions and restore write access on {joined}")
+    }
+}
+
+fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritabilityIssue> {
+    let config_path = match home {
+        Some(h) => Some(crate::paths::config_path_in_config_dir(&h.join(".config"))),
+        None => crate::setup::config_path(),
+    };
+    let Some(config_path) = config_path else {
+        return Ok(());
+    };
+    let Some(config_dir) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if let Err(err) = crate::paths::preflight_dir_writable(config_dir) {
+        return Err(ConfigWritabilityIssue {
+            message: format!(
+                "Config directory {} is not writable ({err})",
+                config_dir.display()
+            ),
+            paths: vec![config_dir.display().to_string()],
+            fix: format_permission_fix(&[config_dir.to_path_buf()], true),
+        });
+    }
+    let live_dir = config_dir.join("live-gateways");
+    if live_dir.symlink_metadata().is_ok()
+        && let Err(err) = crate::paths::preflight_dir_writable(&live_dir)
+    {
+        return Err(ConfigWritabilityIssue {
+            message: format!(
+                "Live-gateways directory {} is not writable ({err})",
+                live_dir.display()
+            ),
+            paths: vec![live_dir.display().to_string()],
+            fix: format_permission_fix(&[live_dir], true),
+        });
+    }
+    let mut unwritable_paths: Vec<PathBuf> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
+    let mut candidates: Vec<(&str, PathBuf)> = vec![
+        ("Ledger file", config_dir.join("usage.jsonl")),
+        ("Ledger file", config_dir.join("usage-state.json")),
+        ("Ledger file", config_dir.join("usage.lock")),
+    ];
+    if let Some(runtime_paths) = crate::background::managed_runtime_paths_for_config(&config_path) {
+        for p in runtime_paths {
+            candidates.push(("Gateway runtime file", p));
+        }
+    }
+    for (label, path) in candidates {
+        if path.symlink_metadata().is_ok()
+            && let Err(err) = crate::paths::ensure_writable(&path)
+        {
+            let err_str = err.to_string();
+            let path_str = path.display().to_string();
+            if err_str.contains(&path_str) {
+                details.push(format!("{label} {err_str}"));
+            } else {
+                details.push(format!("{label} {path_str} is not writable ({err_str})"));
+            }
+            unwritable_paths.push(path);
+        }
+    }
+    if !unwritable_paths.is_empty() {
+        let message = if details.len() == 1 {
+            details.remove(0)
+        } else {
+            format!(
+                "Config/ledger files are not writable: {}",
+                unwritable_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let fix = format_permission_fix(&unwritable_paths, false);
+        let paths = unwritable_paths
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        return Err(ConfigWritabilityIssue {
+            message,
+            paths,
+            fix,
+        });
+    }
+    Ok(())
 }
 
 pub fn report(
@@ -1326,13 +1516,14 @@ pub fn report(
     preview: bool,
 ) -> Result<Value, String> {
     let lock_home = home.clone();
-    let (configured_addr, files, opencode_notice) = client_files(home)?;
-    let addr = if matches!(action, Some((_, true))) {
-        configured_addr
-    } else {
-        resolve_active_listen(configured_addr)
-    };
+    let explicit_listen = action.as_ref().and_then(|(c, _)| c.listen);
+    let (configured_addr, files, opencode_notice) = client_files(home, explicit_listen)?;
+    let addr = resolve_listen(explicit_listen, configured_addr);
     let mut report = json!({"clients":{},"client_paths":{},"listen":addr,"fixes":[]});
+    if matches!(action, Some((_, true))) && crate::background::active_gateway_listen() == Some(addr)
+    {
+        report["gateway_running"] = json!(true);
+    }
     let mut _locks = Vec::new();
     if let Some((client, _)) = &action {
         for (name, path) in &files {
@@ -1438,15 +1629,23 @@ pub fn report(
     }
     if action.is_none() && clients_only {
         let fixes = report["fixes"].as_array_mut().unwrap();
-        for (client_name, wired_addr) in &mismatched_clients {
-            let target_hint = mismatched_targets
-                .get(client_name)
-                .and_then(Option::as_deref)
-                .filter(|t| !t.is_empty() && *t != "passthrough")
-                .unwrap_or("<provider/model>");
-            fixes.push(json!(format!(
-                "Client {client_name} points to http://{wired_addr} instead of http://{addr}; re-bind with `MAGPIE_RUST_LISTEN={addr} magpie-rust {client_name} {target_hint}`"
-            )));
+        let common_nondefault = (!is_explicit_listen_env()
+            && crate::background::active_gateway_listen().is_none())
+        .then(|| common_wired_addr(any_client_connected, &mismatched_clients, addr))
+        .flatten();
+        if let Some(common_addr) = common_nondefault {
+            fixes.push(json!(format!("magpie-rust up --listen {common_addr}")));
+        } else {
+            for (client_name, wired_addr) in &mismatched_clients {
+                let target_hint = mismatched_targets
+                    .get(client_name)
+                    .and_then(Option::as_deref)
+                    .filter(|t| !t.is_empty() && *t != "passthrough")
+                    .unwrap_or("<provider/model>");
+                fixes.push(json!(format!(
+                    "Client {client_name} points to http://{wired_addr} instead of http://{addr}; re-bind with `MAGPIE_RUST_LISTEN={addr} magpie-rust {client_name} {target_hint}`"
+                )));
+            }
         }
         if !any_client_connected && mismatched_clients.is_empty() {
             fixes.push(json!("magpie-rust setup"));
@@ -1456,10 +1655,26 @@ pub fn report(
         }
     }
     if action.is_none() && !clients_only {
+        let mut config_dir_writable = true;
         if !preview {
             let stale_cleanup = crate::background::cleanup_stale_runtime_state();
             if let Some(notice) = stale_cleanup.notice() {
                 report["stale_cleanup_notice"] = json!(notice);
+            }
+            match check_config_writability(lock_home.as_deref()) {
+                Ok(()) => {
+                    report["config_dir_writable"] = json!(true);
+                }
+                Err(issue) => {
+                    config_dir_writable = false;
+                    report["config_dir_writable"] = json!(false);
+                    report["config_dir_error"] = json!(issue.message);
+                    report["unwritable_paths"] = json!(issue.paths);
+                    report["fixes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(issue.fix));
+                }
             }
         }
         let registry_result = crate::registry::load();
@@ -1473,7 +1688,15 @@ pub fn report(
             .map_err(|e| e.to_string())?;
         let mut port_available = std::net::TcpListener::bind(addr).is_ok();
         let managed_info = if !port_available || share_enabled {
-            runtime.block_on(crate::background::managed_gateway_info(addr, share_enabled))
+            let managed =
+                runtime.block_on(crate::background::managed_gateway_info(addr, share_enabled));
+            match managed {
+                Some(info) => Some(info),
+                None if !port_available => {
+                    runtime.block_on(crate::background::live_gateway_info(addr))
+                }
+                None => None,
+            }
         } else {
             None
         };
@@ -1493,7 +1716,7 @@ pub fn report(
         report["cli_version"] = json!(crate::background::CLI_VERSION);
         report["daemon_version"] = json!(daemon_version);
         report["version_mismatch"] = json!(version_mismatch);
-        if version_mismatch {
+        if version_mismatch && config_dir_writable {
             report["fixes"]
                 .as_array_mut()
                 .unwrap()
@@ -1618,7 +1841,16 @@ pub fn report(
                 report["oauth_providers"] = json!(oauth_reports);
             }
         }
-        if !port_available && managed_pid.is_none() {
+        let common_nondefault_wired = (managed_pid.is_none() && !is_explicit_listen_env())
+            .then(|| common_wired_addr(any_client_connected, &mismatched_clients, addr))
+            .flatten();
+        let common_wired_port_available =
+            common_nondefault_wired.is_some_and(|a| std::net::TcpListener::bind(a).is_ok());
+        if !port_available
+            && managed_pid.is_none()
+            && config_dir_writable
+            && !common_wired_port_available
+        {
             let alt_port = if addr.port() < u16::MAX {
                 addr.port() + 1
             } else {
@@ -1696,6 +1928,9 @@ pub fn report(
             report["missing_api_key_envs"] = json!(missing_env_vars);
         }
         let push_mismatch_fixes = |report: &mut Value| {
+            if common_nondefault_wired.is_some() {
+                return;
+            }
             for (client_name, wired_addr) in &mismatched_clients {
                 let target_hint = mismatched_targets
                     .get(client_name)
@@ -1753,11 +1988,24 @@ pub fn report(
                     "magpie-rust claude {target_hint}  # or codex / opencode / gemini"
                 )));
             }
-            if managed_pid.is_none() && port_available {
-                report["fixes"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!("magpie-rust up"));
+            if managed_pid.is_none() && config_dir_writable {
+                if let Some(common_addr) = common_nondefault_wired {
+                    if common_wired_port_available {
+                        report["fixes"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!(format!("magpie-rust up --listen {common_addr}")));
+                    } else {
+                        report["fixes"].as_array_mut().unwrap().push(json!(format!(
+                            "Port {common_addr} (configured in clients) is already in use; free it before running `magpie-rust up --listen {common_addr}`"
+                        )));
+                    }
+                } else if port_available {
+                    report["fixes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("magpie-rust up"));
+                }
             }
             report["upstreams"] = json!(checks);
             report["configured"] = json!(true);
