@@ -50,3 +50,5 @@ Installation verifies the archive and manifest before publishing a new directory
 无 Bun 入口时，`plugin add`（别名 `install`）、`plugin host unpack` 和 `plugin host inspect` 可审阅 `magpie.agent`（`.agent.js` 或 `.agent.mjs`）、`magpie.hooks`（`.hooks.js`、`.hooks.mjs`、`.hooks.ts`、`.hooks.mts`）和 `magpie.gateway`（`.gateway.js` 或 `.gateway.mjs`）声明的包内普通文件。逐项核对 `source.review_only: true`、`source.review_files` 和 `source.sha256`（inspect 直接返回这些字段）。此类包仅供离线审阅，宿主拒绝 Bun 授权和执行。静态页面仍使用 `page_only` 流程。
 
 [Offline plugin pages · 离线插件页面](plugin-pages.md)
+
+[Connect Aider using the reviewed original package · 使用原版 Aider 插件接线](agent-aider.md)

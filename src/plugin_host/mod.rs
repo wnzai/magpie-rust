@@ -1,3 +1,4 @@
+pub(crate) mod aider;
 mod bun;
 mod bun_setup;
 mod events;

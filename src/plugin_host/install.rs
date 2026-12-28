@@ -261,6 +261,8 @@ fn install_bytes(
         "Preview only. Run without --dry-run to install."
     } else if result["source"]["page_only"] == true {
         source::PAGE_NEXT
+    } else if super::aider::supported(&result["source"]) {
+        "Review the package, then run magpie-rust agent aider preview --model PROVIDER/MODEL. The built-in adapter does not execute JavaScript."
     } else if result["source"]["review_only"] == true {
         source::REVIEW_NEXT
     } else {

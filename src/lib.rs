@@ -129,6 +129,9 @@ enum Command {
     ImportMagpie(import::ImportMagpieArgs),
     /// Manage trusted local plugins and original Magpie gateway routes.
     Plugin(plugin::PluginArgs),
+    /// Preview or manage reviewed agent adapters without executing plugin code.
+    #[command(subcommand)]
+    Agent(plugin::aider::Agent),
     /// Register plugins or other MCP backends and serve clients.
     Mcp(mcp::McpArgs),
     /// Preview, connect, inspect, or disconnect MCP client configurations.
@@ -648,7 +651,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         }
         let home_path = normalize_home_path(&std::path::PathBuf::from(&home));
         let cfg_base = home_path.join(".config");
-        if !matches!(cmd, Some("plugin" | "mcp" | "mcp-client")) {
+        if !matches!(cmd, Some("plugin" | "agent" | "mcp" | "mcp-client")) {
             legacy::migrate_config_dir(&cfg_base);
         }
         let cfg = paths::config_path_in_config_dir(&cfg_base);
@@ -667,7 +670,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 }
             }
         }
-        if !matches!(cmd, Some("plugin" | "mcp" | "mcp-client")) {
+        if !matches!(cmd, Some("plugin" | "agent" | "mcp" | "mcp-client")) {
             legacy::migrate_default_config_dir();
         }
     }
@@ -687,6 +690,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 | "import-magpie"
                 | "auth"
                 | "plugin"
+                | "agent"
                 | "mcp"
                 | "mcp-client"
                 | "guard"
@@ -807,6 +811,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             code
         }
         Command::ImportMagpie(args) => done(import::run(args, cli.home)),
+        Command::Agent(args) => done(plugin::aider::run(args, cli.home)),
         Command::Plugin(args) => plugin::run(args, cli.home),
         Command::Mcp(args) => done(mcp::run(args)),
         Command::McpClient(args) => done(mcp_client::run(args, cli.home)),
