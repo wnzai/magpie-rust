@@ -400,6 +400,17 @@ pub(crate) fn has_no_user_content(raw: &str) -> bool {
     false
 }
 
+pub(crate) fn has_comments(src: &str) -> bool {
+    !extract_comments(
+        src,
+        Span {
+            start: 0,
+            end: src.len(),
+        },
+    )
+    .is_empty()
+}
+
 fn has_comments_inside(src: &str, span: Span) -> bool {
     if span.end <= span.start + 2 {
         return false;

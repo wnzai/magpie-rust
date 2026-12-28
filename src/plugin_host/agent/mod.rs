@@ -2,6 +2,7 @@
 //! Never interpret agent JavaScript or accept configuration paths from a package.
 mod aider_yaml;
 mod freefall_toml;
+mod json_keys;
 use super::{source, state_path};
 use crate::paths;
 use clap::{Args, Subcommand};
@@ -18,7 +19,21 @@ use std::{
 enum Adapter {
     Aider,
     Freefall,
+    Rhino,
+    Type4me,
+    OpenCodeReview,
 }
+const ALL: [Adapter; 5] = [
+    Adapter::Aider,
+    Adapter::Freefall,
+    Adapter::Rhino,
+    Adapter::Type4me,
+    Adapter::OpenCodeReview,
+];
+const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
+const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
+// The original returns custom_providers.magpie whole; magpie writes model beside it.
+const OCR_KEYS: [json_keys::Path; 3] = [&["provider"], &["custom_providers", "magpie"], &["model"]];
 
 struct Package {
     id: &'static str,
@@ -41,25 +56,75 @@ impl Adapter {
                 entry: "./freefall.agent.js",
                 digest: "c47e9cc94d4111f985ad98445305578747fd7bac23f2118084593d1c2df6fd90",
             },
+            Self::Rhino => Package {
+                id: "rhino9-ai",
+                version: "0.3.2",
+                entry: "./rhino9-ai.agent.js",
+                digest: "98180f8c358805399ebfbda53a0e2fef7677a892ef3f74d07187cbf82df14084",
+            },
+            Self::Type4me => Package {
+                id: "type4me",
+                version: "0.1.0",
+                entry: "./type4me.agent.js",
+                digest: "19a019e46e85c22a3b42351d813795743c4a62e1c007485690da01219205cc8e",
+            },
+            Self::OpenCodeReview => Package {
+                id: "opencodereview",
+                version: "0.1.1",
+                entry: "./opencodereview.agent.js",
+                digest: "e90f03e03e6cdf95307a007a33941dc5f9dba266f35a153360affa186f58f478",
+            },
+        }
+    }
+    fn keys(self) -> &'static [json_keys::Path] {
+        match self {
+            Self::Rhino => &RHINO_KEYS,
+            Self::Type4me => &TYPE4ME_KEYS,
+            Self::OpenCodeReview => &OCR_KEYS,
+            Self::Aider | Self::Freefall => &[],
         }
     }
     fn config(self, home: &Path) -> Result<PathBuf, String> {
-        match self {
-            Self::Aider => Ok(home.join(".aider.conf.yml")),
-            Self::Freefall => {
-                let mut parent = home.to_owned();
-                for dir in [".config", "freefall"] {
-                    parent.push(dir);
-                    match parent.symlink_metadata() {
-                        Ok(m) if m.is_dir() => {}
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        _ => return Err(IO.into()),
-                    }
-                }
-                Ok(parent.join("config.toml"))
+        let (dirs, file): (&[&str], &str) = match self {
+            Self::Aider => (&[], ".aider.conf.yml"),
+            Self::Freefall => (&[".config", "freefall"], "config.toml"),
+            Self::Rhino => (&[".config", "rhino9-magpie"], "settings.json"),
+            Self::Type4me => (
+                &["Library", "Application Support", "Type4Me"],
+                "magpie-agent.json",
+            ),
+            Self::OpenCodeReview => (&[".opencodereview"], "config.json"),
+        };
+        // Refuse a linked or special parent so a write cannot leave the home.
+        let mut parent = home.to_owned();
+        for dir in dirs {
+            parent.push(dir);
+            match parent.symlink_metadata() {
+                Ok(m) if m.is_dir() => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                _ => return Err(IO.into()),
             }
         }
+        Ok(parent.join(file))
     }
+    // The shared editor preserves JSONC. Check the actual target's reader
+    // separately, so a successful write is not mistaken for a usable config.
+    fn check_format(self, text: &str) -> Result<(), &'static str> {
+        match self {
+            Self::OpenCodeReview
+                if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() =>
+            {
+                Err(
+                    "Open Code Review requires JSON without comments, trailing commas or a byte order mark",
+                )
+            }
+            Self::Type4me if crate::mcp_client::jsonc::has_comments(text) => {
+                Err("Type4Me does not accept comments in magpie-agent.json")
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn edit(self, input: &str, addr: SocketAddr, model: &str) -> Result<(String, Value), String> {
         match self {
             Self::Aider => {
@@ -82,12 +147,45 @@ impl Adapter {
                     "restart":"Restart freefall serve without --provider, FREEFALL_PROVIDER or FREEFALL_OPENAI_COMPATIBLE_BASE_URL. Start in Dry-run."}),
                 ))
             }
+            Self::Rhino | Self::Type4me | Self::OpenCodeReview => {
+                let root = format!("http://{addr}");
+                let v1 = format!("{root}/v1");
+                let (values, report) = match self {
+                    Self::Rhino => (
+                        vec![json!(model), json!(root), json!(KEY)],
+                        json!({"model":model,"baseUrl":root,"apiKey":"[redacted]",
+                        "restart":"Install the companion Magpie-Rhino plug-in yourself. The panel reads the file at each new turn."}),
+                    ),
+                    Self::Type4me => (
+                        vec![json!(model), json!(v1), json!(KEY)],
+                        json!({"model":model,"baseURL":v1,"apiKey":"[redacted]",
+                        "restart":"Choose Magpie (Local Gateway) in Type4Me. It reads the file before each dictation."}),
+                    ),
+                    _ => (
+                        vec![
+                            json!("magpie"),
+                            json!({"url":root,"protocol":"anthropic","api_key":KEY}),
+                            json!(model),
+                        ],
+                        json!({"provider":"magpie","model":model,
+                        "custom_providers.magpie":{"url":root,"protocol":"anthropic","api_key":"[redacted]"},
+                        "restart":"The next ocr review or ocr scan reads the file."}),
+                    ),
+                };
+                if !input.trim().is_empty() {
+                    self.check_format(input)?;
+                }
+                let updated = json_keys::edit(input, self.keys(), &values)?;
+                self.check_format(&updated)?;
+                Ok((updated, report))
+            }
         }
     }
     fn restore(self, original: &str, applied: &str, current: &str) -> Result<String, &'static str> {
         match self {
             Self::Aider => aider_yaml::restore(original, applied, current),
             Self::Freefall => freefall_toml::restore(original, applied, current),
+            _ => json_keys::restore(original, applied, current, self.keys()),
         }
     }
 }
@@ -103,6 +201,15 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-freefall 0.1.0.
     #[command(subcommand)]
     Freefall(Action),
+    /// Use the static adapter for @magpie-community/agent-rhino9-ai 0.3.2.
+    #[command(name = "rhino9-ai", subcommand)]
+    Rhino(Action),
+    /// Use the static adapter for @magpie-community/agent-type4me 0.1.0.
+    #[command(subcommand)]
+    Type4me(Action),
+    /// Use the static adapter for @magpie-community/agent-opencodereview 0.1.1.
+    #[command(subcommand)]
+    Opencodereview(Action),
 }
 
 #[derive(Subcommand)]
@@ -168,8 +275,7 @@ fn read(path: &Path, limit: u64, private: bool) -> Result<Option<String>, String
 }
 
 pub(super) fn adapter(report: &Value) -> Option<&'static str> {
-    [Adapter::Aider, Adapter::Freefall]
-        .into_iter()
+    ALL.into_iter()
         .map(Adapter::package)
         .find(|p| {
             report["review_only"] == true
@@ -270,9 +376,10 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                 None => "unmanaged",
                 Some(ref r) if current == r.original => "restore_pending",
                 Some(ref r)
-                    if kind
-                        .restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
-                        .is_ok() =>
+                    if kind.check_format(text).is_ok()
+                        && kind
+                            .restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
+                            .is_ok() =>
                 {
                     "configured"
                 }
@@ -297,9 +404,13 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
             fs::remove_file(backup).map_err(
                 |_| "settings restored; run disconnect again to remove the recovery record",
             )?;
-            Ok(
-                json!({"state":"disconnected","restart":match kind {Adapter::Aider=>"Restart Aider",Adapter::Freefall=>"Restart freefall serve"}}),
-            )
+            Ok(json!({"state":"disconnected","restart":match kind {
+                Adapter::Aider=>"Restart Aider",
+                Adapter::Freefall=>"Restart freefall serve",
+                Adapter::Rhino=>"Start a new turn in the Rhino panel",
+                Adapter::Type4me=>"The next dictation uses the restored settings",
+                Adapter::OpenCodeReview=>"The next ocr run uses the restored settings",
+            }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
             let addr = if let Some(explicit) = target.listen {
@@ -317,7 +428,7 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
             let (applied, mut report) = kind.edit(text, addr, &target.model)?;
             // Refuse any edit we cannot reverse before touching the home file.
             if kind.restore(text, &applied, &applied)? != text {
-                return Err("Aider settings cannot be restored exactly".into());
+                return Err("Agent settings cannot be restored exactly".into());
             }
             if applied.len() as u64 > LIMIT {
                 return Err(IO.into());
@@ -361,6 +472,9 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     let (kind, action) = match agent {
         Agent::Aider(a) => (Adapter::Aider, a),
         Agent::Freefall(a) => (Adapter::Freefall, a),
+        Agent::Rhino(a) => (Adapter::Rhino, a),
+        Agent::Type4me(a) => (Adapter::Type4me, a),
+        Agent::Opencodereview(a) => (Adapter::OpenCodeReview, a),
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
     let mut report = execute(kind, action, &home)?;
@@ -463,3 +577,5 @@ mod tests {
 
 #[cfg(test)]
 mod tests_freefall;
+#[cfg(test)]
+mod tests_json;
