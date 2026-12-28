@@ -2880,7 +2880,7 @@ async fn subscription_passthrough_forwards_auth_verbatim_never_logs_and_fails_ov
         *seen_sub_auth.lock().unwrap(),
         vec![
             Some(secret_sub_token.to_owned()),
-            Some(secret_sub_token.to_owned())
+            Some(secret_sub_token.to_owned()),
         ]
     );
     assert_eq!(
@@ -2891,7 +2891,7 @@ async fn subscription_passthrough_forwards_auth_verbatim_never_logs_and_fails_ov
     // Verify API-key backup received ONLY its own API key and NEVER the client's subscription token.
     assert_eq!(
         *seen_backup_auth.lock().unwrap(),
-        vec![(Some("Bearer sk-backup-only-key".to_owned()), None)]
+        vec![(Some("Bearer sk-backup-only-key".to_owned()), None),]
     );
 
     // Verify client Authorization NEVER landed on disk (magpie.json, usage.jsonl) or in /api/status or stderr logs!
