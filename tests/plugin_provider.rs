@@ -260,6 +260,19 @@ async fn provider_host_through_existing_plugin_routes() {
             .unwrap()
             .contains("unsupported SDKs")
     );
+    let discovery = cli(
+        home,
+        &[
+            "discover",
+            "--gateway",
+            &origin,
+            "--key-env",
+            "MAGPIE_PLUGIN_LOCAL_KEY",
+        ],
+    )
+    .await;
+    assert_eq!(discovery["protocols"]["demo/echo"], "chat");
+    assert_eq!(discovery["protocols"]["demo/implicit"], "responses");
     let direct = |model: &str, content: &str, stream: bool| {
         client.post(format!("{origin}/v1/chat/completions"))
             .bearer_auth("sk-magpie-gateway-test")

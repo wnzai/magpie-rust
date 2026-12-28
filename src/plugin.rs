@@ -9,7 +9,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{ErrorKind, Read},
     net::SocketAddr,
@@ -317,7 +317,12 @@ fn check_target(addr: SocketAddr, reg: &registry::Registry) -> Result<(), &'stat
     Ok(())
 }
 
-async fn discover(args: &GatewayArgs) -> Result<BTreeSet<String>, &'static str> {
+struct Catalog {
+    ids: BTreeSet<String>,
+    protocols: BTreeMap<String, &'static str>,
+}
+
+async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
     let error = "original gateway discovery failed";
     let proxy = crate::upstream_proxy::UpstreamProxy::load_effective().unwrap_or_default();
     let client = proxy
@@ -354,19 +359,27 @@ async fn discover(args: &GatewayArgs) -> Result<BTreeSet<String>, &'static str> 
         return Err(invalid);
     }
     let mut ids = BTreeSet::new();
+    let mut protocols = BTreeMap::new();
     for row in data["data"].as_array().ok_or(invalid)? {
         let id = row["id"].as_str().ok_or(invalid)?;
         if row["object"] != "model" || !row["magpie_label"].is_string() {
             return Err(invalid);
         }
-        if qualified(id)
-            && row["owned_by"].as_str() == id.split_once('/').map(|(p, _)| p)
-            && !ids.insert(id.to_owned())
-        {
+        if !qualified(id) || row["owned_by"].as_str() != id.split_once('/').map(|(p, _)| p) {
+            continue;
+        }
+        if !ids.insert(id.to_owned()) {
             return Err("ambiguous gateway model ID");
         }
+        // Older gateways omit protocol hints. Do not infer an endpoint for them.
+        let protocol = match row["magpie_protocol"].as_str() {
+            Some("responses") => "responses",
+            Some("chat") => "chat",
+            _ => continue,
+        };
+        protocols.insert(id.to_owned(), protocol);
     }
-    Ok(ids)
+    Ok(Catalog { ids, protocols })
 }
 
 fn registry_path() -> Result<PathBuf, &'static str> {
@@ -457,8 +470,10 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
         }
         PluginCmd::Discover(args) => {
             check_target(origin(&args.gateway)?, &reg)?;
-            let ids = discover(&args).await?;
-            Ok(json!({"gateway":args.gateway,"models":ids,"plugin_ownership":"unverified"}))
+            let Catalog { ids, protocols } = discover(&args).await?;
+            Ok(
+                json!({"gateway":args.gateway,"models":ids,"protocols":protocols,"plugin_ownership":"unverified"}),
+            )
         }
         PluginCmd::Add {
             gateway,
@@ -469,7 +484,7 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
                 return Err("expected a qualified provider/model ID");
             }
             check_target(origin(&gateway.gateway)?, &reg)?;
-            if !discover(&gateway).await?.contains(&model) {
+            if !discover(&gateway).await?.ids.contains(&model) {
                 return Err("model absent from the original gateway catalog");
             }
             edit(
