@@ -2735,47 +2735,14 @@ fn infer_agent(route: &str, headers: &HeaderMap) -> &'static str {
     }
 }
 
-fn models_list_response(
+/// The model list `/v1/models` serves, built only from the local registry:
+/// OpenAI rows `{"object":"list","data":[…]}`, or the Anthropic page shape.
+/// Agent adapters read the same rows without asking the gateway.
+pub(crate) fn model_catalog(
     reg: &registry::Registry,
-    headers: &HeaderMap,
-    query: Option<&str>,
-) -> Option<Response> {
-    if reg.providers.is_empty() && reg.groups.is_empty() && reg.plugin_routes.is_empty() {
-        return None;
-    }
-
-    let mut limit: Option<usize> = None;
-    let mut format_override: Option<&str> = None;
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "limit"
-                    && let Ok(n) = v.parse::<usize>()
-                {
-                    limit = Some(n);
-                } else if k == "format" {
-                    format_override = Some(v);
-                }
-            }
-        }
-    }
-
-    let is_anthropic = match format_override {
-        Some(f) if f.eq_ignore_ascii_case("anthropic") => true,
-        Some(f) if f.eq_ignore_ascii_case("openai") => false,
-        _ => {
-            headers.contains_key("anthropic-version")
-                || headers.contains_key("x-api-key")
-                || headers
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|ua| {
-                        let lower = ua.to_ascii_lowercase();
-                        lower.contains("claude") || lower.contains("anthropic")
-                    })
-        }
-    };
-
+    anthropic: bool,
+    limit: Option<usize>,
+) -> Value {
     struct ModelEntry {
         id: String,
         display_name: String,
@@ -2912,7 +2879,7 @@ fn models_list_response(
             caps.publish(row);
         }
     };
-    let body = if is_anthropic {
+    if anthropic {
         let first_id = entries.first().map(|e| e.id.clone());
         let last_id = entries.last().map(|e| e.id.clone());
         let data: Vec<Value> = entries
@@ -2955,8 +2922,51 @@ fn models_list_response(
             "object": "list",
             "data": data,
         })
+    }
+}
+
+fn models_list_response(
+    reg: &registry::Registry,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<Response> {
+    if reg.providers.is_empty() && reg.groups.is_empty() && reg.plugin_routes.is_empty() {
+        return None;
+    }
+
+    let mut limit: Option<usize> = None;
+    let mut format_override: Option<&str> = None;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "limit"
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    limit = Some(n);
+                } else if k == "format" {
+                    format_override = Some(v);
+                }
+            }
+        }
+    }
+
+    let is_anthropic = match format_override {
+        Some(f) if f.eq_ignore_ascii_case("anthropic") => true,
+        Some(f) if f.eq_ignore_ascii_case("openai") => false,
+        _ => {
+            headers.contains_key("anthropic-version")
+                || headers.contains_key("x-api-key")
+                || headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ua| {
+                        let lower = ua.to_ascii_lowercase();
+                        lower.contains("claude") || lower.contains("anthropic")
+                    })
+        }
     };
 
+    let body = model_catalog(reg, is_anthropic, limit);
     Some(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 

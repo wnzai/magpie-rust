@@ -118,7 +118,7 @@ fn eta_refuses_a_config_that_only_exceeds_the_limit_after_connect() {
     assert!(Adapter::Eta.check_format(&input).is_ok());
     assert!(
         Adapter::Eta
-            .edit(&input, "127.0.0.1:8787".parse().unwrap(), "")
+            .edit(&input, "127.0.0.1:8787".parse().unwrap(), "", &[])
             .is_err()
     );
 }
