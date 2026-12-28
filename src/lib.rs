@@ -4107,6 +4107,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let mut last_failover_reason: Option<String> = None;
     let mut did_oauth_refresh = false;
     let mut retry_after_override: Option<u64> = None;
+    let requested_stream = parsed_json_body
+        .as_ref()
+        .and_then(|v| v.get("stream"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let (
         upstream_outcome,
@@ -6136,6 +6141,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             mut completed_response,
             upstream_tokens,
         } => {
+            if status.is_success()
+                && (requested_stream || active_streaming)
+                && (route == "/v1/responses"
+                    || matches!(
+                        active_mode,
+                        Some(bridge::Mode::MessagesToResponses | bridge::Mode::ResponsesToMessages)
+                    ))
+            {
+                let media_type = response_media_type(&resp_headers);
+                if media_type != "text/event-stream" {
+                    return bridge::responses_stream_content_type_error(&media_type);
+                }
+            }
             if privacy_on && let Some(response) = &mut completed_response {
                 state.privacy.redact_request_value(response);
             }
@@ -6250,7 +6268,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let is_sse = media_type == "text/event-stream"
                 || (active_is_codex_oauth && status == StatusCode::OK && media_type.is_empty());
             if status.is_success()
-                && active_streaming
+                && (requested_stream || active_streaming)
                 && !is_sse
                 && (route == "/v1/responses"
                     || matches!(

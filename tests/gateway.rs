@@ -2621,6 +2621,41 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
     task.abort();
 }
 
+#[tokio::test]
+async fn responses_stream_non_sse_content_type_is_actionable_502() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let app = Router::new().fallback(|req: Request| async move {
+        let ct = if req.uri().path().ends_with("/json") {
+            "application/json"
+        } else {
+            "text/html"
+        };
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, ct)],
+            Json(json!({"ok": true})),
+        )
+            .into_response()
+    });
+    let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+    let gateway = Gateway::start_with(&base, &[]).await;
+    let response = client()
+        .post(gateway.url("/v1/responses"))
+        .json(&json!({"model":"gpt-5", "stream":true, "input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "invalid_upstream_content_type");
+    assert_eq!(
+        body["error"]["message"],
+        "Magpie-Rust: upstream returned text/html instead of text/event-stream for a streaming Responses request"
+    );
+    task.abort();
+}
+
 #[path = "gateway/block_patterns.rs"]
 mod block_patterns;
 
