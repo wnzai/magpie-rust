@@ -1,3 +1,5 @@
+mod bun;
+mod bun_setup;
 mod events;
 pub(crate) mod gateway;
 pub(super) mod install;
@@ -33,6 +35,10 @@ pub(super) struct Named {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Inspect the locally available Bun runtime without downloading or changing it.
+    Bun,
+    /// Download and verify a private Bun 1.5.0 runtime for this OS user.
+    SetupBun,
     /// Verify and unpack a local npm tarball for review without running code.
     Unpack {
         archive: PathBuf,
@@ -383,6 +389,8 @@ impl Approval {
 
 pub(super) async fn run(command: Command) -> Result<Value> {
     match command {
+        Command::Bun => Ok(bun::report()),
+        Command::SetupBun => bun_setup::run().await,
         Command::Unpack {
             archive,
             integrity,

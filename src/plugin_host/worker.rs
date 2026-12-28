@@ -8,6 +8,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
+
 use std::{
     ffi::OsStr,
     fs,
@@ -24,6 +25,88 @@ use tokio::{
 };
 
 const IO: &str = "cannot prepare local plugin worker";
+
+/// Owns the OS process-tree boundary for one Bun worker.  This is deliberately
+/// created per child so stopping a worker can never signal an unrelated PID or
+/// process group.
+struct ProcessTree {
+    #[cfg(unix)]
+    pgid: libc::pid_t,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+}
+
+impl ProcessTree {
+    #[cfg(unix)]
+    fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
+        let pid = child.id().ok_or(IO)? as libc::pid_t;
+        // setpgid in pre_exec made the child the group leader.  Check it here
+        // so a failed setup never leaves a worker outside our boundary.
+        if unsafe { libc::getpgid(pid) } != pid {
+            return Err(IO);
+        }
+        Ok(Self { pgid: pid })
+    }
+
+    #[cfg(windows)]
+    fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, HANDLE, TRUE},
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        };
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(IO);
+        }
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            ) == TRUE
+        };
+        let assigned = configured
+            && child.raw_handle().is_some_and(|handle| unsafe {
+                AssignProcessToJobObject(job, handle as HANDLE) == TRUE
+            });
+        if !assigned {
+            unsafe { CloseHandle(job) };
+            return Err(IO);
+        }
+        let job = unsafe {
+            std::os::windows::io::OwnedHandle::from_raw_handle(
+                job as std::os::windows::io::RawHandle,
+            )
+        };
+        Ok(Self { _job: job })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn after_spawn(_child: &tokio::process::Child) -> Result<Self> {
+        Ok(Self {})
+    }
+}
+
+// Windows closes its kill-on-close job via OwnedHandle. On Unix, sweep
+// the group immediately on leader exit, cancellation or supervisor drop.
+#[cfg(unix)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // SAFETY: the spawned group leader has a verified positive PGID.
+        unsafe {
+            libc::kill(-self.pgid, libc::SIGKILL);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 const NO_BUN: &str = "Bun unavailable; install Bun and put its directory on PATH, or install a user- or root-owned, non-world-writable copy at ~/.bun/bin/bun, /opt/homebrew/bin/bun, or /usr/local/bin/bun";
 #[cfg(not(target_os = "macos"))]
@@ -43,7 +126,7 @@ const UNSAFE_BUN_HINT: &str = "Skipped an unverified macOS fallback Bun binary. 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 const MAX_SYMLINK_HOPS: usize = 16;
 
-fn is_executable_file(path: &std::path::Path) -> bool {
+pub(super) fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -398,16 +481,15 @@ fn macos_fallback_config() -> Option<FallbackConfig> {
 }
 
 pub(super) fn bun() -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").ok_or(NO_BUN)?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
     #[cfg(target_os = "macos")]
-    {
+    let existing = {
         let fallback = std::cell::LazyCell::new(macos_fallback_config);
         resolve_runtime(Some(&path), || fallback.as_ref())
-    }
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        find_on_path(&path).ok_or(NO_BUN)
-    }
+    let existing = find_on_path(&path).ok_or(NO_BUN);
+    existing.or_else(|issue| super::bun_setup::managed().ok_or(issue))
 }
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -481,6 +563,8 @@ fn spawn_script_with_bun(
     fs::write(&script, program).map_err(|_| IO)?;
     let mut command = Command::new(bun);
     command.env_clear();
+    #[cfg(unix)]
+    command.process_group(0);
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
@@ -521,6 +605,13 @@ fn spawn_script_with_bun(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| NO_BUN)?;
+    let tree = match ProcessTree::after_spawn(&child) {
+        Ok(tree) => tree,
+        Err(err) => {
+            let _ = child.start_kill();
+            return Err(err);
+        }
+    };
     let stdin = child.stdin.take().ok_or(IO)?;
     let stdout = child.stdout.take();
     // Keep ownership of the process and snapshot even if the HTTP request
@@ -528,8 +619,9 @@ fn spawn_script_with_bun(
     let (cancel, cancelled) = oneshot::channel();
     let done = tokio::spawn(async move {
         let status = tokio::select! {
-            status = child.wait() => status,
+            status = child.wait() => { drop(tree); status },
             _ = cancelled => {
+                drop(tree);
                 let _ = child.start_kill();
                 child.wait().await
             }
@@ -640,6 +732,43 @@ mod tests {
             user_home: Some(root.join("home")),
             homebrew_prefixes: vec![root.join("opt/homebrew"), root.join("usr/local")],
             root_stop: root.to_path_buf(),
+        }
+    }
+
+    #[tokio::test]
+    async fn process_tree_releases_descendant_pipe_on_exit_and_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for cancel in [false, true] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "sleep 30 & echo R; read line"])
+                .process_group(0)
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            let tree = ProcessTree::after_spawn(&child).unwrap();
+            let mut pipe = child.stdout.take().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut marker = [0; 2];
+            pipe.read_exact(&mut marker).await.unwrap();
+            if cancel {
+                drop(tree);
+                child.wait().await.unwrap();
+            } else {
+                input.write_all(b"end\n").await.unwrap();
+                child.wait().await.unwrap();
+                drop(tree);
+            }
+            // EOF proves no descendant retained the pipe, even before init
+            // has reaped its zombie. PID probing is racy in containers.
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), pipe.read(&mut marker))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
         }
     }
 
