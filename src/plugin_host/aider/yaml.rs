@@ -28,17 +28,30 @@ struct Line<'a> {
     end: &'a str,
 }
 
-// What indented lines after a top-level entry or sequence item may be.
+// What may follow a value on later lines.
 #[derive(Clone, Copy, PartialEq)]
-enum Owner {
-    // a key magpie-rust manages: nothing may follow it
-    Managed,
-    // an empty value or a mapping item: a nested block may follow
-    Nested,
+enum Next {
+    // an empty value: a nested block may follow
+    Open,
     // a block scalar's content
     Block,
-    // a complete one-line value
+    // nothing: the value is complete on its line
     Done,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Map,
+    Seq,
+}
+
+// Indentation of the nested blocks of one top-level entry.
+#[derive(Default)]
+struct Nest {
+    levels: Vec<(usize, Level)>,
+    open: bool,
+    // a block scalar: its parent's indentation and its content's, once seen
+    block: Option<(usize, Option<usize>)>,
 }
 
 struct Doc<'a> {
@@ -162,11 +175,8 @@ fn managed_at(doc: &Doc, line: usize) -> Option<usize> {
 }
 
 fn parse(input: &str) -> Result<Doc<'_>, &'static str> {
-    // PyYAML rejects tabs in separators and in plain scalars.
-    if input.contains('\t') {
-        return Err(UNSUPPORTED);
-    }
-    if input.chars().any(bad_char) {
+    // PyYAML rejects tabs in many places Aider users would not expect
+    if input.chars().any(|c| c == '\t' || bad_char(c)) {
         return Err(CHARS);
     }
     let mut lines = Vec::new();
@@ -194,73 +204,73 @@ fn parse(input: &str) -> Result<Doc<'_>, &'static str> {
     }
     let mut seen = BTreeSet::new();
     let mut entries = [None; 4];
-    let mut last_block = false;
-    // the entry later indented lines belong to, and whether a compact block
-    // sequence may follow it at column 0
-    let mut owner: Option<Owner> = None;
-    let mut seq_ok = false;
+    // None before the first entry; Some(true) inside a managed one
+    let mut managed: Option<bool> = None;
+    let mut nest = Nest::default();
+    // a compact sequence may follow at column 0
+    let mut compact = false;
     for (i, line) in lines.iter().enumerate() {
         let text = line.text;
-        let body = text.trim_start_matches([' ', '\t']);
+        let body = text.trim_start_matches(' ');
         if body.is_empty() {
             continue;
         }
-        let indent = &text[..text.len() - body.len()];
-        if !indent.is_empty() {
-            if indent.contains('\t') {
+        let n = text.len() - body.len();
+        if let Some((parent, content)) = nest.block {
+            if content.map_or(n > parent, |c| n >= c) {
+                nest.block = Some((parent, Some(content.unwrap_or(n))));
+                continue;
+            }
+            nest.block = None;
+            if n > parent && !body.starts_with('#') {
                 return Err(UNSUPPORTED);
             }
-            match owner {
-                _ if body.starts_with('#') => {}
-                Some(Owner::Managed) => return Err(VALUE),
-                Some(Owner::Nested | Owner::Block) => {}
-                Some(Owner::Done) | None => return Err(UNSUPPORTED),
-            }
-            continue;
         }
         if body.starts_with('#') {
             continue;
         }
-        if let Some(item) = text.strip_prefix('-')
-            && (item.is_empty() || item.starts_with(' '))
-        {
-            match owner {
-                Some(Owner::Managed) => return Err(VALUE),
-                _ if seq_ok => {}
+        if n > 0 {
+            match managed {
+                Some(true) => return Err(VALUE),
+                Some(false) => nest.line(n, body)?,
+                None => return Err(UNSUPPORTED),
+            }
+            compact = false;
+            continue;
+        }
+        if body == "-" || body.starts_with("- ") {
+            match managed {
+                Some(true) => return Err(VALUE),
+                _ if compact => {}
                 _ => return Err(UNSUPPORTED),
             }
-            let item = item.trim_start_matches(' ');
-            if item.starts_with(['-', '?', '\t']) {
-                return Err(UNSUPPORTED);
-            }
-            let kind = match split_key(item) {
-                Some((_, value)) => match other_value(value)? {
-                    Owner::Block => Owner::Block,
-                    _ => Owner::Nested,
-                },
-                None if item.is_empty() || item.starts_with('#') => Owner::Nested,
-                None => other_value(item)?,
+            nest = Nest {
+                levels: vec![(0, Level::Seq)],
+                ..Nest::default()
             };
-            last_block = kind == Owner::Block;
-            owner = Some(kind);
+            nest.item(0, body)?;
             continue;
         }
         let (name, value) = split_key(text).ok_or(UNSUPPORTED)?;
         if ALIASES.contains(&name) || !seen.insert(name) {
             return Err(DUPLICATE);
         }
-        let kind = match KEYS.iter().position(|k| *k == name) {
-            Some(k) => {
-                scalar_end(value)?;
-                entries[k] = Some(i);
-                Owner::Managed
-            }
-            None => other_value(value)?,
+        nest = Nest {
+            levels: vec![(0, Level::Map)],
+            ..Nest::default()
         };
-        last_block = kind == Owner::Block;
-        seq_ok = kind == Owner::Nested;
-        owner = Some(kind);
+        if let Some(k) = KEYS.iter().position(|k| *k == name) {
+            scalar_end(value)?;
+            entries[k] = Some(i);
+            managed = Some(true);
+            compact = false;
+        } else {
+            managed = Some(false);
+            nest.value(0, value)?;
+            compact = nest.open;
+        }
     }
+    let last_block = nest.block.is_some();
     Ok(Doc {
         lines,
         nl: if crlf { "\r\n" } else { "\n" },
@@ -310,7 +320,12 @@ fn scalar_end(value: &str) -> Result<usize, &'static str> {
     let end = match value.chars().next() {
         None | Some('#') => return Ok(0),
         Some(q @ ('"' | '\'')) => quoted_end(value, q).ok_or(VALUE)?,
-        Some(c) if "-?:,[]{}&*!|>%@`".contains(c) => return Err(VALUE),
+        Some('-' | '?' | ':') if value[1..].starts_with([' ', '\t']) || value.len() == 1 => {
+            return Err(VALUE);
+        }
+        Some(c) if ",[]{}&*!|>%@`".contains(c) || value.starts_with("<<") => {
+            return Err(VALUE);
+        }
         Some(_) => {
             let stop = value
                 .find(" #")
@@ -350,30 +365,99 @@ fn quoted_end(value: &str, quote: char) -> Option<usize> {
     None
 }
 
+impl Nest {
+    /// An indented line of an unmanaged entry, at indentation `n`. Only
+    /// sequence items and `key: value` lines at known indentations are
+    /// accepted; plain multi-line scalars are refused.
+    fn line(&mut self, n: usize, body: &str) -> Result<(), &'static str> {
+        let item = body == "-" || body.starts_with("- ");
+        let kind = if item { Level::Seq } else { Level::Map };
+        while self.levels.last().is_some_and(|&(i, _)| i > n) {
+            self.levels.pop();
+            self.open = false;
+        }
+        // a mapping key after a compact sequence at its own indentation
+        let len = self.levels.len();
+        if kind == Level::Map
+            && len >= 2
+            && self.levels[len - 1] == (n, Level::Seq)
+            && self.levels[len - 2] == (n, Level::Map)
+        {
+            self.levels.pop();
+            self.open = false;
+        }
+        let &(top, top_kind) = self.levels.last().ok_or(UNSUPPORTED)?;
+        if n > top || (n == top && top_kind == Level::Map && kind == Level::Seq) {
+            if !self.open {
+                return Err(UNSUPPORTED);
+            }
+            self.levels.push((n, kind));
+        } else if n < top || top_kind != kind {
+            return Err(UNSUPPORTED);
+        }
+        if item {
+            self.item(n, body)
+        } else {
+            let (_, value) = split_key(body).ok_or(UNSUPPORTED)?;
+            self.value(n, value)
+        }
+    }
+
+    /// A sequence item `- ...` whose dash is at column `n`.
+    fn item(&mut self, n: usize, body: &str) -> Result<(), &'static str> {
+        let rest = body[1..].trim_start_matches(' ');
+        let col = n + body.len() - rest.len();
+        if rest.is_empty() || rest.starts_with('#') {
+            self.open = true;
+            return Ok(());
+        }
+        if rest.starts_with(['-', '?']) {
+            return Err(UNSUPPORTED);
+        }
+        match split_key(rest) {
+            Some((_, value)) => {
+                self.levels.push((col, Level::Map));
+                self.value(col, value)
+            }
+            None => self.value(n, rest),
+        }
+    }
+
+    /// The value after a key or dash on a line indented `parent`.
+    fn value(&mut self, parent: usize, value: &str) -> Result<(), &'static str> {
+        let next = other_value(value)?;
+        self.open = next == Next::Open;
+        if next == Next::Block {
+            self.block = Some((parent, None));
+        }
+        Ok(())
+    }
+}
+
 /// Checks the one-line start of a value magpie-rust leaves alone, and says
 /// what indented lines may follow it. Anchors, aliases and tags are refused.
-fn other_value(value: &str) -> Result<Owner, &'static str> {
+fn other_value(value: &str) -> Result<Next, &'static str> {
     match value.chars().next() {
-        None | Some('#') => Ok(Owner::Nested),
-        Some('[' | '{') => flow_closed(value).map(|()| Owner::Done),
+        None | Some('#') => Ok(Next::Open),
+        Some('[' | '{') => flow_closed(value).map(|()| Next::Done),
         Some('|' | '>') => {
-            let flags = value[1..].split(' ').next().unwrap_or_default();
-            if !matches!(
-                flags.as_bytes(),
-                [] | [b'+' | b'-' | b'1'..=b'9']
-                    | [b'+' | b'-', b'1'..=b'9']
-                    | [b'1'..=b'9', b'+' | b'-']
-            ) {
+            let flags = &value[1..];
+            let rest = flags.trim_start_matches(|c: char| matches!(c, '+' | '-' | '1'..='9'));
+            let after = rest.trim_start_matches(' ');
+            // at most a chomping and an indentation indicator (`+2`); a
+            // comment after them may be any length
+            let header = &flags[..flags.len() - rest.len()];
+            if header.len() > 2
+                || header.matches(['+', '-']).count() > 1
+                || header.matches(|c: char| c.is_ascii_digit()).count() > 1
+                || !(after.is_empty() || (after.starts_with('#') && after.len() < rest.len()))
+            {
                 return Err(UNSUPPORTED);
             }
-            let rest = value[1 + flags.len()..].trim_start_matches(' ');
-            if !rest.is_empty() && !rest.starts_with('#') {
-                return Err(UNSUPPORTED);
-            }
-            Ok(Owner::Block)
+            Ok(Next::Block)
         }
         Some(_) => scalar_end(value)
-            .map(|_| Owner::Done)
+            .map(|_| Next::Done)
             .map_err(|_| UNSUPPORTED),
     }
 }
@@ -463,7 +547,8 @@ dark-mode: true\n\
 read:\n  - CONVENTIONS.md\n\
 note: \"model: not a key\"\n\
 # model: old\n\
-prompt: |\n  model: fake\n  more\n";
+prompt: |\n  model: fake\n  more\n\
+nested:\n  inner: |+2 # a long comment after the block flags is fine\n      model: x\n  other: 1\n";
 
     #[test]
     fn empty_file_gets_four_keys_and_restores_to_nothing() {
@@ -624,13 +709,6 @@ prompt: |\n  model: fake\n  more\n";
             "model: x\nmodel: y\n",
             "openai_api_key: sk-mine\n",
             "show_model_warnings: true\n",
-            "a:\n\t- x\n",
-            "model: gpt-5\t# tab comment\n",
-            "model:\told\n",
-            "model: \told\n",
-            "a: [1, 2}\n",
-            "a: {b: [a, b}}\n",
-            "a: |++\n",
             "a: [1,\n  2]\n",
             "a: [1,\nmodel: x]\n",
             "a: {b: c # x\n  }\n",
@@ -646,9 +724,21 @@ prompt: |\n  model: fake\n  more\n";
             "a: x\n  continued\n",
             "a: x: y\n",
             "a: |2-x\n",
+            "a: [1, 2}\n",
+            "a: {b: [a, b}}\n",
+            "a: |+-\n  x\n",
+            "a: |22\n  x\n",
+            "a:\n  b: \"open\nmodel: x\"\n",
+            "a:\n  b: [1,\nmodel: x]\n",
+            "read:\n  - 'o\nopenai-api-key: k'\n",
+            "a:\n  ? b\n",
+            "a: >-\n  f\n note: {a: b}\n",
+            "a: |\n  blk\n map-tokens: true\n",
+            "dark-mode:\n  - a\n note: x\n",
+            "note:\n  - a\n- a\n",
+            "b: <<\n",
             "a: 1\n openai-api-key: k\n",
             "a: {b: c}\n model: x\n",
-            "a:\tx\n",
         ] {
             let err = wire(input).unwrap_err();
             assert!(
@@ -664,6 +754,10 @@ prompt: |\n  model: fake\n  more\n";
             "a: 1\r\nb: 2\n",
             "a: \u{0}\n",
             "a: 1\r",
+            "a:\tx\n",
+            "a:\n\t- x\n",
+            "a: b\t# c\n",
+            "model: gpt-5\t# tab comment\n",
         ] {
             assert_eq!(wire(input), Err(CHARS), "{input:?}");
         }
@@ -706,7 +800,6 @@ prompt: |\n  model: fake\n  more\n";
             "model:\n  sub: 1\n",
             "model: \"open\n",
             "model: 'x' y\n",
-            "model: -x\n",
             "model: \"x\"# c\n",
         ] {
             assert_eq!(wire(input), Err(VALUE), "{input:?}");
