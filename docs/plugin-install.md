@@ -1,0 +1,40 @@
+# Install a Magpie plugin · 安装 Magpie 插件
+
+[中文](#中文) · [Compatibility](community-compatibility.md) · [MCP clients](mcp-client.md)
+
+Use a build that shows `[PACKAGE]` in `magpie-rust plugin add --help`. On older releases follow the [manual Calc guide](calc-quickstart.md).
+
+## From a package name to a working tool
+
+~~~sh
+magpie-rust plugin add @magpie-community/tools-calc@0.1.1
+~~~
+
+This downloads a package for review. The CLI uses the Magpie community dist index for `@magpie-community/` names and the public npm registry for other names. Omit the version for latest. `plugin install` is an alias. Add `--dry-run` to download and validate without installing, or `--integrity sha512-…` to supply a separate trusted pin. The index and package can come from the same publisher. Matching hashes do not certify the publisher or code.
+
+Look at `source.path`, review the files and imports and compare `source.sha256`. Only after review, replace DIGEST with those 64 hexadecimal characters. Use one configuration root for every step.
+
+~~~sh
+magpie-rust plugin host trust --name calc --sha256 DIGEST
+magpie-rust plugin host enable --name calc
+magpie-rust mcp add math --plugin calc --client claude
+magpie-rust mcp doctor --probe math --strict
+~~~
+
+[Connect the client](mcp-client.md) and ask it to calculate `17.50 * 3 - 2` with the tool. Expect 50.50. Discovery alone never proves execution.
+
+To review your own source, pass an explicit local path, e.g. `plugin add ./package`. This inspects the existing directory in place. Include its path in the trust command. For a package with a separate middleware file use [explicit entry selection](community-compatibility.md). For an upgrade, download the new version and pass its path to [plugin host update](plugin-host.md). Uninstalling a registration leaves the downloaded files for inspection and other registrations.
+
+## Execution boundaries
+
+Installation verifies the archive and manifest before publishing a new directory. It never runs lifecycle scripts, installs dependencies, grants permissions or starts Bun. Only self-contained supported entries can be installed this way. Pages, agent runtimes, custom sign-in flows and external dependencies may need the original host. An existing model route still uses `plugin add --gateway URL --model provider/model`.
+
+**Bun plugins run with your OS privileges.** A private copy, temporary home, cleared environment and digest checks do not prevent arbitrary file or network access. Do not run untrusted packages. An embedded page's browser sandbox would not isolate a Bun service.
+
+## 中文
+
+先用 `magpie-rust plugin add --help` 确认当前版本有 `[PACKAGE]` 参数。按上面第一条命令安装原版 Calc。省略版本时选最新，社区包从 Magpie 社区的 dist 发布分支获取，其他包从 npm 获取。可加 `--dry-run` 临时下载并校验，或用 `--integrity` 指定独立可信的 SHA-512。摘要一致不能证明代码可信。
+
+查看 `source.path` 下的文件和依赖。审阅通过后，把第二组命令中的 DIGEST 换成 `source.sha256` 的 64 位十六进制值。使用相同配置目录依次授权、启用、登记和检查，再[接入客户端](mcp-client.md)。让客户端使用计算器计算三件 17.50 元商品减去 2 元优惠，预期 50.50 元。
+
+安装时不运行脚本、不安装依赖、不自动授权。Bun 使用当前用户的系统权限，临时目录和清理环境变量不能阻止文件和网络访问。仅运行可信插件。页面、代理程序、特殊登录流程和需要额外依赖的包可能仍需要原版。传入 `./package` 只检查本地目录，授权时需带路径。更新时先下载新版，再把目录传给 `plugin host update`。注销插件不会删除下载的文件，以免影响其他注册。

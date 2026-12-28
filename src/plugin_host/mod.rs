@@ -1,5 +1,6 @@
 mod events;
 pub(crate) mod gateway;
+pub(super) mod install;
 mod mcp;
 mod middleware;
 mod options;
@@ -55,7 +56,8 @@ pub(super) enum Command {
     Trust {
         #[command(flatten)]
         plugin: Named,
-        path: PathBuf,
+        /// Omit for an installed package addressed by the reviewed digest.
+        path: Option<PathBuf>,
         /// Exact SHA-256 from inspect. Re-trusting replaces the previous approval.
         #[arg(long)]
         sha256: String,
@@ -211,6 +213,29 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             if !valid_name(&plugin.name) {
                 return Err("expected 1–24 letters, digits, underscores or hyphens for --name");
             }
+            let source_path = match source_path {
+                Some(path) => path,
+                None => {
+                    if middleware_entry
+                        || sha256.len() != 64
+                        || !sha256.bytes().all(|c| c.is_ascii_hexdigit())
+                    {
+                        return Err(
+                            "provide an explicit path for a separate middleware entry or a valid installed digest",
+                        );
+                    }
+                    if entries.contains_key(&plugin.name) {
+                        return Err(
+                            "plugin name already registered; use plugin host update to switch versions",
+                        );
+                    }
+                    let dir = path.with_file_name("plugin-packages");
+                    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                        return Err("no installed package directory");
+                    }
+                    dir.join(&sha256)
+                }
+            };
             let approval = source::select(&source_path, None, middleware_entry)?;
             if approval.sha256 != sha256 {
                 return Err("digest differs from --sha256, inspect and review the plugin again");

@@ -1,5 +1,7 @@
 # Local Bun plugins
 
+[Install a community package by name](plugin-install.md)
+
 [Community packages, skill grants and Chat scopes](community-compatibility.md)
 
 [Try Calc from download through disconnect](calc-quickstart.md)

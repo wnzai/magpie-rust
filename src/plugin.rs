@@ -56,12 +56,21 @@ enum PluginCmd {
     },
     /// List qualified model IDs from the specified original gateway.
     Discover(GatewayArgs),
-    /// Register one exact model as plugin/<provider>/<model>.
+    /// Install a package for review, or register an original gateway model.
+    #[command(visible_alias = "install")]
     Add {
-        #[command(flatten)]
-        gateway: GatewayArgs,
-        #[arg(long)]
-        model: String,
+        /// Community or npm package (optionally @version), or an existing local path.
+        #[arg(conflicts_with_all = ["gateway","model","key_env"])]
+        package: Option<String>,
+        /// Pin a trusted sha512 integrity value for the downloaded package.
+        #[arg(long, requires = "package")]
+        integrity: Option<String>,
+        #[arg(long, required_unless_present = "package", requires = "model")]
+        gateway: Option<String>,
+        #[arg(long, requires = "gateway")]
+        key_env: Option<String>,
+        #[arg(long, requires = "gateway")]
+        model: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -451,6 +460,15 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
     if let PluginCmd::Host(host) = command {
         return plugin_host::run(host).await;
     }
+    if let PluginCmd::Add {
+        package: Some(spec),
+        integrity,
+        dry_run,
+        ..
+    } = command
+    {
+        return plugin_host::install::run(&spec, integrity.as_deref(), dry_run).await;
+    }
     if let PluginCmd::List { dir } = command {
         return inspect(home, dir);
     }
@@ -478,8 +496,15 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
         PluginCmd::Add {
             gateway,
             model,
+            key_env,
             dry_run,
+            ..
         } => {
+            let gateway = GatewayArgs {
+                gateway: gateway.ok_or("missing gateway")?,
+                key_env,
+            };
+            let model = model.ok_or("missing model")?;
             if !qualified(&model) {
                 return Err("expected a qualified provider/model ID");
             }

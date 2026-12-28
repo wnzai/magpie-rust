@@ -185,13 +185,13 @@ fn extract(bytes: &[u8], root: &Path) -> Result<(Vec<String>, usize)> {
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn publish(stage: &Path, destination: &Path) -> Result<()> {
+pub(super) fn publish(stage: &Path, destination: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, stage, CWD, destination, RenameFlags::NOREPLACE).map_err(|_| OUTPUT)
 }
 
 #[cfg(windows)]
-fn publish(stage: &Path, destination: &Path) -> Result<()> {
+pub(super) fn publish(stage: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |path: &Path| {
@@ -210,7 +210,7 @@ fn publish(stage: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
-fn publish(_: &Path, _: &Path) -> Result<()> {
+pub(super) fn publish(_: &Path, _: &Path) -> Result<()> {
     Err("atomic no-replace directory moves are unsupported on this platform")
 }
 
