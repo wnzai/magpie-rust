@@ -652,7 +652,7 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
             Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac
         ) {
             // The rows /v1/models serves, read from the local registry only.
-            let catalog = crate::model_catalog(&reg, false, None);
+            let catalog = crate::model_catalog(&reg, Some(kind.package().id), false, None);
             return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
         }
     }
@@ -662,7 +662,7 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
     ) && matches!(action, Action::Status)
     {
         let reg = crate::registry::load().map_err(|_| "cannot read the gateway registry")?;
-        let catalog = crate::model_catalog(&reg, false, None);
+        let catalog = crate::model_catalog(&reg, Some(kind.package().id), false, None);
         return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
     }
     apply(kind, action, home)

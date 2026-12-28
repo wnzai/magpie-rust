@@ -34,6 +34,9 @@ pub struct ImportMagpieArgs {
     /// Skip importing OAuth subscription logins from `logins.json`.
     #[arg(long)]
     pub no_logins: bool,
+    /// Skip sibling settings.json model picker preferences.
+    #[arg(long)]
+    pub no_visibility: bool,
     /// Preview providers that would be imported without writing `magpie.json`.
     #[arg(long)]
     pub dry_run: bool,
@@ -281,7 +284,10 @@ fn extract_quota_groups(obj: &serde_json::Map<String, Value>) -> Vec<QuotaGroup>
 }
 
 /// Parses an original Magpie `providers.json` document into Magpie-Rust `Provider`s.
-pub fn parse_magpie_providers(text: &str) -> Result<(Vec<Provider>, Vec<String>), String> {
+fn parse_magpie_providers(
+    text: &str,
+    names: &mut crate::visibility::Names,
+) -> Result<(Vec<Provider>, Vec<String>), String> {
     let root: Value =
         serde_json::from_str(text).map_err(|e| format!("invalid providers.json: {e}"))?;
     let list = match &root {
@@ -341,6 +347,7 @@ pub fn parse_magpie_providers(text: &str) -> Result<(Vec<Provider>, Vec<String>)
             || obj.get("disabled").and_then(Value::as_bool) == Some(true)
             || obj.get("off").and_then(Value::as_bool) == Some(true));
 
+        names.record(raw_name, &name, non_empty_str(obj, &["family"]));
         seen_names.push(name.clone());
         providers.push(Provider {
             name,
@@ -393,10 +400,11 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     });
     let has_oauth_logins = logins_path.as_deref().is_some_and(Path::is_file);
 
+    let mut names = crate::visibility::Names::default();
     let (mut parsed, mut warnings) = if source_path.is_file() {
         let text = fs::read_to_string(&source_path)
             .map_err(|e| format!("cannot read {}: {e}", source_path.display()))?;
-        parse_magpie_providers(&text)?
+        parse_magpie_providers(&text, &mut names)?
     } else if !args.no_logins && has_oauth_logins {
         (Vec::new(), Vec::new())
     } else {
@@ -427,6 +435,16 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
         }
     }
 
+    let rules = if args.no_visibility || !source_path.is_file() {
+        Default::default()
+    } else {
+        crate::visibility::read(
+            &source_path.with_file_name("settings.json"),
+            &names,
+            &mut warnings,
+        )?
+    };
+    let mut picker_changes = Vec::new();
     let mut imported = Vec::new();
     let mut overwritten = Vec::new();
     let mut skipped = Vec::new();
@@ -434,7 +452,9 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     let mut summaries = Vec::new();
 
     let saved_path = if args.dry_run {
-        let reg = registry::load()?;
+        let mut reg = registry::load()?;
+        picker_changes =
+            crate::visibility::merge(&mut reg.model_pickers, rules, args.overwrite, &mut warnings);
         for provider in parsed {
             let name = provider.name.clone();
             let is_oauth = provider.auth == AuthMode::Oauth;
@@ -475,7 +495,13 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
         registry::registry_path()
     } else {
         let (path, ()) = registry::update(|reg| {
-            let mut dirty = false;
+            picker_changes = crate::visibility::merge(
+                &mut reg.model_pickers,
+                rules,
+                args.overwrite,
+                &mut warnings,
+            );
+            let mut dirty = !picker_changes.is_empty();
             for provider in parsed {
                 let name = provider.name.clone();
                 let is_oauth = provider.auth == AuthMode::Oauth;
@@ -530,6 +556,7 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
             "dry_run": args.dry_run,
             "overwrite": args.overwrite,
             "no_logins": args.no_logins,
+            "model_picker_changes": picker_changes,
             "imported": imported,
             "overwritten": overwritten,
             "skipped": skipped,
@@ -585,6 +612,9 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
                 );
             }
         }
+    }
+    if !picker_changes.is_empty() {
+        println!("  Model picker changes for {}", picker_changes.join(", "));
     }
     for warn in &warnings {
         println!("  warning: {warn}");
@@ -677,7 +707,8 @@ mod tests {
             ]
         });
 
-        let (providers, warnings) = parse_magpie_providers(&sample.to_string()).unwrap();
+        let (providers, warnings) =
+            parse_magpie_providers(&sample.to_string(), &mut Default::default()).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(providers.len(), 2);
 
