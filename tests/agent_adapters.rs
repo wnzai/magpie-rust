@@ -1,4 +1,6 @@
-//! MAGPIE_TEST_AIDER_TGZ and MAGPIE_TEST_FREEFALL_TGZ optionally supply the original archives.
+//! MAGPIE_TEST_AIDER_TGZ, MAGPIE_TEST_FREEFALL_TGZ and MAGPIE_TEST_AGENT_DIST (a folder with
+//! agent-rhino9-ai.tgz, agent-type4me.tgz and agent-opencodereview.tgz) optionally supply the
+//! original archives.
 //! No network, Bun, installed Aider or daily configuration required.
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
@@ -173,4 +175,91 @@ fn original_freefall_package_and_removal() {
     fs::remove_dir_all(pkg).unwrap();
     cli(h, &["agent", "freefall", "disconnect"], true);
     assert!(!config.exists());
+}
+
+#[test]
+fn original_json_agent_packages_and_removal() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let dist = Path::new(&dist);
+    for (id, sri, pin, config, expect) in [
+        (
+            "rhino9-ai",
+            "sha512-uxG+damJSWVA/xekwM1uicSkGYncjokY6DrLuYc8RwAX+KbRVOZ/HSTU6AEQ5x2GSk46W8cglD89YsvSqbQiyw==",
+            "98180f8c358805399ebfbda53a0e2fef7677a892ef3f74d07187cbf82df14084",
+            ".config/rhino9-magpie/settings.json",
+            "\"baseUrl\": \"http://127.0.0.1:9887\"",
+        ),
+        (
+            "type4me",
+            "sha512-hlMFSSoVx2fw0ORjsk0rJPd2IUOHsz4+A0oJLMSAqsqhnpqfqY2aIwD0Lb7vWuaK1tEcZxgbuYG3dNjXTbNQ0g==",
+            "19a019e46e85c22a3b42351d813795743c4a62e1c007485690da01219205cc8e",
+            "Library/Application Support/Type4Me/magpie-agent.json",
+            "\"baseURL\": \"http://127.0.0.1:9887/v1\"",
+        ),
+        (
+            "opencodereview",
+            "sha512-EZqS7KthCZf5WEc1BDpcHzxqvyPe8E8Ya4laqhRdoZAWU5vNMxA+iuwDBIjDsyIsPbNa/8gLKWkDVn3jdgroRw==",
+            "e90f03e03e6cdf95307a007a33941dc5f9dba266f35a153360affa186f58f478",
+            ".opencodereview/config.json",
+            "\"protocol\": \"anthropic\"",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        let pkg = h.join(".config/magpie-rust/plugin-packages").join(pin);
+        fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        let tar = dist.join(format!("agent-{id}.tgz"));
+        let report = cli(
+            h,
+            &[
+                "plugin",
+                "host",
+                "unpack",
+                tar.to_str().unwrap(),
+                "--integrity",
+                sri,
+                "--dir",
+                pkg.to_str().unwrap(),
+                "--json",
+            ],
+            true,
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&report).unwrap()["source"]["sha256"],
+            pin
+        );
+        let target = h.join(config);
+        let request = |action: &str, ok: bool| {
+            cli(
+                h,
+                &[
+                    "agent",
+                    id,
+                    action,
+                    "--model",
+                    "demo/alpha",
+                    "--listen",
+                    "127.0.0.1:9887",
+                ],
+                ok,
+            )
+        };
+        request("preview", true);
+        assert!(!target.exists());
+        request("connect", true);
+        let wired = fs::read_to_string(&target).unwrap();
+        assert!(
+            wired.contains(expect) && wired.contains("demo/alpha"),
+            "{id}"
+        );
+        let entry = pkg.join(format!("{id}.agent.js"));
+        fs::write(&entry, "changed").unwrap();
+        request("connect", false);
+        assert_eq!(fs::read_to_string(&target).unwrap(), wired);
+        fs::remove_dir_all(pkg).unwrap();
+        cli(h, &["agent", id, "disconnect"], true);
+        assert!(!target.exists(), "{id}");
+    }
 }
