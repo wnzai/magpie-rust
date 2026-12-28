@@ -206,6 +206,9 @@ impl Worker {
     }
 }
 
+// A streaming validator can return token counts without retaining a JSON
+// tree. Materialize it only for an enabled event hook, preserving raw bytes
+// and the original usage accounting when the hook leaves the event alone.
 fn event_body(chunk: &mut Chunk) -> Result<Option<&mut Value>> {
     if chunk.parsed.is_none() {
         let raw = chunk

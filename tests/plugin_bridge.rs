@@ -1641,7 +1641,10 @@ async fn middleware_event_tool_calls_repairs_stream_and_preserves_invariants() {
             .unwrap();
         if matches!(
             trigger,
-            "TRIGGER_DROP_FINISH" | "TRIGGER_RENAME" | "TRIGGER_CHANGE_ID" | "TRIGGER_OMIT_ON_FINISH"
+            "TRIGGER_DROP_FINISH"
+                | "TRIGGER_RENAME"
+                | "TRIGGER_CHANGE_ID"
+                | "TRIGGER_OMIT_ON_FINISH"
         ) {
             sender
                 .send(format!(
