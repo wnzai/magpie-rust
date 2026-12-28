@@ -5,7 +5,15 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.14.4] - 2026-12-28
+## [0.14.5] - 2026-12-28
+
+v0.14.4 was tagged but never published because its Linux release build failed. Its changes ship in v0.14.5.
+
+### Fixed
+
+- **Bun runtime re-check** — A managed Bun binary rewritten within one filesystem ctime tick is hashed again instead of passing a cached check.
+
+## [0.14.4] - 2026-12-28 [YANKED]
 
 ### Added
 
