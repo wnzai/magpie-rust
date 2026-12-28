@@ -581,3 +581,35 @@ fn env_only_conflict_is_visible_and_stops_batch_reset() {
     fails(&h.path, &["reset"]);
     assert_eq!(h.read(), before);
 }
+
+#[test]
+fn bind_and_reset_keep_unknown_registry_fields_and_prior_routes() {
+    let h = connected(Some(ORIGINAL));
+    ok(&h.path, &["reset"]);
+    ok(&h.path, &["claude", "demo/claude-haiku-4-5", "--no-wire"]);
+    let registry = h.path.join(".config/magpie-rust/magpie.json");
+    let mut v: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    v["future_top"] = json!("TOP_NUMBER");
+    v["providers"]["demo"]["future_provider"] = json!("PROVIDER_NUMBER");
+    let top = "123456789012345678901234567890";
+    let nested = "987654321012345678909876543210";
+    let raw = v
+        .to_string()
+        .replace("\"TOP_NUMBER\"", top)
+        .replace("\"PROVIDER_NUMBER\"", nested);
+    fs::write(&registry, raw).unwrap();
+    for (args, model) in [
+        (
+            &["claude", "demo/claude-opus-5-5"][..],
+            "demo/claude-opus-5-5",
+        ),
+        (&["reset", "--dry-run"], "demo/claude-opus-5-5"),
+        (&["reset", "claude"], "demo/claude-haiku-4-5"),
+    ] {
+        ok(&h.path, args);
+        let text = fs::read_to_string(&registry).unwrap();
+        assert!(text.contains(top) && text.contains(nested));
+        let reg: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reg["agent_routes"]["claude"], model);
+    }
+}

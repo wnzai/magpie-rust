@@ -250,6 +250,12 @@ you need:
    A conflict stops the entire reset before any client is changed. The preview
    checks content only. The actual reset rechecks under lock and tests permissions.
 
+   New bindings record the previous gateway route. Reset restores that route
+   or removes the binding if there was no earlier route. Rebinding keeps the
+   original restore point. A route edited separately stops the whole reset.
+   Older backups with no route history restore files and leave the route in
+   place with a notice. The preview lists route changes under `would_restore_routes`.
+
    Unchanged files are restored byte for byte or removed if created by the gateway.
    Claude, Codex, OpenCode and Gemini can keep later edits to unrelated settings
    when the backup and managed fields still match. OpenCode accepts JSONC.
@@ -262,6 +268,8 @@ you need:
    还原四个内置客户端，或用 `magpie-rust reset claude` 只还原 Claude。重启相应客户端后生效。
    四个客户端都会保留后来修改的无关设置。Gemini 会一起核对设置和 .env。
    单独生成的 Codex 配置文件如果被改动，会停止还原以免误删。
+   新版接入会记住首次接入前的网关路由。还原时会切回原路由，原来没有就移除。
+   旧备份如果缺少路由记录，会提示并保留现有路由，仍可还原客户端文件。
    遇到配置冲突会整批停止。订阅、供应商和用量记录都会保留。
 
    Stop the background

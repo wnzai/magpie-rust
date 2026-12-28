@@ -833,7 +833,13 @@ impl File {
             .then(|| patch(self.name, self.before.as_deref(), addr, None))
             .transpose()
     }
-    fn apply_target(&self, addr: SocketAddr, target: Option<&str>) -> io::Result<()> {
+    /// `route` is the agent's gateway route before and after this binding.
+    fn apply_target(
+        &self,
+        addr: SocketAddr,
+        target: Option<&str>,
+        route: Option<(Option<&str>, &str)>,
+    ) -> io::Result<()> {
         self.check_codex_profile()?;
         self.verify_unchanged()?;
         self.ensure_writable()?;
@@ -855,6 +861,22 @@ impl File {
             });
             if let Some(m) = orig_mode {
                 meta["mode"] = json!(m);
+            }
+            let old = self.meta.as_ref().unwrap();
+            match (old.get("route"), route) {
+                // A repeated binding keeps the route from before the first one.
+                (Some(first), Some((_, wrote))) if first.is_object() => {
+                    let mut kept = first.clone();
+                    kept["wrote"] = json!(wrote);
+                    meta["route"] = kept;
+                }
+                // A file wired by `connect` alone never touched the route,
+                // so the route now is still the one from before.
+                (None, Some((before, wrote))) if old.get("target").is_none() => {
+                    meta["route"] = json!({"before": before, "wrote": wrote});
+                }
+                // An older binding left no record: there is nothing to go back to.
+                _ => {}
             }
             write_with_mode(&self.write_path, &patched, false, orig_mode)?;
             write_with_mode(
@@ -879,6 +901,9 @@ impl File {
         });
         if let Some(m) = orig_mode {
             meta["mode"] = json!(m);
+        }
+        if let Some((before, wrote)) = route {
+            meta["route"] = json!({"before": before, "wrote": wrote});
         }
         write_with_mode(&self.backup, original, true, sidecar)?;
         if let Err(err) = write_with_mode(&self.marker, &serde_json::to_vec(&meta)?, true, sidecar)
@@ -954,7 +979,18 @@ pub fn run(
     preview: bool,
 ) -> Result<(), String> {
     let mode = action.as_ref().map(|(_, connect)| *connect);
-    let data = report(home, action, clients_only, preview)?;
+    let data = match action {
+        Some((client, false)) => crate::registry::reset_with_routes(preview, |routes| {
+            report_with(
+                home,
+                Some((client, false)),
+                clients_only,
+                preview,
+                Some(routes),
+            )
+        })?,
+        action => report(home, action, clients_only, preview)?,
+    };
     if json_output {
         println!("{data}");
     } else if let Some(names) = data["would_restore"].as_array() {
@@ -1482,7 +1518,7 @@ impl Drop for ClientWireTransaction {
 /// and select `target` (`<provider>/<model>` or `group/<name>`).
 #[allow(dead_code)]
 pub fn wire_target(home: Option<PathBuf>, agent: &str, target: &str) -> Result<(), String> {
-    let tx = wire_batch_with_rollback(home, &[(agent, Some(target))])?;
+    let tx = wire_batch_with_rollback(home, &[(agent, Some(target))], None)?;
     tx.commit();
     Ok(())
 }
@@ -1491,7 +1527,7 @@ pub fn wire_target(home: Option<PathBuf>, agent: &str, target: &str) -> Result<(
 /// model selection (for same-agent subscription passthrough mode).
 #[allow(dead_code)]
 pub fn wire_passthrough(home: Option<PathBuf>, agent: &str) -> Result<(), String> {
-    let tx = wire_batch_with_rollback(home, &[(agent, None)])?;
+    let tx = wire_batch_with_rollback(home, &[(agent, None)], None)?;
     tx.commit();
     Ok(())
 }
@@ -1500,9 +1536,27 @@ pub fn wire_passthrough(home: Option<PathBuf>, agent: &str) -> Result<(), String
 /// client locks, returning a [`ClientWireTransaction`] that rolls back every
 /// modified client file (and removes newly created `.magpie-rust.*` sidecars)
 /// unless [`ClientWireTransaction::commit`] is called.
+/// The gateway's agent routes just before and just after the registry change
+/// a client binding belongs to. A binding records, in the client's marker,
+/// the route it replaced, so reset can put that route back.
+pub(crate) struct RouteChange<'a> {
+    pub(crate) before: &'a std::collections::BTreeMap<String, String>,
+    pub(crate) after: &'a std::collections::BTreeMap<String, String>,
+}
+
+/// The agent a client file belongs to.
+fn agent_of(name: &str) -> &str {
+    match name {
+        "codex-profile" => "codex",
+        "gemini-env" => "gemini",
+        other => other,
+    }
+}
+
 pub(crate) fn wire_batch_with_rollback(
     home: Option<PathBuf>,
     bindings: &[(&str, Option<&str>)],
+    routes: Option<&RouteChange<'_>>,
 ) -> Result<ClientWireTransaction, String> {
     let lock_home = home.clone();
     let (configured_addr, files, opencode_notice) = client_files(home, None)?;
@@ -1553,7 +1607,13 @@ pub(crate) fn wire_batch_with_rollback(
     let mut opencode_noticed = false;
     for (file, target) in loaded {
         tx.snapshots.push(FileSnapshot::from_file(&file));
-        if let Err(err) = file.apply_target(addr, target) {
+        let agent = agent_of(file.name);
+        let route = routes.and_then(|r| {
+            r.after
+                .get(agent)
+                .map(|wrote| (r.before.get(agent).map(String::as_str), wrote.as_str()))
+        });
+        if let Err(err) = file.apply_target(addr, target, route) {
             tx.rollback();
             return Err(format!("{}: {err}", file.name));
         }
@@ -1744,6 +1804,63 @@ pub fn report(
     clients_only: bool,
     preview: bool,
 ) -> Result<Value, String> {
+    report_with(home, action, clients_only, preview, None).map(|(data, _)| data)
+}
+
+/// What a reset did to client files, kept so the registry step can undo it.
+pub(crate) struct ResetApplied {
+    /// The client locks stay held until the registry is written or rolled back.
+    _locks: Vec<ClientLockGuard>,
+    snapshots: Vec<FileSnapshot>,
+    /// Agent routes to put back: agent and the route from before the first
+    /// binding, or None where there was none.
+    pub(crate) routes: std::collections::BTreeMap<String, Option<String>>,
+}
+impl ResetApplied {
+    pub(crate) fn rollback(&self) {
+        for snap in self.snapshots.iter().rev() {
+            snap.rollback();
+        }
+    }
+}
+
+/// The route a restored client's marker records: `before` is the route from
+/// before the first binding (None when there was none) and `wrote` the one
+/// the latest binding set. Markers without a record give None.
+fn recorded_route(meta: Option<&Value>) -> Result<Option<(Option<String>, String)>, String> {
+    let Some(route) = meta.and_then(|m| m.get("route")) else {
+        return Ok(None);
+    };
+    const BAD: &str = "the recorded gateway route in .magpie-rust.json is not readable; review it before resetting";
+    let route = route.as_object().ok_or(BAD)?;
+    if route.keys().any(|k| k != "before" && k != "wrote") {
+        return Err(BAD.into());
+    }
+    let wrote = route
+        .get("wrote")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or(BAD)?
+        .to_owned();
+    // A missing "before" is damage; an explicit null means there was no route.
+    let before = match route.get("before").ok_or(BAD)? {
+        Value::Null => None,
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => return Err(BAD.into()),
+    };
+    Ok(Some((before, wrote)))
+}
+
+/// `report` for connect, disconnect and reset. With `routes`, the gateway's
+/// current agent routes under the registry lock, a reset also checks and
+/// returns the routes its bindings wrote.
+pub(crate) fn report_with(
+    home: Option<PathBuf>,
+    action: Option<(Client, bool)>,
+    clients_only: bool,
+    preview: bool,
+    routes: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<(Value, Option<ResetApplied>), String> {
     let lock_home = home.clone();
     let explicit_listen = action.as_ref().and_then(|(c, _)| c.listen);
     let reject_ambiguous = matches!(action, Some((_, true)));
@@ -1853,10 +1970,66 @@ pub fn report(
     if !mismatched_clients.is_empty() {
         report["client_port_mismatches"] = json!(mismatched_clients);
     }
+    // The routes the restored clients' bindings wrote must still be in place.
+    // Any change since then stops the whole reset before a file is touched.
+    let mut route_restores = std::collections::BTreeMap::<String, Option<String>>::new();
+    if let Some(current) = routes {
+        let mut untracked = std::collections::BTreeSet::new();
+        for (file, connect, _) in &plans {
+            if *connect {
+                continue;
+            }
+            let agent = agent_of(file.name);
+            let Some((before, wrote)) = recorded_route(file.meta.as_ref())? else {
+                untracked.insert(agent);
+                continue;
+            };
+            if current.get(agent) != Some(&wrote) {
+                return Err(format!(
+                    "{agent}: the gateway route for {agent} changed since it was bound; nothing was reset. Bind it again or set the route by hand, then retry"
+                ));
+            }
+            match route_restores.get(agent) {
+                Some(seen) if *seen != before => {
+                    return Err(format!(
+                        "{agent}: the recorded gateway routes for {agent} disagree; nothing was reset"
+                    ));
+                }
+                _ => {
+                    route_restores.insert(agent.to_owned(), before);
+                }
+            }
+        }
+        let mut notices = report["client_notices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for agent in untracked {
+            if route_restores.contains_key(agent) {
+                return Err(format!(
+                    "{agent}: inconsistent gateway route records. Nothing was reset."
+                ));
+            }
+            if current.contains_key(agent) {
+                notices.push(json!(format!("{agent}: keeping the existing gateway route because this binding has no saved route history.")));
+            }
+        }
+        for name in route_restores.keys() {
+            let label = if preview { "Would restore" } else { "Restored" };
+            notices.push(json!(format!(
+                "{label} the previous gateway routing for {name}."
+            )));
+        }
+        if !notices.is_empty() {
+            report["client_notices"] = json!(notices);
+        }
+        report["routes_restored"] = json!(route_restores.keys().collect::<Vec<_>>());
+    }
     if preview && action.is_some() {
-        return Ok(
-            json!({"dry_run":true, "would_restore": restored_clients, "client_notices":report["client_notices"]}),
-        );
+        return Ok((
+            json!({"dry_run":true, "would_restore": restored_clients, "client_notices":report["client_notices"], "would_restore_routes": route_restores.keys().collect::<Vec<_>>()}),
+            None,
+        ));
     }
     let mut applied_snapshots = Vec::with_capacity(plans.len());
     for (file, connect, data) in plans {
@@ -1868,6 +2041,11 @@ pub fn report(
             return Err(format!("{}: {err}", file.name));
         }
     }
+    let applied = routes.map(|_| ResetApplied {
+        _locks: std::mem::take(&mut _locks),
+        snapshots: applied_snapshots,
+        routes: route_restores,
+    });
     if matches!(action, Some((_, false))) {
         if explicit_listen.is_none() && !restored_listens.is_empty() {
             let actual = if restored_listens.len() == 1 {
@@ -2308,5 +2486,5 @@ pub fn report(
             }
         }
     }
-    Ok(report)
+    Ok((report, applied))
 }
