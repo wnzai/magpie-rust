@@ -1419,7 +1419,7 @@ pub(crate) fn wire_batch_with_rollback(
     Ok(tx)
 }
 
-fn resolve_listen(
+pub(crate) fn resolve_listen(
     explicit_listen: Option<SocketAddr>,
     configured_addr: SocketAddr,
     reject_ambiguous: bool,
