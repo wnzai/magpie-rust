@@ -422,15 +422,14 @@ async fn hostile_names_in_live_api_data_are_escaped_by_the_dashboard() {
         }
     }
     for escaped in [
-        "${esc(p.name)}",
-        "${esc(g.name)}",
-        "${esc(x.spec)}",
-        "${esc(tk.id)}",
+        "${esc(str(p.name))}",
+        "${esc(str(g.name))}",
+        "${esc(str(tk.id))}",
         "${esc(route)}",
-        "${esc(cd.key)}",
-        "${esc(r.account)}",
-        "${esc(b.name)}",
-        "${esc(uq.group)}",
+        "${esc(str(cd.key))}",
+        "${esc(str(r.account))}",
+        "${esc(str(b.name))}",
+        "${esc(str(uq.group))}",
         "${esc(m)}",
     ] {
         assert!(
@@ -438,15 +437,173 @@ async fn hostile_names_in_live_api_data_are_escaped_by_the_dashboard() {
             "expected escaped interpolation {escaped}"
         );
     }
-    // Numeric API fields are coerced before they reach markup.
-    assert!(script.contains("${Number(u.requests)||0} req"));
-    assert!(script.contains("${Number(tk.requests?.used)||0}"));
+    // Numbers are coerced by fin()/num() before arithmetic, .toFixed or CSS widths.
+    for helper in [
+        "const fin=v=>",
+        "const num=v=>",
+        "const arr=v=>",
+        "const obj=v=>",
+        "const str=v=>",
+        "const pctOf=",
+        "const pctTxt=",
+        "const pctW=",
+    ] {
+        assert!(script.contains(helper), "missing numeric guard `{helper}`");
+    }
+    for raw in [
+        "pct.toFixed(",
+        "Math.min(100,pct)",
+        "Math.min(100,rp)",
+        "(c.hit_rate_pct||0).toFixed",
+        "(b.tokens_per_minute||0).toFixed",
+        "Number(a.used_percent||0).toFixed",
+    ] {
+        assert!(
+            !script.contains(raw),
+            "unguarded numeric formatting `{raw}`"
+        );
+    }
     // The payloads themselves must never appear verbatim in the served document.
     assert!(!html.contains(XSS_A) && !html.contains(XSS_B));
     // Attribute contexts are quoted, and the helper covers all five HTML metacharacters.
     assert!(script.contains(r#"replace(/[&<>"']/g"#));
     assert!(script.contains(r#""&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;""#));
 }
+
+/// Runs the dashboard's own script in Node against a DOM stub with malformed / hostile
+/// `/api/status`, `/api/quota` and SSE data. No renderer may throw, and no output may
+/// contain `NaN`, `Infinity`, `undefined`, `[object Object]` or raw markup from payloads.
+#[test]
+fn malformed_numbers_and_shapes_never_throw_or_render_nan() {
+    let node_ok = StdCommand::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !node_ok {
+        if std::env::var_os("CI").is_some() {
+            panic!("node is required in CI for the dashboard malformed-data test");
+        }
+        eprintln!("skipping: node not found");
+        return;
+    }
+    let src =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dashboard_html.rs"))
+            .unwrap();
+    let html = src
+        .split("r##\"")
+        .nth(1)
+        .unwrap()
+        .split("\"##;")
+        .next()
+        .unwrap();
+    let script = html
+        .split("<script>")
+        .nth(1)
+        .unwrap()
+        .split("</script>")
+        .next()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dash = dir.path().join("dashboard.js");
+    fs::write(&dash, script).unwrap();
+    let harness = dir.path().join("harness.js");
+    fs::write(&harness, MALFORMED_HARNESS).unwrap();
+    let out = StdCommand::new("node")
+        .arg(&harness)
+        .arg(&dash)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "malformed-data harness failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("MALFORMED_OK"),
+        "harness did not finish: {stdout}"
+    );
+}
+
+const MALFORMED_HARNESS: &str = r#"
+const fs = require("fs");
+const vm = require("vm");
+const XSS_A = "<img src=x onerror=window.__xss=1>";
+const XSS_B = "\"><svg/onload=window.__xss=1>";
+const els = new Map();
+const classList = () => { const s = new Set(); return { add: c => s.add(c), remove: c => s.delete(c), contains: c => s.has(c), toggle: (c, on) => { (on ?? !s.has(c)) ? s.add(c) : s.delete(c); } }; };
+const el = id => {
+  if (!els.has(id)) els.set(id, { id, innerHTML: "", textContent: "", className: "", checked: false, href: "", dataset: {}, style: {}, classList: classList(), onclick: null, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null });
+  return els.get(id);
+};
+const ctx = {
+  document: { getElementById: el, documentElement: { dataset: {}, lang: "en" }, querySelectorAll: () => [], addEventListener() {}, createRange: () => ({ selectNodeContents() {} }) },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  navigator: { language: "en-US", clipboard: { writeText: async () => {} } },
+  fetch: async () => ({ ok: false, json: async () => ({}) }),
+  EventSource: function () { this.addEventListener = () => {}; },
+  setInterval: () => 0, setTimeout: () => 0, clearTimeout() {}, getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+  Date, Math, Number, String, JSON, Object, Array, Map, Set, Promise, RegExp, encodeURIComponent, console,
+};
+ctx.window = ctx; ctx.globalThis = ctx;
+vm.createContext(ctx);
+// Expose top-level let/const bindings the harness needs to set.
+const src = fs.readFileSync(process.argv[2], "utf8") +
+  "\n;globalThis.__set=(k,v)=>{if(k==='quota')quota=v;if(k==='status')statusData=v;if(k==='traces')traces=v;if(k==='cooldowns')cooldowns=v;};";
+vm.runInContext(src, ctx);
+const BAD = ["bad", null, undefined, NaN, Infinity, -Infinity, {}, [], "NaN", "", true, -5, 1e308, "12abc"];
+const fail = [];
+for (let i = 0; i < BAD.length; i++) {
+  const v = k => BAD[(i + k) % BAD.length];
+  // String fields: "NaN"/"Infinity" are legitimate names, so use non-numeric junk instead.
+  const SBAD = BAD.filter(x => x !== "NaN");
+  const sv = k => SBAD[(i + k) % SBAD.length];
+  const u = k => ({ input_tokens: v(k), output_tokens: v(k + 1), total_tokens: v(k + 2), cache_read_tokens: v(k + 3), cost_usd: v(k + 4), requests: "NaN", client_requests: v(k + 5), failovers: v(k + 6), status_429: v(k + 7), unpriced_requests: v(k + 8) });
+  const budget = k => ({ name: k % 2 ? XSS_A : XSS_B, scope: XSS_B, unit: k % 2 ? "USD" : "tokens", used_percent: "bad", used: "oops", limit: null, reset_in_seconds: v(k) });
+  const status = {
+    gate: ["active", "paused", "open", "bogus", null, {}][i % 6],
+    config: { max_identical_requests: v(1), duplicate_window_ms: v(2), max_task_requests: "NaN", max_attempts: {}, retries: [] },
+    current_provider: sv(3), failover_count: v(4),
+    providers: [{ name: XSS_A, protocol: sv(1), enabled: true, auth: "oauth", oauth: { provider: {}, status: [], plan: XSS_B, expires_in_seconds: "bad", refresh_health: { state: "degraded", last_error_code: {} } } }, null, "x"],
+    groups: [{ name: XSS_B, strategy: {}, targets: [{ provider: XSS_A, spec: {} }, null] }, { name: "g", targets: "str" }],
+    failovers: [{ time_unix_ms: "bad", reason: {}, from: sv(1), to: {}, group: [] }, null],
+    tasks: [{ id: XSS_A, requests_used_percent: "bad", requests: { used: "oops", limit: null }, input_bytes: { used: NaN, limit: "x" }, total_tokens: "NaN", cost_usd: "bad" }, { id: {}, requests: "s", input_bytes: [] }],
+    budgets: [budget(1), "junk"],
+    usage_ledger: { by_auth: { api_key: u(1), [XSS_A]: u(2) } },
+    extensions: { mcp_servers: [{ name: XSS_A, transport: {}, enabled: true, clients: "claude" }, null], plugins: [{ name: {}, package: [], version: {} }], plugin_routes: [{ model: XSS_B, gateway: {} }] },
+  };
+  const quota = {
+    totals: { ...u(3), upstream_attempts: "bad" }, cache: { saved_usd: "bad", hit_rate_pct: "NaN" },
+    burn_rate: { samples: "bad", observed_seconds: {}, usd_per_hour: Infinity, tokens_per_minute: "x", estimated_daily_limit_eta_seconds: "soon" },
+    alerts: [{ severity: XSS_A, message: {}, used_percent: "bad" }, null],
+    by_provider: { [XSS_A]: u(4), ok: "junk" }, by_model: "notobject", by_client: [u(5)],
+    budgets: [budget(2), budget(3)],
+    upstream_quotas: [{ ok: true, provider: XSS_A, group: {}, used_percent: "bad", remaining: "oops", unit: {}, limit: null }, { ok: true, provider: "p", group: "g", used: 30, limit: 120 }],
+    rate_limits: [{ provider: XSS_B, window: [], used_percent: "bad", remaining: "oops", limit: null, reset_in_seconds: "x" }, { provider: "p", window: "w", remaining: 40, limit: 200 }],
+  };
+  const traces = [{ seq: 1, time_unix_ms: "bad", status: "bad", provider: {}, routed_model: [], request_model: XSS_A, client: {}, account: [], flags: "str", ttfb_ms: "x", duration_ms: {}, input_tokens: "NaN", cost_usd: "bad", reason: {} }, { seq: 2, status: 503, flags: [{}, null, "failover"], failover_from: {}, failover_reason: [] }];
+  ctx.__set("quota", quota); ctx.__set("status", status); ctx.__set("traces", traces);
+  ctx.__set("cooldowns", [{ key: {}, provider: [], until_unix_ms: Date.now() + 5000 }, { key: XSS_A, until_unix_ms: "bad" }]);
+  for (const fn of ["renderQuota", "renderStatusPanels", "renderTraces", "renderCooldowns"]) {
+    try { ctx[fn](); } catch (e) { fail.push(`case ${i} ${fn}: ${e && e.stack}`); }
+  }
+  for (const [id, e] of els) {
+    const out = e.innerHTML + "\n" + e.textContent;
+    const m = out.match(/.{0,40}(\bNaN\b|Infinity|undefined|\[object Object\]).{0,40}/);
+    if (m) fail.push(`case ${i} #${id} renders "${m[0]}"`);
+    if (out.includes(XSS_A) || out.includes(XSS_B) || /<img src=x|<svg\/onload/.test(out)) fail.push(`case ${i} #${id} contains raw payload markup`);
+    const widths = [...e.innerHTML.matchAll(/width:([^%"]*)%/g)].map(x => x[1]);
+    for (const w of widths) if (!/^\d+(\.\d+)?$/.test(w) || Number(w) > 100) fail.push(`case ${i} #${id} bad width ${w}`);
+  }
+  if (!/bar-row/.test(el("windows").innerHTML)) fail.push(`case ${i} quota rows missing`);
+  if (!/bar-row/.test(el("budgets").innerHTML)) fail.push(`case ${i} budget rows missing`);
+  if (!/task-item/.test(el("tasks").innerHTML)) fail.push(`case ${i} task rows missing`);
+  if ((el("safety-kpis").innerHTML.match(/class="kpi/g) || []).length !== 4) fail.push(`case ${i} safety tiles missing`);
+}
+if (fail.length) { console.log(fail.slice(0, 20).join("\n")); process.exit(1); }
+console.log("MALFORMED_OK");
+"#;
 
 /// 4: the remote pause gate is reflected by `/api/status` and really blocks traffic.
 #[tokio::test]
@@ -516,6 +673,104 @@ async fn remote_pause_gate_reflects_in_status_and_blocks_requests() {
         );
     }
     assert!(html.contains("gate-banner"));
+
+    // Read-only by design: the dashboard script only issues GET requests (fetch without a
+    // method, EventSource) and documents copyable commands that write the private gate file.
+    let script = html.split("<script>").nth(1).unwrap();
+    for write in [
+        "method:",
+        "\"POST\"",
+        "'POST'",
+        "XMLHttpRequest",
+        "sendBeacon",
+        "<form",
+    ] {
+        assert!(
+            !html.contains(write) || !script.contains(write),
+            "dashboard must stay read-only, found `{write}`"
+        );
+    }
+    for required in [
+        "id=\"gate-cmds\"",
+        "data-copy=\"gate-pause-cmd\"",
+        "data-copy=\"gate-resume-cmd\"",
+        "id=\"copy-status\" role=\"status\" aria-live=\"polite\"",
+        "printf 'paused %s",
+        "printf 'active %s",
+        "mv -f \"$G.tmp\" \"$G\"",
+    ] {
+        assert!(
+            html.contains(required),
+            "dashboard missing read-only gate control `{required}`"
+        );
+    }
+    // Every POST to the gateway's non-proxy routes is still rejected (no write hole).
+    for path in [
+        "/dashboard",
+        "/api/status",
+        "/api/quota",
+        "/api/gate",
+        "/api/pause",
+        "/api/resume",
+    ] {
+        let r = c.post(gw.url(path)).send().await.unwrap();
+        assert_ne!(
+            r.status(),
+            reqwest::StatusCode::OK,
+            "POST {path} unexpectedly succeeded"
+        );
+        assert_ne!(
+            r.status(),
+            reqwest::StatusCode::NO_CONTENT,
+            "POST {path} unexpectedly succeeded"
+        );
+    }
+    let still: Value = c
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still["gate"], "active", "an HTTP request changed the gate");
+
+    // The copyable commands really drive the gate (same effect as mobile/companion.py).
+    #[cfg(unix)]
+    {
+        let cmd = |name: &str| {
+            script
+                .split(&format!("const {name}=`"))
+                .nth(1)
+                .unwrap()
+                .split('`')
+                .next()
+                .unwrap()
+                .replace("\\\\n", "\\n")
+        };
+        for (name, expect) in [("GATE_PAUSE_CMD", "paused"), ("GATE_RESUME_CMD", "active")] {
+            let status = StdCommand::new("sh")
+                .arg("-c")
+                .arg(cmd(name))
+                .env("CTRL", &ctrl)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name} failed");
+            assert_eq!(fs::read_to_string(&gate).unwrap(), format!("{expect} 2\n"));
+            wait_for_gate(&base, expect).await;
+            let r = c
+                .post(gw.url("/v1/chat/completions"))
+                .json(&json!({"model": "group/opus-pool", "messages": [{"role": "user", "content": "x"}]}))
+                .send()
+                .await
+                .unwrap();
+            if expect == "paused" {
+                assert_eq!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            } else {
+                assert_ne!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+    }
 }
 
 /// 5: static website contract (palette, release tag, i18n completeness, no external CSS/JS).

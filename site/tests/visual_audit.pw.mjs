@@ -401,7 +401,7 @@ async function auditDashboard(browser, gw) {
         const body = await page.evaluate(() => document.body.innerText);
         for (const needle of ["deepseek-backup", "opus-pool", "laptop", "refactor-auth-42"]) if (!body.includes(needle)) extra.push(`missing ${needle}`);
         if (!body.includes(XSS_A) || !body.includes(XSS_B)) extra.push("hostile names not rendered as literal text");
-        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header button, header a.btn, #gate-toggle, .gate-action" : null });
+        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header button, header a.btn, #gate-cmds button" : null });
         // Pause/Resume reflection (once per viewport/theme pair is enough; run on the first language).
         if (lang === "en") {
           writeFileSync(gw.gatePath, "paused 1");
@@ -422,7 +422,112 @@ async function auditDashboard(browser, gw) {
           if (!panelActive) extra.push("resume not reflected in Safety Controls panel");
         }
         if (SHOTS) { mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: join(SHOTS, `dashboard-${vp.name}-${theme}-${lang}.png`), fullPage: true }); }
+        // Read-only kill-switch: copy buttons must be visible, 44px on mobile, and give feedback.
+        if (lang === "en") {
+          const cmd = await page.evaluate(() => ({
+            visible: !document.getElementById("gate-cmds")?.classList.contains("hidden"),
+            pause: document.getElementById("gate-pause-cmd")?.textContent || "",
+            resume: document.getElementById("gate-resume-cmd")?.textContent || "",
+          }));
+          if (!cmd.visible) extra.push("gate commands hidden");
+          if (!/paused %s/.test(cmd.pause) || !/active %s/.test(cmd.resume)) extra.push("gate commands wrong");
+          await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: gw.base }).catch(() => {});
+          const copyBtn = page.locator('button[data-copy="gate-pause-cmd"]');
+          if (await copyBtn.count()) {
+            await copyBtn.click({ timeout: 3000 });
+            const fb = await page.waitForFunction(() => document.getElementById("copy-status")?.textContent.trim().length > 0, null, { timeout: 2000 }).then(() => true).catch(() => false);
+            if (!fb) extra.push("copy gave no feedback");
+            const clip = await page.evaluate(() => navigator.clipboard.readText().catch(() => null));
+            if (clip !== null && clip !== cmd.pause) extra.push("clipboard does not match pause command");
+          } else extra.push("no copy button");
+        }
         record({ target: "dashboard", viewport: vp.name, theme, lang, ...m, paletteHits: [...m.paletteHits, ...srcHits], errors, extra });
+        await context.close();
+      }
+    }
+  }
+}
+
+// Malformed / hostile JSON from /api/status, /api/quota and SSE must never throw, print NaN/Infinity,
+// or inject markup. Routes are intercepted so every field the dashboard formats gets a bad value.
+const BAD = ["bad", null, undefined, NaN, Infinity, -Infinity, {}, [], "NaN", "", true, -5, 1e308];
+function malformedFixtures(i) {
+  const v = k => BAD[(i + k) % BAD.length];
+  const xss = k => (k % 2 ? XSS_A : XSS_B);
+  const usage = k => ({ input_tokens: v(k), output_tokens: v(k + 1), total_tokens: v(k + 2), cache_read_tokens: v(k + 3), cache_write_tokens: v(k + 4), cost_usd: v(k + 5), requests: "NaN", client_requests: v(k + 6), failovers: v(k + 7), status_429: v(k + 8), status_503: v(k + 9), unpriced_requests: v(k + 10) });
+  const budget = k => ({ name: xss(k), scope: xss(k + 1), unit: k % 2 ? "USD" : "tokens", used_percent: "bad", used: "oops", limit: null, reset_in_seconds: v(k) });
+  const status = {
+    gate: k => k, config: { max_identical_requests: v(1), duplicate_window_ms: v(2), max_task_requests: "NaN", max_attempts: {}, retries: [] },
+    current_provider: xss(1), current_upstream: v(3), failover_count: v(4),
+    providers: [{ name: xss(1), protocol: xss(2), enabled: true, auth: "oauth", base_url: v(5), oauth: { provider: xss(3), plan: xss(4), status: xss(5), import_source: xss(6), expires_in_seconds: "bad", expires_at_unix_s: {}, refresh_health: { state: "degraded", last_error_code: xss(7) } } }, "junk", null, 7],
+    groups: [{ name: xss(2), strategy: xss(3), targets: [{ provider: xss(1), spec: xss(4) }, null, "x"] }, { name: "g2", targets: "notarray" }],
+    failovers: [{ time_unix_ms: "bad", reason: xss(1), from: v(1), to: {}, provider_from: xss(2), group: xss(3) }, null],
+    tasks: [{ id: xss(1), requests_used_percent: "bad", requests: { used: "oops", limit: null }, input_bytes: { used: NaN, limit: "x" }, input_bytes_used_percent: Infinity, total_tokens: "NaN", cost_usd: "bad" }, { id: "t2", requests: "str", input_bytes: [] }],
+    cooldowns: [{ key: xss(1), until_unix_ms: "bad", remaining_seconds: "x" }, { key: xss(2), remaining_seconds: 30 }, null],
+    budgets: [budget(1), budget(2), "junk"],
+    usage_ledger: { by_auth: { subscription: usage(1), api_key: usage(2), [xss(1)]: usage(3) }, by_provider: { [xss(1)]: usage(4) } },
+    extensions: { mcp_servers: [{ name: xss(1), transport: xss(2), enabled: true, clients: "claude", visible_clients: {} }, null], plugins: [{ name: xss(1), status: "enabled", package: xss(2), version: xss(3) }], plugin_routes: [{ model: xss(1), gateway: xss(2), key_required: true }] },
+  };
+  const quota = {
+    totals: { ...usage(5), upstream_attempts: "bad", client_requests: null },
+    cache: { saved_usd: "bad", hit_rate_pct: "NaN" },
+    burn_rate: { samples: "bad", observed_seconds: {}, usd_per_hour: Infinity, tokens_per_minute: "x", estimated_daily_limit_eta_seconds: "soon", window_minutes: [] },
+    alerts: [{ severity: xss(1), message: xss(2), used_percent: "bad" }, null],
+    by_auth: { api_key: usage(6) }, by_provider: { [xss(2)]: usage(7), ok: usage(8) }, by_model: { [xss(1)]: usage(9), [xss(2)]: "junk" }, by_client: "notobject",
+    budgets: [budget(3), budget(4)],
+    upstream_quotas: [{ ok: true, provider: xss(1), group: xss(2), used_percent: "bad", remaining: "oops", unit: xss(3), used: "x", limit: null }, { ok: true, provider: "p", group: "g", used: 30, limit: 120 }],
+    rate_limits: [{ provider: xss(1), window: xss(2), used_percent: "bad", remaining: "oops", limit: null, reset_in_seconds: "x", unit: "requests" }, { provider: "p", window: "tokens", remaining: 40, limit: 200 }],
+  };
+  const sse = [{ seq: 1, time_unix_ms: "bad", status: "bad", provider: xss(1), routed_model: xss(2), request_model: xss(1), client: xss(2), account: xss(1), flags: "notarray", ttfb_ms: "x", duration_ms: {}, input_tokens: "NaN", output_tokens: null, cache_read_tokens: [], cost_usd: "bad", reason: xss(1) }, { seq: 2, status: 503, flags: [xss(1), "failover"], failover_from: xss(2), failover_reason: xss(1) }, "junk", null, [1, 2]];
+  return { status, quota, sse };
+}
+
+async function auditMalformed(browser, gw) {
+  const gates = ["paused", "open", "active", "bogus", null];
+  for (const vp of [VIEWPORTS[0], VIEWPORTS[3]]) {
+    for (const theme of THEMES) {
+      for (let i = 0; i < gates.length; i++) {
+        const fx = malformedFixtures(i);
+        fx.status.gate = gates[i];
+        const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme, reducedMotion: "reduce" });
+        await context.addInitScript(t => { try { localStorage.setItem("magpie.dashboard.theme", t); localStorage.setItem("magpie.dashboard.lang", "en"); } catch {} }, theme);
+        await context.route(/\/api\/status/, r => r.fulfill({ contentType: "application/json", body: JSON.stringify(fx.status) }));
+        await context.route(/\/api\/quota/, r => r.fulfill({ contentType: "application/json", body: JSON.stringify(fx.quota) }));
+        await context.route(/\/api\/events/, r => r.fulfill({ contentType: "text/event-stream", body: fx.sse.map(row => `event: request\ndata: ${JSON.stringify(row)}\n\n`).join("") + "event: request\ndata: {not json\n\n" }));
+        const page = await context.newPage();
+        const errors = [];
+        page.on("pageerror", e => errors.push("pageerror: " + e.message));
+        page.on("console", m => { if (m.type() === "error" && !/Failed to load resource/.test(m.text())) errors.push("console: " + m.text()); });
+        await page.goto(`${gw.base}/dashboard`, { waitUntil: "load" });
+        await page.waitForTimeout(1200);
+        const extra = [];
+        // refresh() runs inside Promise.allSettled, which swallows render exceptions; call the
+        // renderers directly so a TypeError (e.g. "pct.toFixed is not a function") is reported.
+        for (const fn of ["renderQuota", "renderStatusPanels", "renderTraces", "renderCooldowns"]) {
+          const thrown = await page.evaluate(name => { try { globalThis[name](); return null; } catch (e) { return `${name}: ${e && e.name}: ${e && e.message}`; } }, fn);
+          if (thrown) errors.push("render threw " + thrown);
+        }
+        const state = await page.evaluate(() => ({
+          text: document.body.innerText,
+          windows: document.querySelectorAll("#windows .bar-row").length,
+          budgets: document.querySelectorAll("#budgets .bar-row").length,
+          tasks: document.querySelectorAll("#tasks .task-item").length,
+          kpis: document.querySelectorAll("#kpis .kpi").length,
+          safety: document.querySelectorAll("#safety-kpis .kpi").length,
+          traces: document.querySelectorAll("#trace-body tr").length,
+          widths: [...document.querySelectorAll(".meter>span")].map(e => e.style.width),
+        }));
+        if (/\bNaN\b|Infinity|undefined|\[object Object\]/.test(state.text)) extra.push("renders NaN/Infinity/undefined/[object Object]: " + (state.text.match(/.{0,30}(\bNaN\b|Infinity|undefined|\[object Object\]).{0,30}/) || [""])[0].replace(/\s+/g, " "));
+        if (state.windows < 4) extra.push(`quota rows ${state.windows}/4`);
+        if (state.budgets < 2) extra.push(`budget rows ${state.budgets}/2`);
+        if (state.tasks < 2) extra.push(`task rows ${state.tasks}/2`);
+        if (state.kpis !== 4 || state.safety !== 4) extra.push(`kpis ${state.kpis} safety ${state.safety}`);
+        if (state.traces < 1) extra.push("trace table empty");
+        const badW = state.widths.filter(w => !/^(\d+(\.\d+)?)%$/.test(w) || parseFloat(w) > 100);
+        if (badW.length) extra.push("bad meter widths " + badW.slice(0, 3).join(","));
+        if (!state.text.includes(XSS_A) || !state.text.includes(XSS_B)) extra.push("hostile names not shown as text");
+        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: null });
+        record({ target: "malformed", viewport: vp.name, theme, lang: String(gates[i]), ...m, errors, extra });
         await context.close();
       }
     }
@@ -438,6 +543,7 @@ async function main() {
   const gw = await startGateway();
   await auditSite(browser, siteUrl);
   await auditDashboard(browser, gw);
+  await auditMalformed(browser, gw);
   const sum = target => {
     const rows = results.filter(r => r.target === target);
     return {
@@ -452,10 +558,10 @@ async function main() {
       failed: rows.filter(r => r.overflow || r.contrast.length || r.errors.length || r.paletteHits.length || r.xss || r.injectedNodes || r.taps.length || (r.extra || []).length).length,
     };
   };
-  const summary = { site: sum("site"), dashboard: sum("dashboard") };
+  const summary = { site: sum("site"), dashboard: sum("dashboard"), malformed: sum("malformed") };
   console.log("\nSUMMARY " + JSON.stringify(summary));
   if (JSON_OUT) writeFileSync(JSON_OUT, JSON.stringify({ summary, results }, null, 2));
-  const failed = summary.site.failed + summary.dashboard.failed;
+  const failed = summary.site.failed + summary.dashboard.failed + summary.malformed.failed;
   console.log(failed ? `RESULT: ${failed} failing case(s)` : `RESULT: 100% PASS (${results.length} cases)`);
   return failed;
 }
