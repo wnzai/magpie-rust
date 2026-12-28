@@ -629,7 +629,7 @@ fn validate_emitted_calls(
     }
     let mut seen_indices = BTreeSet::new();
     let mut emitted_ids = BTreeSet::new();
-    let mut emitted_pairs = BTreeSet::new();
+    let mut emitted = BTreeMap::new();
     for call in &substantive_calls {
         let obj = call.as_object().ok_or(INVALID)?;
         if let Some(idx) = obj.get("index").and_then(Value::as_u64)
@@ -649,10 +649,10 @@ fn validate_emitted_calls(
         {
             return Err(INVALID);
         }
+        *emitted.entry((out_id, out_name)).or_insert(0usize) += 1;
         let identity_ok = match (out_id, out_name) {
             (Some(id), Some(name)) => {
                 emitted_ids.insert(id);
-                emitted_pairs.insert((id, name));
                 observed
                     .observed_pairs
                     .contains(&(id.to_owned(), name.to_owned()))
@@ -671,13 +671,12 @@ fn validate_emitted_calls(
         }
     }
     if require_complete_release {
+        // A missing index may force renumbering. Each distinct indexed slot
+        // must still be released once, including calls without a provider ID.
         for slot in observed.by_index.values().filter(|slot| slot.substantive) {
-            match (slot.id.as_deref(), slot.name.as_deref()) {
-                (Some(id), Some(name)) if !emitted_pairs.contains(&(id, name)) => {
-                    return Err(INVALID);
-                }
-                _ => {}
-            }
+            let identity = (slot.id.as_deref(), slot.name.as_deref());
+            let remaining = emitted.get_mut(&identity).ok_or(INVALID)?;
+            *remaining = remaining.checked_sub(1).ok_or(INVALID)?;
         }
         for required_id in &observed.required_ids {
             if !emitted_ids.contains(required_id.as_str()) {

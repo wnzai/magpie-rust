@@ -473,3 +473,22 @@ fn indexed_slots_keep_their_identity_across_unindexed_fragments() {
     );
     assert_eq!(validate_emitted_calls(&mixed, &[a, b], &[], true), Ok(2));
 }
+
+#[test]
+fn repeated_name_only_calls_need_separate_releases() {
+    let mut observed = ChoiceHold::default();
+    let first = json!({"id":"a1","function":{"name":"fA","arguments":"{}"}});
+    let second = json!({"index":0,"function":{"name":"fB","arguments":"{}"}});
+    let third = json!({"index":1,"function":{"name":"fB","arguments":"{}"}});
+    for part in [&first, &second, &third] {
+        observed.observe_event(&[project_tool_call(part).unwrap()]);
+    }
+    let calls = [first, second, third];
+    for count in 1..3 {
+        assert_eq!(
+            validate_emitted_calls(&observed, &calls[..count], &[], true),
+            Err(INVALID)
+        );
+    }
+    assert_eq!(validate_emitted_calls(&observed, &calls, &[], true), Ok(3));
+}
