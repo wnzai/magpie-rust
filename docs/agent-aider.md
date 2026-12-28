@@ -30,6 +30,6 @@ Install the exact original package above. It remains marked `review_only` for Bu
 
 The private recovery file `~/.magpie-rust-aider.restore.json` contains the original and applied settings, which can include secrets. Keep it private and in place until disconnect. Writes use mode 0600 on Unix. The separate `.magpie-rust-aider.lock` coordinates concurrent changes and may remain after disconnect. Use the same home throughout. Close editors before changing the binding.
 
-If no other changes occurred, disconnect restores the original bytes or removes the file created by connect. Otherwise it restores the managed keys while keeping unrelated edits. Manual changes to managed keys cause a conflict. The adapter supports a conservative YAML subset. Unsupported or ambiguous input must be reviewed manually.
+If no other changes occurred, disconnect restores the original bytes or removes the file created by connect. Otherwise it restores the managed keys while keeping unrelated edits. Manual changes to managed keys cause a conflict. The adapter supports a conservative YAML subset. Files with literal tabs, mixed line endings, duplicate keys or multiple YAML documents are refused. Review these manually.
 
 **恢复文件包含原配置，可能有密钥，请勿上传或分享。** 仅使用无需调用方密钥的本地网关。原包仍标记为 `review_only`。接线由 Rust 内置适配器完成，校验指定版本后才允许修改，不会运行包里的 JavaScript，也无需 Bun。

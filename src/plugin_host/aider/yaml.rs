@@ -149,6 +149,11 @@ fn managed_at(doc: &Doc, line: usize) -> Option<usize> {
 }
 
 fn parse(input: &str) -> Result<Doc<'_>, &'static str> {
+    // Aider uses PyYAML, which rejects tabs between keys, values and
+    // comments. Do not rewrite files with ambiguous tab placement.
+    if input.contains('\t') {
+        return Err(UNSUPPORTED);
+    }
     if input.chars().any(bad_char) {
         return Err(CHARS);
     }
@@ -259,7 +264,7 @@ fn bad_char(c: char) -> bool {
     )
 }
 
-/// A plain top-level key: `name:` followed by a space, a tab or the line end.
+/// A plain top-level key: `name:` followed by a space or the line end.
 /// Returns the key and the rest of the line after the separating blanks.
 fn split_key(text: &str) -> Option<(&str, &str)> {
     let end = text
@@ -582,6 +587,9 @@ prompt: |\n  model: fake\n  more\n";
             "openai_api_key: sk-mine\n",
             "show_model_warnings: true\n",
             "a:\n\t- x\n",
+            "model:\told\n",
+            "model: \told\n",
+            "model: gpt-5\t# tab comment\n",
             "a: [1,\n  2]\n",
             "a: [1,\nmodel: x]\n",
             "a: {b: c # x\n  }\n",
@@ -617,7 +625,6 @@ prompt: |\n  model: fake\n  more\n";
             "model: # pick later\n",
             "model: 'it''s' # c\n",
             "model: \"a\\\"b\" # c\n",
-            "model: gpt-5\t# tab comment\n",
             "model: a#b\n",
             "model: x\n  # indented comment\n",
         ] {
