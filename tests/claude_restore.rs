@@ -1,4 +1,4 @@
-//! Disconnecting Claude Code after settings.json changed since connect.
+//! Reset and disconnect after changes to built-in client configurations.
 //! Synthetic temporary homes only; the provider key is a placeholder.
 use serde_json::{Value, json};
 use std::{
@@ -422,4 +422,162 @@ fn large_number_survives_binding_and_a_one_digit_user_change() {
     fs::write(h.settings(), h.read().replace(old, new)).unwrap();
     ok(&h.path, &["reset", "claude"]);
     assert!(h.read().contains(new));
+}
+
+#[test]
+fn reset_preserves_opencode_jsonc_and_gemini_edits_in_one_transaction() {
+    let h = connected(Some(ORIGINAL));
+    let op = h.path.join(".config/opencode/opencode.jsonc");
+    let gem = h.path.join(".gemini/settings.json");
+    for p in [&op, &gem] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+    let prefix = "\u{feff}{\r\n  // keep this comment\r\n";
+    fs::write(&op,format!("{prefix}  \"theme\": \"light\",\r\n  \"provider\": {{\"openai\":{{\"options\":{{\"baseURL\":\"https://relay.example.invalid\"}}}}}},\r\n}}\r\n")).unwrap();
+    fs::write(
+        &gem,
+        r#"{"security":{"auth":{"selectedType":"oauth-personal"}},"theme":"light"}"#,
+    )
+    .unwrap();
+    for agent in ["opencode", "gemini"] {
+        ok(&h.path, &[agent, "demo/claude-opus-5-5"]);
+    }
+    let edit = fs::read_to_string(&op)
+        .unwrap()
+        .replace("\"light\"", "\"dark\"")
+        .replace("// keep this comment", "// user comment");
+    assert!(edit.contains("magpie-rust-local"));
+    fs::write(&op, &edit).unwrap();
+    let mut v: Value = serde_json::from_slice(&fs::read(&gem).unwrap()).unwrap();
+    v["security"]["auth"]["extra"] = json!(true);
+    v["theme"] = json!("dark");
+    fs::write(&gem, serde_json::to_vec(&v).unwrap()).unwrap();
+    let preview: Value =
+        serde_json::from_str(&ok(&h.path, &["reset", "--dry-run", "--json"])).unwrap();
+    assert_eq!(
+        preview["would_restore"],
+        json!(["claude", "gemini", "opencode"])
+    );
+    assert_eq!(fs::read_to_string(&op).unwrap(), edit);
+    ok(&h.path, &["reset"]);
+    let after = fs::read_to_string(&op).unwrap();
+    for needle in [
+        "\u{feff}{\r\n",
+        "// user comment",
+        "\"dark\"",
+        "https://relay.example.invalid",
+    ] {
+        assert!(after.contains(needle));
+    }
+    assert!(!after.contains("magpie-rust"));
+    let g: Value = serde_json::from_slice(&fs::read(&gem).unwrap()).unwrap();
+    assert_eq!(
+        g,
+        json!({"theme":"dark","security":{"auth":{"selectedType":"oauth-personal","extra":true}}})
+    );
+    assert_eq!(h.read(), ORIGINAL);
+}
+
+#[test]
+fn conflict_in_either_json_client_blocks_every_write() {
+    for (agent, file) in [
+        ("opencode", ".config/opencode/opencode.json"),
+        ("gemini", ".gemini/settings.json"),
+    ] {
+        let h = connected(Some(ORIGINAL));
+        ok(&h.path, &[agent, "demo/claude-opus-5-5"]);
+        let path = h.path.join(file);
+        let before = h.read();
+        let mut v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if agent == "gemini" {
+            v["model"]["name"] = json!("TEST_PRIVATE");
+        } else {
+            v["provider"]["openai"]["options"]["baseURL"] = json!("TEST_PRIVATE");
+        }
+        let bad = serde_json::to_vec(&v).unwrap();
+        fs::write(&path, &bad).unwrap();
+        for args in [&["reset", "--dry-run"][..], &["reset"]] {
+            fails(&h.path, args);
+            assert_eq!(fs::read(&path).unwrap(), bad);
+            assert_eq!(h.read(), before);
+        }
+    }
+}
+
+#[test]
+fn reset_keeps_user_edits_to_codex_and_both_gemini_files() {
+    let h = connected(Some(ORIGINAL));
+    let config = h.path.join(".codex/config.toml");
+    let env = h.path.join(".gemini/.env");
+    for p in [&config, &env] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+    fs::write(&config, "model = 'previous'\n").unwrap();
+    fs::write(
+        &env,
+        "GOOGLE_GEMINI_BASE_URL=https://relay.example.invalid\nGEMINI_API_KEY=TEST_PRIVATE",
+    )
+    .unwrap();
+    ok(&h.path, &["codex", "demo/claude-opus-5-5"]);
+    ok(&h.path, &["gemini", "demo/claude-opus-5-5"]);
+    let data = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{data}\n[projects.work]\ntrust_level = 'trusted'\n"),
+    )
+    .unwrap();
+    let saved = fs::read_to_string(&env).unwrap();
+    fs::write(&env, format!("{saved}USER_SETTING=keep\n")).unwrap();
+    let gem = env.with_file_name("settings.json");
+    let mut v: Value = serde_json::from_slice(&fs::read(&gem).unwrap()).unwrap();
+    v["theme"] = json!("dark");
+    fs::write(&gem, serde_json::to_vec(&v).unwrap()).unwrap();
+    let preview: Value =
+        serde_json::from_str(&ok(&h.path, &["reset", "--dry-run", "--json"])).unwrap();
+    assert_eq!(
+        preview["would_restore"],
+        json!(["claude", "codex", "gemini"])
+    );
+    ok(&h.path, &["reset"]);
+    let doc = fs::read_to_string(&config)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(doc["model"].as_str(), Some("previous"));
+    assert_eq!(
+        doc["projects"]["work"]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    assert!(doc.get("model_provider").is_none());
+    let restored = fs::read_to_string(&env).unwrap();
+    for line in [
+        "GOOGLE_GEMINI_BASE_URL=https://relay.example.invalid",
+        "GEMINI_API_KEY=TEST_PRIVATE",
+        "USER_SETTING=keep",
+    ] {
+        assert!(restored.lines().any(|s| s == line));
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&gem).unwrap()).unwrap(),
+        json!({"theme":"dark"})
+    );
+    ok(&h.path, &["reset"]);
+}
+
+#[test]
+fn env_only_conflict_is_visible_and_stops_batch_reset() {
+    let h = connected(None);
+    ok(&h.path, &["connect", "gemini"]);
+    let path = h.path.join(".gemini/.env");
+    fs::write(
+        &path,
+        "GOOGLE_GEMINI_BASE_URL=https://relay.example.invalid\n",
+    )
+    .unwrap();
+    let before = h.read();
+    let doc: Value =
+        serde_json::from_str(&ok(&h.path, &["doctor", "--clients-only", "--json"])).unwrap();
+    assert_eq!(doc["client_conflicts"]["gemini"]["state"], "conflict");
+    fails(&h.path, &["reset"]);
+    assert_eq!(h.read(), before);
 }

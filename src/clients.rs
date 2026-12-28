@@ -46,7 +46,9 @@ pub struct Client {
     #[arg(long)]
     pub listen: Option<SocketAddr>,
 }
-mod claude_restore;
+mod codex_restore;
+mod gemini_env;
+mod json_restore;
 
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -165,10 +167,11 @@ fn patch(
     target: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     let installed = serialized_patch(name, original, addr, target)?;
-    if name == "claude"
+    if matches!(name, "claude" | "gemini" | "opencode")
         && let Some(bytes) = original.filter(|b| !b.iter().all(u8::is_ascii_whitespace))
     {
-        return claude_restore::wire_settings(bytes, &installed).map_err(io::Error::other);
+        return json_restore::wire_settings(name, target, bytes, &installed)
+            .map_err(io::Error::other);
     }
     Ok(installed)
 }
@@ -198,6 +201,9 @@ fn serialized_patch(
                 mp.set_implicit(true);
                 doc["model_providers"] = toml_edit::Item::Table(mp);
             }
+            if !doc["model_providers"].is_table_like() {
+                return Err(io::Error::other("Codex model_providers must be a table"));
+            }
             if let Some(mp_table) = doc["model_providers"].as_table_mut() {
                 let mut entry = toml_edit::Table::new();
                 entry["name"] = toml_edit::value("Magpie-Rust");
@@ -206,6 +212,14 @@ fn serialized_patch(
                 entry["requires_openai_auth"] = toml_edit::value(false);
                 mp_table.insert("magpie-rust", toml_edit::Item::Table(entry));
             } else {
+                if doc["model_providers"]
+                    .get("magpie-rust")
+                    .is_some_and(|item| !item.is_table_like())
+                {
+                    return Err(io::Error::other(
+                        "Codex model_providers.magpie-rust must be a table",
+                    ));
+                }
                 doc["model_providers"]["magpie-rust"]["name"] = toml_edit::value("Magpie-Rust");
                 doc["model_providers"]["magpie-rust"]["base_url"] =
                     toml_edit::value(format!("{base}/v1"));
@@ -619,24 +633,25 @@ impl File {
                 && m["existed"].is_boolean()
         })
     }
-    /// Claude's settings changed since connect, but the backup and marker are
+    /// Client settings changed since connect, but the backup and marker are
     /// as written. Rebuilds what connect wrote from the backup and the
     /// marker's listen and target, checks it against the recorded digest, and
     /// returns the file with managed settings put back and other changes kept.
     /// Any check that fails refuses; older markers that cannot be verified too.
-    fn drift_restore(&self) -> Result<claude_restore::Restored, String> {
+    fn drift_restore(&self) -> Result<json_restore::Restored, String> {
         const BACKUP: &str = "configuration or backup changed; review .magpie-rust.bak and run `magpie-rust doctor` before restoring";
         let meta = self.meta.as_ref().ok_or(BACKUP)?;
         let saved = self.saved.as_deref().ok_or(BACKUP)?;
         let existed = meta["existed"].as_bool().ok_or(BACKUP)?;
-        if self.name != "claude"
+        if self.name == "codex-profile"
+            || (!existed && !saved.is_empty())
             || meta["managed"] != "magpie-rust"
             || digest(saved) != meta["original"]
         {
             return Err(BACKUP.into());
         }
         let Some(current) = self.before.as_deref() else {
-            return Err("settings.json was removed after connect; nothing was restored. Review .magpie-rust.bak, then remove the .magpie-rust.* files beside it".into());
+            return Err("client configuration was removed after connect; nothing was restored. Review .magpie-rust.bak, then remove the .magpie-rust.* files beside it".into());
         };
         let listen: SocketAddr = meta["listen"]
             .as_str()
@@ -654,9 +669,16 @@ impl File {
                 serialized_patch(self.name, original, listen, target).map_err(|_| BACKUP)?;
         }
         if digest(&installed) != meta["installed"] {
-            return Err("settings.json changed since connect and this connection cannot be verified; review .magpie-rust.bak and restore it by hand".into());
+            return Err("client configuration changed since connect and this connection cannot be verified; review .magpie-rust.bak and restore it by hand".into());
         }
-        claude_restore::restore(original, &installed, current)
+        match self.name {
+            "claude" | "opencode" | "gemini" => {
+                json_restore::restore_client(self.name, target, original, &installed, current)
+            }
+            "codex" => codex_restore::restore(original, &installed, current),
+            "gemini-env" => gemini_env::restore(original, &installed, current),
+            _ => Err(BACKUP.into()),
+        }
     }
     /// Why a managed file is not intact, for status and doctor.
     fn drift(&self) -> Option<Value> {
@@ -681,19 +703,29 @@ impl File {
         }
         crate::paths::ensure_writable(&self.write_path)
     }
+    fn rebind_error(&self) -> io::Error {
+        if self.drift_restore().is_ok() {
+            let client = if self.name == "gemini-env" {
+                "gemini"
+            } else {
+                self.name
+            };
+            io::Error::other(format!(
+                "configuration changed since connect. Run `magpie-rust disconnect {client}` first to keep your other changes, then bind again"
+            ))
+        } else {
+            io::Error::other(
+                "configuration or backup changed. Review .magpie-rust.bak and run `magpie-rust doctor` before restoring",
+            )
+        }
+    }
+
     fn preflight_write(&self) -> io::Result<()> {
         self.check_codex_profile()?;
         self.verify_unchanged()?;
         self.ensure_writable()?;
         if (self.meta.is_some() || self.saved.is_some()) && !self.intact() {
-            if self.name == "claude" && self.drift_restore().is_ok() {
-                return Err(io::Error::other(
-                    "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then bind again",
-                ));
-            }
-            return Err(io::Error::other(
-                "configuration or backup changed; review .magpie-rust.bak before restoring",
-            ));
+            return Err(self.rebind_error());
         }
         let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
         crate::paths::preflight_dir_writable(write_dir)?;
@@ -760,13 +792,13 @@ impl File {
             self.check_codex_profile()?;
         }
         if self.meta.is_some() || self.saved.is_some() {
-            if !self.intact() && !connect && self.name == "claude" {
+            if !self.intact() && !connect && self.name != "codex-profile" {
                 let restored = self.drift_restore().map_err(io::Error::other)?;
                 if !preview {
                     self.preflight_disconnect()?;
                 }
                 return Ok(Some(match restored {
-                    claude_restore::Restored::Write(bytes) => {
+                    json_restore::Restored::Write(bytes) => {
                         if preview {
                             return Ok(Some(bytes));
                         }
@@ -778,18 +810,11 @@ impl File {
                     }
                     // An empty plan writes the backup back, or removes a file
                     // connect created.
-                    claude_restore::Restored::Remove => Vec::new(),
+                    json_restore::Restored::Remove => Vec::new(),
                 }));
             }
             if !self.intact() {
-                if self.name == "claude" && self.drift_restore().is_ok() {
-                    return Err(io::Error::other(
-                        "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then connect again",
-                    ));
-                }
-                return Err(io::Error::other(
-                    "configuration or backup changed; review .magpie-rust.bak and run `magpie-rust doctor` before restoring",
-                ));
+                return Err(self.rebind_error());
             }
             if connect && self.meta.as_ref().unwrap()["listen"] != addr.to_string() {
                 return Err(io::Error::other(
@@ -814,14 +839,7 @@ impl File {
         self.ensure_writable()?;
         if self.meta.is_some() || self.saved.is_some() {
             if !self.intact() {
-                if self.name == "claude" && self.drift_restore().is_ok() {
-                    return Err(io::Error::other(
-                        "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then bind again",
-                    ));
-                }
-                return Err(io::Error::other(
-                    "configuration or backup changed; review .magpie-rust.bak before restoring",
-                ));
+                return Err(self.rebind_error());
             }
             let existed = self.meta.as_ref().unwrap()["existed"] == true;
             let original = self.saved.as_deref().unwrap_or_default();
@@ -1794,7 +1812,14 @@ pub fn report(
             if name != "gemini-env" {
                 report["clients"][name] = json!(connect);
             }
-        } else if name != "gemini-env" {
+        } else if name == "gemini-env" {
+            if let Some(drift) = file.drift() {
+                if report["client_conflicts"]["gemini"]["state"] != "conflict" {
+                    report["client_conflicts"]["gemini"] = drift;
+                }
+                report["clients"]["gemini"] = json!(false);
+            }
+        } else {
             let bound_listen = file
                 .intact()
                 .then(|| {
