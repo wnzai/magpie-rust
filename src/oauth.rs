@@ -1628,6 +1628,46 @@ impl OAuthManager {
         }
     }
 
+    async fn renewal_lock(
+        &self,
+        name: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<fs::File>, String> {
+        let Some(path) = self.registry_path.clone() else {
+            return Ok(None);
+        };
+        const LOCK: &str =
+            "Cannot coordinate subscription renewal. Check configuration directory permissions.";
+        const BUSY: &str = "Subscription renewal is busy. Retry after the active refresh finishes.";
+        let provider = name.to_owned();
+        let file = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || registry::open_renewal_lock(&path, &provider)),
+        )
+        .await
+        .map_err(|_| BUSY)?
+        .map_err(|_| LOCK)?
+        .map_err(|_| LOCK)?;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BUSY.into());
+            }
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(Some(file)),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    tokio::time::sleep_until(
+                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(25)),
+                    )
+                    .await;
+                }
+                Err(_) => return Err(LOCK.into()),
+            }
+        }
+    }
+
     async fn refresh_entry_inner(
         &self,
         client: &reqwest::Client,
@@ -1730,13 +1770,29 @@ impl OAuthManager {
                 Role::Lead(tx, slot) => {
                     let guard = InFlightGuard::new(&self.in_flight, provider_name.to_owned(), slot);
 
-                    // Check disk on a blocking thread in case another process already refreshed
-                    // or the user externally re-imported credentials into magpie.json.
-                    let latest_entry = self
-                        .check_disk_before_refresh(provider_name, &current)
-                        .await;
+                    let coordinated = async {
+                        let lease = self.renewal_lock(provider_name, deadline).await?;
+                        let latest = tokio::time::timeout_at(
+                            deadline,
+                            self.check_disk_before_refresh(provider_name, &current),
+                        )
+                        .await
+                        .map_err(|_| "Timed out reading subscription state".to_owned())??;
+                        Ok::<_, String>((lease, latest))
+                    }
+                    .await;
+                    let (lease, latest_entry) = match coordinated {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            guard.finish();
+                            let _ = tx.send(Some(Err(err.clone())));
+                            return Err(err);
+                        }
+                    };
                     let now_s = now_unix_s();
-                    if !force
+                    // Even a manual refresh coalesces with a concurrent winner.
+                    // A later, independent manual request still forces renewal.
+                    if (!force || !Arc::ptr_eq(&latest_entry, &current))
                         && Self::is_entry_usable_for(&latest_entry, failed_access_token, now_s)
                     {
                         self.cache
@@ -1782,6 +1838,8 @@ impl OAuthManager {
                                 let prev_entry = Arc::clone(&latest_entry);
                                 let updated = refreshed_cfg;
                                 let persist_res = tokio::task::spawn_blocking(move || {
+                                    // Keep the lease through persistence even if the waiter is cancelled.
+                                    let _lease = lease;
                                     persist_refreshed_oauth_checked(
                                         &path,
                                         &name,
@@ -1868,26 +1926,96 @@ impl OAuthManager {
         &self,
         provider_name: &str,
         current: &Arc<CachedOAuthEntry>,
-    ) -> Arc<CachedOAuthEntry> {
+    ) -> Result<Arc<CachedOAuthEntry>, String> {
         let Some(path) = self.registry_path.clone() else {
-            return Arc::clone(current);
+            return Ok(Arc::clone(current));
         };
         let name = provider_name.to_owned();
-        let disk_oauth = tokio::task::spawn_blocking(move || {
+        let disk_cfg = tokio::task::spawn_blocking(move || {
             registry::load_from_path(&path)
-                .ok()
-                .and_then(|reg| reg.providers.get(&name).and_then(|p| p.oauth.clone()))
+                .ok()?
+                .providers
+                .remove(&name)
+                .filter(|p| p.auth == AuthMode::Oauth)?
+                .oauth
         })
         .await
         .ok()
-        .flatten();
-        let Some(disk_cfg) = disk_oauth else {
-            return Arc::clone(current);
-        };
+        .flatten()
+        .ok_or("Cannot confirm the saved subscription. Check auth status before retrying.")?;
         if !current.matches_or_supersedes(&disk_cfg) {
-            return Arc::new(CachedOAuthEntry::from_config(disk_cfg));
+            return Ok(Arc::new(CachedOAuthEntry::from_config(disk_cfg)));
         }
-        Arc::clone(current)
+        Ok(Arc::clone(current))
+    }
+}
+
+/// Only explicitly selected accounts are checked. No background model calls.
+/// Schedule from completion so slow services cannot build up missed ticks.
+pub(super) async fn renew_idle(
+    state: Arc<crate::Gateway>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut retry = HashMap::<String, Instant>::new();
+    loop {
+        let store = Arc::clone(&state.registry);
+        let Ok(reg) = tokio::task::spawn_blocking(move || store.snapshot()).await else {
+            return;
+        };
+        for name in &state.config.renew_idle {
+            if stop.try_recv() != Err(tokio::sync::oneshot::error::TryRecvError::Empty) {
+                return;
+            }
+            if retry.get(name).is_some_and(|at| Instant::now() < *at) {
+                continue;
+            }
+            let Some(cfg) = reg
+                .providers
+                .get(name)
+                .filter(|p| p.enabled && p.auth == AuthMode::Oauth)
+                .and_then(|p| p.oauth.as_ref())
+            else {
+                continue;
+            };
+            let entry = state.oauth.current_entry(name, cfg);
+            if !entry.needs_proactive_refresh(now_unix_s()) || entry.effective_expires_at.is_none()
+            {
+                continue;
+            }
+            let Some(path) = state.oauth.registry_path.clone() else {
+                return;
+            };
+            if !matches!(
+                tokio::task::spawn_blocking(move || crate::paths::preflight_atomic_write(&path))
+                    .await,
+                Ok(Ok(_))
+            ) {
+                retry.insert(name.clone(), Instant::now() + Duration::from_secs(300));
+                crate::paths::write_stderr_line(
+                    json!({"event":"oauth_idle_skipped","provider":name,"reason":"registry_not_writable"}),
+                );
+                continue;
+            }
+            if let Err(err) = state
+                .oauth
+                .ensure_fresh_entry_with_status(&state.client, name, &entry, REFRESH_TIMEOUT)
+                .await
+            {
+                let delay = if is_permanent_refresh_error(&err) {
+                    3600
+                } else {
+                    300
+                };
+                retry.insert(name.clone(), Instant::now() + Duration::from_secs(delay));
+                crate::paths::write_stderr_line(
+                    json!({"event":"oauth_idle_failed","provider":name,"retry_seconds":delay}),
+                );
+            }
+        }
+        tokio::select! {
+            _=&mut stop=>return,
+            _=tokio::time::sleep(Duration::from_secs(60))=>{}
+        }
     }
 }
 
@@ -2345,7 +2473,12 @@ fn merge_updated_oauth_provider(
     }
     if !prev.models.is_empty() {
         incoming.models = prev.models.clone();
+        if incoming.base_url == prev.base_url {
+            incoming.model_caps = prev.model_caps.clone();
+        }
     }
+    incoming.magpie_user_agent = prev.magpie_user_agent;
+    incoming.user_agent = prev.user_agent.clone();
     incoming.priority = prev.priority;
     incoming.weight = prev.weight;
     incoming.enabled = prev.enabled;
@@ -2772,6 +2905,12 @@ fn run_auth_refresh(provider_name: &str, as_json: bool) -> Result<(), String> {
         .as_ref()
         .ok_or_else(|| format!("provider '{provider_name}' has no OAuth credentials configured"))?;
 
+    // A one-shot command cannot keep a rotated login alive in memory.
+    let path = registry::registry_path().ok_or("No registry for OAuth refresh")?;
+    crate::paths::preflight_atomic_write(&path).map_err(
+        |_| "Cannot save a renewed login. Check registry permissions before refreshing.",
+    )?;
+
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2796,6 +2935,16 @@ fn run_auth_refresh(provider_name: &str, as_json: bool) -> Result<(), String> {
         true,
         REFRESH_TIMEOUT,
     ))?;
+    if !registry::load()?
+        .providers
+        .get(provider_name)
+        .and_then(|p| p.oauth.as_ref())
+        .is_some_and(|cfg| CredentialSig::from_cfg(&refreshed).matches(cfg))
+    {
+        return Err(
+            "Could not verify the saved renewal. Check auth status before retrying.".into(),
+        );
+    }
     let pub_oauth = refreshed.public_json();
 
     if as_json {

@@ -1193,6 +1193,48 @@ impl Drop for RegistryLockGuard {
     }
 }
 
+// A separate advisory lock spans the network exchange. Never hold the
+// registry writer lock over HTTP: readers and other accounts must stay live.
+pub(crate) fn open_renewal_lock(path: &Path, provider: &str) -> io::Result<fs::File> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(provider.as_bytes());
+    let lock = path.with_file_name(format!("oauth-{digest:x}.lock"));
+    reject_non_regular_lock_path(&lock)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        apply_no_follow(&mut opts);
+    }
+    match opts.open(&lock) {
+        Ok(file) => {
+            verify_opened_lock_file(&lock, &file)?;
+            Ok(file)
+        }
+        // On a read-only Unix volume flock still accepts a read descriptor.
+        // A preexisting sidecar always takes precedence.
+        #[cfg(unix)]
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            match fs::File::open(&lock) {
+                Ok(f) => {
+                    verify_opened_lock_file(&lock, &f)?;
+                    Ok(f)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => fs::File::open(path),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn lock_registry_dir(dir: &Path, target_path: &Path) -> Result<RegistryLockGuard, String> {
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let lock_path = dir.join("magpie.lock");

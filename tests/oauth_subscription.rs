@@ -1170,3 +1170,151 @@ async fn oauth_401_non_invalid_grant_refresh_failure_marks_relogin_required() {
 
     tok_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_gateways_share_a_rotating_refresh_and_restart_cleanly() {
+    let home = tempfile::tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let attempts = hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app=Router::new().fallback(move|req:Request|{
+        let count=attempts.clone();
+        async move {
+            if req.uri().path()=="/oauth/token" {
+                let n=count.fetch_add(1,Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                if n>0 {return (StatusCode::BAD_REQUEST,Json(json!({"error":"invalid_grant"}))).into_response();}
+                return Json(json!({"access_token":"fresh-synthetic","refresh_token":"next-synthetic","expires_in":3600})).into_response();
+            }
+            if req.headers().get(header::AUTHORIZATION).and_then(|v|v.to_str().ok())!=Some("Bearer fresh-synthetic"){
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            ([(header::CONTENT_TYPE,"text/event-stream")],codex_sse_pong("rotated")).into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = home.path().join("source.json");
+    let source=json!({"tokens":{"access_token":mock_jwt(now_unix_s()-60,"acct-loop","plus"),"account_id":"acct-loop","refresh_token":"old-synthetic"}}).to_string();
+    fs::write(&path, &source).unwrap();
+    run_ok(
+        home.path(),
+        &[
+            "auth",
+            "import",
+            "codex",
+            "--from",
+            path.to_str().unwrap(),
+            "--base-url",
+            &format!("http://{addr}/backend-api/codex"),
+            "--token-url",
+            &format!("http://{addr}/oauth/token"),
+        ],
+    );
+    let a = RunningGateway::start(home.path(), &[]).await;
+    let b = RunningGateway::start(home.path(), &[]).await;
+    let client = http_client();
+    let send = async |gw: &RunningGateway| {
+        let res = client
+            .post(gw.url("/v1/responses"))
+            .json(&json!({"model":"codex-oauth/gpt-5.3-codex","input":"hello"}))
+            .send()
+            .await
+            .unwrap();
+        let value: Value = res.json().await.unwrap();
+        value["output"][0]["content"][0]["text"] == "rotated"
+    };
+    let (x, y) = tokio::join!(send(&a), send(&b));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(x && y);
+    drop((a, b));
+    let c = RunningGateway::start(home.path(), &[]).await;
+    assert!(send(&c).await);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_renewal_is_opt_in_and_coalesces_with_manual_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (started, mut rx) = tokio::sync::mpsc::channel(4);
+    let app = Router::new().fallback(move |req: Request| {
+        let count = count.clone();
+        let started = started.clone();
+        async move {
+            assert_eq!(req.uri().path(), "/oauth/token");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(req.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(body["refresh_token"], "rt-before");
+            count.fetch_add(1, Ordering::SeqCst);
+            started.send(()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(850)).await;
+            Json(json!({"access_token":"after-idle","refresh_token":"rt-after","expires_in":3600}))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = home.path().join("source.json");
+    let source=json!({"tokens":{"access_token":mock_jwt(now_unix_s()+75,"acct-idle","plus"),"account_id":"acct-idle","refresh_token":"rt-before"}}).to_string();
+    fs::write(&path, &source).unwrap();
+    run_ok(
+        home.path(),
+        &[
+            "auth",
+            "import",
+            "codex",
+            "--from",
+            path.to_str().unwrap(),
+            "--base-url",
+            &format!("http://{addr}/backend-api/codex"),
+            "--token-url",
+            &format!("http://{addr}/oauth/token"),
+        ],
+    );
+    let a = RunningGateway::start(home.path(), &[]).await;
+    assert!(
+        timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err()
+    );
+    let b = RunningGateway::start(home.path(), &["--renew-idle", "codex-oauth"]).await;
+    timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let h = home.path().to_owned();
+    let manual = tokio::task::spawn_blocking(move || {
+        run_ok(&h, &["auth", "refresh", "codex-oauth", "--json"])
+    });
+    let status: Value = http_client()
+        .get(b.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["renew_idle"], json!(["codex-oauth"]));
+    let report = manual.await.unwrap();
+    assert!(
+        !report.contains("rt-before")
+            && !report.contains("rt-after")
+            && !report.contains("after-idle")
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let reg: Value = serde_json::from_slice(
+        &fs::read(home.path().join(".config/magpie-rust/magpie.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        reg["providers"]["codex-oauth"]["oauth"]["refresh_token"],
+        "rt-after"
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+    drop((a, b));
+    server.abort();
+}
