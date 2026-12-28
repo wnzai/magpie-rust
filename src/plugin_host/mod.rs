@@ -6,6 +6,7 @@ mod options;
 mod provider;
 mod queue;
 mod session;
+mod skills;
 mod source;
 mod unpack;
 mod upgrade;
@@ -42,7 +43,12 @@ pub(super) enum Command {
         dir: PathBuf,
     },
     /// Show the local entry point, version and digest without running code.
-    Inspect { path: PathBuf },
+    Inspect {
+        path: PathBuf,
+        /// Select the package's magpie.middleware entry, even when it has a main export.
+        #[arg(long)]
+        middleware_entry: bool,
+    },
     /// List local registrations and their current trust status.
     List,
     /// Trust reviewed code with your OS privileges. Registers it disabled.
@@ -53,6 +59,9 @@ pub(super) enum Command {
         /// Exact SHA-256 from inspect. Re-trusting replaces the previous approval.
         #[arg(long)]
         sha256: String,
+        /// Select the package's magpie.middleware entry, even when it has a main export.
+        #[arg(long)]
+        middleware_entry: bool,
     },
     /// Set non-secret MCP tool settings for this approved version, or clear them.
     Configure {
@@ -96,6 +105,9 @@ pub(super) enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: u64,
     },
+    /// Manage explicit read-only skills:read authorization for a local plugin.
+    #[command(subcommand)]
+    Skills(skills::Command),
     /// Serve a trusted provider plugin on a loopback Chat endpoint.
     Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
@@ -114,6 +126,8 @@ pub(super) enum Command {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Approval {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    middleware_entry: bool,
     path: PathBuf,
     entry: PathBuf,
     package: Option<String>,
@@ -121,7 +135,7 @@ struct Approval {
     sha256: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
     approval: Approval,
@@ -132,6 +146,8 @@ struct Registration {
     previous: Option<Approval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_options: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skills: Option<skills::Grant>,
 }
 
 fn generation() -> Result<Option<u64>> {
@@ -180,20 +196,22 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
         .open(lock)
         .map_err(|_| BAD_STATE)?;
     fs2::FileExt::lock_exclusive(&file).map_err(|_| BAD_STATE)?;
-    let mut entries = load(path)?;
+    let before = load(path)?;
+    let mut entries = before.clone();
     let response = match command {
         command @ (Command::Update { .. } | Command::Rollback { .. }) => {
             upgrade::plan(&mut entries, command)?
         }
         Command::Trust {
             plugin,
-            path,
+            path: source_path,
             sha256,
+            middleware_entry,
         } => {
             if !valid_name(&plugin.name) {
                 return Err("expected 1–24 letters, digits, underscores or hyphens for --name");
             }
-            let approval = source::inspect(&path, None)?;
+            let approval = source::select(&source_path, None, middleware_entry)?;
             if approval.sha256 != sha256 {
                 return Err("digest differs from --sha256, inspect and review the plugin again");
             }
@@ -205,6 +223,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
                     generation: generation()?,
                     previous: None,
                     tool_options: None,
+                    skills: None,
                 },
             );
             json!({"name":plugin.name,"action":"trusted_disabled"})
@@ -224,6 +243,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             }
             json!({"action":"configured","name":plugin.name,"configured":row.tool_options.is_some(),"restart_required":changed && row.enabled})
         }
+        Command::Skills(cmd) => skills::edit(path, &mut entries, cmd)?,
         Command::Enable(plugin) => {
             let entry = entries
                 .get_mut(&plugin.name)
@@ -248,9 +268,14 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
     };
     let data = serde_json::to_vec_pretty(&entries).map_err(|_| BAD_STATE)?;
     if data.len() > super::LIMIT {
+        skills::prune_unreferenced(path, &entries, &before);
         return Err(BAD_STATE);
     }
-    paths::write_atomic(path, &data, false, Some(0o600)).map_err(|_| BAD_STATE)?;
+    if paths::write_atomic(path, &data, false, Some(0o600)).is_err() {
+        skills::prune_unreferenced(path, &entries, &before);
+        return Err(BAD_STATE);
+    }
+    skills::prune_unreferenced(path, &before, &entries);
     Ok(response)
 }
 
@@ -324,7 +349,7 @@ fn registration(name: &str) -> Result<Registration> {
 
 impl Approval {
     fn check(&self, copy: Option<&Path>) -> Result<()> {
-        if source::inspect(&self.path, copy)? != *self {
+        if source::select(&self.path, copy, self.middleware_entry)? != *self {
             return Err("plugin changed, inspect and trust the new digest before enabling");
         }
         Ok(())
@@ -338,19 +363,27 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             integrity,
             dir,
         } => unpack::run(&archive, &integrity, &dir),
-        Command::Inspect { path } => Ok(json!(source::inspect(&path, None)?)),
+        Command::Inspect {
+            path,
+            middleware_entry,
+        } => source::inspect_report(&path, middleware_entry),
         Command::List => {
             let mut rows = Vec::new();
             for (name, row) in load(&state_path()?)? {
-                let status = match source::inspect(&row.approval.path, None) {
-                    Err(_) => "unavailable",
-                    Ok(current) if current != row.approval => "changed",
-                    Ok(_) if row.enabled => "enabled",
-                    Ok(_) => "disabled",
-                };
-                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous}));
+                let status =
+                    match source::select(&row.approval.path, None, row.approval.middleware_entry) {
+                        Err(_) => "unavailable",
+                        Ok(current) if current != row.approval => "changed",
+                        Ok(_) if row.enabled => "enabled",
+                        Ok(_) => "disabled",
+                    };
+                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":row.skills,"configured":row.tool_options.is_some()}));
             }
             Ok(json!({"plugins":rows}))
+        }
+        Command::Skills(skills::Command::Show(plugin)) => {
+            let path = state_path()?;
+            skills::show(&path, &load(&path)?, &plugin)
         }
         Command::CheckMiddleware {
             plugin,

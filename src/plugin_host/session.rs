@@ -1,4 +1,4 @@
-use super::{Approval, Result, registration, worker};
+use super::{Approval, Result, registration, skills, state_path, worker};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{
@@ -16,6 +16,7 @@ pub(super) struct Session<'a> {
     name: &'a str,
     approval: Approval,
     generation: Option<u64>,
+    skills: Option<skills::Grant>,
     timeout: Duration,
     idle: Option<Duration>,
     worker: Option<worker::Worker>,
@@ -34,6 +35,7 @@ impl<'a> Session<'a> {
             name,
             approval: entry.approval,
             generation: entry.generation,
+            skills: entry.skills,
             timeout: Duration::from_secs(timeout),
             idle: idle.map(Duration::from_millis),
             worker: None,
@@ -77,23 +79,39 @@ impl<'a> Session<'a> {
 
     async fn dispatch(&mut self, call: Option<&Value>) -> Result<Value> {
         let current = registration(self.name)?;
-        if current.approval != self.approval || current.generation != self.generation {
+        if current.approval != self.approval
+            || current.generation != self.generation
+            || current.skills != self.skills
+        {
             return Err("plugin approval changed, restart the host");
+        }
+        // Decide whether to restart before preparing the new worker's grant.
+        if self.socket.is_some() {
+            self.approval.check(None)?;
+            if Instant::now() >= self.idle_until
+                || !skills::snapshot_intact(&state_path()?, self.skills.as_ref())
+            {
+                self.stop().await;
+            }
         }
         let mut deadline = Instant::now() + self.timeout;
         let mut request = json!({"name":self.name,"timeout":self.timeout.as_secs(),"call":call});
         if let Some(options) = current.tool_options {
             request["toolOptions"] = Value::Object(options);
         }
+        if (call.is_some() || self.idle.is_some())
+            && self.socket.is_none()
+            && let Some(extra) =
+                skills::runtime_payload(&state_path()?, &self.approval, self.skills.as_ref())
+            && let (Some(dst), Some(src)) = (request.as_object_mut(), extra.as_object())
+        {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
         if self.idle.is_none() {
             let worker = self.start(request, deadline).await?;
             return worker::finish(worker, deadline).await;
-        }
-        if self.socket.is_some() {
-            self.approval.check(None)?;
-            if Instant::now() >= self.idle_until {
-                self.stop().await;
-            }
         }
         self.requests += 1;
         if self.socket.is_none() {

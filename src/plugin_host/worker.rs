@@ -480,8 +480,18 @@ fn spawn_script_with_bun(
     let output = root.join("result.json");
     fs::write(&script, program).map_err(|_| IO)?;
     let mut command = Command::new(bun);
+    command.env_clear();
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    // Keep the reviewed spelling for hashing, but omit ./ in the runtime path.
+    let entry: std::path::PathBuf = approval
+        .entry
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
     command
-        .env_clear()
         .env("HOME", &root)
         .env("USERPROFILE", &root)
         .env("TMPDIR", &root)
@@ -491,7 +501,7 @@ fn spawn_script_with_bun(
         .current_dir(&root)
         .args(["run", "--no-install", "--no-env-file"])
         .arg(script)
-        .arg(package.join(&approval.entry));
+        .arg(package.join(entry));
     if let Some(input) = input {
         let path = root.join("request.json");
         fs::write(&path, input).map_err(|_| IO)?;

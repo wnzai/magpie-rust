@@ -126,6 +126,31 @@ function toolResult(output) {
   return { content: [{ type: "text", text }] }
 }
 
+function toolSkills(request) {
+  if (!Object.hasOwn(request, "skills") && !Object.hasOwn(request, "skillsError")) return {}
+  const list = Array.isArray(request.skills) ? request.skills : null
+  const texts = new Map((list ?? []).map(s => [String(s.name), String(s.text ?? "")]))
+  const error = list ? "" : String(request.skillsError || "the Library's skills couldn't be read")
+  const skills = list
+    ? Object.freeze(list.map(s => Object.freeze({
+        name: String(s.name),
+        description: String(s.description ?? ""),
+        source: String(s.source ?? ""),
+        manual: !!s.manual,
+      })))
+    : null
+  return {
+    skills,
+    skillsError: error,
+    async readSkill(name) {
+      if (!list) throw new Error(error)
+      const key = String(name)
+      if (!texts.has(key)) throw new Error(`no skill ${key} is given to this agent`)
+      return texts.get(key)
+    },
+  }
+}
+
 async function tools(hooks, request, directory) {
   const definitions = new Map()
   for (const hook of hooks) {
@@ -151,6 +176,7 @@ async function tools(hooks, request, directory) {
   const output = await selected.def.execute(args, {
     sessionID: "", messageID: "", callID: "", agent: "", directory, worktree: directory,
     abort: AbortSignal.timeout(request.timeout * 1000), metadata() {},
+    ...toolSkills(request),
   })
   return toolResult(output)
 }
