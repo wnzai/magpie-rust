@@ -1129,10 +1129,7 @@ fn find_locked_live_endpoints_for_pid(
         {
             continue;
         }
-        let Ok(lock_file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
-            continue;
-        };
-        if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+        if !is_lock_file_held(&lock_path) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&json_path) else {
@@ -1436,15 +1433,29 @@ fn resolve_running_daemon_version(
     }
 }
 
+fn is_lock_file_held(lock_path: &Path) -> bool {
+    match fs::File::options().write(true).open(lock_path) {
+        Ok(file) => fs2::FileExt::try_lock_exclusive(&file).is_err(),
+        #[cfg(unix)]
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let Ok(file) = fs::File::open(lock_path) else {
+                return false;
+            };
+            match fs2::FileExt::try_lock_shared(&file) {
+                Ok(()) => false,
+                Err(lock_err) => lock_err.kind() == io::ErrorKind::WouldBlock,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 fn is_running_lock_held(pid_path: &std::path::Path) -> bool {
     let running_path = pid_path.with_extension("running");
     if reject_symlink_or_non_file(&running_path, "running lock").is_err() {
         return false;
     }
-    let Ok(file) = fs::File::options().write(true).open(&running_path) else {
-        return false;
-    };
-    fs2::FileExt::try_lock_exclusive(&file).is_err()
+    is_lock_file_held(&running_path)
 }
 
 /// Returns the listen address of the currently running managed gateway for this
@@ -1490,13 +1501,24 @@ pub fn active_managed_listen() -> Option<SocketAddr> {
     }
 }
 
-fn find_single_locked_live_gateway_addr(lease: &LeasePaths) -> Option<SocketAddr> {
-    let dir = lease.pid.parent()?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveGatewayListen {
+    None,
+    Single(SocketAddr),
+    Multiple(Vec<SocketAddr>),
+}
+
+fn find_locked_live_gateway_addrs(lease: &LeasePaths) -> Vec<SocketAddr> {
+    let Some(dir) = lease.pid.parent() else {
+        return Vec::new();
+    };
     let live_dir = dir.join("live-gateways");
     if reject_symlink_dir(&live_dir, "live-gateways directory").is_err() {
-        return None;
+        return Vec::new();
     }
-    let entries = fs::read_dir(&live_dir).ok()?;
+    let Ok(entries) = fs::read_dir(&live_dir) else {
+        return Vec::new();
+    };
     let mut addrs: Vec<SocketAddr> = Vec::new();
     for entry in entries.flatten() {
         let json_path = entry.path();
@@ -1509,10 +1531,7 @@ fn find_single_locked_live_gateway_addr(lease: &LeasePaths) -> Option<SocketAddr
         {
             continue;
         }
-        let Ok(lock_file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
-            continue;
-        };
-        if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+        if !is_lock_file_held(&lock_path) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&json_path) else {
@@ -1543,23 +1562,37 @@ fn find_single_locked_live_gateway_addr(lease: &LeasePaths) -> Option<SocketAddr
             addrs.push(normalized);
         }
     }
-    if addrs.len() == 1 {
-        Some(addrs[0])
-    } else {
-        None
+    addrs.sort_by(|a, b| a.port().cmp(&b.port()).then_with(|| a.ip().cmp(&b.ip())));
+    addrs
+}
+
+/// Detects the active gateway listen address(es) for this home:
+/// prefers the managed gateway lease (`.pid`/`.running`/`.listen` or its
+/// locked `live-gateways/` entry), and otherwise inspects OS-locked foreground
+/// entries in `<config_dir>/live-gateways/`.
+pub fn detect_active_gateway_listen() -> ActiveGatewayListen {
+    if let Some(addr) = active_managed_listen() {
+        return ActiveGatewayListen::Single(addr);
+    }
+    let Ok(lease) = resolve_lease_paths() else {
+        return ActiveGatewayListen::None;
+    };
+    let mut addrs = find_locked_live_gateway_addrs(&lease);
+    match addrs.len() {
+        0 => ActiveGatewayListen::None,
+        1 => ActiveGatewayListen::Single(addrs.remove(0)),
+        _ => ActiveGatewayListen::Multiple(addrs),
     }
 }
 
-/// Returns the listen address of the currently active gateway for this home:
-/// prefers the managed gateway lease (`.pid`/`.running`/`.listen` or its
-/// locked `live-gateways/` entry), and falls back to a single unambiguous
-/// OS-locked entry in `<config_dir>/live-gateways/`.
+/// Returns the listen address of the currently active gateway for this home
+/// when unambiguous (managed gateway lease, or a single OS-locked foreground
+/// entry in `<config_dir>/live-gateways/`).
 pub fn active_gateway_listen() -> Option<SocketAddr> {
-    if let Some(addr) = active_managed_listen() {
-        return Some(addr);
+    match detect_active_gateway_listen() {
+        ActiveGatewayListen::Single(addr) => Some(addr),
+        ActiveGatewayListen::None | ActiveGatewayListen::Multiple(_) => None,
     }
-    let lease = resolve_lease_paths().ok()?;
-    find_single_locked_live_gateway_addr(&lease)
 }
 
 fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
@@ -1618,10 +1651,7 @@ fn has_locked_live_endpoint(lease: &LeasePaths, probe_addr: SocketAddr, live_pid
     {
         return false;
     }
-    let Ok(lock_file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
-        return false;
-    };
-    if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+    if !is_lock_file_held(&lock_path) {
         return false;
     }
     let Ok(raw) = fs::read_to_string(&json_path) else {
@@ -1660,10 +1690,7 @@ fn find_locked_live_endpoint_for_addr(
         {
             continue;
         }
-        let Ok(lock_file) = fs::OpenOptions::new().write(true).open(&lock_path) else {
-            continue;
-        };
-        if fs2::FileExt::try_lock_exclusive(&lock_file).is_ok() {
+        if !is_lock_file_held(&lock_path) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&json_path) else {
@@ -3275,5 +3302,38 @@ mod tests {
         assert!(!lease.listen.exists());
         assert!(!lease.version.exists());
         assert!(!lease.running.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_running_lock_held_works_under_readonly_permissions() {
+        use super::is_running_lock_held;
+        use fs2::FileExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("magpie-rust.env");
+        let lease = derive_lease_paths_from_config(&cfg).unwrap();
+        let run_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lease.running)
+            .unwrap();
+        run_lock.try_lock_exclusive().unwrap();
+
+        fs::set_permissions(&lease.running, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        // While exclusive lock is held, read-only fallback must still detect it.
+        assert!(is_running_lock_held(&lease.pid));
+
+        // Once lock is dropped, read-only fallback must accurately report false.
+        drop(run_lock);
+        assert!(!is_running_lock_held(&lease.pid));
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&lease.running, fs::Permissions::from_mode(0o644)).unwrap();
     }
 }
