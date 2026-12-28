@@ -68,6 +68,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
+      - name: Exercise plugin entry paths, settings and skill revocation with Bun on Windows
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/plugin-')
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'plugin runtime'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $zip = Join-Path $dir 'bun.zip'
+          Invoke-WebRequest -Uri 'https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-windows-x64.zip' -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne 'a0d14cdac6a3b97cb232fa0786fd371f2634241067e3e6b7f0ed73dcb3054511') {
+            throw 'Bun archive digest mismatch'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          $env:MAGPIE_TEST_BUN = Join-Path $dir 'bun-windows-x64/bun.exe'
+          if ((& $env:MAGPIE_TEST_BUN --version) -ne '1.5.0') { throw 'Unexpected Bun version' }
+          cargo test --locked --test plugin_skills --test plugin_upgrade -- --test-threads=1
   msrv:
     runs-on: ubuntu-latest
     steps:
