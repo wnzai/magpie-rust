@@ -18,6 +18,19 @@
 
 宿主绝不会从项目当前目录、`--home` / `MAGPIE_RUST_HOME`、`MAGPIE_RUST_CONFIG`、相对 `PATH` 项或插件目录声明中查找 Bun。每个 macOS 回退候选都会校验归属与权限：须由当前用户或 `root` 拥有、非全局可写、非 setuid/setgid 的常规可执行文件，且相关目录非全局可写、符号链接不得跳出对应安装前缀（`~/.bun`、`/opt/homebrew` 或 `/usr/local`）。若无法安全确认，宿主不会自动启动，并返回 `bun_unavailable` 提示：请修复对应目录与文件的归属、权限或外部符号链接，或将可信 Bun 目录加入 `PATH` 后重试。
 
+## 给工具插件传配置
+
+以注册名为 `lens` 的 ModelLens 为例。审阅并信任插件后，在插件目录外创建文件。把路径换成监测程序生成的状态文件绝对路径。此例只读取本地缓存，不开启在线探测。
+
+~~~sh
+printf '%s\n' '{"allow_probing":false,"status_file":"/path/to/status.json"}' > lens-options.json
+magpie-rust plugin host configure --name lens --file lens-options.json
+~~~
+
+宿主把不超过 64 KiB 的 JSON 对象复制到本机注册表，作为第二个参数交给 MCP 工具插件初始化函数。每次配置都会整体替换，修改后重新连接客户端。插件能读到配置，也可能把内容返回给客户端，请勿放入密钥。宿主不自动套用清单默认值。此命令不配置供应商、中间件或页面服务。
+
+用 `magpie-rust plugin host configure --name lens --clear` 清除设置。禁用会保留设置，更新、回退、重新信任或卸载会清除。降级到不支持该命令的旧版 CLI 前，请先清除各插件的设置，否则旧版无法读取注册表。
+
 ## 工具返回值
 
 查不到商品和库存为零是两种结果。查不到时，可返回 `{ isError: true, content: [{ type: "text", text: "无此商品" }] }`，让客户端识别失败。查到时，可同时返回文字和 `structuredContent: { available: 0 }`。只提供结构化对象时，宿主还会生成一份 JSON 文本，供只读文字的客户端使用。普通 JSON 返回值仍按文本传递。
