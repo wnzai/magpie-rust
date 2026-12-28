@@ -22,10 +22,10 @@ const DRIFT: &str =
     "keys magpie-rust wrote to .aider.conf.yml changed since connect; restore them by hand";
 const STATE: &str = "saved .aider.conf.yml state is inconsistent";
 
-struct Line<'a> {
-    text: &'a str,
+pub(super) struct Line<'a> {
+    pub(super) text: &'a str,
     // "", "\n" or "\r\n"
-    end: &'a str,
+    pub(super) end: &'a str,
 }
 
 // What may follow a value on later lines.
@@ -54,14 +54,14 @@ struct Nest {
     block: Option<(usize, Option<usize>)>,
 }
 
-struct Doc<'a> {
-    lines: Vec<Line<'a>>,
-    nl: &'static str,
-    // line index of each managed key, in KEYS order
-    entries: [Option<usize>; 4],
+pub(super) struct Doc<'a> {
+    pub(super) lines: Vec<Line<'a>>,
+    pub(super) nl: &'static str,
+    // line index of each managed key, in the order the scan was given them
+    pub(super) entries: Vec<Option<usize>>,
     // the last top-level value is a block scalar, whose content a new line
     // terminator could change
-    last_block: bool,
+    pub(super) last_block: bool,
 }
 
 /// Returns `input` with Aider pointed at the gateway. `model` already has the
@@ -175,6 +175,17 @@ fn managed_at(doc: &Doc, line: usize) -> Option<usize> {
 }
 
 fn parse(input: &str) -> Result<Doc<'_>, &'static str> {
+    scan(input, &KEYS, &ALIASES)
+}
+
+/// Checks `input` against the conservative block-mapping subset. `keys` are
+/// top-level keys whose values must be one-line scalars with nothing nested
+/// under them; `aliases` are spellings refused as ambiguous.
+pub(super) fn scan<'a>(
+    input: &'a str,
+    keys: &[&str],
+    aliases: &[&str],
+) -> Result<Doc<'a>, &'static str> {
     // PyYAML rejects tabs in many places Aider users would not expect
     if input.chars().any(|c| c == '\t' || bad_char(c)) {
         return Err(CHARS);
@@ -203,7 +214,7 @@ fn parse(input: &str) -> Result<Doc<'_>, &'static str> {
         return Err(CHARS);
     }
     let mut seen = BTreeSet::new();
-    let mut entries = [None; 4];
+    let mut entries = vec![None; keys.len()];
     // None before the first entry; Some(true) inside a managed one
     let mut managed: Option<bool> = None;
     let mut nest = Nest::default();
@@ -252,14 +263,14 @@ fn parse(input: &str) -> Result<Doc<'_>, &'static str> {
             continue;
         }
         let (name, value) = split_key(text).ok_or(UNSUPPORTED)?;
-        if ALIASES.contains(&name) || !seen.insert(name) {
+        if aliases.contains(&name) || !seen.insert(name) {
             return Err(DUPLICATE);
         }
         nest = Nest {
             levels: vec![(0, Level::Map)],
             ..Nest::default()
         };
-        if let Some(k) = KEYS.iter().position(|k| *k == name) {
+        if let Some(k) = keys.iter().position(|k| *k == name) {
             scalar_end(value)?;
             entries[k] = Some(i);
             managed = Some(true);
@@ -280,7 +291,7 @@ fn parse(input: &str) -> Result<Doc<'_>, &'static str> {
 }
 
 // Characters YAML 1.1 readers treat as line breaks or refuse outright.
-fn bad_char(c: char) -> bool {
+pub(super) fn bad_char(c: char) -> bool {
     matches!(
         c,
         '\u{0}'..='\u{8}'
@@ -298,7 +309,7 @@ fn bad_char(c: char) -> bool {
 
 /// A plain top-level key: `name:` followed by a space or the line end.
 /// Returns the key and the rest of the line after the separating blanks.
-fn split_key(text: &str) -> Option<(&str, &str)> {
+pub(super) fn split_key(text: &str) -> Option<(&str, &str)> {
     let end = text
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
         .unwrap_or(text.len());
@@ -316,7 +327,7 @@ fn split_key(text: &str) -> Option<(&str, &str)> {
 
 /// End of a managed key's single-line scalar in `value`; the rest may only be
 /// blanks and a comment.
-fn scalar_end(value: &str) -> Result<usize, &'static str> {
+pub(super) fn scalar_end(value: &str) -> Result<usize, &'static str> {
     let end = match value.chars().next() {
         None | Some('#') => return Ok(0),
         Some(q @ ('"' | '\'')) => quoted_end(value, q).ok_or(VALUE)?,
@@ -497,7 +508,7 @@ fn flow_closed(value: &str) -> Result<(), &'static str> {
     Err(UNSUPPORTED)
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {

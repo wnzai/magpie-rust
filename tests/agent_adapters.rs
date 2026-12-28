@@ -263,3 +263,85 @@ fn original_json_agent_packages_and_removal() {
         assert!(!target.exists(), "{id}");
     }
 }
+
+#[test]
+fn original_bub_package_bub_home_and_removal() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let pin = "1be7f55fd729ecae92d8958fc9eefa3f5e8f87962ead499909e6a71868e7e476";
+    let sri = "sha512-BqDzkX0R7sVWyvpdiZcOtARjh8Aq6hyJMXRntajQQ+Fs3mZ0cjnkHA0zPwZGikdphz3rAZ0dIl4CTmILce3y4w==";
+    let pkg = h.join(".config/magpie-rust/plugin-packages").join(pin);
+    fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+    let tar = Path::new(&dist).join("agent-bub.tgz");
+    let report = cli(
+        h,
+        &[
+            "plugin",
+            "host",
+            "unpack",
+            tar.to_str().unwrap(),
+            "--integrity",
+            sri,
+            "--dir",
+            pkg.to_str().unwrap(),
+            "--json",
+        ],
+        true,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&report).unwrap()["source"]["sha256"],
+        pin
+    );
+    let config = h.join(".bub/config.yml");
+    let args = [
+        "agent",
+        "bub",
+        "connect",
+        "--model",
+        "demo/alpha",
+        "--listen",
+        "127.0.0.1:9887",
+    ];
+    // An explicitly empty BUB_HOME resolves to the working directory in Bub.
+    let mismatched = |op: &str| {
+        for dir in [h.join("elsewhere"), std::path::PathBuf::new()] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+            command
+                .env_clear()
+                .env("HOME", h)
+                .env("PATH", h)
+                .env("BUB_HOME", dir)
+                .arg("--home")
+                .arg(h);
+            if op == "connect" {
+                command.args(args);
+            } else {
+                command.args(["agent", "bub", op]);
+            }
+            let out = command.output().unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("BUB_HOME"));
+        }
+    };
+    mismatched("connect");
+    assert!(!config.exists() && !h.join("elsewhere").exists());
+    let mut preview = args;
+    preview[2] = "preview";
+    cli(h, &preview, true);
+    assert!(!config.exists());
+    cli(h, &args, true);
+    let wired = fs::read_to_string(&config).unwrap();
+    assert!(wired.contains("magpie:demo/alpha") && wired.contains("127.0.0.1:9887/agent/bub/v1"));
+    mismatched("status");
+    mismatched("disconnect");
+    assert_eq!(fs::read_to_string(&config).unwrap(), wired);
+    fs::write(pkg.join("bub.agent.js"), "changed").unwrap();
+    cli(h, &args, false);
+    assert_eq!(fs::read_to_string(&config).unwrap(), wired);
+    fs::remove_dir_all(pkg).unwrap();
+    cli(h, &["agent", "bub", "disconnect"], true);
+    assert!(!config.exists());
+}

@@ -56,3 +56,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Connect the Freefall vision planner · 接入 Freefall 视觉规划器](agent-freefall.md)
 
 [Connect Rhino, Type4Me and Open Code Review · JSON 接线](agent-json.md)
+
+[Connect Bub using the reviewed original package · 使用原版 Bub 插件接线](agent-bub.md)
