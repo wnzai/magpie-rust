@@ -2,6 +2,7 @@
 //! Never interpret agent JavaScript or accept configuration paths from a package.
 mod aider_yaml;
 mod bub_yaml;
+mod design_catalog;
 mod freefall_toml;
 mod json_keys;
 mod pi_manifest;
@@ -27,8 +28,10 @@ enum Adapter {
     Bub,
     Eta,
     PiDesktop,
+    DesignWindows,
+    DesignMac,
 }
-const ALL: [Adapter; 8] = [
+const ALL: [Adapter; 10] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -37,6 +40,8 @@ const ALL: [Adapter; 8] = [
     Adapter::Bub,
     Adapter::Eta,
     Adapter::PiDesktop,
+    Adapter::DesignWindows,
+    Adapter::DesignMac,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -61,6 +66,10 @@ const PI_KEYS: [json_keys::Path; 12] = [
 ];
 /// The original's fixed public key name; the local gateway does not check it.
 const PI_KEY: &str = crate::PI_DESKTOP_LOCAL;
+/// The original's public key name for MiniMax Design; the local gateway does not check it.
+const DESIGN_KEY: &str = crate::MINIMAX_DESIGN_LOCAL;
+const DESIGN_REFRESH: &str = "The gateway's models or address changed. Quit MiniMax Design, run magpie-rust agent minimax-design preview, then connect with the current --listen address, and reopen MiniMax Design.";
+const DESIGN_QUIT: &str = "Quit MiniMax Design first; it rewrites hub-config.json while it runs. Reopen it afterwards and pick a model from the Magpie provider.";
 const PI_REFRESH: &str = "Run magpie-rust agent pi-desktop-app preview and connect with the current --listen address, then restart Pi-Desktop or reload Magpie Gateway under Extensions.";
 
 struct Package {
@@ -120,11 +129,59 @@ impl Adapter {
                 entry: "./pi-desktop.agent.js",
                 digest: "f43dbb8397a41599728dfdd19ed61c25f999ad0c03cca290bae21391d92d4679",
             },
+            // Both editions use the agent id minimax-design.
+            Self::DesignWindows => Package {
+                id: "minimax-design",
+                version: "0.1.0",
+                entry: "./minimax-design.agent.js",
+                digest: "2e27acb39a08d9f9bb1e9d8c3f3baad105f3c965b6509807a9fc665c0603675b",
+            },
+            Self::DesignMac => Package {
+                id: "minimax-design",
+                version: "0.1.0",
+                entry: "./minimax-design.agent.js",
+                digest: "56e24716387c35b434f3496655c0f46a98888c89d699dbf65c7ac89425fe0848",
+            },
+        }
+    }
+    /// The npm name of the reviewed package.
+    fn npm(self) -> &'static str {
+        match self {
+            Self::PiDesktop => "@magpie-community/agent-pi-desktop",
+            Self::DesignWindows => "@magpie-community/agent-minimax-design",
+            Self::DesignMac => "@magpie-community/agent-minimax-design-mac",
+            Self::Aider => "@magpie-community/agent-aider",
+            Self::Freefall => "@magpie-community/agent-freefall",
+            Self::Rhino => "@magpie-community/agent-rhino9-ai",
+            Self::Type4me => "@magpie-community/agent-type4me",
+            Self::OpenCodeReview => "@magpie-community/agent-opencodereview",
+            Self::Bub => "@magpie-community/agent-bub",
+            Self::Eta => "@magpie-community/agent-eta",
+        }
+    }
+    fn design(self) -> Option<design_catalog::Mode> {
+        match self {
+            Self::DesignWindows => Some(design_catalog::Mode::Windows),
+            Self::DesignMac => Some(design_catalog::Mode::Mac),
+            _ => None,
+        }
+    }
+    /// The MiniMax Design edition for this computer, if it has one.
+    fn design_here() -> Option<Self> {
+        if cfg!(windows) {
+            Some(Self::DesignWindows)
+        } else if cfg!(target_os = "macos") {
+            Some(Self::DesignMac)
+        } else {
+            None
         }
     }
     /// Agents that pick their model in their own picker, so connect takes none.
     fn connect_only(self) -> bool {
-        matches!(self, Self::Eta | Self::PiDesktop)
+        matches!(
+            self,
+            Self::Eta | Self::PiDesktop | Self::DesignWindows | Self::DesignMac
+        )
     }
     fn keys(self) -> &'static [json_keys::Path] {
         match self {
@@ -133,11 +190,32 @@ impl Adapter {
             Self::OpenCodeReview => &OCR_KEYS,
             Self::Eta => &ETA_KEYS,
             Self::PiDesktop => &PI_KEYS,
-            Self::Aider | Self::Freefall | Self::Bub => &[],
+            // MiniMax Design's keys depend on the model count; see design_keys.
+            Self::Aider | Self::Freefall | Self::Bub | Self::DesignWindows | Self::DesignMac => &[],
         }
     }
     fn config(self, home: &Path) -> Result<PathBuf, String> {
+        self.config_in(home, std::env::var_os("APPDATA"))
+    }
+
+    fn config_in(
+        self,
+        home: &Path,
+        roaming: Option<std::ffi::OsString>,
+    ) -> Result<PathBuf, String> {
+        let appdata: Vec<String>;
+        let owned: Vec<&str>;
         let (dirs, file): (&[&str], &str) = match self {
+            // Electron's userData for the app package @hilo/desktop.
+            Self::DesignMac => (
+                &["Library", "Application Support", "@hilo", "desktop"],
+                "hub-config.json",
+            ),
+            Self::DesignWindows => {
+                appdata = design_appdata(home, roaming)?;
+                owned = appdata.iter().map(String::as_str).collect();
+                (&owned, "hub-config.json")
+            }
             Self::Aider => (&[], ".aider.conf.yml"),
             Self::Freefall => (&[".config", "freefall"], "config.toml"),
             Self::Rhino => (&[".config", "rhino9-magpie"], "settings.json"),
@@ -169,6 +247,11 @@ impl Adapter {
     // separately, so a successful write is not mistaken for a usable config.
     fn check_format(self, text: &str) -> Result<(), &'static str> {
         match self {
+            Self::DesignWindows | Self::DesignMac
+                if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() =>
+            {
+                Err("MiniMax Design requires plain JSON in hub-config.json")
+            }
             Self::PiDesktop if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
                 Err("Pi-Desktop requires plain JSON in manifest.json")
             }
@@ -200,6 +283,39 @@ impl Adapter {
         rows: &[Value],
     ) -> Result<(String, Value), String> {
         match self {
+            Self::DesignWindows | Self::DesignMac => {
+                let mode = self.design().ok_or(IO)?;
+                let base = format!("http://{addr}/agent/minimax-design/v1");
+                let entries = design_catalog::connect(mode, &base, DESIGN_KEY, rows)?;
+                if !input.trim().is_empty() {
+                    self.check_format(input)?;
+                }
+                let paths: Vec<[&str; 3]> = entries
+                    .iter()
+                    .map(|(k, _)| design_path(k))
+                    .collect::<Result<_, _>>()?;
+                let refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+                let values: Vec<Value> = entries.iter().map(|(_, v)| v.clone()).collect();
+                let updated = json_keys::edit(input, &refs, &values)?;
+                self.check_format(&updated)?;
+                // Check the written entries read back exactly as the original's.
+                if design_entries(&updated)? != entries {
+                    return Err("MiniMax Design settings did not read back as written".into());
+                }
+                let report = json!({
+                    "config": match mode {
+                        design_catalog::Mode::Mac => "~/Library/Application Support/@hilo/desktop/hub-config.json",
+                        design_catalog::Mode::Windows => "%APPDATA%\\@hilo\\desktop\\hub-config.json",
+                    },
+                    "edition": self.npm(),
+                    "baseUrl": base,
+                    "apiKey": DESIGN_KEY,
+                    "skipped_models": rows.len().saturating_sub(entries.iter().filter_map(|(_,v)| v["models"].as_array()).map(Vec::len).sum::<usize>()),
+                    "entries": entries.iter().map(|(k, v)| json!({"key": k, "models": v["models"].as_array().map_or(0, Vec::len)})).collect::<Vec<_>>(),
+                    "restart": DESIGN_QUIT,
+                });
+                Ok((updated, report))
+            }
             Self::PiDesktop => {
                 let base = format!("http://{addr}/agent/pi-desktop-app/v1");
                 let doc = pi_manifest::manifest(&base, PI_KEY, rows)?;
@@ -299,6 +415,15 @@ impl Adapter {
             Self::Aider => aider_yaml::restore(original, applied, current),
             Self::Freefall => freefall_toml::restore(original, applied, current),
             Self::Bub => bub_yaml::restore(original, applied, current),
+            Self::DesignWindows | Self::DesignMac => {
+                let names = design_keys(original, applied)?;
+                let paths: Vec<[&str; 3]> = names
+                    .iter()
+                    .map(|k| design_path(k))
+                    .collect::<Result<_, _>>()?;
+                let refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
+                json_keys::restore(original, applied, current, &refs)
+            }
             _ => json_keys::restore(original, applied, current, self.keys()),
         }
     }
@@ -333,6 +458,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-pi-desktop 0.2.0 (no --model).
     #[command(name = "pi-desktop-app", subcommand)]
     PiDesktop(Action),
+    /// Use the static adapter for MiniMax Design: @magpie-community/agent-minimax-design 0.1.0 on Windows, agent-minimax-design-mac 0.1.0 on macOS (no --model).
+    #[command(name = "minimax-design", subcommand)]
+    MinimaxDesign(Action),
 }
 
 #[derive(Subcommand)]
@@ -365,6 +493,9 @@ struct Recovery {
     // During an atomic manifest refresh, either revision may be on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<String>,
+    // The file connect wrote, for agents whose path depends on the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
 }
 
 impl Recovery {
@@ -416,19 +547,25 @@ fn reviewed_adapter(report: &Value) -> Option<Adapter> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn adapter(report: &Value) -> Option<&'static str> {
     reviewed_adapter(report).map(|kind| kind.package().id)
 }
 
-pub(super) fn preview_command(report: &Value) -> Option<String> {
+pub(super) fn install_hint(report: &Value) -> Option<String> {
     let kind = reviewed_adapter(report)?;
+    if kind.design().is_some()
+        && Adapter::design_here().map(|k| k.package().digest) != Some(kind.package().digest)
+    {
+        return Some(design_elsewhere(kind));
+    }
     let model = if kind.connect_only() {
         ""
     } else {
         " --model PROVIDER/MODEL"
     };
     Some(format!(
-        "magpie-rust agent {} preview{model}",
+        "Review the package, then run magpie-rust agent {} preview{model}. The built-in adapter does not execute JavaScript.",
         kind.package().id
     ))
 }
@@ -438,10 +575,11 @@ fn verify(kind: Adapter) -> Result<(), String> {
     let install = || {
         format!(
             "install the reviewed package with magpie-rust plugin add @magpie-community/agent-{}@{}",
-            if matches!(kind, Adapter::PiDesktop) {
-                "pi-desktop"
-            } else {
-                pkg.id
+            match kind {
+                Adapter::PiDesktop => "pi-desktop",
+                Adapter::DesignWindows => "minimax-design",
+                Adapter::DesignMac => "minimax-design-mac",
+                _ => pkg.id,
             },
             pkg.version
         )
@@ -451,7 +589,7 @@ fn verify(kind: Adapter) -> Result<(), String> {
         return Err(install());
     }
     let report = source::inspect_report(&store.join(pkg.digest), false).map_err(|_| install())?;
-    if adapter(&report) != Some(pkg.id) {
+    if reviewed_adapter(&report).map(|k| k.package().digest) != Some(pkg.digest) {
         return Err(install());
     }
     Ok(())
@@ -509,13 +647,20 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
                 "this adapter requires a loopback gateway without mandatory caller keys".into(),
             );
         }
-        if matches!(kind, Adapter::PiDesktop) {
+        if matches!(
+            kind,
+            Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac
+        ) {
             // The rows /v1/models serves, read from the local registry only.
             let catalog = crate::model_catalog(&reg, false, None);
             return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
         }
     }
-    if matches!(kind, Adapter::PiDesktop) && matches!(action, Action::Status) {
+    if matches!(
+        kind,
+        Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac
+    ) && matches!(action, Action::Status)
+    {
         let reg = crate::registry::load().map_err(|_| "cannot read the gateway registry")?;
         let catalog = crate::model_catalog(&reg, false, None);
         return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
@@ -530,8 +675,19 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
 /// `rows` are the gateway's `/v1/models` rows, read only by agents that
 /// declare the model list in their own file.
 fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Result<Value, String> {
-    let id = kind.package().id;
     let path = kind.config(home)?;
+    apply_at(kind, action, home, &path, rows)
+}
+
+fn apply_at(
+    kind: Adapter,
+    action: Action,
+    home: &Path,
+    path: &Path,
+    rows: &[Value],
+) -> Result<Value, String> {
+    let id = kind.package().id;
+    let path = path.to_owned();
     let backup = home.join(format!(".magpie-rust-{id}.restore.json"));
     let preview = matches!(action, Action::Preview(_));
     let _lock = matches!(action, Action::Connect(_) | Action::Disconnect)
@@ -542,14 +698,24 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
         .map(|text| serde_json::from_str::<Recovery>(&text).map_err(|_| IO))
         .transpose()?;
     let text = current.as_deref().unwrap_or_default();
+    // A path that depends on APPDATA must stay the one connect wrote.
+    if kind.design().is_some()
+        && let Some(r) = &saved
+        && r.path.as_deref() != Some(path.as_path())
+    {
+        return Err("MiniMax Design's settings folder changed since connect (APPDATA differs). Restore APPDATA to its earlier value, then disconnect; nothing was written".into());
+    }
     if let Some(r) = &mut saved
         && let Some(prior) = r.previous.take()
     {
-        if !matches!(kind, Adapter::PiDesktop) {
+        if !matches!(kind, Adapter::PiDesktop) && kind.design().is_none() {
             return Err(IO.into());
         }
         let original = r.original.as_deref().unwrap_or_default();
-        if kind.restore(original, &r.applied, text).is_err()
+        // Removing a card can leave the remaining entries byte-identical.
+        // In that case the former file also matches the smaller subset.
+        if (kind.restore(original, &r.applied, text).is_err()
+            || (kind.design().is_some() && design_entries(text)? == design_entries(&prior)?))
             && kind.restore(original, &prior, text).is_ok()
         {
             r.applied = prior;
@@ -571,6 +737,30 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
                 Some(_) => "conflict",
             };
             let mut report = json!({"state":state,"agent":id});
+            if let Some(mode) = kind.design()
+                && state == "configured"
+            {
+                report["edition"] = json!(kind.npm());
+                let entries = design_entries(text)?;
+                let prior = entries
+                    .first()
+                    .and_then(|(_, e)| e["baseUrl"].as_str())
+                    .ok_or(IO)?
+                    .to_owned();
+                let url = match crate::background::detect_active_gateway_listen() {
+                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
+                        format!("http://{a}/agent/minimax-design/v1")
+                    }
+                    _ => prior,
+                };
+                let stale = design_catalog::connect(mode, &url, DESIGN_KEY, rows)
+                    .map_or(true, |want| want != entries);
+                report["refresh_required"] = json!(stale);
+                if stale {
+                    report["state"] = json!("stale");
+                    report["refresh"] = json!(DESIGN_REFRESH);
+                }
+            }
             if matches!(kind, Adapter::PiDesktop) && state == "configured" {
                 report["refresh"] = json!(PI_REFRESH);
                 let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
@@ -618,6 +808,7 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
                 Adapter::Bub=>"Restart bub gateway and open bub chat sessions",
                 Adapter::Eta=>"Fully quit and reopen Eta",
                 Adapter::PiDesktop=>"Pi-Desktop keeps the cards it last read until it restarts; to remove them, uninstall Magpie Gateway under Extensions",
+                Adapter::DesignWindows | Adapter::DesignMac=>"Reopen MiniMax Design. Its other custom models are unchanged",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -634,9 +825,39 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
                 return Err("Agent binding requires a loopback gateway with a nonzero port".into());
             }
             let model = target.model.as_deref().unwrap_or_default();
-            let (applied, mut report) = kind.edit(text, addr, model, rows)?;
-            // Refuse any edit we cannot reverse before touching the home file.
-            if kind.restore(text, &applied, &applied)? != text {
+            // Rebuild the dynamic set from a clean copy in memory. This
+            // removes obsolete overflow entries without touching user models.
+            let cleaned;
+            let input = if let Some(mode) = kind.design() {
+                if !text.trim().is_empty() {
+                    kind.check_format(text)?;
+                }
+                if let Some(r) = &saved {
+                    cleaned =
+                        kind.restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)?;
+                    if !design_entries(&cleaned)?.is_empty() {
+                        return Err(
+                            "A new user-custom-magpie entry conflicts with the refresh".into()
+                        );
+                    }
+                    let base = format!("http://{addr}/agent/minimax-design/v1");
+                    if design_catalog::connect(mode, &base, DESIGN_KEY, rows)?
+                        == design_entries(text)?
+                    {
+                        return Ok(json!({"state":"configured","changed":false}));
+                    }
+                    cleaned.as_str()
+                } else {
+                    if !design_entries(text)?.is_empty() {
+                        return Err("hub-config.json already contains a user-custom-magpie entry. Resolve it in MiniMax Design before connecting.".into());
+                    }
+                    text
+                }
+            } else {
+                text
+            };
+            let (applied, mut report) = kind.edit(input, addr, model, rows)?;
+            if kind.restore(input, &applied, &applied)? != input {
                 return Err("Agent settings cannot be restored exactly".into());
             }
             if applied.len() as u64 > LIMIT {
@@ -648,7 +869,7 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
                 if applied == text {
                     return Ok(json!({"state":"configured","changed":false}));
                 }
-                if !matches!(kind, Adapter::PiDesktop) {
+                if !matches!(kind, Adapter::PiDesktop) && kind.design().is_none() {
                     return Err("Agent already has a binding; disconnect before changing it".into());
                 }
                 // Use the original file as the template so that later user
@@ -657,7 +878,7 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
                 if template.len() as u64 > LIMIT
                     || kind.restore(original, &template, &applied)? != before
                 {
-                    return Err("Pi-Desktop refresh would change unrelated settings".into());
+                    return Err("Agent refresh would change unrelated settings".into());
                 }
                 if !preview {
                     r.previous = Some(std::mem::replace(&mut r.applied, template));
@@ -702,6 +923,7 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
                     original: current.clone(),
                     applied,
                     previous: None,
+                    path: kind.design().map(|_| path.clone()),
                 };
                 r.save(&backup, true)?;
                 if let Err(e) = write_config(&path, &current, Some(&r.applied)) {
@@ -726,6 +948,12 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Bub(a) => (Adapter::Bub, a),
         Agent::Eta(a) => (Adapter::Eta, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
+        Agent::MinimaxDesign(a) => (
+            Adapter::design_here().ok_or(
+                "MiniMax Design has editions for Windows and macOS only; nothing was changed on this computer",
+            )?,
+            a,
+        ),
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
     if matches!(kind, Adapter::Bub) {
@@ -864,8 +1092,139 @@ mod tests {
     }
 }
 
+/// The agents' install hint for a MiniMax Design edition that is not for this computer.
+fn design_elsewhere(kind: Adapter) -> String {
+    match Adapter::design_here() {
+        Some(here) => format!(
+            "{} is the {} edition of MiniMax Design and is not used here. Run magpie-rust plugin add {}@{} instead, then magpie-rust agent minimax-design preview",
+            kind.npm(),
+            if matches!(kind, Adapter::DesignMac) { "macOS" } else { "Windows" },
+            here.npm(),
+            here.package().version
+        ),
+        None => "MiniMax Design has editions for Windows and macOS only; magpie-rust agent minimax-design is not available on this computer".into(),
+    }
+}
+
+const DESIGN_ENTRY: &str = "user-custom-magpie";
+
+/// `config.customModels.<name>` as a path, for the names design_catalog writes.
+fn design_path(dotted: &str) -> Result<[&str; 3], &'static str> {
+    let name = dotted
+        .strip_prefix("config.customModels.")
+        .filter(|n| design_index(n).is_some())
+        .ok_or(IO)?;
+    Ok(["config", "customModels", name])
+}
+
+/// 1 for user-custom-magpie, N for user-custom-magpie-N (N >= 2, no leading zero).
+fn design_index(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix(DESIGN_ENTRY)?;
+    if rest.is_empty() {
+        return Some(1);
+    }
+    let digits = rest.strip_prefix('-')?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n >= 2)
+}
+
+/// Every config.customModels entry whose name design_catalog could write,
+/// in file order, as dotted keys. Refuses a file that is not strict JSON
+/// or whose config or customModels is not an object.
+fn design_entries(text: &str) -> Result<Vec<(String, Value)>, &'static str> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc: Value = crate::mcp_client::jsonc::parse_value(text).map_err(|_| IO)?;
+    serde_json::from_str::<serde::de::IgnoredAny>(text)
+        .map_err(|_| "MiniMax Design requires plain JSON in hub-config.json")?;
+    let obj = doc
+        .as_object()
+        .ok_or("hub-config.json is not a JSON object")?;
+    let Some(config) = obj.get("config") else {
+        return Ok(Vec::new());
+    };
+    let config = config
+        .as_object()
+        .ok_or("hub-config.json has an unexpected config value")?;
+    let Some(models) = config.get("customModels") else {
+        return Ok(Vec::new());
+    };
+    let models = models
+        .as_object()
+        .ok_or("hub-config.json has an unexpected config.customModels value")?;
+    // serde_json keeps keys sorted; put them in their numeric order.
+    let mut found: Vec<(usize, String, Value)> = models
+        .iter()
+        .filter_map(|(k, v)| {
+            design_index(k).map(|i| (i, format!("config.customModels.{k}"), v.clone()))
+        })
+        .collect();
+    found.sort_by_key(|(i, ..)| *i);
+    Ok(found.into_iter().map(|(_, k, v)| (k, v)).collect())
+}
+
+/// The entry names a recovery record's applied file holds, checked: the
+/// original had none of them, and they run user-custom-magpie, -2, … -N
+/// without a gap, as design_catalog writes them.
+fn design_keys(original: &str, applied: &str) -> Result<Vec<String>, &'static str> {
+    const STATE: &str = "saved MiniMax Design state is inconsistent";
+    if !design_entries(original).map_err(|_| STATE)?.is_empty() {
+        return Err(STATE);
+    }
+    let keys: Vec<String> = design_entries(applied)
+        .map_err(|_| STATE)?
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    let contiguous = keys
+        .iter()
+        .enumerate()
+        .all(|(i, k)| design_path(k).ok().and_then(|p| design_index(p[2])) == Some(i + 1));
+    if keys.is_empty() || !contiguous {
+        return Err(STATE);
+    }
+    Ok(keys)
+}
+
+/// `%APPDATA%` as path parts below `home`, then `@hilo/desktop`. APPDATA
+/// must be absolute, plain and inside the home; unset, it is the Windows
+/// default `<home>/AppData/Roaming`.
+fn design_appdata(home: &Path, appdata: Option<std::ffi::OsString>) -> Result<Vec<String>, String> {
+    use std::path::Component;
+    let base = appdata
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let outside = || {
+        "APPDATA must be an absolute folder inside the home directory; MiniMax Design was not changed"
+            .to_owned()
+    };
+    if !base.is_absolute()
+        || base
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(outside());
+    }
+    let rel = base.strip_prefix(home).map_err(|_| outside())?;
+    let mut parts: Vec<String> = Vec::new();
+    for c in rel.components() {
+        let Component::Normal(part) = c else {
+            return Err(outside());
+        };
+        parts.push(part.to_str().ok_or_else(outside)?.to_owned());
+    }
+    parts.extend(["@hilo".to_owned(), "desktop".to_owned()]);
+    Ok(parts)
+}
+
 #[cfg(test)]
 mod tests_bub;
+#[cfg(test)]
+mod tests_design;
 #[cfg(test)]
 mod tests_eta;
 #[cfg(test)]

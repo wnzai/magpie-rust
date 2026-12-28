@@ -24,6 +24,7 @@ pub fn normalize_client(agent: &str, user_agent: Option<&str>) -> &'static str {
         "codex" | "codex-cli" => return "Codex",
         "eta" => return "Eta",
         "pi-desktop-app" => return "Pi-Desktop",
+        "minimax-design" => return "MiniMax Design",
         "opencode" | "open-code" => return "OpenCode",
         "gemini" | "gemini-cli" => return "Gemini",
         _ => {}
