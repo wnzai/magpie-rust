@@ -338,7 +338,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             integrity,
             dir,
         } => unpack::run(&archive, &integrity, &dir),
-        Command::Inspect { path } => Ok(json!(source::inspect(&path, None)?)),
+        Command::Inspect { path } => source::inspect_report(&path),
         Command::List => {
             let mut rows = Vec::new();
             for (name, row) in load(&state_path()?)? {

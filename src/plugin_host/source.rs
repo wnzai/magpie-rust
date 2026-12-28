@@ -1,7 +1,8 @@
 use super::{Approval, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -12,8 +13,41 @@ const READ: &str = "cannot read plugin source";
 pub(super) const LIMIT: usize = 64 * 1024 * 1024;
 pub(super) const MAX_ENTRIES: usize = 8192;
 pub(super) const MAX_DEPTH: usize = 32;
+const MAX_PERMISSIONS: usize = 32;
 
-fn entry(root: &Path, pkg: &Value) -> Result<PathBuf> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntrySource {
+    File,
+    ExportsServer,
+    Main,
+    ExportsDot,
+    Exports,
+    Index,
+    MagpieMiddleware,
+}
+
+impl EntrySource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::ExportsServer => "exports./server",
+            Self::Main => "main",
+            Self::ExportsDot => "exports.",
+            Self::Exports => "exports",
+            Self::Index => "index",
+            Self::MagpieMiddleware => "magpie.middleware",
+        }
+    }
+
+    fn hosts(self) -> &'static [&'static str] {
+        match self {
+            Self::MagpieMiddleware => &["middleware"],
+            _ => &["mcp", "provider", "middleware"],
+        }
+    }
+}
+
+fn entry(root: &Path, pkg: &Value) -> Result<(PathBuf, EntrySource)> {
     let exports = &pkg["exports"];
     let pick = |value: &Value| {
         value
@@ -23,12 +57,16 @@ fn entry(root: &Path, pkg: &Value) -> Result<PathBuf> {
             .map(PathBuf::from)
     };
     let candidates = [
-        pick(&exports["./server"]),
-        pkg["main"].as_str().map(PathBuf::from),
-        pick(&exports["."]),
-        exports.as_str().map(PathBuf::from),
+        pick(&exports["./server"]).map(|p| (p, EntrySource::ExportsServer)),
+        pkg["main"]
+            .as_str()
+            .map(|p| (PathBuf::from(p), EntrySource::Main)),
+        pick(&exports["."]).map(|p| (p, EntrySource::ExportsDot)),
+        exports
+            .as_str()
+            .map(|p| (PathBuf::from(p), EntrySource::Exports)),
     ];
-    for candidate in candidates
+    for (candidate, source) in candidates
         .into_iter()
         .flatten()
         .chain(
@@ -39,10 +77,15 @@ fn entry(root: &Path, pkg: &Value) -> Result<PathBuf> {
                 "index.mjs",
                 "index.cjs",
             ]
-            .map(PathBuf::from),
+            .into_iter()
+            .map(|p| (PathBuf::from(p), EntrySource::Index)),
         )
         // Keep existing approvals stable when a package has both entry styles.
-        .chain(pkg["magpie"]["middleware"].as_str().map(PathBuf::from))
+        .chain(
+            pkg["magpie"]["middleware"]
+                .as_str()
+                .map(|p| (PathBuf::from(p), EntrySource::MagpieMiddleware)),
+        )
     {
         if candidate
             .components()
@@ -51,7 +94,7 @@ fn entry(root: &Path, pkg: &Value) -> Result<PathBuf> {
             return Err(INVALID);
         }
         if root.join(&candidate).is_file() {
-            return Ok(candidate);
+            return Ok((candidate, source));
         }
     }
     Err(INVALID)
@@ -139,17 +182,294 @@ impl Snapshot {
 }
 
 pub(super) fn inspect(path: &Path, copy: Option<&Path>) -> Result<Approval> {
-    snapshot(path, copy).map(|(approval, _)| approval)
+    snapshot(path, copy).map(|(approval, _, _)| approval)
 }
 
-pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Value)> {
+pub(super) fn inspect_report(path: &Path) -> Result<Value> {
+    let (approval, manifest, entry_source) = snapshot(path, None)?;
+    Ok(describe(&approval, &manifest, entry_source))
+}
+
+fn non_empty_field(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
+fn valid_permission(token: &str) -> bool {
+    let Some((scope, action)) = token.split_once(':') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        (1..=24).contains(&part.len())
+            && part.as_bytes()[0].is_ascii_lowercase()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    };
+    valid_part(scope) && valid_part(action)
+}
+
+fn same_relative_path(selected: &Path, declared: &Path) -> bool {
+    if declared
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return false;
+    }
+    fn norm(path: &Path) -> Vec<Component<'_>> {
+        path.components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect()
+    }
+    let a = norm(selected);
+    !a.is_empty() && a == norm(declared)
+}
+
+pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: EntrySource) -> Value {
+    let mut declared = BTreeSet::new();
+    let mut executable_declared = BTreeSet::new();
+    let mut non_executable_declared = BTreeSet::new();
+    let mut permissions = BTreeSet::new();
+    let mut redacted_fields = BTreeSet::new();
+    let mut limitations = Vec::new();
+
+    if manifest.is_object() {
+        if !matches!(
+            entry_source,
+            EntrySource::File | EntrySource::MagpieMiddleware
+        ) {
+            declared.insert("module_entry");
+            executable_declared.insert("module_entry");
+        }
+        if let Some(magpie) = manifest.get("magpie").filter(|v| !v.is_null()) {
+            if let Some(map) = magpie.as_object() {
+                if let Some(mw) = map.get("middleware").filter(|v| !v.is_null()) {
+                    declared.insert("middleware");
+                    let matches_entry = mw
+                        .as_str()
+                        .is_some_and(|s| same_relative_path(&approval.entry, Path::new(s)));
+                    if matches_entry {
+                        executable_declared.insert("middleware");
+                        if entry_source == EntrySource::MagpieMiddleware {
+                            limitations.push("Selected entry comes from magpie.middleware; usable with plugin host check-middleware and explicit serve --middleware bindings, not plugin host mcp or serve.");
+                        }
+                    } else {
+                        non_executable_declared.insert("middleware");
+                        limitations.push("Declares magpie.middleware separately from the selected entry; inspect and approve the middleware file directly to run it.");
+                    }
+                }
+                if map.get("agent").is_some_and(non_empty_field) {
+                    declared.insert("agent");
+                    non_executable_declared.insert("agent");
+                    limitations.push("Declares magpie.agent; agent integrations are not executed by magpie-rust plugin host.");
+                }
+                if map.get("hooks").is_some_and(non_empty_field) {
+                    declared.insert("hooks");
+                    non_executable_declared.insert("hooks");
+                    limitations.push("Declares magpie.hooks; lifecycle hooks are not executed by magpie-rust plugin host.");
+                }
+                if let Some(page) = map.get("page").filter(|v| non_empty_field(v)) {
+                    declared.insert("page");
+                    non_executable_declared.insert("page");
+                    if page.get("service").is_some_and(non_empty_field) {
+                        declared.insert("page_service");
+                        non_executable_declared.insert("page_service");
+                        redacted_fields.insert("magpie.page.service");
+                        limitations.push("Declares magpie.page with a page service; plugin UI pages and page services are not hosted by magpie-rust plugin host.");
+                    } else {
+                        limitations.push("Declares magpie.page; plugin UI pages are not hosted by magpie-rust plugin host.");
+                    }
+                }
+                if map.get("panels").is_some_and(non_empty_field) {
+                    declared.insert("panels");
+                    non_executable_declared.insert("panels");
+                    limitations.push("Declares magpie.panels; embedded UI panels are not hosted by magpie-rust plugin host.");
+                }
+                if map.get("actions").is_some_and(non_empty_field) {
+                    declared.insert("actions");
+                    non_executable_declared.insert("actions");
+                    limitations.push("Declares magpie.actions; UI menu actions are not hosted by magpie-rust plugin host.");
+                }
+                if map.get("gateway").is_some_and(non_empty_field) {
+                    declared.insert("gateway");
+                    non_executable_declared.insert("gateway");
+                    limitations.push("Declares magpie.gateway; custom gateway extension points are not executed by magpie-rust plugin host.");
+                }
+                if let Some(perms) = map.get("permissions").filter(|v| !v.is_null()) {
+                    let empty_list = perms.as_array().is_some_and(Vec::is_empty);
+                    if !empty_list {
+                        declared.insert("permissions");
+                        non_executable_declared.insert("permissions");
+                        if let Some(items) = perms.as_array() {
+                            let mut saw_redacted = false;
+                            for item in items {
+                                if let Some(token) = item.as_str().filter(|s| valid_permission(s)) {
+                                    if permissions.len() < MAX_PERMISSIONS {
+                                        permissions.insert(token.to_owned());
+                                    } else {
+                                        saw_redacted = true;
+                                    }
+                                } else {
+                                    saw_redacted = true;
+                                }
+                            }
+                            if saw_redacted {
+                                redacted_fields.insert("magpie.permissions");
+                            }
+                        } else {
+                            redacted_fields.insert("magpie.permissions");
+                        }
+                        limitations.push("Declares magpie.permissions; magpie-rust plugin host does not grant host permission APIs.");
+                    }
+                }
+                if let Some(providers) = map.get("providers").filter(|v| non_empty_field(v)) {
+                    declared.insert("providers");
+                    non_executable_declared.insert("providers");
+                    redacted_fields.insert("magpie.providers");
+                    let risk_flagged = providers.as_object().is_some_and(|entries| {
+                        entries
+                            .values()
+                            .any(|entry| entry.get("risk") == Some(&Value::Bool(true)))
+                    });
+                    if risk_flagged {
+                        limitations.push("Declares magpie.providers metadata (including risk-flagged entries); provider metadata is informational only and must be reviewed before running plugin host serve.");
+                    } else {
+                        limitations.push("Declares magpie.providers metadata; provider metadata is informational only and is not auto-registered by magpie-rust plugin host.");
+                    }
+                }
+                if map.get("options").is_some_and(|v| !v.is_null()) {
+                    declared.insert("options");
+                    non_executable_declared.insert("options");
+                    redacted_fields.insert("magpie.options");
+                    limitations.push("Declares magpie.options; option values are redacted and not auto-loaded by magpie-rust plugin host.");
+                }
+                let mut saw_config = false;
+                for (key, field) in [
+                    ("config", "magpie.config"),
+                    ("settings", "magpie.settings"),
+                    ("defaults", "magpie.defaults"),
+                ] {
+                    if map.get(key).is_some_and(|v| !v.is_null()) {
+                        saw_config = true;
+                        redacted_fields.insert(field);
+                    }
+                }
+                if saw_config {
+                    declared.insert("config");
+                    non_executable_declared.insert("config");
+                }
+                if map.get("maxConcurrency").is_some_and(|v| !v.is_null()) {
+                    declared.insert("max_concurrency");
+                    non_executable_declared.insert("max_concurrency");
+                    redacted_fields.insert("magpie.maxConcurrency");
+                    limitations.push("Declares magpie.maxConcurrency; concurrency hints are not enforced automatically by magpie-rust plugin host.");
+                }
+                let has_unknown = map.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "agent"
+                            | "hooks"
+                            | "page"
+                            | "panels"
+                            | "actions"
+                            | "gateway"
+                            | "middleware"
+                            | "permissions"
+                            | "providers"
+                            | "options"
+                            | "config"
+                            | "settings"
+                            | "defaults"
+                            | "maxConcurrency"
+                            | "icon"
+                            | "name"
+                            | "summary"
+                    )
+                });
+                if has_unknown {
+                    declared.insert("unknown_magpie_fields");
+                    non_executable_declared.insert("unknown_magpie_fields");
+                    redacted_fields.insert("magpie.*");
+                    limitations.push("Manifest declares unrecognized magpie fields that are not executed or interpreted by magpie-rust plugin host.");
+                }
+            } else {
+                declared.insert("invalid_magpie");
+                non_executable_declared.insert("invalid_magpie");
+                redacted_fields.insert("magpie");
+                limitations.push("Manifest field magpie is not a JSON object and is ignored.");
+            }
+        }
+        if manifest.get("config").is_some_and(|v| !v.is_null()) {
+            declared.insert("config");
+            non_executable_declared.insert("config");
+            redacted_fields.insert("config");
+        }
+        if declared.contains("config") {
+            limitations.push("Declares package/plugin configuration metadata; config values are redacted and not auto-applied by magpie-rust plugin host.");
+        }
+        if [
+            "dependencies",
+            "optionalDependencies",
+            "peerDependencies",
+            "bundledDependencies",
+            "bundleDependencies",
+        ]
+        .iter()
+        .any(|field| manifest.get(*field).is_some_and(non_empty_field))
+        {
+            declared.insert("dependencies");
+            non_executable_declared.insert("dependencies");
+            limitations.push("Declares package dependencies; Bun runs with --no-install, so runtime dependencies must be self-contained in the reviewed package.");
+        }
+        if manifest.get("scripts").is_some_and(non_empty_field) {
+            declared.insert("scripts");
+            non_executable_declared.insert("scripts");
+            limitations.push("Declares package scripts; magpie-rust unpack and plugin host never run npm lifecycle scripts.");
+        }
+        if manifest.get("bin").is_some_and(non_empty_field) {
+            declared.insert("bin");
+            non_executable_declared.insert("bin");
+            limitations.push("Declares package bin commands; magpie-rust plugin host does not install or execute package binaries.");
+        }
+    }
+
+    let mut report = json!(approval);
+    let obj = report
+        .as_object_mut()
+        .expect("Approval serializes as object");
+    obj.insert(
+        "manifest".into(),
+        json!({
+            "present": manifest.is_object(),
+            "executable": {
+                "entry_source": entry_source.as_str(),
+                "hosts": entry_source.hosts(),
+            },
+            "declared": declared,
+            "executable_declared": executable_declared,
+            "non_executable_declared": non_executable_declared,
+            "permissions": permissions,
+            "redacted_fields": redacted_fields,
+        }),
+    );
+    obj.insert("limitations".into(), json!(limitations));
+    report
+}
+
+pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Value, EntrySource)> {
     let meta = path.symlink_metadata().map_err(|_| READ)?;
     if meta.is_symlink() {
         return Err("select the real plugin path, not a symlink");
     }
     let path = path.canonicalize().map_err(|_| READ)?;
     let mut tree = Snapshot::default();
-    let entry = if meta.is_dir() {
+    let (entry, entry_source) = if meta.is_dir() {
         tree.visit(&path, Path::new(""), copy, 0)?;
         entry(&path, &tree.package)?
     } else {
@@ -158,7 +478,7 @@ pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Va
             fs::create_dir(dir).map_err(|_| READ)?;
         }
         tree.visit(path.parent().ok_or(INVALID)?, &file, copy, 0)?;
-        file
+        (file, EntrySource::File)
     };
     if !matches!(
         entry.extension().and_then(|s| s.to_str()),
@@ -174,5 +494,329 @@ pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Va
         version: tree.package["version"].as_str().map(String::from),
         sha256: format!("{:x}", tree.hash.finalize()),
     };
-    Ok((approval, tree.package))
+    Ok((approval, tree.package, entry_source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_pkg(dir: &Path, manifest: Value, files: &[(&str, &str)]) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        for (rel, body) in files {
+            let full = dir.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, body).unwrap();
+        }
+    }
+
+    #[test]
+    fn manifest_distinguishes_executable_vs_declared_and_redacts_user_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_dir = tmp.path().join("hybrid");
+        let manifest = json!({
+            "name": "@synthetic/hybrid-plugin",
+            "version": "1.2.3",
+            "main": "./index.mjs",
+            "scripts": { "postinstall": "echo SYNTH_SCRIPT_VAL" },
+            "dependencies": { "fake-dep": "1.0.0" },
+            "bin": { "fake-cli": "./cli.js" },
+            "config": { "token": "SYNTH_TOP_CONFIG_SECRET" },
+            "magpie": {
+                "name": "SYNTH_DISPLAY_NAME",
+                "icon": "data:image/svg+xml;base64,SYNTH_ICON_SECRET",
+                "summary": { "en": "SYNTH_SUMMARY_SECRET" },
+                "middleware": "./mw.js",
+                "agent": "./agent.js",
+                "hooks": "./hooks.mjs",
+                "page": {
+                    "title": "SYNTH_PAGE_TITLE",
+                    "file": "page/index.html",
+                    "service": { "port": 3999, "token": "SYNTH_SERVICE_SECRET" }
+                },
+                "panels": [{ "slot": "agents", "file": "page/panel.html", "title": "SYNTH_PANEL_TITLE" }],
+                "actions": [{ "id": "act", "menu": "agent", "title": "SYNTH_ACTION_TITLE" }],
+                "gateway": "./gw.js",
+                "permissions": ["usage:day", "skills:read", "sk-SYNTH_PERM_SECRET", 42],
+                "providers": {
+                    "demo": { "risk": true, "endpoint": "https://SYNTH_PROVIDER_SECRET.local" }
+                },
+                "options": {
+                    "apiKey": "sk-SYNTH_OPT_SECRET",
+                    "endpoint": "https://SYNTH_OPT_URL.local",
+                    "nested": { "secret": "SYNTH_OPT_NESTED" }
+                },
+                "config": { "k": "SYNTH_MAGPIE_CONFIG_SECRET" },
+                "settings": { "s": "SYNTH_MAGPIE_SETTINGS_SECRET" },
+                "defaults": { "d": "SYNTH_MAGPIE_DEFAULTS_SECRET" },
+                "maxConcurrency": 8,
+                "SYNTH_UNKNOWN_KEY": "SYNTH_UNKNOWN_VAL"
+            }
+        });
+        write_pkg(
+            &pkg_dir,
+            manifest,
+            &[
+                ("index.mjs", "export default {}"),
+                ("mw.js", "export default {}"),
+            ],
+        );
+
+        let report = inspect_report(&pkg_dir).unwrap();
+        let approval = inspect(&pkg_dir, None).unwrap();
+        assert_eq!(report["sha256"], approval.sha256);
+        assert_eq!(report["entry"], "./index.mjs");
+        assert_eq!(report["package"], "@synthetic/hybrid-plugin");
+        assert_eq!(report["version"], "1.2.3");
+
+        let m = &report["manifest"];
+        assert_eq!(m["present"], true);
+        assert_eq!(m["executable"]["entry_source"], "main");
+        assert_eq!(
+            m["executable"]["hosts"],
+            json!(["mcp", "provider", "middleware"])
+        );
+        assert_eq!(m["executable_declared"], json!(["module_entry"]));
+        for cap in [
+            "actions",
+            "agent",
+            "bin",
+            "config",
+            "dependencies",
+            "gateway",
+            "hooks",
+            "max_concurrency",
+            "middleware",
+            "options",
+            "page",
+            "page_service",
+            "panels",
+            "permissions",
+            "providers",
+            "scripts",
+            "unknown_magpie_fields",
+        ] {
+            assert!(
+                m["non_executable_declared"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(cap)),
+                "missing non_executable_declared capability {cap}: {m}"
+            );
+        }
+        assert_eq!(m["permissions"], json!(["skills:read", "usage:day"]));
+        for field in [
+            "config",
+            "magpie.*",
+            "magpie.config",
+            "magpie.defaults",
+            "magpie.maxConcurrency",
+            "magpie.options",
+            "magpie.page.service",
+            "magpie.permissions",
+            "magpie.providers",
+            "magpie.settings",
+        ] {
+            assert!(
+                m["redacted_fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(field)),
+                "missing redacted_fields entry {field}: {m}"
+            );
+        }
+
+        let serialized = report.to_string();
+        for secret in [
+            "SYNTH_SCRIPT_VAL",
+            "SYNTH_TOP_CONFIG_SECRET",
+            "SYNTH_DISPLAY_NAME",
+            "SYNTH_ICON_SECRET",
+            "SYNTH_SUMMARY_SECRET",
+            "SYNTH_PAGE_TITLE",
+            "SYNTH_SERVICE_SECRET",
+            "SYNTH_PANEL_TITLE",
+            "SYNTH_ACTION_TITLE",
+            "SYNTH_PERM_SECRET",
+            "SYNTH_PROVIDER_SECRET",
+            "SYNTH_OPT_SECRET",
+            "SYNTH_OPT_URL",
+            "SYNTH_OPT_NESTED",
+            "SYNTH_MAGPIE_CONFIG_SECRET",
+            "SYNTH_MAGPIE_SETTINGS_SECRET",
+            "SYNTH_MAGPIE_DEFAULTS_SECRET",
+            "SYNTH_UNKNOWN_KEY",
+            "SYNTH_UNKNOWN_VAL",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "leaked synthetic secret {secret} in report: {serialized}"
+            );
+        }
+
+        let lims = report["limitations"].as_array().unwrap();
+        assert!(
+            lims.iter()
+                .any(|l| l.as_str().unwrap().contains("magpie.middleware separately"))
+        );
+        assert!(
+            lims.iter()
+                .any(|l| l.as_str().unwrap().contains("risk-flagged"))
+        );
+        assert!(
+            lims.iter()
+                .any(|l| l.as_str().unwrap().contains("magpie.options"))
+        );
+        assert!(
+            lims.iter()
+                .any(|l| l.as_str().unwrap().contains("magpie.agent"))
+        );
+        assert!(
+            lims.iter()
+                .any(|l| l.as_str().unwrap().contains("magpie.hooks"))
+        );
+        assert!(lims.iter().any(|l| {
+            l.as_str()
+                .unwrap()
+                .contains("magpie.page with a page service")
+        }));
+    }
+
+    #[test]
+    fn middleware_fallback_and_same_path_distinction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mw_only = tmp.path().join("mw-only");
+        write_pkg(
+            &mw_only,
+            json!({
+                "name": "@synthetic/mw",
+                "version": "0.1.0",
+                "magpie": {
+                    "middleware": "./filter.middleware.js",
+                    "options": { "mode": "SYNTH_PRIVATE_MODE" }
+                }
+            }),
+            &[("filter.middleware.js", "export function onRequest() {}")],
+        );
+        let report = inspect_report(&mw_only).unwrap();
+        assert_eq!(report["entry"], "./filter.middleware.js");
+        assert_eq!(
+            report["manifest"]["executable"]["entry_source"],
+            "magpie.middleware"
+        );
+        assert_eq!(
+            report["manifest"]["executable"]["hosts"],
+            json!(["middleware"])
+        );
+        assert_eq!(
+            report["manifest"]["executable_declared"],
+            json!(["middleware"])
+        );
+        assert_eq!(
+            report["manifest"]["non_executable_declared"],
+            json!(["options"])
+        );
+        assert!(!report.to_string().contains("SYNTH_PRIVATE_MODE"));
+        assert!(
+            report["limitations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l.as_str().unwrap().contains("not plugin host mcp or serve"))
+        );
+
+        let same_entry = tmp.path().join("same-entry");
+        write_pkg(
+            &same_entry,
+            json!({
+                "name": "@synthetic/same",
+                "version": "0.1.0",
+                "main": "./mw.js",
+                "magpie": { "middleware": "mw.js" }
+            }),
+            &[("mw.js", "export default {}")],
+        );
+        let same_report = inspect_report(&same_entry).unwrap();
+        assert_eq!(
+            same_report["manifest"]["executable"]["entry_source"],
+            "main"
+        );
+        assert_eq!(
+            same_report["manifest"]["executable_declared"],
+            json!(["middleware", "module_entry"])
+        );
+        assert_eq!(
+            same_report["manifest"]["non_executable_declared"],
+            json!([])
+        );
+        assert_eq!(same_report["limitations"], json!([]));
+    }
+
+    #[test]
+    fn clean_package_empty_permissions_invalid_magpie_and_single_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clean = tmp.path().join("clean");
+        write_pkg(
+            &clean,
+            json!({
+                "name": "@synthetic/clean",
+                "version": "0.1.0",
+                "main": "./index.mjs",
+                "magpie": { "permissions": [], "icon": "data:image/svg+xml;base64,SYNTH_ICON" }
+            }),
+            &[("index.mjs", "export default {}")],
+        );
+        let report = inspect_report(&clean).unwrap();
+        assert_eq!(report["manifest"]["declared"], json!(["module_entry"]));
+        assert_eq!(report["manifest"]["non_executable_declared"], json!([]));
+        assert_eq!(report["manifest"]["permissions"], json!([]));
+        assert_eq!(report["limitations"], json!([]));
+        assert!(!report.to_string().contains("SYNTH_ICON"));
+
+        let bad_magpie = tmp.path().join("bad-magpie");
+        write_pkg(
+            &bad_magpie,
+            json!({
+                "name": "@synthetic/bad",
+                "version": "0.1.0",
+                "main": "./index.mjs",
+                "magpie": "SYNTH_RAW_MAGPIE"
+            }),
+            &[("index.mjs", "export default {}")],
+        );
+        let bad_report = inspect_report(&bad_magpie).unwrap();
+        assert_eq!(
+            bad_report["manifest"]["non_executable_declared"],
+            json!(["invalid_magpie"])
+        );
+        assert_eq!(bad_report["manifest"]["redacted_fields"], json!(["magpie"]));
+        assert!(!bad_report.to_string().contains("SYNTH_RAW_MAGPIE"));
+
+        let single = tmp.path().join("single.mjs");
+        fs::write(&single, "export default {}").unwrap();
+        let single_report = inspect_report(&single).unwrap();
+        assert_eq!(single_report["manifest"]["present"], false);
+        assert_eq!(
+            single_report["manifest"]["executable"]["entry_source"],
+            "file"
+        );
+        assert_eq!(single_report["limitations"], json!([]));
+
+        // Approval JSON remains strictly 5 legacy fields.
+        let approval = inspect(&clean, None).unwrap();
+        let approval_json = json!(approval);
+        let keys: BTreeSet<&str> = approval_json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["entry", "package", "path", "sha256", "version"])
+        );
+    }
 }
