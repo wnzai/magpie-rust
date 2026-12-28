@@ -199,7 +199,10 @@ fn extract_keys(obj: &serde_json::Map<String, Value>) -> Vec<String> {
     keys
 }
 
-fn extract_models(obj: &serde_json::Map<String, Value>) -> Vec<String> {
+type Capabilities = BTreeMap<String, crate::model_caps::ModelCaps>;
+
+fn extract_models(obj: &serde_json::Map<String, Value>) -> (Vec<String>, Capabilities) {
+    let mut caps = BTreeMap::new();
     let mut models = Vec::new();
     if let Some(arr) = obj.get("models").and_then(Value::as_array) {
         for item in arr {
@@ -211,11 +214,16 @@ fn extract_models(obj: &serde_json::Map<String, Value>) -> Vec<String> {
             if let Some(m) = name.map(str::trim).filter(|s| !s.is_empty())
                 && !models.iter().any(|existing| existing == m)
             {
+                if let Some(info) =
+                    crate::model_caps::ModelCaps::imported(item, m, obj.get("contexts"))
+                {
+                    caps.insert(m.to_owned(), info);
+                }
                 models.push(m.to_owned());
             }
         }
     }
-    models
+    (models, caps)
 }
 
 fn extract_quota_groups(obj: &serde_json::Map<String, Value>) -> Vec<QuotaGroup> {
@@ -327,10 +335,11 @@ pub fn parse_magpie_providers(text: &str) -> Result<(Vec<Provider>, Vec<String>)
         } else {
             Some(keys.remove(0))
         };
-        let models = extract_models(obj);
+        let (models, model_caps) = extract_models(obj);
         let quota_groups = extract_quota_groups(obj);
         let enabled = !(obj.get("enabled").and_then(Value::as_bool) == Some(false)
-            || obj.get("disabled").and_then(Value::as_bool) == Some(true));
+            || obj.get("disabled").and_then(Value::as_bool) == Some(true)
+            || obj.get("off").and_then(Value::as_bool) == Some(true));
 
         seen_names.push(name.clone());
         providers.push(Provider {
@@ -342,6 +351,7 @@ pub fn parse_magpie_providers(text: &str) -> Result<(Vec<Provider>, Vec<String>)
             api_keys: keys,
             api_key_env: None,
             oauth: None,
+            model_caps,
             models,
             priority: 100,
             weight: 1,

@@ -11,6 +11,7 @@ mod ledger;
 mod legacy;
 mod mcp;
 mod mcp_client;
+mod model_caps;
 mod oauth;
 mod observability;
 mod paths;
@@ -2893,19 +2894,39 @@ fn models_list_response(
         false
     };
 
+    // Only concrete provider entries have advertised capabilities. Never
+    // inherit one member's settings for a whole fallback group.
+    let publish = |id: &str, row: &mut Value| {
+        if let Some((provider, model)) = id.split_once('/')
+            && let Some(caps) = match provider {
+                "plugin" if reg.plugin_routes.contains_key(model) => {
+                    reg.plugin_model_caps.get(model)
+                }
+                "group" => None,
+                _ => reg
+                    .providers
+                    .get(provider)
+                    .and_then(|p| p.model_caps.get(model)),
+            }
+        {
+            caps.publish(row);
+        }
+    };
     let body = if is_anthropic {
         let first_id = entries.first().map(|e| e.id.clone());
         let last_id = entries.last().map(|e| e.id.clone());
         let data: Vec<Value> = entries
             .into_iter()
             .map(|e| {
-                json!({
+                let mut row = json!({
                     "id": e.id,
                     "type": "model",
                     "display_name": e.display_name,
                     "description": e.description,
                     "created_at": "2026-01-01T00:00:00Z",
-                })
+                });
+                publish(&e.id, &mut row);
+                row
             })
             .collect();
         json!({
@@ -2918,14 +2939,16 @@ fn models_list_response(
         let data: Vec<Value> = entries
             .into_iter()
             .map(|e| {
-                json!({
+                let mut row = json!({
                     "id": e.id,
                     "object": "model",
                     "created": 1_767_225_600u64,
                     "owned_by": e.owned_by,
                     "display_name": e.display_name,
                     "description": e.description,
-                })
+                });
+                publish(&e.id, &mut row);
+                row
             })
             .collect();
         json!({

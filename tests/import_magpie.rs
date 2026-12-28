@@ -1368,3 +1368,100 @@ async fn openai_chat_sse_clean_eof_without_finish_reason_or_done_counts_as_error
     drop(gw);
     upstream.abort();
 }
+
+#[tokio::test]
+async fn capabilities_survive_import_and_follow_provider_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let h = temp.path();
+    let path = h.join("providers.json");
+    fs::write(&path, json!({"providers":[
+        {"id":"demo","key":"test","baseURL":"http://127.0.0.1:1","models":[
+            "a",{"id":"org/b","context_window":4096,"max_output_tokens":8000,
+            "modalities":{"input":["text","image"]},"reasoning":true,"reasoning_levels":["low","high"],
+            "debug":"DO_NOT_PUBLISH"},"c"],"contexts":{"*":8192,"a":16384,"not-listed":1024}},
+        {"id":"other","key":"test","baseURL":"http://127.0.0.1:1","models":["a"]},
+        {"id":"disabled","off":true,"key":"test","baseURL":"http://127.0.0.1:1","models":["a"]}
+    ]}).to_string()).unwrap();
+    run_ok(
+        h,
+        &[
+            "import-magpie",
+            "--from",
+            path.to_str().unwrap(),
+            "--no-logins",
+        ],
+        &[],
+    );
+    let gw = RunningGateway::start(h, &[], &[]).await;
+    let client = http_client();
+    async fn models(gw: &RunningGateway, client: &reqwest::Client, fmt: &str) -> Value {
+        client
+            .get(gw.url(&format!("/v1/models?format={fmt}")))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    fn row<'a>(body: &'a Value, id: &str) -> &'a Value {
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()
+    }
+    for fmt in ["openai", "anthropic"] {
+        let body = models(&gw, &client, fmt).await;
+        assert_eq!(body["data"].as_array().unwrap().len(), 4, "{body}");
+        assert!(!body.to_string().contains("DO_NOT_PUBLISH"));
+        assert_eq!(row(&body, "demo/a")["context_window"], 16384);
+        assert_eq!(row(&body, "demo/c")["context_length"], 8192);
+        let vision = row(&body, "demo/org/b");
+        assert_eq!(vision["max_input_tokens"], 4096);
+        assert_eq!(vision["max_output_tokens"], 4096);
+        assert_eq!(vision["modalities"]["input"], json!(["text", "image"]));
+        assert_eq!(vision["reasoning_levels"], json!(["low", "high"]));
+        assert!(row(&body, "other/a").get("context_window").is_none());
+    }
+    let cmd = [
+        "provider",
+        "update",
+        "demo",
+        "--model-catalog",
+        path.to_str().unwrap(),
+    ];
+    for data in [
+        json!([]),
+        json!([{"id":"a","context_window":3},{"id":"a","context_window":8}]),
+        json!([{"id":"other","context_window":7}]),
+    ] {
+        fs::write(&path, json!({"data":data}).to_string()).unwrap();
+        assert!(!run_bin(h, &cmd, &[]).status.success());
+    }
+    fs::write(&path,json!({"data":[{"id":"a","context_length":65536,"max_output_tokens":2048,"secret":"DO_NOT_PUBLISH"}]}).to_string()).unwrap();
+    run_ok(h, &cmd, &[]);
+    let body = models(&gw, &client, "openai").await;
+    assert_eq!(row(&body, "demo/a")["context_window"], 65536);
+    assert_eq!(row(&body, "demo/c")["context_window"], 8192);
+    assert!(!body.to_string().contains("DO_NOT_PUBLISH"));
+    for list in ["a", "a,c"] {
+        run_ok(h, &["provider", "update", "demo", "--models", list], &[]);
+    }
+    let body = models(&gw, &client, "openai").await;
+    assert!(row(&body, "demo/c").get("context_window").is_none());
+    assert_eq!(row(&body, "demo/a")["max_output_tokens"], 2048);
+    run_ok(
+        h,
+        &["provider", "update", "demo", "--clear-model-catalog"],
+        &[],
+    );
+    assert!(
+        row(&models(&gw, &client, "openai").await, "demo/a")
+            .get("context_window")
+            .is_none()
+    );
+}

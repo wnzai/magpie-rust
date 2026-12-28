@@ -36,7 +36,19 @@ export async function provider(hooks, request) {
   if (!request.chat && !request.responses) {
     const ids = Object.keys(info.models)
     const models = ids.filter(id => supported(info.models[id]))
-    return { models: models.map(id => ({id, protocol: protocolOf(info.models[id])})), unsupported: ids.length - models.length }
+    // Send only capability hints to Rust, never the provider's full model or options.
+    return { models: models.map(id => {
+      const m = info.models[id]
+      return {
+        id, protocol: protocolOf(m),
+        context_window: m.limit?.context ?? m.context_window,
+        max_output_tokens: m.limit?.output ?? m.max_output_tokens,
+        modalities: { input: m.modalities?.input },
+        reasoning: m.reasoning ?? m.capabilities?.reasoning,
+        reasoning_levels: m.reasoning_levels ?? m.efforts ?? m.supported_reasoning_levels
+          ?? Object.values(m.variants ?? {}).map(v => v?.reasoningEffort).filter(v => typeof v === "string"),
+      }
+    }), unsupported: ids.length - models.length }
   }
   const kind = request.chat ? "chat" : request.responses ? "responses" : undefined
   if (!kind) throw Error("unsupported API")

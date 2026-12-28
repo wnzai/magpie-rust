@@ -693,6 +693,7 @@ pub fn provider_from_oauth(
         api_keys: Vec::new(),
         api_key_env: None,
         oauth: Some(oauth),
+        model_caps: Default::default(),
         models: kind.default_models(),
         priority: 50,
         weight: 1,

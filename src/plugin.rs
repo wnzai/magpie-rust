@@ -327,6 +327,7 @@ fn check_target(addr: SocketAddr, reg: &registry::Registry) -> Result<(), &'stat
 }
 
 struct Catalog {
+    caps: BTreeMap<String, crate::model_caps::ModelCaps>,
     ids: BTreeSet<String>,
     protocols: BTreeMap<String, &'static str>,
 }
@@ -370,6 +371,7 @@ async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
     }
     let mut ids = BTreeSet::new();
     let mut protocols = BTreeMap::new();
+    let mut caps = BTreeMap::new();
     for row in data["data"].as_array().ok_or(invalid)? {
         let id = row["id"].as_str().ok_or(invalid)?;
         if row["object"] != "model" || !row["magpie_label"].is_string() {
@@ -381,6 +383,9 @@ async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
         if !ids.insert(id.to_owned()) {
             return Err("ambiguous gateway model ID");
         }
+        if let Some(info) = crate::model_caps::ModelCaps::from_row(row) {
+            caps.insert(id.to_owned(), info);
+        }
         // Older gateways omit protocol hints. Do not infer an endpoint for them.
         let protocol = match row["magpie_protocol"].as_str() {
             Some("responses") => "responses",
@@ -389,7 +394,11 @@ async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
         };
         protocols.insert(id.to_owned(), protocol);
     }
-    Ok(Catalog { ids, protocols })
+    Ok(Catalog {
+        ids,
+        protocols,
+        caps,
+    })
 }
 
 fn registry_path() -> Result<PathBuf, &'static str> {
@@ -415,6 +424,7 @@ fn edit(
     path: &Path,
     model: &str,
     route: Route,
+    caps: Option<crate::model_caps::ModelCaps>,
     remove: bool,
     dry_run: bool,
 ) -> Result<Value, &'static str> {
@@ -445,6 +455,10 @@ fn edit(
             }
             check_target(origin(&route.gateway)?, reg)?;
             reg.plugin_routes.insert(model.to_owned(), route.clone());
+        }
+        reg.plugin_model_caps.remove(model);
+        if let Some(caps) = caps {
+            reg.plugin_model_caps.insert(model.to_owned(), caps);
         }
         Ok(())
     };
@@ -489,9 +503,19 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
         }
         PluginCmd::Discover(args) => {
             check_target(origin(&args.gateway)?, &reg)?;
-            let Catalog { ids, protocols } = discover(&args).await?;
+            let Catalog {
+                ids,
+                protocols,
+                caps,
+            } = discover(&args).await?;
+            let mut capabilities = BTreeMap::new();
+            for (id, info) in caps {
+                let mut row = json!({});
+                info.publish(&mut row);
+                capabilities.insert(id, row);
+            }
             Ok(
-                json!({"gateway":args.gateway,"models":ids,"protocols":protocols,"plugin_ownership":"unverified"}),
+                json!({"gateway":args.gateway,"models":ids,"protocols":protocols,"capabilities":capabilities,"plugin_ownership":"unverified"}),
             )
         }
         PluginCmd::Add {
@@ -510,7 +534,8 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
                 return Err("expected a qualified provider/model ID");
             }
             check_target(origin(&gateway.gateway)?, &reg)?;
-            if !discover(&gateway).await?.ids.contains(&model) {
+            let mut catalog = discover(&gateway).await?;
+            if !catalog.ids.contains(&model) {
                 return Err("model absent from the original gateway catalog");
             }
             edit(
@@ -520,6 +545,7 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
                     gateway: gateway.gateway,
                     key_env: gateway.key_env,
                 },
+                catalog.caps.remove(&model),
                 false,
                 dry_run,
             )
@@ -537,6 +563,7 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
                     gateway,
                     key_env: None,
                 },
+                None,
                 true,
                 dry_run,
             )

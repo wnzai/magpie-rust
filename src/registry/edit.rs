@@ -9,6 +9,12 @@ type Object = BTreeMap<String, Box<RawValue>>;
 #[derive(Args)]
 pub struct UpdateArgs {
     name: String,
+    /// Import capabilities for listed models from a local /v1/models JSON response.
+    #[arg(long, value_name = "FILE", conflicts_with = "clear_model_catalog")]
+    model_catalog: Option<PathBuf>,
+    /// Forget saved model capabilities without changing the model list.
+    #[arg(long)]
+    clear_model_catalog: bool,
     #[command(flatten)]
     patch: Patch,
 }
@@ -16,6 +22,10 @@ pub struct UpdateArgs {
 #[derive(Args, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
+    // File access is CLI-only. Never deserialize a local path from editor requests.
+    #[arg(skip)]
+    #[serde(skip)]
+    capabilities: Option<BTreeMap<String, crate::model_caps::ModelCaps>>,
     /// Upstream URL without /v1. Changing origin requires a new, distinct key.
     #[arg(long)]
     base_url: Option<String>,
@@ -75,6 +85,7 @@ enum Error {
     MultipleKeys,
     Destination,
     Unchanged,
+    NoMatch,
 }
 
 impl Error {
@@ -88,6 +99,7 @@ impl Error {
             Self::Credentials => "providerCredentials",
             Self::MultipleKeys => "providerMultipleKeys",
             Self::Destination => "providerDestination",
+            Self::NoMatch => "providerCatalogMismatch",
             Self::Unchanged => "providerUnchanged",
         }
     }
@@ -109,6 +121,9 @@ impl Error {
             }
             Self::Destination => {
                 "Changing origin requires a distinct new key. For an environment key, key pool, OAuth or passthrough, create a separate provider."
+            }
+            Self::NoMatch => {
+                "No model IDs with usable capabilities matched this provider. Check --models and the catalog IDs."
             }
             Self::Unchanged => "No changes.",
         }
@@ -224,6 +239,29 @@ impl Patch {
         if let Some(protocol) = protocol {
             changes.insert("protocol", json!(protocol));
         }
+        let mut caps = p.model_caps.clone();
+        if changes.contains_key("base_url") || changes.contains_key("protocol") {
+            caps.clear();
+        }
+        let models = self.models.as_ref().unwrap_or(&p.models);
+        if !caps.is_empty() || self.capabilities.is_some() {
+            let ids: std::collections::HashSet<_> = models.iter().map(|id| id.trim()).collect();
+            caps.retain(|id, _| ids.contains(id.as_str()));
+            if let Some(mut rows) = self.capabilities {
+                if rows.is_empty() {
+                    caps.clear();
+                } else {
+                    rows.retain(|id, _| ids.contains(id.as_str()));
+                    if rows.is_empty() {
+                        return Err(Error::NoMatch);
+                    }
+                    caps.extend(rows);
+                }
+            }
+            if caps != p.model_caps {
+                changes.insert("model_caps", json!(caps));
+            }
+        }
         if let Some(models) = self.models {
             let models: Vec<_> = models.iter().map(|s| s.trim()).collect();
             if models.is_empty()
@@ -315,7 +353,52 @@ fn update(path: &Path, name: &str, expected: Option<&str>, patch: Patch) -> Resu
     Ok(restart)
 }
 
-pub fn run(args: UpdateArgs) -> std::result::Result<(), String> {
+fn catalog(
+    path: &Path,
+) -> std::result::Result<BTreeMap<String, crate::model_caps::ModelCaps>, String> {
+    const BAD: &str = "Expected a regular /v1/models JSON file up to 4 MiB with unique model IDs and usable capabilities.";
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= LIMIT)
+    {
+        return Err(BAD.into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|_| BAD)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(BAD.into());
+    }
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| BAD)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = BTreeMap::new();
+    for row in body["data"].as_array().ok_or(BAD)? {
+        let id = row["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+            .ok_or(BAD)?;
+        if !seen.insert(id) {
+            return Err(BAD.into());
+        }
+        if let Some(caps) = crate::model_caps::ModelCaps::from_row(row) {
+            rows.insert(id.to_owned(), caps);
+        }
+    }
+    if rows.is_empty() {
+        return Err(BAD.into());
+    }
+    Ok(rows)
+}
+
+pub fn run(mut args: UpdateArgs) -> std::result::Result<(), String> {
+    args.patch.capabilities = if args.clear_model_catalog {
+        Some(BTreeMap::new())
+    } else {
+        args.model_catalog.as_deref().map(catalog).transpose()?
+    };
     let path = registry_path().ok_or("Cannot find the registry directory.")?;
     let restart = update(&path, &args.name, None, args.patch).map_err(|e| e.message())?;
     println!(

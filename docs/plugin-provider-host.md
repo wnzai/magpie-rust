@@ -52,3 +52,11 @@ The supported subset excludes OAuth, prompts, callbacks, token refresh, account 
 Set MAGPIE_TEST_BUN to an absolute Bun executable path and run cargo test --locked --test plugin_provider --test plugin_host --test plugin_bridge. The provider tests use temporary homes, a loopback mock and synthetic keys. They cover anonymous requests with no upstream authorization, explicit loader credentials, model discovery and registration, Chat JSON, SSE, error redaction and disablement through the Rust gateway.
 
 The contract was checked against [Magpie's host](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/internal/plugin/host.js), [provider ownership](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/docs/subsystems/provider-plugins.md) and the [community OpenAI Decisions entry](https://github.com/magpie-community/plugins/blob/3d180bdb8f7b914c62e73e4f6c5d784c27836cfe/packages/openai-decisions/index.mjs). Its System One API is outside this Chat adapter.
+
+## Model picker metadata
+
+`plugin discover` reports available capabilities by model ID. Registering a route snapshots the selected model's hints for the Rust gateway's `/v1/models` response. The Bun host reads declared context and output limits, input modalities and reasoning efforts, including OpenCode variants with `reasoningEffort`. The gateway keeps only recognized fields. A missing limit stays unknown. No model invocation is needed to view these hints.
+
+To refresh a registered snapshot, remove the route and add it again after checking the new catalog. Removing a route removes its saved hints. Older routes continue to work without metadata.
+
+插件注册时会保存该模型声明的能力。原插件更新后，先检查新目录，再移除并重新添加对应路由即可刷新。目录里的模型能力来自插件声明，实际可用额度仍以供应商为准。
