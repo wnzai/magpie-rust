@@ -438,6 +438,30 @@ impl Drop for Report {
             );
         }
 
+        #[derive(serde::Serialize)]
+        struct TokensLog {
+            input: Option<u64>,
+            output: Option<u64>,
+            total: Option<u64>,
+        }
+        #[derive(serde::Serialize)]
+        struct TaskUsageLog {
+            number: usize,
+            output_bytes: u64,
+            model_tokens: TokensLog,
+        }
+        #[derive(serde::Serialize)]
+        struct ResponseUsageLog<'a> {
+            event: &'static str,
+            time_unix_ms: u128,
+            route: &'a str,
+            status: u16,
+            output_bytes: u64,
+            model_tokens: TokensLog,
+            complete: bool,
+            task: Option<TaskUsageLog>,
+        }
+
         let task = self.task.as_ref().map(|(ledger, ticket)| {
             let recorded_tokens = if complete {
                 self.tokens
@@ -461,21 +485,33 @@ impl Drop for Report {
                 cache_saved_usd,
                 unpriced,
             );
-            json!({"number": ticket.number, "output_bytes": bytes, "model_tokens": tokens.json()})
+            TaskUsageLog {
+                number: ticket.number,
+                output_bytes: bytes,
+                model_tokens: TokensLog {
+                    input: tokens.input,
+                    output: tokens.output,
+                    total: tokens.total,
+                },
+            }
         });
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        crate::paths::write_stderr_line(json!({
-            "event": "response_usage",
-            "time_unix_ms": time.as_millis(),
-            "route": self.route,
-            "status": self.status.as_u16(),
-            "output_bytes": self.output_bytes,
-            "model_tokens": self.tokens.json(),
-            "complete": complete,
-            "task": task,
-        }));
+        crate::paths::write_stderr_json(&ResponseUsageLog {
+            event: "response_usage",
+            time_unix_ms: time.as_millis(),
+            route: &self.route,
+            status: self.status.as_u16(),
+            output_bytes: self.output_bytes,
+            model_tokens: TokensLog {
+                input: self.tokens.input,
+                output: self.tokens.output,
+                total: self.tokens.total,
+            },
+            complete,
+            task,
+        });
     }
 }
 

@@ -300,6 +300,42 @@ fn apply_to_map(map: &mut BTreeMap<String, Bucket>, key: &str, ev: &UsageEvent) 
     }
 }
 
+fn apply_formatted_key(
+    map: &mut BTreeMap<String, Bucket>,
+    prefix: &str,
+    sep: &str,
+    suffix: &str,
+    trail: &str,
+    ev: &UsageEvent,
+) {
+    let total = prefix.len() + sep.len() + suffix.len() + trail.len();
+    if total <= 256 {
+        let mut stack = [0u8; 256];
+        let mut off = 0usize;
+        for part in [prefix, sep, suffix, trail] {
+            let b = part.as_bytes();
+            stack[off..off + b.len()].copy_from_slice(b);
+            off += b.len();
+        }
+        // SAFETY: all four parts are valid UTF-8 strings.
+        let key = std::str::from_utf8(&stack[..off]).expect("valid utf-8 key");
+        apply_to_map(map, key, ev);
+    } else {
+        let mut key = String::with_capacity(total);
+        key.push_str(prefix);
+        key.push_str(sep);
+        key.push_str(suffix);
+        key.push_str(trail);
+        if let Some(bucket) = map.get_mut(&key) {
+            bucket.apply_event(ev);
+        } else {
+            let mut bucket = Bucket::default();
+            bucket.apply_event(ev);
+            map.insert(key, bucket);
+        }
+    }
+}
+
 impl LedgerSnapshot {
     fn merge_from(&mut self, other: &Self) {
         self.totals.merge_from(&other.totals);
@@ -325,20 +361,12 @@ impl LedgerSnapshot {
             apply_to_map(&mut self.by_provider, &ev.provider, ev);
             match ev.account.as_deref().filter(|s| !s.is_empty()) {
                 Some(acct) => {
-                    let account_key = format!("{} ({acct})", ev.provider);
-                    self.by_account
-                        .entry(account_key)
-                        .or_default()
-                        .apply_event(ev);
+                    apply_formatted_key(&mut self.by_account, &ev.provider, " (", acct, ")", ev);
                 }
                 None => apply_to_map(&mut self.by_account, &ev.provider, ev),
             }
             if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
-                let target_key = format!("{}/{model}", ev.provider);
-                self.by_target
-                    .entry(target_key)
-                    .or_default()
-                    .apply_event(ev);
+                apply_formatted_key(&mut self.by_target, &ev.provider, "/", model, "", ev);
             }
         }
         if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
@@ -799,14 +827,14 @@ pub fn reset_ledger_dir(dir: &Path) -> Result<(), String> {
 #[derive(Default)]
 struct LedgerState {
     snapshot: LedgerSnapshot,
-    window_events: VecDeque<UsageEvent>,
+    window_events: VecDeque<Arc<UsageEvent>>,
     seen_epoch: u64,
     epoch_stamp: Option<EpochStamp>,
 }
 
 struct QueuedRecord {
     epoch: u64,
-    event: UsageEvent,
+    event: Arc<UsageEvent>,
     line: String,
 }
 
@@ -844,7 +872,7 @@ struct PendingUsage {
 }
 
 impl PendingUsage {
-    fn collect(epoch: u64, jsonl_bytes: u64, events: &[UsageEvent]) -> Self {
+    fn collect(epoch: u64, jsonl_bytes: u64, events: &[Arc<UsageEvent>]) -> Self {
         let now = now_ms();
         let mut windows = BTreeMap::new();
         for window in [
@@ -1392,7 +1420,7 @@ impl LedgerFlusher {
                             .iter()
                             .chain(&q.pending)
                             .filter(|record| record.epoch == self.seen_epoch)
-                            .map(|record| record.event.clone())
+                            .map(|record| Arc::clone(&record.event))
                             .collect();
                         drop(q);
                         let jsonl_bytes = fs::metadata(&self.jsonl_path).map_or(0, |m| m.len());
@@ -1866,6 +1894,20 @@ impl UsageLedger {
     /// Returns `(total_tokens, total_requests)` for `<provider>/<model>` (used by `usage` routing).
     pub fn target_usage(&self, provider: &str, model: &str) -> (u64, u64) {
         let state = self.lock_synced(false);
+        let total = provider.len() + 1 + model.len();
+        if total <= 256 {
+            let mut stack = [0u8; 256];
+            let p = provider.as_bytes();
+            let m = model.as_bytes();
+            stack[..p.len()].copy_from_slice(p);
+            stack[p.len()] = b'/';
+            stack[p.len() + 1..total].copy_from_slice(m);
+            let key = std::str::from_utf8(&stack[..total]).expect("valid utf-8 key");
+            if let Some(b) = state.snapshot.by_target.get(key) {
+                return (b.total_tokens(), b.requests);
+            }
+            return (0, 0);
+        }
         let key = format!("{provider}/{model}");
         if let Some(b) = state.snapshot.by_target.get(&key) {
             return (b.total_tokens(), b.requests);
@@ -1906,6 +1948,7 @@ impl UsageLedger {
             .is_some()
             .then(|| serde_json::to_string(&ev).ok())
             .flatten();
+        let ev = Arc::new(ev);
         let mut state = self.lock_synced(false);
 
         // Retain current month + 5-day buffer in bounded memory so today/7d/30d/burn-rate
@@ -1922,7 +1965,7 @@ impl UsageLedger {
             state.window_events.pop_front();
         }
         state.snapshot.apply(&ev);
-        let ev_for_flusher = new_line.is_some().then(|| ev.clone());
+        let ev_for_flusher = new_line.is_some().then(|| Arc::clone(&ev));
         let epoch = state.seen_epoch;
         state.window_events.push_back(ev);
 
@@ -1968,76 +2011,19 @@ impl UsageLedger {
         snap
     }
 
-    fn build_windows_summary(state: &LedgerState, now_ms: u128) -> Value {
-        #[derive(Default)]
-        struct WindowBuckets<'a> {
-            totals: Bucket,
-            by_provider: BTreeMap<&'a str, Bucket>,
-            by_model: BTreeMap<&'a str, Bucket>,
-            by_client: BTreeMap<&'a str, Bucket>,
-        }
-        impl<'a> WindowBuckets<'a> {
-            fn apply(&mut self, ev: &'a UsageEvent) {
-                self.totals.apply_event(ev);
-                if !ev.provider.is_empty() {
-                    self.by_provider
-                        .entry(ev.provider.as_str())
-                        .or_default()
-                        .apply_event(ev);
-                }
-                if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
-                    self.by_model.entry(model).or_default().apply_event(ev);
-                }
-                let client_label = if ev.client.is_empty() {
-                    observability::normalize_client(&ev.agent, None)
-                } else {
-                    ev.client.as_str()
-                };
-                self.by_client
-                    .entry(client_label)
-                    .or_default()
-                    .apply_event(ev);
-            }
-
-            fn merge_from(&mut self, other: &WindowBuckets<'a>) {
-                self.totals.merge_from(&other.totals);
-                for (k, v) in &other.by_provider {
-                    self.by_provider.entry(*k).or_default().merge_from(v);
-                }
-                for (k, v) in &other.by_model {
-                    self.by_model.entry(*k).or_default().merge_from(v);
-                }
-                for (k, v) in &other.by_client {
-                    self.by_client.entry(*k).or_default().merge_from(v);
-                }
-            }
-
-            fn to_json(&self) -> Value {
-                let map_json = |m: &BTreeMap<&'a str, Bucket>| {
-                    let mut obj = serde_json::Map::with_capacity(m.len());
-                    for (k, v) in m {
-                        obj.insert((*k).to_owned(), bucket_with_cache_metrics(v));
-                    }
-                    Value::Object(obj)
-                };
-                let mut v = bucket_with_cache_metrics(&self.totals);
-                v["by_provider"] = map_json(&self.by_provider);
-                v["by_model"] = map_json(&self.by_model);
-                v["by_client"] = map_json(&self.by_client);
-                v
-            }
-        }
-
+    fn collect_window_buckets(
+        events: &VecDeque<Arc<UsageEvent>>,
+        now_ms: u128,
+    ) -> (WindowBucketsOwned, WindowBucketsOwned, WindowBucketsOwned) {
         let today_since = TimeWindow::Today.since_ms(now_ms).unwrap_or(0);
         let d7_since = TimeWindow::Days7.since_ms(now_ms).unwrap_or(0);
         let d30_since = TimeWindow::Days30.since_ms(now_ms).unwrap_or(0);
 
-        let mut today = WindowBuckets::default();
-        let mut d7_only = WindowBuckets::default();
-        let mut d30_only = WindowBuckets::default();
+        let mut today = WindowBucketsOwned::default();
+        let mut d7_only = WindowBucketsOwned::default();
+        let mut d30_only = WindowBucketsOwned::default();
 
-        // Single zero-allocation pass over `window_events` into disjoint time buckets.
-        for ev in &state.window_events {
+        for ev in events {
             if ev.time_unix_ms >= today_since {
                 today.apply(ev);
             } else if ev.time_unix_ms >= d7_since {
@@ -2046,7 +2032,15 @@ impl UsageLedger {
                 d30_only.apply(ev);
             }
         }
+        (today, d7_only, d30_only)
+    }
 
+    fn windows_summary_from_parts(
+        mut today: WindowBucketsOwned,
+        d7_only: WindowBucketsOwned,
+        d30_only: WindowBucketsOwned,
+        all_snap: &LedgerSnapshot,
+    ) -> Value {
         let today_json = today.to_json();
         let d7_json = if d7_only.totals.requests == 0 {
             today_json.clone()
@@ -2060,10 +2054,10 @@ impl UsageLedger {
             today.merge_from(&d30_only);
             today.to_json()
         };
-        let mut all_json = bucket_with_cache_metrics(&state.snapshot.totals);
-        all_json["by_provider"] = buckets_with_metrics(&state.snapshot.by_provider);
-        all_json["by_model"] = buckets_with_metrics(&state.snapshot.by_model);
-        all_json["by_client"] = buckets_with_metrics(&state.snapshot.by_client);
+        let mut all_json = bucket_with_cache_metrics(&all_snap.totals);
+        all_json["by_provider"] = buckets_with_metrics(&all_snap.by_provider);
+        all_json["by_model"] = buckets_with_metrics(&all_snap.by_model);
+        all_json["by_client"] = buckets_with_metrics(&all_snap.by_client);
 
         json!({
             "today": today_json,
@@ -2073,14 +2067,13 @@ impl UsageLedger {
         })
     }
 
-    fn build_status_json(&self, state: &LedgerState) -> Value {
-        let snap = &state.snapshot;
+    fn build_status_json_from_snapshot(&self, snap: &LedgerSnapshot, seen_epoch: u64) -> Value {
         let dropped_events = self
             .queue
             .as_ref()
             .and_then(|queue| {
                 let q = queue.mu.lock().ok()?;
-                (q.dropped_epoch == state.seen_epoch).then_some(q.dropped_events)
+                (q.dropped_epoch == seen_epoch).then_some(q.dropped_events)
             })
             .unwrap_or(0);
         let lock_state = LockState::from_u8(self.lock_state.load(Ordering::Acquire));
@@ -2135,26 +2128,44 @@ impl UsageLedger {
     }
 
     pub fn windows_summary_json(&self, now_ms: u128) -> Value {
-        let state = self.lock_synced(true);
-        Self::build_windows_summary(&state, now_ms)
+        let (today, d7_only, d30_only, all_snap) = {
+            let state = self.lock_synced(true);
+            let (today, d7_only, d30_only) =
+                Self::collect_window_buckets(&state.window_events, now_ms);
+            (today, d7_only, d30_only, state.snapshot.clone())
+        };
+        Self::windows_summary_from_parts(today, d7_only, d30_only, &all_snap)
     }
 
-    /// Computes `(usage_ledger, usage_windows, burn_rate)` in a single lock acquisition
-    /// and a single epoch check without blocking on disk I/O.
+    /// Computes `(usage_ledger, usage_windows, burn_rate)` in a single short lock
+    /// acquisition and a single epoch check, releasing the mutex before building
+    /// `serde_json::Value` maps so concurrent SSE completions never stall on `/api/status`.
     pub fn status_bundle(
         &self,
         reg: &crate::registry::Registry,
         upstream_quotas: &[UpstreamQuotaResult],
         now_ms: u128,
     ) -> (Value, Value, BurnRate) {
-        let state = self.lock_synced(true);
-        let mut usage_ledger = self.build_status_json(&state);
+        let (snap, seen_epoch, today, d7_only, d30_only, burn_rate) = {
+            let state = self.lock_synced(true);
+            let snap = state.snapshot.clone();
+            let seen_epoch = state.seen_epoch;
+            let (today, d7_only, d30_only) =
+                Self::collect_window_buckets(&state.window_events, now_ms);
+            let burn_rate = compute_burn_rate(
+                state.window_events.iter().map(Arc::as_ref),
+                reg,
+                upstream_quotas,
+                now_ms,
+            );
+            (snap, seen_epoch, today, d7_only, d30_only, burn_rate)
+        };
+        let mut usage_ledger = self.build_status_json_from_snapshot(&snap, seen_epoch);
         if let Some(obj) = usage_ledger.as_object_mut() {
-            let by_auth = by_auth_breakdown(reg, &state.snapshot);
+            let by_auth = by_auth_breakdown(reg, &snap);
             obj.insert("by_auth".to_owned(), buckets_with_metrics(&by_auth));
         }
-        let usage_windows = Self::build_windows_summary(&state, now_ms);
-        let burn_rate = compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms);
+        let usage_windows = Self::windows_summary_from_parts(today, d7_only, d30_only, &snap);
         (usage_ledger, usage_windows, burn_rate)
     }
 
@@ -2165,13 +2176,21 @@ impl UsageLedger {
         now_ms: u128,
     ) -> BurnRate {
         let state = self.lock_synced(true);
-        compute_burn_rate(state.window_events.iter(), reg, upstream_quotas, now_ms)
+        compute_burn_rate(
+            state.window_events.iter().map(Arc::as_ref),
+            reg,
+            upstream_quotas,
+            now_ms,
+        )
     }
 
     #[allow(dead_code)]
     pub fn status_json(&self) -> Value {
-        let state = self.lock_synced(true);
-        self.build_status_json(&state)
+        let (snap, seen_epoch) = {
+            let state = self.lock_synced(true);
+            (state.snapshot.clone(), state.seen_epoch)
+        };
+        self.build_status_json_from_snapshot(&snap, seen_epoch)
     }
 
     /// After the server drains, give the worker a final retry and wait for its
@@ -2229,6 +2248,65 @@ pub(crate) fn buckets_with_metrics(map: &BTreeMap<String, Bucket>) -> Value {
     Value::Object(obj)
 }
 
+#[derive(Default)]
+struct WindowBucketsOwned {
+    totals: Bucket,
+    by_provider: BTreeMap<String, Bucket>,
+    by_model: BTreeMap<String, Bucket>,
+    by_client: BTreeMap<String, Bucket>,
+}
+
+impl WindowBucketsOwned {
+    fn apply(&mut self, ev: &UsageEvent) {
+        self.totals.apply_event(ev);
+        if !ev.provider.is_empty() {
+            apply_to_map(&mut self.by_provider, &ev.provider, ev);
+        }
+        if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
+            apply_to_map(&mut self.by_model, model, ev);
+        }
+        let client_label = if ev.client.is_empty() {
+            observability::normalize_client(&ev.agent, None)
+        } else {
+            ev.client.as_str()
+        };
+        apply_to_map(&mut self.by_client, client_label, ev);
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.totals.merge_from(&other.totals);
+        for (k, v) in &other.by_provider {
+            if let Some(dst) = self.by_provider.get_mut(k) {
+                dst.merge_from(v);
+            } else {
+                self.by_provider.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &other.by_model {
+            if let Some(dst) = self.by_model.get_mut(k) {
+                dst.merge_from(v);
+            } else {
+                self.by_model.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in &other.by_client {
+            if let Some(dst) = self.by_client.get_mut(k) {
+                dst.merge_from(v);
+            } else {
+                self.by_client.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut v = bucket_with_cache_metrics(&self.totals);
+        v["by_provider"] = buckets_with_metrics(&self.by_provider);
+        v["by_model"] = buckets_with_metrics(&self.by_model);
+        v["by_client"] = buckets_with_metrics(&self.by_client);
+        v
+    }
+}
+
 pub fn compute_burn_rate<'a>(
     events: impl Iterator<Item = &'a UsageEvent>,
     reg: &crate::registry::Registry,
@@ -2244,8 +2322,8 @@ pub fn compute_burn_rate<'a>(
     let mut unpriced_requests = 0;
     let mut recent_tokens = 0u64;
     let mut earliest_recent_ms: Option<u128> = None;
-    let mut provider_today_tokens: BTreeMap<String, u64> = BTreeMap::new();
-    let mut caller_today_tokens: BTreeMap<String, u64> = BTreeMap::new();
+    let mut provider_today_tokens: BTreeMap<&'a str, u64> = BTreeMap::new();
+    let mut caller_today_tokens: BTreeMap<&'a str, u64> = BTreeMap::new();
 
     for ev in events {
         let toks = ev.input_tokens.saturating_add(ev.output_tokens);
@@ -2264,11 +2342,11 @@ pub fn compute_burn_rate<'a>(
         if ev.time_unix_ms >= day_start {
             if !ev.provider.is_empty() {
                 *provider_today_tokens
-                    .entry(ev.provider.clone())
+                    .entry(ev.provider.as_str())
                     .or_default() += toks;
             }
-            if let Some(caller) = &ev.caller {
-                *caller_today_tokens.entry(caller.clone()).or_default() += toks;
+            if let Some(caller) = ev.caller.as_deref() {
+                *caller_today_tokens.entry(caller).or_default() += toks;
             }
         }
     }
@@ -2310,7 +2388,10 @@ pub fn compute_burn_rate<'a>(
             if p.quota_reset == Some(crate::registry::QuotaReset::Daily)
                 && let Some(limit) = p.quota_limit
             {
-                let used = provider_today_tokens.get(&p.name).copied().unwrap_or(0);
+                let used = provider_today_tokens
+                    .get(p.name.as_str())
+                    .copied()
+                    .unwrap_or(0);
                 let rem = limit.saturating_sub(used);
                 let eta = if rem == 0 {
                     0
@@ -2322,7 +2403,10 @@ pub fn compute_burn_rate<'a>(
         }
         for c in reg.caller_keys.values() {
             if let Some(limit) = c.daily_tokens {
-                let used = caller_today_tokens.get(&c.name).copied().unwrap_or(0);
+                let used = caller_today_tokens
+                    .get(c.name.as_str())
+                    .copied()
+                    .unwrap_or(0);
                 let rem = limit.saturating_sub(used);
                 let eta = if rem == 0 {
                     0
@@ -3173,7 +3257,7 @@ fn write_snapshot(path: &Path, snap: &LedgerSnapshot) -> io::Result<()> {
     crate::paths::write_atomic(path, &data, false, Some(0o600))
 }
 
-fn load_window_events(jsonl_path: Option<&Path>) -> VecDeque<UsageEvent> {
+fn load_window_events(jsonl_path: Option<&Path>) -> VecDeque<Arc<UsageEvent>> {
     let mut out = VecDeque::new();
     let cutoff = now_ms().saturating_sub(35 * 86_400 * 1_000);
     if let Some(path) = jsonl_path {
@@ -3182,7 +3266,7 @@ fn load_window_events(jsonl_path: Option<&Path>) -> VecDeque<UsageEvent> {
                 if out.len() >= MAX_WINDOW_EVENTS {
                     out.pop_front();
                 }
-                out.push_back(ev);
+                out.push_back(Arc::new(ev));
             }
         });
     }

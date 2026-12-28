@@ -9,7 +9,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -630,7 +630,7 @@ struct CachedRegistry {
 /// Live-reloading registry store used by the running gateway.
 pub struct RegistryStore {
     path: Option<PathBuf>,
-    state: Mutex<CachedRegistry>,
+    state: RwLock<CachedRegistry>,
     reload_lock: Mutex<()>,
     rr_counters: Mutex<HashMap<String, u64>>,
 }
@@ -643,7 +643,7 @@ impl RegistryStore {
         };
         Ok(Self {
             path,
-            state: Mutex::new(CachedRegistry {
+            state: RwLock::new(CachedRegistry {
                 stamp,
                 content_hash,
                 registry: Arc::new(registry),
@@ -655,11 +655,11 @@ impl RegistryStore {
 
     pub fn snapshot(&self) -> Arc<Registry> {
         let Some(path) = &self.path else {
-            return Arc::clone(&self.state.lock().expect("registry lock poisoned").registry);
+            return Arc::clone(&self.state.read().expect("registry lock poisoned").registry);
         };
         let current_stamp = file_stamp(path);
         let racily_clean_check = {
-            let guard = self.state.lock().expect("registry lock poisoned");
+            let guard = self.state.read().expect("registry lock poisoned");
             if current_stamp == guard.stamp {
                 if stamp_is_settled(current_stamp) {
                     return Arc::clone(&guard.registry);
@@ -682,7 +682,7 @@ impl RegistryStore {
             .lock()
             .expect("registry reload lock poisoned");
         let (cached_stamp, cached_hash) = {
-            let guard = self.state.lock().expect("registry lock poisoned");
+            let guard = self.state.read().expect("registry lock poisoned");
             let latest_stamp = file_stamp(path);
             if latest_stamp == guard.stamp && stamp_is_settled(latest_stamp) {
                 return Arc::clone(&guard.registry);
@@ -692,7 +692,7 @@ impl RegistryStore {
         match load_with_stamp_if_changed(path, cached_stamp, cached_hash) {
             Ok(Some((new_stamp, new_hash, reg))) => {
                 let reg = Arc::new(reg);
-                let mut guard = self.state.lock().expect("registry lock poisoned");
+                let mut guard = self.state.write().expect("registry lock poisoned");
                 *guard = CachedRegistry {
                     stamp: new_stamp,
                     content_hash: new_hash,
@@ -700,10 +700,10 @@ impl RegistryStore {
                 };
                 reg
             }
-            Ok(None) => Arc::clone(&self.state.lock().expect("registry lock poisoned").registry),
+            Ok(None) => Arc::clone(&self.state.read().expect("registry lock poisoned").registry),
             Err(_) if file_stamp(path).is_none() => {
                 let reg = Arc::new(Registry::default());
-                let mut guard = self.state.lock().expect("registry lock poisoned");
+                let mut guard = self.state.write().expect("registry lock poisoned");
                 *guard = CachedRegistry {
                     stamp: None,
                     content_hash: None,
@@ -711,7 +711,7 @@ impl RegistryStore {
                 };
                 reg
             }
-            Err(_) => Arc::clone(&self.state.lock().expect("registry lock poisoned").registry),
+            Err(_) => Arc::clone(&self.state.read().expect("registry lock poisoned").registry),
         }
     }
 
@@ -2458,7 +2458,7 @@ mod tests {
 
         let store = RegistryStore {
             path: None,
-            state: Mutex::new(CachedRegistry {
+            state: RwLock::new(CachedRegistry {
                 stamp: None,
                 content_hash: None,
                 registry: Arc::new(reg),
@@ -2610,7 +2610,7 @@ mod tests {
 
         let store = RegistryStore {
             path: None,
-            state: Mutex::new(CachedRegistry {
+            state: RwLock::new(CachedRegistry {
                 stamp: None,
                 content_hash: None,
                 registry: Arc::new(reg),

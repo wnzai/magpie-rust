@@ -5,10 +5,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Writes a single line to stderr without panicking on `ENOSPC`, `EPIPE`, or other I/O errors.
+/// Writes a single line to stderr in one buffered write without panicking on
+/// `ENOSPC`, `EPIPE`, or other I/O errors.
 #[allow(dead_code)]
 pub(crate) fn write_stderr_line(msg: impl fmt::Display) {
-    let _ = writeln!(io::stderr(), "{msg}");
+    use std::fmt::Write as _;
+    let mut buf = String::with_capacity(256);
+    let _ = writeln!(buf, "{msg}");
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(buf.as_bytes());
+}
+
+/// Serializes a JSON log record into a single contiguous buffer and writes it
+/// atomically to stderr with a trailing newline, avoiding intermediate
+/// `serde_json::Value` trees and per-token unbuffered `write(2)` syscalls.
+#[allow(dead_code)]
+pub(crate) fn write_stderr_json<T: serde::Serialize>(val: &T) {
+    let mut buf = Vec::with_capacity(256);
+    if serde_json::to_writer(&mut buf, val).is_ok() {
+        buf.push(b'\n');
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(&buf);
+    }
 }
 
 /// Extracts the underlying OS error from `tempfile`'s `PathError`-wrapped `io::Error`

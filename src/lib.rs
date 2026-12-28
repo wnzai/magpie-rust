@@ -1108,18 +1108,28 @@ fn strip_agent_prefix(path: &str) -> (Option<&str>, &str) {
 }
 
 fn log(route: &str, status: StatusCode, estimate: u64, attempts: u32, reason: Option<&str>) {
+    #[derive(serde::Serialize)]
+    struct RequestLog<'a> {
+        event: &'static str,
+        time_unix_ms: u128,
+        route: &'a str,
+        status: u16,
+        estimate_bytes: u64,
+        attempts: u32,
+        reason: Option<&'a str>,
+    }
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    paths::write_stderr_line(json!({
-        "event": "request",
-        "time_unix_ms": time.as_millis(),
-        "route": public_path(route),
-        "status": status.as_u16(),
-        "estimate_bytes": estimate,
-        "attempts": attempts,
-        "reason": reason,
-    }));
+    paths::write_stderr_json(&RequestLog {
+        event: "request",
+        time_unix_ms: time.as_millis(),
+        route: public_path(route),
+        status: status.as_u16(),
+        estimate_bytes: estimate,
+        attempts,
+        reason,
+    });
 }
 
 /// Status for requests the gateway itself refuses (budgets, duplicates, bad task IDs).
@@ -1551,15 +1561,18 @@ fn user_agent_policy() {
     );
 }
 
-fn end_to_end(headers: &HeaderMap) -> HeaderMap {
-    let mut forwarded = headers.clone();
-    for name in headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-    {
-        forwarded.remove(name.trim());
+fn strip_hop_by_hop(forwarded: &mut HeaderMap) {
+    if forwarded.contains_key(header::CONNECTION) {
+        let extra: Vec<axum::http::HeaderName> = forwarded
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .filter_map(|name| axum::http::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+            .collect();
+        for name in extra {
+            forwarded.remove(name);
+        }
     }
     for name in [
         "connection",
@@ -1574,7 +1587,17 @@ fn end_to_end(headers: &HeaderMap) -> HeaderMap {
     ] {
         forwarded.remove(name);
     }
+}
+
+fn end_to_end(headers: &HeaderMap) -> HeaderMap {
+    let mut forwarded = headers.clone();
+    strip_hop_by_hop(&mut forwarded);
     forwarded
+}
+
+fn end_to_end_owned(mut headers: HeaderMap) -> HeaderMap {
+    strip_hop_by_hop(&mut headers);
+    headers
 }
 
 fn configured_key(key: &Option<String>) -> Option<&str> {
@@ -3524,7 +3547,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         None
     };
-    let mut headers = end_to_end(&parts.headers);
+    let mut headers = end_to_end_owned(parts.headers);
     headers.remove("x-magpie-user-agent");
     let caller_ua = caller_user_agent(&headers);
     headers.remove(header::USER_AGENT);
@@ -6454,7 +6477,9 @@ where
             match result {
                 Ok(chunk) => {
                     report.observe(&chunk);
-                    yield Ok(chunk.bytes);
+                    if !chunk.bytes.is_empty() {
+                        yield Ok(chunk.bytes);
+                    }
                 }
                 Err(err) => {
                     report.failed();
