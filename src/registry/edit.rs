@@ -289,6 +289,13 @@ fn update(path: &Path, name: &str, expected: Option<&str>, patch: Patch) -> Resu
         fields.remove("api_key");
     }
     for (field, value) in changes {
+        // Preserve the original spelling. Writing both aliases makes the
+        // registration unreadable as a duplicate field.
+        let field = if field == "magpie_user_agent" && fields.contains_key("magpieUserAgent") {
+            "magpieUserAgent"
+        } else {
+            field
+        };
         fields.insert(
             field.into(),
             serde_json::value::to_raw_value(&value).map_err(|_| Error::Invalid)?,
