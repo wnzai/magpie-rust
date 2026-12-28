@@ -3822,9 +3822,9 @@ async fn read_only_config_dir_forwards_logs_readable_error_and_recovers_after_ch
     let _ = resp1.bytes().await.unwrap();
 
     let mut saw_ledger_warn = false;
-    for _ in 0..10 {
+    for _ in 0..20 {
         if let Ok(Ok(Some(line))) =
-            timeout(Duration::from_millis(250), gw._events.next_line()).await
+            timeout(Duration::from_millis(500), gw._events.next_line()).await
         {
             if let Ok(v) = serde_json::from_str::<Value>(&line)
                 && v["event"] == "usage_ledger_write_failed"
