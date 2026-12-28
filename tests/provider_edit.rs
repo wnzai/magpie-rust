@@ -222,3 +222,24 @@ fn failures_and_noops_leave_bytes_untouched() {
     run(home.path(), &["single", "--weight", "5"], false);
     assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
 }
+
+#[test]
+fn update_ua_preserves_the_imported_field_spelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (path, mut expected) = fixture(home);
+    expected["providers"]["pool"]["magpieUserAgent"] = json!(true);
+    fs::write(&path, serde_json::to_vec(&expected).unwrap()).unwrap();
+    for value in [false, true] {
+        run(
+            home,
+            &["pool", "--magpie-user-agent", &value.to_string()],
+            true,
+        );
+        expected["providers"]["pool"]["magpieUserAgent"] = json!(value);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            expected
+        );
+    }
+}

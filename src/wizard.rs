@@ -482,6 +482,8 @@ pub fn run_with_io(
         enabled: true,
         quota_limit: None,
         quota_reset: None,
+        magpie_user_agent: false,
+        user_agent: None,
         quota_groups: Vec::new(),
     };
     reg.providers.insert(provider_name.clone(), provider);

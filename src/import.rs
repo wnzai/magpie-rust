@@ -348,6 +348,20 @@ pub fn parse_magpie_providers(text: &str) -> Result<(Vec<Provider>, Vec<String>)
             enabled,
             quota_limit: None,
             quota_reset: None,
+            magpie_user_agent: obj
+                .get("magpieUserAgent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            user_agent: obj
+                .get("headers")
+                .and_then(Value::as_object)
+                .and_then(|headers| {
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                        .and_then(|(_, v)| v.as_str())
+                        .map(str::to_owned)
+                }),
             quota_groups,
         });
     }
@@ -620,6 +634,8 @@ mod tests {
             "providers": [
                 {
                     "id": "mock-responses",
+                    "magpieUserAgent": true,
+                    "headers": {"uSeR-aGeNt": "custom/1", "Authorization": "ignored"},
                     "name": "mock-responses",
                     "key": "sk-key-one",
                     "keys": [
@@ -657,6 +673,8 @@ mod tests {
 
         let resp = &providers[0];
         assert_eq!(resp.name, "mock-responses");
+        assert!(resp.magpie_user_agent);
+        assert_eq!(resp.user_agent.as_deref(), Some("custom/1"));
         assert_eq!(resp.protocol, Protocol::OpenaiResponses);
         assert_eq!(resp.base_url, "https://responses.example.invalid");
         assert_eq!(

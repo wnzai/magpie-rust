@@ -699,6 +699,8 @@ pub fn provider_from_oauth(
         enabled: true,
         quota_limit: None,
         quota_reset: None,
+        magpie_user_agent: false,
+        user_agent: None,
         quota_groups: Vec::new(),
     })
 }
@@ -2777,6 +2779,7 @@ fn run_auth_refresh(provider_name: &str, as_json: bool) -> Result<(), String> {
     let client = proxy
         .apply_to_builder(
             reqwest::Client::builder()
+                .user_agent(crate::GATEWAY_UA)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(REFRESH_TIMEOUT),
         )

@@ -158,6 +158,10 @@ pub struct Provider {
     pub base_url: String,
     #[serde(default)]
     pub auth: AuthMode,
+    #[serde(default, alias = "magpieUserAgent")]
+    pub magpie_user_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -330,6 +334,7 @@ impl Provider {
             "api_key_env": self.api_key_env,
             "quota_limit": self.quota_limit,
             "quota_reset": self.quota_reset.map(QuotaReset::as_str),
+            "magpie_user_agent": self.magpie_user_agent,
             "quota_groups": self.quota_groups.iter().map(QuotaGroup::public_json).collect::<Vec<_>>(),
         });
         if let Some(o) = oauth_pub {
@@ -1831,6 +1836,14 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
                     quota_reset: args
                         .quota_reset
                         .or_else(|| args.quota_limit.map(|_| QuotaReset::Daily)),
+                    magpie_user_agent: reg
+                        .providers
+                        .get(&args.name)
+                        .is_some_and(|p| p.magpie_user_agent),
+                    user_agent: reg
+                        .providers
+                        .get(&args.name)
+                        .and_then(|p| p.user_agent.clone()),
                     quota_groups: existing_quota_groups,
                 };
                 let summary = provider.public_json();
@@ -2134,6 +2147,8 @@ pub fn bind_agent(
                         enabled: true,
                         quota_limit: None,
                         quota_reset: None,
+                        magpie_user_agent: false,
+                        user_agent: None,
                         quota_groups: Vec::new(),
                     });
                 reg.agent_routes.insert(agent.to_owned(), spec.clone());
@@ -2396,6 +2411,8 @@ mod tests {
                 enabled: true,
                 quota_limit: None,
                 quota_reset: None,
+                magpie_user_agent: false,
+                user_agent: None,
                 quota_groups: Vec::new(),
             },
         );
@@ -2416,6 +2433,8 @@ mod tests {
                 enabled: true,
                 quota_limit: None,
                 quota_reset: None,
+                magpie_user_agent: false,
+                user_agent: None,
                 quota_groups: Vec::new(),
             },
         );
@@ -2475,6 +2494,8 @@ mod tests {
             enabled: true,
             quota_limit: None,
             quota_reset: None,
+            magpie_user_agent: false,
+            user_agent: None,
             quota_groups: Vec::new(),
         };
         let pub_json = p.public_json();
@@ -2506,6 +2527,8 @@ mod tests {
                 enabled: true,
                 quota_limit: Some(150_000),
                 quota_reset: Some(QuotaReset::Monthly),
+                magpie_user_agent: false,
+                user_agent: None,
                 quota_groups: Vec::new(),
             },
         );
@@ -2526,6 +2549,8 @@ mod tests {
                 enabled: true,
                 quota_limit: Some(100_000),
                 quota_reset: Some(QuotaReset::Daily),
+                magpie_user_agent: false,
+                user_agent: None,
                 quota_groups: Vec::new(),
             },
         );
@@ -2776,6 +2801,8 @@ mod tests {
                         enabled: true,
                         quota_limit: None,
                         quota_reset: None,
+                        magpie_user_agent: false,
+                        user_agent: None,
                         quota_groups: Vec::new(),
                     },
                 );
