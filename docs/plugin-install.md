@@ -27,9 +27,13 @@ magpie-rust mcp doctor --probe math --strict
 
 To review your own source, pass an explicit local path, e.g. `plugin add ./package`. This inspects the existing directory in place. Include its path in the trust command. For a package with a separate middleware file use [explicit entry selection](community-compatibility.md). For an upgrade, download the new version and pass its path to [plugin host update](plugin-host.md). Uninstalling a registration leaves the downloaded files for inspection and other registrations.
 
+### Review-only packages
+
+For packages without a Bun entry, `plugin add` (alias `install`), `plugin host unpack` and `plugin host inspect` recognize `magpie.agent` (`.agent.js` or `.agent.mjs`), `magpie.hooks` (`.hooks.js` or `.hooks.mjs`) and `magpie.gateway` (`.gateway.js`). Each declaration must name a regular file inside the package. Check `source.review_only: true`, `source.review_files` and `source.sha256` (top-level fields on inspect). Review these files offline. The host refuses Bun trust and execution for these packages. Static pages retain their separate `page_only` flow.
+
 ## Execution boundaries
 
-Installation verifies the archive and manifest before publishing a new directory. It never runs lifecycle scripts, installs dependencies, grants permissions or starts Bun. Only self-contained supported entries can be installed this way. Pages, agent runtimes, custom sign-in flows and external dependencies may need the original host. An existing model route still uses `plugin add --gateway URL --model provider/model`.
+Installation verifies the archive and manifest before publishing a new directory. It never runs lifecycle scripts, installs dependencies, grants permissions or starts Bun. Pages, agent runtimes, custom sign-in flows and external dependencies may need the original host. An existing model route still uses `plugin add --gateway URL --model provider/model`.
 
 **Bun plugins run with your OS privileges.** A private copy, temporary home, cleared environment and digest checks do not prevent arbitrary file or network access. Do not run untrusted packages. An embedded page's browser sandbox would not isolate a Bun service.
 
@@ -42,5 +46,7 @@ Installation verifies the archive and manifest before publishing a new directory
 查看 `source.path` 下的文件和依赖。审阅通过后，把第二组命令中的 DIGEST 换成 `source.sha256` 的 64 位十六进制值。使用相同配置目录依次授权、启用、登记和检查，再[接入客户端](mcp-client.md)。让客户端使用计算器计算三件 17.50 元商品减去 2 元优惠，预期 50.50 元。
 
 安装时不运行脚本、不安装依赖、不自动授权。Bun 使用当前用户的系统权限，临时目录和清理环境变量不能阻止文件和网络访问。仅运行可信插件。页面、代理程序、特殊登录流程和需要额外依赖的包可能仍需要原版。传入 `./package` 只检查本地目录，授权时需带路径。更新时先下载新版，再把目录传给 `plugin host update`。注销插件不会删除下载的文件，以免影响其他注册。
+
+无 Bun 入口时，`plugin add`（别名 `install`）、`plugin host unpack` 和 `plugin host inspect` 可审阅 `magpie.agent`（`.agent.js` 或 `.agent.mjs`）、`magpie.hooks`（`.hooks.js` 或 `.hooks.mjs`）和 `magpie.gateway`（`.gateway.js`）声明的包内普通文件。逐项核对 `source.review_only: true`、`source.review_files` 和 `source.sha256`（inspect 直接返回这些字段）。此类包仅供离线审阅，宿主拒绝 Bun 授权和执行。静态页面仍使用 `page_only` 流程。
 
 [Offline plugin pages · 离线插件页面](plugin-pages.md)

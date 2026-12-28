@@ -116,7 +116,7 @@ struct Snapshot {
     count: usize,
     package: Value,
     directory: bool,
-    html_files: BTreeSet<PathBuf>,
+    review_files: BTreeSet<PathBuf>,
     has_index: bool,
 }
 
@@ -161,8 +161,11 @@ impl Snapshot {
         {
             return Err("remove bunfig.toml from the local package");
         }
-        if relative.extension().is_some_and(|ext| ext == "html") {
-            self.html_files.insert(relative.to_owned());
+        if matches!(
+            relative.extension().and_then(|ext| ext.to_str()),
+            Some("html" | "js" | "mjs")
+        ) {
+            self.review_files.insert(relative.to_owned());
         }
         if relative.parent() == Some(Path::new(""))
             && relative
@@ -214,6 +217,8 @@ pub(super) fn inspect_report(path: &Path, middleware_entry: bool) -> Result<Valu
 
 pub(super) const PAGE_NEXT: &str = "Review the HTML and assets. After installation use plugin host page --sha256 DIGEST --output FILE.html. Page-only packages cannot run as Bun plugins.";
 
+pub(super) const REVIEW_NEXT: &str = "Review these files offline. This package has no Bun host entry and cannot be trusted or enabled.";
+
 pub(super) fn review(path: &Path, middleware_entry: bool) -> Result<(Value, Value)> {
     let (root, tree) = load_tree(path, None)?;
     if !middleware_entry && let Some(file) = tree.static_page() {
@@ -226,6 +231,17 @@ pub(super) fn review(path: &Path, middleware_entry: bool) -> Result<(Value, Valu
         describe(&mut report, &tree.package, None);
         return Ok((report, tree.package));
     }
+    if !middleware_entry && let Some(files) = tree.review_entries()? {
+        let mut hash = tree.hash;
+        hash_field(&mut hash, b"review_only");
+        let mut report = json!({
+            "path":root, "package":tree.package.get("name").and_then(Value::as_str),
+            "version":tree.package.get("version").and_then(Value::as_str),
+            "review_only":true, "review_files":files, "sha256":format!("{:x}",hash.finalize())
+        });
+        describe(&mut report, &tree.package, None);
+        return Ok((report, tree.package));
+    }
     let (approval, manifest, source) = approve(root, tree, middleware_entry)?;
     let mut report = json!(approval);
     describe(&mut report, &manifest, Some((&approval.entry, source)));
@@ -233,6 +249,42 @@ pub(super) fn review(path: &Path, middleware_entry: bool) -> Result<(Value, Valu
 }
 
 impl Snapshot {
+    // These declarations identify files for review only. Never pass them to entry().
+    fn review_entries(&self) -> Result<Option<Value>> {
+        let pkg = &self.package;
+        let magpie = &pkg["magpie"];
+        if !self.directory
+            || self.has_index
+            || magpie.get("middleware").is_some()
+            || magpie["page"].get("service").is_some()
+            || ["main", "exports", "module"]
+                .iter()
+                .any(|key| pkg.get(key).is_some())
+        {
+            return Ok(None);
+        }
+        let mut files = serde_json::Map::new();
+        for (key, suffixes) in [
+            ("agent", &[".agent.js", ".agent.mjs"][..]),
+            ("hooks", &[".hooks.js", ".hooks.mjs"][..]),
+            ("gateway", &[".gateway.js"][..]),
+        ] {
+            let Some(value) = magpie.get(key) else {
+                continue;
+            };
+            let file = value.as_str().ok_or(INVALID)?;
+            let relative = file.strip_prefix("./").unwrap_or(file);
+            if !relative.split('/').all(super::unpack::valid_component)
+                || !suffixes.iter().any(|suffix| relative.ends_with(suffix))
+                || !self.review_files.contains(Path::new(relative))
+            {
+                return Err(INVALID);
+            }
+            files.insert(key.into(), json!(file));
+        }
+        Ok((!files.is_empty()).then_some(Value::Object(files)))
+    }
+
     fn static_page(&self) -> Option<&str> {
         let pkg = &self.package;
         let magpie = &pkg["magpie"];
@@ -251,7 +303,7 @@ impl Snapshot {
         let relative = file.strip_prefix("./").unwrap_or(file);
         if !relative.split('/').all(super::unpack::valid_component)
             || !relative.ends_with(".html")
-            || !self.html_files.contains(Path::new(relative))
+            || !self.review_files.contains(Path::new(relative))
         {
             return None;
         }
