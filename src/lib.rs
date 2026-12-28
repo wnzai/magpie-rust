@@ -2713,16 +2713,18 @@ fn find_provider_for_bare_model<'a>(
 // without a path prefix. It never grants access or replaces caller auth.
 const ETA_LOCAL: &str = "magpie-rust-local-eta";
 
-fn eta_marker(headers: &HeaderMap) -> bool {
+const PI_DESKTOP_LOCAL: &str = "magpie-pi-desktop-app";
+
+fn local_marker(headers: &HeaderMap, marker: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|v| v.split_once(' '))
-        .is_some_and(|(scheme, value)| scheme.eq_ignore_ascii_case("bearer") && value == ETA_LOCAL)
+        .is_some_and(|(scheme, value)| scheme.eq_ignore_ascii_case("bearer") && value == marker)
 }
 
 fn infer_agent(route: &str, headers: &HeaderMap) -> &'static str {
-    if matches!(route, "/v1/chat/completions" | "/v1/models") && eta_marker(headers) {
+    if matches!(route, "/v1/chat/completions" | "/v1/models") && local_marker(headers, ETA_LOCAL) {
         return "eta";
     }
     match route {
@@ -3606,7 +3608,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     };
     let mut headers = end_to_end_owned(parts.headers);
     headers.remove("x-magpie-user-agent");
-    if eta_marker(&headers) {
+    if local_marker(&headers, ETA_LOCAL)
+        || (path_agent == Some("pi-desktop-app") && local_marker(&headers, PI_DESKTOP_LOCAL))
+    {
         headers.remove(header::AUTHORIZATION);
     }
     let caller_ua = caller_user_agent(&headers);

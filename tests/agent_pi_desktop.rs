@@ -209,7 +209,7 @@ async fn original_pi_desktop_package_declares_models_and_chats_through_the_gatew
         "{tail}"
     );
 
-    // A changed model list is refreshed by hand: connect refuses and says how.
+    // A changed model list can be refreshed without disconnecting.
     cli(
         h,
         &[
@@ -225,20 +225,17 @@ async fn original_pi_desktop_package_declares_models_and_chats_through_the_gatew
         ],
         true,
     );
-    let refused = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
-        .env_clear()
-        .env("HOME", h)
-        .env("PATH", h)
-        .arg("--home")
-        .arg(h)
-        .args(["agent", "pi-desktop-app", "connect", "--listen", &addr])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("disconnect, then connect"));
-    let status: Value =
-        serde_json::from_str(&cli(h, &["agent", "pi-desktop-app", "status"], true)).unwrap();
-    assert_eq!(status["state"], "configured");
+    let status = || {
+        serde_json::from_str::<Value>(&cli(h, &["agent", "pi-desktop-app", "status"], true))
+            .unwrap()
+    };
+    assert_eq!(status()["state"], "stale");
+    let old = fs::read(&cfg).unwrap();
+    agent("preview", true);
+    assert_eq!(fs::read(&cfg).unwrap(), old);
+    agent("connect", true);
+    assert_eq!(status()["state"], "configured");
+    assert_eq!(status()["refresh_required"], false);
 
     // Disconnect works after the package is gone and keeps a later user field.
     let later = fs::read_to_string(&cfg)

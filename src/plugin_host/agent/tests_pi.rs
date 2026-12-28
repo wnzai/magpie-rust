@@ -67,33 +67,40 @@ fn writes_the_original_manifest_and_removes_a_new_file() {
         bind(h, Action::Connect(target()), &rows()).unwrap()["changed"],
         false
     );
-    let status = bind(h, Action::Status, &[]).unwrap();
+    let status = bind(h, Action::Status, &rows()).unwrap();
     assert_eq!(status["state"], "configured");
-    assert!(status["refresh"].as_str().unwrap().contains("disconnect"));
+    assert!(status["refresh"].as_str().unwrap().contains("preview"));
     bind(h, Action::Disconnect, &[]).unwrap();
     assert!(!cfg(h).exists());
     assert!(!h.join(".magpie-rust-pi-desktop-app.restore.json").exists());
 }
 
 #[test]
-fn changed_models_or_port_ask_for_a_manual_refresh() {
+fn refresh_updates_cards_and_preserves_unrelated_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let h = tmp.path();
     bind(h, Action::Connect(target()), &rows()).unwrap();
-    let wired = fs::read_to_string(cfg(h)).unwrap();
+    let wired = fs::read_to_string(cfg(h))
+        .unwrap()
+        .replacen('{', r#"{"user":42,"#, 1);
+    fs::write(cfg(h), &wired).unwrap();
     let fewer = &rows()[..1];
-    let err = bind(h, Action::Connect(target()), fewer).unwrap_err();
-    assert!(err.contains("disconnect, then connect"), "{err}");
+    assert_eq!(bind(h, Action::Status, fewer).unwrap()["state"], "stale");
+    assert_eq!(
+        bind(h, Action::Preview(target()), fewer).unwrap()["changed"],
+        true
+    );
+    assert_eq!(fs::read_to_string(cfg(h)).unwrap(), wired);
     let other = Target {
         model: None,
         listen: Some("127.0.0.1:4999".parse().unwrap()),
     };
-    assert!(bind(h, Action::Connect(other), &rows()).is_err());
-    assert_eq!(fs::read_to_string(cfg(h)).unwrap(), wired);
-    // the guided path: disconnect, then connect with the new list
-    bind(h, Action::Disconnect, &[]).unwrap();
-    bind(h, Action::Connect(target()), fewer).unwrap();
+    bind(h, Action::Connect(other), fewer).unwrap();
     let doc: Value = serde_json::from_str(&fs::read_to_string(cfg(h)).unwrap()).unwrap();
+    assert_eq!(
+        doc["magpie"]["baseUrl"],
+        "http://127.0.0.1:4999/agent/pi-desktop-app/v1"
+    );
     assert_eq!(
         doc["contributes"]["providers"][0]["models"]
             .as_array()
@@ -101,6 +108,31 @@ fn changed_models_or_port_ask_for_a_manual_refresh() {
             .len(),
         1
     );
+    assert_eq!(doc["user"], 42);
+    bind(h, Action::Disconnect, &[]).unwrap();
+    let left: Value = serde_json::from_str(&fs::read_to_string(cfg(h)).unwrap()).unwrap();
+    assert_eq!(left, json!({"user":42}));
+}
+
+#[test]
+fn interrupted_refresh_can_restore_either_revision() {
+    for replaced in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        bind(h, Action::Connect(target()), &rows()).unwrap();
+        let before = fs::read_to_string(cfg(h)).unwrap();
+        bind(h, Action::Connect(target()), &rows()[..1]).unwrap();
+        let backup = h.join(".magpie-rust-pi-desktop-app.restore.json");
+        let mut record: Recovery =
+            serde_json::from_str(&fs::read_to_string(&backup).unwrap()).unwrap();
+        record.previous = Some(before.clone());
+        record.save(&backup, false).unwrap();
+        if !replaced {
+            fs::write(cfg(h), before).unwrap();
+        }
+        bind(h, Action::Disconnect, &[]).unwrap();
+        assert!(!cfg(h).exists() && !backup.exists());
+    }
 }
 
 #[test]
@@ -128,7 +160,10 @@ fn user_fields_survive_and_foreign_manifests_are_never_claimed() {
         .unwrap()
         .replacen('{', "{\n  \"note\": \"later\",", 1);
     fs::write(&path, &later).unwrap();
-    assert_eq!(bind(h, Action::Status, &[]).unwrap()["state"], "configured");
+    assert_eq!(
+        bind(h, Action::Status, &rows()).unwrap()["state"],
+        "configured"
+    );
     bind(h, Action::Disconnect, &[]).unwrap();
     let left: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(left, json!({"note":"later"}));
@@ -143,7 +178,10 @@ fn drift_and_non_json_files_are_refused() {
     let wired = fs::read_to_string(&path).unwrap();
     let drift = wired.replace("magpie-pi-desktop-app", "TEST_PRIVATE");
     fs::write(&path, &drift).unwrap();
-    assert_eq!(bind(h, Action::Status, &[]).unwrap()["state"], "conflict");
+    assert_eq!(
+        bind(h, Action::Status, &rows()).unwrap()["state"],
+        "conflict"
+    );
     let err = bind(h, Action::Disconnect, &[]).unwrap_err();
     assert!(!err.contains("TEST_PRIVATE"));
     assert_eq!(fs::read_to_string(&path).unwrap(), drift);
@@ -188,4 +226,17 @@ fn splits_a_large_catalog_into_cards() {
         json!([{"id":"magpie","name":"Magpie","models":64},{"id":"magpie-2","name":"Magpie 2","models":33}])
     );
     bind(h, Action::Disconnect, &[]).unwrap();
+}
+
+#[test]
+fn installation_hints_match_the_agent_arguments() {
+    for kind in ALL {
+        let p = kind.package();
+        let report = json!({"review_only":true,"sha256":p.digest,"review_files":{"agent":p.entry}});
+        let cmd = preview_command(&report).unwrap();
+        assert_eq!(
+            cmd.contains("--model"),
+            !matches!(kind, Adapter::PiDesktop | Adapter::Eta)
+        );
+    }
 }
