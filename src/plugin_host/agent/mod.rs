@@ -4,6 +4,7 @@ mod aider_yaml;
 mod bub_yaml;
 mod freefall_toml;
 mod json_keys;
+mod pi_manifest;
 use super::{source, state_path};
 use crate::paths;
 use clap::{Args, Subcommand};
@@ -25,8 +26,9 @@ enum Adapter {
     OpenCodeReview,
     Bub,
     Eta,
+    PiDesktop,
 }
-const ALL: [Adapter; 7] = [
+const ALL: [Adapter; 8] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -34,6 +36,7 @@ const ALL: [Adapter; 7] = [
     Adapter::OpenCodeReview,
     Adapter::Bub,
     Adapter::Eta,
+    Adapter::PiDesktop,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -41,6 +44,24 @@ const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"
 const OCR_KEYS: [json_keys::Path; 3] = [&["provider"], &["custom_providers", "magpie"], &["model"]];
 // Eta picks its model and reads /v1/models itself; the original writes no model.
 const ETA_KEYS: [json_keys::Path; 3] = [&["version"], &["baseUrl"], &["apiKey"]];
+// The original sets every top-level key of its manifest plus "magpie", one by one.
+const PI_KEYS: [json_keys::Path; 12] = [
+    &["schemaVersion"],
+    &["id"],
+    &["name"],
+    &["version"],
+    &["description"],
+    &["author"],
+    &["homepage"],
+    &["main"],
+    &["contributes"],
+    &["permissions"],
+    &["engines"],
+    &["magpie"],
+];
+/// The original's fixed public key name; the local gateway does not check it.
+const PI_KEY: &str = crate::PI_DESKTOP_LOCAL;
+const PI_REFRESH: &str = "Run magpie-rust agent pi-desktop-app preview and connect with the current --listen address, then restart Pi-Desktop or reload Magpie Gateway under Extensions.";
 
 struct Package {
     id: &'static str,
@@ -93,11 +114,17 @@ impl Adapter {
                 entry: "./eta.agent.js",
                 digest: "3197216413607e9fc2ff173542cef2539751e2473d9080b938f0ea3b7b51ee7a",
             },
+            Self::PiDesktop => Package {
+                id: "pi-desktop-app",
+                version: "0.2.0",
+                entry: "./pi-desktop.agent.js",
+                digest: "f43dbb8397a41599728dfdd19ed61c25f999ad0c03cca290bae21391d92d4679",
+            },
         }
     }
     /// Agents that pick their model in their own picker, so connect takes none.
     fn connect_only(self) -> bool {
-        matches!(self, Self::Eta)
+        matches!(self, Self::Eta | Self::PiDesktop)
     }
     fn keys(self) -> &'static [json_keys::Path] {
         match self {
@@ -105,6 +132,7 @@ impl Adapter {
             Self::Type4me => &TYPE4ME_KEYS,
             Self::OpenCodeReview => &OCR_KEYS,
             Self::Eta => &ETA_KEYS,
+            Self::PiDesktop => &PI_KEYS,
             Self::Aider | Self::Freefall | Self::Bub => &[],
         }
     }
@@ -122,6 +150,8 @@ impl Adapter {
             Self::Bub => (&[".bub"], "config.yml"),
             // Eta prefers this path to $XDG_CONFIG_HOME/eta/magpie.json on every platform.
             Self::Eta => (&[".config", "eta"], "magpie.json"),
+            // The folder Pi-Desktop loads as a local plugin.
+            Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
         // Refuse a linked or special parent so a write cannot leave the home.
         let mut parent = home.to_owned();
@@ -139,6 +169,9 @@ impl Adapter {
     // separately, so a successful write is not mistaken for a usable config.
     fn check_format(self, text: &str) -> Result<(), &'static str> {
         match self {
+            Self::PiDesktop if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
+                Err("Pi-Desktop requires plain JSON in manifest.json")
+            }
             Self::OpenCodeReview
                 if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() =>
             {
@@ -159,8 +192,36 @@ impl Adapter {
         }
     }
 
-    fn edit(self, input: &str, addr: SocketAddr, model: &str) -> Result<(String, Value), String> {
+    fn edit(
+        self,
+        input: &str,
+        addr: SocketAddr,
+        model: &str,
+        rows: &[Value],
+    ) -> Result<(String, Value), String> {
         match self {
+            Self::PiDesktop => {
+                let base = format!("http://{addr}/agent/pi-desktop-app/v1");
+                let doc = pi_manifest::manifest(&base, PI_KEY, rows)?;
+                if !input.trim().is_empty() {
+                    self.check_format(input)?;
+                }
+                let values: Vec<Value> = PI_KEYS.iter().map(|k| doc[k[0]].clone()).collect();
+                let updated = json_keys::edit(input, self.keys(), &values)?;
+                self.check_format(&updated)?;
+                let cards = doc["contributes"]["providers"]
+                    .as_array()
+                    .map_or(&[][..], Vec::as_slice);
+                let report = json!({
+                    "plugin_folder": "~/.config/magpie-pi-desktop/plugin",
+                    "baseUrl": base,
+                    "apiKey": PI_KEY,
+                    "providers": cards.iter().map(|p| json!({"id":p["id"],"name":p["name"],"models":p["models"].as_array().map_or(0, Vec::len)})).collect::<Vec<_>>(),
+                    "restart": "In Pi-Desktop, once: Extensions > More actions > Load local plugin, choose .config/magpie-pi-desktop/plugin in your user folder, then Settings > AI providers > Add provider > Magpie (and each Magpie N card) with the key magpie-pi-desktop-app. Pi-Desktop reads the model list when it starts, so restart it after each connect.",
+                    "refresh": PI_REFRESH,
+                });
+                Ok((updated, report))
+            }
             Self::Aider => {
                 let base = format!("http://{addr}/v1");
                 let model = format!("openai/{model}");
@@ -269,6 +330,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-eta 0.1.0 (no --model).
     #[command(subcommand)]
     Eta(Action),
+    /// Use the static adapter for @magpie-community/agent-pi-desktop 0.2.0 (no --model).
+    #[command(name = "pi-desktop-app", subcommand)]
+    PiDesktop(Action),
 }
 
 #[derive(Subcommand)]
@@ -298,6 +362,16 @@ pub(crate) struct Target {
 struct Recovery {
     original: Option<String>,
     applied: String,
+    // During an atomic manifest refresh, either revision may be on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<String>,
+}
+
+impl Recovery {
+    fn save(&self, path: &Path, new: bool) -> Result<(), String> {
+        let data = serde_json::to_vec(self).map_err(|_| IO)?;
+        paths::write_atomic(path, &data, new, Some(0o600)).map_err(|_| IO.into())
+    }
 }
 
 fn read(path: &Path, limit: u64, private: bool) -> Result<Option<String>, String> {
@@ -333,15 +407,30 @@ fn read(path: &Path, limit: u64, private: bool) -> Result<Option<String>, String
     Ok(Some(data))
 }
 
+fn reviewed_adapter(report: &Value) -> Option<Adapter> {
+    ALL.into_iter().find(|kind| {
+        let p = kind.package();
+        report["review_only"] == true
+            && report["sha256"] == p.digest
+            && report["review_files"]["agent"] == p.entry
+    })
+}
+
 pub(super) fn adapter(report: &Value) -> Option<&'static str> {
-    ALL.into_iter()
-        .map(Adapter::package)
-        .find(|p| {
-            report["review_only"] == true
-                && report["sha256"] == p.digest
-                && report["review_files"]["agent"] == p.entry
-        })
-        .map(|p| p.id)
+    reviewed_adapter(report).map(|kind| kind.package().id)
+}
+
+pub(super) fn preview_command(report: &Value) -> Option<String> {
+    let kind = reviewed_adapter(report)?;
+    let model = if kind.connect_only() {
+        ""
+    } else {
+        " --model PROVIDER/MODEL"
+    };
+    Some(format!(
+        "magpie-rust agent {} preview{model}",
+        kind.package().id
+    ))
 }
 
 fn verify(kind: Adapter) -> Result<(), String> {
@@ -349,7 +438,12 @@ fn verify(kind: Adapter) -> Result<(), String> {
     let install = || {
         format!(
             "install the reviewed package with magpie-rust plugin add @magpie-community/agent-{}@{}",
-            pkg.id, pkg.version
+            if matches!(kind, Adapter::PiDesktop) {
+                "pi-desktop"
+            } else {
+                pkg.id
+            },
+            pkg.version
         )
     };
     let store = state_path()?.with_file_name("plugin-packages");
@@ -406,10 +500,8 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
             (false, Some(m)) if super::super::qualified(m) => {}
             (false, _) => return Err("expected --model provider/model".into()),
         }
-        if crate::registry::load()
-            .map_err(|_| "cannot read the gateway registry")?
-            .share
-            .require_key_local
+        let reg = crate::registry::load().map_err(|_| "cannot read the gateway registry")?;
+        if reg.share.require_key_local
             || std::env::var("MAGPIE_RUST_REQUIRE_KEY_LOCAL")
                 .is_ok_and(|s| !matches!(crate::parse_bool_flag(&s), Ok(false)))
         {
@@ -417,11 +509,27 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
                 "this adapter requires a loopback gateway without mandatory caller keys".into(),
             );
         }
+        if matches!(kind, Adapter::PiDesktop) {
+            // The rows /v1/models serves, read from the local registry only.
+            let catalog = crate::model_catalog(&reg, false, None);
+            return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
+        }
+    }
+    if matches!(kind, Adapter::PiDesktop) && matches!(action, Action::Status) {
+        let reg = crate::registry::load().map_err(|_| "cannot read the gateway registry")?;
+        let catalog = crate::model_catalog(&reg, false, None);
+        return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
     }
     apply(kind, action, home)
 }
 
 fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
+    apply_rows(kind, action, home, &[])
+}
+
+/// `rows` are the gateway's `/v1/models` rows, read only by agents that
+/// declare the model list in their own file.
+fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Result<Value, String> {
     let id = kind.package().id;
     let path = kind.config(home)?;
     let backup = home.join(format!(".magpie-rust-{id}.restore.json"));
@@ -430,10 +538,23 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
         .then(|| lock(home, id))
         .transpose()?;
     let current = read(&path, LIMIT, false)?;
-    let saved = read(&backup, LIMIT * 14, true)?
+    let mut saved = read(&backup, LIMIT * 20, true)?
         .map(|text| serde_json::from_str::<Recovery>(&text).map_err(|_| IO))
         .transpose()?;
     let text = current.as_deref().unwrap_or_default();
+    if let Some(r) = &mut saved
+        && let Some(prior) = r.previous.take()
+    {
+        if !matches!(kind, Adapter::PiDesktop) {
+            return Err(IO.into());
+        }
+        let original = r.original.as_deref().unwrap_or_default();
+        if kind.restore(original, &r.applied, text).is_err()
+            && kind.restore(original, &prior, text).is_ok()
+        {
+            r.applied = prior;
+        }
+    }
     match action {
         Action::Status => {
             let state = match saved {
@@ -449,7 +570,27 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                 }
                 Some(_) => "conflict",
             };
-            Ok(json!({"state":state,"agent":id}))
+            let mut report = json!({"state":state,"agent":id});
+            if matches!(kind, Adapter::PiDesktop) && state == "configured" {
+                report["refresh"] = json!(PI_REFRESH);
+                let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
+                report["baseUrl"] = doc["magpie"]["baseUrl"].clone();
+                let prior = report["baseUrl"].as_str().ok_or(IO)?;
+                let url = match crate::background::detect_active_gateway_listen() {
+                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
+                        format!("http://{a}/agent/pi-desktop-app/v1")
+                    }
+                    _ => prior.to_owned(),
+                };
+                let desired = pi_manifest::manifest(&url, PI_KEY, rows)?;
+                let changed =
+                    doc["contributes"]["providers"] != desired["contributes"]["providers"];
+                report["refresh_required"] = json!(changed);
+                if changed {
+                    report["state"] = json!("stale");
+                }
+            }
+            Ok(report)
         }
         Action::Disconnect => {
             let Some(r) = saved else {
@@ -476,6 +617,7 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                 Adapter::OpenCodeReview=>"The next ocr run uses the restored settings",
                 Adapter::Bub=>"Restart bub gateway and open bub chat sessions",
                 Adapter::Eta=>"Fully quit and reopen Eta",
+                Adapter::PiDesktop=>"Pi-Desktop keeps the cards it last read until it restarts; to remove them, uninstall Magpie Gateway under Extensions",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -492,7 +634,7 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                 return Err("Agent binding requires a loopback gateway with a nonzero port".into());
             }
             let model = target.model.as_deref().unwrap_or_default();
-            let (applied, mut report) = kind.edit(text, addr, model)?;
+            let (applied, mut report) = kind.edit(text, addr, model, rows)?;
             // Refuse any edit we cannot reverse before touching the home file.
             if kind.restore(text, &applied, &applied)? != text {
                 return Err("Agent settings cannot be restored exactly".into());
@@ -500,15 +642,33 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
             if applied.len() as u64 > LIMIT {
                 return Err(IO.into());
             }
-            if let Some(r) = saved {
-                if applied != text
-                    || kind
-                        .restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
-                        .is_err()
-                {
+            if let Some(mut r) = saved {
+                let original = r.original.as_deref().unwrap_or_default();
+                let before = kind.restore(original, &r.applied, text)?;
+                if applied == text {
+                    return Ok(json!({"state":"configured","changed":false}));
+                }
+                if !matches!(kind, Adapter::PiDesktop) {
                     return Err("Agent already has a binding; disconnect before changing it".into());
                 }
-                return Ok(json!({"state":"configured","changed":false}));
+                // Use the original file as the template so that later user
+                // fields are never claimed as part of the managed snapshot.
+                let (template, _) = kind.edit(original, addr, model, rows)?;
+                if template.len() as u64 > LIMIT
+                    || kind.restore(original, &template, &applied)? != before
+                {
+                    return Err("Pi-Desktop refresh would change unrelated settings".into());
+                }
+                if !preview {
+                    r.previous = Some(std::mem::replace(&mut r.applied, template));
+                    r.save(&backup, false)?;
+                    write_config(&path, &current, Some(&applied))?;
+                    r.previous = None;
+                    r.save(&backup, false)?;
+                }
+                report["state"] = json!(if preview { "preview" } else { "configured" });
+                report["changed"] = json!(true);
+                return Ok(report);
             }
             if applied == text {
                 return Err(
@@ -527,13 +687,23 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                         .into(),
                 );
             }
+            // Never take over a manifest someone else wrote there.
+            if matches!(kind, Adapter::PiDesktop)
+                && serde_json::from_str::<Value>(text)
+                    .is_ok_and(|v| PI_KEYS.iter().any(|k| v.get(k[0]).is_some()))
+            {
+                return Err(
+                    "the Pi-Desktop plugin folder already has a manifest; move it aside before connecting"
+                        .into(),
+                );
+            }
             if !preview {
                 let r = Recovery {
                     original: current.clone(),
                     applied,
+                    previous: None,
                 };
-                let data = serde_json::to_vec(&r).map_err(|_| IO)?;
-                paths::write_atomic(&backup, &data, true, Some(0o600)).map_err(|_| IO)?;
+                r.save(&backup, true)?;
                 if let Err(e) = write_config(&path, &current, Some(&r.applied)) {
                     fs::remove_file(backup)
                         .map_err(|_| "write failed; run disconnect to recover")?;
@@ -555,6 +725,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Opencodereview(a) => (Adapter::OpenCodeReview, a),
         Agent::Bub(a) => (Adapter::Bub, a),
         Agent::Eta(a) => (Adapter::Eta, a),
+        Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
     if matches!(kind, Adapter::Bub) {
@@ -701,3 +872,5 @@ mod tests_eta;
 mod tests_freefall;
 #[cfg(test)]
 mod tests_json;
+#[cfg(test)]
+mod tests_pi;

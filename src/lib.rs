@@ -2713,16 +2713,18 @@ fn find_provider_for_bare_model<'a>(
 // without a path prefix. It never grants access or replaces caller auth.
 const ETA_LOCAL: &str = "magpie-rust-local-eta";
 
-fn eta_marker(headers: &HeaderMap) -> bool {
+const PI_DESKTOP_LOCAL: &str = "magpie-pi-desktop-app";
+
+fn local_marker(headers: &HeaderMap, marker: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|v| v.split_once(' '))
-        .is_some_and(|(scheme, value)| scheme.eq_ignore_ascii_case("bearer") && value == ETA_LOCAL)
+        .is_some_and(|(scheme, value)| scheme.eq_ignore_ascii_case("bearer") && value == marker)
 }
 
 fn infer_agent(route: &str, headers: &HeaderMap) -> &'static str {
-    if matches!(route, "/v1/chat/completions" | "/v1/models") && eta_marker(headers) {
+    if matches!(route, "/v1/chat/completions" | "/v1/models") && local_marker(headers, ETA_LOCAL) {
         return "eta";
     }
     match route {
@@ -2735,47 +2737,14 @@ fn infer_agent(route: &str, headers: &HeaderMap) -> &'static str {
     }
 }
 
-fn models_list_response(
+/// The model list `/v1/models` serves, built only from the local registry:
+/// OpenAI rows `{"object":"list","data":[…]}`, or the Anthropic page shape.
+/// Agent adapters read the same rows without asking the gateway.
+pub(crate) fn model_catalog(
     reg: &registry::Registry,
-    headers: &HeaderMap,
-    query: Option<&str>,
-) -> Option<Response> {
-    if reg.providers.is_empty() && reg.groups.is_empty() && reg.plugin_routes.is_empty() {
-        return None;
-    }
-
-    let mut limit: Option<usize> = None;
-    let mut format_override: Option<&str> = None;
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "limit"
-                    && let Ok(n) = v.parse::<usize>()
-                {
-                    limit = Some(n);
-                } else if k == "format" {
-                    format_override = Some(v);
-                }
-            }
-        }
-    }
-
-    let is_anthropic = match format_override {
-        Some(f) if f.eq_ignore_ascii_case("anthropic") => true,
-        Some(f) if f.eq_ignore_ascii_case("openai") => false,
-        _ => {
-            headers.contains_key("anthropic-version")
-                || headers.contains_key("x-api-key")
-                || headers
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|ua| {
-                        let lower = ua.to_ascii_lowercase();
-                        lower.contains("claude") || lower.contains("anthropic")
-                    })
-        }
-    };
-
+    anthropic: bool,
+    limit: Option<usize>,
+) -> Value {
     struct ModelEntry {
         id: String,
         display_name: String,
@@ -2912,7 +2881,7 @@ fn models_list_response(
             caps.publish(row);
         }
     };
-    let body = if is_anthropic {
+    if anthropic {
         let first_id = entries.first().map(|e| e.id.clone());
         let last_id = entries.last().map(|e| e.id.clone());
         let data: Vec<Value> = entries
@@ -2955,8 +2924,51 @@ fn models_list_response(
             "object": "list",
             "data": data,
         })
+    }
+}
+
+fn models_list_response(
+    reg: &registry::Registry,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<Response> {
+    if reg.providers.is_empty() && reg.groups.is_empty() && reg.plugin_routes.is_empty() {
+        return None;
+    }
+
+    let mut limit: Option<usize> = None;
+    let mut format_override: Option<&str> = None;
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "limit"
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    limit = Some(n);
+                } else if k == "format" {
+                    format_override = Some(v);
+                }
+            }
+        }
+    }
+
+    let is_anthropic = match format_override {
+        Some(f) if f.eq_ignore_ascii_case("anthropic") => true,
+        Some(f) if f.eq_ignore_ascii_case("openai") => false,
+        _ => {
+            headers.contains_key("anthropic-version")
+                || headers.contains_key("x-api-key")
+                || headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ua| {
+                        let lower = ua.to_ascii_lowercase();
+                        lower.contains("claude") || lower.contains("anthropic")
+                    })
+        }
     };
 
+    let body = model_catalog(reg, is_anthropic, limit);
     Some(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
@@ -3596,7 +3608,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     };
     let mut headers = end_to_end_owned(parts.headers);
     headers.remove("x-magpie-user-agent");
-    if eta_marker(&headers) {
+    if local_marker(&headers, ETA_LOCAL)
+        || (path_agent == Some("pi-desktop-app") && local_marker(&headers, PI_DESKTOP_LOCAL))
+    {
         headers.remove(header::AUTHORIZATION);
     }
     let caller_ua = caller_user_agent(&headers);

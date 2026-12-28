@@ -60,3 +60,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Connect Bub using the reviewed original package · 使用原版 Bub 插件接线](agent-bub.md)
 
 [Connect Eta using the reviewed original package · 使用原版 Eta 插件接线](agent-eta.md)
+
+[Connect Pi-Desktop using the reviewed original package · 使用原版 Pi-Desktop 插件接线](agent-pi-desktop.md)
