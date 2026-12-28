@@ -1,6 +1,7 @@
 //! Static adapters for reviewed Magpie agent packages.
 //! Never interpret agent JavaScript or accept configuration paths from a package.
 mod aider_yaml;
+mod bub_yaml;
 mod freefall_toml;
 mod json_keys;
 use super::{source, state_path};
@@ -22,13 +23,15 @@ enum Adapter {
     Rhino,
     Type4me,
     OpenCodeReview,
+    Bub,
 }
-const ALL: [Adapter; 5] = [
+const ALL: [Adapter; 6] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
     Adapter::Type4me,
     Adapter::OpenCodeReview,
+    Adapter::Bub,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -74,6 +77,12 @@ impl Adapter {
                 entry: "./opencodereview.agent.js",
                 digest: "e90f03e03e6cdf95307a007a33941dc5f9dba266f35a153360affa186f58f478",
             },
+            Self::Bub => Package {
+                id: "bub",
+                version: "0.1.0",
+                entry: "./bub.agent.js",
+                digest: "1be7f55fd729ecae92d8958fc9eefa3f5e8f87962ead499909e6a71868e7e476",
+            },
         }
     }
     fn keys(self) -> &'static [json_keys::Path] {
@@ -81,7 +90,7 @@ impl Adapter {
             Self::Rhino => &RHINO_KEYS,
             Self::Type4me => &TYPE4ME_KEYS,
             Self::OpenCodeReview => &OCR_KEYS,
-            Self::Aider | Self::Freefall => &[],
+            Self::Aider | Self::Freefall | Self::Bub => &[],
         }
     }
     fn config(self, home: &Path) -> Result<PathBuf, String> {
@@ -94,6 +103,8 @@ impl Adapter {
                 "magpie-agent.json",
             ),
             Self::OpenCodeReview => (&[".opencodereview"], "config.json"),
+            // The reviewed package names ~/.bub/config.yml; BUB_HOME is refused in run.
+            Self::Bub => (&[".bub"], "config.yml"),
         };
         // Refuse a linked or special parent so a write cannot leave the home.
         let mut parent = home.to_owned();
@@ -147,6 +158,18 @@ impl Adapter {
                     "restart":"Restart freefall serve without --provider, FREEFALL_PROVIDER or FREEFALL_OPENAI_COMPATIBLE_BASE_URL. Start in Dry-run."}),
                 ))
             }
+            Self::Bub => {
+                // type openai works with Bub 0.5.1 and 0.6.3; the path names the agent.
+                let base = format!("http://{addr}/agent/bub/v1");
+                let model = format!("magpie:{model}");
+                let output = bub_yaml::edit(input, &model, &base, KEY)?;
+                Ok((
+                    output,
+                    json!({"model":model,"providers.magpie":{"type":"openai","api_base":base,"api_key":"[redacted]"},
+                    "notice":"Needs Bub 0.5.1 or later. Bub 0.6 sends Responses API requests for type openai.",
+                    "restart":"Restart bub gateway and open a new bub chat session"}),
+                ))
+            }
             Self::Rhino | Self::Type4me | Self::OpenCodeReview => {
                 let root = format!("http://{addr}");
                 let v1 = format!("{root}/v1");
@@ -185,6 +208,7 @@ impl Adapter {
         match self {
             Self::Aider => aider_yaml::restore(original, applied, current),
             Self::Freefall => freefall_toml::restore(original, applied, current),
+            Self::Bub => bub_yaml::restore(original, applied, current),
             _ => json_keys::restore(original, applied, current, self.keys()),
         }
     }
@@ -210,6 +234,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-opencodereview 0.1.1.
     #[command(subcommand)]
     Opencodereview(Action),
+    /// Use the static adapter for @magpie-community/agent-bub 0.1.0.
+    #[command(subcommand)]
+    Bub(Action),
 }
 
 #[derive(Subcommand)]
@@ -410,6 +437,7 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                 Adapter::Rhino=>"Start a new turn in the Rhino panel",
                 Adapter::Type4me=>"The next dictation uses the restored settings",
                 Adapter::OpenCodeReview=>"The next ocr run uses the restored settings",
+                Adapter::Bub=>"Restart bub gateway and open bub chat sessions",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -475,27 +503,66 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Rhino(a) => (Adapter::Rhino, a),
         Agent::Type4me(a) => (Adapter::Type4me, a),
         Agent::Opencodereview(a) => (Adapter::OpenCodeReview, a),
+        Agent::Bub(a) => (Adapter::Bub, a),
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
+    if matches!(kind, Adapter::Bub) && matches!(action, Action::Preview(_) | Action::Connect(_)) {
+        bub_home_matches(&home)?;
+    }
     let mut report = execute(kind, action, &home)?;
-    if matches!(kind, Adapter::Freefall)
-        && matches!(report["state"].as_str(), Some("preview" | "configured"))
-    {
-        // The client may run in a different shell. Never read out a variable's value.
-        let overrides: Vec<_> = [
+    let watched: &[&str] = match kind {
+        Adapter::Freefall => &[
             "FREEFALL_PROVIDER",
             "FREEFALL_OPENAI_COMPATIBLE_BASE_URL",
             "OPENAI_COMPATIBLE_API_KEY",
-        ]
-        .into_iter()
-        .filter(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
-        .collect();
+        ],
+        // Bub reads BUB_* environment variables before config.yml.
+        Adapter::Bub => &[
+            "BUB_HOME",
+            "BUB_MODEL",
+            "BUB_PROVIDERS",
+            "BUB_FALLBACK_MODELS",
+            "BUB_API_KEY",
+            "BUB_API_BASE",
+            "BUB_MAGPIE_API_KEY",
+            "BUB_MAGPIE_API_BASE",
+        ],
+        _ => &[],
+    };
+    if matches!(report["state"].as_str(), Some("preview" | "configured")) {
+        // The client may run in a different shell. Never read out a variable's value.
+        let overrides: Vec<_> = watched
+            .iter()
+            .filter(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+            .collect();
         if !overrides.is_empty() {
             report["check_environment"] = json!(overrides);
         }
     }
     println!("{report}");
     Ok(())
+}
+
+/// Bub reads `$BUB_HOME/config.yml` when BUB_HOME is set. Only bind a
+/// BUB_HOME that is the reviewed `<home>/.bub`, so the edited file is the one
+/// Bub reads and never one outside the chosen home.
+fn bub_home_matches(home: &Path) -> Result<(), String> {
+    let Some(raw) = std::env::var_os("BUB_HOME").filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let raw = PathBuf::from(raw);
+    let expanded = match raw.strip_prefix("~") {
+        Ok(rest) => std::env::home_dir().ok_or(IO)?.join(rest),
+        Err(_) => raw,
+    };
+    let want = home.join(".bub");
+    let same = expanded == want
+        || matches!((expanded.canonicalize(), want.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if same {
+        Ok(())
+    } else {
+        Err("BUB_HOME points somewhere other than <home>/.bub; unset it for this command and for Bub, or use --home with the matching parent".into())
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +642,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod tests_bub;
 #[cfg(test)]
 mod tests_freefall;
 #[cfg(test)]
