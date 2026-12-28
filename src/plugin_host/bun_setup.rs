@@ -116,6 +116,20 @@ fn digest(file: &mut File) -> Result<String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 
+#[cfg(unix)]
+fn settled(ctime: i64, ctime_nsec: i64) -> bool {
+    const RACY: Duration = Duration::from_secs(2);
+    let Ok(secs) = u64::try_from(ctime) else {
+        return false;
+    };
+    let changed = std::time::UNIX_EPOCH
+        + Duration::from_secs(secs)
+        + Duration::from_nanos(u64::try_from(ctime_nsec).unwrap_or(0));
+    std::time::SystemTime::now()
+        .duration_since(changed)
+        .is_ok_and(|age| age >= RACY)
+}
+
 fn verified(path: &Path, build: &Build) -> Result<()> {
     private(path, false)?;
     if !super::worker::is_executable_file(path) {
@@ -152,8 +166,15 @@ fn verified(path: &Path, build: &Build) -> Result<()> {
     if digest(&mut file)? != build.executable {
         return Err(INVALID);
     }
+    // Filesystems keep ctime at kernel clock-tick granularity, so a same-size
+    // rewrite within one tick keeps the stamp. Only cache once the change time
+    // is clearly in the past, so such an edit is always hashed again.
     #[cfg(unix)]
-    if let Ok(mut last) = LAST.lock() {
+    if settled(
+        std::os::unix::fs::MetadataExt::ctime(&meta),
+        std::os::unix::fs::MetadataExt::ctime_nsec(&meta),
+    ) && let Ok(mut last) = LAST.lock()
+    {
         *last = Some(stamp);
     }
     Ok(())
