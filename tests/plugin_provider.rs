@@ -148,25 +148,35 @@ async fn provider_host_through_existing_plugin_routes() {
     let home = tmp.path();
     let source = home.join("provider.mjs");
     let marker = home.join("worker.pid");
+    let calls = home.join("fetch.calls");
     fs::write(&source,r#"
-        import {writeFileSync} from "node:fs"
+        import {appendFileSync,writeFileSync} from "node:fs"
         console.log("noise")
         if (process.env.MAGPIE_PLUGIN_API_KEY || process.env.MAGPIE_PLUGIN_LOCAL_KEY) throw Error("env leak")
         export const fixture = async () => ({
           config(cfg) { cfg.provider.demo = {api:"http://127.0.0.1:1/v1"} },
           provider: { id:"demo", models(info,{auth}) {
             if (auth && auth.key !== "fake-upstream-key") throw Error("wrong key")
-            return { echo: {id:"upstream-echo",api:{npm:"@ai-sdk/openai"}},
+            return { echo: {id:"upstream-echo",protocol:"chat",api:{npm:"@ai-sdk/openai"}},
+                     native: {id:"upstream-native",protocol:"responses",api:{npm:"@ai-sdk/openai"}},
+                     implicit: {id:"upstream-implicit",api:{npm:"@ai-sdk/openai"}},
+                     full: {id:"upstream-full",protocol:"responses",api:{url:"http://127.0.0.1:1/v1/responses",npm:"@ai-sdk/openai"}},
+                     chatfull: {id:"upstream-chatfull",protocol:"chat",provider:{api:"http://127.0.0.1:1/v1/chat/completions",npm:"@ai-sdk/openai-compatible"}},
                      blocked: {provider:{npm:"@ai-sdk/anthropic"}} }
           }},
           auth: {provider:"demo", async loader(getAuth) {
             writeFileSync(MARKER,String(process.pid))
             const {key} = await getAuth()
             return {fetch: async (url, init) => {
+              appendFileSync(CALLS, url + "\n")
               const body = JSON.parse(init.body)
-              if (url !== "http://127.0.0.1:1/v1/chat/completions" ||
-                  init.headers.get("authorization") !== "Bearer " + key ||
-                  body.model !== "upstream-echo" || init.headers.has("cookie")) throw Error("bad request")
+              if (init.headers.get("authorization") !== "Bearer " + key || init.headers.has("cookie")) throw Error("bad request")
+              if (url === "http://127.0.0.1:1/v1/responses") {
+                if ((body.model !== "upstream-native" && body.model !== "upstream-implicit" && body.model !== "upstream-full") || body.input !== "hello") throw Error("bad Responses request")
+                if (body.stream) return new Response('event: response.created\ndata: {"type":"response.created","response":{"id":"resp_test","status":"in_progress"}}\n\nevent: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_test","object":"response","status":"completed","output":[]}}\n\n',{headers:{"content-type":"text/event-stream"}})
+                return Response.json({object:"response",id:"resp_test",status:"completed",output:[]})
+              }
+              if (url !== "http://127.0.0.1:1/v1/chat/completions" || (body.model !== "upstream-echo" && body.model !== "upstream-chatfull")) throw Error("bad Chat request")
               console.log("noise")
               if (body.messages[0].content === "hang") await Bun.sleep(10000)
               if (body.messages[0].content === "fail") return new Response(key,{status:401})
@@ -184,7 +194,7 @@ async fn provider_host_through_existing_plugin_routes() {
             }}
           }}
         })
-    "#.replace("MARKER",&json!(marker).to_string())).unwrap();
+    "#.replace("MARKER",&json!(marker).to_string()).replace("CALLS",&json!(calls).to_string())).unwrap();
     let path = source.to_str().unwrap();
     let inspect = cli(home, &["host", "inspect", path]).await;
     cli(
@@ -240,14 +250,29 @@ async fn provider_host_through_existing_plugin_routes() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["data"].as_array().unwrap().len(), 5);
     assert_eq!(catalog["data"][0]["id"], "demo/echo");
+    assert_eq!(catalog["data"][0]["magpie_protocol"], "chat");
+    assert_eq!(catalog["data"][2]["magpie_protocol"], "responses");
     assert!(
         catalog["diagnostic"]
             .as_str()
             .unwrap()
             .contains("unsupported SDKs")
     );
+    let discovery = cli(
+        home,
+        &[
+            "discover",
+            "--gateway",
+            &origin,
+            "--key-env",
+            "MAGPIE_PLUGIN_LOCAL_KEY",
+        ],
+    )
+    .await;
+    assert_eq!(discovery["protocols"]["demo/echo"], "chat");
+    assert_eq!(discovery["protocols"]["demo/implicit"], "responses");
     let direct = |model: &str, content: &str, stream: bool| {
         client.post(format!("{origin}/v1/chat/completions"))
             .bearer_auth("sk-magpie-gateway-test")
@@ -262,6 +287,53 @@ async fn provider_host_through_existing_plugin_routes() {
         StatusCode::BAD_GATEWAY
     );
     assert!(!marker.exists(), "unsupported SDK reached the loader");
+    for model in ["demo/native", "demo/full", "demo/implicit"] {
+        let response = client
+            .post(format!("{origin}/v1/responses"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":model,"input":"hello"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["object"],
+            "response"
+        );
+    }
+    let response = direct("demo/chatfull", "hello", false).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "ok"
+    );
+    let calls_before_wrong_protocol = fs::read_to_string(&calls).unwrap();
+    assert!(
+        !client
+            .post(format!("{origin}/v1/responses"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":"demo/echo","input":"wrong protocol"}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        !client
+            .post(format!("{origin}/v1/chat/completions"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":"demo/native","messages":[]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        calls_before_wrong_protocol
+    );
     #[cfg(unix)]
     {
         let gone = || async {
@@ -305,9 +377,45 @@ async fn provider_host_through_existing_plugin_routes() {
         ],
     )
     .await;
+    cli(
+        home,
+        &[
+            "add",
+            "--gateway",
+            &origin,
+            "--model",
+            "demo/implicit",
+            "--key-env",
+            "MAGPIE_PLUGIN_LOCAL_KEY",
+        ],
+    )
+    .await;
     let mut gateway = command(home);
     gateway.args(["serve", "--listen", "127.0.0.1:0"]);
     let (_gateway, addr) = start(gateway, "address").await;
+    let native = client
+        .post(format!("http://{addr}/v1/responses"))
+        .header("cookie", "private")
+        .json(&json!({"model":"plugin/demo/implicit","input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(native.status(), StatusCode::OK);
+    assert_eq!(native.json::<Value>().await.unwrap()["object"], "response");
+    let streamed = client
+        .post(format!("http://{addr}/v1/responses"))
+        .json(&json!({"model":"plugin/demo/implicit","input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert!(
+        streamed
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
     let send = |stream: bool, content: &str| {
         client.post(format!("http://{addr}/v1/chat/completions"))
             .header("cookie","private")

@@ -75,7 +75,7 @@ impl Host {
             .ok_or("invalid provider models")?;
         if models.is_empty() && unsupported > 0 {
             return Err(
-                "no compatible Chat models, expected @ai-sdk/openai or @ai-sdk/openai-compatible",
+                "no compatible Chat or Responses models, expected @ai-sdk/openai or @ai-sdk/openai-compatible",
             );
         }
         if models.is_empty() {
@@ -83,17 +83,21 @@ impl Host {
         }
         let mut rows = Vec::new();
         for id in models {
-            let id = id.as_str().ok_or("invalid provider model")?;
+            let protocol = match id["protocol"].as_str() {
+                Some(p @ ("chat" | "responses")) => p,
+                _ => return Err("invalid provider protocol"),
+            };
+            let id = id["id"].as_str().ok_or("invalid provider model")?;
             let model = format!("{}/{id}", self.options.provider);
             if !super::super::qualified(&model) {
                 return Err("invalid provider model");
             }
-            rows.push(json!({"object":"model","id":model,"owned_by":self.options.provider,"magpie_label":id}));
+            rows.push(json!({"object":"model","id":model,"owned_by":self.options.provider,"magpie_label":id,"magpie_protocol":protocol}));
         }
         let mut catalog = json!({"object":"list","data":rows,"has_more":false});
         if unsupported > 0 {
             catalog["diagnostic"] = json!(format!(
-                "Excluded {unsupported} model(s) with unsupported SDKs. Chat supports @ai-sdk/openai and @ai-sdk/openai-compatible."
+                "Excluded {unsupported} model(s) with unsupported SDKs. Expected a Chat or Responses model."
             ));
         }
         Ok(catalog)
@@ -110,10 +114,31 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Protocol {
+    Chat,
+    Responses,
+}
+
 async fn chat(
     State(host): State<Arc<Host>>,
     headers: HeaderMap,
-    Json(mut body): Json<Value>,
+    Json(body): Json<Value>,
+) -> Response {
+    generate(host, headers, body, Protocol::Chat).await
+}
+async fn responses(
+    State(host): State<Arc<Host>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    generate(host, headers, body, Protocol::Responses).await
+}
+async fn generate(
+    host: Arc<Host>,
+    headers: HeaderMap,
+    mut body: Value,
+    protocol: Protocol,
 ) -> Response {
     if !host.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -125,8 +150,12 @@ async fn chat(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let valid_input = match protocol {
+        Protocol::Chat => body["messages"].is_array(),
+        Protocol::Responses => body["input"].is_array() || body["input"].is_string(),
+    };
     if provider != host.options.provider
-        || !body["messages"].is_array()
+        || !valid_input
         || (body.get("stream").is_some() && !body["stream"].is_boolean())
     {
         return StatusCode::BAD_REQUEST.into_response();
@@ -136,9 +165,20 @@ async fn chat(
     let Ok(mut request) = host.request() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    request["chat"] = body;
+    request[match protocol {
+        Protocol::Chat => "chat",
+        Protocol::Responses => "responses",
+    }] = body;
     let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
-    match forward(&host.registration.approval, request, stream, deadline).await {
+    match forward(
+        &host.registration.approval,
+        request,
+        stream,
+        protocol,
+        deadline,
+    )
+    .await
+    {
         Ok(response) => response,
         Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
@@ -151,6 +191,7 @@ async fn forward(
     approval: &Approval,
     mut request: Value,
     stream: bool,
+    protocol: Protocol,
     deadline: Instant,
 ) -> Result<Response> {
     // Bun and native dependencies may write directly to stdout. Use a
@@ -164,7 +205,7 @@ async fn forward(
     let mut worker = worker::start(approval, request, deadline).await?;
     let result = timeout_at(
         deadline,
-        read_response(&mut worker, listener, &token, stream),
+        read_response(&mut worker, listener, &token, stream, protocol),
     )
     .await;
     match result {
@@ -195,6 +236,7 @@ async fn read_response(
     listener: tokio::net::TcpListener,
     token: &str,
     stream: bool,
+    protocol: Protocol,
 ) -> Result<Reply> {
     let socket = tokio::select! {
         biased;
@@ -250,7 +292,11 @@ async fn read_response(
             return Err(FAILED);
         }
         let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
-        if !value["choices"].is_array() {
+        if matches!(protocol, Protocol::Responses) {
+            if value["object"] != "response" {
+                return Err(FAILED);
+            }
+        } else if !value["choices"].is_array() {
             return Err(FAILED);
         }
         return Ok(Reply::Complete(Json(value).into_response()));
@@ -328,6 +374,7 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
     let app = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/responses", post(responses))
         .layer(DefaultBodyLimit::max(super::super::LIMIT))
         .with_state(host);
     crate::paths::write_stderr_line(json!({"gateway":format!("http://{addr}")}));
