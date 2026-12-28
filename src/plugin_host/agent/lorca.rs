@@ -138,11 +138,25 @@ pub(super) fn created_at(text: &str) -> Option<u64> {
     positive(entry(text)?.get("created_at"))
 }
 
-/// Lorca moves the model picked as default to the front of `models`. When
-/// `current`'s list holds exactly `applied`'s models in another order, the
-/// list in `current` is replaced by the applied text, so that reordering is
-/// not seen as a change to a managed value. Anything else is returned as is.
+// A client may reserialize its file or move its default model first.
+// Compare complete model objects, with duplicates counted, before aligning
+// only the array span. Never rewrite the rest of the user's document.
+fn same_models(a: &[Value], b: &[Value]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    fn ordered(rows: &[Value]) -> Vec<&Value> {
+        let mut entries: Vec<_> = rows.iter().collect();
+        entries.sort_by_key(|m| m.get("id").and_then(Value::as_str));
+        entries
+    }
+    a == b || ordered(a) == ordered(b)
+}
+
 pub(super) fn align(applied: &str, current: &str) -> String {
+    if applied == current {
+        return current.to_owned();
+    }
     const PATH: [&str; 3] = ["custom", PROVIDER, "models"];
     let span = |text: &str| -> Option<(usize, usize, Value)> {
         let doc = jsonc::parse_document(text).ok()?;
@@ -156,17 +170,8 @@ pub(super) fn align(applied: &str, current: &str) -> String {
     let (Some(want), Some(have)) = (want.as_array(), have.as_array()) else {
         return current.to_owned();
     };
-    if want == have || want.len() != have.len() {
+    if !same_models(want, have) {
         return current.to_owned();
-    }
-    let mut left: Vec<&Value> = have.iter().collect();
-    for m in want {
-        match left.iter().position(|h| *h == m) {
-            Some(i) => {
-                left.swap_remove(i);
-            }
-            None => return current.to_owned(),
-        }
     }
     let mut out = current.to_owned();
     out.replace_range(c0..c1, &applied[a0..a1]);
@@ -185,7 +190,7 @@ pub(super) fn current_matches(current: &str, want: &[Value]) -> bool {
             let (Some(h), Some(w)) = (have.get(*k).and_then(Value::as_array), w.as_array()) else {
                 return false;
             };
-            h.len() == w.len() && w.iter().all(|m| h.contains(m))
+            same_models(h, w)
         }
         _ => have.get(*k) == Some(w),
     })

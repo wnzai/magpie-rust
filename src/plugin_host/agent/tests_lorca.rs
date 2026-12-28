@@ -264,3 +264,41 @@ fn install_hint_names_the_lorca_command_without_a_model() {
     assert!(!hint.contains("--model"));
     assert_eq!(Adapter::Lorca.npm(), "@magpie-community/agent-lorca");
 }
+
+#[test]
+fn client_reserialization_and_user_default_survive_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let initial = [row("demo/a"), row("demo/b")];
+    bind(h, Action::Connect(target()), &initial).unwrap();
+    let mut doc: Value = serde_json::from_str(&fs::read_to_string(cfg(h)).unwrap()).unwrap();
+    doc["custom"]["custom:magpie"]["theme"] = json!("dark");
+    for moved in [false, true] {
+        if moved {
+            doc["custom"]["custom:magpie"]["models"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        }
+        let compact = serde_json::to_string(&doc).unwrap();
+        fs::write(cfg(h), &compact).unwrap();
+        assert_eq!(
+            bind(h, Action::Status, &initial).unwrap()["state"],
+            "configured"
+        );
+        assert_eq!(
+            bind(h, Action::Connect(target()), &initial).unwrap()["changed"],
+            false
+        );
+        assert_eq!(fs::read_to_string(cfg(h)).unwrap(), compact);
+    }
+    bind(
+        h,
+        Action::Connect(target()),
+        &[row("demo/a"), row("demo/b"), row("demo/c")],
+    )
+    .unwrap();
+    assert_eq!(provider(h)["models"][0]["id"], "demo/b");
+    bind(h, Action::Disconnect, &[]).unwrap();
+    assert_eq!(provider(h), json!({"theme":"dark"}));
+}

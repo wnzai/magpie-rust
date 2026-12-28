@@ -498,12 +498,15 @@ impl Adapter {
                 let refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
                 json_keys::restore(original, applied, current, &refs)
             }
-            Self::Lorca => json_keys::restore(
-                original,
-                applied,
-                &lorca::align(applied, current),
-                self.keys(),
-            ),
+            Self::Lorca => {
+                self.check_format(current)?;
+                json_keys::restore(
+                    original,
+                    applied,
+                    &lorca::align(applied, current),
+                    self.keys(),
+                )
+            }
             _ => json_keys::restore(original, applied, current, self.keys()),
         }
     }
@@ -929,6 +932,30 @@ fn apply_at(
                 return Err("Agent binding requires a loopback gateway with a nonzero port".into());
             }
             let model = target.model.as_deref().unwrap_or_default();
+            // Keep a Lorca-selected default at the front on a repeated connect.
+            // When refreshing, retain it if the user moved it and it still exists.
+            let mut reordered;
+            let mut rows = rows;
+            if matches!(kind, Adapter::Lorca)
+                && let Some(r) = &saved
+            {
+                kind.restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)?;
+                let base = format!("http://{addr}/agent/lorca/v1");
+                if lorca::current_matches(text, &lorca::provider(&base, LORCA_KEY, rows, 0)) {
+                    return Ok(json!({"state":"configured","changed":false}));
+                }
+                let current: Value = serde_json::from_str(text).map_err(|_| IO)?;
+                let previous: Value = serde_json::from_str(&r.applied).map_err(|_| IO)?;
+                let first = &current["custom"][lorca::PROVIDER]["models"][0]["id"];
+                if first.is_string()
+                    && first != &previous["custom"][lorca::PROVIDER]["models"][0]["id"]
+                    && let Some(i) = rows.iter().position(|m| m["id"] == *first)
+                {
+                    reordered = rows.to_vec();
+                    reordered[..=i].rotate_right(1);
+                    rows = &reordered;
+                }
+            }
             // Rebuild the dynamic set from a clean copy in memory. This
             // removes obsolete overflow entries without touching user models.
             let cleaned;
