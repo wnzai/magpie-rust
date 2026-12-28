@@ -387,3 +387,27 @@ fn storage_full_message_detects_enospc_and_edquot() {
         assert!(msg.contains("free disk space"));
     }
 }
+
+#[test]
+fn storage_full_message_walks_nested_io_error_chain() {
+    #[derive(Debug)]
+    struct Nested(io::Error);
+    impl fmt::Display for Nested {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "nested: {}", self.0)
+        }
+    }
+    impl Error for Nested {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    for code in [28, 122] {
+        let inner = io::Error::from_raw_os_error(code);
+        let wrapped = Nested(inner);
+        let msg = storage_full_message(&wrapped, Some(Path::new("/state/usage.json"))).unwrap();
+        assert!(msg.contains("/state/usage.json"));
+        assert!(msg.contains("free disk space"));
+        assert!(msg.contains("MAGPIE_HOME"));
+    }
+}
