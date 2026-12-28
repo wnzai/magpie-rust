@@ -1062,6 +1062,10 @@ async fn serve(
     let shutdown_ledger = Arc::clone(&state.usage_ledger);
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        // Eta checks this protocol identifier before requesting the catalog.
+        .route("/api/hello", get(|| async {
+            axum::Json(json!({"name":"magpie","implementation":"magpie-rust","version":env!("CARGO_PKG_VERSION")}))
+        }))
         .route(legacy::LEGACY_STATUS_ROUTE, get(status::handler))
         .route("/api/status", get(status::handler))
         .route("/api/quota", get(status::quota_handler))
@@ -1350,7 +1354,7 @@ async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Re
         .map(str::to_owned);
     let agent = header_agent
         .or_else(|| path_agent.map(str::to_owned))
-        .unwrap_or_else(|| infer_agent(stripped_route).to_owned());
+        .unwrap_or_else(|| infer_agent(stripped_route, request.headers()).to_owned());
     let ua = request
         .headers()
         .get(header::USER_AGENT)
@@ -2704,7 +2708,22 @@ fn find_provider_for_bare_model<'a>(
         })
 }
 
-fn infer_agent(route: &str) -> &'static str {
+// Eta requires a bare origin. Its local placeholder identifies the adapter
+// without a path prefix. It never grants access or replaces caller auth.
+const ETA_LOCAL: &str = "magpie-rust-local-eta";
+
+fn eta_marker(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .is_some_and(|(scheme, value)| scheme.eq_ignore_ascii_case("bearer") && value == ETA_LOCAL)
+}
+
+fn infer_agent(route: &str, headers: &HeaderMap) -> &'static str {
+    if matches!(route, "/v1/chat/completions" | "/v1/models") && eta_marker(headers) {
+        return "eta";
+    }
     match route {
         "/v1/messages" | "/bridge/v1/messages" => "claude",
         "/v1/responses" | "/bridge/v1/responses" => "codex",
@@ -3306,7 +3325,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let explicit_agent = header_agent.or_else(|| path_agent.map(str::to_owned));
     let resolved_agent = explicit_agent
         .clone()
-        .unwrap_or_else(|| infer_agent(route).to_owned());
+        .unwrap_or_else(|| infer_agent(route, &parts.headers).to_owned());
     let user_agent = parts
         .headers
         .get(header::USER_AGENT)
@@ -3554,6 +3573,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     };
     let mut headers = end_to_end_owned(parts.headers);
     headers.remove("x-magpie-user-agent");
+    if eta_marker(&headers) {
+        headers.remove(header::AUTHORIZATION);
+    }
     let caller_ua = caller_user_agent(&headers);
     headers.remove(header::USER_AGENT);
     headers.remove(task::HEADER);
@@ -3711,6 +3733,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             .or_else(|| {
                 (route == "/v1/chat/completions"
                     && explicit_agent.is_none()
+                    && resolved_agent == "opencode"
                     && !reg.agent_routes.contains_key("opencode"))
                 .then(|| reg.agent_routes.get("gemini"))
                 .flatten()

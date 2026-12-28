@@ -5,7 +5,7 @@ fn bind(home: &Path, action: Action) -> Result<Value, String> {
 }
 fn target() -> Target {
     Target {
-        model: "demo/alpha".into(),
+        model: Some("demo/alpha".into()),
         listen: Some("127.0.0.1:4323".parse().unwrap()),
     }
 }
