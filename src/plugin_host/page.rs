@@ -94,6 +94,26 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
     ))
 }
 
+fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
+    let permissions = match magpie.get("permissions") {
+        None => &[][..],
+        Some(Value::Array(p)) => p.as_slice(),
+        _ => return Err("invalid page permissions"),
+    };
+    if permissions.iter().any(|p| p == "usage:day") {
+        return Err(
+            "this page needs usage:day, which offline snapshots do not provide; use @magpie-community/page-usage for usage:summary",
+        );
+    }
+    if permissions.iter().any(|p| p != "usage:summary") {
+        return Err("page requires permissions unsupported by offline snapshots");
+    }
+    if allow && permissions.is_empty() {
+        return Err("page did not declare usage:summary");
+    }
+    Ok(allow)
+}
+
 pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) -> Result<Value> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected installed SHA-256");
@@ -124,13 +144,7 @@ pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) 
         return Err(BAD);
     }
     let html = fs::read_to_string(&entry).map_err(|_| BAD)?;
-    let usage = if allow {
-        if !magpie["permissions"]
-            .as_array()
-            .is_some_and(|p| p.iter().any(|x| x == "usage:summary"))
-        {
-            return Err("page did not declare usage:summary");
-        }
+    let usage = if usage_granted(magpie, allow)? {
         page_usage::summaries()?
     } else {
         Value::Null
@@ -155,6 +169,22 @@ pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unsupported_reads_never_produce_a_stalled_page() {
+        for scopes in [
+            json!(["usage:day"]),
+            json!(["usage:summary", "usage:day"]),
+            json!(["other"]),
+            json!("invalid"),
+        ] {
+            let plugin = json!({"permissions":scopes});
+            assert!(usage_granted(&plugin, false).is_err());
+            assert!(usage_granted(&plugin, true).is_err());
+        }
+        let plugin = json!({"permissions":["usage:summary"]});
+        assert_eq!(usage_granted(&plugin, false), Ok(false));
+        assert_eq!(usage_granted(&plugin, true), Ok(true));
+    }
     #[test]
     fn sandbox_keeps_plugin_markup_inside_the_frame() {
         let dir = tempfile::tempdir().unwrap();
