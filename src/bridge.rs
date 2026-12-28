@@ -1184,6 +1184,9 @@ fn effort_to_anthropic_thinking(
     if !explicit_max_tokens && *max_tokens <= budget {
         *max_tokens = budget + 4096;
     }
+    // Anthropic requires room for the minimum 1,024-token thinking budget.
+    // An explicitly smaller max_output_tokens is therefore an intentional
+    // request to omit thinking rather than silently exceed the caller limit.
     if *max_tokens > budget {
         Ok(Some(json!({"type": "enabled", "budget_tokens": budget})))
     } else if *max_tokens > 1024 {
@@ -6188,6 +6191,35 @@ mod tests {
         assert!(codex_out["max_tokens"].as_u64().unwrap() > 4096);
         assert!(codex_out.get("include").is_none());
         assert!(codex_out.get("prompt_cache_key").is_none());
+
+        // Codex's small explicit budget cannot fit Anthropic's minimum
+        // thinking budget, so reasoning is intentionally omitted. Once the
+        // output budget is large enough, it is translated to thinking.
+        let low_budget = json!({
+            "model": "claude-sonnet-4-5",
+            "input": "hi",
+            "max_output_tokens": 16,
+            "reasoning": {"effort": "low"},
+            "include": ["reasoning.encrypted_content"]
+        });
+        let (low_bytes, _) = responses_request(&low_budget.to_string().into()).unwrap();
+        let low_out: V = serde_json::from_slice(&low_bytes).unwrap();
+        assert!(low_out.get("thinking").is_none());
+        assert_eq!(low_out["max_tokens"], 16);
+
+        let ample_budget = json!({
+            "model": "claude-sonnet-4-5",
+            "input": "hi",
+            "max_output_tokens": 2048,
+            "reasoning": {"effort": "low"},
+            "include": ["reasoning.encrypted_content"]
+        });
+        let (ample_bytes, _) = responses_request(&ample_budget.to_string().into()).unwrap();
+        let ample_out: V = serde_json::from_slice(&ample_bytes).unwrap();
+        assert_eq!(
+            ample_out["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
 
         // Unsupported / non-equivalent fields, tools, and items must still fail closed.
         for unsupported in [

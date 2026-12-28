@@ -382,8 +382,7 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
         .layer(DefaultBodyLimit::max(super::super::LIMIT))
         .with_state(host);
     crate::paths::write_stderr_line(json!({"gateway":format!("http://{addr}")}));
-    axum::serve(listener, app)
-        .with_graceful_shutdown(crate::background::shutdown())
+    crate::http_server::serve(listener, app, crate::background::shutdown())
         .await
         .map_err(|_| "provider host failed")?;
     Ok(json!({"stopped":true}))

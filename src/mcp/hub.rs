@@ -477,10 +477,10 @@ pub(super) async fn serve(
     let app = Router::new()
         .route("/mcp", any(handle))
         .with_state(hub.clone());
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = crate::http_server::serve(listener, app, async move {
         let _ = stopped.clone().wait_for(|closed| *closed).await;
     });
-    let mut server = std::pin::pin!(std::future::IntoFuture::into_future(server));
+    let mut server = std::pin::pin!(server);
     println!("http://{}/mcp", hub.host);
     tokio::select! {
         _ = router::shutdown() => {},
