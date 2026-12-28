@@ -562,6 +562,7 @@ Settings come from command-line flags first, then `MAGPIE_RUST_*` environment va
 | `--home` | `MAGPIE_RUST_HOME` | — |
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | required |
+| `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off` (direct; accepts `env`, `off`, or `http://` / `https://` proxy URL) |
 | `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |
@@ -579,6 +580,8 @@ Settings come from command-line flags first, then `MAGPIE_RUST_*` environment va
 | `--openai-api-key` | `MAGPIE_RUST_OPENAI_API_KEY` | unset (CLI/env only) |
 
 Boolean environment variables (`MAGPIE_RUST_SHARED_IDEMPOTENCY`, `MAGPIE_RUST_FAILOVER_ON_5XX`, `MAGPIE_RUST_PERSIST_SESSIONS`, `MAGPIE_RUST_PRIVACY`, `MAGPIE_RUST_SHARE`, `MAGPIE_RUST_REQUIRE_KEY_LOCAL`, and `MAGPIE_RUST_NO_UPDATE_CHECK`) accept `true`/`false`, `1`/`0`, or `yes`/`no` (case-insensitive).
+
+**Upstream proxy:** The gateway connects directly by default (ignoring shell `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`). To route non-loopback upstream traffic through a proxy, pass `--upstream-proxy env` (honors standard `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`) or `--upstream-proxy http://proxy:8080` (`http://` and `https://` only; SOCKS is omitted to keep the binary small) on `up`/`serve`, or set `MAGPIE_RUST_UPSTREAM_PROXY`. Loopback targets (`127.0.0.1`, `localhost`, `::1`) always bypass the proxy; `magpie-rust up --upstream-proxy ...` persists the setting for restarts (`--upstream-proxy off` disables it). Proxy credentials are stripped from error responses, logs, `quota`, and `doctor`.
 
 The full behavior reference, privacy boundary, and limitations are in [README.zh-CN.md](README.zh-CN.md).
 

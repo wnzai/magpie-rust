@@ -5,6 +5,15 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Explicit upstream HTTP/HTTPS proxy support** — Opt in with `--upstream-proxy <url|env|off>` (on `serve` and `up`) or `MAGPIE_RUST_UPSTREAM_PROXY`. Direct connection remains the default so stale shell proxy variables never block the gateway; `env` honors `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`, while explicit `http://` and `https://` URLs route non-loopback traffic directly through that proxy (SOCKS is omitted to avoid extra binary-size dependencies). Loopback targets (`127.0.0.1`, `localhost`, `::1`) always bypass the proxy, `up` persists the proxy setting across restarts, unreachable proxies return a `502 Bad Gateway` JSON error (`upstream_proxy_unreachable`) with credentials stripped, and `doctor` prints a hint when shell proxy variables are set while the gateway is in direct mode.
+
+### Fixed
+
+- **`doctor` exit status on `✗`-level errors** — `magpie-rust doctor` now exits non-zero (after printing the full checklist or JSON report) whenever it detects `✗`-level failures such as corrupt `magpie.json`, unwritable config directories, port conflicts, missing upstream configuration, or unreachable upstreams.
+- **Multi-gateway `connect --listen` and `disconnect` feedback** — When multiple foreground `serve` instances are running, `connect <client> --listen <addr>` now recognizes that `<addr>` is already running instead of suggesting `magpie-rust up --listen <addr>`, and `disconnect <client>` reports the client's actual wired address in its header instead of falling back to `127.0.0.1:8787`.
+
 ## [0.14.3] - 2026-12-27
 
 - Clean up orphaned `live-gateways/<pid>-<port>.{json,lock}` entries (including old local control tokens) and stale managed lease files after `SIGKILL` across `up`, `down`, `status`, `doctor`, and `quota` discovery on Unix and Windows, while preserving live gateways and unrelated files.

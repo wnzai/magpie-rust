@@ -26,6 +26,7 @@ mod sse;
 mod status;
 mod task;
 mod update;
+mod upstream_proxy;
 mod upstream_quota;
 mod usage;
 mod wizard;
@@ -145,6 +146,15 @@ enum Command {
         /// Address to listen on (overrides MAGPIE_RUST_LISTEN and configured address).
         #[arg(long)]
         listen: Option<SocketAddr>,
+        /// Upstream HTTP/HTTPS proxy URL, `env` (use HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY),
+        /// or `off` to connect directly. Persisted for background restarts.
+        #[arg(
+            long,
+            env = "MAGPIE_RUST_UPSTREAM_PROXY",
+            value_parser = upstream_proxy::UpstreamProxy::parse,
+            hide_env_values = true
+        )]
+        upstream_proxy: Option<upstream_proxy::UpstreamProxy>,
     },
     /// Stop only the managed gateway.
     Down,
@@ -327,6 +337,15 @@ struct Config {
     /// Require a valid caller key even for localhost (`127.0.0.1`) requests when LAN sharing is active.
     #[arg(long, env = "MAGPIE_RUST_REQUIRE_KEY_LOCAL", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     require_key_local: bool,
+    /// Upstream HTTP/HTTPS proxy URL, `env` (use HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY),
+    /// or `off` to connect directly (default: direct; loopback always bypasses proxy).
+    #[arg(
+        long,
+        env = "MAGPIE_RUST_UPSTREAM_PROXY",
+        value_parser = upstream_proxy::UpstreamProxy::parse,
+        hide_env_values = true
+    )]
+    upstream_proxy: Option<upstream_proxy::UpstreamProxy>,
 }
 
 fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
@@ -552,6 +571,7 @@ struct Gateway {
     listen: SocketAddr,
     started: Instant,
     client: reqwest::Client,
+    upstream_proxy: upstream_proxy::UpstreamProxy,
     tasks: Arc<task::Ledger>,
     recent: Mutex<DuplicateTracker>,
     requests: Arc<status::Recent>,
@@ -592,6 +612,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
     let mut preview = false;
     let mut has_upstream_arg = false;
     let mut has_listen_arg = false;
+    let mut has_upstream_proxy_arg = false;
     while let Some(arg) = args.next() {
         if subcommand.as_deref() == Some(std::ffi::OsStr::new("mcp")) && arg == "--" {
             break;
@@ -608,6 +629,12 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         } else if arg == "--upstream" || arg.to_str().is_some_and(|v| v.starts_with("--upstream="))
         {
             has_upstream_arg = true;
+        } else if arg == "--upstream-proxy"
+            || arg
+                .to_str()
+                .is_some_and(|v| v.starts_with("--upstream-proxy="))
+        {
+            has_upstream_proxy_arg = true;
         } else if arg == "--listen" || arg.to_str().is_some_and(|v| v.starts_with("--listen=")) {
             has_listen_arg = true;
         } else if subcommand.is_none() {
@@ -646,6 +673,8 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
     }
     let explicit_env_listen = std::env::var_os("MAGPIE_RUST_LISTEN").is_some_and(|v| !v.is_empty());
     clients::set_explicit_listen_env(explicit_env_listen);
+    let explicit_env_upstream_proxy = std::env::var_os(upstream_proxy::ENV_VAR).is_some();
+    let persist_upstream_proxy = has_upstream_proxy_arg || explicit_env_upstream_proxy;
     let replace = cmd == Some("configure") || (cmd == Some("doctor") && preview);
     let config = if matches!(
         cmd,
@@ -720,6 +749,16 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         // SAFETY: no other threads exist yet.
         unsafe { std::env::set_var("MAGPIE_RUST_LISTEN", listen) };
     }
+    // Inherit persisted upstream proxy from magpie.json when neither CLI flag nor env/config set it.
+    if matches!(cmd, Some("serve" | "up" | "doctor"))
+        && !has_upstream_proxy_arg
+        && std::env::var_os(upstream_proxy::ENV_VAR).is_none()
+        && let Ok(reg) = registry::load()
+        && let Some(saved_proxy) = reg.upstream_proxy
+    {
+        // SAFETY: no other threads exist yet.
+        unsafe { std::env::set_var(upstream_proxy::ENV_VAR, saved_proxy) };
+    }
     let matches = match Cli::command()
         .name(bin_name)
         .bin_name(bin_name)
@@ -772,18 +811,32 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         Command::Mcp(args) => done(mcp::run(args)),
         Command::McpClient(args) => done(mcp_client::run(args, cli.home)),
         Command::Auth { command } => done(oauth::run_auth(command, cli.home)),
-        Command::Up { listen } => {
-            let code =
-                done(background::run(Command::Up { listen }, cli.home).map_err(|e| e.to_string()));
+        Command::Up {
+            listen,
+            upstream_proxy,
+        } => {
+            let code = done(
+                background::run(
+                    Command::Up {
+                        listen,
+                        upstream_proxy,
+                    },
+                    cli.home,
+                    persist_upstream_proxy,
+                )
+                .map_err(|e| e.to_string()),
+            );
             if code == ExitCode::SUCCESS {
                 update::maybe_notify_cli_stderr();
             }
             code
         }
-        Command::Down => done(background::run(Command::Down, cli.home).map_err(|e| e.to_string())),
+        Command::Down => {
+            done(background::run(Command::Down, cli.home, false).map_err(|e| e.to_string()))
+        }
         Command::Status { json, offline } => {
             let code = done(
-                background::run(Command::Status { json, offline }, cli.home)
+                background::run(Command::Status { json, offline }, cli.home, false)
                     .map_err(|e| e.to_string()),
             );
             if code == ExitCode::SUCCESS && !json && !offline {
@@ -820,7 +873,11 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                     }
                 }
             }
-            let code = done(clients::run(cli.home, None, clients_only, json, preview));
+            let code = match clients::run_doctor(cli.home, clients_only, json, preview) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::FAILURE,
+                Err(e) => fatal(bin_name, &e),
+            };
             if code == ExitCode::SUCCESS && !json && !clients_only && !offline {
                 update::maybe_notify_cli_stderr();
             }
@@ -929,11 +986,14 @@ async fn serve(
             .into());
         }
     };
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(10))
+    let upstream_proxy = config.upstream_proxy.clone().unwrap_or_default();
+    let client = upstream_proxy
+        .apply_to_builder(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10)),
+        )
         .build()?;
     let address = listener.local_addr()?;
     background::claim_lease()?;
@@ -966,6 +1026,7 @@ async fn serve(
         listen: address,
         started: Instant::now(),
         client,
+        upstream_proxy: upstream_proxy.clone(),
         tasks: Arc::default(),
         recent: Mutex::new(DuplicateTracker::default()),
         requests: Arc::new(status::Recent::default()),
@@ -983,13 +1044,14 @@ async fn serve(
         "event": "listening",
         "address": address,
         "upstream": state.config.upstream.as_ref().map(|url| url.origin().ascii_serialization()),
+        "upstream_proxy": state.upstream_proxy.redacted_display(),
         "config_file": config_file,
         "message": format!(
             "Magpie-Rust is listening on http://{address}. Point clients at http://{address}."
         ),
     }));
     for (health, url) in state.health.iter().zip(state.config.targets(None)) {
-        tokio::spawn(Arc::clone(health).watch(url.clone()));
+        tokio::spawn(Arc::clone(health).watch(url.clone(), state.upstream_proxy.clone()));
     }
     let shutdown_ledger = Arc::clone(&state.usage_ledger);
     let app = Router::new()
@@ -1090,6 +1152,9 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "upstream_connect_failed" => format!(
             "could not connect to the upstream after {estimate} attempt(s). Check --upstream or run `magpie-rust doctor` to verify reachability."
         ),
+        "upstream_proxy_unreachable" => format!(
+            "could not connect to the configured upstream proxy after {estimate} attempt(s). Check --upstream-proxy (or MAGPIE_RUST_UPSTREAM_PROXY) and verify the proxy is running."
+        ),
         "header_timeout" => format!(
             "upstream did not send response headers within {limit}s (504 Gateway Timeout). Request was not replayed to avoid duplicate billing; retry or raise --upstream-timeout-secs (MAGPIE_RUST_UPSTREAM_TIMEOUT_SECS)."
         ),
@@ -1153,6 +1218,32 @@ fn failure(status: StatusCode, reason: &str, estimate: u64, limit: u64, unit: &s
     response
 }
 
+fn proxy_unreachable_failure(redacted_proxy: &str, estimate: u64, limit: u64) -> Response {
+    let reason = "upstream_proxy_unreachable";
+    let msg = format!(
+        "Magpie-Rust: could not connect to upstream proxy {redacted_proxy} after {estimate} attempt(s). Check --upstream-proxy (or MAGPIE_RUST_UPSTREAM_PROXY) and verify the proxy is running."
+    );
+    let mut response = (
+        StatusCode::BAD_GATEWAY,
+        [("x-should-retry", "false")],
+        Json(json!({"type": "error", "error": {
+            "type": "api_error",
+            "code": reason,
+            "message": msg,
+            "reason": reason,
+            "proxy": redacted_proxy,
+            "estimate": estimate,
+            "limit": limit,
+            "unit": "attempts",
+        }})),
+    )
+        .into_response();
+    response
+        .extensions_mut()
+        .insert(status::Rejected(static_reason(reason)));
+    response
+}
+
 fn invalid_json_failure(reason: &'static str, detail: String, estimate: u64) -> Response {
     let mut response = (
         REJECTED,
@@ -1182,6 +1273,7 @@ fn static_reason(reason: &str) -> &'static str {
         "duplicate_tracker_capacity",
         "task_tracker_capacity",
         "upstream_connect_failed",
+        "upstream_proxy_unreachable",
         "header_timeout",
         "invalid_upstream_json",
         "upstream_body_error",
@@ -4597,7 +4689,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if err.is_connect() {
                         state.release_duplicate(duplicate_key);
                     }
-                    let reason = if err.is_connect() {
+                    let proxy_unreachable = upstream_proxy::is_proxy_connect_error(&err)
+                        .then(|| state.upstream_proxy.proxy_for_url(&cand_target))
+                        .flatten()
+                        .map(|u| upstream_proxy::redact_proxy_url(&u));
+                    let reason = if proxy_unreachable.is_some() {
+                        "upstream_proxy_unreachable"
+                    } else if err.is_connect() {
                         "upstream_connect_failed"
                     } else {
                         "upstream_request_failed"
@@ -4617,6 +4715,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         attempts,
                         Some(reason),
                     );
+                    if let Some(redacted_proxy) = proxy_unreachable {
+                        return proxy_unreachable_failure(
+                            &redacted_proxy,
+                            attempts.into(),
+                            u64::from(attempt_limit) * total_targets as u64,
+                        );
+                    }
                     if let Some(mode) = cand_mode {
                         return bridge::mode_error(mode, StatusCode::BAD_GATEWAY);
                     }
@@ -5400,7 +5505,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if err.is_connect() {
                         state.release_duplicate(duplicate_key);
                     }
-                    let reason = if err.is_connect() {
+                    let proxy_unreachable = upstream_proxy::is_proxy_connect_error(&err)
+                        .then(|| state.upstream_proxy.proxy_for_url(target))
+                        .flatten()
+                        .map(|u| upstream_proxy::redact_proxy_url(&u));
+                    let reason = if proxy_unreachable.is_some() {
+                        "upstream_proxy_unreachable"
+                    } else if err.is_connect() {
                         "upstream_connect_failed"
                     } else {
                         "upstream_request_failed"
@@ -5412,6 +5523,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         attempts,
                         Some(reason),
                     );
+                    if let Some(redacted_proxy) = proxy_unreachable {
+                        return proxy_unreachable_failure(
+                            &redacted_proxy,
+                            attempts.into(),
+                            u64::from(attempt_limit) * total_targets as u64,
+                        );
+                    }
                     if let Some(mode) = active_mode {
                         return bridge::mode_error(mode, StatusCode::BAD_GATEWAY);
                     }

@@ -837,6 +837,45 @@ pub fn run(
     Ok(())
 }
 
+/// Runs `doctor`, printing the full checklist or JSON report, and returns
+/// `Ok(true)` when no `✗`-level errors were detected or `Ok(false)` when at least
+/// one `✗`-level error was found (so the CLI exits non-zero).
+pub fn run_doctor(
+    home: Option<PathBuf>,
+    clients_only: bool,
+    json_output: bool,
+    preview: bool,
+) -> Result<bool, String> {
+    let data = report(home, None, clients_only, preview)?;
+    if json_output {
+        println!("{data}");
+    } else {
+        print!("{}", format_human(&data, None, clients_only));
+    }
+    Ok(!doctor_has_errors(&data, clients_only))
+}
+
+pub fn doctor_has_errors(data: &Value, clients_only: bool) -> bool {
+    if clients_only {
+        return false;
+    }
+    let port_conflict =
+        data["gateway_pid"].is_null() && data["port_available"].as_bool() == Some(false);
+    let unconfigured = data["configured"].as_bool() == Some(false);
+    let registry_error = data["registry_error"].is_string();
+    let config_dir_error = data["config_dir_error"].is_string();
+    let upstream_proxy_error = data["upstream_proxy_error"].is_string();
+    let upstream_unreachable = data["upstreams"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|u| u["reachable"] == false));
+    port_conflict
+        || unconfigured
+        || registry_error
+        || config_dir_error
+        || upstream_proxy_error
+        || upstream_unreachable
+}
+
 fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String {
     let mut out = String::new();
     let listen = data["listen"].as_str().unwrap_or("127.0.0.1:8787");
@@ -863,7 +902,9 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                 }
             }
             if data["gateway_running"].as_bool() == Some(true) {
-                out.push_str("\nNext:\n  magpie-rust doctor\n");
+                out.push_str(&format!(
+                    "\nGateway is already running on http://{listen} — ready to use.\n\nNext:\n  magpie-rust doctor\n"
+                ));
             } else if listen != "127.0.0.1:8787" {
                 out.push_str(&format!(
                     "\nNext:\n  magpie-rust up --listen {listen} && magpie-rust doctor\n"
@@ -936,6 +977,15 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                 if let Some(err) = data["config_dir_error"].as_str() {
                     out.push_str(&format!("  ✗ {err}\n"));
                 }
+                if let Some(err) = data["upstream_proxy_error"].as_str() {
+                    out.push_str(&format!("  ✗ {err}\n"));
+                } else if let Some(proxy) = data["upstream_proxy"].as_str() {
+                    out.push_str(&format!(
+                        "  ✓ Upstream proxy: {proxy} (loopback bypassed)\n"
+                    ));
+                } else if let Some(hint) = data["upstream_proxy_hint"].as_str() {
+                    out.push_str(&format!("  · {hint}\n"));
+                }
                 if data["registry_permissions_insecure"].as_bool() == Some(true) {
                     let mode = data["registry_mode"].as_str().unwrap_or("non-0600");
                     out.push_str(&format!(
@@ -988,12 +1038,16 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                                 .as_f64()
                                 .map(|v| format!(" ({v:.1} ms)"))
                                 .unwrap_or_default();
+                            let via = u["via_proxy"]
+                                .as_str()
+                                .map(|p| format!(" via {p}"))
+                                .unwrap_or_default();
                             if let Some(env_name) = missing_env {
                                 out.push_str(&format!(
-                                    "  ! {label}{ms} (missing env var {env_name})\n"
+                                    "  ! {label}{via}{ms} (missing env var {env_name})\n"
                                 ));
                             } else {
-                                out.push_str(&format!("  ✓ {label}{ms}\n"));
+                                out.push_str(&format!("  ✓ {label}{via}{ms}\n"));
                             }
                         } else {
                             let err = u["error"].as_str().unwrap_or("unreachable");
@@ -1543,8 +1597,7 @@ pub fn report(
     let (configured_addr, files, opencode_notice) = client_files(home, explicit_listen)?;
     let addr = resolve_listen(explicit_listen, configured_addr, reject_ambiguous)?;
     let mut report = json!({"clients":{},"client_paths":{},"listen":addr,"fixes":[]});
-    if matches!(action, Some((_, true))) && crate::background::active_gateway_listen() == Some(addr)
-    {
+    if matches!(action, Some((_, true))) && crate::background::is_active_gateway_listen(addr) {
         report["gateway_running"] = json!(true);
     }
     let mut _locks = Vec::new();
@@ -1560,6 +1613,7 @@ pub fn report(
     }
     let mut plans = Vec::new();
     let mut restored_clients = std::collections::BTreeSet::new();
+    let mut restored_listens = std::collections::BTreeSet::new();
     let mut any_client_connected = false;
     let mut opencode_included = false;
     let mut mismatched_clients = std::collections::BTreeMap::<String, String>::new();
@@ -1591,6 +1645,14 @@ pub fn report(
                 if !*connect {
                     let logical = if name == "gemini-env" { "gemini" } else { name };
                     restored_clients.insert(logical);
+                    if let Some(wired) = file
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m["listen"].as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        restored_listens.insert(wired.to_owned());
+                    }
                 }
                 plans.push((file, *connect, data));
             }
@@ -1639,6 +1701,14 @@ pub fn report(
         }
     }
     if matches!(action, Some((_, false))) {
+        if explicit_listen.is_none() && !restored_listens.is_empty() {
+            let actual = if restored_listens.len() == 1 {
+                restored_listens.into_iter().next().unwrap()
+            } else {
+                restored_listens.into_iter().collect::<Vec<_>>().join(", ")
+            };
+            report["listen"] = json!(actual);
+        }
         let mut restored = serde_json::Map::new();
         if let Some(clients_map) = report["clients"].as_object() {
             for name in clients_map.keys() {
@@ -1698,6 +1768,29 @@ pub fn report(
                         .unwrap()
                         .push(json!(issue.fix));
                 }
+            }
+        }
+        let (effective_proxy, upstream_proxy_error) =
+            match crate::upstream_proxy::UpstreamProxy::load_effective() {
+                Ok(proxy) => (proxy, None),
+                Err(err) => (crate::upstream_proxy::UpstreamProxy::Off, Some(err)),
+            };
+        if let Some(err) = upstream_proxy_error {
+            report["upstream_proxy_error"] = json!(err);
+            report["fixes"].as_array_mut().unwrap().push(json!(
+                "Set MAGPIE_RUST_UPSTREAM_PROXY to 'env', 'off', or an http:// / https:// proxy URL"
+            ));
+        } else if effective_proxy.is_enabled() {
+            report["upstream_proxy"] = json!(effective_proxy.redacted_display());
+        } else {
+            report["upstream_proxy"] = Value::Null;
+            let shell_vars = crate::upstream_proxy::detected_shell_proxy_vars();
+            if !shell_vars.is_empty() {
+                let joined = shell_vars.join(", ");
+                report["shell_proxy_detected"] = json!(shell_vars);
+                report["upstream_proxy_hint"] = json!(format!(
+                    "Shell proxy detected ({joined}), but gateway connects directly by default. Enable with `magpie-rust up --upstream-proxy env` or `MAGPIE_RUST_UPSTREAM_PROXY=<url>`."
+                ));
             }
         }
         let registry_result = crate::registry::load();
@@ -1975,9 +2068,10 @@ pub fn report(
             }
         };
         if !targets.is_empty() {
+            let proxy_for_probes = &effective_proxy;
             let checks = runtime.block_on(async {
                 futures_util::future::join_all(targets.into_iter().map(|target| async move {
-                    let mut value = status::probe(&target.url).await;
+                    let mut value = status::probe_with_proxy(&target.url, proxy_for_probes).await;
                     value["url"] = json!(target.url.as_str());
                     if let Some(name) = target.provider {
                         value["provider"] = json!(name);

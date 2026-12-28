@@ -319,11 +319,14 @@ fn check_target(addr: SocketAddr, reg: &registry::Registry) -> Result<(), &'stat
 
 async fn discover(args: &GatewayArgs) -> Result<BTreeSet<String>, &'static str> {
     let error = "original gateway discovery failed";
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(8))
+    let proxy = crate::upstream_proxy::UpstreamProxy::load_effective().unwrap_or_default();
+    let client = proxy
+        .apply_to_builder(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(8)),
+        )
         .build()
         .map_err(|_| error)?;
     let mut response = client

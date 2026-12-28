@@ -457,6 +457,8 @@ pub struct Registry {
     pub share: crate::share::ShareConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub caller_keys: BTreeMap<String, crate::share::CallerKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy: Option<String>,
 }
 
 impl Default for Registry {
@@ -473,6 +475,7 @@ impl Default for Registry {
             pricing_overrides: BTreeMap::new(),
             share: crate::share::ShareConfig::default(),
             caller_keys: BTreeMap::new(),
+            upstream_proxy: None,
         }
     }
 }
