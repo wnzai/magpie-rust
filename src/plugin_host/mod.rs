@@ -1,3 +1,4 @@
+mod bun;
 mod events;
 pub(crate) mod gateway;
 mod mcp;
@@ -32,6 +33,8 @@ pub(super) struct Named {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Inspect the locally available Bun runtime without downloading or changing it.
+    Bun,
     /// Verify and unpack a local npm tarball for review without running code.
     Unpack {
         archive: PathBuf,
@@ -358,6 +361,7 @@ impl Approval {
 
 pub(super) async fn run(command: Command) -> Result<Value> {
     match command {
+        Command::Bun => Ok(bun::report()),
         Command::Unpack {
             archive,
             integrity,
