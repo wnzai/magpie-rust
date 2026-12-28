@@ -23,7 +23,7 @@ fn writes_the_original_contract_and_removes_a_new_file() {
     let doc: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
     assert_eq!(
         doc,
-        json!({"version":1,"baseUrl":"http://127.0.0.1:4324","apiKey":KEY})
+        json!({"version":1,"baseUrl":"http://127.0.0.1:4324","apiKey":crate::ETA_LOCAL})
     );
     assert_eq!(
         bind(h, Action::Connect(target())).unwrap()["changed"],
@@ -110,4 +110,15 @@ fn refuses_a_linked_config_folder() {
     std::os::unix::fs::symlink(h, h.join(".config/eta")).unwrap();
     assert!(bind(h, Action::Connect(target())).is_err());
     assert!(!h.join("magpie.json").exists());
+}
+
+#[test]
+fn eta_refuses_a_config_that_only_exceeds_the_limit_after_connect() {
+    let input = format!(r#"{{"other":"{}"}}"#, "a".repeat(65512));
+    assert!(Adapter::Eta.check_format(&input).is_ok());
+    assert!(
+        Adapter::Eta
+            .edit(&input, "127.0.0.1:8787".parse().unwrap(), "")
+            .is_err()
+    );
 }

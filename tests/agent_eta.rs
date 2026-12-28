@@ -51,7 +51,9 @@ async fn original_eta_package_reads_models_and_chats_through_the_gateway() {
     let up_addr = upstream.local_addr().unwrap();
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|Json(body): Json<Value>| async move {
+        post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer synthetic");
+            assert_eq!(body["model"], "alpha");
             let echo = body["messages"].to_string().contains("ETA_TICKET_61");
             Json(json!({"id":"c1","object":"chat.completion","created":1,"model":body["model"],
                 "choices":[{"index":0,"message":{"role":"assistant","content":if echo {"Receipt-E61"} else {"no"}},"finish_reason":"stop"}],
@@ -151,6 +153,16 @@ async fn original_eta_package_reads_models_and_chats_through_the_gateway() {
     // What Eta does with the file: list the catalog, then send one chat.
     let http = reqwest::Client::new();
     let key = conn["apiKey"].as_str().unwrap();
+    let hello: Value = http
+        .get(format!("{base}/api/hello"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hello["name"], "magpie");
+    assert_eq!(hello["version"], env!("CARGO_PKG_VERSION"));
     let models: Value = http
         .get(format!("{base}/v1/models"))
         .bearer_auth(key)
@@ -165,7 +177,7 @@ async fn original_eta_package_reads_models_and_chats_through_the_gateway() {
     let reply: Value = http
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(key)
-        .header("user-agent", "eta-desktop/0.1.164")
+        .header("x-magpie-session", "synthetic-eta-session")
         .json(&json!({"model":id,"messages":[{"role":"user","content":"ETA_TICKET_61"}]}))
         .send()
         .await
@@ -175,6 +187,13 @@ async fn original_eta_package_reads_models_and_chats_through_the_gateway() {
         .unwrap();
     assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-E61");
 
+    let tail = cli(h, &["tail", "-n", "5", "--json"], true);
+    assert!(
+        tail.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| row["agent"] == "eta" && row["client"] == "Eta"),
+        "{tail}"
+    );
     // Disconnect works after the package is gone and keeps a later user field.
     let later = fs::read_to_string(&cfg)
         .unwrap()

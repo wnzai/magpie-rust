@@ -149,6 +149,9 @@ impl Adapter {
             Self::Type4me if crate::mcp_client::jsonc::has_comments(text) => {
                 Err("Type4Me does not accept comments in magpie-agent.json")
             }
+            Self::Eta if text.len() > 64 * 1024 => {
+                Err("Eta requires magpie.json to fit within 64 KiB")
+            }
             Self::Eta if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
                 Err("Eta requires plain JSON in magpie.json")
             }
@@ -206,7 +209,7 @@ impl Adapter {
                     ),
                     // The original's contract: a bare loopback origin, no /v1.
                     Self::Eta => (
-                        vec![json!(1), json!(root), json!(KEY)],
+                        vec![json!(1), json!(root), json!(crate::ETA_LOCAL)],
                         json!({"version":1,"baseUrl":root,"apiKey":"[redacted]",
                         "restart":"Fully quit and reopen Eta, then pick a model from its Magpie group."}),
                     ),
