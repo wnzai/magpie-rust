@@ -6311,13 +6311,22 @@ fn kill9_cleans_stale_live_gateways_and_leases_while_preserving_live_and_concurr
                         cmd.args(["doctor", "--offline"]);
                     }
                 }
-                (kind, cmd.output().expect("run concurrent magpie-rust"))
+                // Only the exit status matters. On macOS a concurrently
+                // spawned daemon can inherit a sibling's capture pipe and
+                // hold it open until the very shutdown this test awaits.
+                let status = cmd
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .expect("run concurrent magpie-rust");
+                (kind, status)
             }));
         }
         let mut up_succeeded = 0usize;
         for h in handles {
-            let (kind, out) = h.join().unwrap();
-            if kind == "up" && out.status.success() {
+            let (kind, status) = h.join().unwrap();
+            if kind == "up" && status.success() {
                 up_succeeded += 1;
             }
         }
