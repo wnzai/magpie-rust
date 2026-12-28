@@ -448,6 +448,8 @@ pub struct Registry {
     pub providers: BTreeMap<String, Provider>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_routes: BTreeMap<String, crate::plugin::Route>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_pickers: crate::visibility::Rules,
     // Keep the strict Route schema readable by earlier gateways.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_model_caps: BTreeMap<String, crate::model_caps::ModelCaps>,
@@ -477,6 +479,7 @@ impl Default for Registry {
             schema_version: SCHEMA_VERSION,
             providers: BTreeMap::new(),
             plugin_routes: BTreeMap::new(),
+            model_pickers: Default::default(),
             plugin_model_caps: BTreeMap::new(),
             groups: BTreeMap::new(),
             agent_routes: BTreeMap::new(),
@@ -1367,6 +1370,7 @@ pub(crate) fn update_plugin_routes(
                 "schema_version"
                     | "providers"
                     | "plugin_routes"
+                    | "model_pickers"
                     | "plugin_model_caps"
                     | "upstream_proxy"
                     | "groups"

@@ -1465,3 +1465,91 @@ async fn capabilities_survive_import_and_follow_provider_edits() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn picker_rules_are_scoped_and_reversible_without_widening_empty_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = dir.path();
+    let providers = h.join("providers.json");
+    let settings = h.join("settings.json");
+    let registry = h.join(".config/magpie-rust/magpie.json");
+    fs::write(
+        &providers,
+        json!({"providers":[
+            {"id":"first","family":"local","anthropic":"http://127.0.0.1:1","models":["a","b","c","excluded"]},
+            {"id":"second","responses":"http://127.0.0.1:1","models":["d","e"]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let original=json!({"visible":{"claude":["LOCAL"],"codex":[],"gemini":null},
+        "pickedModels":{"eta":["second/e"]},"hiddenModels":{"*":["first/excluded"],"claude":["first/b"],"eta":["second/e"]},
+        "orderedModels":{"claude":["first/c"],"pi-desktop-app":["second/e","first/a"]},
+        "unknown":"TEST_PRIVATE"}).to_string();
+    fs::write(&settings, &original).unwrap();
+    let args = [
+        "import-magpie",
+        "--from",
+        providers.to_str().unwrap(),
+        "--json",
+    ];
+    let preview = run_ok(h, &[&args[..], &["--dry-run"]].concat(), &[]);
+    assert!(!registry.exists());
+    let first = run_ok(h, &args, &[]);
+    let changes =
+        |s: &str| serde_json::from_str::<Value>(s).unwrap()["model_picker_changes"].clone();
+    assert_eq!(changes(&first), changes(&preview));
+    assert_eq!(changes(&first).as_array().unwrap().len(), 6);
+    let saved = fs::read(&registry).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("TEST_PRIVATE"));
+    assert_eq!(changes(&run_ok(h, &args, &[])), json!([]));
+    assert_eq!(fs::read(&registry).unwrap(), saved);
+    let gw = RunningGateway::start(h, &[], &[]).await;
+    let client = http_client();
+    let list = async |route: &str, agent: &str| {
+        let body: Value = client
+            .get(gw.url(route))
+            .header("x-magpie-agent", agent)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        list("/v1/models?format=anthropic", "").await,
+        ["first/c", "first/a"]
+    );
+    assert_eq!(
+        list("/agent/claude/v1/models?limit=1", "").await,
+        ["first/c"]
+    );
+    assert!(list("/v1/models", "codex").await.is_empty());
+    assert!(list("/v1/models", "gemini").await.is_empty());
+    assert_eq!(list("/agent/claude/v1/models", "eta").await, ["second/e"]);
+    assert_eq!(
+        list("/v1/models", "pi-desktop-app").await,
+        ["second/e", "second/d", "first/a", "first/b", "first/c"]
+    );
+    assert_eq!(list("/v1/models", "").await.len(), 5);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+    fs::write(&settings, r#"{"visible":{"claude":["second"]}}"#).unwrap();
+    assert!(run_ok(h, &args, &[]).contains("Kept an existing"));
+    assert_eq!(fs::read(&registry).unwrap(), saved);
+    run_ok(h, &[&args[..], &["--overwrite"]].concat(), &[]);
+    assert_eq!(list("/v1/models", "claude").await, ["second/d", "second/e"]);
+    let before = fs::read(&registry).unwrap();
+    fs::write(&settings, r#"{"visible":{"claude":"TEST_PRIVATE"}}"#).unwrap();
+    let failed = run_bin(h, &args, &[]);
+    assert!(!failed.status.success());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("TEST_PRIVATE"));
+    run_ok(h, &[&args[..], &["--no-visibility"]].concat(), &[]);
+    assert_eq!(fs::read(&registry).unwrap(), before);
+}

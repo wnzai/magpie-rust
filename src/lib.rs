@@ -30,6 +30,7 @@ mod update;
 mod upstream_proxy;
 mod upstream_quota;
 mod usage;
+mod visibility;
 mod wizard;
 
 use std::{
@@ -2745,6 +2746,7 @@ fn infer_agent(route: &str, headers: &HeaderMap) -> &'static str {
 /// Agent adapters read the same rows without asking the gateway.
 pub(crate) fn model_catalog(
     reg: &registry::Registry,
+    agent: Option<&str>,
     anthropic: bool,
     limit: Option<usize>,
 ) -> Value {
@@ -2854,6 +2856,13 @@ pub(crate) fn model_catalog(
         }
     }
 
+    if let Some(global) = reg.model_pickers.get("*") {
+        entries.retain(|entry| global.shows(&entry.id));
+    }
+    if let Some(picker) = agent.and_then(|id| reg.model_pickers.get(&id.to_ascii_lowercase())) {
+        entries.retain(|e| picker.shows(&e.id));
+        picker.sort(&mut entries, |e| &e.id);
+    }
     let total = entries.len();
     let has_more = if let Some(max) = limit {
         if max < total {
@@ -2932,10 +2941,15 @@ pub(crate) fn model_catalog(
 
 fn models_list_response(
     reg: &registry::Registry,
+    explicit_agent: Option<&str>,
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<Response> {
-    if reg.providers.is_empty() && reg.groups.is_empty() && reg.plugin_routes.is_empty() {
+    if reg.providers.is_empty()
+        && reg.groups.is_empty()
+        && reg.plugin_routes.is_empty()
+        && reg.model_pickers.is_empty()
+    {
         return None;
     }
 
@@ -2971,7 +2985,29 @@ fn models_list_response(
         }
     };
 
-    let body = model_catalog(reg, is_anthropic, limit);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let agent = explicit_agent.or_else(|| {
+        if local_marker(headers, ETA_LOCAL) {
+            Some("eta")
+        } else if headers.contains_key("anthropic-version") || ua.contains("claude") {
+            Some("claude")
+        } else if ua.contains("codex") {
+            Some("codex")
+        } else if ua.contains("opencode") {
+            Some("opencode")
+        } else if ua.contains("gemini") {
+            Some("gemini")
+        } else if is_anthropic {
+            Some("claude")
+        } else {
+            None
+        }
+    });
+    let body = model_catalog(reg, agent, is_anthropic, limit);
     Some(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
@@ -3335,9 +3371,23 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         strip_key_source = Some(src);
     }
 
+    let header_agent = parts
+        .headers
+        .get("x-magpie-agent")
+        .or_else(|| parts.headers.get(legacy::LEGACY_AGENT_HEADER))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let explicit_agent = header_agent.or_else(|| path_agent.map(str::to_owned));
     if parts.method == Method::GET
         && route == "/v1/models"
-        && let Some(resp) = models_list_response(&reg_snap, &parts.headers, parts.uri.query())
+        && let Some(resp) = models_list_response(
+            &reg_snap,
+            explicit_agent.as_deref(),
+            &parts.headers,
+            parts.uri.query(),
+        )
     {
         log(route, StatusCode::OK, 0, 0, None);
         return resp;
@@ -3352,15 +3402,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         raw_path
     };
-    let header_agent = parts
-        .headers
-        .get("x-magpie-agent")
-        .or_else(|| parts.headers.get(legacy::LEGACY_AGENT_HEADER))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let explicit_agent = header_agent.or_else(|| path_agent.map(str::to_owned));
     let resolved_agent = explicit_agent
         .clone()
         .unwrap_or_else(|| infer_agent(route, &parts.headers).to_owned());

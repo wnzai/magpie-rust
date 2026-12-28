@@ -196,6 +196,22 @@ you need:
    Review the proposed IDs, protocols, warnings, and skipped entries. On Unix
    the default source is `~/.config/magpie/providers.json`. Without
    `--no-logins`, a sibling `logins.json` may also be imported.
+
+   A sibling `settings.json` supplies model picker preferences by default.
+   Review `model_picker_changes` in the JSON preview. Use `--no-visibility`
+   to leave picker preferences alone. An unreadable or malformed preferences
+   file stops the import before writing. Existing rules for the same client
+   are kept unless you use `--overwrite`, which also replaces matching providers.
+
+   The gateway applies `visible`, `hiddenModels` (including `*`), `pickedModels`
+   and `orderedModels` before pagination. An empty allowlist stays empty.
+   Family selections expand to matching provider IDs at import. Compare
+   `/agent/claude/v1/models` with `/v1/models` on your local gateway before
+   connecting a client. A named agent header overrides the URL prefix.
+   These are picker preferences only. They do not block requests, recreate
+   routing groups or migrate global `disabledModels` rules.
+
+   迁移前请先预览。默认读取同目录下的 `settings.json`，保留各客户端的模型显示范围和顺序。使用 `--no-visibility` 可跳过。模型隐藏只影响列表，调用权限和全局禁用规则需另外核对。
 3. Import after reviewing the preview:
 
    ```sh
