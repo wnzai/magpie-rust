@@ -5,6 +5,7 @@ mod bub_yaml;
 mod design_catalog;
 mod freefall_toml;
 mod json_keys;
+mod lorca;
 mod pi_manifest;
 use super::{source, state_path};
 use crate::paths;
@@ -30,8 +31,9 @@ enum Adapter {
     PiDesktop,
     DesignWindows,
     DesignMac,
+    Lorca,
 }
-const ALL: [Adapter; 10] = [
+const ALL: [Adapter; 11] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -42,6 +44,7 @@ const ALL: [Adapter; 10] = [
     Adapter::PiDesktop,
     Adapter::DesignWindows,
     Adapter::DesignMac,
+    Adapter::Lorca,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -70,6 +73,20 @@ const PI_KEY: &str = crate::PI_DESKTOP_LOCAL;
 const DESIGN_KEY: &str = crate::MINIMAX_DESIGN_LOCAL;
 const DESIGN_REFRESH: &str = "The gateway's models or address changed. Quit MiniMax Design, run magpie-rust agent minimax-design preview, then connect with the current --listen address, and reopen MiniMax Design.";
 const DESIGN_QUIT: &str = "Quit MiniMax Design first; it rewrites hub-config.json while it runs. Reopen it afterwards and pick a model from the Magpie provider.";
+// The original writes custom."custom:magpie" whole; each member is managed so
+// members Lorca or the user add to the provider stay.
+const LORCA_KEYS: [json_keys::Path; 6] = [
+    &["custom", lorca::PROVIDER, "name"],
+    &["custom", lorca::PROVIDER, "api"],
+    &["custom", lorca::PROVIDER, "base_url"],
+    &["custom", lorca::PROVIDER, "api_key"],
+    &["custom", lorca::PROVIDER, "models"],
+    &["custom", lorca::PROVIDER, "created_at"],
+];
+/// The original's public key name for Lorca; the local gateway does not check it.
+const LORCA_KEY: &str = crate::LORCA_LOCAL;
+const LORCA_RESTART: &str = "Lorca reads credentials.json once, when its local service starts: fully quit and reopen Lorca, then pick a model under Magpie.";
+const LORCA_REFRESH: &str = "The gateway's models or address changed. Run magpie-rust agent lorca preview, then connect with the current --listen address, then fully quit and reopen Lorca.";
 const PI_REFRESH: &str = "Run magpie-rust agent pi-desktop-app preview and connect with the current --listen address, then restart Pi-Desktop or reload Magpie Gateway under Extensions.";
 
 struct Package {
@@ -142,6 +159,12 @@ impl Adapter {
                 entry: "./minimax-design.agent.js",
                 digest: "56e24716387c35b434f3496655c0f46a98888c89d699dbf65c7ac89425fe0848",
             },
+            Self::Lorca => Package {
+                id: "lorca",
+                version: "0.1.0",
+                entry: "./lorca.agent.js",
+                digest: "3a0d305ae77c63eb840a1b7e70e30a72b5a2341a5567c38077da4d390b5aa424",
+            },
         }
     }
     /// The npm name of the reviewed package.
@@ -157,6 +180,7 @@ impl Adapter {
             Self::OpenCodeReview => "@magpie-community/agent-opencodereview",
             Self::Bub => "@magpie-community/agent-bub",
             Self::Eta => "@magpie-community/agent-eta",
+            Self::Lorca => "@magpie-community/agent-lorca",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -180,7 +204,7 @@ impl Adapter {
     fn connect_only(self) -> bool {
         matches!(
             self,
-            Self::Eta | Self::PiDesktop | Self::DesignWindows | Self::DesignMac
+            Self::Eta | Self::PiDesktop | Self::DesignWindows | Self::DesignMac | Self::Lorca
         )
     }
     fn keys(self) -> &'static [json_keys::Path] {
@@ -190,6 +214,7 @@ impl Adapter {
             Self::OpenCodeReview => &OCR_KEYS,
             Self::Eta => &ETA_KEYS,
             Self::PiDesktop => &PI_KEYS,
+            Self::Lorca => &LORCA_KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::Aider | Self::Freefall | Self::Bub | Self::DesignWindows | Self::DesignMac => &[],
         }
@@ -228,6 +253,8 @@ impl Adapter {
             Self::Bub => (&[".bub"], "config.yml"),
             // Eta prefers this path to $XDG_CONFIG_HOME/eta/magpie.json on every platform.
             Self::Eta => (&[".config", "eta"], "magpie.json"),
+            // The original's config, ~/.lorca/credentials.json.
+            Self::Lorca => (&[".lorca"], "credentials.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -252,6 +279,19 @@ impl Adapter {
             {
                 Err("MiniMax Design requires plain JSON in hub-config.json")
             }
+            Self::Lorca if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
+                Err("Lorca requires plain JSON in credentials.json")
+            }
+            Self::Lorca if lorca::has_duplicate_keys(text) => {
+                Err("Lorca requires credentials.json without repeated keys")
+            }
+            Self::Lorca
+                if serde_json::from_str::<Value>(text).is_ok_and(|v| {
+                    !v.is_object() || v.get("custom").is_some_and(|c| !c.is_object())
+                }) =>
+            {
+                Err("credentials.json has an unexpected layout for Lorca's custom providers")
+            }
             Self::PiDesktop if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
                 Err("Pi-Desktop requires plain JSON in manifest.json")
             }
@@ -275,6 +315,39 @@ impl Adapter {
         }
     }
 
+    /// Lorca's edit with an explicit created_at; None means the first connect, now.
+    fn lorca_edit(
+        self,
+        input: &str,
+        addr: SocketAddr,
+        rows: &[Value],
+        created: Option<u64>,
+    ) -> Result<(String, Value), String> {
+        let base = format!("http://{addr}/agent/lorca/v1");
+        if !input.trim().is_empty() {
+            self.check_format(input)?;
+        }
+        // created_at is the moment of the first connect; a refresh keeps it.
+        let created = created.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        });
+        let values = lorca::provider(&base, LORCA_KEY, rows, created);
+        let updated = json_keys::edit(input, self.keys(), &values)?;
+        self.check_format(&updated)?;
+        let models = values[4].as_array().map_or(0, Vec::len);
+        let report = json!({
+            "config": "~/.lorca/credentials.json",
+            "provider": format!("custom.{}", lorca::PROVIDER),
+            "baseUrl": base,
+            "apiKey": LORCA_KEY,
+            "models": models,
+            "restart": LORCA_RESTART,
+        });
+        Ok((updated, report))
+    }
+
     fn edit(
         self,
         input: &str,
@@ -283,6 +356,7 @@ impl Adapter {
         rows: &[Value],
     ) -> Result<(String, Value), String> {
         match self {
+            Self::Lorca => self.lorca_edit(input, addr, rows, lorca::created_at(input)),
             Self::DesignWindows | Self::DesignMac => {
                 let mode = self.design().ok_or(IO)?;
                 let base = format!("http://{addr}/agent/minimax-design/v1");
@@ -424,6 +498,15 @@ impl Adapter {
                 let refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
                 json_keys::restore(original, applied, current, &refs)
             }
+            Self::Lorca => {
+                self.check_format(current)?;
+                json_keys::restore(
+                    original,
+                    applied,
+                    &lorca::align(applied, current),
+                    self.keys(),
+                )
+            }
             _ => json_keys::restore(original, applied, current, self.keys()),
         }
     }
@@ -455,6 +538,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-eta 0.1.0 (no --model).
     #[command(subcommand)]
     Eta(Action),
+    /// Use the static adapter for @magpie-community/agent-lorca 0.1.0 (no --model).
+    #[command(subcommand)]
+    Lorca(Action),
     /// Use the static adapter for @magpie-community/agent-pi-desktop 0.2.0 (no --model).
     #[command(name = "pi-desktop-app", subcommand)]
     PiDesktop(Action),
@@ -649,7 +735,7 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
         }
         if matches!(
             kind,
-            Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac
+            Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac | Adapter::Lorca
         ) {
             // The rows /v1/models serves, read from the local registry only.
             let catalog = crate::model_catalog(&reg, Some(kind.package().id), false, None);
@@ -658,7 +744,7 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
     }
     if matches!(
         kind,
-        Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac
+        Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac | Adapter::Lorca
     ) && matches!(action, Action::Status)
     {
         let reg = crate::registry::load().map_err(|_| "cannot read the gateway registry")?;
@@ -708,7 +794,7 @@ fn apply_at(
     if let Some(r) = &mut saved
         && let Some(prior) = r.previous.take()
     {
-        if !matches!(kind, Adapter::PiDesktop) && kind.design().is_none() {
+        if !matches!(kind, Adapter::PiDesktop | Adapter::Lorca) && kind.design().is_none() {
             return Err(IO.into());
         }
         let original = r.original.as_deref().unwrap_or_default();
@@ -761,6 +847,26 @@ fn apply_at(
                     report["refresh"] = json!(DESIGN_REFRESH);
                 }
             }
+            if matches!(kind, Adapter::Lorca) && state == "configured" {
+                let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
+                let prior = doc["custom"][lorca::PROVIDER]["base_url"]
+                    .as_str()
+                    .ok_or(IO)?
+                    .to_owned();
+                let url = match crate::background::detect_active_gateway_listen() {
+                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
+                        format!("http://{a}/agent/lorca/v1")
+                    }
+                    _ => prior,
+                };
+                let want = lorca::provider(&url, LORCA_KEY, rows, 0);
+                let stale = !lorca::current_matches(text, &want);
+                report["refresh_required"] = json!(stale);
+                if stale {
+                    report["state"] = json!("stale");
+                    report["refresh"] = json!(LORCA_REFRESH);
+                }
+            }
             if matches!(kind, Adapter::PiDesktop) && state == "configured" {
                 report["refresh"] = json!(PI_REFRESH);
                 let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
@@ -809,6 +915,7 @@ fn apply_at(
                 Adapter::Eta=>"Fully quit and reopen Eta",
                 Adapter::PiDesktop=>"Pi-Desktop keeps the cards it last read until it restarts; to remove them, uninstall Magpie Gateway under Extensions",
                 Adapter::DesignWindows | Adapter::DesignMac=>"Reopen MiniMax Design. Its other custom models are unchanged",
+                Adapter::Lorca=>"Fully quit and reopen Lorca. Its other custom providers are unchanged",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -825,6 +932,30 @@ fn apply_at(
                 return Err("Agent binding requires a loopback gateway with a nonzero port".into());
             }
             let model = target.model.as_deref().unwrap_or_default();
+            // Keep a Lorca-selected default at the front on a repeated connect.
+            // When refreshing, retain it if the user moved it and it still exists.
+            let mut reordered;
+            let mut rows = rows;
+            if matches!(kind, Adapter::Lorca)
+                && let Some(r) = &saved
+            {
+                kind.restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)?;
+                let base = format!("http://{addr}/agent/lorca/v1");
+                if lorca::current_matches(text, &lorca::provider(&base, LORCA_KEY, rows, 0)) {
+                    return Ok(json!({"state":"configured","changed":false}));
+                }
+                let current: Value = serde_json::from_str(text).map_err(|_| IO)?;
+                let previous: Value = serde_json::from_str(&r.applied).map_err(|_| IO)?;
+                let first = &current["custom"][lorca::PROVIDER]["models"][0]["id"];
+                if first.is_string()
+                    && first != &previous["custom"][lorca::PROVIDER]["models"][0]["id"]
+                    && let Some(i) = rows.iter().position(|m| m["id"] == *first)
+                {
+                    reordered = rows.to_vec();
+                    reordered[..=i].rotate_right(1);
+                    rows = &reordered;
+                }
+            }
             // Rebuild the dynamic set from a clean copy in memory. This
             // removes obsolete overflow entries without touching user models.
             let cleaned;
@@ -869,12 +1000,16 @@ fn apply_at(
                 if applied == text {
                     return Ok(json!({"state":"configured","changed":false}));
                 }
-                if !matches!(kind, Adapter::PiDesktop) && kind.design().is_none() {
+                if !matches!(kind, Adapter::PiDesktop | Adapter::Lorca) && kind.design().is_none() {
                     return Err("Agent already has a binding; disconnect before changing it".into());
                 }
                 // Use the original file as the template so that later user
                 // fields are never claimed as part of the managed snapshot.
-                let (template, _) = kind.edit(original, addr, model, rows)?;
+                let (template, _) = if matches!(kind, Adapter::Lorca) {
+                    kind.lorca_edit(original, addr, rows, lorca::created_at(text))?
+                } else {
+                    kind.edit(original, addr, model, rows)?
+                };
                 if template.len() as u64 > LIMIT
                     || kind.restore(original, &template, &applied)? != before
                 {
@@ -905,6 +1040,13 @@ fn apply_at(
             {
                 return Err(
                     "magpie.json already has an Eta connection; move it aside before connecting"
+                        .into(),
+                );
+            }
+            // Never take over a custom:magpie provider that is already there.
+            if matches!(kind, Adapter::Lorca) && lorca::taken(text) {
+                return Err(
+                    "credentials.json already has a custom:magpie provider; remove or rename it in Lorca before connecting"
                         .into(),
                 );
             }
@@ -947,6 +1089,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Opencodereview(a) => (Adapter::OpenCodeReview, a),
         Agent::Bub(a) => (Adapter::Bub, a),
         Agent::Eta(a) => (Adapter::Eta, a),
+        Agent::Lorca(a) => (Adapter::Lorca, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(
@@ -1231,5 +1374,7 @@ mod tests_eta;
 mod tests_freefall;
 #[cfg(test)]
 mod tests_json;
+#[cfg(test)]
+mod tests_lorca;
 #[cfg(test)]
 mod tests_pi;
