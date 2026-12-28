@@ -1,4 +1,4 @@
-//! Restoring Claude Code's settings.json after it changed since connect.
+//! Restoring Claude Code, Gemini and OpenCode configuration after it changed since connect.
 //!
 //! `original` is the backup, `installed` is what connect wrote (rebuilt and
 //! checked against the marker's digest by the caller) and `current` is the
@@ -39,19 +39,75 @@ struct Doc {
     root: JsonNode,
 }
 
-fn strict(bytes: &[u8], what: &str) -> Result<Doc, String> {
-    let bad = || format!("{what} is not a plain JSON object without repeated keys");
-    let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
-    // Comments, trailing commas, a byte order mark and other JSONC are refused.
-    serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|_| bad())?;
-    let root = jsonc::parse_document(text).map_err(|_| bad())?;
-    if !matches!(root.kind, JsonKind::Object(_)) || repeats(&root) {
-        return Err(bad());
+struct Settings<'a> {
+    paths: Vec<&'a [&'a str]>,
+    containers: &'static [&'static str],
+    jsonc: bool,
+    claude: bool,
+}
+
+impl<'a> Settings<'a> {
+    fn for_client(name: &str, model_path: &'a [&'a str]) -> Self {
+        let mut paths: Vec<&[&str]> = Vec::new();
+        let containers: &'static [&'static str] = match name {
+            "claude" => {
+                paths.extend(MANAGED);
+                &CONTAINERS
+            }
+            "gemini" => {
+                paths.push(&["security", "auth", "selectedType"]);
+                paths.push(&["model", "name"]);
+                &["security", "model"]
+            }
+            "opencode" => {
+                paths.push(&["provider", "openai", "options", "baseURL"]);
+                paths.push(&["provider", "anthropic", "options", "baseURL"]);
+                if !model_path.is_empty() {
+                    paths.push(&["provider", "magpie-rust", "name"]);
+                    paths.push(&["provider", "magpie-rust", "npm"]);
+                    paths.push(&["provider", "magpie-rust", "options", "baseURL"]);
+                    paths.push(&["provider", "magpie-rust", "options", "apiKey"]);
+                    paths.push(model_path);
+                    paths.push(&["model"]);
+                }
+                &["provider"]
+            }
+            _ => unreachable!(),
+        };
+        Self {
+            paths,
+            containers,
+            jsonc: name == "opencode",
+            claude: name == "claude",
+        }
     }
-    Ok(Doc {
-        text: text.to_owned(),
-        root,
-    })
+
+    fn parse(&self, bytes: &[u8], what: &str) -> Result<Doc, String> {
+        let bad = || format!("{what} is not a plain JSON object without repeated keys");
+        let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
+        // Only OpenCode accepts comments, trailing commas and a UTF-8 BOM.
+        if !self.jsonc {
+            serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|_| bad())?;
+        }
+        // The parser returns byte offsets into the original document.
+        let padded;
+        let input = if self.jsonc
+            && let Some(body) = text.strip_prefix('\u{feff}')
+        {
+            padded = format!("   {body}");
+            &padded
+        } else {
+            text
+        };
+        let root = jsonc::parse_document(input).map_err(|_| bad())?;
+        if !matches!(root.kind, JsonKind::Object(_)) || repeats(&root) {
+            return Err(bad());
+        }
+        Ok(Doc {
+            text: text.to_owned(),
+            root,
+        })
+    }
 }
 
 fn repeats(node: &JsonNode) -> bool {
@@ -96,16 +152,29 @@ fn is_managed(path: &[&str]) -> bool {
 
 // Apply only the gateway fields. Serializing the entire document can silently
 // round an unrelated integer, even if the backup later restores its digits.
-pub(super) fn wire_settings(original: &[u8], generated: &[u8]) -> Result<Vec<u8>, String> {
-    let orig = strict(original, "settings.json")?;
-    let desired = strict(generated, "generated settings")?;
+fn model_path(target: Option<&str>) -> Vec<&str> {
+    match target {
+        Some(id) => vec!["provider", "magpie-rust", "models", id],
+        None => Vec::new(),
+    }
+}
+pub(super) fn wire_settings(
+    name: &str,
+    target: Option<&str>,
+    original: &[u8],
+    generated: &[u8],
+) -> Result<Vec<u8>, String> {
+    let model = model_path(target);
+    let spec = Settings::for_client(name, &model);
+    let orig = spec.parse(original, "client configuration")?;
+    let desired = spec.parse(generated, "generated settings")?;
     let mut text = orig.text.clone();
-    for path in MANAGED {
+    for &path in &spec.paths {
         let next = value(Some(&desired), path)?;
         if value(Some(&orig), path)? == next {
             continue;
         }
-        let err = "cannot safely update Claude settings";
+        let err = "cannot safely update client settings";
         text = match next {
             Some(v) => jsonc::set_path(&text, path, &v).map_err(|_| err)?,
             None => jsonc::remove_path_keeping_depth(&text, path, 0)
@@ -113,9 +182,9 @@ pub(super) fn wire_settings(original: &[u8], generated: &[u8]) -> Result<Vec<u8>
                 .ok_or(err)?,
         };
     }
-    let result = strict(text.as_bytes(), "updated settings")?;
+    let result = spec.parse(text.as_bytes(), "updated settings")?;
     if result.root.to_value()? != desired.root.to_value()? {
-        return Err("Claude settings did not round-trip".into());
+        return Err("Client settings did not round-trip".into());
     }
     Ok(text.into_bytes())
 }
@@ -171,19 +240,34 @@ fn unchanged(
     Ok(())
 }
 
-pub(super) fn restore(
+#[cfg(test)]
+fn restore(original: Option<&[u8]>, installed: &[u8], current: &[u8]) -> Result<Restored, String> {
+    restore_client("claude", None, original, installed, current)
+}
+pub(super) fn restore_client(
+    name: &str,
+    target: Option<&str>,
     original: Option<&[u8]>,
     installed: &[u8],
     current: &[u8],
 ) -> Result<Restored, String> {
+    let model = model_path(target);
+    let spec = Settings::for_client(name, &model);
     let orig = original
         .filter(|b| !b.iter().all(u8::is_ascii_whitespace))
-        .map(|b| strict(b, "the backup"))
+        .map(|b| spec.parse(b, "the backup"))
         .transpose()?;
-    let inst = strict(installed, "the recorded installed settings")?;
+    let inst = spec.parse(installed, "the recorded installed settings")?;
     let installed_value = inst.root.to_value()?;
-    let cur = strict(current, "settings.json")?;
-    for key in CONTAINERS {
+    let cur = spec.parse(
+        current,
+        if spec.claude {
+            "settings.json"
+        } else {
+            "client configuration"
+        },
+    )?;
+    for &key in spec.containers {
         if cur
             .root
             .get_path(&[key])
@@ -194,7 +278,7 @@ pub(super) fn restore(
     }
 
     let mut managed = Vec::new();
-    for path in MANAGED {
+    for &path in &spec.paths {
         let o = value(orig.as_ref(), path)?;
         let i = value(Some(&inst), path)?;
         if o == i {
@@ -212,14 +296,16 @@ pub(super) fn restore(
     // 1. Replace spans: unchanged parts and managed values that existed before.
     let mut spans = Vec::new();
     if let Some(orig) = &orig {
-        unchanged(
-            orig,
-            &installed_value,
-            &cur,
-            &cur.root,
-            &mut Vec::new(),
-            &mut spans,
-        )?;
+        if spec.claude {
+            unchanged(
+                orig,
+                &installed_value,
+                &cur,
+                &cur.root,
+                &mut Vec::new(),
+                &mut spans,
+            )?;
+        }
         for (path, had, wrote) in &managed {
             if *had && *wrote {
                 let node = cur.root.get_path(path).ok_or("settings.json changed")?;
@@ -266,13 +352,13 @@ pub(super) fn restore(
     }
 
     // Check the result before handing it back.
-    let out = strict(text.as_bytes(), "the restored settings")?;
+    let out = spec.parse(text.as_bytes(), "the restored settings")?;
     for (path, ..) in &managed {
         if value(Some(&out), path)? != value(orig.as_ref(), path)? {
             return Err("settings.json cannot be restored safely".into());
         }
     }
-    if orig.is_none() && out.root.to_value()? == Value::Object(Default::default()) {
+    if original.is_none() && jsonc::has_no_user_content(&out.text) {
         return Ok(Restored::Remove);
     }
     Ok(Restored::Write(text.into_bytes()))

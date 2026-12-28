@@ -251,13 +251,17 @@ you need:
    checks content only. The actual reset rechecks under lock and tests permissions.
 
    Unchanged files are restored byte for byte or removed if created by the gateway.
-   Claude also keeps later edits such as theme and permissions when the backup
-   and managed values still match. A changed proxy list or picker options can
+   Claude, Codex, OpenCode and Gemini can keep later edits to unrelated settings
+   when the backup and managed fields still match. OpenCode accepts JSONC.
+   Gemini checks both settings.json and .env. The separate Codex profile file
+   still needs to match exactly before removal. A changed proxy list or picker options can
    require manual reconciliation. Keep the backup and run `magpie-rust doctor`
    to inspect conflicts. Providers, logins, groups, usage and plugin bindings stay intact.
 
    一键还原前可用 `magpie-rust reset --dry-run` 只读预览。运行 `magpie-rust reset`
    还原四个内置客户端，或用 `magpie-rust reset claude` 只还原 Claude。重启相应客户端后生效。
+   四个客户端都会保留后来修改的无关设置。Gemini 会一起核对设置和 .env。
+   单独生成的 Codex 配置文件如果被改动，会停止还原以免误删。
    遇到配置冲突会整批停止。订阅、供应商和用量记录都会保留。
 
    Stop the background
