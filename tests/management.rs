@@ -6759,6 +6759,44 @@ fn readonly_config_dir_doctor_warns_without_up_and_up_error_includes_path() {
         "live gateway must keep forwarding while config dir is read-only"
     );
 
+    // 1b. While gateway is STILL running under 0555 (not killed), `doctor` must still report
+    //     `Gateway running on <listen_1>` (never falling back to 8787) AND keep the ✗ unwritable
+    //     config dir warning without suggesting `magpie-rust up`.
+    let magpie_dir_str = magpie_dir.display().to_string();
+    let doc_live_ro_human_out = run_cmd(&["doctor", "--offline"]);
+    assert!(doc_live_ro_human_out.status.success());
+    let doc_live_ro_human = String::from_utf8_lossy(&doc_live_ro_human_out.stdout);
+    assert!(
+        doc_live_ro_human.contains(&format!("Magpie-Rust Doctor ({listen_1})")),
+        "expected Doctor header with live custom port {listen_1}, got:\n{doc_live_ro_human}"
+    );
+    assert!(
+        doc_live_ro_human.contains(&format!("Gateway running on {listen_1} (PID {pid})")),
+        "expected Doctor to report running gateway on {listen_1} under 0555, got:\n{doc_live_ro_human}"
+    );
+    assert!(
+        doc_live_ro_human.contains("✗")
+            && doc_live_ro_human.contains(&magpie_dir_str)
+            && doc_live_ro_human.contains("not writable"),
+        "expected ✗ unwritable config dir item while running under 0555:\n{doc_live_ro_human}"
+    );
+    assert!(
+        !doc_live_ro_human.contains("\n  magpie-rust up"),
+        "doctor must not suggest `magpie-rust up` while running under 0555:\n{doc_live_ro_human}"
+    );
+    let doc_live_ro_json: serde_json::Value =
+        serde_json::from_slice(&run_cmd(&["doctor", "--offline", "--json"]).stdout).unwrap();
+    assert_eq!(
+        doc_live_ro_json["gateway_running"], true,
+        "{doc_live_ro_json}"
+    );
+    assert_eq!(doc_live_ro_json["gateway_pid"], pid, "{doc_live_ro_json}");
+    assert_eq!(doc_live_ro_json["listen"], listen_1, "{doc_live_ro_json}");
+    assert_eq!(
+        doc_live_ro_json["config_dir_writable"], false,
+        "{doc_live_ro_json}"
+    );
+
     // 2. SIGKILL the gateway while config dir is still 0555.
     let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
     assert_eq!(rc, 0, "SIGKILL failed");
@@ -6776,7 +6814,6 @@ fn readonly_config_dir_doctor_warns_without_up_and_up_error_includes_path() {
     let doc_human_out = run_cmd(&["doctor", "--offline"]);
     assert!(doc_human_out.status.success());
     let doc_human = String::from_utf8_lossy(&doc_human_out.stdout);
-    let magpie_dir_str = magpie_dir.display().to_string();
     assert!(
         doc_human.contains("✗")
             && doc_human.contains(&magpie_dir_str)
@@ -6900,4 +6937,196 @@ fn readonly_config_dir_doctor_warns_without_up_and_up_error_includes_path() {
 
     let _ = stop_tx.send(());
     let _ = upstream_thread.join();
+}
+
+#[test]
+fn connect_rejects_ambiguous_multiple_foreground_serves_without_writing() {
+    use std::io::{BufRead, BufReader};
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let cfg_dir = home.path().join("xdg-config");
+    let data_dir = home.path().join("xdg-data");
+
+    let spawn_fg = || -> (ChildGuard, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_")
+                || k == "XDG_CONFIG_HOME"
+                || k == "XDG_DATA_HOME"
+                || k == "APPDATA"
+            {
+                cmd.env_remove(k);
+            }
+        }
+        let mut child = cmd
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env("XDG_DATA_HOME", &data_dir)
+            .args([
+                "serve",
+                "--upstream",
+                "http://127.0.0.1:9",
+                "--listen",
+                "127.0.0.1:0",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn foreground serve");
+        let stderr = child.stderr.take().unwrap();
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ready["event"], "listening", "{line}");
+        let addr = ready["address"].as_str().unwrap().to_owned();
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            while reader.read_line(&mut sink).is_ok_and(|n| n > 0) {
+                sink.clear();
+            }
+        });
+        (ChildGuard(Some(child)), addr)
+    };
+
+    let run_cmd = |extra_env: &[(&str, &str)], args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_")
+                || k == "XDG_CONFIG_HOME"
+                || k == "XDG_DATA_HOME"
+                || k == "APPDATA"
+                || k == "CLAUDE_CONFIG_DIR"
+                || k == "CODEX_HOME"
+                || k == "OPENCODE_CONFIG"
+                || k == "OPENCODE_CONFIG_DIR"
+                || k == "GEMINI_CONFIG_DIR"
+            {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env("XDG_DATA_HOME", &data_dir);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args).output().unwrap()
+    };
+
+    // Pre-seed Claude settings to verify an ambiguous connect never mutates or creates sidecars.
+    let claude_path = home.path().join(".claude/settings.json");
+    fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+    let original_claude = "{\n  \"theme\": \"dark\"\n}\n";
+    fs::write(&claude_path, original_claude).unwrap();
+
+    let (fg1, addr1) = spawn_fg();
+    let (fg2, addr2) = spawn_fg();
+
+    // 1. `connect claude` and `connect all` without explicit port must fail non-zero,
+    //    list both running ports, suggest --listen / MAGPIE_RUST_LISTEN, and write nothing.
+    for client in ["claude", "all"] {
+        let out = run_cmd(&[], &["connect", client]);
+        assert!(
+            !out.status.success(),
+            "connect {client} must fail when two foreground gateways are running: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("multiple running gateways")
+                && stderr.contains(&addr1)
+                && stderr.contains(&addr2)
+                && stderr.contains("--listen")
+                && stderr.contains("MAGPIE_RUST_LISTEN"),
+            "expected clear ambiguity error listing {addr1} and {addr2}, got:\n{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_path).unwrap(),
+            original_claude,
+            "claude settings.json must remain untouched on ambiguous connect {client}"
+        );
+        assert!(
+            !home
+                .path()
+                .join(".claude/settings.json.magpie-rust.bak")
+                .exists()
+        );
+        assert!(
+            !home
+                .path()
+                .join(".claude/settings.json.magpie-rust.json")
+                .exists()
+        );
+        assert!(!home.path().join(".codex/config.toml").exists());
+    }
+
+    // 2. Explicit `--listen` disambiguates and writes the chosen port.
+    let flag_out = run_cmd(&[], &["connect", "claude", "--listen", &addr2]);
+    assert!(
+        flag_out.status.success(),
+        "connect claude --listen failed: {}",
+        String::from_utf8_lossy(&flag_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&flag_out.stdout)
+            .contains(&format!("Magpie-Rust Connect ({addr2})"))
+    );
+    let claude_after_flag: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+    assert_eq!(
+        claude_after_flag["env"]["ANTHROPIC_BASE_URL"],
+        format!("http://{addr2}")
+    );
+    assert!(run_cmd(&[], &["disconnect", "claude"]).status.success());
+
+    // 3. Explicit `MAGPIE_RUST_LISTEN` disambiguates and writes the chosen port.
+    let env_out = run_cmd(&[("MAGPIE_RUST_LISTEN", &addr1)], &["connect", "claude"]);
+    assert!(
+        env_out.status.success(),
+        "MAGPIE_RUST_LISTEN connect claude failed: {}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&env_out.stdout)
+            .contains(&format!("Magpie-Rust Connect ({addr1})"))
+    );
+    let claude_after_env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+    assert_eq!(
+        claude_after_env["env"]["ANTHROPIC_BASE_URL"],
+        format!("http://{addr1}")
+    );
+    assert!(run_cmd(&[], &["disconnect", "claude"]).status.success());
+
+    // 4. Stop the second foreground serve -> single remaining gateway is unambiguous.
+    drop(fg2);
+    let single_out = run_cmd(&[], &["connect", "claude"]);
+    assert!(
+        single_out.status.success(),
+        "connect claude should succeed once only one foreground gateway remains: {}",
+        String::from_utf8_lossy(&single_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&single_out.stdout)
+            .contains(&format!("Magpie-Rust Connect ({addr1})"))
+    );
+    assert!(run_cmd(&[], &["disconnect", "claude"]).status.success());
+
+    drop(fg1);
 }

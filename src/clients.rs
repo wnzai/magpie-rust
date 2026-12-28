@@ -1299,7 +1299,7 @@ pub(crate) fn wire_batch_with_rollback(
 ) -> Result<ClientWireTransaction, String> {
     let lock_home = home.clone();
     let (configured_addr, files, opencode_notice) = client_files(home, None)?;
-    let addr = resolve_listen(None, configured_addr);
+    let addr = resolve_listen(None, configured_addr, true)?;
     if !addr.ip().is_loopback() || addr.port() == 0 {
         return Err("wiring requires a fixed loopback address".into());
     }
@@ -1365,14 +1365,36 @@ pub(crate) fn wire_batch_with_rollback(
     Ok(tx)
 }
 
-fn resolve_listen(explicit_listen: Option<SocketAddr>, configured_addr: SocketAddr) -> SocketAddr {
+fn resolve_listen(
+    explicit_listen: Option<SocketAddr>,
+    configured_addr: SocketAddr,
+    reject_ambiguous: bool,
+) -> Result<SocketAddr, String> {
     if let Some(listen) = explicit_listen {
-        return listen;
+        return Ok(listen);
     }
     if is_explicit_listen_env() {
-        return configured_addr;
+        return Ok(configured_addr);
     }
-    crate::background::active_gateway_listen().unwrap_or(configured_addr)
+    match crate::background::detect_active_gateway_listen() {
+        crate::background::ActiveGatewayListen::Single(addr) => Ok(addr),
+        crate::background::ActiveGatewayListen::None => Ok(configured_addr),
+        crate::background::ActiveGatewayListen::Multiple(addrs) => {
+            if reject_ambiguous {
+                let list = addrs
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let example = addrs[0];
+                Err(format!(
+                    "multiple running gateways detected ({list}); specify one with `--listen {example}` or `MAGPIE_RUST_LISTEN={example}`"
+                ))
+            } else {
+                Ok(configured_addr)
+            }
+        }
+    }
 }
 
 fn common_wired_addr(
@@ -1517,8 +1539,9 @@ pub fn report(
 ) -> Result<Value, String> {
     let lock_home = home.clone();
     let explicit_listen = action.as_ref().and_then(|(c, _)| c.listen);
+    let reject_ambiguous = matches!(action, Some((_, true)));
     let (configured_addr, files, opencode_notice) = client_files(home, explicit_listen)?;
-    let addr = resolve_listen(explicit_listen, configured_addr);
+    let addr = resolve_listen(explicit_listen, configured_addr, reject_ambiguous)?;
     let mut report = json!({"clients":{},"client_paths":{},"listen":addr,"fixes":[]});
     if matches!(action, Some((_, true))) && crate::background::active_gateway_listen() == Some(addr)
     {
