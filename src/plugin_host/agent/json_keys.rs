@@ -23,7 +23,11 @@ struct Form {
 
 /// Sets each path to its value and returns the new text. Refuses any file
 /// that [`restore`] could not return byte for byte.
-pub(super) fn edit(input: &str, paths: &[Path], values: &[Value]) -> Result<String, &'static str> {
+pub(super) fn edit(
+    input: &str,
+    paths: &[&[&str]],
+    values: &[Value],
+) -> Result<String, &'static str> {
     debug_assert_eq!(paths.len(), values.len());
     let (text, form) = normalize(input)?;
     if !text.trim().is_empty() {
@@ -51,7 +55,7 @@ pub(super) fn restore(
     original: &str,
     applied: &str,
     current: &str,
-    paths: &[Path],
+    paths: &[&[&str]],
 ) -> Result<String, &'static str> {
     if rebuild(original, applied, applied, paths).map_err(|_| STATE)? != original {
         return Err(STATE);
@@ -66,7 +70,7 @@ fn rebuild(
     original: &str,
     applied: &str,
     current: &str,
-    paths: &[Path],
+    paths: &[&[&str]],
 ) -> Result<String, &'static str> {
     let (orig, _) = normalize(original).map_err(|_| STATE)?;
     let (app, _) = normalize(applied).map_err(|_| STATE)?;

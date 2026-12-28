@@ -233,10 +233,7 @@ fn installation_hints_match_the_agent_arguments() {
     for kind in ALL {
         let p = kind.package();
         let report = json!({"review_only":true,"sha256":p.digest,"review_files":{"agent":p.entry}});
-        let cmd = preview_command(&report).unwrap();
-        assert_eq!(
-            cmd.contains("--model"),
-            !matches!(kind, Adapter::PiDesktop | Adapter::Eta)
-        );
+        let cmd = install_hint(&report).unwrap();
+        assert_eq!(cmd.contains("--model"), !kind.connect_only());
     }
 }

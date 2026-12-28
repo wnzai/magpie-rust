@@ -85,6 +85,19 @@ jobs:
           $env:MAGPIE_TEST_BUN = Join-Path $dir 'bun-windows-x64/bun.exe'
           if ((& $env:MAGPIE_TEST_BUN --version) -ne '1.5.0') { throw 'Unexpected Bun version' }
           cargo test --locked --test plugin_skills --test plugin_upgrade -- --test-threads=1
+      - name: Check both MiniMax Design packages and the native Windows configuration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'Design fixtures'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          foreach ($name in 'agent-minimax-design', 'agent-minimax-design-mac') {
+            $url = "https://raw.githubusercontent.com/magpie-community/plugins/dist/tgz/magpie-community-$name-0.1.0.tgz"
+            Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir "$name.tgz") -MaximumRetryCount 3
+          }
+          # The integration test pins each archive's SHA-512 before unpacking.
+          $env:MAGPIE_TEST_AGENT_DIST = $dir
+          cargo test --locked --test agent_minimax_design
   msrv:
     runs-on: ubuntu-latest
     steps:
