@@ -42,7 +42,12 @@ pub(super) enum Command {
         dir: PathBuf,
     },
     /// Show the local entry point, version and digest without running code.
-    Inspect { path: PathBuf },
+    Inspect {
+        path: PathBuf,
+        /// Select the package's magpie.middleware entry, even when it has a main export.
+        #[arg(long)]
+        middleware_entry: bool,
+    },
     /// List local registrations and their current trust status.
     List,
     /// Trust reviewed code with your OS privileges. Registers it disabled.
@@ -53,6 +58,9 @@ pub(super) enum Command {
         /// Exact SHA-256 from inspect. Re-trusting replaces the previous approval.
         #[arg(long)]
         sha256: String,
+        /// Select the package's magpie.middleware entry, even when it has a main export.
+        #[arg(long)]
+        middleware_entry: bool,
     },
     /// Set non-secret MCP tool settings for this approved version, or clear them.
     Configure {
@@ -114,6 +122,8 @@ pub(super) enum Command {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Approval {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    middleware_entry: bool,
     path: PathBuf,
     entry: PathBuf,
     package: Option<String>,
@@ -189,11 +199,12 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             plugin,
             path,
             sha256,
+            middleware_entry,
         } => {
             if !valid_name(&plugin.name) {
                 return Err("expected 1–24 letters, digits, underscores or hyphens for --name");
             }
-            let approval = source::inspect(&path, None)?;
+            let approval = source::select(&path, None, middleware_entry)?;
             if approval.sha256 != sha256 {
                 return Err("digest differs from --sha256, inspect and review the plugin again");
             }
@@ -324,7 +335,7 @@ fn registration(name: &str) -> Result<Registration> {
 
 impl Approval {
     fn check(&self, copy: Option<&Path>) -> Result<()> {
-        if source::inspect(&self.path, copy)? != *self {
+        if source::select(&self.path, copy, self.middleware_entry)? != *self {
             return Err("plugin changed, inspect and trust the new digest before enabling");
         }
         Ok(())
@@ -338,16 +349,20 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             integrity,
             dir,
         } => unpack::run(&archive, &integrity, &dir),
-        Command::Inspect { path } => source::inspect_report(&path),
+        Command::Inspect {
+            path,
+            middleware_entry,
+        } => source::inspect_report(&path, middleware_entry),
         Command::List => {
             let mut rows = Vec::new();
             for (name, row) in load(&state_path()?)? {
-                let status = match source::inspect(&row.approval.path, None) {
-                    Err(_) => "unavailable",
-                    Ok(current) if current != row.approval => "changed",
-                    Ok(_) if row.enabled => "enabled",
-                    Ok(_) => "disabled",
-                };
+                let status =
+                    match source::select(&row.approval.path, None, row.approval.middleware_entry) {
+                        Err(_) => "unavailable",
+                        Ok(current) if current != row.approval => "changed",
+                        Ok(_) if row.enabled => "enabled",
+                        Ok(_) => "disabled",
+                    };
                 rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous}));
             }
             Ok(json!({"plugins":rows}))

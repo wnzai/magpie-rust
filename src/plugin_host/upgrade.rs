@@ -19,7 +19,7 @@ pub(super) fn plan(entries: &mut Registry, command: Command) -> Result<Value> {
         .ok_or("unknown local plugin")?;
     let (operation, next) = if let Some(path) = path {
         row.approval.check(None)?;
-        let candidate = source::inspect(&path, None)?;
+        let candidate = source::select(&path, None, row.approval.middleware_entry)?;
         if candidate.path.starts_with(&row.approval.path)
             || row.approval.path.starts_with(&candidate.path)
         {

@@ -267,7 +267,7 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
         .tempdir_in(dest.parent().ok_or(OUTPUT)?)
         .map_err(|_| OUTPUT)?;
     let (files, size) = extract(&bytes, stage.path())?;
-    let (mut approval, manifest, entry_source) = source::snapshot(stage.path(), None)?;
+    let (mut approval, manifest, entry_source) = source::snapshot(stage.path(), None, false)?;
     if ![&approval.package, &approval.version].iter().all(|s| {
         s.as_deref().is_some_and(|text| {
             !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)

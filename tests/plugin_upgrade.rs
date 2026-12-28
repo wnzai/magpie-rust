@@ -311,3 +311,76 @@ fn changing_tool_options_invalidates_live_mcp_sessions() {
         }
     }
 }
+
+#[test]
+fn explicit_middleware_entry_is_pinned_through_upgrades() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let make = |version: &str, middleware: &str| {
+        let path = package(home, version, "dual");
+        let dir = Path::new(&path);
+        fs::write(dir.join("package.json"),json!({"name":"dual","version":version,"main":"index.mjs","magpie":{"middleware":middleware}}).to_string()).unwrap();
+        fs::write(dir.join("filter.js"), "throw Error('review only')").unwrap();
+        path
+    };
+    let one = make("1", "./filter.js");
+    let two = make("2", "filter.js");
+    let bad = make("3", "../outside.js");
+    let regular = run(home, &["inspect", &one], true);
+    let mw = run(home, &["inspect", &one, "--middleware-entry"], true);
+    assert_eq!(regular["entry"], "index.mjs");
+    assert_eq!(mw["entry"], "./filter.js");
+    assert_ne!(regular["sha256"], mw["sha256"]);
+    let sha = mw["sha256"].as_str().unwrap();
+    run(
+        home,
+        &["trust", "--name", "dual", &one, "--sha256", sha],
+        false,
+    );
+    run(
+        home,
+        &[
+            "trust",
+            "--name",
+            "dual",
+            &one,
+            "--sha256",
+            sha,
+            "--middleware-entry",
+        ],
+        true,
+    );
+    run(home, &["enable", "--name", "dual"], true);
+    assert_eq!(row(home)["status"], "enabled");
+    run(home, &["update", "--name", "dual", &bad], false);
+    let plan = run(home, &["update", "--name", "dual", &two], true);
+    assert_eq!(plan["to"]["entry"], "filter.js");
+    run(
+        home,
+        &[
+            "update",
+            "--name",
+            "dual",
+            &two,
+            "--accept",
+            plan["review"].as_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(row(home)["approval"]["entry"], "filter.js");
+    let undo = run(home, &["rollback", "--name", "dual"], true);
+    run(
+        home,
+        &[
+            "rollback",
+            "--name",
+            "dual",
+            "--accept",
+            undo["review"].as_str().unwrap(),
+        ],
+        true,
+    );
+    fs::write(Path::new(&one).join("index.mjs"), "changed").unwrap();
+    assert_eq!(row(home)["status"], "changed");
+    run(home, &["enable", "--name", "dual"], false);
+}

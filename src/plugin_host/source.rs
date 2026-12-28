@@ -47,7 +47,7 @@ impl EntrySource {
     }
 }
 
-fn entry(root: &Path, pkg: &Value) -> Result<(PathBuf, EntrySource)> {
+fn entry(root: &Path, pkg: &Value, middleware_entry: bool) -> Result<(PathBuf, EntrySource)> {
     let exports = &pkg["exports"];
     let pick = |value: &Value| {
         value
@@ -87,6 +87,9 @@ fn entry(root: &Path, pkg: &Value) -> Result<(PathBuf, EntrySource)> {
                 .map(|p| (PathBuf::from(p), EntrySource::MagpieMiddleware)),
         )
     {
+        if middleware_entry && !matches!(source, EntrySource::MagpieMiddleware) {
+            continue;
+        }
         if candidate
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
@@ -181,12 +184,17 @@ impl Snapshot {
     }
 }
 
+#[cfg(test)]
 pub(super) fn inspect(path: &Path, copy: Option<&Path>) -> Result<Approval> {
-    snapshot(path, copy).map(|(approval, _, _)| approval)
+    select(path, copy, false)
 }
 
-pub(super) fn inspect_report(path: &Path) -> Result<Value> {
-    let (approval, manifest, entry_source) = snapshot(path, None)?;
+pub(super) fn select(path: &Path, copy: Option<&Path>, middleware_entry: bool) -> Result<Approval> {
+    snapshot(path, copy, middleware_entry).map(|(approval, _, _)| approval)
+}
+
+pub(super) fn inspect_report(path: &Path, middleware_entry: bool) -> Result<Value> {
+    let (approval, manifest, entry_source) = snapshot(path, None, middleware_entry)?;
     Ok(describe(&approval, &manifest, entry_source))
 }
 
@@ -261,7 +269,7 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
                         }
                     } else {
                         non_executable_declared.insert("middleware");
-                        limitations.push("Declares magpie.middleware separately from the selected entry; inspect and approve the middleware file directly to run it.");
+                        limitations.push("Declares magpie.middleware separately from the selected entry; use --middleware-entry on both inspect and trust to select the package middleware.");
                     }
                 }
                 if map.get("agent").is_some_and(non_empty_field) {
@@ -462,7 +470,11 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
     report
 }
 
-pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Value, EntrySource)> {
+pub(super) fn snapshot(
+    path: &Path,
+    copy: Option<&Path>,
+    middleware_entry: bool,
+) -> Result<(Approval, Value, EntrySource)> {
     let meta = path.symlink_metadata().map_err(|_| READ)?;
     if meta.is_symlink() {
         return Err("select the real plugin path, not a symlink");
@@ -471,8 +483,11 @@ pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Va
     let mut tree = Snapshot::default();
     let (entry, entry_source) = if meta.is_dir() {
         tree.visit(&path, Path::new(""), copy, 0)?;
-        entry(&path, &tree.package)?
+        entry(&path, &tree.package, middleware_entry)?
     } else {
+        if middleware_entry {
+            return Err(INVALID);
+        }
         let file = PathBuf::from(path.file_name().ok_or(INVALID)?);
         if let Some(dir) = copy {
             fs::create_dir(dir).map_err(|_| READ)?;
@@ -488,6 +503,7 @@ pub(super) fn snapshot(path: &Path, copy: Option<&Path>) -> Result<(Approval, Va
     }
     hash_field(&mut tree.hash, entry.to_str().ok_or(INVALID)?.as_bytes());
     let approval = Approval {
+        middleware_entry,
         path,
         entry,
         package: tree.package["name"].as_str().map(String::from),
