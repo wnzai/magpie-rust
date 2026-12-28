@@ -1776,19 +1776,19 @@ impl OAuthManager {
                             // Atomically persist updated credentials to 0600 magpie.json on a blocking thread.
                             if let Some(path) = self.registry_path.clone() {
                                 let name = provider_name.to_owned();
-                                let expected_prev_rt = latest_entry.config.refresh_token.clone();
+                                let prev_entry = Arc::clone(&latest_entry);
                                 let updated = refreshed_cfg;
                                 let persist_res = tokio::task::spawn_blocking(move || {
                                     persist_refreshed_oauth_checked(
                                         &path,
                                         &name,
-                                        expected_prev_rt.as_deref(),
+                                        &prev_entry,
                                         &updated,
                                     )
                                 })
                                 .await;
                                 match persist_res {
-                                    Ok(Ok(())) => {
+                                    Ok(Ok(true)) => {
                                         let persisted_entry =
                                             Arc::new(new_entry.with_persisted_registry_sig(
                                                 new_entry.current_sig.clone(),
@@ -1805,6 +1805,7 @@ impl OAuthManager {
                                             new_entry = persisted_entry;
                                         }
                                     }
+                                    Ok(Ok(false)) => {}
                                     Ok(Err(err)) => {
                                         crate::paths::write_stderr_line(json!({
                                             "event": "oauth_persist_warning",
@@ -2167,28 +2168,32 @@ fn percent_encode_into(input: &str, out: &mut String) {
 /// Atomically persists refreshed OAuth tokens into `magpie.json` (mode 0600)
 /// under a sibling lock file so concurrent writers cannot clobber each other.
 /// Preserves all unrelated provider fields and unknown JSON fields on `oauth`.
+///
+/// Returns `Ok(true)` when updated credentials were persisted to disk, or
+/// `Ok(false)` when skipped (for example, provider missing/changed or a
+/// concurrent unseen external `auth import` superseded the on-disk credentials).
 fn persist_refreshed_oauth_checked(
     registry_path: &Path,
     provider_name: &str,
-    expected_prev_refresh_token: Option<&str>,
+    prev_entry: &CachedOAuthEntry,
     updated: &OAuthConfig,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     registry::update_at(registry_path, |reg| {
         let Some(prov) = reg.providers.get_mut(provider_name) else {
-            return Ok((false, ()));
+            return Ok((false, false));
         };
         if prov.auth != AuthMode::Oauth {
-            return Ok((false, ()));
+            return Ok((false, false));
         }
         if let Some(existing) = prov.oauth.as_mut() {
-            // If an external `auth import` replaced the refresh_token while our refresh was
-            // in-flight, do not clobber the user's newly imported credentials.
-            if let Some(prev_rt) = expected_prev_refresh_token
-                && let Some(disk_rt) = existing.refresh_token.as_deref()
-                && disk_rt != prev_rt
-                && updated.refresh_token.as_deref() != Some(disk_rt)
+            // Allow persisting when the on-disk OAuthConfig is matched or superseded
+            // by `prev_entry` (including transient read-only recovery where disk still
+            // holds `persisted_registry_sig`), while never clobbering a genuinely unseen
+            // external `auth import`.
+            if !prev_entry.matches_or_supersedes(existing)
+                && !CredentialSig::from_cfg(updated).matches(existing)
             {
-                return Ok((false, ()));
+                return Ok((false, false));
             }
             existing.access_token = updated.access_token.clone();
             if updated.refresh_token.is_some() {
@@ -2207,7 +2212,7 @@ fn persist_refreshed_oauth_checked(
         } else {
             prov.oauth = Some(updated.clone());
         }
-        Ok((true, ()))
+        Ok((true, true))
     })
 }
 
@@ -3297,6 +3302,295 @@ mod tests {
                 .refresh_token
                 .as_deref(),
             Some("rt-external-new")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn readonly_recovery_persists_immediately_and_external_import_never_clobbered() {
+        use axum::{Json, Router, body::to_bytes, extract::Request, routing::post};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RestorePerms(Vec<(PathBuf, u32)>);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                for (p, mode) in self.0.iter().rev() {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
+                }
+            }
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let seen_rts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        type PauseHook = (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        );
+        let pause_gate: Arc<Mutex<Option<PauseHook>>> = Arc::new(Mutex::new(None));
+
+        let c = Arc::clone(&counter);
+        let rts = Arc::clone(&seen_rts);
+        let gate = Arc::clone(&pause_gate);
+        let app = Router::new().route(
+            "/oauth/token",
+            post(move |req: Request| {
+                let c = Arc::clone(&c);
+                let rts = Arc::clone(&rts);
+                let gate = Arc::clone(&gate);
+                async move {
+                    let body = to_bytes(req.into_body(), 16 * 1024).await.unwrap();
+                    let body_str = String::from_utf8_lossy(&body);
+                    let rt = body_str
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("refresh_token="))
+                        .unwrap_or("")
+                        .to_owned();
+                    rts.lock().unwrap().push(rt);
+                    let maybe_hook = gate.lock().unwrap().take();
+                    if let Some((arrived_tx, release_rx)) = maybe_hook {
+                        let _ = arrived_tx.send(());
+                        let _ = release_rx.await;
+                    }
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    Json(json!({
+                        "access_token": format!("tok-mem-{n}"),
+                        "refresh_token": format!("rt-mem-{n}"),
+                        "expires_in": 3600
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let reg_path = cfg_dir.join("magpie.json");
+        let now = now_unix_s();
+        let disk_cfg = OAuthConfig {
+            provider: OAuthProviderKind::Gemini,
+            access_token: Some("tok-disk-0".into()),
+            refresh_token: Some("rt-disk-0".into()),
+            id_token: None,
+            account_id: None,
+            client_id: Some("test-client".into()),
+            client_secret: None,
+            token_url: Some(format!("http://{addr}/oauth/token")),
+            expires_at_unix_s: Some(now.saturating_sub(60)),
+            plan: Some("pro".into()),
+            import_source: Some("gemini".into()),
+            extra: BTreeMap::new(),
+        };
+        let initial_reg = json!({
+            "version": 1,
+            "providers": {
+                "ro-prov": {
+                    "name": "ro-prov",
+                    "protocol": "openai",
+                    "base_url": "http://127.0.0.1:19991",
+                    "auth": "oauth",
+                    "models": ["gpt-5.5"],
+                    "priority": 10,
+                    "weight": 1,
+                    "enabled": true,
+                    "oauth": disk_cfg,
+                }
+            },
+            "groups": {},
+            "agent_routes": {},
+            "profiles": {}
+        });
+        fs::write(&reg_path, serde_json::to_vec_pretty(&initial_reg).unwrap()).unwrap();
+
+        let _restore = RestorePerms(vec![(cfg_dir.clone(), 0o700), (reg_path.clone(), 0o600)]);
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let mgr = OAuthManager::new(Some(reg_path.clone()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Read-only across 6 refreshes (rt-disk-0 -> rt-mem-1..6).
+        for i in 1..=6usize {
+            let entry = mgr
+                .refresh_entry_with_timeout(
+                    &client,
+                    "ro-prov",
+                    &disk_cfg,
+                    None,
+                    true,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                entry.config.refresh_token.as_deref(),
+                Some(format!("rt-mem-{i}").as_str())
+            );
+            assert_eq!(
+                entry.persisted_registry_sig.refresh_token.as_deref(),
+                Some("rt-disk-0"),
+                "read-only refresh #{i} must NOT advance persisted_registry_sig"
+            );
+        }
+        let disk_after_ro = registry::load_from_path(&reg_path).unwrap();
+        assert_eq!(
+            disk_after_ro.providers["ro-prov"]
+                .oauth
+                .as_ref()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("rt-disk-0")
+        );
+
+        // 2. Restore writable permissions WITHOUT external auth import.
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Refresh #7 must persist IMMEDIATELY to magpie.json and advance persisted_registry_sig.
+        let entry7 = mgr
+            .refresh_entry_with_timeout(
+                &client,
+                "ro-prov",
+                &disk_cfg,
+                None,
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry7.config.refresh_token.as_deref(), Some("rt-mem-7"));
+        assert_eq!(
+            entry7.persisted_registry_sig.refresh_token.as_deref(),
+            Some("rt-mem-7")
+        );
+        let disk_after_7 = registry::load_from_path(&reg_path).unwrap();
+        assert_eq!(
+            disk_after_7.providers["ro-prov"]
+                .oauth
+                .as_ref()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("rt-mem-7"),
+            "refresh #7 after chmod writable must immediately persist to magpie.json"
+        );
+
+        // 3. 6+ more refreshes (#8..#13) persist cleanly and NEVER replay rt-disk-0.
+        for i in 8..=13usize {
+            let current_disk = registry::load_from_path(&reg_path).unwrap().providers["ro-prov"]
+                .oauth
+                .clone()
+                .unwrap();
+            let entry = mgr
+                .refresh_entry_with_timeout(
+                    &client,
+                    "ro-prov",
+                    &current_disk,
+                    None,
+                    true,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                entry.config.refresh_token.as_deref(),
+                Some(format!("rt-mem-{i}").as_str())
+            );
+            assert_eq!(
+                entry.persisted_registry_sig.refresh_token.as_deref(),
+                Some(format!("rt-mem-{i}").as_str())
+            );
+        }
+        let disk_after_13 = registry::load_from_path(&reg_path).unwrap();
+        assert_eq!(
+            disk_after_13.providers["ro-prov"]
+                .oauth
+                .as_ref()
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("rt-mem-13")
+        );
+        let all_rts = seen_rts.lock().unwrap().clone();
+        assert_eq!(all_rts.len(), 13);
+        assert_eq!(all_rts[0], "rt-disk-0");
+        assert!(
+            !all_rts[1..].iter().any(|rt| rt == "rt-disk-0"),
+            "stale rt-disk-0 was replayed after initial refresh: {all_rts:?}"
+        );
+
+        // 4. Genuine concurrent external auth import while refresh #14 is in-flight
+        //    must NOT be clobbered, and must NOT falsely advance persisted_registry_sig.
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *pause_gate.lock().unwrap() = Some((arrived_tx, release_rx));
+
+        let mgr = Arc::new(mgr);
+        let mgr_bg = Arc::clone(&mgr);
+        let client_bg = client.clone();
+        let disk_13 = disk_after_13.providers["ro-prov"].oauth.clone().unwrap();
+        let refresh_handle = tokio::spawn(async move {
+            mgr_bg
+                .refresh_entry_with_timeout(
+                    &client_bg,
+                    "ro-prov",
+                    &disk_13,
+                    None,
+                    true,
+                    Duration::from_secs(5),
+                )
+                .await
+        });
+
+        // Wait until refresh #14 is mid-flight at the token endpoint.
+        arrived_rx.await.unwrap();
+
+        // Simulate concurrent external `magpie-rust auth import` writing fresh credentials to disk.
+        registry::update_at(&reg_path, |reg| {
+            let oauth = reg
+                .providers
+                .get_mut("ro-prov")
+                .unwrap()
+                .oauth
+                .as_mut()
+                .unwrap();
+            oauth.access_token = Some("tok-external-import".into());
+            oauth.refresh_token = Some("rt-external-import".into());
+            oauth.expires_at_unix_s = Some(now + 7200);
+            Ok((true, ()))
+        })
+        .unwrap();
+
+        // Let refresh #14 finish and attempt persistence.
+        let _ = release_tx.send(());
+        let entry14 = refresh_handle.await.unwrap().unwrap();
+        assert_eq!(entry14.config.refresh_token.as_deref(), Some("rt-mem-14"));
+        assert_eq!(
+            entry14.persisted_registry_sig.refresh_token.as_deref(),
+            Some("rt-mem-13"),
+            "skipped persist due to external auth import must NOT advance persisted_registry_sig"
+        );
+
+        // Disk MUST still hold the external auth import untouched.
+        let disk_after_race = registry::load_from_path(&reg_path).unwrap();
+        let external_on_disk = disk_after_race.providers["ro-prov"].oauth.clone().unwrap();
+        assert_eq!(
+            external_on_disk.refresh_token.as_deref(),
+            Some("rt-external-import"),
+            "concurrent external auth import was clobbered!"
+        );
+        // Subsequent lookup seeing the reloaded registry adopts the external import cleanly.
+        assert_eq!(
+            mgr.current_config("ro-prov", &external_on_disk)
+                .refresh_token
+                .as_deref(),
+            Some("rt-external-import")
         );
     }
 }

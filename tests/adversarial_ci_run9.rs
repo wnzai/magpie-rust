@@ -25,7 +25,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, to_bytes},
     extract::Request,
     http::{StatusCode, header},
     response::IntoResponse,
@@ -1097,6 +1097,227 @@ async fn readonly_config_dir_graceful_degradation_and_oauth_refresh_stability() 
         fs::read(&cfg_path).unwrap(),
         initial_json,
         "read-only magpie.json must remain byte-exact after live refreshes"
+    );
+}
+
+/// 4b. Transient read-only -> writable recovery across 13 consecutive live OAuth refreshes:
+/// - Read-only across 6 refreshes (`rt-disk-0` -> `rt-mem-1..6`)
+/// - `chmod` writable without any external auth import
+/// - Refresh #7 immediately persists `rt-mem-7` to `magpie.json`
+/// - 6+ more refreshes (`#8..#13`) advance disk cleanly and NEVER replay stale `rt-disk-0`
+/// - Genuine external `auth import` on disk is still adopted cleanly and never clobbered.
+#[cfg(unix)]
+#[tokio::test]
+async fn readonly_to_writable_oauth_recovery_persists_and_never_replays_stale_disk_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms(Vec<(PathBuf, u32)>);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            for (p, mode) in self.0.iter().rev() {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let refresh_gen = Arc::new(AtomicUsize::new(0));
+    let seen_refresh_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let r_gen = Arc::clone(&refresh_gen);
+    let seen_rts = Arc::clone(&seen_refresh_tokens);
+    let mock_addr = spawn_router(
+        Router::new()
+            .route(
+                "/oauth/token",
+                post(move |req: Request| {
+                    let r_gen = Arc::clone(&r_gen);
+                    let seen_rts = Arc::clone(&seen_rts);
+                    async move {
+                        let body = to_bytes(req.into_body(), 16 * 1024).await.unwrap();
+                        let body_str = String::from_utf8_lossy(&body);
+                        let rt = body_str
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("refresh_token="))
+                            .unwrap_or("")
+                            .to_owned();
+                        seen_rts.lock().unwrap().push(rt);
+                        let n = r_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({
+                            "access_token": format!("tok-mem-{n}"),
+                            "refresh_token": format!("rt-mem-{n}"),
+                            "expires_in": 3600
+                        }))
+                    }
+                }),
+            )
+            .fallback(move |req: Request| async move {
+                let auth = req
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let want = req
+                    .headers()
+                    .get("x-want-token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if !want.is_empty() && auth != want {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": {"message": "rotate token"}})),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "chatcmpl_recover",
+                        "object": "chat.completion",
+                        "model": "gpt-5.5",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": auth}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    })),
+                )
+                    .into_response()
+            }),
+    )
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _ = run_bin(&home, &["provider", "list"]);
+    let cfg_dir = config_dir_for_home(&home);
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("magpie.json");
+
+    let initial_json = serde_json::to_vec_pretty(&json!({
+        "version": 1,
+        "providers": {
+            "ro-recover": {
+                "name": "ro-recover",
+                "protocol": "openai",
+                "base_url": format!("http://{mock_addr}"),
+                "auth": "oauth",
+                "models": ["gpt-5.5"],
+                "priority": 10,
+                "weight": 1,
+                "enabled": true,
+                "oauth": {
+                    "provider": "gemini",
+                    "access_token": "tok-disk-0",
+                    "refresh_token": "rt-disk-0",
+                    "token_url": format!("http://{mock_addr}/oauth/token"),
+                    "client_id": "test-client",
+                    "expires_at_unix_s": now_unix_s() + 7200,
+                    "import_source": "gemini",
+                    "plan": "pro"
+                }
+            }
+        },
+        "groups": {},
+        "agent_routes": {},
+        "profiles": {}
+    }))
+    .unwrap();
+    fs::write(&cfg_path, &initial_json).unwrap();
+
+    let _restore = RestorePerms(vec![(cfg_dir.clone(), 0o700), (cfg_path.clone(), 0o600)]);
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let gw = RunningGateway::start(&home, &[], &[]).await;
+    let client = http_client();
+
+    let send_expecting = |i: usize, want_token: String| {
+        let client = client.clone();
+        let url = gw.url("/v1/chat/completions");
+        async move {
+            let r = client
+                .post(url)
+                .header("x-want-token", &want_token)
+                .json(&json!({
+                    "model": "ro-recover/gpt-5.5",
+                    "messages": [{"role": "user", "content": format!("req-{i}")}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "request #{i} failed");
+            let doc: Value = r.json().await.unwrap();
+            doc["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    // Phase 1: 6 consecutive refreshes while magpie.json is read-only.
+    for i in 1..=6usize {
+        let want = format!("Bearer tok-mem-{i}");
+        let got = send_expecting(i, want.clone()).await;
+        assert_eq!(got, want);
+    }
+    assert_eq!(refresh_gen.load(Ordering::SeqCst), 6);
+    let disk_doc_ro: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        disk_doc_ro["providers"]["ro-recover"]["oauth"]["refresh_token"],
+        "rt-disk-0"
+    );
+
+    // Phase 2: Make config dir & magpie.json writable again WITHOUT external auth import.
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Drive refresh #7 and verify magpie.json immediately persists rt-mem-7.
+    assert_eq!(
+        send_expecting(7, "Bearer tok-mem-7".to_owned()).await,
+        "Bearer tok-mem-7"
+    );
+    assert_eq!(refresh_gen.load(Ordering::SeqCst), 7);
+    let disk_doc_7: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        disk_doc_7["providers"]["ro-recover"]["oauth"]["refresh_token"], "rt-mem-7",
+        "refresh #7 after chmod writable must immediately persist to magpie.json"
+    );
+
+    // Phase 3: Drive 6 more refreshes (#8..#13) and verify stale rt-disk-0 was NEVER replayed.
+    for i in 8..=13usize {
+        let want = format!("Bearer tok-mem-{i}");
+        let got = send_expecting(i, want.clone()).await;
+        assert_eq!(got, want);
+    }
+    let disk_doc_13: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        disk_doc_13["providers"]["ro-recover"]["oauth"]["refresh_token"],
+        "rt-mem-13"
+    );
+    let rts = seen_refresh_tokens.lock().unwrap().clone();
+    assert_eq!(
+        rts.len(),
+        13,
+        "expected exactly 13 token refreshes: {rts:?}"
+    );
+    assert_eq!(rts[0], "rt-disk-0");
+    assert!(
+        !rts[1..].iter().any(|rt| rt == "rt-disk-0"),
+        "stale rt-disk-0 must NEVER be replayed after recovery: {rts:?}"
+    );
+
+    // Phase 4: External auth import on disk is cleanly adopted and never overwritten.
+    let mut updated_doc = disk_doc_13;
+    updated_doc["providers"]["ro-recover"]["oauth"]["access_token"] = json!("tok-external-import");
+    updated_doc["providers"]["ro-recover"]["oauth"]["refresh_token"] = json!("rt-external-import");
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&updated_doc).unwrap()).unwrap();
+    assert_eq!(
+        send_expecting(14, "Bearer tok-external-import".to_owned()).await,
+        "Bearer tok-external-import"
+    );
+    let final_disk: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        final_disk["providers"]["ro-recover"]["oauth"]["refresh_token"],
+        "rt-external-import"
     );
 }
 
