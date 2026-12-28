@@ -1129,12 +1129,7 @@ fn load_with_stamp_if_changed_unlocked(
     let Some(text) = maybe_text else {
         return Ok(Some((None, None, Registry::default())));
     };
-    let reg = serde_json::from_str(&text).map_err(|e| {
-        format!(
-            "invalid {}: {e}. Fix this file or restore magpie.json from a backup.",
-            path.display()
-        )
-    })?;
+    let reg = parse_registry(path, &text)?;
     Ok(Some((stamp, hash, reg)))
 }
 
@@ -1288,11 +1283,54 @@ struct PreparedRegistryWrite {
     display_path: PathBuf,
 }
 
-fn prepare_registry_write(path: &Path, reg: &Registry) -> Result<PreparedRegistryWrite, String> {
+fn prepare_registry_write(
+    path: &Path,
+    reg: &Registry,
+    mut document: RegistryDocument,
+    added_provider: bool,
+) -> Result<PreparedRegistryWrite, String> {
     if !reg.plugin_routes.is_empty() && reg.providers.contains_key("plugin") {
         return Err("provider 'plugin' conflicts with registered plugin routes".into());
     }
-    let mut data = serde_json::to_vec_pretty(reg).map_err(|e| e.to_string())?;
+    // Binding changes only the route map, the active profile and (for
+    // passthrough) new providers. Keep all other JSON, including fields
+    // from newer versions, without round-tripping through typed values.
+    let mut data = if document.is_empty() {
+        serde_json::to_vec_pretty(reg)
+    } else {
+        document.insert(
+            "agent_routes".into(),
+            serde_json::value::to_raw_value(&reg.agent_routes).map_err(|e| e.to_string())?,
+        );
+        if let Some(name) = &reg.active_profile {
+            document.insert(
+                "active_profile".into(),
+                serde_json::value::to_raw_value(name).map_err(|e| e.to_string())?,
+            );
+        }
+        if added_provider {
+            let mut providers: RegistryDocument = document
+                .get("providers")
+                .map(|raw| serde_json::from_str(raw.get()))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            for (name, provider) in &reg.providers {
+                if !providers.contains_key(name) {
+                    providers.insert(
+                        name.clone(),
+                        serde_json::value::to_raw_value(provider).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            document.insert(
+                "providers".into(),
+                serde_json::value::to_raw_value(&providers).map_err(|e| e.to_string())?,
+            );
+        }
+        serde_json::to_vec_pretty(&document)
+    }
+    .map_err(|e| e.to_string())?;
     data.push(b'\n');
     let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
@@ -1324,6 +1362,64 @@ fn persist_prepared_registry_write(prepared: PreparedRegistryWrite) -> Result<Pa
     Ok(display_path)
 }
 
+/// Runs a client reset under the registry lock, taken before the client
+/// locks as binding does. `reset` restores the client files and returns the
+/// agent routes their bindings replaced; those routes go back, or are
+/// removed where there was none, and nothing else in the registry changes.
+/// If writing the registry fails, the client files are rolled back. A
+/// preview takes no exclusive lock and writes nothing.
+pub(crate) fn reset_with_routes<F>(preview: bool, reset: F) -> Result<serde_json::Value, String>
+where
+    F: FnOnce(
+        &BTreeMap<String, String>,
+    ) -> Result<(serde_json::Value, Option<crate::clients::ResetApplied>), String>,
+{
+    let Some(path) = registry_path() else {
+        return reset(&BTreeMap::new()).map(|(data, _)| data);
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    // The preview reads the same registry and runs the same checks, without
+    // an exclusive lock and without writing.
+    let _guard = if preview {
+        try_lock_shared_registry_dir(dir)
+    } else {
+        Some(lock_registry_dir(dir, &path)?)
+    };
+    let (reg, mut document) = read_registry_document(&path)?;
+    let (data, applied) = reset(&reg.agent_routes)?;
+    if preview {
+        return Ok(data);
+    }
+    let Some(applied) = applied.filter(|a| !a.routes.is_empty()) else {
+        return Ok(data);
+    };
+    let mut routes = reg.agent_routes.clone();
+    for (agent, before) in &applied.routes {
+        match before {
+            Some(route) => {
+                routes.insert(agent.clone(), route.clone());
+            }
+            None => {
+                routes.remove(agent);
+            }
+        }
+    }
+    // Replace only agent_routes; every other field keeps its exact text.
+    let written = serde_json::value::to_raw_value(&routes)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| {
+            document.insert("agent_routes".into(), raw);
+            write_document(&path, &document)
+        });
+    if let Err(err) = written {
+        applied.rollback();
+        return Err(format!("{err}; client files were put back as they were"));
+    }
+    // The client locks in `applied` are released only now.
+    drop(applied);
+    Ok(data)
+}
+
 /// Performs a locked two-phase registry update coupled with external client
 /// config wiring:
 /// 1. Mutate `Registry` in memory and stage the new `magpie.json` temp file in
@@ -1339,7 +1435,10 @@ fn update_with_client_wiring<T, FMut, FWire>(
 ) -> Result<(PathBuf, T), String>
 where
     FMut: FnOnce(&mut Registry) -> Result<T, String>,
-    FWire: FnOnce(&T) -> Result<Option<crate::clients::ClientWireTransaction>, String>,
+    FWire: FnOnce(
+        &T,
+        &crate::clients::RouteChange<'_>,
+    ) -> Result<Option<crate::clients::ClientWireTransaction>, String>,
 {
     let path = registry_path().ok_or(
         "cannot find a config directory: set HOME, XDG_CONFIG_HOME, or MAGPIE_RUST_CONFIG",
@@ -1355,14 +1454,23 @@ fn update_with_client_wiring_at<T, FMut, FWire>(
 ) -> Result<T, String>
 where
     FMut: FnOnce(&mut Registry) -> Result<T, String>,
-    FWire: FnOnce(&T) -> Result<Option<crate::clients::ClientWireTransaction>, String>,
+    FWire: FnOnce(
+        &T,
+        &crate::clients::RouteChange<'_>,
+    ) -> Result<Option<crate::clients::ClientWireTransaction>, String>,
 {
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, path)?;
-    let (_, mut reg) = load_with_stamp_unlocked(path)?;
+    let (mut reg, document) = read_registry_document(path)?;
+    let count = reg.providers.len();
+    let before = reg.agent_routes.clone();
     let out = mutate(&mut reg)?;
-    let prepared = prepare_registry_write(path, &reg)?;
-    let tx = wire_clients(&out)?;
+    let prepared = prepare_registry_write(path, &reg, document, reg.providers.len() > count)?;
+    let routes = crate::clients::RouteChange {
+        before: &before,
+        after: &reg.agent_routes,
+    };
+    let tx = wire_clients(&out, &routes)?;
     match persist_prepared_registry_write(prepared) {
         Ok(_) => {
             if let Some(tx) = tx {
@@ -1382,11 +1490,20 @@ where
 /// Both partial editors must compute their changes from the same locked snapshot.
 type RegistryDocument = BTreeMap<String, Box<RawValue>>;
 
+fn parse_registry(path: &Path, text: &str) -> Result<Registry, String> {
+    serde_json::from_str(text).map_err(|e| {
+        format!(
+            "invalid {}: {e}. Fix this file or restore magpie.json from a backup.",
+            path.display()
+        )
+    })
+}
+
 fn read_registry_document(path: &Path) -> Result<(Registry, RegistryDocument), String> {
     let Some(text) = read_registry_text(path)? else {
         return Ok((Registry::default(), RegistryDocument::new()));
     };
-    let registry = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let registry = parse_registry(path, &text)?;
     let document = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok((registry, document))
 }
@@ -2224,11 +2341,12 @@ pub fn bind_agent(
                 reg.agent_routes.insert(agent.to_owned(), spec.clone());
                 Ok(())
             },
-            |()| {
+            |(), routes| {
                 if no_wire {
                     Ok(None)
                 } else {
-                    crate::clients::wire_batch_with_rollback(home, &[(agent, None)]).map(Some)
+                    crate::clients::wire_batch_with_rollback(home, &[(agent, None)], Some(routes))
+                        .map(Some)
                 }
             },
         )?;
@@ -2251,12 +2369,17 @@ pub fn bind_agent(
             reg.agent_routes.insert(agent.to_owned(), target.to_owned());
             Ok(uses_passthrough)
         },
-        |&uses_passthrough| {
+        |&uses_passthrough, routes| {
             if no_wire {
                 Ok(None)
             } else {
                 let wire_target = if uses_passthrough { None } else { Some(target) };
-                crate::clients::wire_batch_with_rollback(home, &[(agent, wire_target)]).map(Some)
+                crate::clients::wire_batch_with_rollback(
+                    home,
+                    &[(agent, wire_target)],
+                    Some(routes),
+                )
+                .map(Some)
             }
         },
     )?;
@@ -2381,7 +2504,7 @@ pub fn run_profile(cmd: ProfileCmd, home: Option<PathBuf>) -> Result<(), String>
                     reg.active_profile = Some(name.clone());
                     Ok((count, wire_plan))
                 },
-                |(_, wire_plan)| {
+                |(_, wire_plan), routes| {
                     if no_wire || wire_plan.is_empty() {
                         Ok(None)
                     } else {
@@ -2389,7 +2512,8 @@ pub fn run_profile(cmd: ProfileCmd, home: Option<PathBuf>) -> Result<(), String>
                             .iter()
                             .map(|(a, t)| (a.as_str(), t.as_deref()))
                             .collect();
-                        crate::clients::wire_batch_with_rollback(home, &refs).map(Some)
+                        crate::clients::wire_batch_with_rollback(home, &refs, Some(routes))
+                            .map(Some)
                     }
                 },
             )?;
@@ -3039,10 +3163,11 @@ mod tests {
                 reg.agent_routes.insert("claude".into(), "p1/m1".into());
                 Ok(())
             },
-            |()| {
+            |(), routes| {
                 let tx = crate::clients::wire_batch_with_rollback(
                     Some(home.to_path_buf()),
                     &[("claude", Some("p1/m1"))],
+                    Some(routes),
                 )?;
                 // Verify client was wired before the simulated TOCTOU persist failure.
                 assert_ne!(fs::read(&claude_settings).unwrap().as_slice(), claude_orig);
