@@ -20,6 +20,8 @@ The host never searches the project working directory, `--home` / `MAGPIE_RUST_H
 
 **Trust the whole package before using it.** Bun runs with your OS privileges. The host clears the inherited environment, sets a temporary home and working directory, and disables automatic package installation and dotenv loading. These measures do not sandbox code. A plugin can access your files, network and subprocesses. Its descendants can outlive it. Review the source, imports and dependencies, and give the resulting MCP server only to callers you trust.
 
+A self-contained package may declare a local JS/TS entry in `package.json` under `magpie.middleware`. The host checks existing exports, main and index candidates first. Inspect the selected entry and digest before trusting it. Unpacking never runs install scripts, applies plugin options or grants permission to run. An offline case suite does not verify streaming behavior.
+
 ## Review a local npm tarball
 
 Use a local archive and the exact SHA-512 integrity value from a trusted release record. Choose a fresh directory inside an existing parent you control. For the calc release below, substitute your paths and the full integrity string.

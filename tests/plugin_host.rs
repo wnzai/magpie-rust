@@ -244,13 +244,21 @@ fn middleware_hooks_assertions_and_failures() {
 }
 
 fn archive(home: &Path, entries: &[(&str, u8)]) -> String {
+    archive_with_manifest(
+        home,
+        entries,
+        r#"{"name":"test","version":"1.0.0","scripts":{"postinstall":"touch ran"},"dependencies":{"fake":"1"}}"#,
+    )
+}
+
+fn archive_with_manifest(home: &Path, entries: &[(&str, u8)], manifest: &str) -> String {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for (name, kind) in entries {
         let data = match *name {
-            "package/package.json" => {
-                r#"{"name":"test","version":"1.0.0","scripts":{"postinstall":"touch ran"},"dependencies":{"fake":"1"}}"#
+            "package/package.json" => manifest,
+            "package/repair.middleware.js" | "package/index.js" => {
+                "throw Error('must never execute')"
             }
-            "package/index.js" => "throw Error('must never execute')",
             _ => "",
         };
         let mut header = tar::Header::new_ustar();
@@ -267,6 +275,68 @@ fn archive(home: &Path, entries: &[(&str, u8)]) -> String {
 }
 
 const PACKAGE: &[(&str, u8)] = &[("package/package.json", b'0'), ("package/index.js", b'0')];
+
+#[test]
+fn middleware_package_entry_is_a_reviewed_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join("community");
+    fs::create_dir(&dir).unwrap();
+    let manifest = dir.join("package.json");
+    let inspect = |ok| cli(home, &["inspect", dir.to_str().unwrap()], ok);
+    let declare = |entry: Value| {
+        fs::write(
+            &manifest,
+            json!({"name":"review","version":"1.0.0","magpie":{"middleware":entry}}).to_string(),
+        )
+        .unwrap()
+    };
+    fs::write(
+        dir.join("repair.middleware.js"),
+        "throw Error('not executed')",
+    )
+    .unwrap();
+    fs::write(home.join("outside.js"), "throw Error('outside')").unwrap();
+    for bad in [
+        json!("../outside.js"),
+        json!(home.join("outside.js")),
+        json!("missing.js"),
+        json!(true),
+    ] {
+        declare(bad);
+        inspect(false);
+    }
+    declare(json!("./repair.middleware.js"));
+    let approved = inspect(true);
+    let integrity = archive_with_manifest(
+        home,
+        &[
+            ("package/package.json", b'0'),
+            ("package/repair.middleware.js", b'0'),
+        ],
+        &fs::read_to_string(&manifest).unwrap(),
+    );
+    let report = cli(
+        home,
+        &[
+            "unpack",
+            home.join("test.tgz").to_str().unwrap(),
+            "--dir",
+            home.join("unpacked").to_str().unwrap(),
+            "--integrity",
+            &integrity,
+        ],
+        true,
+    );
+    assert_eq!(report["source"]["entry"], "./repair.middleware.js");
+    assert_eq!(report["manifest_fields_to_review"], json!(["magpie"]));
+    assert_eq!(approved["entry"], "./repair.middleware.js");
+    assert_eq!(cli(home, &["list"], true)["plugins"], json!([]));
+    fs::write(dir.join("index.mjs"), "export default {}").unwrap();
+    let prior = inspect(true);
+    assert_eq!(prior["entry"], "index.mjs");
+    assert_ne!(prior["sha256"], approved["sha256"]);
+}
 
 #[test]
 fn unpack_requires_integrity_and_separate_approval() {
