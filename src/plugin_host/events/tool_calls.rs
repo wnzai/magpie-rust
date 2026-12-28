@@ -671,9 +671,14 @@ fn validate_emitted_calls(
         }
     }
     if require_complete_release {
-        // A missing index may force renumbering. Each distinct indexed slot
-        // must still be released once, including calls without a provider ID.
-        for slot in observed.by_index.values().filter(|slot| slot.substantive) {
+        // A named indexed slot represents a call, even without a provider ID.
+        // An unnamed slot can be a continuation of an earlier unindexed call.
+        // Check its ID below without requiring a second result for that call.
+        for slot in observed
+            .by_index
+            .values()
+            .filter(|slot| slot.name.is_some())
+        {
             let identity = (slot.id.as_deref(), slot.name.as_deref());
             let remaining = emitted.get_mut(&identity).ok_or(INVALID)?;
             *remaining = remaining.checked_sub(1).ok_or(INVALID)?;

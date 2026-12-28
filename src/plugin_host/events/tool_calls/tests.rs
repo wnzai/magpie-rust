@@ -492,3 +492,26 @@ fn repeated_name_only_calls_need_separate_releases() {
     }
     assert_eq!(validate_emitted_calls(&observed, &calls, &[], true), Ok(3));
 }
+
+#[test]
+fn indexed_continuations_do_not_require_an_extra_call() {
+    let first = json!({"id":"a","type":"function","function":{"name":"t","arguments":"{\"x\""}});
+    let joined = json!({"index":0,"id":"a","type":"function","function":{"name":"t","arguments":"{\"x\":1}"}});
+    for continuation in [
+        json!({"index":0,"function":{"arguments":":1}"}}),
+        json!({"index":0,"id":"a","function":{"arguments":":1}"}}),
+        json!({"index":0,"id":"a","type":"function"}),
+    ] {
+        let mut observed = ChoiceHold::default();
+        observed.observe_event(&[project_tool_call(&first).unwrap()]);
+        observed.observe_event(&[project_tool_call(&continuation).unwrap()]);
+        assert_eq!(
+            validate_emitted_calls(&observed, std::slice::from_ref(&joined), &[], true),
+            Ok(1)
+        );
+        assert_eq!(
+            validate_emitted_calls(&observed, &[], &[], true),
+            Err(INVALID)
+        );
+    }
+}
