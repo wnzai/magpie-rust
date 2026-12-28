@@ -131,7 +131,7 @@ enum Command {
     Plugin(plugin::PluginArgs),
     /// Preview or manage reviewed agent adapters without executing plugin code.
     #[command(subcommand)]
-    Agent(plugin::aider::Agent),
+    Agent(plugin::agent::Agent),
     /// Register plugins or other MCP backends and serve clients.
     Mcp(mcp::McpArgs),
     /// Preview, connect, inspect, or disconnect MCP client configurations.
@@ -811,7 +811,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             code
         }
         Command::ImportMagpie(args) => done(import::run(args, cli.home)),
-        Command::Agent(args) => done(plugin::aider::run(args, cli.home)),
+        Command::Agent(args) => done(plugin::agent::run(args, cli.home)),
         Command::Plugin(args) => plugin::run(args, cli.home),
         Command::Mcp(args) => done(mcp::run(args)),
         Command::McpClient(args) => done(mcp_client::run(args, cli.home)),

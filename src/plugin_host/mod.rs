@@ -1,4 +1,4 @@
-pub(crate) mod aider;
+pub(crate) mod agent;
 mod bun;
 mod bun_setup;
 mod events;

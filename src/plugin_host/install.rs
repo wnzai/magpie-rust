@@ -257,17 +257,21 @@ fn install_bytes(
     } else {
         "npm"
     });
-    result["next"] = json!(if dry {
-        "Preview only. Run without --dry-run to install."
+    result["next"] = if dry {
+        json!("Preview only. Run without --dry-run to install.")
     } else if result["source"]["page_only"] == true {
-        source::PAGE_NEXT
-    } else if super::aider::supported(&result["source"]) {
-        "Review the package, then run magpie-rust agent aider preview --model PROVIDER/MODEL. The built-in adapter does not execute JavaScript."
+        json!(source::PAGE_NEXT)
+    } else if let Some(adapter) = super::agent::adapter(&result["source"]) {
+        json!(format!(
+            "Review the package, then run magpie-rust agent {adapter} preview --model PROVIDER/MODEL. The built-in adapter does not execute JavaScript."
+        ))
     } else if result["source"]["review_only"] == true {
-        source::REVIEW_NEXT
+        json!(source::REVIEW_NEXT)
     } else {
-        "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed."
-    });
+        json!(
+            "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed."
+        )
+    };
     Ok(result)
 }
 

@@ -1,6 +1,7 @@
-//! A static adapter for a reviewed version of the original Aider package.
+//! Static adapters for reviewed Magpie agent packages.
 //! Never interpret agent JavaScript or accept configuration paths from a package.
-mod yaml;
+mod aider_yaml;
+mod freefall_toml;
 use super::{source, state_path};
 use crate::paths;
 use clap::{Args, Subcommand};
@@ -13,10 +14,84 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PIN: &str = "0aa0a4a494f34d02cf8039fa44555beb099ccf1cdaae4e3193510d5e6d21ca69";
-const INSTALL: &str =
-    "install the reviewed package with magpie-rust plugin add @magpie-community/agent-aider@0.1.1";
-const IO: &str = "cannot safely access the Aider configuration or recovery record";
+#[derive(Clone, Copy)]
+enum Adapter {
+    Aider,
+    Freefall,
+}
+
+struct Package {
+    id: &'static str,
+    version: &'static str,
+    entry: &'static str,
+    digest: &'static str,
+}
+impl Adapter {
+    fn package(self) -> Package {
+        match self {
+            Self::Aider => Package {
+                id: "aider",
+                version: "0.1.1",
+                entry: "./aider.agent.js",
+                digest: "0aa0a4a494f34d02cf8039fa44555beb099ccf1cdaae4e3193510d5e6d21ca69",
+            },
+            Self::Freefall => Package {
+                id: "freefall",
+                version: "0.1.0",
+                entry: "./freefall.agent.js",
+                digest: "c47e9cc94d4111f985ad98445305578747fd7bac23f2118084593d1c2df6fd90",
+            },
+        }
+    }
+    fn config(self, home: &Path) -> Result<PathBuf, String> {
+        match self {
+            Self::Aider => Ok(home.join(".aider.conf.yml")),
+            Self::Freefall => {
+                let mut parent = home.to_owned();
+                for dir in [".config", "freefall"] {
+                    parent.push(dir);
+                    match parent.symlink_metadata() {
+                        Ok(m) if m.is_dir() => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        _ => return Err(IO.into()),
+                    }
+                }
+                Ok(parent.join("config.toml"))
+            }
+        }
+    }
+    fn edit(self, input: &str, addr: SocketAddr, model: &str) -> Result<(String, Value), String> {
+        match self {
+            Self::Aider => {
+                let base = format!("http://{addr}/v1");
+                let model = format!("openai/{model}");
+                let output = aider_yaml::edit(input, &model, &base, KEY)?;
+                Ok((
+                    output,
+                    json!({"model":model,"openai-api-base":base,"openai-api-key":"[redacted]","show-model-warnings":false,"restart":"Restart Aider after connecting"}),
+                ))
+            }
+            Self::Freefall => {
+                let base = format!("http://{addr}/agent/freefall/v1");
+                let provider = format!("openai-compatible:{model}");
+                let output = freefall_toml::edit(input, &provider, &base)?;
+                Ok((
+                    output,
+                    json!({"provider":provider,"base_urls.openai-compatible":base,
+                    "notice":"All openai-compatible models share this URL. Screen frames and task text can reach the upstream provider. Check existing API key environment variables before starting.",
+                    "restart":"Restart freefall serve without --provider, FREEFALL_PROVIDER or FREEFALL_OPENAI_COMPATIBLE_BASE_URL. Start in Dry-run."}),
+                ))
+            }
+        }
+    }
+    fn restore(self, original: &str, applied: &str, current: &str) -> Result<String, &'static str> {
+        match self {
+            Self::Aider => aider_yaml::restore(original, applied, current),
+            Self::Freefall => freefall_toml::restore(original, applied, current),
+        }
+    }
+}
+const IO: &str = "cannot safely access the agent configuration or recovery record";
 const LIMIT: u64 = 512 * 1024;
 const KEY: &str = "magpie-rust-local";
 
@@ -25,6 +100,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-aider 0.1.1.
     #[command(subcommand)]
     Aider(Action),
+    /// Use the static adapter for @magpie-community/agent-freefall 0.1.0.
+    #[command(subcommand)]
+    Freefall(Action),
 }
 
 #[derive(Subcommand)]
@@ -33,7 +111,7 @@ pub(crate) enum Action {
     Preview(Target),
     /// Apply the reviewed settings to the home configuration.
     Connect(Target),
-    /// Check the local binding without launching Aider or contacting a provider.
+    /// Check the local binding without launching the agent or contacting a provider.
     Status,
     /// Restore managed settings, even after the package has been removed.
     Disconnect,
@@ -89,27 +167,40 @@ fn read(path: &Path, limit: u64, private: bool) -> Result<Option<String>, String
     Ok(Some(data))
 }
 
-pub(super) fn supported(report: &Value) -> bool {
-    report["review_only"] == true
-        && report["sha256"] == PIN
-        && report["review_files"]["agent"] == "./aider.agent.js"
+pub(super) fn adapter(report: &Value) -> Option<&'static str> {
+    [Adapter::Aider, Adapter::Freefall]
+        .into_iter()
+        .map(Adapter::package)
+        .find(|p| {
+            report["review_only"] == true
+                && report["sha256"] == p.digest
+                && report["review_files"]["agent"] == p.entry
+        })
+        .map(|p| p.id)
 }
 
-fn verify() -> Result<(), String> {
+fn verify(kind: Adapter) -> Result<(), String> {
+    let pkg = kind.package();
+    let install = || {
+        format!(
+            "install the reviewed package with magpie-rust plugin add @magpie-community/agent-{}@{}",
+            pkg.id, pkg.version
+        )
+    };
     let store = state_path()?.with_file_name("plugin-packages");
     if !store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Err(INSTALL.into());
+        return Err(install());
     }
-    let report = source::inspect_report(&store.join(PIN), false).map_err(|_| INSTALL)?;
-    if !supported(&report) {
-        return Err(INSTALL.into());
+    let report = source::inspect_report(&store.join(pkg.digest), false).map_err(|_| install())?;
+    if adapter(&report) != Some(pkg.id) {
+        return Err(install());
     }
     Ok(())
 }
 
 // Keep state keyed to the client home, even if XDG_CONFIG_HOME later changes.
-fn lock(home: &Path) -> Result<fs::File, String> {
-    let path = home.join(".magpie-rust-aider.lock");
+fn lock(home: &Path, id: &str) -> Result<fs::File, String> {
+    let path = home.join(format!(".magpie-rust-{id}.lock"));
     let mut options = fs::OpenOptions::new();
     options.create(true).read(true).write(true);
     #[cfg(unix)]
@@ -127,21 +218,21 @@ fn lock(home: &Path) -> Result<fs::File, String> {
 
 fn write_config(path: &Path, before: &Option<String>, after: Option<&str>) -> Result<(), String> {
     if read(path, LIMIT, false)? != *before {
-        return Err("Aider settings changed during the operation; retry".into());
+        return Err("Agent settings changed during the operation; retry".into());
     }
     match after {
         Some(data) => paths::write_atomic(path, data.as_bytes(), before.is_none(), Some(0o600)),
         None => fs::remove_file(path),
     }
-    .map_err(|_| "could not update Aider settings".into())
+    .map_err(|_| "could not update agent settings".into())
 }
 
-fn execute(action: Action, home: &Path) -> Result<Value, String> {
+fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
     if !home.is_absolute() || !home.is_dir() {
         return Err("expected an existing absolute home directory".into());
     }
     if let Action::Preview(t) | Action::Connect(t) = &action {
-        verify()?;
+        verify(kind)?;
         if !super::super::qualified(&t.model) {
             return Err("expected a provider/model name".into());
         }
@@ -157,15 +248,16 @@ fn execute(action: Action, home: &Path) -> Result<Value, String> {
             );
         }
     }
-    apply(action, home)
+    apply(kind, action, home)
 }
 
-fn apply(action: Action, home: &Path) -> Result<Value, String> {
-    let path = home.join(".aider.conf.yml");
-    let backup = home.join(".magpie-rust-aider.restore.json");
+fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
+    let id = kind.package().id;
+    let path = kind.config(home)?;
+    let backup = home.join(format!(".magpie-rust-{id}.restore.json"));
     let preview = matches!(action, Action::Preview(_));
     let _lock = matches!(action, Action::Connect(_) | Action::Disconnect)
-        .then(|| lock(home))
+        .then(|| lock(home, id))
         .transpose()?;
     let current = read(&path, LIMIT, false)?;
     let saved = read(&backup, LIMIT * 14, true)?
@@ -178,18 +270,15 @@ fn apply(action: Action, home: &Path) -> Result<Value, String> {
                 None => "unmanaged",
                 Some(ref r) if current == r.original => "restore_pending",
                 Some(ref r)
-                    if yaml::restore(
-                        r.original.as_deref().unwrap_or_default(),
-                        &r.applied,
-                        text,
-                    )
-                    .is_ok() =>
+                    if kind
+                        .restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
+                        .is_ok() =>
                 {
                     "configured"
                 }
                 Some(_) => "conflict",
             };
-            Ok(json!({"state":state,"agent":"aider"}))
+            Ok(json!({"state":state,"agent":id}))
         }
         Action::Disconnect => {
             let Some(r) = saved else {
@@ -197,7 +286,7 @@ fn apply(action: Action, home: &Path) -> Result<Value, String> {
             };
             if current != r.original {
                 let restored =
-                    yaml::restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)?;
+                    kind.restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)?;
                 let after = if restored.is_empty() && r.original.is_none() {
                     None
                 } else {
@@ -208,7 +297,9 @@ fn apply(action: Action, home: &Path) -> Result<Value, String> {
             fs::remove_file(backup).map_err(
                 |_| "settings restored; run disconnect again to remove the recovery record",
             )?;
-            Ok(json!({"state":"disconnected","restart":"Restart Aider"}))
+            Ok(
+                json!({"state":"disconnected","restart":match kind {Adapter::Aider=>"Restart Aider",Adapter::Freefall=>"Restart freefall serve"}}),
+            )
         }
         Action::Preview(target) | Action::Connect(target) => {
             let addr = if let Some(explicit) = target.listen {
@@ -221,13 +312,11 @@ fn apply(action: Action, home: &Path) -> Result<Value, String> {
                 crate::clients::resolve_listen(None, configured, true)?
             };
             if !addr.ip().is_loopback() || addr.port() == 0 {
-                return Err("Aider requires a loopback gateway with a nonzero port".into());
+                return Err("Agent binding requires a loopback gateway with a nonzero port".into());
             }
-            let base = format!("http://{addr}/v1");
-            let model = format!("openai/{}", target.model);
-            let applied = yaml::edit(text, &model, &base, KEY)?;
+            let (applied, mut report) = kind.edit(text, addr, &target.model)?;
             // Refuse any edit we cannot reverse before touching the home file.
-            if yaml::restore(text, &applied, &applied)? != text {
+            if kind.restore(text, &applied, &applied)? != text {
                 return Err("Aider settings cannot be restored exactly".into());
             }
             if applied.len() as u64 > LIMIT {
@@ -235,10 +324,11 @@ fn apply(action: Action, home: &Path) -> Result<Value, String> {
             }
             if let Some(r) = saved {
                 if applied != text
-                    || yaml::restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
+                    || kind
+                        .restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
                         .is_err()
                 {
-                    return Err("Aider already has a binding; disconnect before changing it".into());
+                    return Err("Agent already has a binding; disconnect before changing it".into());
                 }
                 return Ok(json!({"state":"configured","changed":false}));
             }
@@ -261,16 +351,35 @@ fn apply(action: Action, home: &Path) -> Result<Value, String> {
                     return Err(e);
                 }
             }
-            Ok(
-                json!({"state":if preview{"preview"}else{"configured"},"model":model,"openai-api-base":base,"openai-api-key":"[redacted]","show-model-warnings":false,"restart":"Restart Aider after connecting"}),
-            )
+            report["state"] = json!(if preview { "preview" } else { "configured" });
+            Ok(report)
         }
     }
 }
 
-pub(crate) fn run(Agent::Aider(action): Agent, home: Option<PathBuf>) -> Result<(), String> {
+pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
+    let (kind, action) = match agent {
+        Agent::Aider(a) => (Adapter::Aider, a),
+        Agent::Freefall(a) => (Adapter::Freefall, a),
+    };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
-    let report = execute(action, &home)?;
+    let mut report = execute(kind, action, &home)?;
+    if matches!(kind, Adapter::Freefall)
+        && matches!(report["state"].as_str(), Some("preview" | "configured"))
+    {
+        // The client may run in a different shell. Never read out a variable's value.
+        let overrides: Vec<_> = [
+            "FREEFALL_PROVIDER",
+            "FREEFALL_OPENAI_COMPATIBLE_BASE_URL",
+            "OPENAI_COMPATIBLE_API_KEY",
+        ]
+        .into_iter()
+        .filter(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        .collect();
+        if !overrides.is_empty() {
+            report["check_environment"] = json!(overrides);
+        }
+    }
     println!("{report}");
     Ok(())
 }
@@ -278,6 +387,9 @@ pub(crate) fn run(Agent::Aider(action): Agent, home: Option<PathBuf>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn apply(action: Action, home: &Path) -> Result<Value, String> {
+        super::apply(Adapter::Aider, action, home)
+    }
     fn target() -> Target {
         Target {
             model: "demo/alpha".into(),
@@ -348,3 +460,6 @@ mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), "pretty: true\n");
     }
 }
+
+#[cfg(test)]
+mod tests_freefall;
