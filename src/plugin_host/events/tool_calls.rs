@@ -90,9 +90,7 @@ impl ChoiceHold {
                     let slot_had_name = slot.name.is_some();
                     if !slot_had_id && let Some(id) = &frag.id {
                         slot.id = Some(id.clone());
-                        if !self.saw_missing_index {
-                            self.required_ids.insert(id.clone());
-                        }
+                        self.required_ids.insert(id.clone());
                     }
                     if !slot_had_name && let Some(name) = &frag.name {
                         slot.name = Some(name.clone());
@@ -108,14 +106,16 @@ impl ChoiceHold {
                             self.saw_fully_anonymous = true;
                         }
                     }
-                    match (&frag.id, &frag.name) {
+                    // The provider can send the ID and name in separate frames.
+                    // Observe the assembled identity even if later deltas omit the index.
+                    match (&slot.id, &slot.name) {
                         (Some(id), Some(name)) => {
                             self.observed_pairs.insert((id.clone(), name.clone()));
                         }
-                        (Some(id), None) if !slot_had_name => {
+                        (Some(id), None) => {
                             self.ids_without_name.insert(id.clone());
                         }
-                        (None, Some(name)) if !slot_had_id => {
+                        (None, Some(name)) => {
                             self.names_without_id.insert(name.clone());
                         }
                         _ => {}
@@ -629,15 +629,13 @@ fn validate_emitted_calls(
     }
     let mut seen_indices = BTreeSet::new();
     let mut emitted_ids = BTreeSet::new();
+    let mut emitted_pairs = BTreeSet::new();
     for call in &substantive_calls {
         let obj = call.as_object().ok_or(INVALID)?;
-        if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
-            if idx > u32::MAX as u64 || !seen_indices.insert(idx as u32) {
-                return Err(INVALID);
-            }
-        } else if require_complete_release {
-            // If index is omitted on finish output, still prevent duplicating anonymous slots
-            // beyond observed.max_calls (already checked above).
+        if let Some(idx) = obj.get("index").and_then(Value::as_u64)
+            && (idx > u32::MAX as u64 || !seen_indices.insert(idx as u32))
+        {
+            return Err(INVALID);
         }
         let out_id = non_empty_str(obj, "id");
         let out_name = obj
@@ -653,7 +651,8 @@ fn validate_emitted_calls(
         }
         let identity_ok = match (out_id, out_name) {
             (Some(id), Some(name)) => {
-                emitted_ids.insert(id.to_owned());
+                emitted_ids.insert(id);
+                emitted_pairs.insert((id, name));
                 observed
                     .observed_pairs
                     .contains(&(id.to_owned(), name.to_owned()))
@@ -661,7 +660,7 @@ fn validate_emitted_calls(
                         && observed.names_without_id.contains(name))
             }
             (Some(id), None) => {
-                emitted_ids.insert(id.to_owned());
+                emitted_ids.insert(id);
                 observed.ids_without_name.contains(id)
             }
             (None, Some(name)) => observed.names_without_id.contains(name),
@@ -672,8 +671,16 @@ fn validate_emitted_calls(
         }
     }
     if require_complete_release {
+        for slot in observed.by_index.values().filter(|slot| slot.substantive) {
+            match (slot.id.as_deref(), slot.name.as_deref()) {
+                (Some(id), Some(name)) if !emitted_pairs.contains(&(id, name)) => {
+                    return Err(INVALID);
+                }
+                _ => {}
+            }
+        }
         for required_id in &observed.required_ids {
-            if !emitted_ids.contains(required_id) {
+            if !emitted_ids.contains(required_id.as_str()) {
                 return Err(INVALID);
             }
         }

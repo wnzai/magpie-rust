@@ -444,3 +444,32 @@ fn tool_calls_identity_cross_choice_anonymous_and_unreleased_guards() {
             INVALID
         );
 }
+
+#[test]
+fn indexed_slots_keep_their_identity_across_unindexed_fragments() {
+    let mut split = ChoiceHold::default();
+    for part in [
+        json!({"index":0,"id":"call_split","type":"function"}),
+        json!({"index":0,"function":{"name":"ops_glob","arguments":"{"}}),
+        json!({"function":{"arguments":"}"}}),
+    ] {
+        split.observe_event(&[project_tool_call(&part).unwrap()]);
+    }
+    let repaired =
+        json!({"index":0,"id":"call_split","function":{"name":"ops_glob","arguments":"{}"}});
+    assert_eq!(
+        validate_emitted_calls(&split, &[repaired], &[], true),
+        Ok(1)
+    );
+
+    let mut mixed = ChoiceHold::default();
+    let a = json!({"id":"a1","function":{"name":"fA","arguments":"{}"}});
+    let b = json!({"index":0,"id":"b1","function":{"name":"fB","arguments":"{}"}});
+    mixed.observe_event(&[project_tool_call(&a).unwrap()]);
+    mixed.observe_event(&[project_tool_call(&b).unwrap()]);
+    assert_eq!(
+        validate_emitted_calls(&mixed, std::slice::from_ref(&a), &[], true),
+        Err(INVALID)
+    );
+    assert_eq!(validate_emitted_calls(&mixed, &[a, b], &[], true), Ok(2));
+}
