@@ -107,6 +107,24 @@ impl Adapter {
         }
         Ok(parent.join(file))
     }
+    // The shared editor preserves JSONC. Check the actual target's reader
+    // separately, so a successful write is not mistaken for a usable config.
+    fn check_format(self, text: &str) -> Result<(), &'static str> {
+        match self {
+            Self::OpenCodeReview
+                if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() =>
+            {
+                Err(
+                    "Open Code Review requires JSON without comments, trailing commas or a byte order mark",
+                )
+            }
+            Self::Type4me if crate::mcp_client::jsonc::has_comments(text) => {
+                Err("Type4Me does not accept comments in magpie-agent.json")
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn edit(self, input: &str, addr: SocketAddr, model: &str) -> Result<(String, Value), String> {
         match self {
             Self::Aider => {
@@ -154,7 +172,12 @@ impl Adapter {
                         "restart":"The next ocr review or ocr scan reads the file."}),
                     ),
                 };
-                Ok((json_keys::edit(input, self.keys(), &values)?, report))
+                if !input.trim().is_empty() {
+                    self.check_format(input)?;
+                }
+                let updated = json_keys::edit(input, self.keys(), &values)?;
+                self.check_format(&updated)?;
+                Ok((updated, report))
             }
         }
     }
@@ -353,9 +376,10 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                 None => "unmanaged",
                 Some(ref r) if current == r.original => "restore_pending",
                 Some(ref r)
-                    if kind
-                        .restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
-                        .is_ok() =>
+                    if kind.check_format(text).is_ok()
+                        && kind
+                            .restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)
+                            .is_ok() =>
                 {
                     "configured"
                 }
