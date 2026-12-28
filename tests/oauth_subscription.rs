@@ -356,6 +356,7 @@ async fn codex_oauth_forwarding_streaming_nonstreaming_and_cross_protocol() {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default()
                     .to_owned();
+                assert_eq!(req.headers()[header::USER_AGENT], concat!("magpie-rust/", env!("CARGO_PKG_VERSION")));
                 assert_eq!(path, "/backend-api/codex/responses");
                 assert_eq!(beta, "responses=experimental");
                 assert!(req.headers().get("x-api-key").is_none());
@@ -438,6 +439,7 @@ async fn codex_oauth_forwarding_streaming_nonstreaming_and_cross_protocol() {
     // 1. Streaming /v1/responses -> passes SSE through.
     let r1 = client
         .post(gw.url("/v1/responses"))
+        .header(header::USER_AGENT, "caller/2")
         .json(&json!({
             "model": target,
             "input": "Reply with exactly: pong",

@@ -189,6 +189,8 @@ magpie-rust provider update example --magpie-user-agent false
 
 配置保存在 magpie.json 的 providers.example.magpie_user_agent，默认 false。关闭透传、调用方未提供有效 UA、内部请求或收到 Magpie 内部标识时，网关使用 magpie-rust/ 加当前构建版本。网关丢弃入站 X-Magpie-User-Agent。协议转换和故障切换按每次实际选择的供应商应用规则。
 
+裸直连（例如未命中模型路由的请求）按每次实际请求的上游地址匹配启用的供应商，比较时保留路径并忽略末尾斜杠。多家共用同一地址时，网关使用自身 UA。指定供应商名或已解析到具体供应商的模型仍遵循该供应商的设置。
+
 普通供应商的 user_agent 字段可显式指定真实的自定义 UA，优先于上述开关。导入原版配置时读取 magpieUserAgent 和 headers 中大小写不敏感的 User-Agent。OAuth 由账号协议处理，插件路由和 OpenCode、Cline、Kilo 专用服务默认使用网关身份。网关不会生成第三方客户端身份。
 
 在仓库根目录运行 `cargo test --offline --lib --test magpie_pool user_agent` 验证策略和 HTTP 回环，再运行 `cargo test --offline --test magpie_pool group_failover_429` 验证跨协议切换。两项回环测试均使用随机本地端口、临时配置及合成密钥。

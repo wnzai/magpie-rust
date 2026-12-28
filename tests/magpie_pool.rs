@@ -4174,12 +4174,16 @@ async fn user_agent_on_loopback() {
     );
     let path = home.path().join(".config/magpie-rust/magpie.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for name in ["private", "custom"] {
+    for name in ["private", "custom", "unique"] {
         let mut provider = config["providers"]["plain"].clone();
         provider["name"] = json!(name);
         provider["magpie_user_agent"] = json!(true);
         if name == "custom" {
             provider["user_agent"] = json!("configured/2");
+        }
+        if name == "unique" {
+            provider["base_url"] = json!(format!("{url}/other/"));
+            provider["user_agent"] = json!("unique/1");
         }
         config["providers"][name] = provider;
     }
@@ -4197,10 +4201,13 @@ async fn user_agent_on_loopback() {
             &[],
         );
     }
-    let gateway = RunningGateway::start(home.path(), &[], &[]).await;
+    let other = format!("{url}/other");
+    let gateway = RunningGateway::start(home.path(), &["--anthropic-upstream", &other], &[]).await;
     let client = http_client();
     let own = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
     for (name, route, ua, expected) in [
+        ("", "/v1/chat/completions", "caller/1", own),
+        ("", "/v1/messages", "caller/1", "unique/1"),
         ("plain", "/v1/chat/completions", "caller/1", "caller/1"),
         ("private", "/v1/chat/completions", "caller/1", own),
         ("custom", "/v1/chat/completions", "caller/1", "configured/2"),
@@ -4214,7 +4221,12 @@ async fn user_agent_on_loopback() {
         if !ua.is_empty() {
             req = req.header("user-agent", ua);
         }
-        let response = req.json(&json!({"model":format!("{name}/alpha"),"max_tokens":16,"messages":[{"role":"user","content":"hello"}]})).send().await.unwrap();
+        let model = if name.is_empty() {
+            "unlisted".to_owned()
+        } else {
+            format!("{name}/alpha")
+        };
+        let response = req.json(&json!({"model":model,"max_tokens":16,"messages":[{"role":"user","content":"hello"}]})).send().await.unwrap();
         assert!(
             response.status().is_success(),
             "{}",

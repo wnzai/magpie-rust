@@ -1462,6 +1462,33 @@ fn provider_user_agent(
     Ok(caller.cloned())
 }
 
+fn direct_user_agent(
+    registry: &registry::Registry,
+    target: &Url,
+    caller: Option<&HeaderValue>,
+) -> Option<HeaderValue> {
+    // Direct routing has only a URL. Match the same base used to build the
+    // wire request, including its path but excluding trailing slashes.
+    let base = target.as_str().trim_end_matches('/');
+    let mut matches = registry.providers.values().filter(|provider| {
+        provider.enabled
+            && provider
+                .parsed_url()
+                .is_some_and(|url| url.as_str().trim_end_matches('/') == base)
+    });
+    let Some(provider) = matches.next() else {
+        return if dedicated_client(target) {
+            None
+        } else {
+            caller.cloned()
+        };
+    };
+    if matches.next().is_some() {
+        return None;
+    }
+    provider_user_agent(provider, caller).unwrap_or_default()
+}
+
 fn dedicated_client(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     matches!(
@@ -5250,19 +5277,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let next = next_usable.map(|(_, url)| url);
             attempts += 1;
             local_attempts += 1;
-            // A bare route can use the registry's primary URL. Re-evaluate on
-            // each retry so a bridge or fallback cannot inherit a prior override.
-            let primary = reg_snap.primary_provider().filter(|p| {
-                state.config.upstream.as_ref() == Some(target)
-                    && p.parsed_url().as_ref() == Some(target)
-            });
-            let ua = match primary {
-                Some(provider) => {
-                    provider_user_agent(provider, caller_ua.as_ref()).unwrap_or_default()
-                }
-                None if dedicated_client(target) => None,
-                None => caller_ua.clone(),
-            };
+            // Re-evaluate every attempt, including bridge and fallback targets.
+            let ua = direct_user_agent(&reg_snap, target, caller_ua.as_ref());
             req_headers.remove(header::USER_AGENT);
             if let Some(ua) = ua {
                 req_headers.insert(header::USER_AGENT, ua);
