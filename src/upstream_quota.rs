@@ -374,6 +374,7 @@ pub fn fetch_all(reg: &Registry) -> Vec<UpstreamQuotaResult> {
     let Ok(client) = proxy
         .apply_to_builder(
             reqwest::Client::builder()
+                .user_agent(crate::GATEWAY_UA)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT),

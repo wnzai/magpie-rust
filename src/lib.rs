@@ -990,6 +990,7 @@ async fn serve(
     let client = upstream_proxy
         .apply_to_builder(
             reqwest::Client::builder()
+                .user_agent(crate::GATEWAY_UA)
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(10)),
@@ -1427,6 +1428,102 @@ fn digest(fields: &[&[u8]]) -> [u8; 32] {
     digest.finalize().into()
 }
 
+const GATEWAY_UA: &str = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
+
+fn caller_user_agent(headers: &HeaderMap) -> Option<HeaderValue> {
+    let value = headers.get(header::USER_AGENT)?;
+    let ua = value.to_str().ok()?.trim();
+    if ua.is_empty()
+        || ua.starts_with("magpie/")
+        || ua.starts_with("magpie-")
+        || ua.ends_with(" magpie-image/1")
+    {
+        return None;
+    }
+    Some(value.clone())
+}
+
+fn provider_user_agent(
+    provider: &registry::Provider,
+    caller: Option<&HeaderValue>,
+) -> Result<Option<HeaderValue>, PrepError> {
+    if provider.auth == registry::AuthMode::Oauth || provider.oauth.is_some() {
+        return Ok(None);
+    }
+    if let Some(ua) = &provider.user_agent {
+        return ua.parse().map(Some).map_err(|_| PrepError::Translate);
+    }
+    if provider.magpie_user_agent {
+        return Ok(None);
+    }
+    if dedicated_client(&provider.parsed_url().ok_or(PrepError::Translate)?) {
+        return Ok(None);
+    }
+    Ok(caller.cloned())
+}
+
+fn dedicated_client(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    matches!(
+        host,
+        "api.kilo.ai" | "api.kilocode.ai" | "cline.bot" | "opencode.ai"
+    ) || host.ends_with(".cline.bot")
+        || host.ends_with(".opencode.ai")
+}
+
+#[cfg(test)]
+#[test]
+fn user_agent_policy() {
+    let mut headers = HeaderMap::new();
+    for ua in [
+        "",
+        "magpie/1",
+        "magpie-router/1",
+        "magpie-rust/1",
+        "app/1 magpie-image/1",
+    ] {
+        headers.insert(header::USER_AGENT, HeaderValue::from_static(ua));
+        assert!(caller_user_agent(&headers).is_none());
+    }
+    headers.insert(header::USER_AGENT, HeaderValue::from_static("sample/1"));
+    let mut p: registry::Provider = serde_json::from_value(json!({
+        "name":"example","protocol":"openai","base_url":"https://notopencode.ai"
+    }))
+    .unwrap();
+    assert_eq!(
+        provider_user_agent(&p, headers.get(header::USER_AGENT))
+            .unwrap()
+            .unwrap(),
+        "sample/1"
+    );
+    for host in [
+        "api.opencode.ai",
+        "api.cline.bot",
+        "api.kilo.ai",
+        "api.kilocode.ai",
+    ] {
+        p.base_url = format!("https://{host}");
+        assert!(
+            provider_user_agent(&p, headers.get(header::USER_AGENT))
+                .unwrap()
+                .is_none()
+        );
+    }
+    p.user_agent = Some("custom/1".into());
+    assert_eq!(
+        provider_user_agent(&p, headers.get(header::USER_AGENT))
+            .unwrap()
+            .unwrap(),
+        "custom/1"
+    );
+    p.auth = registry::AuthMode::Oauth;
+    assert!(
+        provider_user_agent(&p, headers.get(header::USER_AGENT))
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn end_to_end(headers: &HeaderMap) -> HeaderMap {
     let mut forwarded = headers.clone();
     for name in headers
@@ -1569,6 +1666,7 @@ struct PreparedCandidate {
     include_usage: bool,
 }
 
+#[derive(Debug)]
 enum PrepError {
     Auth(&'static str),
     ResponsesReject(&'static str, &'static str),
@@ -3400,6 +3498,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         None
     };
     let mut headers = end_to_end(&parts.headers);
+    headers.remove("x-magpie-user-agent");
+    let caller_ua = caller_user_agent(&headers);
+    headers.remove(header::USER_AGENT);
     headers.remove(task::HEADER);
     headers.remove(legacy::LEGACY_TASK_HEADER);
     headers.remove("x-magpie-agent");
@@ -3629,7 +3730,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     let mut skipped_targets = Vec::new();
                     let mut first_err: Option<PrepError> = None;
                     for cand in &candidates {
-                        match prepare_candidates_for_target(
+                        let result = prepare_candidates_for_target(
                             route,
                             path,
                             &body,
@@ -3640,7 +3741,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             cand,
                             &state.sessions,
                             &state.oauth,
-                        ) {
+                        )
+                        .and_then(|mut list| {
+                            let ua = provider_user_agent(&cand.provider, caller_ua.as_ref())?;
+                            for candidate in &mut list {
+                                candidate.headers.remove(header::USER_AGENT);
+                                if let Some(value) = &ua {
+                                    candidate.headers.insert(header::USER_AGENT, value.clone());
+                                }
+                            }
+                            Ok(list)
+                        });
+                        match result {
                             Ok(mut list) => prepared.append(&mut list),
                             Err(e) => {
                                 let (code, detail) = e.describe();
@@ -5138,6 +5250,23 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let next = next_usable.map(|(_, url)| url);
             attempts += 1;
             local_attempts += 1;
+            // A bare route can use the registry's primary URL. Re-evaluate on
+            // each retry so a bridge or fallback cannot inherit a prior override.
+            let primary = reg_snap.primary_provider().filter(|p| {
+                state.config.upstream.as_ref() == Some(target)
+                    && p.parsed_url().as_ref() == Some(target)
+            });
+            let ua = match primary {
+                Some(provider) => {
+                    provider_user_agent(provider, caller_ua.as_ref()).unwrap_or_default()
+                }
+                None if dedicated_client(target) => None,
+                None => caller_ua.clone(),
+            };
+            req_headers.remove(header::USER_AGENT);
+            if let Some(ua) = ua {
+                req_headers.insert(header::USER_AGENT, ua);
+            }
             let request = state
                 .client
                 .request(

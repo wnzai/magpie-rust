@@ -328,6 +328,7 @@ async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
     let client = proxy
         .apply_to_builder(
             reqwest::Client::builder()
+                .user_agent(crate::GATEWAY_UA)
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .timeout(Duration::from_secs(8)),

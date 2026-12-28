@@ -342,6 +342,7 @@ async fn group_failover_429_and_503_cross_protocol_anthropic_to_openai_and_quota
             let hits = Arc::clone(&ant_hits_c);
             async move {
                 assert_eq!(req.uri().path(), "/v1/messages");
+                assert_eq!(req.headers()["user-agent"], concat!("magpie-rust/", env!("CARGO_PKG_VERSION")));
                 assert_eq!(req.headers()["x-api-key"], "sk-ant-pool-key");
                 assert!(!req.headers().contains_key("authorization"));
                 let body: Value =
@@ -387,6 +388,7 @@ async fn group_failover_429_and_503_cross_protocol_anthropic_to_openai_and_quota
             let hits = Arc::clone(&oa_hits_c);
             async move {
                 assert_eq!(req.uri().path(), "/v1/chat/completions");
+                assert_eq!(req.headers()["user-agent"], "sample/3");
                 assert_eq!(req.headers()["authorization"], "Bearer sk-oa-pool-key");
                 assert!(!req.headers().contains_key("x-api-key"));
                 let body: Value =
@@ -463,6 +465,18 @@ async fn group_failover_429_and_503_cross_protocol_anthropic_to_openai_and_quota
         &[],
     );
 
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "update",
+            "anthropic",
+            "--magpie-user-agent",
+            "true",
+        ],
+        &[],
+    );
+
     // Start without --upstream: auto-derives default upstream from highest-priority provider!
     // Enable --shared-idempotency so keyed 503 failover is allowed while unkeyed 503 stays protected.
     let gw = RunningGateway::start(
@@ -476,6 +490,7 @@ async fn group_failover_429_and_503_cross_protocol_anthropic_to_openai_and_quota
     let send_msg = |prompt: &str| {
         client
             .post(gw.url("/v1/messages"))
+            .header("user-agent", "sample/3")
             .header("x-api-key", "sk-client-dummy-never-forwarded-to-oa")
             .header("anthropic-version", "2023-06-01")
             .json(&json!({
@@ -4124,4 +4139,94 @@ async fn gateway_survives_broken_stderr_and_syncs_live_quota_on_recovery() {
 
     let _ = child.kill().await;
     upstream_srv.abort();
+}
+
+#[tokio::test]
+async fn user_agent_on_loopback() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let app = Router::new().fallback(move |request: Request| {
+        let tx = tx.clone();
+        async move {
+            tx.send(request.into_parts().0.headers).await.unwrap();
+            Json(json!({
+                "id":"chatcmpl_mock", "object":"chat.completion", "model":"alpha",
+                "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
+            }))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "plain",
+            "--base-url",
+            &url,
+            "--api-key",
+            "synthetic",
+        ],
+        &[],
+    );
+    let path = home.path().join(".config/magpie-rust/magpie.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for name in ["private", "custom"] {
+        let mut provider = config["providers"]["plain"].clone();
+        provider["name"] = json!(name);
+        provider["magpie_user_agent"] = json!(true);
+        if name == "custom" {
+            provider["user_agent"] = json!("configured/2");
+        }
+        config["providers"][name] = provider;
+    }
+    fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    for value in ["false", "true"] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "update",
+                "private",
+                "--magpie-user-agent",
+                value,
+            ],
+            &[],
+        );
+    }
+    let gateway = RunningGateway::start(home.path(), &[], &[]).await;
+    let client = http_client();
+    let own = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
+    for (name, route, ua, expected) in [
+        ("plain", "/v1/chat/completions", "caller/1", "caller/1"),
+        ("private", "/v1/chat/completions", "caller/1", own),
+        ("custom", "/v1/chat/completions", "caller/1", "configured/2"),
+        ("plain", "/v1/chat/completions", "magpie-router/1", own),
+        ("plain", "/v1/chat/completions", "", own),
+        ("plain", "/v1/messages", "caller/2", "caller/2"),
+    ] {
+        let mut req = client
+            .post(gateway.url(route))
+            .header("x-magpie-user-agent", "spoof/1");
+        if !ua.is_empty() {
+            req = req.header("user-agent", ua);
+        }
+        let response = req.json(&json!({"model":format!("{name}/alpha"),"max_tokens":16,"messages":[{"role":"user","content":"hello"}]})).send().await.unwrap();
+        assert!(
+            response.status().is_success(),
+            "{}",
+            response.text().await.unwrap()
+        );
+        let headers = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(headers["user-agent"], expected);
+        assert_eq!(headers.get_all("user-agent").iter().count(), 1);
+        assert!(!headers.contains_key("x-magpie-user-agent"));
+    }
+    server.abort();
 }

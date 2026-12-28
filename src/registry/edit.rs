@@ -39,6 +39,9 @@ struct Patch {
     /// Enable or disable this provider.
     #[arg(long)]
     enabled: Option<bool>,
+    /// Use the gateway User-Agent instead of the caller's.
+    #[arg(long)]
+    magpie_user_agent: Option<bool>,
     /// Token allowance per reset window for pace groups.
     #[arg(long)]
     quota_limit: Option<u64>,
@@ -142,6 +145,7 @@ fn view(registry: &Registry, document: &Object, name: &str) -> Result<Value> {
         "priority": p.priority,
         "weight": p.weight,
         "enabled": p.enabled,
+        "magpie_user_agent": p.magpie_user_agent,
         "auth": p.auth,
         "uses_env": p.api_key_env.is_some(),
         "fixed_origin": fixed_origin(p),
@@ -241,6 +245,9 @@ impl Patch {
                 return Err(Error::Invalid);
             }
             changes.insert("weight", json!(weight));
+        }
+        if let Some(value) = self.magpie_user_agent.filter(|v| *v != p.magpie_user_agent) {
+            changes.insert("magpie_user_agent", json!(value));
         }
         if let Some(enabled) = self.enabled.filter(|v| *v != p.enabled) {
             changes.insert("enabled", json!(enabled));
