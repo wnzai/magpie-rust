@@ -281,12 +281,9 @@ pub(super) fn restore(
             continue;
         }
         if i == kp && created && !k.others {
-            match o.providers {
-                Some(j) => {
-                    out.push_str(orig.lines[j].text);
-                    out.push_str(line.end);
-                }
-                None => {}
+            if let Some(j) = o.providers {
+                out.push_str(orig.lines[j].text);
+                out.push_str(line.end);
             }
             continue;
         }
