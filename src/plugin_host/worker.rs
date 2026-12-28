@@ -128,7 +128,7 @@ const UNSAFE_BUN_HINT: &str = "Skipped an unverified macOS fallback Bun binary. 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 const MAX_SYMLINK_HOPS: usize = 16;
 
-fn is_executable_file(path: &std::path::Path) -> bool {
+pub(super) fn is_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -483,16 +483,15 @@ fn macos_fallback_config() -> Option<FallbackConfig> {
 }
 
 pub(super) fn bun() -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").ok_or(NO_BUN)?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
     #[cfg(target_os = "macos")]
-    {
+    let existing = {
         let fallback = std::cell::LazyCell::new(macos_fallback_config);
         resolve_runtime(Some(&path), || fallback.as_ref())
-    }
+    };
     #[cfg(not(target_os = "macos"))]
-    {
-        find_on_path(&path).ok_or(NO_BUN)
-    }
+    let existing = find_on_path(&path).ok_or(NO_BUN);
+    existing.or_else(|issue| super::bun_setup::managed().ok_or(issue))
 }
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
