@@ -107,7 +107,7 @@ pub(super) fn pending_start(vault: &PrivacyVault, text: &str) -> usize {
     } else {
         None
     };
-    // A URL ending inside its path needs slot state even with an empty holdback.
+    // A URL with an open path, query, or fragment needs slot state even with an empty holdback.
     if let Some(url) = &last_url
         && url.end == text.len()
     {
@@ -119,7 +119,7 @@ pub(super) fn pending_start(vault: &PrivacyVault, text: &str) -> usize {
 fn pending(
     vault: &PrivacyVault,
     text: &str,
-    url_path_end: usize,
+    url_suffix_end: usize,
     last_url: Option<&super::UrlRegion>,
 ) -> usize {
     let bytes = text.as_bytes();
@@ -142,12 +142,12 @@ fn pending(
 
     // A word can become an email only while its local part is still legal.
     let local = suffix_start(bytes, local_byte);
-    let continuing_path = url_path_end == len && len > 0
-        || last_url.is_some_and(|url| url.end == len && url.path_start.is_some());
+    let continuing_suffix = url_suffix_end == len && len > 0
+        || last_url.is_some_and(|url| url.end == len && url.has_suffix());
     if local < len
         && len - local <= 64
         && bytes[local] != b'.'
-        && (!continuing_path
+        && (!continuing_suffix
             || URL_SCHEMES.iter().any(|scheme| {
                 scheme
                     .as_bytes()
@@ -158,7 +158,7 @@ fn pending(
         start = start.min(local);
     }
     let domain = suffix_start(bytes, |b| token_byte(b) && b != b'_' || b == b'.');
-    if !continuing_path && domain > 0 && len - domain <= 253 && bytes[domain - 1] == b'@' {
+    if !continuing_suffix && domain > 0 && len - domain <= 253 && bytes[domain - 1] == b'@' {
         let local = suffix_start(&bytes[..domain - 1], local_byte);
         if domain - 1 > local && domain - 1 - local <= 64 {
             start = start.min(local);
@@ -204,7 +204,7 @@ fn pending(
 
     if let Some(url) = last_url
         && url.end == len
-        && url.path_start.is_none()
+        && !url.has_suffix()
     {
         start = start.min(url.start);
     }
@@ -287,13 +287,13 @@ fn write_marker(out: &mut String, kind: SecretKind) {
 
 struct TextPlan {
     cutoff: usize,
-    still_in_url_path: bool,
+    still_in_url_suffix: bool,
     spans: Vec<(usize, usize, SecretKind)>,
 }
 
 impl TextPlan {
-    fn new(vault: &PrivacyVault, text: &str, final_fragment: bool, in_url_path: bool) -> Self {
-        let path_end = if in_url_path {
+    fn new(vault: &PrivacyVault, text: &str, final_fragment: bool, in_url_suffix: bool) -> Self {
+        let suffix_end = if in_url_suffix {
             text.find(url_delimiter).unwrap_or(text.len())
         } else {
             0
@@ -306,13 +306,13 @@ impl TextPlan {
         let mut cutoff = if final_fragment {
             text.len()
         } else {
-            pending(vault, text, path_end, last_url.as_ref())
+            pending(vault, text, suffix_end, last_url.as_ref())
         };
         let unfinished = unfinished_pem(text).filter(|(_, kind)| kind.is_some());
         // A single PEM can contain email-, card-, or token-like text in its body.
         let scan_end = unfinished.map_or(text.len(), |(i, _)| i);
         let mut spans = if may_rewrite(vault, &text[..scan_end]) {
-            find_sensitive_spans(&text[..scan_end], &vault.literals, path_end)
+            find_sensitive_spans(&text[..scan_end], &vault.literals, suffix_end)
         } else {
             Vec::new()
         };
@@ -336,13 +336,17 @@ impl TextPlan {
                 cutoff = i;
             }
         }
-        let still_in_url_path = (in_url_path && cutoff <= path_end)
-            || last_url.is_some_and(|url| {
-                url.path_start.is_some_and(|start| start <= cutoff) && cutoff <= url.end
+        let still_in_url_suffix = (in_url_suffix && cutoff <= suffix_end)
+            || last_url.as_ref().is_some_and(|url| {
+                url.suffix_covers(cutoff)
+                    // An independent candidate later in the retained tail must not
+                    // erase the URL context at the actual emission boundary.
+                    || (cutoff < url.start
+                        && urls_in(text).any(|region| region.suffix_covers(cutoff)))
             });
         Self {
             cutoff,
-            still_in_url_path,
+            still_in_url_suffix,
             spans,
         }
     }
@@ -387,7 +391,7 @@ pub(super) fn rewrite_complete(vault: &PrivacyVault, text: &str, restore: bool) 
 #[derive(Default)]
 pub(super) struct TextWindow {
     pending: String,
-    in_url_path: bool,
+    in_url_suffix: bool,
 }
 
 impl TextWindow {
@@ -398,19 +402,19 @@ impl TextWindow {
         final_fragment: bool,
     ) -> Result<Cow<'a, str>, ()> {
         if self.pending.is_empty() {
-            let plan = TextPlan::new(vault, text, final_fragment, self.in_url_path);
+            let plan = TextPlan::new(vault, text, final_fragment, self.in_url_suffix);
             if text.len() - plan.cutoff > MAX_PENDING_BYTES {
                 return Err(());
             }
             self.pending.push_str(&text[plan.cutoff..]);
-            self.in_url_path = !final_fragment && plan.still_in_url_path;
+            self.in_url_suffix = !final_fragment && plan.still_in_url_suffix;
             return Ok(plan
                 .emit(vault, text, true)
                 .map_or_else(|| Cow::Borrowed(&text[..plan.cutoff]), Cow::Owned));
         }
 
         self.pending.push_str(text);
-        let plan = TextPlan::new(vault, &self.pending, final_fragment, self.in_url_path);
+        let plan = TextPlan::new(vault, &self.pending, final_fragment, self.in_url_suffix);
         if self.pending.len() - plan.cutoff > MAX_PENDING_BYTES {
             return Err(());
         }
@@ -421,12 +425,12 @@ impl TextWindow {
         if self.pending.capacity() > 2 * MAX_PENDING_BYTES {
             self.pending.shrink_to(MAX_PENDING_BYTES);
         }
-        self.in_url_path = !final_fragment && plan.still_in_url_path;
+        self.in_url_suffix = !final_fragment && plan.still_in_url_suffix;
         Ok(Cow::Owned(output))
     }
 
     fn is_pending(&self) -> bool {
-        !self.pending.is_empty() || self.in_url_path
+        !self.pending.is_empty() || self.in_url_suffix
     }
 }
 
@@ -543,6 +547,59 @@ impl DeltaWindow {
         match self {
             Self::Text(window) => window.is_pending(),
             Self::Arguments(window) => window.is_pending(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_tail_keeps_url_suffix_context_when_it_contains_a_later_url() {
+        let first = "https://example.com/pkg@some.test https://second.example";
+        let last = " ordinary";
+        let vault = PrivacyVault::with_literals(vec![
+            "pkg@some.test https://second.example secret".to_owned(),
+        ]);
+        let mut window = TextWindow::default();
+        let mut actual = window.feed(&vault, first, false).unwrap().into_owned();
+        actual.push_str(&window.feed(&vault, last, true).unwrap());
+        assert_eq!(actual, format!("{first}{last}"));
+    }
+
+    #[test]
+    fn authority_boundary_survives_every_two_and_three_fragment_split() {
+        let vault = PrivacyVault::new();
+        for (url, expected) in [
+            (
+                "https://example.com/pkg@1.2.3/index.js",
+                "https://example.com/pkg@1.2.3/index.js",
+            ),
+            (
+                "HTTPS://Admin:P@ss@host:8443/pkg@1.2.3",
+                "HTTPS://{{TOKEN_REDACTED}}@host:8443/pkg@1.2.3",
+            ),
+            (
+                "HTTP://user:pass@host?tag=v1@beta.test",
+                "HTTP://{{TOKEN_REDACTED}}@host?tag=v1@beta.test",
+            ),
+            (
+                "POSTGRES://:pass@[::1]#user@section.test",
+                "POSTGRES://{{TOKEN_REDACTED}}@[::1]#user@section.test",
+            ),
+        ] {
+            for first in 1..url.len() {
+                for second in first..url.len() {
+                    let mut window = TextWindow::default();
+                    let mut actual = String::new();
+                    for part in [&url[..first], &url[first..second], &url[second..]] {
+                        actual.push_str(&window.feed(&vault, part, false).unwrap());
+                    }
+                    actual.push_str(&window.feed(&vault, "", true).unwrap());
+                    assert_eq!(actual, expected, "{url} at {first}, {second}");
+                }
+            }
         }
     }
 }

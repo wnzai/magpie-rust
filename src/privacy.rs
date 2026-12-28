@@ -539,7 +539,7 @@ fn could_be_placeholder_prefix(s: &str) -> bool {
 fn find_sensitive_spans(
     text: &str,
     literals: &[String],
-    url_path_end: usize,
+    url_suffix_end: usize,
 ) -> Vec<(usize, usize, SecretKind)> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
@@ -596,10 +596,10 @@ fn find_sensitive_spans(
     let mut urls = Vec::new();
     for url in urls_in(text) {
         if let Some(at) = url.userinfo_end
-            && !overlaps(&spans, url.authority, at)
-            && !in_placeholder(url.authority, at)
+            && !overlaps(&spans, url.authority.start, at)
+            && !in_placeholder(url.authority.start, at)
         {
-            spans.push((url.authority, at, SecretKind::Token));
+            spans.push((url.authority.start, at, SecretKind::Token));
         }
         urls.push(url);
     }
@@ -685,10 +685,10 @@ fn find_sensitive_spans(
     while let Some(rel) = text[at_pos..].find('@') {
         let at = at_pos + rel;
         at_pos = at + 1;
-        if at >= url_path_end
+        if at >= url_suffix_end
             && !urls
                 .iter()
-                .any(|url| (url.authority..url.end).contains(&at))
+                .any(|url| (url.authority.start..url.end).contains(&at))
             && let Some((start, end)) = match_email_at(bytes, at)
             && !overlaps(&spans, start, end)
             && !in_placeholder(start, end)
@@ -788,10 +788,19 @@ const URL_SCHEMES: &[&str] = &[
 
 struct UrlRegion {
     start: usize,
-    authority: usize,
-    path_start: Option<usize>,
-    userinfo_end: Option<usize>,
+    authority: std::ops::Range<usize>,
     end: usize,
+    userinfo_end: Option<usize>,
+}
+
+impl UrlRegion {
+    fn has_suffix(&self) -> bool {
+        self.authority.end < self.end
+    }
+
+    fn suffix_covers(&self, offset: usize) -> bool {
+        self.has_suffix() && (self.authority.end..=self.end).contains(&offset)
+    }
 }
 
 fn url_scheme_byte(b: u8) -> bool {
@@ -812,23 +821,28 @@ fn urls_in(text: &str) -> impl Iterator<Item = UrlRegion> {
         if !URL_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
             return None;
         }
-        let authority = separator + 3;
-        let end = text[authority..]
+        let authority_start = separator + 3;
+        let remainder = &text[authority_start..];
+        // RFC 3986 §3.2 ends authority at the first slash, question mark, or hash.
+        // In prose it can also end at a whitespace or other URL delimiter.
+        let authority_len = remainder
+            .find(|c| matches!(c, '/' | '?' | '#') || url_delimiter(c))
+            .unwrap_or(remainder.len());
+        let authority_end = authority_start + authority_len;
+        let suffix = &text[authority_end..];
+        let end = suffix
             .find(url_delimiter)
-            .map_or(text.len(), |i| authority + i);
-        let body = &text[authority..end];
-        let path = body.find(['/', '?', '#']);
-        // Take the final @ so raw @ characters in passwords cannot leave a partial credential.
-        let userinfo_end = body[..path.unwrap_or(body.len())]
+            .map_or(text.len(), |i| authority_end + i);
+        // Tolerate unescaped @ inside userinfo by using the last @ in the authority.
+        let userinfo_end = remainder[..authority_len]
             .rfind('@')
             .filter(|&at| at > 0)
-            .map(|at| authority + at);
+            .map(|at| authority_start + at);
         Some(UrlRegion {
             start: scheme_start,
-            authority,
-            path_start: path.map(|i| authority + i),
-            userinfo_end,
+            authority: authority_start..authority_end,
             end,
+            userinfo_end,
         })
     })
 }
@@ -2095,6 +2109,49 @@ pub fn protect_sse_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_credentials_are_confined_to_authority() {
+        let vault = PrivacyVault::new();
+        for url in [
+            "https://example.com/pkg@1.2.3/index.js",
+            "https://cdn.jsdelivr.net/npm/@scope/pkg@1.2.3/dist/index.mjs",
+            "https://example.com/path/user@domain",
+            "https://example.com/?tag=v1@beta",
+            "https://example.com/#user@section",
+            "https://example.com?tag=user@example.test",
+            "https://example.com#user@example.test",
+        ] {
+            let region = urls_in(url).next().unwrap();
+            assert!(region.userinfo_end.is_none(), "{url}");
+            assert_eq!(vault.redact_text(url), (url.to_owned(), 0));
+        }
+
+        for (scheme, authority, suffix) in [
+            ("HTTP://", "user:secret@localhost", "/a@b.test"),
+            ("HTTPS://", "Admin:P@ss@host:8443", "/pkg@1.2.3"),
+            (
+                "POSTGRES://",
+                ":secret@[::1]:5432",
+                "?tag=user@example.test",
+            ),
+            ("postgres://", ":secret@[::1]:5432", "#user@example.test"),
+            ("https://", "user:secret@host", "\u{2003} trailing"),
+        ] {
+            let url = format!("{scheme}{authority}{suffix}");
+            let region = urls_in(&url).next().unwrap();
+            assert_eq!(&url[region.authority.clone()], authority);
+            let at = region.userinfo_end.unwrap();
+            let (redacted, count) = vault.redact_text(&url);
+            assert_eq!(count, 1, "{url}");
+            assert!(
+                redacted.starts_with(&format!("{scheme}{{{{TOKEN_")),
+                "{redacted}"
+            );
+            assert!(redacted.ends_with(&url[at..]), "{redacted}");
+            assert_eq!(vault.restore_text(&redacted, false).0, url);
+        }
+    }
 
     #[test]
     fn redacts_oauth_refresh_tokens_in_text() {

@@ -51,8 +51,22 @@ const URLS: &[(&str, &str, &str)] = &[
     ("ftps://", "user:p'ass%40word", "host/path"),
     ("sftp://", "user:run11-secret", "host/directory"),
     ("HTTPS://", "ghp_xxx", "github.com/org/repo"),
+    ("HTTP://", "uppercase:http-secret", "host"),
+    ("POSTGRES://", "uppercase:pg-secret", "host/db"),
+    ("HTTPS://", URL_USERINFO, "host:8443/pkg@1.2.3"),
 ];
-const SAFE_URLS: &str = "https://example.com/a@b https://example.com/a@b.test https://github.com/org/repo https://example.com?q=a@b.test";
+const SAFE_URLS: &str = concat!(
+    "https://example.com/a@b https://example.com/a@b.test https://github.com/org/repo ",
+    "https://example.com?q=a@b.test ",
+    "https://example.com/pkg@1.2.3/index.js ",
+    "https://cdn.jsdelivr.net/npm/@scope/pkg@1.2.3/dist/index.mjs ",
+    "https://example.com/path/user@domain ",
+    "https://example.com/?tag=v1@beta ",
+    "https://example.com/#user@section",
+);
+const URL_USERINFO: &str = "Admin:P@ss";
+const RAW_AT_URL: &str = "HTTPS://Admin:P@ss@host:8443/pkg@1.2.3";
+const REDACTED_AT_URL: &str = "HTTPS://{{TOKEN_REDACTED}}@host:8443/pkg@1.2.3";
 const LITERAL: &str = "custom🧪/run11=hide";
 const URL_CANARY: &str = "http://only:upstream%40canary@[::1]:8080/a@b.test";
 const URL_SAFE: &str = "http://{{TOKEN_REDACTED}}@[::1]:8080/a@b.test";
@@ -78,8 +92,8 @@ const SPECS: &[(&str, &str)] = &[
 ];
 
 fn canaries() -> (String, String) {
-    let mut raw = format!("🧪\"{URL_CANARY} ");
-    let mut expected = format!("🧪\"{URL_SAFE} ");
+    let mut raw = format!("🧪\"{URL_CANARY} {RAW_AT_URL} ");
+    let mut expected = format!("🧪\"{URL_SAFE} {REDACTED_AT_URL} ");
     for &(secret, kind) in SPECS {
         raw.push_str(secret);
         raw.push_str("❄ ");
@@ -600,6 +614,7 @@ fn assert_private(raw: &str) {
         assert!(!raw.contains(secret), "canary in an SSE frame");
     }
     assert!(!raw.contains("upstream%40canary"));
+    assert!(!raw.contains(URL_USERINFO));
     assert!(!raw.contains("args\\u0040canary"));
     assert!(!raw.contains("run11Args123456789012345"));
     assert!(!raw.contains("RUN11_PARTIAL_KEY_MATERIAL"));
