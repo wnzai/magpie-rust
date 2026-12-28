@@ -20,6 +20,7 @@ fn version(path: &std::path::Path) -> Option<String> {
         .env("TEMP", dir.path())
         .env("TMP", dir.path())
         .current_dir(dir.path())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
@@ -31,7 +32,9 @@ fn version(path: &std::path::Path) -> Option<String> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = stdout.by_ref().take(4096).read_to_end(&mut bytes);
+        if stdout.by_ref().take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
+            return;
+        }
         let _ = sender.send(bytes);
     });
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -43,7 +46,7 @@ fn version(path: &std::path::Path) -> Option<String> {
                 }
                 let bytes = receiver.recv_timeout(Duration::from_millis(100)).ok()?;
                 let value = String::from_utf8(bytes).ok()?.trim().to_owned();
-                return parse_version(value);
+                return parse_version(&value).map(|(a, b, c)| format!("{a}.{b}.{c}"));
             }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
@@ -55,24 +58,23 @@ fn version(path: &std::path::Path) -> Option<String> {
     }
 }
 
-fn parse_version(value: String) -> Option<String> {
-    let value = value.strip_prefix('v').unwrap_or(&value);
-    let mut parts = value.split('.');
-    let parsed = (
-        parts.next()?.parse::<u64>().ok()?,
-        parts.next()?.parse::<u64>().ok()?,
-        parts.next()?.parse::<u64>().ok()?,
-    );
-    (parts.next().is_none()).then_some(format!("{}.{}.{}", parsed.0, parsed.1, parsed.2))
+fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = value.strip_prefix('v').unwrap_or(value).split('.');
+    let mut number = || {
+        let text = parts.next()?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    let parsed = (number()?, number()?, number()?);
+    parts.next().is_none().then_some(parsed)
 }
 
 fn compatible(version: Option<&str>) -> bool {
-    let Some(version) = version else { return false };
-    let mut parts = version.split('.').filter_map(|v| v.parse::<u64>().ok());
-    let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    (major, minor, patch) >= MIN_VERSION
+    version
+        .and_then(parse_version)
+        .is_some_and(|v| v >= MIN_VERSION)
 }
 
 pub(super) fn report() -> Value {
@@ -86,9 +88,9 @@ pub(super) fn report() -> Value {
     };
     let version = version(&path);
     let is_compatible = compatible(version.as_deref());
-    let source = if std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| path.starts_with(d)))
-    {
+    let source = if std::env::var_os("PATH").is_some_and(|p| {
+        std::env::split_paths(&p).any(|d| d.is_absolute() && path.parent() == Some(d.as_path()))
+    }) {
         "path"
     } else {
         "standard"
@@ -103,6 +105,7 @@ pub(super) fn report() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -111,6 +114,14 @@ mod tests {
         assert!(compatible(Some("1.5.0")));
         assert!(compatible(Some("2.0.0")));
         assert!(!compatible(Some("garbage")));
+        for v in [
+            "1.5.0.preview",
+            "1.no.5.0",
+            "+1.5.0",
+            "1.5.0\n/private/path",
+        ] {
+            assert!(!compatible(Some(v)));
+        }
     }
 
     #[test]
