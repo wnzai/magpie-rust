@@ -1216,13 +1216,14 @@ pub struct CachedOAuthEntry {
     pub account_id_header: Option<HeaderValue>,
     refreshed_at: Option<Instant>,
     current_sig: CredentialSig,
+    persisted_registry_sig: CredentialSig,
     known_registry_sigs: Vec<CredentialSig>,
 }
 
 impl CachedOAuthEntry {
     pub fn from_config(config: OAuthConfig) -> Self {
         let sig = CredentialSig::from_cfg(&config);
-        Self::build(config, None, vec![sig])
+        Self::build(config, None, sig.clone(), vec![sig])
     }
 
     fn from_refreshed(
@@ -1245,12 +1246,35 @@ impl CachedOAuthEntry {
             }
             known.push(new_sig);
         }
-        Self::build(config, Some(Instant::now()), known)
+        Self::build(
+            config,
+            Some(Instant::now()),
+            prev_entry.persisted_registry_sig.clone(),
+            known,
+        )
+    }
+
+    fn with_persisted_registry_sig(&self, persisted_registry_sig: CredentialSig) -> Self {
+        let mut next = self.clone();
+        if next.persisted_registry_sig != persisted_registry_sig
+            && !next
+                .known_registry_sigs
+                .contains(&next.persisted_registry_sig)
+        {
+            if next.known_registry_sigs.len() >= 4 {
+                next.known_registry_sigs.remove(0);
+            }
+            next.known_registry_sigs
+                .push(next.persisted_registry_sig.clone());
+        }
+        next.persisted_registry_sig = persisted_registry_sig;
+        next
     }
 
     fn build(
         config: OAuthConfig,
         refreshed_at: Option<Instant>,
+        persisted_registry_sig: CredentialSig,
         known_registry_sigs: Vec<CredentialSig>,
     ) -> Self {
         let effective_expires_at = config.effective_expires_at();
@@ -1272,12 +1296,14 @@ impl CachedOAuthEntry {
             account_id_header,
             refreshed_at,
             current_sig,
+            persisted_registry_sig,
             known_registry_sigs,
         }
     }
 
     fn matches_or_supersedes(&self, from_registry: &OAuthConfig) -> bool {
         self.current_sig.matches(from_registry)
+            || self.persisted_registry_sig.matches(from_registry)
             || self
                 .known_registry_sigs
                 .iter()
@@ -1737,7 +1763,7 @@ impl OAuthManager {
                                 .lock()
                                 .expect("oauth backoff poisoned")
                                 .remove(provider_name);
-                            let new_entry = Arc::new(CachedOAuthEntry::from_refreshed(
+                            let mut new_entry = Arc::new(CachedOAuthEntry::from_refreshed(
                                 refreshed_cfg.clone(),
                                 &latest_entry,
                                 &latest_entry.config,
@@ -1762,7 +1788,23 @@ impl OAuthManager {
                                 })
                                 .await;
                                 match persist_res {
-                                    Ok(Ok(())) => {}
+                                    Ok(Ok(())) => {
+                                        let persisted_entry =
+                                            Arc::new(new_entry.with_persisted_registry_sig(
+                                                new_entry.current_sig.clone(),
+                                            ));
+                                        let mut cache =
+                                            self.cache.write().expect("oauth cache poisoned");
+                                        if cache.get(provider_name).is_some_and(|existing| {
+                                            Arc::ptr_eq(existing, &new_entry)
+                                        }) {
+                                            cache.insert(
+                                                provider_name.to_owned(),
+                                                Arc::clone(&persisted_entry),
+                                            );
+                                            new_entry = persisted_entry;
+                                        }
+                                    }
                                     Ok(Err(err)) => {
                                         crate::paths::write_stderr_line(json!({
                                             "event": "oauth_persist_warning",
@@ -3187,6 +3229,74 @@ mod tests {
                 .refresh_token
                 .as_deref(),
             Some("rt-reimported")
+        );
+    }
+
+    #[test]
+    fn readonly_registry_never_evicts_persisted_sig_across_many_refreshes() {
+        let now = now_unix_s();
+        let disk_cfg = OAuthConfig {
+            provider: OAuthProviderKind::Codex,
+            access_token: Some(fake_jwt(json!({"exp": now + 60}))),
+            refresh_token: Some("rt-disk-0".into()),
+            id_token: None,
+            account_id: None,
+            client_id: None,
+            client_secret: None,
+            token_url: None,
+            expires_at_unix_s: Some(now + 60),
+            plan: None,
+            import_source: Some("codex".into()),
+            extra: BTreeMap::new(),
+        };
+
+        // Simulate 10 consecutive in-memory token refreshes while magpie.json on disk
+        // remains read-only and still holds `disk_cfg` (rt-disk-0).
+        let mut entry = CachedOAuthEntry::from_config(disk_cfg.clone());
+        for i in 1..=10u64 {
+            let next_cfg = OAuthConfig {
+                access_token: Some(fake_jwt(json!({"exp": now + 3600 + i * 60}))),
+                refresh_token: Some(format!("rt-mem-{i}")),
+                expires_at_unix_s: Some(now + 3600 + i * 60),
+                ..disk_cfg.clone()
+            };
+            entry = CachedOAuthEntry::from_refreshed(next_cfg, &entry, &entry.config);
+            assert!(
+                entry.known_registry_sigs.len() <= 4,
+                "known_registry_sigs must stay bounded (got {})",
+                entry.known_registry_sigs.len()
+            );
+            assert!(
+                entry.matches_or_supersedes(&disk_cfg),
+                "stale read-only disk sig must still be superseded after refresh #{i}"
+            );
+        }
+
+        // Verify OAuthManager keeps the latest in-memory token without churning back to disk_cfg.
+        let mgr = OAuthManager::new(None);
+        mgr.cache
+            .write()
+            .unwrap()
+            .insert("codex-oauth".to_owned(), Arc::new(entry));
+        assert_eq!(
+            mgr.current_config("codex-oauth", &disk_cfg)
+                .refresh_token
+                .as_deref(),
+            Some("rt-mem-10")
+        );
+
+        // An actual external re-import with unseen credentials must still supersede.
+        let external = OAuthConfig {
+            access_token: Some(fake_jwt(json!({"exp": now + 9000}))),
+            refresh_token: Some("rt-external-new".into()),
+            expires_at_unix_s: Some(now + 9000),
+            ..disk_cfg
+        };
+        assert_eq!(
+            mgr.current_config("codex-oauth", &external)
+                .refresh_token
+                .as_deref(),
+            Some("rt-external-new")
         );
     }
 }

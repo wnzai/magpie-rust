@@ -512,6 +512,95 @@ pub fn status_providers_live(
     providers
 }
 
+fn configured_budgets_json(
+    registry: &crate::registry::Registry,
+    ledger: &crate::ledger::UsageLedger,
+    now_ms: u128,
+) -> Vec<Value> {
+    let mut budgets = Vec::new();
+    for p in registry.providers.values().filter(|p| p.enabled) {
+        if let (Some(limit), Some(reset)) = (p.quota_limit, p.quota_reset)
+            && limit > 0
+        {
+            let (win_start, win_end) = reset.window(now_ms);
+            let used = ledger.provider_window_usage(&p.name, win_start);
+            let remaining = limit.saturating_sub(used);
+            let used_percent = (((used as f64 / limit as f64) * 100.0) * 10.0).round() / 10.0;
+            let reset_in = (win_end.saturating_sub(now_ms) / 1_000) as u64;
+            budgets.push(json!({
+                "kind": "provider_quota",
+                "name": p.name,
+                "scope": format!("{}_tokens", reset.as_str()),
+                "used": used,
+                "limit": limit,
+                "remaining": remaining,
+                "used_percent": used_percent,
+                "unit": "tokens",
+                "reset_in_seconds": reset_in,
+            }));
+        }
+    }
+    let (day_start, day_end) = crate::share::utc_day_window(now_ms);
+    let (month_start, month_end) = crate::share::utc_month_window(now_ms);
+    for caller in registry.caller_keys.values() {
+        if let Some(daily_limit) = caller.daily_tokens
+            && daily_limit > 0
+        {
+            let (used_tok, _) = ledger.caller_window_usage(&caller.name, day_start);
+            let remaining = daily_limit.saturating_sub(used_tok);
+            let used_percent =
+                (((used_tok as f64 / daily_limit as f64) * 100.0) * 10.0).round() / 10.0;
+            let reset_in = (day_end.saturating_sub(now_ms) / 1_000) as u64;
+            budgets.push(json!({
+                "kind": "caller_daily_tokens",
+                "name": caller.name,
+                "scope": "daily_tokens",
+                "used": used_tok,
+                "limit": daily_limit,
+                "remaining": remaining,
+                "used_percent": used_percent,
+                "unit": "tokens",
+                "reset_in_seconds": reset_in,
+            }));
+        }
+        if let Some(monthly_limit) = caller.monthly_usd
+            && monthly_limit > 0.0
+        {
+            let (_, used_usd) = ledger.caller_window_usage(&caller.name, month_start);
+            let remaining = (monthly_limit - used_usd).max(0.0);
+            let used_percent = (((used_usd / monthly_limit) * 100.0) * 10.0).round() / 10.0;
+            let reset_in = (month_end.saturating_sub(now_ms) / 1_000) as u64;
+            budgets.push(json!({
+                "kind": "caller_monthly_usd",
+                "name": caller.name,
+                "scope": "monthly_usd",
+                "used": (used_usd * 10_000.0).round() / 10_000.0,
+                "limit": monthly_limit,
+                "remaining": (remaining * 10_000.0).round() / 10_000.0,
+                "used_percent": used_percent,
+                "unit": "USD",
+                "reset_in_seconds": reset_in,
+            }));
+        }
+    }
+    budgets
+}
+
+fn extensions_status_json(registry: &crate::registry::Registry) -> Value {
+    let mcp_servers = crate::mcp::status_summary();
+    let plugins = crate::plugin::host_status_summary();
+    let plugin_routes: Vec<Value> = registry
+        .plugin_routes
+        .iter()
+        .map(|(model, route)| route.public_json(model))
+        .collect();
+    json!({
+        "mcp_servers": mcp_servers,
+        "plugins": plugins,
+        "plugin_routes": plugin_routes,
+    })
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct StatusQuery {
     pub flush: Option<String>,
@@ -559,6 +648,8 @@ pub async fn handler(
         &rate_limits,
         now,
     );
+    let budgets = configured_budgets_json(&registry, &state.usage_ledger, now);
+    let extensions = extensions_status_json(&registry);
     let upstreams: Vec<_> = state
         .health
         .iter()
@@ -606,6 +697,8 @@ pub async fn handler(
         "rate_limits": rate_limits,
         "cooldowns": cooldowns,
         "alerts": alerts,
+        "budgets": budgets,
+        "extensions": extensions,
         "sessions": state.sessions.stats_json(),
         "privacy": state.privacy.stats_json(state.privacy_enabled(&registry)),
         "share": {
@@ -679,6 +772,7 @@ pub async fn quota_handler(
         now,
     );
     let by_auth = ledger::by_auth_breakdown(&registry, &snap);
+    let budgets = configured_budgets_json(&registry, &state.usage_ledger, now);
     let oauth_providers: Vec<Value> = status_providers_live(&registry, Some(&state.oauth))
         .into_iter()
         .filter(|p| p["auth"].as_str() == Some("oauth"))
@@ -701,6 +795,7 @@ pub async fn quota_handler(
         "upstream_quotas": upstream_quotas,
         "rate_limits": rate_limits,
         "cooldowns": cooldowns,
+        "budgets": budgets,
         "oauth_providers": oauth_providers,
         "alerts": alerts,
     });

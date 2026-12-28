@@ -10,7 +10,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="manifest" href="site.webmanifest">
 <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0B0D10" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#0B0B0E" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
 <meta property="og:title" content="Magpie-Rust · Independent Rust gateway for coding CLIs">
 <meta property="og:description" content="Route Claude Code, Codex, OpenCode, and Gemini CLI through one local Rust gateway for API keys, local models, or supported OAuth logins, with 429 failover and default-off 503 POST replay. Independent project; not affiliated with yetone/magpie.">
@@ -28,21 +28,21 @@
   --panel: #FFFFFF;
   --panel-0: rgba(255, 255, 255, 0);
   --cmp-shadow: rgba(15, 23, 42, .10);
-  --soft: #F6F8FA;
-  --soft2: #EDF0F4;
-  --line: #DFE4EC;
-  --line2: #C5CDD8;
-  --text: #0B0D10;
+  --soft: #F8FAFC;
+  --soft2: #F1F5F9;
+  --line: #E5E7EB;
+  --line2: #CBD5E1;
+  --text: #0A0A0A;
   --text2: #242A33;
-  --muted: #525B68;
-  --ink: #0B0D10;
+  --muted: #475569;
+  --ink: #0A0A0A;
   --ink-text: #FFFFFF;
-  --hub-bg: #111419;
+  --hub-bg: #0A0A0A;
   --hub-fg: #FFFFFF;
   --accent: #18202C;
   --accent-solid: #18202C;
   --accent-bg: #EEF1F5;
-  --accent-line: #CBD3DE;
+  --accent-line: #CBD5E1;
   --green: #0F6B4A;
   --green-solid: #0F6B4A;
   --green-bg: #EDF8F3;
@@ -65,21 +65,21 @@
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #0B0D10;
-    --panel: #12151B;
-    --panel-0: rgba(18, 21, 27, 0);
+    --bg: #0B0B0E;
+    --panel: #121217;
+    --panel-0: rgba(18, 18, 23, 0);
     --cmp-shadow: rgba(0, 0, 0, .55);
-    --soft: #171B22;
-    --soft2: #20252F;
-    --line: rgba(226, 232, 240, .11);
-    --line2: rgba(226, 232, 240, .22);
-    --text: #F2F4F7;
-    --text2: #D1D7E0;
-    --muted: #94A0B0;
-    --ink: #F2F4F7;
-    --ink-text: #0B0D10;
-    --hub-bg: #1B2029;
-    --hub-fg: #F2F4F7;
+    --soft: #17171E;
+    --soft2: #20202A;
+    --line: rgba(255, 255, 255, .10);
+    --line2: rgba(255, 255, 255, .20);
+    --text: #F4F5F8;
+    --text2: #D1D5DB;
+    --muted: #9CA3AF;
+    --ink: #F8FAFC;
+    --ink-text: #0B0B0E;
+    --hub-bg: #1B1B24;
+    --hub-fg: #F4F5F8;
     --accent: #E2E7EF;
     --accent-solid: #E2E7EF;
     --accent-bg: rgba(226, 232, 240, .08);
@@ -95,30 +95,30 @@
     --red-solid: #DC2626;
     --red-bg: rgba(239, 68, 68, .14);
     --red-line: rgba(248, 113, 113, .40);
-    --dot: rgba(226, 232, 240, .06);
-    --glass: rgba(18, 21, 27, .94);
-    --bar: rgba(11, 13, 16, .88);
+    --dot: rgba(255, 255, 255, .06);
+    --glass: rgba(18, 18, 23, .94);
+    --bar: rgba(11, 11, 14, .88);
     --shadow: 0 24px 60px rgba(0, 0, 0, .52);
     --shadow-s: none;
     color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
-  --bg: #0B0D10;
-  --panel: #12151B;
-  --panel-0: rgba(18, 21, 27, 0);
+  --bg: #0B0B0E;
+  --panel: #121217;
+  --panel-0: rgba(18, 18, 23, 0);
   --cmp-shadow: rgba(0, 0, 0, .55);
-  --soft: #171B22;
-  --soft2: #20252F;
-  --line: rgba(226, 232, 240, .11);
-  --line2: rgba(226, 232, 240, .22);
-  --text: #F2F4F7;
-  --text2: #D1D7E0;
-  --muted: #94A0B0;
-  --ink: #F2F4F7;
-  --ink-text: #0B0D10;
-  --hub-bg: #1B2029;
-  --hub-fg: #F2F4F7;
+  --soft: #17171E;
+  --soft2: #20202A;
+  --line: rgba(255, 255, 255, .10);
+  --line2: rgba(255, 255, 255, .20);
+  --text: #F4F5F8;
+  --text2: #D1D5DB;
+  --muted: #9CA3AF;
+  --ink: #F8FAFC;
+  --ink-text: #0B0B0E;
+  --hub-bg: #1B1B24;
+  --hub-fg: #F4F5F8;
   --accent: #E2E7EF;
   --accent-solid: #E2E7EF;
   --accent-bg: rgba(226, 232, 240, .08);
@@ -134,9 +134,9 @@
   --red-solid: #DC2626;
   --red-bg: rgba(239, 68, 68, .14);
   --red-line: rgba(248, 113, 113, .40);
-  --dot: rgba(226, 232, 240, .06);
-  --glass: rgba(18, 21, 27, .94);
-  --bar: rgba(11, 13, 16, .88);
+  --dot: rgba(255, 255, 255, .06);
+  --glass: rgba(18, 18, 23, .94);
+  --bar: rgba(11, 11, 14, .88);
   --shadow: 0 24px 60px rgba(0, 0, 0, .52);
   --shadow-s: none;
   color-scheme: dark;

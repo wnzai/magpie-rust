@@ -1437,4 +1437,60 @@ describe("extensions panel", () => {
     );
     oldApp.stop();
   });
+
+  it("distinguishes emergency-stop gate=open from unpaired, surfaces OAuth degraded/relogin tags, and renders by_auth", async () => {
+    const mock = structuredClone(runningMock);
+    mock.status.gate = "open";
+    mock.status.providers[0] = {
+      ...mock.status.providers[0],
+      name: "gemini-sub",
+      auth: "oauth",
+      oauth: {
+        provider: "gemini",
+        configured: true,
+        status: "valid",
+        has_refresh_token: true,
+        refresh_health: { state: "relogin_required", last_error_code: "invalid_grant", failure_count: 1 },
+      },
+    };
+    mock.status.providers[1] = {
+      ...mock.status.providers[1],
+      name: "claude-sub",
+      auth: "oauth",
+      oauth: {
+        provider: "claude",
+        configured: true,
+        status: "expiring_soon",
+        has_refresh_token: true,
+        refresh_health: { state: "degraded", last_error_code: "temporarily_unavailable", failure_count: 1 },
+      },
+    };
+    mock.status.usage_ledger.by_auth = {
+      subscription: { requests: 12, input_tokens: 48000, output_tokens: 2000, cost_usd: 0, unpriced_requests: 12 },
+      api_key: { requests: 4, input_tokens: 18000, output_tokens: 1200, cost_usd: 0.42 },
+    };
+    const { app, root } = await mount(mock, ["en"]);
+    expect(root.querySelector('[data-testid="gate"] strong').textContent).toBe("Emergency stop · HTTP 503");
+    expect(root.querySelector('[data-testid="gate"] strong').classList.contains("bad")).toBe(true);
+    expect(root.querySelector('[data-testid="gate-banner"]').textContent).toContain("Emergency stop active");
+    const healthBadges = [...root.querySelectorAll('[data-testid="oauth-health"]')].map((el) => el.textContent);
+    expect(healthBadges).toContain("Relogin required");
+    expect(healthBadges.some((b) => b.includes("temporarily_unavailable"))).toBe(true);
+    expect(root.textContent).toContain("magpie-rust auth import gemini");
+    expect(root.textContent).toContain("magpie-rust auth refresh claude-sub");
+    const authTab = root.querySelector('[data-quota-dim="auth"]');
+    expect(authTab).not.toBeNull();
+    authTab.click();
+    const breakdown = root.querySelector('[data-testid="usage-breakdown"]').textContent;
+    expect(breakdown).toContain("Subscription (OAuth)");
+    expect(breakdown).toContain("API Key");
+    app.stop();
+
+    const unpaired = structuredClone(runningMock);
+    unpaired.status.gate = null;
+    const { app: uApp, root: uRoot } = await mount(unpaired, ["en"]);
+    expect(uRoot.querySelector('[data-testid="gate"] strong').textContent).toBe("Not paired");
+    expect(uRoot.querySelector('[data-testid="gate-banner"]')).toBeNull();
+    uApp.stop();
+  });
 });

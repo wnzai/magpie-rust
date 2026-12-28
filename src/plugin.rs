@@ -96,6 +96,21 @@ pub(crate) struct Route {
     key_env: Option<String>,
 }
 
+impl Route {
+    /// Strictly redacted summary for `/api/status` (never exposes `key_env`).
+    pub(crate) fn public_json(&self, model: &str) -> Value {
+        json!({
+            "model": model,
+            "gateway": self.gateway,
+            "key_required": self.key_env.is_some(),
+        })
+    }
+}
+
+pub(crate) fn host_status_summary() -> Vec<Value> {
+    plugin_host::status_summary()
+}
+
 fn origin(input: &str) -> Result<SocketAddr, &'static str> {
     let invalid = "expected http://127.0.0.1:PORT or http://[::1]:PORT";
     let addr: SocketAddr = input
