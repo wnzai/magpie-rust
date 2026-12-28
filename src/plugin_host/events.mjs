@@ -26,7 +26,13 @@ try {
     const event = JSON.parse(line)
     const result = await middleware.onEvent(event, ctx)
     if (rejected) process.exit(1)
-    await send(result === undefined ? { unchanged: true } : { body: result })
+    await send(
+      result === undefined
+        ? { unchanged: true }
+        : result === null
+          ? { drop: true }
+          : { body: result }
+    )
   }
 } catch {
   process.exit(1)

@@ -135,9 +135,29 @@ On Apple M5, macOS 26.5.1, Bun 1.5.0 and a Rust 1.100.1 debug build, we measured
 | system-prompt request | 32.52 | 49.27 |
 | think-tags response | 23.27 | 33.50 |
 
+### Repair streaming tool arguments
+
+A model can split a file search across chunks and omit quotes around the glob. The client then cannot parse the arguments. Review [fix-tool-args 0.1.7](https://github.com/magpie-community/plugins/tree/3d180bdb8f7b914c62e73e4f6c5d784c27836cfe/packages/fix-tool-args), register it as `repair` using the steps below and enable it. Substitute your digest, upstream URL and model name.
+
+~~~sh
+magpie-rust --home /tmp/check-home serve --listen 127.0.0.1:8787 \
+  --upstream http://127.0.0.1:9000 --middleware repair \
+  --middleware-sha256 REVIEWED_DIGEST --middleware-model demo \
+  --middleware-hook event-tool-calls
+~~~
+
+The same direct streaming Chat restrictions apply. The original `event` mode still edits text only. This separate opt-in exposes tool names, identifiers and potentially sensitive arguments to the plugin. It may hold fragments until the finish event, delaying display. The gateway never executes tools. Keep client approvals enabled and check the final arguments before approval. Discard incomplete calls on malformed or interrupted streams.
+
+On Unix with Python 3.9+, replay the pinned upstream cases from the source directory linked above. The test checks the file digests before running the plugin, compares 49 streams and requires rejection of malformed choices and a stream ending with a pending call. No model account is needed.
+
+~~~sh
+python3 -IB tests/community_stream.py "$(command -v magpie-rust)" "$(command -v bun)" \
+  /path/to/plugins/packages/fix-tool-args
+~~~
+
 ## Offline middleware checks
 
-Review the JS entry and its imports first. Use a single self-contained file for community packages that declare only `magpie.middleware`. Directory registrations use the host's usual entry selection. Use an isolated home consistently and replace REVIEWED_DIGEST with the inspected SHA-256 after review.
+Review the JS entry and its imports first. For a package declaring only `magpie.middleware`, inspect the unpacked directory. A standalone file also works if it has no local imports. Use an isolated home consistently and replace REVIEWED_DIGEST with the inspected SHA-256 after review.
 
 ~~~sh
 magpie-rust --home /tmp/check-home plugin host inspect ./think-tags.middleware.js --json

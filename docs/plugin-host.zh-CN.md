@@ -53,9 +53,29 @@ magpie-rust --home /tmp/check-home serve --listen 127.0.0.1:8787 --upstream http
 | system-prompt 请求钩子 | 32.52 | 49.27 |
 | think-tags 响应钩子 | 23.27 | 33.50 |
 
+### 流式工具参数修复
+
+模型分几次返回文件搜索参数时，偶尔会漏掉通配符两边的引号。客户端拼完参数仍然无法解析，搜索就不会开始。若要使用已审阅的 [fix-tool-args 0.1.7](https://github.com/magpie-community/plugins/tree/3d180bdb8f7b914c62e73e4f6c5d784c27836cfe/packages/fix-tool-args)，按下文流程把它注册为 `repair` 并启用。将示例中的摘要、上游地址和模型名换成实际值。
+
+~~~sh
+magpie-rust --home /tmp/check-home serve --listen 127.0.0.1:8787 \
+  --upstream http://127.0.0.1:9000 --middleware repair \
+  --middleware-sha256 REVIEWED_DIGEST --middleware-model demo \
+  --middleware-hook event-tool-calls
+~~~
+
+仅用于上述直连 Chat 流式请求。普通 `event` 模式仍只改写文本。新模式允许插件看到工具名称、调用标识和参数，参数可能含有私密数据。插件可暂存分片，在收到结束标记时一次返回修复后的调用，因此客户端可能较晚才显示工具。网关不执行工具。保留客户端的审批步骤，并在批准前核对最终参数。遇到非法流结构或中断，请勿执行残缺的调用。
+
+在 Unix 上用 Python 3.9 或更新版本重放上游样例。最后一个路径指向上面固定版本的源码目录。脚本只运行已核对摘要的插件，检查 49 条流式结果，另有两条必须被拒绝，分别是选项结构非法、工具调用尚未返回就结束的流。无需模型账号。
+
+~~~sh
+python3 -IB tests/community_stream.py "$(command -v magpie-rust)" "$(command -v bun)" \
+  /path/to/plugins/packages/fix-tool-args
+~~~
+
 ## 离线检查
 
-先审阅中间件源码、所有导入和依赖。社区插件若只在 `magpie.middleware` 声明入口，可直接注册独立的 `.middleware.js` 文件。包含本地依赖的目录沿用宿主的入口选择规则。以下命令使用同一个隔离目录。核对入口和源码后，将 REVIEWED_DIGEST 换成检查输出的完整 SHA-256。
+先审阅中间件源码、所有导入和依赖。社区包只在 `magpie.middleware` 声明入口时，可直接检查解包后的目录。没有本地依赖时，也可单独注册 `.middleware.js` 文件。以下命令使用同一个隔离目录。核对入口和源码后，将 REVIEWED_DIGEST 换成检查输出的完整 SHA-256。
 
 ~~~sh
 magpie-rust --home /tmp/check-home plugin host inspect ./think-tags.middleware.js --json

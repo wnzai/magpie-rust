@@ -1,3 +1,4 @@
+mod tool_calls;
 use super::{Approval, Result, worker};
 use crate::{Gateway, sse::MAX_EVENT_BYTES, usage::Chunk};
 use futures_util::{Stream, StreamExt, pin_mut};
@@ -7,18 +8,33 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
 };
+use tool_calls::ToolCallBudget;
 
 const FAILED: &str = "middleware_event_failed";
 const INVALID: &str = "middleware_invalid_event";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Content,
+    ToolCalls,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Keep,
+    Drop,
+}
 
 pub(crate) struct Worker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     child: worker::Worker,
+    scope: Scope,
+    budget: ToolCallBudget,
 }
 
 impl Worker {
-    pub(super) async fn start(approval: &Approval, options: &Value) -> Result<Self> {
+    pub(super) async fn start(approval: &Approval, options: &Value, scope: Scope) -> Result<Self> {
         let (child, stdin, stdout) = worker::spawn_script(
             approval,
             include_str!("events.mjs"),
@@ -29,8 +45,11 @@ impl Worker {
             stdin,
             stdout: BufReader::new(stdout.ok_or(FAILED)?),
             child,
+            scope,
+            budget: ToolCallBudget::default(),
         };
         if worker.exchange(None).await? != json!({"ready":true}) {
+            worker.child.stop().await;
             return Err(FAILED);
         }
         Ok(worker)
@@ -83,20 +102,37 @@ impl Worker {
                 let mut chunk = event?;
                 let result = async {
                     binding.check_active()?;
-                    self.edit(&mut chunk).await?;
-                    binding.check_active()
+                    let action = self.edit(&mut chunk).await?;
+                    binding.check_active()?;
+                    Ok(action)
                 }.await;
-                if let Err(reason) = result {
-                    report_error(reason);
-                    Err(io::Error::other(reason))?;
+                match result {
+                    Ok(Action::Keep) => yield chunk,
+                    Ok(Action::Drop) => continue,
+                    Err(reason) => {
+                        self.child.stop().await;
+                        report_error(reason);
+                        Err(io::Error::other(reason))?;
+                    }
                 }
-                yield chunk;
+            }
+            if self.scope == Scope::ToolCalls && self.budget.has_unreleased_holds() {
+                self.child.stop().await;
+                report_error(INVALID);
+                Err(io::Error::other(INVALID))?;
             }
             self.child.stop().await;
         }
     }
 
-    async fn edit(&mut self, chunk: &mut Chunk) -> Result<()> {
+    async fn edit(&mut self, chunk: &mut Chunk) -> Result<Action> {
+        match self.scope {
+            Scope::Content => self.edit_content(chunk).await.map(|()| Action::Keep),
+            Scope::ToolCalls => self.edit_tool_calls(chunk).await,
+        }
+    }
+
+    async fn edit_content(&mut self, chunk: &mut Chunk) -> Result<()> {
         let Some(body) = event_body(chunk)? else {
             return Ok(());
         };
@@ -170,9 +206,6 @@ impl Worker {
     }
 }
 
-// A streaming validator can return token counts without retaining a JSON
-// tree. Materialize it only for an enabled event hook, preserving raw bytes
-// and the original usage accounting when the hook leaves the event alone.
 fn event_body(chunk: &mut Chunk) -> Result<Option<&mut Value>> {
     if chunk.parsed.is_none() {
         let raw = chunk

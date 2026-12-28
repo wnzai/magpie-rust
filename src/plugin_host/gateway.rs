@@ -14,6 +14,7 @@ enum Hook {
     Response,
     Both,
     Event,
+    EventToolCalls,
 }
 
 #[derive(Args)]
@@ -91,7 +92,7 @@ impl Binding {
                 Hook::Request => json!(["onRequest"]),
                 Hook::Response => json!(["onResponse"]),
                 Hook::Both => json!(["onRequest", "onResponse"]),
-                Hook::Event => unreachable!(),
+                Hook::Event | Hook::EventToolCalls => unreachable!(),
             };
             let input = json!({"hook":"check","body":hooks}).to_string();
             let result =
@@ -113,7 +114,7 @@ impl Binding {
     }
 
     pub(crate) fn event_enabled(&self) -> bool {
-        matches!(self.hook, Hook::Event)
+        matches!(self.hook, Hook::Event | Hook::EventToolCalls)
     }
 
     pub(crate) fn check_active(&self) -> Result<()> {
@@ -225,7 +226,12 @@ impl Binding {
 
     pub(crate) async fn open_events(&self) -> Result<super::events::Worker> {
         self.check_active()?;
-        super::events::Worker::start(&self.approval, &self.options).await
+        let scope = match self.hook {
+            Hook::Event => super::events::Scope::Content,
+            Hook::EventToolCalls => super::events::Scope::ToolCalls,
+            _ => return Err("middleware event hook is not enabled"),
+        };
+        super::events::Worker::start(&self.approval, &self.options, scope).await
     }
 
     pub(crate) async fn response(&self, bytes: &Bytes) -> Result<Bytes> {
