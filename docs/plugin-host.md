@@ -6,9 +6,11 @@
 
 [Gateway middleware](#gateway-middleware) · [Offline middleware checks](#offline-middleware-checks) · [中文说明](plugin-host.zh-CN.md)
 
-The optional host exposes a single local OpenCode plugin over MCP stdio. It needs a separately installed Bun executable on an absolute `PATH` entry (with a verified macOS GUI fallback described below). Gateway middleware is off by default. The original Magpie inventory and loopback routes remain available under [plugin bridge](plugin-bridge.md).
+The optional host exposes a single local OpenCode plugin over MCP stdio. It needs Bun. Use an existing installation or set up the private runtime below. Gateway middleware is off by default. The original Magpie inventory and loopback routes remain available under [plugin bridge](plugin-bridge.md).
 
 ### Bun executable lookup and recovery
+
+Check with `magpie-rust plugin host bun --json`. If missing, run `magpie-rust plugin host setup-bun`, then check again. Only setup downloads Bun 1.5.0 from GitHub. It verifies both the archive and executable against pinned SHA-256 values before replacing the managed copy under `~/.magpie-rust-bun`. This per-user fallback comes after PATH and the macOS locations below. It does not change PATH or override an older Bun already on PATH. The diagnostic runs the selected executable with `--version`, so use trusted PATH entries.
 
 The host always searches absolute entries on `PATH` first and never modifies `PATH` globally or exposes `HOME` to plugin workers or ordinary stdio MCP backends.
 
@@ -20,7 +22,7 @@ On macOS, GUI apps launched through LaunchServices inherit a minimal system `PAT
 
 The host never searches the project working directory, `--home` / `MAGPIE_RUST_HOME`, `MAGPIE_RUST_CONFIG`, relative `PATH` entries, or plugin files. Every macOS fallback candidate must be a regular, non-setuid/setgid executable owned by the current user or `root`, not world-writable, with non-world-writable directories owned by the current user or `root` and any symlinks staying inside its install prefix (`~/.bun`, `/opt/homebrew`, or `/usr/local`). If no safe binary can be verified, the host refuses to launch it and reports `bun_unavailable`: install Bun in a standard location with safe ownership/permissions or put a trusted Bun directory on `PATH`, then retry.
 
-**Trust the whole package before using it.** Bun runs with your OS privileges. The host clears the inherited environment, sets a temporary home and working directory, and disables automatic package installation and dotenv loading. These measures do not sandbox code. A plugin can access your files, network and subprocesses. Its descendants can outlive it. Review the source, imports and dependencies, and give the resulting MCP server only to callers you trust.
+**Trust the whole package before using it.** Bun runs with your OS privileges. The host clears the inherited environment, sets a temporary home and working directory, and disables automatic package installation and dotenv loading. These measures do not sandbox code. A plugin can access your files, network and subprocesses. The supervisor sweeps the Unix process group or closes a Windows job on worker exit or cancellation. Processes outside that group or job can survive. This does not restrict filesystem or network access. Review the source, imports and dependencies, and give the resulting MCP server only to callers you trust.
 
 A self-contained package may declare a local JS/TS entry in `package.json` under `magpie.middleware`. The host checks existing exports, main and index candidates first. Inspect the selected entry and digest before trusting it. Unpacking never runs install scripts, applies plugin options or grants permission to run. An offline case suite does not verify streaming behavior.
 
@@ -187,7 +189,7 @@ magpie-rust --home /tmp/check-home plugin host enable --name tags
 magpie-rust --home /tmp/check-home plugin host check-middleware --name tags --cases ./cases.json --json
 ~~~
 
-The host checks the enabled approval against a private source copy and runs the suite in one fresh Bun process. It clears the environment, disables auto-install and dotenv loading, discards logs and kills the worker on timeout. The default is 30 seconds for the whole suite. Use `--timeout` with 1–600 seconds. **Bun runs with your OS privileges.** Offline means the host makes no gateway calls. Code can still access files, network and subprocesses, and descendants can survive the timeout. Use reviewed code and synthetic data.
+The host checks the enabled approval against a private source copy and runs the suite in one fresh Bun process. It clears the environment, disables auto-install and dotenv loading, discards logs and kills the worker on timeout. The default is 30 seconds for the whole suite. Use `--timeout` with 1–600 seconds. **Bun runs with your OS privileges.** Offline means the host makes no gateway calls. Code can still access files, network and subprocesses, and detached processes can survive the timeout. Use reviewed code and synthetic data.
 
 The cases file is a regular JSON file up to 4 MiB. The worker result has the same limit. Use a nonempty array with a nonblank `name` and at least one request, event or response per case. A separate file is data outside the approval digest. A file inside an approved directory participates in its digest.
 
