@@ -263,7 +263,16 @@ fn remove_keeping_comments(doc: &mut DocumentMut, name: &str) {
     let Some(at) = keys.iter().position(|k| k == name) else {
         return;
     };
-    let prefix = text_of(root.key(name).and_then(|k| k.leaf_decor().prefix()));
+    let mut prefix = text_of(root.key(name).and_then(|k| k.leaf_decor().prefix()));
+    // A comment at the end of the removed line becomes a line of its own.
+    let mut trailing = Vec::new();
+    if let Some(v) = root.get(name).and_then(Item::as_value) {
+        push_text(&text_of(v.decor().suffix()), &mut trailing);
+    }
+    for c in trailing {
+        prefix.push_str(&c);
+        prefix.push('\n');
+    }
     root.remove(name);
     move_prefix(doc, &prefix, &keys[at + 1..]);
 }
@@ -429,6 +438,34 @@ mod tests {
 
     /// A config with comments, a user provider, a profile and a big integer.
     const ORIG: &str = "# my codex settings\nmodel = \"o3\" # chosen by hand\nmodel_provider = \"openai\"\napproval_policy = \"on-request\"\nopenai_base_url = \"https://relay.example.invalid/v1\"\nhistory_max = 123456789012345678\n\n[model_providers.corp]\nname = \"Corp\" # internal\nbase_url = \"https://corp.example.invalid/v1\"\nenv_key = \"CORP_KEY\"\n\n[profiles.fast]\nmodel = \"o4-mini\"\n";
+
+    #[test]
+    fn the_test_wiring_matches_the_real_codex_patch() {
+        let addr: SocketAddr = ADDR.parse().unwrap();
+        let crlf = ORIG.replace('\n', "\r\n");
+        for orig in [
+            "",
+            ORIG,
+            "[model_providers]\n",
+            crlf.as_str(),
+            "[[skills]]\nname = \"a\"\n",
+        ] {
+            for target in [None, Some("demo/m"), Some("demo/*")] {
+                let real = super::super::serialized_patch(
+                    "codex",
+                    (!orig.is_empty()).then_some(orig.as_bytes()),
+                    addr,
+                    target,
+                )
+                .unwrap();
+                assert_eq!(
+                    String::from_utf8(real).unwrap(),
+                    wire(orig, target),
+                    "{orig:?} {target:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn untouched_files_come_back_exactly() {
@@ -621,7 +658,7 @@ mod tests {
         match run(Some(orig), &installed, &current) {
             Ok(r) => {
                 let out = text(r);
-                for c in ["# my note", "# about the provider"] {
+                for c in ["# my note", "# trailing note", "# about the provider"] {
                     assert!(out.contains(c), "{c}: {out}");
                 }
                 let doc: DocumentMut = out.parse().unwrap();
@@ -630,8 +667,7 @@ mod tests {
                 assert_eq!(doc["profiles"]["fast"]["model"].as_str(), Some("o4-mini"));
                 assert!(!out.contains("demo/m"));
             }
-            // a comment that cannot be kept is a refusal, never a silent loss
-            Err(e) => assert!(e.contains("comment"), "{e}"),
+            Err(e) => panic!("{e}"),
         }
         // a comment on a key put back to its original value stays with it
         let installed = wire(ORIG, Some("demo/m"));
