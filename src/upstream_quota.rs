@@ -370,11 +370,14 @@ pub fn fetch_all(reg: &Registry) -> Vec<UpstreamQuotaResult> {
     else {
         return Vec::new();
     };
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+    let proxy = crate::upstream_proxy::UpstreamProxy::load_effective().unwrap_or_default();
+    let Ok(client) = proxy
+        .apply_to_builder(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT),
+        )
         .build()
     else {
         return Vec::new();

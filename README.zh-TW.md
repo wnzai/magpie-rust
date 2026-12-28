@@ -446,6 +446,7 @@ magpie-rust serve
 | --- | --- | --- |
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | 必填 |
+| `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off`（預設直連；支援 `env`、`off` 或 `http://`/`https://` 代理 URL，不含 SOCKS；本機回送位址永遠略過代理，`up` 會持久化此設定） |
 | `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |

@@ -343,10 +343,14 @@ pub struct Health(Mutex<Option<Value>>);
 
 impl Health {
     /// Probes the upstream with a TCP connect now and then every 10 s.
-    pub async fn watch(self: Arc<Self>, upstream: Url) {
+    pub async fn watch(
+        self: Arc<Self>,
+        upstream: Url,
+        upstream_proxy: crate::upstream_proxy::UpstreamProxy,
+    ) {
         let mut warned = false;
         loop {
-            let probe = probe(&upstream).await;
+            let probe = probe_with_proxy(&upstream, &upstream_proxy).await;
             let reachable = probe["reachable"] == true;
             if !reachable && !warned {
                 crate::paths::write_stderr_line(json!({
@@ -374,7 +378,39 @@ impl Health {
     }
 }
 
-pub async fn probe(upstream: &Url) -> Value {
+pub async fn probe_with_proxy(
+    upstream: &Url,
+    upstream_proxy: &crate::upstream_proxy::UpstreamProxy,
+) -> Value {
+    if let Some(proxy_url) = upstream_proxy.proxy_for_url(upstream) {
+        let redacted_proxy = crate::upstream_proxy::redact_proxy_url(&proxy_url);
+        let host = proxy_url
+            .host_str()
+            .unwrap_or_default()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        let port = proxy_url.port_or_known_default().unwrap_or(80);
+        let started = Instant::now();
+        let connect = tokio::net::TcpStream::connect((host.as_str(), port));
+        let error = match tokio::time::timeout(Duration::from_secs(3), connect).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) => Some(format!(
+                "upstream proxy {redacted_proxy} unreachable: {err}"
+            )),
+            Err(_) => Some(format!(
+                "upstream proxy {redacted_proxy} timed out after 3 s"
+            )),
+        };
+        return json!({
+            "reachable": error.is_none(),
+            "target": format!("{host}:{port}"),
+            "via_proxy": redacted_proxy,
+            "connect_ms": error.is_none().then(|| (started.elapsed().as_secs_f64() * 1e4).round() / 10.0),
+            "error": error,
+            "checked_unix_ms": now_ms(),
+        });
+    }
     let host = upstream
         .host_str()
         .unwrap_or_default()
@@ -674,6 +710,7 @@ pub async fn handler(
         "config": {
             "listen": state.listen.to_string(),
             "upstream": config.upstream.as_ref().map(|url| url.origin().ascii_serialization()),
+            "upstream_proxy": state.upstream_proxy.redacted_display(),
             "max_request_bytes": config.max_request_bytes,
             "max_task_requests": config.max_task_requests,
             "max_task_input_bytes": config.max_task_input_bytes,

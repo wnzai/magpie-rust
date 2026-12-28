@@ -2773,10 +2773,13 @@ fn run_auth_refresh(provider_name: &str, as_json: bool) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start async runtime: {e}"))?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(REFRESH_TIMEOUT)
+    let proxy = crate::upstream_proxy::UpstreamProxy::load_effective().unwrap_or_default();
+    let client = proxy
+        .apply_to_builder(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(REFRESH_TIMEOUT),
+        )
         .build()
         .map_err(|e| e.to_string())?;
 

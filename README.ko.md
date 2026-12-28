@@ -496,6 +496,7 @@ cargo run --release --locked --example overhead -- target/release/magpie-rust
 | --- | --- | --- |
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | 필수 |
+| `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off` (기본은 직접 연결; `env`로 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` 사용 또는 `http://`/`https://` URL 지정, SOCKS 미지원, 루프백은 항상 우회, `up`에서 영속화) |
 | `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |

@@ -535,6 +535,7 @@ magpie-rust serve
 | --- | --- | --- |
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | 必填 |
+| `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off`（默认直连；支持 `env`、`off` 或 `http://`/`https://` 代理 URL） |
 | `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |
@@ -552,6 +553,8 @@ magpie-rust serve
 | `--openai-api-key` | `MAGPIE_RUST_OPENAI_API_KEY` | 未设置（仅限 CLI/环境变量） |
 
 所有布尔环境变量（`MAGPIE_RUST_SHARED_IDEMPOTENCY`、`MAGPIE_RUST_FAILOVER_ON_5XX`、`MAGPIE_RUST_PERSIST_SESSIONS`、`MAGPIE_RUST_PRIVACY`、`MAGPIE_RUST_SHARE`、`MAGPIE_RUST_REQUIRE_KEY_LOCAL`、`MAGPIE_RUST_NO_UPDATE_CHECK`）均接受 `true`/`false`、`1`/`0`、`yes`/`no`（不区分大小写）。
+
+**上游代理：** 网关默认直连上游（忽略 shell 中的 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`，避免残留死代理卡死网关）。如需走代理出网，可在 `up`/`serve` 传 `--upstream-proxy env`（读取标准 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`）或 `--upstream-proxy http://proxy:8080`（仅支持 `http://`/`https://`，为控制体积不包含 SOCKS），或设置环境变量 `MAGPIE_RUST_UPSTREAM_PROXY`。访问 `127.0.0.1`/`localhost`/`::1` 永远不走代理；`magpie-rust up --upstream-proxy ...` 会持久化该设置，重启后仍生效（传 `--upstream-proxy off` 可关闭）。代理凭据不会出现在 502 错误、日志、`quota` 或 `doctor` 输出中。
 
 任务级预算需要请求带上 `X-Magpie-Task-Id`。标识由 1 到 64 个 ASCII 字母、数字、点、连字符或下划线组成，无效标识返回 400。
 

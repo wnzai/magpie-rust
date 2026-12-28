@@ -28,16 +28,22 @@ fn entry(root: &Path, pkg: &Value) -> Result<PathBuf> {
         pick(&exports["."]),
         exports.as_str().map(PathBuf::from),
     ];
-    for candidate in candidates.into_iter().flatten().chain(
-        [
-            "index.ts",
-            "index.tsx",
-            "index.js",
-            "index.mjs",
-            "index.cjs",
-        ]
-        .map(PathBuf::from),
-    ) {
+    for candidate in candidates
+        .into_iter()
+        .flatten()
+        .chain(
+            [
+                "index.ts",
+                "index.tsx",
+                "index.js",
+                "index.mjs",
+                "index.cjs",
+            ]
+            .map(PathBuf::from),
+        )
+        // Keep existing approvals stable when a package has both entry styles.
+        .chain(pkg["magpie"]["middleware"].as_str().map(PathBuf::from))
+    {
         if candidate
             .components()
             .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))

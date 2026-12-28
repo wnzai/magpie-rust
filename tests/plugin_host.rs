@@ -244,13 +244,21 @@ fn middleware_hooks_assertions_and_failures() {
 }
 
 fn archive(home: &Path, entries: &[(&str, u8)]) -> String {
+    archive_with_manifest(
+        home,
+        entries,
+        r#"{"name":"test","version":"1.0.0","scripts":{"postinstall":"touch ran"},"dependencies":{"fake":"1"}}"#,
+    )
+}
+
+fn archive_with_manifest(home: &Path, entries: &[(&str, u8)], manifest: &str) -> String {
     let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for (name, kind) in entries {
         let data = match *name {
-            "package/package.json" => {
-                r#"{"name":"test","version":"1.0.0","scripts":{"postinstall":"touch ran"},"dependencies":{"fake":"1"}}"#
+            "package/package.json" => manifest,
+            "package/repair.middleware.js" | "package/index.js" => {
+                "throw Error('must never execute')"
             }
-            "package/index.js" => "throw Error('must never execute')",
             _ => "",
         };
         let mut header = tar::Header::new_ustar();
@@ -267,6 +275,68 @@ fn archive(home: &Path, entries: &[(&str, u8)]) -> String {
 }
 
 const PACKAGE: &[(&str, u8)] = &[("package/package.json", b'0'), ("package/index.js", b'0')];
+
+#[test]
+fn middleware_package_entry_is_a_reviewed_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join("community");
+    fs::create_dir(&dir).unwrap();
+    let manifest = dir.join("package.json");
+    let inspect = |ok| cli(home, &["inspect", dir.to_str().unwrap()], ok);
+    let declare = |entry: Value| {
+        fs::write(
+            &manifest,
+            json!({"name":"review","version":"1.0.0","magpie":{"middleware":entry}}).to_string(),
+        )
+        .unwrap()
+    };
+    fs::write(
+        dir.join("repair.middleware.js"),
+        "throw Error('not executed')",
+    )
+    .unwrap();
+    fs::write(home.join("outside.js"), "throw Error('outside')").unwrap();
+    for bad in [
+        json!("../outside.js"),
+        json!(home.join("outside.js")),
+        json!("missing.js"),
+        json!(true),
+    ] {
+        declare(bad);
+        inspect(false);
+    }
+    declare(json!("./repair.middleware.js"));
+    let approved = inspect(true);
+    let integrity = archive_with_manifest(
+        home,
+        &[
+            ("package/package.json", b'0'),
+            ("package/repair.middleware.js", b'0'),
+        ],
+        &fs::read_to_string(&manifest).unwrap(),
+    );
+    let report = cli(
+        home,
+        &[
+            "unpack",
+            home.join("test.tgz").to_str().unwrap(),
+            "--dir",
+            home.join("unpacked").to_str().unwrap(),
+            "--integrity",
+            &integrity,
+        ],
+        true,
+    );
+    assert_eq!(report["source"]["entry"], "./repair.middleware.js");
+    assert_eq!(report["manifest_fields_to_review"], json!(["magpie"]));
+    assert_eq!(approved["entry"], "./repair.middleware.js");
+    assert_eq!(cli(home, &["list"], true)["plugins"], json!([]));
+    fs::write(dir.join("index.mjs"), "export default {}").unwrap();
+    let prior = inspect(true);
+    assert_eq!(prior["entry"], "index.mjs");
+    assert_ne!(prior["sha256"], approved["sha256"]);
+}
 
 #[test]
 fn unpack_requires_integrity_and_separate_approval() {
@@ -514,6 +584,19 @@ fn bun_stdio_execution_and_failures() {
               if (op === "wait") while(true) {}
               if (op === "exit") process.exit(42)
               if (op === "throw") throw Error("sensitive")
+              if (op === "soldOut") return {isError:true, content:[{type:"text",text:"sold out"}], debug:"sensitive"}
+              if (op === "stock") return {isError:false, structuredContent:{available:42}, content:[{type:"text",text:"42 left"},{type:"text",text:"in stock"}]}
+              if (op === "structured") return {structuredContent:{available:0},content:[], debug:"sensitive"}
+              if (op === "emptyError") return {isError:true,content:[]}
+              if (op === "blankDoc") return {isError:false,id:7,content:[]}
+              if (op === "mixDoc") return {isError:false,id:7,content:[{type:"text",text:"intro"},{type:"code",body:"1+1"}]}
+              if (op === "doc") return {isError:false,id:7,content:{body:"hello"}}
+              if (op === "lines") return {isError:false,content:["a","b"]}
+              if (op === "mix") return {isError:true,content:[{type:"text",text:"caption"},{type:"image",data:"abc"}]}
+              if (op === "bare") return {isError:true,debug:"sensitive"}
+              if (op === "blank") return {output:"",structuredContent:{available:3}}
+              if (op === "body") return {isError:false,id:7,content:"hello"}
+              if (op === "plain") return {isError:false,available:5}
               return {op}
             }}
         }})}
@@ -584,7 +667,27 @@ fn bun_stdio_execution_and_failures() {
         serde_json::from_str::<Value>(&line).unwrap()
     };
     let mut frames = vec![read(), read()];
-    for op in ["exit", "throw", "wait", "wait", "wait", "ok"] {
+    for op in [
+        "exit",
+        "throw",
+        "wait",
+        "wait",
+        "wait",
+        "ok",
+        "soldOut",
+        "stock",
+        "structured",
+        "emptyError",
+        "blankDoc",
+        "mixDoc",
+        "doc",
+        "lines",
+        "mix",
+        "bare",
+        "blank",
+        "body",
+        "plain",
+    ] {
         writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":op,"method":"tools/call","params":{"name":"local_run","arguments":{"op":op}}})).unwrap();
         frames.push(read());
         #[cfg(unix)]
@@ -605,7 +708,7 @@ fn bun_stdio_execution_and_failures() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
-    assert_eq!(frames.len(), 8);
+    assert_eq!(frames.len(), 21);
     assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(frames[1]["result"]["tools"][0]["name"], "local_run");
     for frame in &frames[2..7] {
@@ -618,6 +721,48 @@ fn bun_stdio_execution_and_failures() {
         );
     }
     assert_eq!(frames[7]["result"]["content"][0]["text"], r#"{"op":"ok"}"#);
+    let by_id = |id: &str| &frames.iter().find(|frame| frame["id"] == id).unwrap()["result"];
+    assert_eq!(
+        by_id("soldOut"),
+        &json!({"isError":true,"content":[{"type":"text","text":"sold out"}]})
+    );
+    assert_eq!(by_id("stock")["isError"], false);
+    assert_eq!(by_id("stock")["structuredContent"], json!({"available":42}));
+    assert_eq!(by_id("stock")["content"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        by_id("structured")["structuredContent"],
+        json!({"available":0})
+    );
+    assert_eq!(
+        by_id("structured")["content"][0]["text"],
+        r#"{"available":0}"#
+    );
+    for (op, content) in [
+        ("doc", json!({"body":"hello"})),
+        ("lines", json!(["a", "b"])),
+        ("body", json!("hello")),
+    ] {
+        let record: Value =
+            serde_json::from_str(by_id(op)["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(record["content"], content);
+    }
+    for op in ["blankDoc", "mixDoc"] {
+        let record: Value =
+            serde_json::from_str(by_id(op)["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(record["id"], 7);
+        if op == "mixDoc" {
+            assert_eq!(record["content"][1]["body"], "1+1");
+        }
+    }
+    assert_eq!(by_id("mix")["content"][0]["text"], "caption");
+    assert_eq!(by_id("mix")["isError"], true);
+    assert_eq!(by_id("bare")["isError"], true);
+    assert_eq!(by_id("blank")["content"][0]["text"], r#"{"available":3}"#);
+    assert_eq!(by_id("emptyError")["isError"], true);
+    assert_eq!(
+        by_id("plain")["content"][0]["text"],
+        r#"{"isError":false,"available":5}"#
+    );
     assert!(marker.exists());
 }
 

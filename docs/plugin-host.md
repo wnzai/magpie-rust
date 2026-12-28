@@ -20,6 +20,8 @@ The host never searches the project working directory, `--home` / `MAGPIE_RUST_H
 
 **Trust the whole package before using it.** Bun runs with your OS privileges. The host clears the inherited environment, sets a temporary home and working directory, and disables automatic package installation and dotenv loading. These measures do not sandbox code. A plugin can access your files, network and subprocesses. Its descendants can outlive it. Review the source, imports and dependencies, and give the resulting MCP server only to callers you trust.
 
+A self-contained package may declare a local JS/TS entry in `package.json` under `magpie.middleware`. The host checks existing exports, main and index candidates first. Inspect the selected entry and digest before trusting it. Unpacking never runs install scripts, applies plugin options or grants permission to run. An offline case suite does not verify streaming behavior.
+
 ## Review a local npm tarball
 
 Use a local archive and the exact SHA-512 integrity value from a trusted release record. Choose a fresh directory inside an existing parent you control. For the calc release below, substitute your paths and the full integrity string.
@@ -75,6 +77,10 @@ Uninstall removes the registration, leaving the source under your control.
 The host selects exports["./server"], main, exports["."] or an index file in that order. It accepts server factories exported as functions or as objects with a server function. A factory returns a tool map with description, args and execute. Supported argument forms are JSON Schema objects and common Zod v3/v4 shapes and objects. Zod parses arguments and applies defaults before execute. For plain JSON Schema the host checks required fields and the tool handles further validation.
 
 Strings, output strings, text content arrays and JSON results become MCP text. Calls have a temporary directory, worktree, abort signal and empty identity strings. There is no shared JS session, agent client API, skills library, media attachment conversion or per-agent policy. The MCP host supports tools only.
+
+### Tool results
+
+For a failed inventory lookup, return `{ isError: true, content: [{ type: "text", text: "Item not found" }] }`. This lets the client distinguish a failed lookup from a successful one with zero stock. For a successful lookup, a plugin can supply both text and an object in `structuredContent`. Without text, the host also renders the object as JSON for text-only clients. Ordinary JSON values keep their text representation.
 
 ## Switch versions without updating Magpie-Rust / 单独更新与回退
 
