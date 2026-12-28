@@ -1129,12 +1129,7 @@ fn load_with_stamp_if_changed_unlocked(
     let Some(text) = maybe_text else {
         return Ok(Some((None, None, Registry::default())));
     };
-    let reg = serde_json::from_str(&text).map_err(|e| {
-        format!(
-            "invalid {}: {e}. Fix this file or restore magpie.json from a backup.",
-            path.display()
-        )
-    })?;
+    let reg = parse_registry(path, &text)?;
     Ok(Some((stamp, hash, reg)))
 }
 
@@ -1495,11 +1490,20 @@ where
 /// Both partial editors must compute their changes from the same locked snapshot.
 type RegistryDocument = BTreeMap<String, Box<RawValue>>;
 
+fn parse_registry(path: &Path, text: &str) -> Result<Registry, String> {
+    serde_json::from_str(text).map_err(|e| {
+        format!(
+            "invalid {}: {e}. Fix this file or restore magpie.json from a backup.",
+            path.display()
+        )
+    })
+}
+
 fn read_registry_document(path: &Path) -> Result<(Registry, RegistryDocument), String> {
     let Some(text) = read_registry_text(path)? else {
         return Ok((Registry::default(), RegistryDocument::new()));
     };
-    let registry = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let registry = parse_registry(path, &text)?;
     let document = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok((registry, document))
 }
