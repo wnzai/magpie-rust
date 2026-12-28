@@ -46,6 +46,8 @@ pub struct Client {
     #[arg(long)]
     pub listen: Option<SocketAddr>,
 }
+mod claude_restore;
+
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
@@ -157,6 +159,22 @@ fn apply_line_endings(text: String, crlf: bool) -> String {
 }
 
 fn patch(
+    name: &str,
+    original: Option<&[u8]>,
+    addr: SocketAddr,
+    target: Option<&str>,
+) -> io::Result<Vec<u8>> {
+    let installed = serialized_patch(name, original, addr, target)?;
+    if name == "claude"
+        && let Some(bytes) = original.filter(|b| !b.iter().all(u8::is_ascii_whitespace))
+    {
+        return claude_restore::wire_settings(bytes, &installed).map_err(io::Error::other);
+    }
+    Ok(installed)
+}
+
+// Retain the old representation to verify markers from earlier installations.
+fn serialized_patch(
     name: &str,
     original: Option<&[u8]>,
     addr: SocketAddr,
@@ -601,6 +619,57 @@ impl File {
                 && m["existed"].is_boolean()
         })
     }
+    /// Claude's settings changed since connect, but the backup and marker are
+    /// as written. Rebuilds what connect wrote from the backup and the
+    /// marker's listen and target, checks it against the recorded digest, and
+    /// returns the file with managed settings put back and other changes kept.
+    /// Any check that fails refuses; older markers that cannot be verified too.
+    fn drift_restore(&self) -> Result<claude_restore::Restored, String> {
+        const BACKUP: &str = "configuration or backup changed; review .magpie-rust.bak and run `magpie-rust doctor` before restoring";
+        let meta = self.meta.as_ref().ok_or(BACKUP)?;
+        let saved = self.saved.as_deref().ok_or(BACKUP)?;
+        let existed = meta["existed"].as_bool().ok_or(BACKUP)?;
+        if self.name != "claude"
+            || meta["managed"] != "magpie-rust"
+            || digest(saved) != meta["original"]
+        {
+            return Err(BACKUP.into());
+        }
+        let Some(current) = self.before.as_deref() else {
+            return Err("settings.json was removed after connect; nothing was restored. Review .magpie-rust.bak, then remove the .magpie-rust.* files beside it".into());
+        };
+        let listen: SocketAddr = meta["listen"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or(BACKUP)?;
+        let target = match meta.get("target").map(Value::as_str) {
+            None | Some(Some("passthrough")) => None,
+            Some(Some(t)) => Some(t),
+            Some(None) => return Err(BACKUP.into()),
+        };
+        let original = existed.then_some(saved);
+        let mut installed = patch(self.name, original, listen, target).map_err(|_| BACKUP)?;
+        if digest(&installed) != meta["installed"] {
+            installed =
+                serialized_patch(self.name, original, listen, target).map_err(|_| BACKUP)?;
+        }
+        if digest(&installed) != meta["installed"] {
+            return Err("settings.json changed since connect and this connection cannot be verified; review .magpie-rust.bak and restore it by hand".into());
+        }
+        claude_restore::restore(original, &installed, current)
+    }
+    /// Why a managed file is not intact, for status and doctor.
+    fn drift(&self) -> Option<Value> {
+        if (self.meta.is_none() && self.saved.is_none()) || self.intact() {
+            return None;
+        }
+        Some(match self.drift_restore() {
+            Ok(_) => {
+                json!({"state":"modified","message":"disconnect restores Magpie-Rust's settings and keeps your other changes"})
+            }
+            Err(e) => json!({"state":"conflict","message":e}),
+        })
+    }
     fn ensure_writable(&self) -> io::Result<()> {
         if self.name == "codex-profile" && self.before.is_some() && self.meta.is_none() {
             return Err(io::Error::other(
@@ -617,6 +686,11 @@ impl File {
         self.verify_unchanged()?;
         self.ensure_writable()?;
         if (self.meta.is_some() || self.saved.is_some()) && !self.intact() {
+            if self.name == "claude" && self.drift_restore().is_ok() {
+                return Err(io::Error::other(
+                    "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then bind again",
+                ));
+            }
             return Err(io::Error::other(
                 "configuration or backup changed; review .magpie-rust.bak before restoring",
             ));
@@ -681,12 +755,38 @@ impl File {
         Ok(())
     }
 
-    fn plan(&self, connect: bool, addr: SocketAddr) -> io::Result<Option<Vec<u8>>> {
+    fn plan(&self, connect: bool, addr: SocketAddr, preview: bool) -> io::Result<Option<Vec<u8>>> {
         if connect {
             self.check_codex_profile()?;
         }
         if self.meta.is_some() || self.saved.is_some() {
+            if !self.intact() && !connect && self.name == "claude" {
+                let restored = self.drift_restore().map_err(io::Error::other)?;
+                if !preview {
+                    self.preflight_disconnect()?;
+                }
+                return Ok(Some(match restored {
+                    claude_restore::Restored::Write(bytes) => {
+                        if preview {
+                            return Ok(Some(bytes));
+                        }
+                        self.ensure_writable()?;
+                        crate::paths::preflight_dir_writable(
+                            self.write_path.parent().unwrap_or(Path::new(".")),
+                        )?;
+                        bytes
+                    }
+                    // An empty plan writes the backup back, or removes a file
+                    // connect created.
+                    claude_restore::Restored::Remove => Vec::new(),
+                }));
+            }
             if !self.intact() {
+                if self.name == "claude" && self.drift_restore().is_ok() {
+                    return Err(io::Error::other(
+                        "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then connect again",
+                    ));
+                }
                 return Err(io::Error::other(
                     "configuration or backup changed; review .magpie-rust.bak and run `magpie-rust doctor` before restoring",
                 ));
@@ -696,7 +796,7 @@ impl File {
                     "run `magpie-rust disconnect all` before changing the gateway address",
                 ));
             }
-            if !connect {
+            if !connect && !preview {
                 self.preflight_disconnect()?;
             }
             return Ok((!connect).then(Vec::new));
@@ -714,6 +814,11 @@ impl File {
         self.ensure_writable()?;
         if self.meta.is_some() || self.saved.is_some() {
             if !self.intact() {
+                if self.name == "claude" && self.drift_restore().is_ok() {
+                    return Err(io::Error::other(
+                        "settings.json changed since connect; run `magpie-rust disconnect claude` first (your other changes are kept), then bind again",
+                    ));
+                }
                 return Err(io::Error::other(
                     "configuration or backup changed; review .magpie-rust.bak before restoring",
                 ));
@@ -774,7 +879,7 @@ impl File {
     }
     fn apply(&self, connect: bool, data: &[u8], addr: SocketAddr) -> io::Result<()> {
         self.verify_unchanged()?;
-        if connect || self.meta.as_ref().is_some_and(|m| m["existed"] == true) {
+        if connect || !data.is_empty() || self.meta.as_ref().is_some_and(|m| m["existed"] == true) {
             self.ensure_writable()?;
         }
         if connect {
@@ -800,7 +905,10 @@ impl File {
                 return Err(err);
             }
         } else {
-            if self.meta.as_ref().unwrap()["existed"] == true {
+            if !data.is_empty() {
+                // Drift-aware restore: managed settings back, other changes kept.
+                write_with_mode(&self.write_path, data, false, self.target_mode())?;
+            } else if self.meta.as_ref().unwrap()["existed"] == true {
                 write_with_mode(
                     &self.write_path,
                     self.saved.as_ref().unwrap(),
@@ -831,6 +939,22 @@ pub fn run(
     let data = report(home, action, clients_only, preview)?;
     if json_output {
         println!("{data}");
+    } else if let Some(names) = data["would_restore"].as_array() {
+        println!("Preview only. No files changed.");
+        if names.is_empty() {
+            println!("No client bindings to restore.");
+        }
+        for name in names.iter().filter_map(Value::as_str) {
+            println!("  Would restore {name}");
+        }
+        for note in data["client_notices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            println!("  {note}");
+        }
     } else {
         print!("{}", format_human(&data, mode, clients_only));
     }
@@ -1089,6 +1213,17 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                                     "  ! {name:<9} points to http://{wired} (gateway is on http://{listen}){path_suffix}\n"
                                 ));
                             }
+                        } else if let Some(c) = data["client_conflicts"].get(name) {
+                            let mark = if c["state"] == "conflict" { "✗" } else { "!" };
+                            out.push_str(&format!(
+                                "  {mark} {name:<9} {} since connect: {}{path_suffix}\n",
+                                if c["state"] == "conflict" {
+                                    "conflict"
+                                } else {
+                                    "modified"
+                                },
+                                c["message"].as_str().unwrap_or_default()
+                            ));
                         } else {
                             out.push_str(&format!("  ✗ {name:<9} not connected\n"));
                         }
@@ -1601,7 +1736,7 @@ pub fn report(
         report["gateway_running"] = json!(true);
     }
     let mut _locks = Vec::new();
-    if let Some((client, _)) = &action {
+    if !preview && let Some((client, _)) = &action {
         for (name, path) in &files {
             if matches_client(name, &client.client) {
                 _locks.push(
@@ -1639,7 +1774,7 @@ pub fn report(
                 return Err("connect requires a fixed loopback address".into());
             }
             if let Some(data) = file
-                .plan(*connect, addr)
+                .plan(*connect, addr, preview)
                 .map_err(|e| format!("{name}: {e}"))?
             {
                 if !*connect {
@@ -1670,6 +1805,9 @@ pub fn report(
                 })
                 .flatten();
             let active = bound_listen.as_deref() == Some(&addr.to_string());
+            if let Some(drift) = file.drift() {
+                report["client_conflicts"][name] = drift;
+            }
             if active {
                 any_client_connected = true;
             } else if let Some(wired_addr) = bound_listen {
@@ -1689,6 +1827,11 @@ pub fn report(
     }
     if !mismatched_clients.is_empty() {
         report["client_port_mismatches"] = json!(mismatched_clients);
+    }
+    if preview && action.is_some() {
+        return Ok(
+            json!({"dry_run":true, "would_restore": restored_clients, "client_notices":report["client_notices"]}),
+        );
     }
     let mut applied_snapshots = Vec::with_capacity(plans.len());
     for (file, connect, data) in plans {

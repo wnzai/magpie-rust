@@ -2216,6 +2216,12 @@ pub fn run(
             {
                 data["client_port_mismatches"] = mismatches.clone();
             }
+            if let Some(conflicts) = client_report
+                .get("client_conflicts")
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            {
+                data["client_conflicts"] = conflicts.clone();
+            }
             if let Some(notice) = stale_cleanup.notice() {
                 data["stale_cleanup_notice"] = json!(notice);
             }
@@ -2565,6 +2571,16 @@ pub fn run(
                             {
                                 println!(
                                     "  ! {name:<9} points to http://{wired} (gateway is on http://{addr}){path_suffix}"
+                                );
+                            } else if let Some(c) =
+                                data.get("client_conflicts").and_then(|c| c.get(name))
+                            {
+                                let conflict = c["state"] == "conflict";
+                                println!(
+                                    "  {} {name:<9} {} since connect: {}{path_suffix}",
+                                    if conflict { "✗" } else { "!" },
+                                    if conflict { "conflict" } else { "modified" },
+                                    c["message"].as_str().unwrap_or_default()
                                 );
                             } else {
                                 println!("  ✗ {name:<9} not connected");
