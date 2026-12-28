@@ -8,9 +8,9 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Magpie-Rust · Live Observability</title>
 <style>
-:root{--bg:#FFFFFF;--panel:#FFFFFF;--panel2:#F8FAFC;--line:#E5E7EB;--line-strong:#CBD5E1;--text:#0A0A0A;--muted:#475569;--ink:#0A0A0A;--ink-fg:#FFFFFF;--blue:#1D4ED8;--blue-bg:#EFF6FF;--blue-line:rgba(29,78,216,.24);--ok:#047857;--ok-bg:#ECFDF5;--ok-line:rgba(4,120,87,.24);--warn:#B45309;--warn-bg:#FFFBEB;--warn-line:rgba(180,83,9,.26);--err:#B91C1C;--err-bg:#FEF2F2;--err-line:rgba(185,28,28,.26);--track:#F1F5F9;--mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
-:root[data-theme="dark"]{--bg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#F8FAFC;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}
-@media (prefers-color-scheme:dark){:root:not([data-theme]){--bg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#F8FAFC;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}}
+:root{--bg:#FFFFFF;--panel:#FFFFFF;--panel2:#F8FAFC;--line:#E5E7EB;--line-strong:#CBD5E1;--text:#0A0A0A;--muted:#475569;--ink:#0A0A0A;--ink-fg:#FFFFFF;--blue:#1D4ED8;--blue-bg:#EFF6FF;--blue-line:rgba(29,78,216,.24);--ok:#047857;--ok-bg:#ECFDF5;--ok-line:rgba(4,120,87,.24);--warn:#C2410C;--warn-bg:#F8FAFC;--warn-line:rgba(194,65,12,.38);--warn-solid:#C2410C;--err-solid:#B91C1C;--solid-fg:#FFFFFF;--err:#B91C1C;--err-bg:#FEF2F2;--err-line:rgba(185,28,28,.26);--track:#F1F5F9;--mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
+:root[data-theme="dark"]{--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#F8FAFC;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}
+@media (prefers-color-scheme:dark){:root:not([data-theme]){--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#F8FAFC;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}}
 *{box-sizing:border-box}html{overflow-x:clip}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,"PingFang SC",sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:6px}
@@ -23,15 +23,17 @@ header{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:c
 .seg{display:inline-flex;flex-wrap:wrap;padding:.18rem;border-radius:999px;background:var(--track);gap:.12rem;max-width:100%}
 .seg button{border:0;background:transparent;color:var(--muted);padding:.24rem .68rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;white-space:nowrap;transition:background .12s,color .12s}
 .seg button.on{background:var(--panel);color:var(--text);box-shadow:0 1px 2px rgba(15,23,42,.08)}
-.btn{border:1px solid var(--line);background:var(--panel);color:var(--text);padding:.3rem .78rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;text-decoration:none;white-space:nowrap;transition:border-color .14s,opacity .14s}
+.btn{display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:.3rem .78rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;text-decoration:none;white-space:nowrap;transition:border-color .14s,opacity .14s}
 .btn:hover{border-color:var(--line-strong)}
 .btn.primary{background:var(--ink);color:var(--ink-fg);border-color:var(--ink)}
 .btn.primary:hover{opacity:.88}
 .right{margin-left:auto;display:flex;align-items:center;gap:.48rem;flex-wrap:wrap}
 main{max-width:82rem;margin:0 auto;padding:1.2rem 1.4rem 2rem;display:grid;grid-template-columns:minmax(0,1fr);gap:1rem}
 .gate-banner{padding:.75rem 1rem;border-radius:12px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.45rem .85rem;font-size:.84rem;font-weight:600;min-width:0;overflow-wrap:anywhere}
-.gate-banner.open{background:var(--err-bg);color:var(--err);border:1px solid var(--err-line)}
-.gate-banner.paused{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-line)}
+.gate-banner.open{background:var(--err-solid);color:var(--solid-fg)}
+.gate-banner.paused{background:var(--warn-solid);color:var(--solid-fg)}
+.gate-banner strong{display:block;font-size:1rem;letter-spacing:-.01em}
+.gate-banner .hint{display:block;font-weight:500;opacity:.92;margin-top:.15rem}
 .gate-banner .mono{font-size:.75rem;flex:none;white-space:nowrap}
 .alerts{display:grid;gap:.45rem}.alert{padding:.65rem .9rem;border-radius:12px;font-weight:600;font-size:.84rem;display:flex;justify-content:space-between;align-items:center;gap:.75rem}
 .alert.warning{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-line)}.alert.critical{background:var(--err-bg);color:var(--err);border:1px solid var(--err-line)}
@@ -41,6 +43,11 @@ main{max-width:82rem;margin:0 auto;padding:1.2rem 1.4rem 2rem;display:grid;grid-
 .kpi .label{font-size:.72rem;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}
 .kpi .val{font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums;margin-top:.15rem;letter-spacing:-.02em}
 .kpi .sub{font-size:.75rem;color:var(--muted);font-family:var(--mono);margin-top:.12rem;overflow-wrap:anywhere}
+#safety-kpis{grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:.6rem}
+#safety-kpis .kpi{background:var(--panel2);padding:.75rem .85rem;border-left:3px solid var(--line-strong)}
+#safety-kpis .kpi.ok{border-left-color:var(--ok)}#safety-kpis .kpi.warn{border-left-color:var(--warn)}#safety-kpis .kpi.err{border-left-color:var(--err)}
+#safety-kpis .val{font-size:1.02rem;line-height:1.3}
+#safety-kpis .kpi.ok .val{color:var(--ok)}#safety-kpis .kpi.warn .val{color:var(--warn)}#safety-kpis .kpi.err .val{color:var(--err)}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));gap:1rem}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:1rem 1.15rem;min-width:0}
 .card h2{margin:0 0 .75rem;font-size:.92rem;font-weight:680;display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;letter-spacing:-.015em}
@@ -99,14 +106,12 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 @media(max-width:600px){
  header{position:static;padding:.72rem;gap:.5rem}.right{margin:0;gap:.42rem}
  main{padding:.8rem .75rem 1.4rem}.card{padding:.88rem}
- .bar-row{grid-template-columns:minmax(0,1fr) auto;gap:.35rem .5rem;margin:.68rem 0}
- #by-auth .bar-row,#windows .bar-row,#budgets .bar-row{grid-template-columns:minmax(0,1fr);gap:.26rem;margin:.72rem 0}
- #by-auth .bar-row>span:first-child,#windows .bar-row>span:first-child,#budgets .bar-row>span:first-child{max-width:none;white-space:normal;overflow-wrap:anywhere}
- #by-auth .bar-row>span:last-child,#windows .bar-row>span:last-child,#budgets .bar-row>span:last-child{max-width:none;white-space:normal;overflow-wrap:anywhere}
- #by-auth .bar-row .meter,#windows .bar-row .meter,#budgets .bar-row .meter{grid-row:3;grid-column:1/-1}
- .bar-row .meter{grid-row:2;grid-column:1/-1}
- .bar-row>span:last-child{max-width:10rem}
+ .bar-row,#by-auth .bar-row,#windows .bar-row,#budgets .bar-row{grid-template-columns:minmax(0,1fr);gap:.26rem;margin:.72rem 0}
+ .bar-row>span:first-child,.bar-row>span:last-child{max-width:none!important;white-space:normal;overflow-wrap:anywhere}
+ .bar-row .meter{grid-row:3;grid-column:1/-1}
+ .gate-banner{font-size:.9rem}
  .push{margin-left:0}
+ .btn,.seg button{min-height:2.75rem}
 }
 </style>
 </head>
@@ -131,7 +136,11 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
   </div>
 </header>
 <main>
-  <div id="gate-banner" role="alert"></div>
+  <div id="gate-banner" role="alert" aria-live="polite"></div>
+  <section class="card" id="safety-card" aria-labelledby="safety-title">
+    <h2 id="safety-title"><span data-label="safety"></span><span class="small muted mono" id="safety-sub"></span></h2>
+    <div class="kpis" id="safety-kpis"></div>
+  </section>
   <div class="alerts" id="alerts"></div>
   <div id="cooldowns"></div>
   <section class="kpis" id="kpis"></section>
@@ -223,8 +232,31 @@ const labels={
   gateArmed:["Gate armed","急停已就绪","急停已就緒"],
   gateStoppedPill:["STOPPED · 503","已急停 · 503","已急停 · 503"],
   gatePausedPill:["PAUSED · 503","已暂停 · 503","已暫停 · 503"],
-  gateOpenBanner:["Emergency stop active — remote gate circuit is OPEN. All new requests return HTTP 503 and in-flight streams are aborted.","远程紧急停止已触发 — 网关断路器处于断开状态，新请求全部返回 HTTP 503 且进行中的流已中止。","遠端緊急停止已觸發 — 閘道斷路器處於斷開狀態，新請求全部回傳 HTTP 503 且進行中的串流已中止。"],
-  gatePausedBanner:["Gateway paused via remote gate — new requests return HTTP 503 until resumed.","远程控制已暂停网关 — 恢复前所有新请求均返回 HTTP 503。","遠端控制已暫停閘道 — 恢復前所有新請求均回傳 HTTP 503。"]
+  gateOpenBanner:["Emergency stop — every new request returns HTTP 503 and in-flight streams were aborted.","紧急停止 — 所有新请求返回 HTTP 503，进行中的流已中止。","緊急停止 — 所有新請求回傳 HTTP 503，進行中的串流已中止。"],
+  gatePausedBanner:["Gateway paused — new requests return HTTP 503. Requests already running finish normally.","网关已暂停 — 新请求返回 HTTP 503，已在进行的请求会正常完成。","閘道已暫停 — 新請求回傳 HTTP 503，已在進行的請求會正常完成。"],
+  gateResumeHint:["Resume from the desktop tray or Android companion.","可在桌面托盘或 Android 伴侣应用中恢复。","可在桌面系統匣或 Android 夥伴應用中恢復。"],
+  safety:["Safety controls","安全控制","安全控制"],
+  safetySub:["Live guard configuration","实时保护配置","即時保護設定"],
+  gateState:["Pause gate","暂停开关","暫停開關"],
+  loopGuard:["Loop guard","防循环","防迴圈"],
+  requestBudget:["Per-task request cap","单任务请求上限","單任務請求上限"],
+  maxAttempts:["Attempts per request","每请求尝试次数","每請求嘗試次數"],
+  active:["Running","运行中","執行中"],
+  paused:["Paused","已暂停","已暫停"],
+  open:["Stopped","已急停","已急停"],
+  activeSub:["New requests allowed","允许新请求","允許新請求"],
+  blockedSub:["New requests get HTTP 503","新请求返回 HTTP 503","新請求回傳 HTTP 503"],
+  noGate:["Not configured","未配置","未設定"],
+  noGateSub:["Start with --control-dir to enable","使用 --control-dir 启动以启用","使用 --control-dir 啟動以啟用"],
+  identical:["identical requests","次相同请求","次相同請求"],
+  within:["within","时间窗","時間窗"],
+  dupOff:["Duplicate blocking off","已关闭重复拦截","已關閉重複攔截"],
+  perTask:["requests per X-Magpie-Task-Id","次/每个 X-Magpie-Task-Id","次/每個 X-Magpie-Task-Id"],
+  attemptsUnit:["attempts","次","次"],
+  retriesUnit:["retries on connect failure","次连接失败重试","次連線失敗重試"],
+  used:["used","已用","已用"],
+  of:["of","/","/"],
+  unavailable:["Unavailable","不可用","不可用"]
 };
 const system=matchMedia("(prefers-color-scheme:dark)");
 function stored(key){try{return localStorage.getItem("magpie.dashboard."+key)}catch{return null}}
@@ -287,8 +319,8 @@ function renderByAuth(map){
     const label=k==="subscription"?t("authSub"):k==="api_key"?t("authApi"):k==="passthrough"?t("authPass"):k;
     const cls=k==="subscription"?"ok":"";
     const tot=b.total_tokens??((b.input_tokens||0)+(b.output_tokens||0)),pct=Math.round((tot/max)*100);
-    const reqs=b.client_requests??b.requests??0;
-    const fo=b.failovers?` · ${b.failovers} fo`:"";
+    const reqs=Number(b.client_requests??b.requests??0)||0;
+    const fo=b.failovers?` · ${Number(b.failovers)||0} fo`:"";
     return `<div class="bar-row"><span title="${esc(label)}"><span class="tag ${k==="subscription"?"ok":"blue"}">${esc(k==="subscription"?"SUB":k==="api_key"?"API":k)}</span>${esc(label)}</span><div class="meter"><span class="${cls}" style="width:${pct}%"></span></div><span class="mono small muted">${fmtTok(tot)} · ${reqs} req${fo} · ${cost(b)}</span></div>`;
   }).join("");
 }
@@ -303,7 +335,7 @@ function renderBudgets(list){
     const usedStr=isUsd?fmtUsd(Number(b.used||0)):fmtTok(Number(b.used||0));
     const limStr=isUsd?fmtUsd(Number(b.limit||0)):fmtTok(Number(b.limit||0));
     const resetStr=b.reset_in_seconds!=null?` · ${t("resets")} ${fmtSec(b.reset_in_seconds)}`:"";
-    return `<div class="bar-row"><span class="mono" title="${esc(b.name+" · "+b.scope)}">${esc(b.name)} · ${esc(b.scope)}</span><div class="meter"><span class="${cls}" style="width:${Math.min(100,pct)}%"></span></div><span class="mono small">${usedStr}/${limStr} (${pct.toFixed(1)}%)${resetStr}</span></div>`;
+    return `<div class="bar-row"><span class="mono" title="${esc(b.name+" · "+b.scope)}">${esc(b.name)} · ${esc(b.scope)}</span><div class="meter"><span class="${cls}" style="width:${Math.min(100,pct)}%"></span></div><span class="mono small">${usedStr} ${t("of")} ${limStr}${isUsd?"":" tok"} · ${pct.toFixed(1)}% ${t("used")}${resetStr}</span></div>`;
   }).join("");
 }
 function renderTraces(){
@@ -369,17 +401,32 @@ function renderGate(gate){
     live.className="pill err";live.textContent=t("gateStoppedPill");
     gp.textContent="";gp.className="pill";
     gb.className="gate-banner open";
-    gb.innerHTML=`<span>${esc(t("gateOpenBanner"))}</span><span class="mono">HTTP 503 · OPEN</span>`;
+    gb.innerHTML=`<span><strong>${esc(t("open"))} · HTTP 503</strong>${esc(t("gateOpenBanner"))}<span class="hint">${esc(t("gateResumeHint"))}</span></span>`;
   }else if(gate==="paused"){
     live.className="pill warn";live.textContent=t("gatePausedPill");
     gp.textContent="";gp.className="pill";
     gb.className="gate-banner paused";
-    gb.innerHTML=`<span>${esc(t("gatePausedBanner"))}</span><span class="mono">HTTP 503 · PAUSED</span>`;
+    gb.innerHTML=`<span><strong>${esc(t("paused"))} · HTTP 503</strong>${esc(t("gatePausedBanner"))}<span class="hint">${esc(t("gateResumeHint"))}</span></span>`;
   }else{
     live.className="pill";live.textContent="LIVE";
     gp.className="pill";gp.textContent=gate==="active"?t("gateArmed"):"";
     gb.className="";gb.innerHTML="";
   }
+}
+function renderSafety(st){
+  const cfg=st&&st.config||{};
+  const gate=st&&st.gate;
+  const num=v=>{const n=Number(v);return Number.isFinite(n)&&n>0?n:0};
+  const guard=num(cfg.max_identical_requests),win=num(cfg.duplicate_window_ms),budget=num(cfg.max_task_requests),attempts=num(cfg.max_attempts),retries=num(cfg.retries);
+  const gateRow=gate==="active"?["ok",t("active"),t("activeSub")]:gate==="paused"?["warn",t("paused"),t("blockedSub")]:gate==="open"?["err",t("open"),t("blockedSub")]:["",t("noGate"),t("noGateSub")];
+  const rows=[
+    [gateRow[0],t("gateState"),gateRow[1],gateRow[2]],
+    ["",t("loopGuard"),guard&&win?`≤ ${guard} ${t("identical")}`:t("dupOff"),guard&&win?`${t("within")} ${win>=1000?(win/1000)+"s":win+"ms"}`:""],
+    ["",t("requestBudget"),budget?String(budget):t("unavailable"),budget?t("perTask"):""],
+    ["",t("maxAttempts"),attempts?`${attempts} ${t("attemptsUnit")}`:t("unavailable"),`${retries} ${t("retriesUnit")}`]
+  ];
+  $("safety-sub").textContent=t("safetySub");
+  $("safety-kpis").innerHTML=rows.map(([cls,label,value,sub])=>`<div class="kpi ${cls}"${label===t("gateState")?' id="gate-state" data-gate="'+esc(gate||"none")+'"':""}><div class="label">${esc(label)}</div><div class="val">${esc(value)}</div><div class="sub">${esc(sub)}</div></div>`).join("");
 }
 function renderExtensions(ext){
   const mcp=(ext&&ext.mcp_servers)||[],plugins=(ext&&ext.plugins)||[],routes=(ext&&ext.plugin_routes)||[];
@@ -411,6 +458,7 @@ function renderExtensions(ext){
 }
 function renderStatusPanels(){
   const st=statusData||{};
+  renderSafety(st);
   renderGate(st.gate);
   $("serving-pill").textContent=st.current_provider?`${t("serving")}: ${st.current_provider}`:"";
   if(!(quota.by_auth&&Object.keys(quota.by_auth).length)&&st.usage_ledger&&st.usage_ledger.by_auth){
@@ -452,7 +500,7 @@ function renderStatusPanels(){
         meta.push(`${t("total")} ${fmtTok(totTok)} (in ${fmtTok(u.input_tokens||0)} / out ${fmtTok(u.output_tokens||0)} / rd ${fmtTok(u.cache_read_tokens||0)}) · ${cost(u)}`);
       }
       const cmdHtml=oa&&oa.cmdHint?`<code class="prov-cmd">${esc(oa.cmdHint)}</code>`:"";
-      return `<div class="prov-item" data-provider="${esc(p.name)}"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(p.name)}</strong><span class="small muted mono">${esc(p.protocol)}</span>${oa?`<span class="tag">OAuth · ${esc(oa.kind)}</span>${oa.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>${healthTag}`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:`${cdUntil?`<span class="tag warn prov-cd" data-until="${cdUntil}">${t("cooldown")} <time>${fmtSec(cdSec)}</time></span>`:""}${isServing?`<span class="tag blue prov-serving">${t("serving")}</span>`:""}`}<span class="small muted mono push">${u.requests||0} req${u.status_429||u.status_503?` · <span class="tag err">${u.status_429||0}×429 ${u.status_503||0}×503</span>`:""}</span></div>${(meta.length||cmdHtml)?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}${cmdHtml}</div>`:""}</div>`;
+      return `<div class="prov-item" data-provider="${esc(p.name)}"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(p.name)}</strong><span class="small muted mono">${esc(p.protocol)}</span>${oa?`<span class="tag">OAuth · ${esc(oa.kind)}</span>${oa.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>${healthTag}`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:`${cdUntil?`<span class="tag warn prov-cd" data-until="${cdUntil}">${t("cooldown")} <time>${fmtSec(cdSec)}</time></span>`:""}${isServing?`<span class="tag blue prov-serving">${t("serving")}</span>`:""}`}<span class="small muted mono push">${Number(u.requests)||0} req${u.status_429||u.status_503?` · <span class="tag err">${Number(u.status_429)||0}×429 ${Number(u.status_503)||0}×503</span>`:""}</span></div>${(meta.length||cmdHtml)?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}${cmdHtml}</div>`:""}</div>`;
     }).join("");
     $("groups").innerHTML=groups.map(g=>{
       const hasOAuth=(g.targets||[]).some(x=>pMap.get(x.provider)?.auth==="oauth");
@@ -486,7 +534,7 @@ function renderStatusPanels(){
       const rCls=rp>=100?"err":rp>=80?"warn":"ok",bCls=bp>=100?"err":bp>=80?"warn":"ok";
       const totTok=tk.total_tokens??((tk.model_tokens?.input||0)+(tk.model_tokens?.output||0));
       return `<div class="task-item"><div class="task-head"><strong class="mono">${esc(tk.id)}</strong><span class="mono small muted">${totTok?`${fmtTok(totTok)} tok · ${fmtUsd(tk.cost_usd||0)}`:""}</span></div>
-        <div class="bar-row"><span class="small muted">${t("reqBudget")}</span><div class="meter"><span class="${rCls}" style="width:${Math.min(100,rp)}%"></span></div><span class="mono small">${tk.requests?.used||0}/${tk.requests?.limit||0} (${Math.round(rp)}%)</span></div>
+        <div class="bar-row"><span class="small muted">${t("reqBudget")}</span><div class="meter"><span class="${rCls}" style="width:${Math.min(100,rp)}%"></span></div><span class="mono small">${Number(tk.requests?.used)||0}/${Number(tk.requests?.limit)||0} (${Math.round(rp)}%)</span></div>
         <div class="bar-row"><span class="small muted">${t("bytesBudget")}</span><div class="meter"><span class="${bCls}" style="width:${Math.min(100,bp)}%"></span></div><span class="mono small">${fmtBytes(tk.input_bytes?.used||0)}/${fmtBytes(tk.input_bytes?.limit||0)}</span></div></div>`;
     }).join("");
   }
@@ -534,12 +582,12 @@ function renderQuota(){
   for(const uq of(q.upstream_quotas||[])){
     if(!uq.ok)continue;
     const pct=uq.used_percent||0,cls=pct>=90?"err":pct>=80?"warn":"ok";
-    wRows.push(`<div class="bar-row"><span class="mono" title="${esc(uq.provider+"/"+uq.group)}">${esc(uq.provider)}/${esc(uq.group)}</span><div class="meter"><span class="${cls}" style="width:${Math.min(100,pct)}%"></span></div><span class="mono small">${pct.toFixed(1)}% (${uq.remaining!=null?uq.remaining.toFixed(2):"-"} ${esc(uq.unit||"")} ${t("left")})</span></div>`);
+    wRows.push(`<div class="bar-row"><span class="mono" title="${esc(uq.provider+"/"+uq.group)}">${esc(uq.provider)}/${esc(uq.group)}</span><div class="meter"><span class="${cls}" style="width:${Math.min(100,pct)}%"></span></div><span class="mono small">${pct.toFixed(1)}% ${t("used")} · ${uq.remaining!=null?Number(uq.remaining).toFixed(2):"-"} ${esc(uq.unit||"")} ${t("left")}</span></div>`);
   }
   for(const rl of(q.rate_limits||[])){
     const pct=rl.used_percent||0,cls=pct>=90?"err":pct>=80?"warn":"ok";
     const remTxt=rl.remaining!=null&&rl.limit!=null&&rl.unit!=="%"?`${fmtTok(rl.remaining)}/${fmtTok(rl.limit)} ${t("left")} · `:"";
-    wRows.push(`<div class="bar-row"><span class="mono" title="${esc(rl.provider+" · "+rl.window)}">${esc(rl.provider)} · ${esc(rl.window)}</span><div class="meter"><span class="${cls}" style="width:${Math.min(100,pct)}%"></span></div><span class="mono small">${remTxt}${pct.toFixed(1)}%${rl.reset_in_seconds!=null?" · "+t("resets")+" "+fmtSec(rl.reset_in_seconds):""}</span></div>`);
+    wRows.push(`<div class="bar-row"><span class="mono" title="${esc(rl.provider+" · "+rl.window)}">${esc(rl.provider)} · ${esc(rl.window)}</span><div class="meter"><span class="${cls}" style="width:${Math.min(100,pct)}%"></span></div><span class="mono small">${remTxt}${pct.toFixed(1)}% ${t("used")}${rl.reset_in_seconds!=null?" · "+t("resets")+" "+fmtSec(rl.reset_in_seconds):""}</span></div>`);
   }
   $("windows").innerHTML=wRows.length?wRows.join(""):'<p class="muted small">'+t("noLimits")+'</p>';
 }
