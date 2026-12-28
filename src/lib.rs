@@ -2715,6 +2715,9 @@ const ETA_LOCAL: &str = "magpie-rust-local-eta";
 
 const PI_DESKTOP_LOCAL: &str = "magpie-pi-desktop-app";
 
+// The original MiniMax Design packages' public key name.
+const MINIMAX_DESIGN_LOCAL: &str = "magpie-minimax-design";
+
 fn local_marker(headers: &HeaderMap, marker: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
@@ -3610,6 +3613,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     headers.remove("x-magpie-user-agent");
     if local_marker(&headers, ETA_LOCAL)
         || (path_agent == Some("pi-desktop-app") && local_marker(&headers, PI_DESKTOP_LOCAL))
+        || (path_agent == Some("minimax-design") && local_marker(&headers, MINIMAX_DESIGN_LOCAL))
     {
         headers.remove(header::AUTHORIZATION);
     }

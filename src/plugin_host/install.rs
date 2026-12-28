@@ -261,10 +261,8 @@ fn install_bytes(
         json!("Preview only. Run without --dry-run to install.")
     } else if result["source"]["page_only"] == true {
         json!(source::PAGE_NEXT)
-    } else if let Some(command) = super::agent::preview_command(&result["source"]) {
-        json!(format!(
-            "Review the package, then run {command}. The built-in adapter does not execute JavaScript."
-        ))
+    } else if let Some(command) = super::agent::install_hint(&result["source"]) {
+        json!(command)
     } else if result["source"]["review_only"] == true {
         json!(source::REVIEW_NEXT)
     } else {

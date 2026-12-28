@@ -62,3 +62,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Connect Eta using the reviewed original package · 使用原版 Eta 插件接线](agent-eta.md)
 
 [Connect Pi-Desktop using the reviewed original package · 使用原版 Pi-Desktop 插件接线](agent-pi-desktop.md)
+
+[Connect MiniMax Design on macOS or Windows using the reviewed original package · 在 macOS 或 Windows 上使用原版 MiniMax Design 插件接线](agent-minimax-design.md)
