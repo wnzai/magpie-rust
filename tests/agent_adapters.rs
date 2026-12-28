@@ -305,18 +305,28 @@ fn original_bub_package_bub_home_and_removal() {
         "--listen",
         "127.0.0.1:9887",
     ];
-    // A BUB_HOME elsewhere is refused before anything is written.
-    let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
-        .env_clear()
-        .env("HOME", h)
-        .env("PATH", h)
-        .env("BUB_HOME", h.join("elsewhere"))
-        .arg("--home")
-        .arg(h)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
+    // An explicitly empty BUB_HOME resolves to the working directory in Bub.
+    let mismatched = |op: &str| {
+        for dir in [h.join("elsewhere"), std::path::PathBuf::new()] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+            command
+                .env_clear()
+                .env("HOME", h)
+                .env("PATH", h)
+                .env("BUB_HOME", dir)
+                .arg("--home")
+                .arg(h);
+            if op == "connect" {
+                command.args(args);
+            } else {
+                command.args(["agent", "bub", op]);
+            }
+            let out = command.output().unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("BUB_HOME"));
+        }
+    };
+    mismatched("connect");
     assert!(!config.exists() && !h.join("elsewhere").exists());
     let mut preview = args;
     preview[2] = "preview";
@@ -325,6 +335,9 @@ fn original_bub_package_bub_home_and_removal() {
     cli(h, &args, true);
     let wired = fs::read_to_string(&config).unwrap();
     assert!(wired.contains("magpie:demo/alpha") && wired.contains("127.0.0.1:9887/agent/bub/v1"));
+    mismatched("status");
+    mismatched("disconnect");
+    assert_eq!(fs::read_to_string(&config).unwrap(), wired);
     fs::write(pkg.join("bub.agent.js"), "changed").unwrap();
     cli(h, &args, false);
     assert_eq!(fs::read_to_string(&config).unwrap(), wired);

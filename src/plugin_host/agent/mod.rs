@@ -506,7 +506,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Bub(a) => (Adapter::Bub, a),
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
-    if matches!(kind, Adapter::Bub) && matches!(action, Action::Preview(_) | Action::Connect(_)) {
+    if matches!(kind, Adapter::Bub) {
         bub_home_matches(&home)?;
     }
     let mut report = execute(kind, action, &home)?;
@@ -547,7 +547,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
 /// BUB_HOME that is the reviewed `<home>/.bub`, so the edited file is the one
 /// Bub reads and never one outside the chosen home.
 fn bub_home_matches(home: &Path) -> Result<(), String> {
-    let Some(raw) = std::env::var_os("BUB_HOME").filter(|v| !v.is_empty()) else {
+    let Some(raw) = std::env::var_os("BUB_HOME") else {
         return Ok(());
     };
     let raw = PathBuf::from(raw);

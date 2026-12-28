@@ -8,6 +8,7 @@ const MODEL: &str = "model";
 const PROVIDERS: &str = "providers";
 const ENTRY: &str = "magpie";
 
+const YAML: &str = "unsupported or ambiguous YAML in Bub config.yml";
 const LAYOUT: &str = "unsupported providers layout in Bub config.yml";
 const TAKEN: &str =
     "Bub config.yml already has a provider named magpie; rename or remove it before connecting";
@@ -64,6 +65,7 @@ fn layout(doc: &Doc) -> Result<Layout, &'static str> {
     } else if !(value.is_empty() || value.starts_with('#')) {
         return Err(LAYOUT);
     }
+    let mut names = std::collections::HashSet::new();
     let mut i = p + 1;
     while i < lines.len() {
         let text = lines[i].text;
@@ -86,17 +88,23 @@ fn layout(doc: &Doc) -> Result<Layout, &'static str> {
                     return Err(LAYOUT);
                 }
                 let (name, _) = split_key(body).ok_or(LAYOUT)?;
+                if !names.insert(name) {
+                    return Err(LAYOUT);
+                }
                 if name == ENTRY {
-                    if out.entry.is_some() {
-                        return Err(LAYOUT);
-                    }
                     let mut end = i;
-                    while end + 1 < lines.len() {
-                        let next = lines[end + 1].text;
-                        if next.trim().is_empty() || indent(next) <= c {
+                    // A blank or a comment doesn't end a YAML mapping.
+                    // Include later indented values, even across gaps, so an
+                    // added header cannot be reassigned to a sibling on undo.
+                    for (j, line) in lines.iter().enumerate().skip(i + 1) {
+                        let body = line.text.trim_start();
+                        if body.is_empty() || body.starts_with('#') {
+                            continue;
+                        }
+                        if indent(line.text) <= c {
                             break;
                         }
-                        end += 1;
+                        end = j;
                     }
                     out.entry = Some((i, end));
                 } else {
@@ -142,7 +150,7 @@ pub(super) fn edit(
         return Err(INPUT);
     }
     let (text, _) = terminate(input);
-    let doc = scan(&text, &[MODEL], &[])?;
+    let doc = scan(&text, &[MODEL], &[]).map_err(|_| YAML)?;
     let at = layout(&doc)?;
     let nl = doc.nl;
     let c = at.child.unwrap_or(2);
@@ -189,7 +197,11 @@ pub(super) fn edit(
         if Some(i) == at.model {
             out.push_str(&model_line(line.text));
         } else if Some(i) == at.providers && at.empty_flow {
-            out.push_str(&format!("{PROVIDERS}:"));
+            out.push_str("providers:");
+            if let Some((_, comment)) = line.text.split_once('#') {
+                out.push_str(" #");
+                out.push_str(comment);
+            }
         } else {
             out.push_str(line.text);
         }
@@ -240,7 +252,7 @@ pub(super) fn restore(
         return Err(STATE);
     }
     let (cur_text, cur_open) = terminate(current);
-    let cur = scan(&cur_text, &[MODEL], &[])?;
+    let cur = scan(&cur_text, &[MODEL], &[]).map_err(|_| YAML)?;
     let k = layout(&cur).map_err(|_| DRIFT)?;
     let (Some(km), Some(kp), Some((ks, ke))) = (k.model, k.providers, k.entry) else {
         return Err(DRIFT);
@@ -255,9 +267,7 @@ pub(super) fn restore(
     if created && cur.lines[kp].text != app.lines[ap].text {
         return Err(DRIFT);
     }
-    if created && k.others && o.empty_flow {
-        return Err(DRIFT);
-    }
+
     let mut out = String::with_capacity(cur_text.len());
     for (i, line) in cur.lines.iter().enumerate() {
         if (ks..=ke).contains(&i) {
@@ -270,15 +280,10 @@ pub(super) fn restore(
             }
             continue;
         }
-        if i == kp && created {
+        if i == kp && created && !k.others {
             match o.providers {
                 Some(j) => {
                     out.push_str(orig.lines[j].text);
-                    out.push_str(line.end);
-                }
-                // keep a providers line the user has since filled
-                None if k.others => {
-                    out.push_str(line.text);
                     out.push_str(line.end);
                 }
                 None => {}
@@ -295,6 +300,7 @@ pub(super) fn restore(
             out.truncate(out.len() - strip);
         }
     }
+    scan(&out, &[MODEL], &[]).map_err(|_| DRIFT)?;
     Ok(out)
 }
 
@@ -416,14 +422,39 @@ mod tests {
             let err = restore(MINE, &applied, &changed).unwrap_err();
             assert!(!err.contains("FAKE"), "{err}");
         }
-        // after an empty `providers: {}`, a provider added since cannot be put back
-        let applied = wire("providers: {}\n").unwrap();
-        let current = applied.replace("providers:\n", "providers:\n  own:\n    type: openai\n");
-        assert_eq!(restore("providers: {}\n", &applied, &current), Err(DRIFT));
+    }
+
+    #[test]
+    fn reject_new_nested_fields_after_blank_or_comment() {
+        for original in ["", "model: old\nproviders:\n  corp:\n    type: openai\n"] {
+            let wired = wire(original).unwrap();
+            for gap in ["\n", "# note\n", "  # note\n"] {
+                let changed = format!("{wired}{gap}    headers:\n      client: user\n");
+                assert_eq!(restore(original, &wired, &changed), Err(DRIFT));
+            }
+        }
+    }
+
+    #[test]
+    fn retain_new_siblings_under_original_empty_mapping() {
+        let original = "providers: {} # my note\n";
+        let wired = wire(original).unwrap();
+        assert!(wired.starts_with("providers: # my note\n"));
+        let current = wired.replace("  magpie:\n", "  own:\n    type: openai\n  magpie:\n");
+        assert_eq!(
+            restore(original, &wired, &current).unwrap(),
+            "providers: # my note\n  own:\n    type: openai\n"
+        );
+        assert_eq!(restore(original, &wired, &wired).unwrap(), original);
     }
 
     #[test]
     fn unsupported_or_taken_layouts_are_refused() {
+        assert_eq!(wire("model:\tx\n").unwrap_err(), YAML);
+        assert_eq!(
+            wire("providers:\n  demo: {}\n  demo: {}\n").unwrap_err(),
+            LAYOUT
+        );
         for (input, want) in [
             ("providers:\n  magpie:\n    type: openai\n", TAKEN),
             ("providers: {corp: {type: openai}}\n", LAYOUT),
