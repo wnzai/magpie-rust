@@ -99,12 +99,31 @@ async function load(entry, directory) {
   return hooks
 }
 
-function content(output) {
-  if (Array.isArray(output?.content) && output.content.length && output.content.every(p => p?.type === "text" && typeof p.text === "string")) {
-    return output.content
+// Keep the MCP result envelope separate from an ordinary JSON return value.
+// Never stringify the whole envelope: it may contain private plugin metadata.
+function toolResult(output) {
+  const blocks = output?.content
+  const textBlocks = Array.isArray(blocks) && blocks.length > 0 &&
+    blocks.every(p => p?.type === "text" && typeof p.text === "string")
+  const structured = record(output?.structuredContent) ? output.structuredContent : undefined
+  const error = typeof output?.isError === "boolean" ? output.isError : undefined
+  if (textBlocks || structured || (error !== undefined && (blocks !== undefined || typeof output.output === "string"))) {
+    const result = {}
+    if (error !== undefined) result.isError = error
+    if (structured) result.structuredContent = structured
+    if (textBlocks) {
+      result.content = blocks
+    } else {
+      const text = typeof output.output === "string" ? output.output
+        : typeof blocks === "string" && blocks ? blocks
+        : structured ? JSON.stringify(structured)
+        : error ? "Plugin reported an error" : ""
+      result.content = [{ type: "text", text }]
+    }
+    return result
   }
   const text = typeof output === "string" ? output : typeof output?.output === "string" ? output.output : JSON.stringify(output) ?? ""
-  return [{ type: "text", text }]
+  return { content: [{ type: "text", text }] }
 }
 
 async function tools(hooks, request, directory) {
@@ -133,7 +152,7 @@ async function tools(hooks, request, directory) {
     sessionID: "", messageID: "", callID: "", agent: "", directory, worktree: directory,
     abort: AbortSignal.timeout(request.timeout * 1000), metadata() {},
   })
-  return { content: content(output) }
+  return toolResult(output)
 }
 
 const [entry, outputPath] = process.argv.slice(2)

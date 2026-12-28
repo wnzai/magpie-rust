@@ -76,6 +76,10 @@ The host selects exports["./server"], main, exports["."] or an index file in tha
 
 Strings, output strings, text content arrays and JSON results become MCP text. Calls have a temporary directory, worktree, abort signal and empty identity strings. There is no shared JS session, agent client API, skills library, media attachment conversion or per-agent policy. The MCP host supports tools only.
 
+### Tool results
+
+For a failed inventory lookup, return `{ isError: true, content: [{ type: "text", text: "Item not found" }] }`. This lets the client distinguish a failed lookup from a successful one with zero stock. For a successful lookup, a plugin can supply both text and an object in `structuredContent`. Without text, the host also renders the object as JSON for text-only clients. Ordinary JSON values keep their text representation.
+
 ## Switch versions without updating Magpie-Rust / 单独更新与回退
 
 Keep two separate reviewed copies of the same package. Inspect the new code and dependencies before accepting. A preview computes a review digest over the operation, name, registration and target. It never loads JavaScript. Replace each placeholder with the matching preview's full `review` value. Do not pipe unreviewed output into approval.
