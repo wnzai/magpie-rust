@@ -78,6 +78,19 @@ The host selects exports["./server"], main, exports["."] or an index file in tha
 
 Strings, output strings, text content arrays and JSON results become MCP text. Calls have a temporary directory, worktree, abort signal and empty identity strings. There is no shared JS session, agent client API, skills library, media attachment conversion or per-agent policy. The MCP host supports tools only.
 
+### Configure a tool plugin
+
+For an inspected and trusted ModelLens registration called `lens`, create a local file outside the plugin directory. Replace the path with an absolute path to your monitor's cached status. This example does not enable live probing.
+
+~~~sh
+printf '%s\n' '{"allow_probing":false,"status_file":"/path/to/status.json"}' > lens-options.json
+magpie-rust plugin host configure --name lens --file lens-options.json
+~~~
+
+The host copies a JSON object (up to 64 KiB) into the local registry and passes it to the MCP tool factory as its second argument. Changes replace all settings. Restart the client connection to pick them up. Settings are visible to the plugin, which can include values in its output. Never put secrets here. No manifest defaults are applied automatically. This does not configure providers, middleware or page services.
+
+Run `magpie-rust plugin host configure --name lens --clear` to reset. Disabling retains the settings. Updating, rolling back, re-trusting or uninstalling removes them. Before downgrading to a CLI that predates this command, clear settings for every configured plugin so the older CLI can read the registry.
+
 ### Tool results
 
 For a failed inventory lookup, return `{ isError: true, content: [{ type: "text", text: "Item not found" }] }`. This lets the client distinguish a failed lookup from a successful one with zero stock. For a successful lookup, a plugin can supply both text and an object in `structuredContent`. Without text, the host also renders the object as JSON for text-only clients. Ordinary JSON values keep their text representation.

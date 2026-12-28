@@ -82,6 +82,9 @@ impl<'a> Session<'a> {
         }
         let mut deadline = Instant::now() + self.timeout;
         let mut request = json!({"name":self.name,"timeout":self.timeout.as_secs(),"call":call});
+        if let Some(options) = current.tool_options {
+            request["toolOptions"] = Value::Object(options);
+        }
         if self.idle.is_none() {
             let worker = self.start(request, deadline).await?;
             return worker::finish(worker, deadline).await;

@@ -2,6 +2,7 @@ mod events;
 pub(crate) mod gateway;
 mod mcp;
 mod middleware;
+mod options;
 mod provider;
 mod queue;
 mod session;
@@ -52,6 +53,17 @@ pub(super) enum Command {
         /// Exact SHA-256 from inspect. Re-trusting replaces the previous approval.
         #[arg(long)]
         sha256: String,
+    },
+    /// Set non-secret MCP tool settings for this approved version, or clear them.
+    Configure {
+        #[command(flatten)]
+        plugin: Named,
+        /// JSON object in a local file (64 KiB maximum). Replaces all settings.
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        file: Option<PathBuf>,
+        /// Restore factory defaults.
+        #[arg(long)]
+        clear: bool,
     },
     /// Preview a separate local version. Use --accept DIGEST to switch, disabled.
     Update {
@@ -118,6 +130,8 @@ struct Registration {
     generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<Approval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_options: Option<serde_json::Map<String, Value>>,
 }
 
 fn generation() -> Result<Option<u64>> {
@@ -190,9 +204,25 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
                     enabled: false,
                     generation: generation()?,
                     previous: None,
+                    tool_options: None,
                 },
             );
             json!({"name":plugin.name,"action":"trusted_disabled"})
+        }
+        Command::Configure { plugin, file, .. } => {
+            let row = entries
+                .get_mut(&plugin.name)
+                .ok_or("unknown local plugin")?;
+            let options = file.as_deref().map(options::read).transpose()?;
+            if options.is_some() {
+                row.approval.check(None)?;
+            }
+            let changed = row.tool_options != options;
+            if changed {
+                row.tool_options = options;
+                row.generation = generation()?;
+            }
+            json!({"action":"configured","name":plugin.name,"configured":row.tool_options.is_some(),"restart_required":changed && row.enabled})
         }
         Command::Enable(plugin) => {
             let entry = entries

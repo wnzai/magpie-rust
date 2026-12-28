@@ -85,7 +85,7 @@ function parse(args, input, spec) {
   return input
 }
 
-async function load(entry, directory) {
+async function load(entry, directory, options) {
   const mod = await import(pathToFileURL(entry).href)
   const d = mod.default
   const exports = record(d) && ("server" in d || "id" in d || "tui" in d) ? [d] : Object.values(mod)
@@ -93,7 +93,8 @@ async function load(entry, directory) {
   const hooks = []
   for (const init of factories) {
     if (typeof init === "function") {
-      hooks.push(await init({ directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }))
+      const input = { directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
+      hooks.push(await (options === undefined ? init(input) : init(input, structuredClone(options))))
     }
   }
   return hooks
@@ -173,7 +174,7 @@ async function reuse(hooks, request, directory) {
 try {
   const request = JSON.parse(readFileSync(0, "utf8"))
   const directory = process.cwd()
-  const hooks = await load(entry, directory)
+  const hooks = await load(entry, directory, request.toolOptions)
   const output = request.reuse ? await reuse(hooks, request, directory)
     : request.provider ? await provider(hooks, request) : await tools(hooks, request, directory)
   if (output) writeFileSync(outputPath, JSON.stringify(output))
