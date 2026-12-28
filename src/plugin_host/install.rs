@@ -159,9 +159,13 @@ pub(in crate::plugin) async fn run(input: &str, pin: Option<&str>, dry: bool) ->
                 "--integrity is only for registry packages; use plugin host unpack for local tarballs",
             );
         }
-        return Ok(
-            json!({"action":"local_review","source":source::inspect_report(path,false)?,"next":"Review this path, then use plugin host trust and enable."}),
-        );
+        let report = source::inspect_report(path, false)?;
+        let next = if report["page_only"] == true {
+            source::PAGE_NEXT
+        } else {
+            "Review this path, then use plugin host trust and enable."
+        };
+        return Ok(json!({"action":"local_review","source":report,"next":next}));
     }
     let (name, version) = spec(input)?;
     let client = Client::builder()
@@ -253,6 +257,8 @@ fn install_bytes(
     });
     result["next"] = json!(if dry {
         "Preview only. Run without --dry-run to install."
+    } else if result["source"]["page_only"] == true {
+        source::PAGE_NEXT
     } else {
         "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed."
     });
