@@ -496,6 +496,7 @@ Prioridad de mayor a menor — CLI → `MAGPIE_RUST_*` → `$MAGPIE_RUST_CONFIG`
 | --- | --- | --- |
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | obligatoria |
+| `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off` (por defecto directo; `env` usa `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` o una URL `http://`/`https://`, sin SOCKS, loopback siempre directo, persistente con `up`) |
 | `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |

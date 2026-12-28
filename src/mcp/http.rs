@@ -22,10 +22,13 @@ pub(super) struct Wire {
 
 impl Wire {
     pub fn new(url: &str, bearer_env: Option<&str>) -> Result<Self> {
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
+        let proxy = crate::upstream_proxy::UpstreamProxy::load_effective().unwrap_or_default();
+        let client = proxy
+            .apply_to_builder(
+                Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(10)),
+            )
             .build()
             .map_err(|_| "cannot create MCP HTTP client")?;
         let bearer = bearer_env

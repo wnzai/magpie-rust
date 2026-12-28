@@ -740,8 +740,10 @@ pub fn run_with_io(
         background::run(
             Command::Up {
                 listen: args.listen,
+                upstream_proxy: None,
             },
             home,
+            false,
         )
         .map_err(|e| e.to_string())?;
 

@@ -1595,6 +1595,21 @@ pub fn active_gateway_listen() -> Option<SocketAddr> {
     }
 }
 
+/// Returns true if `addr` matches any currently running gateway for this home
+/// (either the managed gateway lease or any OS-locked foreground `live-gateways/` entry).
+pub fn is_active_gateway_listen(addr: SocketAddr) -> bool {
+    let target = normalize_probe_addr(addr);
+    if active_managed_listen().is_some_and(|active| normalize_probe_addr(active) == target) {
+        return true;
+    }
+    let Ok(lease) = resolve_lease_paths() else {
+        return false;
+    };
+    find_locked_live_gateway_addrs(&lease)
+        .into_iter()
+        .any(|active| normalize_probe_addr(active) == target)
+}
+
 fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
     if addr.ip().is_unspecified() {
         if addr.is_ipv6() {
@@ -1941,7 +1956,11 @@ fn isolate_pipes() -> io::Result<()> {
     Ok(())
 }
 
-pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    cmd: Command,
+    home: Option<PathBuf>,
+    persist_upstream_proxy: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let reg_for_share = if matches!(cmd, Command::Status { .. } | Command::Up { .. }) {
         Some(crate::registry::load()?)
     } else {
@@ -2033,7 +2052,7 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
         }
     }
     let listen_override = match &cmd {
-        Command::Up { listen } => *listen,
+        Command::Up { listen, .. } => *listen,
         _ => None,
     };
     let managed_listen = active_managed_listen();
@@ -2565,7 +2584,10 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                 }
             }
         }
-        Command::Up { listen } => {
+        Command::Up {
+            listen,
+            upstream_proxy,
+        } => {
             if (!addr.ip().is_loopback() && !share_enabled) || addr.port() == 0 {
                 return Err(
                     "up requires a fixed loopback listen address (or enable LAN sharing with `magpie-rust share on --listen 0.0.0.0:8787`)."
@@ -2681,6 +2703,15 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
             if let Some(listen_addr) = listen {
                 child.arg("--listen").arg(listen_addr.to_string());
             }
+            // Pass upstream proxy via env var (never CLI argv) so credentials never appear in ps.
+            if let Some(ref proxy) = upstream_proxy {
+                if let Some(val) = proxy.persist_value() {
+                    child.env(crate::upstream_proxy::ENV_VAR, val);
+                } else {
+                    child.env_remove(crate::upstream_proxy::ENV_VAR);
+                    child.arg("--upstream-proxy").arg("off");
+                }
+            }
             let mut child = match child
                 .env(LEASE, &path)
                 .stdin(Stdio::null())
@@ -2725,6 +2756,16 @@ pub fn run(cmd: Command, home: Option<PathBuf>) -> Result<(), Box<dyn std::error
                             .ok()
                             .is_some_and(|s| s.trim() == pid_str);
                     if lease_ready && (require_local || inspect().is_some_and(|s| s["pid"] == id)) {
+                        if persist_upstream_proxy
+                            && let Some(ref proxy) = upstream_proxy
+                            && let Ok(mut reg) = crate::registry::load()
+                        {
+                            let desired = proxy.persist_value();
+                            if reg.upstream_proxy != desired {
+                                reg.upstream_proxy = desired;
+                                crate::registry::save(&reg)?;
+                            }
+                        }
                         println!("Running http://{addr} PID {id}");
                         return Ok(());
                     }

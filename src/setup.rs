@@ -43,6 +43,7 @@ pub const KEYS: &[&str] = &[
     "MAGPIE_RUST_PRIVACY",
     "MAGPIE_RUST_SHARE",
     "MAGPIE_RUST_REQUIRE_KEY_LOCAL",
+    "MAGPIE_RUST_UPSTREAM_PROXY",
 ];
 
 pub use crate::paths::config_path;
