@@ -52,6 +52,36 @@ pub(crate) fn strip_temp_path(err: &io::Error) -> io::Error {
     io::Error::new(err.kind(), msg)
 }
 
+/// Formats storage exhaustion errors consistently, including wrapped OS errors.
+/// The supplied path is included when the caller knows which file was affected.
+pub(crate) fn storage_full_message(
+    err: &(dyn Error + 'static),
+    path: Option<&Path>,
+) -> Option<String> {
+    let mut current = Some(err);
+    while let Some(source) = current {
+        let is_full = source.downcast_ref::<io::Error>().is_some_and(|ioe| {
+            ioe.kind() == io::ErrorKind::StorageFull || matches!(ioe.raw_os_error(), Some(28 | 122))
+        });
+        if is_full {
+            let location = path
+                .map(|p| format!(" at {}", p.display()))
+                .unwrap_or_default();
+            return Some(format!(
+                "disk full / no space left on device{location}. free disk space or point MAGPIE_HOME/config dir to another volume."
+            ));
+        }
+        current = source.source();
+    }
+    None
+}
+
+pub(crate) fn display_io_error(err: &io::Error, path: &Path) -> String {
+    storage_full_message(err, Some(path))
+        .unwrap_or_else(|| format!("cannot write {}: {err}", path.display()))
+        .to_owned()
+}
+
 pub(crate) struct ResolvedFile {
     pub(crate) write_path: PathBuf,
     // The desktop crate only needs this flag when preserving Unix mode bits.
@@ -344,5 +374,16 @@ fn explicit_home_beats_roaming_profile() {
                 .map(|(_, v)| PathBuf::from(v))),
             Some(PathBuf::from(expected))
         );
+    }
+}
+
+#[test]
+fn storage_full_message_detects_enospc_and_edquot() {
+    for code in [28, 122] {
+        let err = io::Error::from_raw_os_error(code);
+        let msg = storage_full_message(&err, Some(Path::new("/tmp/magpie.json"))).unwrap();
+        assert!(msg.contains("disk full / no space left on device"));
+        assert!(msg.contains("/tmp/magpie.json"));
+        assert!(msg.contains("free disk space"));
     }
 }

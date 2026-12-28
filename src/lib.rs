@@ -6249,6 +6249,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             // sometimes omits the `Content-Type` response header.
             let is_sse = media_type == "text/event-stream"
                 || (active_is_codex_oauth && status == StatusCode::OK && media_type.is_empty());
+            if status.is_success()
+                && active_streaming
+                && !is_sse
+                && (route == "/v1/responses"
+                    || matches!(
+                        active_mode,
+                        Some(bridge::Mode::MessagesToResponses | bridge::Mode::ResponsesToMessages)
+                    ))
+            {
+                return bridge::responses_stream_content_type_error(&media_type);
+            }
             if middleware.is_some() && status.is_success() && !(event_worker.is_some() && is_sse) {
                 return record_upstream_body_failure(
                     &state,

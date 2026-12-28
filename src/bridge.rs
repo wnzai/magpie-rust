@@ -578,6 +578,28 @@ pub fn responses_error(status: StatusCode) -> Response {
         .into_response()
 }
 
+/// Returns a bounded, control-character-free diagnostic for a successful
+/// streaming response that did not use Server-Sent Events.
+pub fn responses_stream_content_type_error(content_type: &str) -> Response {
+    let sanitized: String = content_type
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    let shown = if sanitized.trim().is_empty() {
+        "(missing)".to_owned()
+    } else {
+        sanitized
+    };
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error": {"message": format!(
+            "Magpie-Rust: upstream returned {shown} instead of text/event-stream for a streaming Responses request",
+        ), "type": "server_error", "code": "invalid_upstream_content_type"}})),
+    )
+        .into_response()
+}
+
 pub fn responses_reject(reason: &'static str, detail: &'static str) -> Response {
     let mut response = (
         StatusCode::BAD_REQUEST,

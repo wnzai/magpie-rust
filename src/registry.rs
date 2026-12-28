@@ -1269,7 +1269,7 @@ where
     let _guard = lock_registry_dir(dir, path)?;
     let (_, mut reg) = load_with_stamp_unlocked(path)?;
     crate::paths::preflight_atomic_write(path)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, path))?;
     let (dirty, out) = mutate(&mut reg)?;
     if dirty {
         save_to_path(path, &reg)?;
@@ -1358,7 +1358,7 @@ fn persist_prepared_registry_write(prepared: PreparedRegistryWrite) -> Result<Pa
                 .map_err(|e| (e.file, crate::paths::strip_temp_path(&e.error)))
         },
     )
-    .map_err(|e| format!("cannot write {}: {e}", display_path.display()))?;
+    .map_err(|e| crate::paths::display_io_error(&e, &display_path))?;
     Ok(display_path)
 }
 
