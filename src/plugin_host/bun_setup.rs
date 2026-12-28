@@ -88,8 +88,8 @@ fn build() -> Result<Build> {
     })
 }
 
-fn directory() -> Result<PathBuf> {
-    let home = std::env::home_dir().filter(|p| p.is_absolute()).ok_or(IO)?;
+fn directory(home: Option<PathBuf>) -> Result<PathBuf> {
+    let home = home.filter(|p| p.is_absolute()).ok_or(IO)?;
     let home = home.canonicalize().map_err(|_| IO)?;
     private(&home, true)?;
     Ok(home.join(".magpie-rust-bun"))
@@ -164,7 +164,12 @@ fn destination(dir: &Path) -> PathBuf {
 }
 
 pub(super) fn managed() -> Option<PathBuf> {
-    let dir = directory().ok()?;
+    let dir = directory(
+        std::env::var_os("MAGPIE_RUST_BUN_HOME")
+            .map(PathBuf::from)
+            .or_else(std::env::home_dir),
+    )
+    .ok()?;
     private(&dir, true).ok()?;
     let path = destination(&dir);
     verified(&path, &build().ok()?).ok()?;
@@ -231,7 +236,7 @@ fn extract(file: &mut File, build: &Build, output: &mut File) -> Result<()> {
 
 pub(super) async fn run() -> Result<Value> {
     let build = build()?;
-    let dir = directory()?;
+    let dir = directory(std::env::home_dir())?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

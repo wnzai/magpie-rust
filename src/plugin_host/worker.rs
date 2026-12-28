@@ -33,7 +33,7 @@ struct ProcessTree {
     #[cfg(unix)]
     pgid: libc::pid_t,
     #[cfg(windows)]
-    job: std::os::windows::io::OwnedHandle,
+    _job: std::os::windows::io::OwnedHandle,
 }
 
 impl ProcessTree {
@@ -50,11 +50,12 @@ impl ProcessTree {
 
     #[cfg(windows)]
     fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
+        use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, FALSE, HANDLE, TRUE},
+            Foundation::{CloseHandle, HANDLE, TRUE},
             System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
                 SetInformationJobObject,
             },
         };
@@ -68,43 +69,40 @@ impl ProcessTree {
             SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
-                (&limits as *const _).cast(),
+                std::ptr::from_ref(&limits).cast(),
                 std::mem::size_of_val(&limits) as u32,
             ) == TRUE
         };
         let assigned = configured
-            && child
-                .raw_handle()
-                .is_some_and(|handle| unsafe { AssignProcessToJobObject(job, handle as HANDLE) == TRUE });
+            && child.raw_handle().is_some_and(|handle| unsafe {
+                AssignProcessToJobObject(job, handle as HANDLE) == TRUE
+            });
         if !assigned {
             unsafe { CloseHandle(job) };
             return Err(IO);
         }
         let job = unsafe {
-            std::os::windows::io::OwnedHandle::from_raw_handle(job as std::os::windows::io::RawHandle)
+            std::os::windows::io::OwnedHandle::from_raw_handle(
+                job as std::os::windows::io::RawHandle,
+            )
         };
-        Ok(Self { job })
+        Ok(Self { _job: job })
     }
 
     #[cfg(not(any(unix, windows)))]
     fn after_spawn(_child: &tokio::process::Child) -> Result<Self> {
         Ok(Self {})
     }
+}
 
-    fn kill(&self) {
-        #[cfg(unix)]
+// Windows closes its kill-on-close job via OwnedHandle. On Unix, sweep
+// the group immediately on leader exit, cancellation or supervisor drop.
+#[cfg(unix)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // SAFETY: the spawned group leader has a verified positive PGID.
         unsafe {
-            // Negative PID targets exactly this process group.  The guard is
-            // only retained while its leader is live, preventing PID reuse.
             libc::kill(-self.pgid, libc::SIGKILL);
-        }
-        #[cfg(windows)]
-        unsafe {
-            use std::os::windows::io::AsRawHandle;
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(
-                self.job.as_raw_handle() as _,
-                1,
-            );
         }
     }
 }
@@ -621,9 +619,9 @@ fn spawn_script_with_bun(
     let (cancel, cancelled) = oneshot::channel();
     let done = tokio::spawn(async move {
         let status = tokio::select! {
-            status = child.wait() => status,
+            status = child.wait() => { drop(tree); status },
             _ = cancelled => {
-                tree.kill();
+                drop(tree);
                 let _ = child.start_kill();
                 child.wait().await
             }
@@ -738,34 +736,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn process_tree_kill_reaps_controlled_descendant_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let marker = tmp.path().join("child.pid");
-        let mut command = Command::new("/bin/sh");
-        command.args([
-            "-c",
-            &format!("sleep 60 & echo $! > '{}' ; wait", marker.display()),
-        ]);
-        command.process_group(0);
-        let mut child = command.spawn().unwrap();
-        let tree = ProcessTree::after_spawn(&child).unwrap();
-        for _ in 0..100 {
-            if marker.exists() {
-                break;
+    async fn process_tree_releases_descendant_pipe_on_exit_and_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for cancel in [false, true] {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "sleep 30 & echo R; read line"])
+                .process_group(0)
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut child = command.spawn().unwrap();
+            let tree = ProcessTree::after_spawn(&child).unwrap();
+            let mut pipe = child.stdout.take().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            let mut marker = [0; 2];
+            pipe.read_exact(&mut marker).await.unwrap();
+            if cancel {
+                drop(tree);
+                child.wait().await.unwrap();
+            } else {
+                input.write_all(b"end\n").await.unwrap();
+                child.wait().await.unwrap();
+                drop(tree);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            // EOF proves no descendant retained the pipe, even before init
+            // has reaped its zombie. PID probing is racy in containers.
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), pipe.read(&mut marker))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
         }
-        let descendant: libc::pid_t = fs::read_to_string(&marker)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        tree.kill();
-        let _ = child.start_kill();
-        child.wait().await.unwrap();
-        // ESRCH confirms the process group kill reached the controlled child.
-        assert_eq!(unsafe { libc::kill(descendant, 0) }, -1);
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 
     #[test]

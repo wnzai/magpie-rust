@@ -72,6 +72,10 @@ impl Wire {
             && let Some(path) = crate::paths::config_path()
         {
             command.env("MAGPIE_RUST_CONFIG", path);
+            // Only our own verified host needs the managed runtime location.
+            if let Some(home) = std::env::home_dir() {
+                command.env("MAGPIE_RUST_BUN_HOME", home);
+            }
         }
         let mut child = command.spawn().map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => "MCP executable not found",

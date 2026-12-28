@@ -83,7 +83,7 @@ pub(super) fn report() -> Value {
         return json!({
             "available": false, "version": Value::Null, "platform": platform,
             "source": Value::Null, "compatible": false,
-            "hint": "Install Bun 1.5.0 or newer and put it on PATH, then retry the probe."
+            "hint": "Run magpie-rust plugin host setup-bun or install Bun 1.5.0 or newer and put it on PATH, then retry the probe."
         });
     };
     let version = version(&path);
@@ -92,6 +92,8 @@ pub(super) fn report() -> Value {
         std::env::split_paths(&p).any(|d| d.is_absolute() && path.parent() == Some(d.as_path()))
     }) {
         "path"
+    } else if super::bun_setup::managed().as_ref() == Some(&path) {
+        "managed"
     } else {
         "standard"
     };
