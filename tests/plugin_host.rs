@@ -518,6 +518,8 @@ fn bun_stdio_execution_and_failures() {
               if (op === "stock") return {isError:false, structuredContent:{available:42}, content:[{type:"text",text:"42 left"},{type:"text",text:"in stock"}]}
               if (op === "structured") return {structuredContent:{available:0},content:[], debug:"sensitive"}
               if (op === "emptyError") return {isError:true,content:[]}
+              if (op === "blankDoc") return {isError:false,id:7,content:[]}
+              if (op === "mixDoc") return {isError:false,id:7,content:[{type:"text",text:"intro"},{type:"code",body:"1+1"}]}
               if (op === "doc") return {isError:false,id:7,content:{body:"hello"}}
               if (op === "lines") return {isError:false,content:["a","b"]}
               if (op === "mix") return {isError:true,content:[{type:"text",text:"caption"},{type:"image",data:"abc"}]}
@@ -606,6 +608,8 @@ fn bun_stdio_execution_and_failures() {
         "stock",
         "structured",
         "emptyError",
+        "blankDoc",
+        "mixDoc",
         "doc",
         "lines",
         "mix",
@@ -634,7 +638,7 @@ fn bun_stdio_execution_and_failures() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
-    assert_eq!(frames.len(), 19);
+    assert_eq!(frames.len(), 21);
     assert_eq!(frames[0]["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(frames[1]["result"]["tools"][0]["name"], "local_run");
     for frame in &frames[2..7] {
@@ -671,6 +675,14 @@ fn bun_stdio_execution_and_failures() {
         let record: Value =
             serde_json::from_str(by_id(op)["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(record["content"], content);
+    }
+    for op in ["blankDoc", "mixDoc"] {
+        let record: Value =
+            serde_json::from_str(by_id(op)["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(record["id"], 7);
+        if op == "mixDoc" {
+            assert_eq!(record["content"][1]["body"], "1+1");
+        }
     }
     assert_eq!(by_id("mix")["content"][0]["text"], "caption");
     assert_eq!(by_id("mix")["isError"], true);

@@ -108,8 +108,8 @@ function toolResult(output) {
   const texts = Array.isArray(blocks) ? blocks.filter(p => p?.type === "text" && typeof p.text === "string") : []
   // A business record can have both content and isError fields.
   const envelope = structured || error === true ||
-    (texts.length && (texts.length === blocks.length || error !== undefined)) ||
-    (error === false && (typeof output.output === "string" || (Array.isArray(blocks) && !blocks.length)))
+    (texts.length && texts.length === blocks.length) ||
+    (error === false && typeof output.output === "string")
   if (envelope) {
     const result = {}
     if (error !== undefined) result.isError = error
