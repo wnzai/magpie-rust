@@ -412,3 +412,14 @@ fn reset_refuses_managed_changes_even_in_preview() {
         assert_eq!(h.sidecars(), 2);
     }
 }
+
+#[test]
+fn large_number_survives_binding_and_a_one_digit_user_change() {
+    let h = connected(Some(ORIGINAL));
+    let old = "123456789012345678901234567890";
+    let new = "123456789012345678901234567891";
+    assert!(h.read().contains(old));
+    fs::write(h.settings(), h.read().replace(old, new)).unwrap();
+    ok(&h.path, &["reset", "claude"]);
+    assert!(h.read().contains(new));
+}

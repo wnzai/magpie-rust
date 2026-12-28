@@ -164,6 +164,22 @@ fn patch(
     addr: SocketAddr,
     target: Option<&str>,
 ) -> io::Result<Vec<u8>> {
+    let installed = serialized_patch(name, original, addr, target)?;
+    if name == "claude"
+        && let Some(bytes) = original.filter(|b| !b.iter().all(u8::is_ascii_whitespace))
+    {
+        return claude_restore::wire_settings(bytes, &installed).map_err(io::Error::other);
+    }
+    Ok(installed)
+}
+
+// Retain the old representation to verify markers from earlier installations.
+fn serialized_patch(
+    name: &str,
+    original: Option<&[u8]>,
+    addr: SocketAddr,
+    target: Option<&str>,
+) -> io::Result<Vec<u8>> {
     let base = format!("http://{addr}");
     if matches!(name, "codex" | "codex-profile") {
         let raw = std::str::from_utf8(original.unwrap_or_default())
@@ -632,7 +648,11 @@ impl File {
             Some(None) => return Err(BACKUP.into()),
         };
         let original = existed.then_some(saved);
-        let installed = patch(self.name, original, listen, target).map_err(|_| BACKUP)?;
+        let mut installed = patch(self.name, original, listen, target).map_err(|_| BACKUP)?;
+        if digest(&installed) != meta["installed"] {
+            installed =
+                serialized_patch(self.name, original, listen, target).map_err(|_| BACKUP)?;
+        }
         if digest(&installed) != meta["installed"] {
             return Err("settings.json changed since connect and this connection cannot be verified; review .magpie-rust.bak and restore it by hand".into());
         }

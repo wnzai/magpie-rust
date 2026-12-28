@@ -94,6 +94,43 @@ fn is_managed(path: &[&str]) -> bool {
     MANAGED.contains(&path)
 }
 
+// Apply only the gateway fields. Serializing the entire document can silently
+// round an unrelated integer, even if the backup later restores its digits.
+pub(super) fn wire_settings(original: &[u8], generated: &[u8]) -> Result<Vec<u8>, String> {
+    let orig = strict(original, "settings.json")?;
+    let desired = strict(generated, "generated settings")?;
+    let mut text = orig.text.clone();
+    for path in MANAGED {
+        let next = value(Some(&desired), path)?;
+        if value(Some(&orig), path)? == next {
+            continue;
+        }
+        let err = "cannot safely update Claude settings";
+        text = match next {
+            Some(v) => jsonc::set_path(&text, path, &v).map_err(|_| err)?,
+            None => jsonc::remove_path_keeping_depth(&text, path, 0)
+                .map_err(|_| err)?
+                .ok_or(err)?,
+        };
+    }
+    let result = strict(text.as_bytes(), "updated settings")?;
+    if result.root.to_value()? != desired.root.to_value()? {
+        return Err("Claude settings did not round-trip".into());
+    }
+    Ok(text.into_bytes())
+}
+
+// JSON numbers outside the native integer range can compare equal after
+// rounding. Do not replace a user-supplied spelling with the old text.
+fn canonical_numbers(node: &JsonNode) -> bool {
+    match &node.kind {
+        JsonKind::Number(n) => node.to_value().is_ok_and(|v| v.to_string() == *n),
+        JsonKind::Object(m) => m.iter().all(|m| canonical_numbers(&m.value)),
+        JsonKind::Array(items) => items.iter().all(canonical_numbers),
+        _ => true,
+    }
+}
+
 /// Spans in `current` that are unchanged since connect and were the same
 /// value in the original: they take the original's exact text.
 fn unchanged(
@@ -115,7 +152,7 @@ fn unchanged(
         return Ok(());
     };
     let c = node.to_value()?;
-    if !path.is_empty() && c == *i && o.to_value()? == *i {
+    if !path.is_empty() && c == *i && o.to_value()? == *i && canonical_numbers(node) {
         let text = orig.text[o.span.start..o.span.end].to_owned();
         if cur.text[node.span.start..node.span.end] != text {
             out.push((node.span.start, node.span.end, text));
