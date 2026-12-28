@@ -212,7 +212,7 @@ pub(super) fn inspect_report(path: &Path, middleware_entry: bool) -> Result<Valu
     review(path, middleware_entry).map(|(report, _)| report)
 }
 
-pub(super) const PAGE_NEXT: &str = "Review the HTML and assets offline. This page-only package cannot be trusted or enabled as a Bun plugin.";
+pub(super) const PAGE_NEXT: &str = "Review the HTML and assets. After installation use plugin host page --sha256 DIGEST --output FILE.html. Page-only packages cannot run as Bun plugins.";
 
 pub(super) fn review(path: &Path, middleware_entry: bool) -> Result<(Value, Value)> {
     let (root, tree) = load_tree(path, None)?;
@@ -267,7 +267,6 @@ impl Snapshot {
 }
 
 // Callers supply a fresh destination in a private staging directory.
-#[allow(dead_code)]
 pub(super) fn page_snapshot(path: &Path, copy: &Path) -> Result<(String, Value)> {
     if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(INVALID);
@@ -376,7 +375,7 @@ fn describe(report: &mut Value, manifest: &Value, selection: Option<(&Path, Entr
                         redacted_fields.insert("magpie.page.service");
                         limitations.push("Declares magpie.page with a page service; plugin UI pages and page services are not hosted by magpie-rust plugin host.");
                     } else {
-                        limitations.push("Declares magpie.page; plugin UI pages are not hosted by magpie-rust plugin host.");
+                        limitations.push("Declares magpie.page. Only page-only packages support offline snapshots. No live UI service is started.");
                     }
                 }
                 if map.get("panels").is_some_and(non_empty_field) {

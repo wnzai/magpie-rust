@@ -269,7 +269,7 @@ fn middleware_only_unpack_and_non_executable_manifest_rejection() {
     );
     assert!(!unpacked.to_string().contains("SYNTH_MW_OPT_SECRET"));
 
-    // 2. Pure non-executable manifest packages (agent-only / page-only / hooks-only) remain refused.
+    // 2. Static pages are reviewable. Agents, hooks and page services still require another host.
     for (name, magpie_obj, extra_file) in [
         (
             "agent-only",
@@ -280,6 +280,11 @@ fn middleware_only_unpack_and_non_executable_manifest_rejection() {
             "page-only",
             json!({ "page": { "title": "P", "file": "page/index.html" } }),
             ("package/page/index.html", "<h1>x</h1>"),
+        ),
+        (
+            "page-service",
+            json!({"page":{"file":"page/index.html","service":{"port":3000}}}),
+            ("package/page/index.html", "<h1>service</h1>"),
         ),
         (
             "hooks-only",
@@ -300,6 +305,26 @@ fn middleware_only_unpack_and_non_executable_manifest_rejection() {
             fs::create_dir_all(p).unwrap();
         }
         fs::write(full, extra_file.1).unwrap();
-        cli(home, &["inspect", dir.to_str().unwrap()], false);
+        let inspected = cli(
+            home,
+            &["inspect", dir.to_str().unwrap()],
+            name == "page-only",
+        );
+        if name == "page-only" {
+            assert_eq!(inspected["page_only"], true);
+            assert_eq!(inspected["page_file"], "page/index.html");
+            cli(
+                home,
+                &[
+                    "trust",
+                    "--name",
+                    "page",
+                    dir.to_str().unwrap(),
+                    "--sha256",
+                    inspected["sha256"].as_str().unwrap(),
+                ],
+                false,
+            );
+        }
     }
 }

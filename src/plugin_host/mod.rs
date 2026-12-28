@@ -6,6 +6,8 @@ pub(super) mod install;
 mod mcp;
 mod middleware;
 mod options;
+mod page;
+mod page_usage;
 mod provider;
 mod queue;
 mod session;
@@ -35,6 +37,21 @@ pub(super) struct Named {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Export a reviewed plugin page as a local, sandboxed HTML snapshot.
+    Page {
+        /// Reviewed digest from plugin add.
+        #[arg(long)]
+        sha256: String,
+        /// New private HTML file. Existing files are never replaced.
+        #[arg(long)]
+        output: PathBuf,
+        /// Include aggregated model usage only when declared by the page.
+        #[arg(long)]
+        allow_usage_summary: bool,
+        /// Display language for the exported page (defaults to the browser language).
+        #[arg(long, value_parser = ["en", "zh"])]
+        lang: Option<String>,
+    },
     /// Inspect the locally available Bun runtime without downloading or changing it.
     Bun,
     /// Download and verify a private Bun 1.5.0 runtime for this OS user.
@@ -389,6 +406,12 @@ impl Approval {
 
 pub(super) async fn run(command: Command) -> Result<Value> {
     match command {
+        Command::Page {
+            sha256,
+            output,
+            allow_usage_summary,
+            lang,
+        } => page::export(&sha256, &output, allow_usage_summary, lang.as_deref()),
         Command::Bun => Ok(bun::report()),
         Command::SetupBun => bun_setup::run().await,
         Command::Unpack {

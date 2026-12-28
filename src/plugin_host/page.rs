@@ -1,0 +1,186 @@
+//! Static, offline page snapshots. The outer document never executes plugin
+//! markup, handles messages or serves a local API.
+use super::{Result, page_usage, source, state_path};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use regex::Regex;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::{Component, Path, PathBuf},
+};
+
+const BAD: &str = "expected a self-contained static magpie.page with local scripts and styles";
+const IO: &str = "choose a new .html file in a writable private folder";
+const MAX: usize = 8 * 1024 * 1024;
+
+fn local(root: &Path, name: &str) -> Result<PathBuf> {
+    let path = Path::new(name);
+    if name.contains(['\\', ':'])
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(BAD);
+    }
+    Ok(root.join(path))
+}
+
+fn bridge(options: &Value, summaries: &Value, lang: Option<&str>) -> String {
+    format!(
+        "((snapshot) => {{\n{}\n}})(JSON.parse({}));",
+        include_str!("page.js"),
+        json!(json!({"options":options,"usage":summaries,"lang":lang}).to_string())
+    )
+}
+
+fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
+    // Only rewrite the upstream local asset references. Browser-enforced
+    // sandbox and CSP apply even to markup outside this supported subset.
+    let pattern = Regex::new(r#"(?i)\b(src|href)\s*=\s*["']([^"']+)["']"#).unwrap();
+    if html.len() > MAX || bridge.len() > MAX {
+        return Err(BAD);
+    }
+    let mut out = String::new();
+    let mut start = 0;
+    for (n, cap) in pattern.captures_iter(html).enumerate() {
+        if n >= 256 {
+            return Err(BAD);
+        }
+        let m = cap.get(0).unwrap();
+        out.push_str(&html[start..m.start()]);
+        let name = &cap[2];
+        let (mime, bytes) = if name == "_magpie/bridge.js" {
+            ("text/javascript", bridge.as_bytes().to_vec())
+        } else {
+            let mime = match name.rsplit('.').next() {
+                Some("js") => "text/javascript",
+                Some("css") => "text/css",
+                Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("webp") => "image/webp",
+                _ => return Err(BAD),
+            };
+            (mime, fs::read(local(root, name)?).map_err(|_| BAD)?)
+        };
+        if out.len() + bytes.len() > MAX {
+            return Err(BAD);
+        }
+        out.push_str(&format!(
+            "{}=\"data:{};base64,{}\"",
+            &cap[1],
+            mime,
+            STANDARD.encode(bytes)
+        ));
+        start = m.end();
+    }
+    out.push_str(&html[start..]);
+    if out.len() > MAX {
+        return Err(BAD);
+    }
+    let escaped = out
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Ok(format!(
+        r#"<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src 'self'; script-src data:; style-src data: 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; worker-src 'none'">
+<meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Magpie-Rust · Local snapshot</title>
+<style>body{{margin:0;display:flex;flex-direction:column;height:100dvh;font:14px system-ui;color:#334155}}header{{padding:10px 16px;background:#f8fafc}}iframe{{display:block;border:0;width:100%;flex:1;min-height:0}}</style></head>
+<body><header>Magpie-Rust · Offline snapshot · Changes last until reload / 离线快照，设置仅本次有效</header>
+<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="Plugin" srcdoc="{escaped}"></iframe></body></html>"#
+    ))
+}
+
+pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) -> Result<Value> {
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected installed SHA-256");
+    }
+    if output.extension().is_none_or(|ext| ext != "html") || output.exists() {
+        return Err(IO);
+    }
+    let store = state_path()?.with_file_name("plugin-packages");
+    if !store.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(BAD);
+    }
+    let temp = tempfile::tempdir().map_err(|_| IO)?;
+    let root = temp.path().join("source");
+    let (actual, manifest) = source::page_snapshot(&store.join(sha), &root)?;
+    if actual != sha {
+        return Err("plugin changed, review the package again");
+    }
+    let magpie = &manifest["magpie"];
+    let page = &magpie["page"];
+    if page.get("service").is_some() {
+        return Err("plugin requires a page service");
+    }
+    let entry = local(&root, page["file"].as_str().ok_or(BAD)?)?;
+    if !matches!(
+        entry.extension().and_then(|x| x.to_str()),
+        Some("html" | "htm")
+    ) {
+        return Err(BAD);
+    }
+    let html = fs::read_to_string(&entry).map_err(|_| BAD)?;
+    let usage = if allow {
+        if !magpie["permissions"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|x| x == "usage:summary"))
+        {
+            return Err("page did not declare usage:summary");
+        }
+        page_usage::summaries()?
+    } else {
+        Value::Null
+    };
+    let doc = frame(
+        &html,
+        entry.parent().ok_or(BAD)?,
+        &bridge(&magpie["options"], &usage, lang),
+    )?;
+    let mut file = tempfile::NamedTempFile::new_in(
+        output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .map_err(|_| IO)?;
+    file.write_all(doc.as_bytes()).map_err(|_| IO)?;
+    file.persist_noclobber(output).map_err(|_| IO)?;
+    Ok(json!({"output":output,"usage_summary":allow,"snapshot":true,"persistent_options":false}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sandbox_keeps_plugin_markup_inside_the_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = r#"<script src="_magpie/bridge.js"></script><p>"</iframe><script>alert(1)</script>&lt;</p>"#;
+        let doc = frame(page, dir.path(), "const token = 7;").unwrap();
+        assert_eq!(doc.matches("<iframe ").count(), 1);
+        assert_eq!(doc.matches("</iframe>").count(), 1);
+        assert!(!doc.contains("<script"));
+        assert!(doc.contains("sandbox=\"allow-scripts\""));
+        assert!(doc.contains("connect-src 'none'"));
+        assert!(doc.contains("data:text/javascript;base64,"));
+        assert!(doc.contains("&amp;lt;"));
+    }
+    #[test]
+    fn asset_references_stay_local() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "../x.js",
+            "/x.js",
+            "file:///a.js",
+            "https://example.org/a.js",
+            "..\\x.js",
+            "missing.css",
+            "x.exe",
+        ] {
+            assert!(frame(&format!("<script src='{path}'></script>"), dir.path(), "").is_err());
+        }
+    }
+}

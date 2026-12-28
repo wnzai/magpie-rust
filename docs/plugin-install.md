@@ -38,3 +38,5 @@ Installation verifies the archive and manifest before publishing a new directory
 查看 `source.path` 下的文件和依赖。审阅通过后，把第二组命令中的 DIGEST 换成 `source.sha256` 的 64 位十六进制值。使用相同配置目录依次授权、启用、登记和检查，再[接入客户端](mcp-client.md)。让客户端使用计算器计算三件 17.50 元商品减去 2 元优惠，预期 50.50 元。
 
 安装时不运行脚本、不安装依赖、不自动授权。Bun 使用当前用户的系统权限，临时目录和清理环境变量不能阻止文件和网络访问。仅运行可信插件。页面、代理程序、特殊登录流程和需要额外依赖的包可能仍需要原版。传入 `./package` 只检查本地目录，授权时需带路径。更新时先下载新版，再把目录传给 `plugin host update`。注销插件不会删除下载的文件，以免影响其他注册。
+
+[Offline plugin pages · 离线插件页面](plugin-pages.md)

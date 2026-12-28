@@ -1,0 +1,33 @@
+# Offline plugin pages · 离线插件页面
+
+## 用原版「用量速览」查看本地统计
+
+需要 `magpie-rust plugin host page --help` 可用的版本。此示例不需要 Bun。先下载原包，查看输出中的 `source.path`、`source.sha256` 及所需权限。检查 HTML、脚本和样式表。摘要只能确认内容一致，不能判断代码是否可信。
+
+~~~sh
+magpie-rust plugin add @magpie-community/page-usage@0.1.3 --json
+~~~
+
+在自己的私人目录中运行下一条命令。把 `DIGEST` 换成审阅过的 64 位摘要，使用新的文件名。
+
+~~~sh
+magpie-rust plugin host page --sha256 DIGEST --output usage.html --lang zh --allow-usage-summary
+~~~
+
+用浏览器打开 `usage.html`，可以切换今天、近 7 天、近 30 天，并按 Token、调用次数或费用排序。内容固定在导出时，重新生成可更新数据。页面设置只在当前页面有效。已导出的文件不会随卸载消失，使用后可自行删除。
+
+**用量授权仅限本次导出。** 省略 `--allow-usage-summary` 时不会读取账本，速览页会提示无法读取。授权还要求插件声明 `usage:summary`。导出文件包含用量和模型名，请勿公开。浏览器会在允许脚本运行的隔离框架内执行插件代码，请只打开你信任的页面。
+
+## Export the original Usage glance page
+
+Use the two commands above with `--lang en` for English. Replace `DIGEST` with the reviewed `source.sha256` from the install report. Inspect the source files before opening any export. No Bun or background service is needed. Choose a new file in a private directory. Existing files are never replaced.
+
+The HTML snapshot includes package defaults and local scripts and styles. The page runs inside an opaque-origin iframe with only `allow-scripts`. The content policy blocks direct fetches and external scripts. The host provides no parent RPC or gateway credentials. This browser boundary applies only to the page. Bun workers run with your OS privileges.
+
+Only `--allow-usage-summary` together with a declared `usage:summary` permission includes aggregated usage and up to 20 model names per period. Omit it to export without reading usage. Keep the snapshot private and delete it separately when finished. Re-export to refresh data. Option changes last until reload.
+
+This supports self-contained static pages with quoted local asset paths and the standard `_magpie/bridge.js` reference. It does not run page services, write live settings, mount panels in the desktop app or implement arbitrary plugin actions. Unsupported reads fail. Review script behavior even when the package digest matches.
+
+The page reads only the current local `usage.jsonl`. Today starts at midnight UTC. The other windows cover the preceding 7 or 30 days. Rotated or reset history is absent, and unpriced calls contribute no known cost. The exporter refuses incomplete records or logs above 8 MiB or 8,192 entries instead of reporting partial totals.
+
+统计只读取当前 `usage.jsonl`。今天从 UTC 零点开始，近 7 天和 30 天按滚动时间计算。已轮换或重置的历史不在其中，费用只统计有价格的部分。文件超过 8 MiB、记录超过 8,192 条或存在未写完的记录时会停止导出，避免把部分数据当成总数。
