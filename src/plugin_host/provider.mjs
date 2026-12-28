@@ -19,19 +19,31 @@ export async function provider(hooks, request) {
     }
   }
   if (!info.models || Array.isArray(info.models) || typeof info.models !== "object") throw Error("invalid models")
+  // npm identifies an implementation dependency, not necessarily the wire
+  // protocol. Plugins may explicitly mark an OpenAI SDK model as Chat.
+  const protocolOf = model => {
+    const npm = model?.provider?.npm ?? model?.api?.npm ?? info.npm
+    const protocol = model?.protocol ?? model?.api?.protocol ?? model?.provider?.protocol
+      ?? declaration?.protocol
+      ?? (npm === "@ai-sdk/openai" ? "responses" : "chat")
+    return protocol === "responses" || protocol === "chat" ? protocol : undefined
+  }
   const supported = model => {
     const npm = model.provider?.npm ?? model.api?.npm ?? info.npm
-    return !npm || ["@ai-sdk/openai-compatible", "@ai-sdk/openai"].includes(npm)
+    return (!npm || ["@ai-sdk/openai-compatible", "@ai-sdk/openai"].includes(npm))
+      && protocolOf(model) !== undefined
   }
-  if (!request.chat) {
+  if (!request.chat && !request.responses) {
     const ids = Object.keys(info.models)
     const models = ids.filter(id => supported(info.models[id]))
-    return { models, unsupported: ids.length - models.length }
+    return { models: models.map(id => ({id, protocol: protocolOf(info.models[id])})), unsupported: ids.length - models.length }
   }
-  const chat = request.chat
-  if (!Object.hasOwn(info.models, chat.model)) throw Error("model unavailable")
-  const model = info.models[chat.model]
-  if (!supported(model)) throw Error("unsupported API")
+  const kind = request.chat ? "chat" : request.responses ? "responses" : undefined
+  if (!kind) throw Error("unsupported API")
+  const body = request[kind]
+  if (!Object.hasOwn(info.models, body.model)) throw Error("model unavailable")
+  const model = info.models[body.model]
+  if (!supported(model) || protocolOf(model) !== kind) throw Error("unsupported API")
   const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
   const loaded = auth && typeof loader?.loader === "function"
     ? await loader.loader(async () => ({ ...auth }), info)
@@ -42,13 +54,19 @@ export async function provider(hooks, request) {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw Error("invalid base")
   }
-  url.pathname = url.pathname.replace(/\/+$/, "") + "/chat/completions"
+  const path = url.pathname.replace(/\/+$/, "")
+  const endpoint = kind === "responses" ? "/responses" : "/chat/completions"
+  if (path.endsWith("/responses") || path.endsWith("/chat/completions")) {
+    if (!path.endsWith(endpoint)) throw Error("invalid base")
+  } else {
+    url.pathname = path + endpoint
+  }
   const headers = new Headers(options.headers)
   headers.set("content-type", "application/json")
   const apiKey = options.apiKey ?? auth?.key
   if (apiKey && !headers.has("authorization")) headers.set("authorization", "Bearer " + apiKey)
   const response = await (options.fetch ?? fetch)(url.href, {
-    method: "POST", headers, body: JSON.stringify({ ...chat, model: model.id ?? chat.model }),
+    method: "POST", headers, body: JSON.stringify({ ...body, model: model.id ?? body.model }),
     redirect: "error", signal,
   })
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()

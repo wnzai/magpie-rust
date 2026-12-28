@@ -592,7 +592,7 @@ pub(crate) fn selection<'a>(
     normalized.strip_prefix("plugin/")
 }
 
-// Only the chat endpoint is supported. A missing or unsafe route fails closed,
+// Only the two native text-generation endpoints are supported. A missing or unsafe route fails closed,
 // even if another agent binding or a legacy default upstream is configured.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
@@ -607,7 +607,7 @@ pub(crate) fn prepare(
     caller: Option<&share::CallerKey>,
 ) -> Option<PreparedCandidate> {
     if method != axum::http::Method::POST
-        || route != "/v1/chat/completions"
+        || !matches!(route, "/v1/chat/completions" | "/v1/responses")
         || !qualified(model)
         || reg.providers.contains_key("plugin")
         || !state.listen.ip().is_loopback()

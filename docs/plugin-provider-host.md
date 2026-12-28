@@ -2,7 +2,7 @@
 
 The provider adapter serves one explicitly approved plugin and one provider ID as a foreground daemon. It requires the [local plugin host](plugin-host.md) and separately installed Bun. Bun runs with your OS privileges. Only use reviewed code with trusted local callers.
 
-## Connect a Chat provider
+## Connect a Chat or Responses provider
 
 Inspect the local source, review its code and dependencies, and approve its digest. Run the daemon with a loopback address. The plugin must declare the provider demo and the model echo for this example.
 
@@ -21,7 +21,7 @@ magpie-rust plugin add --gateway http://127.0.0.1:3430 --model demo/echo
 magpie-rust serve --listen 127.0.0.1:8787
 ~~~
 
-Send a POST to /v1/chat/completions on the Rust gateway with model plugin/demo/echo and a messages array. Set stream to true for SSE. The adapter uses the existing [loopback bridge](plugin-bridge.md) and its route restrictions. Ctrl-C stops the daemon. Disable the plugin to block new calls. Remove the saved route with plugin remove --gateway http://127.0.0.1:3430 --model demo/echo.
+Send a POST to /v1/chat/completions on the Rust gateway with model plugin/demo/echo and a messages array. Set stream to true for SSE. A model explicitly declared with `protocol: "responses"` is instead sent natively through POST /v1/responses, preserving its request and response JSON without a conversion layer. Responses requests require `model` and `input`, and streamed Responses use the same event-stream transport. The adapter uses the existing [loopback bridge](plugin-bridge.md) and its route restrictions. Ctrl-C stops the daemon. Disable the plugin to block new calls. Remove the saved route with plugin remove --gateway http://127.0.0.1:3430 --model demo/echo.
 
 ## Credentials
 
@@ -37,11 +37,11 @@ The gateway variable follows the bridge's sk-magpie- or local- format. The upstr
 
 ## Supported hooks
 
-The catalog accepts @ai-sdk/openai-compatible, @ai-sdk/openai and models without an SDK declaration. A model's provider.npm or api.npm takes precedence over the provider's npm. For mixed catalogs, /v1/models reports the excluded count in diagnostic. Startup fails if all declared models use unsupported SDKs. A direct request for an excluded model fails before the loader or upstream fetch.
+The catalog accepts @ai-sdk/openai-compatible, @ai-sdk/openai and models without an SDK declaration. A model's provider.npm or api.npm takes precedence over the provider's npm. An explicit `protocol` field always wins. Without it, `@ai-sdk/openai` follows the upstream convention and defaults to native Responses, while `@ai-sdk/openai-compatible` and models without an SDK default to Chat. A Chat request to a Responses model, or a Responses request to a Chat model, is rejected before the loader or upstream fetch. For mixed catalogs, /v1/models reports the excluded count in diagnostic. Startup fails if all declared models use unsupported SDKs.
 
-The adapter runs config and provider.models with the selected provider's configuration. A model's ID can override its catalog key in the upstream request. A declared API base such as http://127.0.0.1:9000/v1 receives POST /chat/completions under that base. With an explicitly supplied API key the adapter calls auth.loader with getAuth returning an API account. The loader can supply baseURL, headers, apiKey and fetch. Anonymous use skips the loader. Built-in fetch refuses redirects. A plugin's custom fetch controls its own network behavior.
+The adapter runs config and provider.models with the selected provider's configuration. A model's ID can override its catalog key in the upstream request. A declared API base such as http://127.0.0.1:9000/v1 receives the protocol endpoint under that base. A base that already ends in /chat/completions or /responses is used as-is for the matching protocol and rejected for the other protocol. With an explicitly supplied API key the adapter calls auth.loader with getAuth returning an API account. The loader can supply baseURL, headers, apiKey and fetch. Anonymous use skips the loader. Built-in fetch refuses redirects. A plugin's custom fetch controls its own network behavior.
 
-Each request rechecks approval and runs a new Bun process. Only the declared Chat model IDs are accepted. The daemon returns JSON with a choices array or streams text/event-stream through a single-use authenticated loopback connection. It suppresses worker diagnostics and upstream error bodies. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
+Each request rechecks approval and runs a new Bun process. Check `magpie_protocol` in `GET /v1/models` before sending a request. Use `POST /v1/chat/completions` with `messages` for `chat`, or `POST /v1/responses` with `input` for `responses`. The same paths work via the main gateway with a registered `plugin/demo/model` ID. The daemon returns JSON with a Chat choices array or a Responses object, or streams text/event-stream through a single-use authenticated loopback connection. It suppresses worker diagnostics and upstream error bodies. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
 
 The host terminates and waits for the direct Bun worker on timeout. A disconnected HTTP client releases the response body and signals the worker supervisor to terminate and reap the process. MCP waits for cleanup before reporting timeout. Plugin-spawned descendants remain outside this lifecycle.
 

@@ -108,7 +108,7 @@ pub(super) enum Command {
     /// Manage explicit read-only skills:read authorization for a local plugin.
     #[command(subcommand)]
     Skills(skills::Command),
-    /// Serve a trusted provider plugin on a loopback Chat endpoint.
+    /// Serve a trusted provider plugin on loopback Chat and Responses endpoints.
     Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
     Mcp {
