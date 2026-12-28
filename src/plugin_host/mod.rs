@@ -237,6 +237,27 @@ pub(crate) fn check_mcp_plugin(name: &str) -> Result<()> {
     registration(name)?.approval.check(None)
 }
 
+/// Strictly redacted read-only summary of registered local plugins for `/api/status`.
+/// Never reads plugin directories, executes code, or exposes host paths or digests.
+pub(crate) fn status_summary() -> Vec<Value> {
+    let Ok(path) = state_path() else {
+        return Vec::new();
+    };
+    let Ok(reg) = load(&path) else {
+        return Vec::new();
+    };
+    reg.into_iter()
+        .map(|(name, row)| {
+            json!({
+                "name": name,
+                "status": if row.enabled { "enabled" } else { "disabled" },
+                "package": row.approval.package,
+                "version": row.approval.version,
+            })
+        })
+        .collect()
+}
+
 const UNKNOWN_PLUGIN: &str = "unknown local plugin, inspect and trust it first";
 const DISABLED_PLUGIN: &str = "local plugin disabled, use plugin host enable";
 

@@ -337,6 +337,16 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       expired: { dot: "err", cls: "warn", label: t("oauthStatusExpired") },
       missing: { dot: "", cls: "warn", label: t("oauthStatusMissing") },
     }[status] ?? { dot: "", cls: "", label: status };
+    const effectiveDot = rh.state === "relogin_required"
+      ? "err"
+      : rh.state === "degraded" && statusMeta.dot !== "err"
+        ? "warn"
+        : statusMeta.dot;
+    const healthBadge = rh.state === "relogin_required"
+      ? `<span class="tag warn" data-testid="oauth-health">${escape(t("oauthRefreshRelogin"))}</span>`
+      : rh.state === "degraded"
+        ? `<span class="tag amber" data-testid="oauth-health">${escape(rh.last_error_code ? t("oauthRefreshDegraded", { code: rh.last_error_code }) : t("oauthStatusRefreshRequired"))}</span>`
+        : "";
     const metaParts = [];
     if (importSource) {
       metaParts.push(escape(t("oauthSource", { source: importSource })));
@@ -354,13 +364,15 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       metaParts.push(escape(hasRefresh ? t("oauthAutoRefresh") : t("oauthManualReimport")));
     }
     let cmdHint = "";
-    if (status === "expired" || status === "expiring_soon" || status === "refresh_required") {
+    if (rh.state === "relogin_required") {
+      cmdHint = `<code>${escape(`magpie-rust auth import ${provider ?? "codex"}`)}</code>`;
+    } else if (rh.state === "degraded" || status === "expired" || status === "expiring_soon" || status === "refresh_required") {
       const cmd = hasRefresh
         ? `magpie-rust auth refresh ${p.name}`
         : `magpie-rust auth import ${provider ?? "codex"}`;
       cmdHint = `<code>${escape(cmd)}</code>`;
     }
-    return { status, provider, plan, hasRefresh, statusMeta, metaParts, cmdHint };
+    return { status, provider, plan, hasRefresh, statusMeta: { ...statusMeta, dot: effectiveDot }, healthBadge, metaParts, cmdHint };
   }
 
   function channelLabel(method) {
@@ -471,7 +483,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const oa = oauthPresentation(p);
       const dotClass = !p.enabled ? "" : cdUntil ? "warn" : oa ? oa.statusMeta.dot : configured ? "on" : "";
       const oauthBadge = oa
-        ? `<span class="tag">${escape(oa.provider ? `OAuth · ${oa.provider}` : "OAuth")}</span>${oa.plan ? `<span class="tag">${escape(oa.plan)}</span>` : ""}<span class="tag ${oa.statusMeta.cls}" data-testid="oauth-status">${escape(oa.statusMeta.label)}</span>`
+        ? `<span class="tag">${escape(oa.provider ? `OAuth · ${oa.provider}` : "OAuth")}</span>${oa.plan ? `<span class="tag">${escape(oa.plan)}</span>` : ""}<span class="tag ${oa.statusMeta.cls}" data-testid="oauth-status">${escape(oa.statusMeta.label)}</span>${oa.healthBadge}`
         : "";
       const cdBadge = cdUntil
         ? `<span class="tag amber prov-cd" data-testid="provider-cooldown">${t("cooldown")} · <time data-until="${cdUntil}">${countdown(cdSec)}</time></span>`
@@ -505,7 +517,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       <ol class="chain">${g.targets.map((x, i) => {
         const prov = providerMap.get(x.provider);
         const isSub = prov?.auth === "oauth";
-        const isExpired = isSub && prov?.oauth?.status === "expired";
+        const isExpired = isSub && (prov?.oauth?.status === "expired" || prov?.oauth?.refresh_health?.state === "relogin_required");
         const roleTag = isHybrid
           ? `<span class="role ${isSub ? "sub" : "api"}">${escape(isSub ? t("roleSub") : t("roleApi"))}</span>`
           : "";
@@ -568,14 +580,19 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const rate = burn.unpriced_requests && !burn.usd_per_hour
       ? t("unpriced")
       : usd(burn.usd_per_hour ?? 0) + "/h" + (burn.unpriced_requests ? " + " + t("unpriced") : "");
-    const dimKey = app.quotaDim === "model" ? "by_model" : app.quotaDim === "client" ? "by_client" : "by_provider";
+    const dimKey = app.quotaDim === "model" ? "by_model" : app.quotaDim === "client" ? "by_client" : app.quotaDim === "auth" ? "by_auth" : "by_provider";
     const dimMap = winObj?.[dimKey] ?? l[dimKey] ?? {};
     const by = Object.entries(dimMap).sort((a, b) => ((b[1].total_tokens ?? ((b[1].input_tokens ?? 0) + (b[1].output_tokens ?? 0))) - (a[1].total_tokens ?? ((a[1].input_tokens ?? 0) + (a[1].output_tokens ?? 0)))));
     const max = Math.max(1, ...by.map(([, b]) => b.total_tokens ?? ((b.input_tokens ?? 0) + (b.output_tokens ?? 0))));
     const winTabs = [["today", "windowToday"], ["7d", "window7d"], ["all", "windowAll"]]
       .map(([w, key]) => `<button class="seg-btn ${win === w ? "on" : ""}" data-quota-window="${w}">${t(key)}</button>`).join("");
-    const dimTabs = [["provider", "dimProvider"], ["model", "dimModel"], ["client", "dimClient"]]
+    const hasAuth = Boolean(Object.keys(winObj?.by_auth ?? l.by_auth ?? {}).length);
+    const dimChoices = [["provider", "dimProvider"], ["model", "dimModel"], ["client", "dimClient"], ...(hasAuth ? [["auth", "dimAuth"]] : [])];
+    const dimTabs = dimChoices
       .map(([d, key]) => `<button class="seg-btn ${app.quotaDim === d ? "on" : ""}" data-quota-dim="${d}">${t(key)}</button>`).join("");
+    const formatDimName = (name) => app.quotaDim === "auth"
+      ? (name === "subscription" ? t("authSub") : name === "api_key" ? t("authApiKey") : name === "passthrough" ? t("authPassthrough") : name)
+      : name;
     return `<section class="card" data-testid="quota">
       <div class="card-head">
         <h2>${t("quotaTitle")}</h2>
@@ -593,7 +610,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       <div class="dim-bar"><div class="seg" role="group">${dimTabs}</div><code class="hint">magpie-rust quota --today --by-model --by-client</code></div>
       <div class="usage" data-testid="usage-breakdown">${by.length ? by.map(([name, b]) => {
         const sum = (b.input_tokens ?? 0) + (b.output_tokens ?? 0);
-        return `<div class="usage-row"><span class="mono" title="${escape(name)}">${escape(name)}</span><div class="meter thin"><span class="blue" style="width:${percent(sum, max)}%"></span></div><span class="mono muted small">${num(sum)} · ${escape(cost(b))}</span></div>`;
+        const label = formatDimName(name);
+        return `<div class="usage-row"><span class="mono" title="${escape(label)}">${escape(label)}</span><div class="meter thin"><span class="${app.quotaDim === "auth" && name === "subscription" ? "" : "blue"}" style="width:${percent(sum, max)}%"></span></div><span class="mono muted small">${num(sum)} · ${escape(cost(b))}</span></div>`;
       }).join("") : `<p class="muted small">${t("noRequests")}</p>`}</div></section>`;
   }
 
@@ -632,7 +650,19 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const up = st.upstream ?? {};
     const upText = up.reachable === true ? t("reachable") : up.reachable === false ? t("unreachable") : t("unknown");
     const lat = st.latency ?? {};
-    const gateText = st.gate === "paused" ? t("gatePaused") : st.gate === "active" ? t("gateActive") : t("gateOpen");
+    const gateText = st.gate === "open"
+      ? t("gateTripped")
+      : st.gate === "paused"
+        ? t("gatePaused")
+        : st.gate === "active"
+          ? t("gateActive")
+          : t("gateOpen");
+    const gateCls = st.gate === "open" || st.gate === "paused" ? "bad" : st.gate === "active" ? "good" : "";
+    const gateBanner = st.gate === "open"
+      ? `<div class="quota-alert critical" data-testid="gate-banner" role="alert"><span>${escape(t("gateBannerOpen"))}</span><span class="mono">HTTP 503 · OPEN</span></div>`
+      : st.gate === "paused"
+        ? `<div class="quota-alert warning" data-testid="gate-banner" role="alert"><span>${escape(t("gateBannerPaused"))}</span><span class="mono">HTTP 503 · PAUSED</span></div>`
+        : "";
     const tiles = `
       <div class="tiles">
         <div class="tile" data-testid="upstream"><span class="label">${t("upstream")}</span>
@@ -642,7 +672,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <div class="tile" data-testid="latency"><span class="label">${t("latency")}</span>
           <strong>${escape(lat.samples ? t("latencyValue", { p50: ms(lat.p50_ms), p99: ms(lat.p99_ms) }) : "–")}</strong>
           <span class="muted">${escape(lat.samples ? `${lat.samples} ${t("requests")}` : t("noSamples"))}</span></div>
-        <div class="tile" data-testid="gate"><span class="label">${t("gate")}</span><strong class="${st.gate === "paused" ? "bad" : st.gate === "active" ? "good" : ""}">${gateText}</strong>
+        <div class="tile" data-testid="gate"><span class="label">${t("gate")}</span><strong class="${gateCls}">${gateText}</strong>
           <span class="muted mono">${t("uptime")} ${uptime(st.uptime_s)}</span></div>
         <div class="tile"><span class="label">${t("profilesTitle")}</span><strong class="mono">${escape(st.active_profile ?? "–")}</strong>
           <span class="muted mono">magpie-rust${st.version ? ` ${escape(st.version)}` : ""} · ${escape(st.config.listen)}</span></div>
@@ -700,7 +730,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <td class="mono">${escape(r.priced === false || r.cost_usd ? cost(r) : "–")}</td>
         <td>${resultHtml}</td></tr>`;
     }).join("");
-    return `${alertsBanner(st)}${tiles}${agentsCard(st)}
+    return `${gateBanner}${alertsBanner(st)}${tiles}${agentsCard(st)}
       <div class="split">${poolCard(st)}<div class="stack">${quotaCard(st)}${quotaWindowsCard(st)}${profilesCard(st)}</div></div>
       <div class="split wide-right">
         <section class="card"><h2>${t("tasks")}</h2><div class="tasks">${tasks}</div></section>

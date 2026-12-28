@@ -4070,11 +4070,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     attempts,
                                     Some("oauth_refresh_failed"),
                                 );
-                                return caller_auth_error(
+                                let mut resp = caller_auth_error(
                                     StatusCode::UNAUTHORIZED,
                                     "oauth_refresh_failed",
                                     refresh_err,
                                 );
+                                if !skipped_targets.is_empty()
+                                    && let Ok(val) = skipped_targets.join(",").parse()
+                                {
+                                    resp.headers_mut().insert("x-magpie-skipped-targets", val);
+                                }
+                                return resp;
                             }
                         }
                     }

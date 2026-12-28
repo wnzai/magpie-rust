@@ -61,10 +61,12 @@ function checkSiteStaticGuards() {
   const html = readFileSync(join(REPO, "site/index.html"), "utf8");
   const js = readFileSync(join(REPO, "site/languages.js"), "utf8");
   const dashCss = readFileSync(join(APP_DIR, "ui/src/style.css"), "utf8");
+  const builtinDash = readFileSync(join(REPO, "src/dashboard_html.rs"), "utf8");
 
   for (const hex of FORBIDDEN_HEXES) {
     if (html.toUpperCase().includes(hex)) errors.push(`site/index.html contains forbidden palette hex ${hex}`);
     if (dashCss.toUpperCase().includes(hex)) errors.push(`app/ui/src/style.css contains forbidden palette hex ${hex}`);
+    if (builtinDash.toUpperCase().includes(hex)) errors.push(`src/dashboard_html.rs contains forbidden palette hex ${hex}`);
   }
 
   const keys = [...new Set([...html.matchAll(/data-i18n(?:-rich)?="([^"]+)"/g)].map((m) => m[1]))];
@@ -148,6 +150,13 @@ const dashboardAuditMock = {
   ...runningMock,
   status: {
     ...runningMock.status,
+    usage_ledger: {
+      ...runningMock.status.usage_ledger,
+      by_auth: {
+        subscription: { requests: 120, input_tokens: 830000, output_tokens: 40200, cost_usd: 0, unpriced_requests: 120 },
+        api_key: { requests: 64, input_tokens: 282000, output_tokens: 12100, cost_usd: 1.22 },
+      },
+    },
     providers: [
       {
         name: "codex-oauth",
@@ -178,7 +187,16 @@ const dashboardAuditMock = {
         base_url: "https://api.anthropic.com",
         enabled: true,
         api_key_configured: true,
-        oauth: { provider: "claude", configured: true, status: "expiring_soon", has_refresh_token: true, expires_at_unix_s: nowS + 180, expired: false, plan: "max" },
+        oauth: {
+          provider: "claude",
+          configured: true,
+          status: "expiring_soon",
+          has_refresh_token: true,
+          expires_at_unix_s: nowS + 180,
+          expired: false,
+          plan: "max",
+          refresh_health: { state: "degraded", last_error_code: "temporarily_unavailable", failure_count: 1 },
+        },
       },
       {
         name: "gemini-oauth",
@@ -187,7 +205,16 @@ const dashboardAuditMock = {
         base_url: "https://generativelanguage.googleapis.com",
         enabled: true,
         api_key_configured: true,
-        oauth: { provider: "gemini", configured: true, status: "expired", has_refresh_token: false, expires_at_unix_s: nowS - 600, expired: true, plan: null },
+        oauth: {
+          provider: "gemini",
+          configured: true,
+          status: "expired",
+          has_refresh_token: false,
+          expires_at_unix_s: nowS - 600,
+          expired: true,
+          plan: null,
+          refresh_health: { state: "relogin_required", last_error_code: "invalid_grant", failure_count: 2 },
+        },
       },
       ...runningMock.status.providers.slice(1),
     ],

@@ -129,6 +129,40 @@ pub(crate) fn configured_visibility() -> Option<impl Fn(&str) -> usize> {
     Some(move |client: &str| servers.values().filter(|s| s.visible(client)).count())
 }
 
+/// Strictly redacted read-only summary of registered MCP servers for `/api/status`.
+/// Never starts servers, never waits on writers, and never exposes argv, URLs, or bearer envs.
+pub(crate) fn status_summary() -> Vec<Value> {
+    let Some(path) = crate::paths::config_path().map(|p| p.with_file_name("mcp.json")) else {
+        return Vec::new();
+    };
+    let Ok(servers) = config::load_for_status(&path) else {
+        return Vec::new();
+    };
+    servers
+        .into_iter()
+        .map(|(name, s)| {
+            let transport = match s.target {
+                config::Target::Stdio { .. } => "stdio",
+                config::Target::Http { .. } => "http",
+            };
+            let all_clients = s.clients.is_empty();
+            let visible_clients: Vec<&str> = config::CLIENTS
+                .iter()
+                .copied()
+                .filter(|c| s.visible(c))
+                .collect();
+            json!({
+                "name": name,
+                "transport": transport,
+                "enabled": s.enabled,
+                "all_clients": all_clients,
+                "clients": s.clients,
+                "visible_clients": visible_clients,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn run(args: McpArgs) -> std::result::Result<(), String> {
     let path = crate::paths::config_path()
         .ok_or("missing configuration path")?
