@@ -333,7 +333,7 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
                         } else {
                             redacted_fields.insert("magpie.permissions");
                         }
-                        limitations.push("Declares magpie.permissions; magpie-rust plugin host does not grant host permission APIs.");
+                        limitations.push("Declares magpie.permissions; no permissions are granted automatically. Only skills:read can be enabled with plugin host skills import.");
                     }
                 }
                 if let Some(providers) = map.get("providers").filter(|v| non_empty_field(v)) {
@@ -581,7 +581,7 @@ mod tests {
             ],
         );
 
-        let report = inspect_report(&pkg_dir).unwrap();
+        let report = inspect_report(&pkg_dir, false).unwrap();
         let approval = inspect(&pkg_dir, None).unwrap();
         assert_eq!(report["sha256"], approval.sha256);
         assert_eq!(report["entry"], "./index.mjs");
@@ -717,7 +717,7 @@ mod tests {
             }),
             &[("filter.middleware.js", "export function onRequest() {}")],
         );
-        let report = inspect_report(&mw_only).unwrap();
+        let report = inspect_report(&mw_only, false).unwrap();
         assert_eq!(report["entry"], "./filter.middleware.js");
         assert_eq!(
             report["manifest"]["executable"]["entry_source"],
@@ -755,7 +755,7 @@ mod tests {
             }),
             &[("mw.js", "export default {}")],
         );
-        let same_report = inspect_report(&same_entry).unwrap();
+        let same_report = inspect_report(&same_entry, false).unwrap();
         assert_eq!(
             same_report["manifest"]["executable"]["entry_source"],
             "main"
@@ -785,7 +785,7 @@ mod tests {
             }),
             &[("index.mjs", "export default {}")],
         );
-        let report = inspect_report(&clean).unwrap();
+        let report = inspect_report(&clean, false).unwrap();
         assert_eq!(report["manifest"]["declared"], json!(["module_entry"]));
         assert_eq!(report["manifest"]["non_executable_declared"], json!([]));
         assert_eq!(report["manifest"]["permissions"], json!([]));
@@ -803,7 +803,7 @@ mod tests {
             }),
             &[("index.mjs", "export default {}")],
         );
-        let bad_report = inspect_report(&bad_magpie).unwrap();
+        let bad_report = inspect_report(&bad_magpie, false).unwrap();
         assert_eq!(
             bad_report["manifest"]["non_executable_declared"],
             json!(["invalid_magpie"])
@@ -813,7 +813,7 @@ mod tests {
 
         let single = tmp.path().join("single.mjs");
         fs::write(&single, "export default {}").unwrap();
-        let single_report = inspect_report(&single).unwrap();
+        let single_report = inspect_report(&single, false).unwrap();
         assert_eq!(single_report["manifest"]["present"], false);
         assert_eq!(
             single_report["manifest"]["executable"]["entry_source"],

@@ -6,6 +6,7 @@ mod options;
 mod provider;
 mod queue;
 mod session;
+mod skills;
 mod source;
 mod unpack;
 mod upgrade;
@@ -104,6 +105,9 @@ pub(super) enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: u64,
     },
+    /// Manage explicit read-only skills:read authorization for a local plugin.
+    #[command(subcommand)]
+    Skills(skills::Command),
     /// Serve a trusted provider plugin on a loopback Chat endpoint.
     Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
@@ -131,7 +135,7 @@ struct Approval {
     sha256: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
     approval: Approval,
@@ -142,6 +146,8 @@ struct Registration {
     previous: Option<Approval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tool_options: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skills: Option<skills::Grant>,
 }
 
 fn generation() -> Result<Option<u64>> {
@@ -190,21 +196,22 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
         .open(lock)
         .map_err(|_| BAD_STATE)?;
     fs2::FileExt::lock_exclusive(&file).map_err(|_| BAD_STATE)?;
-    let mut entries = load(path)?;
+    let before = load(path)?;
+    let mut entries = before.clone();
     let response = match command {
         command @ (Command::Update { .. } | Command::Rollback { .. }) => {
             upgrade::plan(&mut entries, command)?
         }
         Command::Trust {
             plugin,
-            path,
+            path: source_path,
             sha256,
             middleware_entry,
         } => {
             if !valid_name(&plugin.name) {
                 return Err("expected 1–24 letters, digits, underscores or hyphens for --name");
             }
-            let approval = source::select(&path, None, middleware_entry)?;
+            let approval = source::select(&source_path, None, middleware_entry)?;
             if approval.sha256 != sha256 {
                 return Err("digest differs from --sha256, inspect and review the plugin again");
             }
@@ -216,6 +223,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
                     generation: generation()?,
                     previous: None,
                     tool_options: None,
+                    skills: None,
                 },
             );
             json!({"name":plugin.name,"action":"trusted_disabled"})
@@ -235,6 +243,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             }
             json!({"action":"configured","name":plugin.name,"configured":row.tool_options.is_some(),"restart_required":changed && row.enabled})
         }
+        Command::Skills(cmd) => skills::edit(path, &mut entries, cmd)?,
         Command::Enable(plugin) => {
             let entry = entries
                 .get_mut(&plugin.name)
@@ -259,9 +268,14 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
     };
     let data = serde_json::to_vec_pretty(&entries).map_err(|_| BAD_STATE)?;
     if data.len() > super::LIMIT {
+        skills::prune_unreferenced(path, &entries, &before);
         return Err(BAD_STATE);
     }
-    paths::write_atomic(path, &data, false, Some(0o600)).map_err(|_| BAD_STATE)?;
+    if paths::write_atomic(path, &data, false, Some(0o600)).is_err() {
+        skills::prune_unreferenced(path, &entries, &before);
+        return Err(BAD_STATE);
+    }
+    skills::prune_unreferenced(path, &before, &entries);
     Ok(response)
 }
 
@@ -363,9 +377,13 @@ pub(super) async fn run(command: Command) -> Result<Value> {
                         Ok(_) if row.enabled => "enabled",
                         Ok(_) => "disabled",
                     };
-                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous}));
+                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":row.skills,"configured":row.tool_options.is_some()}));
             }
             Ok(json!({"plugins":rows}))
+        }
+        Command::Skills(skills::Command::Show(plugin)) => {
+            let path = state_path()?;
+            skills::show(&path, &load(&path)?, &plugin)
         }
         Command::CheckMiddleware {
             plugin,

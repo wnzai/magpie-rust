@@ -53,6 +53,7 @@ pub(super) fn plan(entries: &mut Registry, command: Command) -> Result<Value> {
     let old = std::mem::replace(&mut row.approval, next);
     row.previous = (operation == "update").then_some(old);
     row.tool_options = None;
+    row.skills = None;
     row.enabled = false;
     row.generation = super::generation()?;
     Ok(
