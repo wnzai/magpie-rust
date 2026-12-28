@@ -5,6 +5,8 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.4] - 2026-12-28
+
 ### Added
 
 - **Explicit upstream HTTP/HTTPS proxy support** — Opt in with `--upstream-proxy <url|env|off>` (on `serve` and `up`) or `MAGPIE_RUST_UPSTREAM_PROXY`. Direct connection remains the default so stale shell proxy variables never block the gateway; `env` honors `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`, while explicit `http://` and `https://` URLs route non-loopback traffic directly through that proxy (SOCKS is omitted to avoid extra binary-size dependencies). Loopback targets (`127.0.0.1`, `localhost`, `::1`) always bypass the proxy, `up` persists the proxy setting across restarts, unreachable proxies return a `502 Bad Gateway` JSON error (`upstream_proxy_unreachable`) with credentials stripped, and `doctor` prints a hint when shell proxy variables are set while the gateway is in direct mode.
