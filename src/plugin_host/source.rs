@@ -115,6 +115,9 @@ struct Snapshot {
     size: usize,
     count: usize,
     package: Value,
+    directory: bool,
+    html_files: BTreeSet<PathBuf>,
+    has_index: bool,
 }
 
 impl Snapshot {
@@ -158,6 +161,17 @@ impl Snapshot {
         {
             return Err("remove bunfig.toml from the local package");
         }
+        if relative.extension().is_some_and(|ext| ext == "html") {
+            self.html_files.insert(relative.to_owned());
+        }
+        if relative.parent() == Some(Path::new(""))
+            && relative
+                .file_stem()
+                .is_some_and(|v| v.eq_ignore_ascii_case("index"))
+            && executable(relative)
+        {
+            self.has_index = true;
+        }
         let mut data = Vec::new();
         fs::File::open(path)
             .map_err(|_| READ)?
@@ -190,12 +204,82 @@ pub(super) fn inspect(path: &Path, copy: Option<&Path>) -> Result<Approval> {
 }
 
 pub(super) fn select(path: &Path, copy: Option<&Path>, middleware_entry: bool) -> Result<Approval> {
-    snapshot(path, copy, middleware_entry).map(|(approval, _, _)| approval)
+    let (root, tree) = load_tree(path, copy)?;
+    approve(root, tree, middleware_entry).map(|(approval, _, _)| approval)
 }
 
 pub(super) fn inspect_report(path: &Path, middleware_entry: bool) -> Result<Value> {
-    let (approval, manifest, entry_source) = snapshot(path, None, middleware_entry)?;
-    Ok(describe(&approval, &manifest, entry_source))
+    review(path, middleware_entry).map(|(report, _)| report)
+}
+
+pub(super) const PAGE_NEXT: &str = "Review the HTML and assets offline. This page-only package cannot be trusted or enabled as a Bun plugin.";
+
+pub(super) fn review(path: &Path, middleware_entry: bool) -> Result<(Value, Value)> {
+    let (root, tree) = load_tree(path, None)?;
+    if !middleware_entry && let Some(file) = tree.static_page() {
+        let sha256 = tree.page_digest(file);
+        let mut report = json!({
+            "path":root, "package":tree.package.get("name").and_then(Value::as_str),
+            "version":tree.package.get("version").and_then(Value::as_str),
+            "page_only":true, "page_file":file, "sha256":sha256
+        });
+        describe(&mut report, &tree.package, None);
+        return Ok((report, tree.package));
+    }
+    let (approval, manifest, source) = approve(root, tree, middleware_entry)?;
+    let mut report = json!(approval);
+    describe(&mut report, &manifest, Some((&approval.entry, source)));
+    Ok((report, manifest))
+}
+
+impl Snapshot {
+    fn static_page(&self) -> Option<&str> {
+        let pkg = &self.package;
+        let magpie = &pkg["magpie"];
+        let page = &magpie["page"];
+        if !self.directory
+            || page.get("service").is_some()
+            || magpie.get("middleware").is_some()
+            || ["main", "exports", "module", "bin"]
+                .iter()
+                .any(|key| pkg.get(key).is_some())
+            || self.has_index
+        {
+            return None;
+        }
+        let file = page["file"].as_str()?;
+        let relative = file.strip_prefix("./").unwrap_or(file);
+        if !relative.split('/').all(super::unpack::valid_component)
+            || !relative.ends_with(".html")
+            || !self.html_files.contains(Path::new(relative))
+        {
+            return None;
+        }
+        Some(file)
+    }
+
+    fn page_digest(&self, file: &str) -> String {
+        let mut hash = self.hash.clone();
+        hash_field(&mut hash, b"page_only");
+        hash_field(&mut hash, file.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
+// Callers supply a fresh destination in a private staging directory.
+#[allow(dead_code)]
+pub(super) fn page_snapshot(path: &Path, copy: &Path) -> Result<(String, Value)> {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(INVALID);
+    }
+    let parent = copy.parent().ok_or(INVALID)?;
+    let stage = tempfile::tempdir_in(parent).map_err(|_| READ)?;
+    let folder = stage.path().join("page");
+    let (_, tree) = load_tree(path, Some(&folder))?;
+    let file = tree.static_page().ok_or(INVALID)?;
+    let digest = tree.page_digest(file);
+    super::unpack::publish(&folder, copy)?;
+    Ok((digest, tree.package))
 }
 
 fn non_empty_field(value: &Value) -> bool {
@@ -239,7 +323,8 @@ fn same_relative_path(selected: &Path, declared: &Path) -> bool {
     !a.is_empty() && a == norm(declared)
 }
 
-pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: EntrySource) -> Value {
+fn describe(report: &mut Value, manifest: &Value, selection: Option<(&Path, EntrySource)>) {
+    let entry_source = selection.map(|(_, source)| source);
     let mut declared = BTreeSet::new();
     let mut executable_declared = BTreeSet::new();
     let mut non_executable_declared = BTreeSet::new();
@@ -250,7 +335,7 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
     if manifest.is_object() {
         if !matches!(
             entry_source,
-            EntrySource::File | EntrySource::MagpieMiddleware
+            None | Some(EntrySource::File | EntrySource::MagpieMiddleware)
         ) {
             declared.insert("module_entry");
             executable_declared.insert("module_entry");
@@ -259,12 +344,12 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
             if let Some(map) = magpie.as_object() {
                 if let Some(mw) = map.get("middleware").filter(|v| !v.is_null()) {
                     declared.insert("middleware");
-                    let matches_entry = mw
-                        .as_str()
-                        .is_some_and(|s| same_relative_path(&approval.entry, Path::new(s)));
+                    let matches_entry = mw.as_str().is_some_and(|s| {
+                        selection.is_some_and(|(entry, _)| same_relative_path(entry, Path::new(s)))
+                    });
                     if matches_entry {
                         executable_declared.insert("middleware");
-                        if entry_source == EntrySource::MagpieMiddleware {
+                        if entry_source == Some(EntrySource::MagpieMiddleware) {
                             limitations.push("Selected entry comes from magpie.middleware; usable with plugin host check-middleware and explicit serve --middleware bindings, not plugin host mcp or serve.");
                         }
                     } else {
@@ -447,7 +532,6 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
         }
     }
 
-    let mut report = json!(approval);
     let obj = report
         .as_object_mut()
         .expect("Approval serializes as object");
@@ -456,8 +540,8 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
         json!({
             "present": manifest.is_object(),
             "executable": {
-                "entry_source": entry_source.as_str(),
-                "hosts": entry_source.hosts(),
+                "entry_source": entry_source.map(EntrySource::as_str),
+                "hosts": entry_source.map_or(&[][..], EntrySource::hosts),
             },
             "declared": declared,
             "executable_declared": executable_declared,
@@ -467,38 +551,57 @@ pub(super) fn describe(approval: &Approval, manifest: &Value, entry_source: Entr
         }),
     );
     obj.insert("limitations".into(), json!(limitations));
-    report
 }
 
-pub(super) fn snapshot(
-    path: &Path,
-    copy: Option<&Path>,
-    middleware_entry: bool,
-) -> Result<(Approval, Value, EntrySource)> {
+fn load_tree(path: &Path, copy: Option<&Path>) -> Result<(PathBuf, Snapshot)> {
     let meta = path.symlink_metadata().map_err(|_| READ)?;
     if meta.is_symlink() {
         return Err("select the real plugin path, not a symlink");
     }
     let path = path.canonicalize().map_err(|_| READ)?;
-    let mut tree = Snapshot::default();
-    let (entry, entry_source) = if meta.is_dir() {
+    let mut tree = Snapshot {
+        directory: meta.is_dir(),
+        ..Snapshot::default()
+    };
+    if meta.is_dir() {
         tree.visit(&path, Path::new(""), copy, 0)?;
+    } else {
+        let file = path.file_name().ok_or(INVALID)?;
+        if let Some(dir) = copy {
+            fs::create_dir(dir).map_err(|_| READ)?;
+        }
+        tree.visit(path.parent().ok_or(INVALID)?, Path::new(file), copy, 0)?;
+    }
+    Ok((path, tree))
+}
+
+fn executable(entry: &Path) -> bool {
+    matches!(
+        entry.extension().and_then(|s| s.to_str()),
+        Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")
+    )
+}
+
+fn approve(
+    path: PathBuf,
+    mut tree: Snapshot,
+    middleware_entry: bool,
+) -> Result<(Approval, Value, EntrySource)> {
+    if tree.static_page().is_some() {
+        return Err("page-only packages cannot be approved for Bun execution");
+    }
+    let (entry, entry_source) = if tree.directory {
         entry(&path, &tree.package, middleware_entry)?
     } else {
         if middleware_entry {
             return Err(INVALID);
         }
-        let file = PathBuf::from(path.file_name().ok_or(INVALID)?);
-        if let Some(dir) = copy {
-            fs::create_dir(dir).map_err(|_| READ)?;
-        }
-        tree.visit(path.parent().ok_or(INVALID)?, &file, copy, 0)?;
-        (file, EntrySource::File)
+        (
+            PathBuf::from(path.file_name().ok_or(INVALID)?),
+            EntrySource::File,
+        )
     };
-    if !matches!(
-        entry.extension().and_then(|s| s.to_str()),
-        Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts")
-    ) {
+    if !executable(&entry) {
         return Err(INVALID);
     }
     hash_field(&mut tree.hash, entry.to_str().ok_or(INVALID)?.as_bytes());
@@ -512,6 +615,10 @@ pub(super) fn snapshot(
     };
     Ok((approval, tree.package, entry_source))
 }
+
+#[cfg(test)]
+#[path = "source_page_tests.rs"]
+mod page_tests;
 
 #[cfg(test)]
 mod tests {

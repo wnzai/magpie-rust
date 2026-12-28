@@ -60,7 +60,7 @@ fn verified_tar(path: &Path, integrity: &str) -> Result<Vec<u8>> {
     Ok(tar)
 }
 
-fn valid_component(part: &str) -> bool {
+pub(super) fn valid_component(part: &str) -> bool {
     if part.is_empty()
         || part.len() > 255
         || part.ends_with(['.', ' '])
@@ -267,15 +267,18 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
         .tempdir_in(dest.parent().ok_or(OUTPUT)?)
         .map_err(|_| OUTPUT)?;
     let (files, size) = extract(&bytes, stage.path())?;
-    let (mut approval, manifest, entry_source) = source::snapshot(stage.path(), None, false)?;
-    if ![&approval.package, &approval.version].iter().all(|s| {
-        s.as_deref().is_some_and(|text| {
-            !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+    let (mut source_report, manifest) = source::review(stage.path(), false)?;
+    if ![&source_report["package"], &source_report["version"]]
+        .iter()
+        .all(|s| {
+            s.as_str().is_some_and(|text| {
+                !text.trim().is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+            })
         })
-    }) {
+    {
         return Err("expected package.json with a package name and version");
     }
-    approval.path = dest;
+    source_report["path"] = json!(dest);
     let fields: Vec<_> = [
         "scripts",
         "dependencies",
@@ -291,8 +294,7 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
     .into_iter()
     .filter(|field| manifest.get(field).is_some())
     .collect();
-    let source_report = source::describe(&approval, &manifest, entry_source);
-    let result = json!({
+    let mut result = json!({
         "action": "unpacked_for_review",
         "integrity": integrity,
         "source": source_report,
@@ -302,7 +304,13 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
         "risk": "Integrity checks bytes only. Bun plugins run with your OS privileges and can access files, network and subprocesses.",
         "next": "Review every file, import and dependency. Run plugin host inspect on source.path and compare the digest. To approve or update, use plugin host trust --name NAME PATH --sha256 REVIEWED_DIGEST, then enable explicitly."
     });
-    publish(stage.path(), &approval.path)?;
+    if result["source"]["page_only"] == true {
+        result["next"] = json!(source::PAGE_NEXT);
+        result["risk"] = json!(
+            "Integrity checks bytes only. HTML and linked assets may contain active content."
+        );
+    }
+    publish(stage.path(), &dest)?;
     stage.disable_cleanup(true);
     Ok(result)
 }
