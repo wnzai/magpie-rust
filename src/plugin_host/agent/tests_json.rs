@@ -2,7 +2,7 @@ use super::*;
 
 fn target() -> Target {
     Target {
-        model: "demo/alpha".into(),
+        model: Some("demo/alpha".into()),
         listen: Some("127.0.0.1:4322".parse().unwrap()),
     }
 }

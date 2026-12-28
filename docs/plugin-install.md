@@ -58,3 +58,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Connect Rhino, Type4Me and Open Code Review · JSON 接线](agent-json.md)
 
 [Connect Bub using the reviewed original package · 使用原版 Bub 插件接线](agent-bub.md)
+
+[Connect Eta using the reviewed original package · 使用原版 Eta 插件接线](agent-eta.md)

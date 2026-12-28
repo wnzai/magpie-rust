@@ -24,19 +24,23 @@ enum Adapter {
     Type4me,
     OpenCodeReview,
     Bub,
+    Eta,
 }
-const ALL: [Adapter; 6] = [
+const ALL: [Adapter; 7] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
     Adapter::Type4me,
     Adapter::OpenCodeReview,
     Adapter::Bub,
+    Adapter::Eta,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
 // The original returns custom_providers.magpie whole; magpie writes model beside it.
 const OCR_KEYS: [json_keys::Path; 3] = [&["provider"], &["custom_providers", "magpie"], &["model"]];
+// Eta picks its model and reads /v1/models itself; the original writes no model.
+const ETA_KEYS: [json_keys::Path; 3] = [&["version"], &["baseUrl"], &["apiKey"]];
 
 struct Package {
     id: &'static str,
@@ -83,13 +87,24 @@ impl Adapter {
                 entry: "./bub.agent.js",
                 digest: "1be7f55fd729ecae92d8958fc9eefa3f5e8f87962ead499909e6a71868e7e476",
             },
+            Self::Eta => Package {
+                id: "eta",
+                version: "0.1.0",
+                entry: "./eta.agent.js",
+                digest: "3197216413607e9fc2ff173542cef2539751e2473d9080b938f0ea3b7b51ee7a",
+            },
         }
+    }
+    /// Agents that pick their model in their own picker, so connect takes none.
+    fn connect_only(self) -> bool {
+        matches!(self, Self::Eta)
     }
     fn keys(self) -> &'static [json_keys::Path] {
         match self {
             Self::Rhino => &RHINO_KEYS,
             Self::Type4me => &TYPE4ME_KEYS,
             Self::OpenCodeReview => &OCR_KEYS,
+            Self::Eta => &ETA_KEYS,
             Self::Aider | Self::Freefall | Self::Bub => &[],
         }
     }
@@ -105,6 +120,8 @@ impl Adapter {
             Self::OpenCodeReview => (&[".opencodereview"], "config.json"),
             // The reviewed package names ~/.bub/config.yml; BUB_HOME is refused in run.
             Self::Bub => (&[".bub"], "config.yml"),
+            // Eta prefers this path to $XDG_CONFIG_HOME/eta/magpie.json on every platform.
+            Self::Eta => (&[".config", "eta"], "magpie.json"),
         };
         // Refuse a linked or special parent so a write cannot leave the home.
         let mut parent = home.to_owned();
@@ -131,6 +148,9 @@ impl Adapter {
             }
             Self::Type4me if crate::mcp_client::jsonc::has_comments(text) => {
                 Err("Type4Me does not accept comments in magpie-agent.json")
+            }
+            Self::Eta if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
+                Err("Eta requires plain JSON in magpie.json")
             }
             _ => Ok(()),
         }
@@ -170,7 +190,7 @@ impl Adapter {
                     "restart":"Restart bub gateway and open a new bub chat session"}),
                 ))
             }
-            Self::Rhino | Self::Type4me | Self::OpenCodeReview => {
+            Self::Rhino | Self::Type4me | Self::OpenCodeReview | Self::Eta => {
                 let root = format!("http://{addr}");
                 let v1 = format!("{root}/v1");
                 let (values, report) = match self {
@@ -183,6 +203,12 @@ impl Adapter {
                         vec![json!(model), json!(v1), json!(KEY)],
                         json!({"model":model,"baseURL":v1,"apiKey":"[redacted]",
                         "restart":"Choose Magpie (Local Gateway) in Type4Me. It reads the file before each dictation."}),
+                    ),
+                    // The original's contract: a bare loopback origin, no /v1.
+                    Self::Eta => (
+                        vec![json!(1), json!(root), json!(KEY)],
+                        json!({"version":1,"baseUrl":root,"apiKey":"[redacted]",
+                        "restart":"Fully quit and reopen Eta, then pick a model from its Magpie group."}),
                     ),
                     _ => (
                         vec![
@@ -237,6 +263,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-bub 0.1.0.
     #[command(subcommand)]
     Bub(Action),
+    /// Use the static adapter for @magpie-community/agent-eta 0.1.0 (no --model).
+    #[command(subcommand)]
+    Eta(Action),
 }
 
 #[derive(Subcommand)]
@@ -253,9 +282,9 @@ pub(crate) enum Action {
 
 #[derive(Args)]
 pub(crate) struct Target {
-    /// Gateway model, e.g. demo/alpha.
+    /// Gateway model, e.g. demo/alpha. Omit for agents that pick their own.
     #[arg(long)]
-    model: String,
+    model: Option<String>,
     /// Loopback gateway, e.g. 127.0.0.1:8787.
     #[arg(long)]
     listen: Option<SocketAddr>,
@@ -366,8 +395,13 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
     }
     if let Action::Preview(t) | Action::Connect(t) = &action {
         verify(kind)?;
-        if !super::super::qualified(&t.model) {
-            return Err("expected a provider/model name".into());
+        match (kind.connect_only(), t.model.as_deref()) {
+            (true, None) => {}
+            (true, Some(_)) => {
+                return Err("this agent picks its own model; omit --model".into());
+            }
+            (false, Some(m)) if super::super::qualified(m) => {}
+            (false, _) => return Err("expected --model provider/model".into()),
         }
         if crate::registry::load()
             .map_err(|_| "cannot read the gateway registry")?
@@ -438,6 +472,7 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
                 Adapter::Type4me=>"The next dictation uses the restored settings",
                 Adapter::OpenCodeReview=>"The next ocr run uses the restored settings",
                 Adapter::Bub=>"Restart bub gateway and open bub chat sessions",
+                Adapter::Eta=>"Fully quit and reopen Eta",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -453,7 +488,8 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
             if !addr.ip().is_loopback() || addr.port() == 0 {
                 return Err("Agent binding requires a loopback gateway with a nonzero port".into());
             }
-            let (applied, mut report) = kind.edit(text, addr, &target.model)?;
+            let model = target.model.as_deref().unwrap_or_default();
+            let (applied, mut report) = kind.edit(text, addr, model)?;
             // Refuse any edit we cannot reverse before touching the home file.
             if kind.restore(text, &applied, &applied)? != text {
                 return Err("Agent settings cannot be restored exactly".into());
@@ -474,6 +510,17 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
             if applied == text {
                 return Err(
                     "equivalent settings already exist outside Magpie-Rust; refusing to claim them"
+                        .into(),
+                );
+            }
+            // Never take over a connection Eta already has; the original leaves
+            // existing Eta credentials untouched.
+            if matches!(kind, Adapter::Eta)
+                && serde_json::from_str::<Value>(text)
+                    .is_ok_and(|v| ETA_KEYS.iter().any(|k| v.get(k[0]).is_some()))
+            {
+                return Err(
+                    "magpie.json already has an Eta connection; move it aside before connecting"
                         .into(),
                 );
             }
@@ -504,6 +551,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Type4me(a) => (Adapter::Type4me, a),
         Agent::Opencodereview(a) => (Adapter::OpenCodeReview, a),
         Agent::Bub(a) => (Adapter::Bub, a),
+        Agent::Eta(a) => (Adapter::Eta, a),
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
     if matches!(kind, Adapter::Bub) {
@@ -573,7 +621,7 @@ mod tests {
     }
     fn target() -> Target {
         Target {
-            model: "demo/alpha".into(),
+            model: Some("demo/alpha".into()),
             listen: Some("127.0.0.1:9876".parse().unwrap()),
         }
     }
@@ -644,6 +692,8 @@ mod tests {
 
 #[cfg(test)]
 mod tests_bub;
+#[cfg(test)]
+mod tests_eta;
 #[cfg(test)]
 mod tests_freefall;
 #[cfg(test)]
