@@ -12,6 +12,8 @@ magpie-rust plugin add @magpie-community/tools-calc@0.1.1
 
 This downloads a package for review. The CLI uses the Magpie community dist index for `@magpie-community/` names and the public npm registry for other names. Omit the version for latest. `plugin install` is an alias. Add `--dry-run` to download and validate without installing, or `--integrity sha512-…` to supply a separate trusted pin. The index and package can come from the same publisher. Matching hashes do not certify the publisher or code.
 
+To run Calc, check `magpie-rust plugin host bun --json`. If Bun is missing, run `magpie-rust plugin host setup-bun` and check again. [Runtime lookup and recovery](plugin-host.md#bun-executable-lookup-and-recovery). Static [page snapshots](plugin-pages.md) need no Bun.
+
 Look at `source.path`, review the files and imports and compare `source.sha256`. Only after review, replace DIGEST with those 64 hexadecimal characters. Use one configuration root for every step.
 
 ~~~sh
@@ -34,6 +36,8 @@ Installation verifies the archive and manifest before publishing a new directory
 ## 中文
 
 先用 `magpie-rust plugin add --help` 确认当前版本有 `[PACKAGE]` 参数。按上面第一条命令安装原版 Calc。省略版本时选最新，社区包从 Magpie 社区的 dist 发布分支获取，其他包从 npm 获取。可加 `--dry-run` 临时下载并校验，或用 `--integrity` 指定独立可信的 SHA-512。摘要一致不能证明代码可信。
+
+运行 Calc 前先用 `magpie-rust plugin host bun --json` 检查 Bun。找不到时，运行 `magpie-rust plugin host setup-bun`，再检查一次。[静态页面](plugin-pages.md)可以直接导出，无需安装 Bun。
 
 查看 `source.path` 下的文件和依赖。审阅通过后，把第二组命令中的 DIGEST 换成 `source.sha256` 的 64 位十六进制值。使用相同配置目录依次授权、启用、登记和检查，再[接入客户端](mcp-client.md)。让客户端使用计算器计算三件 17.50 元商品减去 2 元优惠，预期 50.50 元。
 
