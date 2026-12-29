@@ -226,7 +226,8 @@ pub(super) fn review(path: &Path, middleware_entry: bool) -> Result<(Value, Valu
         let mut report = json!({
             "path":root, "package":tree.package.get("name").and_then(Value::as_str),
             "version":tree.package.get("version").and_then(Value::as_str),
-            "page_only":true, "page_file":file, "sha256":sha256
+            "page_only":true, "page_file":file, "sha256":sha256,
+            "page_preview_error":super::page::preflight(&root,&sha256).err()
         });
         describe(&mut report, &tree.package, None);
         return Ok((report, tree.package));

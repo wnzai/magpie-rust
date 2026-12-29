@@ -94,6 +94,9 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
     ))
 }
 
+pub(super) fn check_permissions(magpie: &Value) -> Result<()> {
+    usage_granted(magpie, false).map(|_| ())
+}
 fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
     let permissions = match magpie.get("permissions") {
         None => &[][..],
@@ -112,6 +115,26 @@ fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
         return Err("page did not declare usage:summary");
     }
     Ok(allow)
+}
+
+// Render the same asset graph as export, using a private snapshot and no ledger.
+pub(super) fn preflight(path: &Path, expected: &str) -> Result<()> {
+    let tmp = tempfile::tempdir().map_err(|_| "cannot stage page preview")?;
+    let root = tmp.path().join("source");
+    let (actual, pkg) = source::page_snapshot(path, &root)?;
+    if expected != actual {
+        return Err("plugin changed during review");
+    }
+    let magpie = &pkg["magpie"];
+    check_permissions(magpie)?;
+    let entry = local(&root, magpie["page"]["file"].as_str().ok_or(BAD)?)?;
+    let html = fs::read_to_string(&entry).map_err(|_| BAD)?;
+    frame(
+        &html,
+        entry.parent().ok_or(BAD)?,
+        &bridge(&magpie["options"], &Value::Null, None),
+    )
+    .map(|_| ())
 }
 
 pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) -> Result<Value> {

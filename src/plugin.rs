@@ -45,6 +45,11 @@ pub(crate) fn mcp_start_issue(argv: &[String]) -> Option<(&'static str, &'static
 
 #[derive(Subcommand)]
 enum PluginCmd {
+    /// Check packages before installation. Use ./path for local files. No plugin code runs.
+    Check {
+        #[arg(required=true,num_args=1..=32)]
+        packages: Vec<String>,
+    },
     /// Manage explicitly trusted local Bun plugins (runs with your OS privileges).
     #[command(subcommand)]
     Host(plugin_host::Command),
@@ -472,6 +477,9 @@ fn edit(
 }
 
 async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'static str> {
+    if let PluginCmd::Check { packages } = command {
+        return plugin_host::install::check(&packages).await;
+    }
     if let PluginCmd::Host(host) = command {
         return plugin_host::run(host).await;
     }
@@ -490,7 +498,7 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
     let path = registry_path()?;
     let reg = registry::load_from_path(&path).map_err(|_| BAD_REGISTRY)?;
     match command {
-        PluginCmd::List { .. } | PluginCmd::Host(_) => unreachable!(),
+        PluginCmd::Check { .. } | PluginCmd::List { .. } | PluginCmd::Host(_) => unreachable!(),
         PluginCmd::Routes => {
             let mut routes = Vec::new();
             for (model, route) in &reg.plugin_routes {
@@ -572,6 +580,7 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
 }
 
 pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
+    let preflight = matches!(args.command, PluginCmd::Check { .. });
     let check = matches!(
         args.command,
         PluginCmd::Host(plugin_host::Command::CheckMiddleware { .. })
@@ -601,10 +610,12 @@ pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
     }
     if args.json {
         println!("{value}")
+    } else if preflight {
+        plugin_host::install::display(&value);
     } else {
         println!("{value:#}")
     }
-    if check && value["failed"] != 0 {
+    if (check || preflight) && value["failed"] != 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

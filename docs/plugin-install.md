@@ -4,6 +4,24 @@
 
 Use a build that shows `[PACKAGE]` in `magpie-rust plugin add --help`. On older releases follow the [manual Calc guide](calc-quickstart.md).
 
+## Check before installing · 安装前检查
+
+~~~sh
+magpie-rust plugin check @magpie-community/tools-calc @magpie-community/agent-aider ./local-plugin
+~~~
+
+Check up to 32 names or explicit paths. Registry names download into temporary storage. Local paths must start with `./`, `../` or an absolute root. No plugin, Bun or installation script runs. Add `--json` for permissions, limitations and reviewed digests. Any blocked or unreadable input gives a nonzero exit code after the remaining checks finish.
+
+| Result | What you can do |
+|---|---|
+| `adapter` | Install the matching release and preview the built-in adapter. |
+| `offline_page` | Export a local page. Its asset and permission checks passed without reading your usage. |
+| `bun_entry` / `middleware_entry` | Review imports and test the selected host. A detected entry does not prove the plugin works. |
+| `review_only` / `platform_mismatch` / `unsupported_page` | Check the reported reason before installing. |
+| `error` | Check the package, version, path or network. |
+
+一次最多检查 32 个插件。包名会联网下载到临时目录，本地目录请写成 `./目录`。检查不运行插件、不授权、不读取用量。内置适配需匹配原版包摘要和平台，页面只验证离线导出条件。发现 Bun 入口后还要验证实际功能。含后台服务的页面、登录和钩子可能仍需原版。用 `--json` 查看每个包的限制。
+
 ## From a package name to a working tool
 
 ~~~sh
