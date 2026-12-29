@@ -16,9 +16,9 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
-SITE_RELEASE_VERSION = "0.14.5"
+SITE_RELEASE_VERSION = "0.14.6"
 SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
-SITE_ANDROID_VC = "53"
+SITE_ANDROID_VC = "54"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
@@ -221,7 +221,7 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn("v0.14.2", strings["chg0127Title"])
             for term in ("OpenCode", "JSONC", "mcp relink", "Bun", "SHA256SUMS.txt"):
                 self.assertIn(term, strings["chg0127Body"], lang)
-            for term in ("v0.14.5", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
+            for term in ("v0.14.6", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
                 self.assertIn(term, strings["verifiedDetail"], lang)
 
     def test_429_503_example_simulation_markers_and_reversible_scope(self) -> None:
