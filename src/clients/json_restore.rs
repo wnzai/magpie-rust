@@ -43,6 +43,7 @@ struct Settings<'a> {
     paths: Vec<&'a [&'a str]>,
     containers: &'static [&'static str],
     jsonc: bool,
+    allow_trailing_commas: bool,
     claude: bool,
 }
 
@@ -77,7 +78,8 @@ impl<'a> Settings<'a> {
         Self {
             paths,
             containers,
-            jsonc: name == "opencode",
+            jsonc: matches!(name, "opencode" | "gemini"),
+            allow_trailing_commas: name == "opencode",
             claude: name == "claude",
         }
     }
@@ -85,9 +87,30 @@ impl<'a> Settings<'a> {
     fn parse(&self, bytes: &[u8], what: &str) -> Result<Doc, String> {
         let bad = || format!("{what} is not a plain JSON object without repeated keys");
         let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
-        // Only OpenCode accepts comments, trailing commas and a UTF-8 BOM.
+        // Claude Code and Gemini CLI both parse settings.json with strict JSON.
+        // (Gemini strips comments first, then calls JSON.parse.) Keep rejecting
+        // JSONC here so Magpie never writes a file the client itself cannot read.
         if !self.jsonc {
-            serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|_| bad())?;
+            serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|err| {
+                format!(
+                    "{what} is not valid JSON (plain JSON required), so this client cannot read it (line {}, column {}). Remove // or /* */ comments and trailing commas, then try again",
+                    err.line(),
+                    err.column()
+                )
+            })?;
+        } else if !self.allow_trailing_commas
+            && let Some(offset) = jsonc::trailing_comma_offset(text)
+        {
+            let (line, column) = text[..offset].chars().fold((1, 1), |(line, column), ch| {
+                if ch == '\n' {
+                    (line + 1, 1)
+                } else {
+                    (line, column + 1)
+                }
+            });
+            return Err(format!(
+                "{what} contains an unsupported trailing comma (line {line}, column {column}); Gemini CLI accepts comments but requires valid JSON commas"
+            ));
         }
         // The parser returns byte offsets into the original document.
         let padded;
@@ -399,6 +422,65 @@ mod tests {
             Restored::Write(b) => serde_json::from_slice(&b).unwrap(),
             Restored::Remove => panic!("removed"),
         }
+    }
+
+    #[test]
+    fn gemini_jsonc_bind_and_disconnect_preserve_bytes() {
+        let original = "{\n  // keep this note\n  \"security\": {\n    /* auth comment */\n    \"auth\": {\"selectedType\": \"oauth-personal\"}\n  },\n  \"model\": {\"name\": \"gemini-2.5-pro\"},\n  \"url\": \"http://example.invalid//literal\"\n}\n".replace('\n', "\r\n");
+        let generated = r#"{"security":{"auth":{"selectedType":"gemini-api-key"}},"model":{"name":"gemini-2.5-flash"},"url":"http://example.invalid//literal"}"#;
+        let installed = wire_settings(
+            "gemini",
+            Some("gemini-2.5-flash"),
+            original.as_bytes(),
+            generated.as_bytes(),
+        )
+        .unwrap();
+        let installed_text = String::from_utf8(installed.clone()).unwrap();
+        assert!(installed_text.contains("// keep this note"));
+        assert!(installed_text.contains("/* auth comment */"));
+        assert!(installed_text.contains("http://example.invalid//literal"));
+        assert!(installed_text.contains("\r\n"));
+        let rebound = wire_settings(
+            "gemini",
+            Some("gemini-2.5-flash"),
+            &installed,
+            generated.as_bytes(),
+        )
+        .unwrap();
+        let restored = restore_client(
+            "gemini",
+            Some("gemini-2.5-flash"),
+            Some(original.as_bytes()),
+            &rebound,
+            &rebound,
+        )
+        .unwrap();
+        assert_eq!(restored, Restored::Write(original.into_bytes()));
+    }
+
+    #[test]
+    fn gemini_rejects_trailing_commas_with_location() {
+        let err = Settings::for_client("gemini", &[])
+            .parse(b"{\n  \"model\": {}, // note\n}\n", "settings.json")
+            .err()
+            .expect("trailing comma must be rejected");
+        assert!(err.contains("trailing comma"), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn strict_clients_explain_jsonc_parse_errors() {
+        let spec = Settings::for_client("claude", &[]);
+        let err = spec
+            .parse(
+                b"{\n  // keep this note\n  \"env\": {}\n}\n",
+                "settings.json",
+            )
+            .err()
+            .expect("JSONC must be rejected");
+        assert!(err.contains("not valid JSON"), "{err}");
+        assert!(err.contains("line 2, column 3"), "{err}");
+        assert!(err.contains("cannot read it"), "{err}");
     }
 
     const ORIG: &str = "{\n  \"env\": {\"ANTHROPIC_BASE_URL\": \"https://relay.example.invalid\", \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"claude-opus-5-5\"},\n  \"apiKeyHelper\": \"/opt/helper --flag\",\n  \"permissions\": {\"allow\": [\"Bash(git status)\"]},\n  \"cleanupPeriodDays\": 123456789012345678901234567890,\n  \"ratio\": 1.50\n}\n";
