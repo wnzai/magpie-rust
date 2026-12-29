@@ -88,3 +88,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Connect Kilo Code and Wave using the reviewed original packages · 使用原版 Kilo Code 与 Wave 插件接线](agent-kilo-wave.md)
 
 [ChatCut and OpenFish · 原版插件接线与恢复](agent-chatcut-openfish.md)
+
+[PiG and Pine · 同时配置模型目录与启动模型](agent-pair.md)

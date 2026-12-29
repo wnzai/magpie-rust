@@ -10,6 +10,7 @@ mod json_keys;
 mod kilo;
 mod lorca;
 mod ordered;
+mod pair;
 mod pi_manifest;
 mod wave;
 use super::{source, state_path};
@@ -40,9 +41,11 @@ enum Adapter {
     Kilo,
     ChatCut,
     OpenFish,
+    Pig,
+    Pine,
     Wave,
 }
-const ALL: [Adapter; 15] = [
+const ALL: [Adapter; 17] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -57,6 +60,8 @@ const ALL: [Adapter; 15] = [
     Adapter::Kilo,
     Adapter::ChatCut,
     Adapter::OpenFish,
+    Adapter::Pig,
+    Adapter::Pine,
     Adapter::Wave,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
@@ -166,6 +171,18 @@ impl Adapter {
                 entry: "./eta.agent.js",
                 digest: "3197216413607e9fc2ff173542cef2539751e2473d9080b938f0ea3b7b51ee7a",
             },
+            Self::Pig => Package {
+                id: "pig",
+                version: "0.1.2",
+                entry: "./pig.agent.js",
+                digest: "313b0e2e4151f3029a8cd56d47b04f4cab4a975cc7d965341bbcd5a00fdbbe51",
+            },
+            Self::Pine => Package {
+                id: "pine",
+                version: "0.1.0",
+                entry: "./pine.agent.js",
+                digest: "810a3d9badc2bfd353727660756e63826ab3d62ad66a56519f22d6886ac2517d",
+            },
             Self::PiDesktop => Package {
                 id: "pi-desktop-app",
                 version: "0.2.0",
@@ -234,6 +251,8 @@ impl Adapter {
             Self::Kilo => "@magpie-community/agent-kilo",
             Self::ChatCut => "@magpie-community/agent-chatcut",
             Self::OpenFish => "@magpie-community/agent-openfish",
+            Self::Pig => "@magpie-community/agent-pig",
+            Self::Pine => "@magpie-community/agent-pine",
             Self::Wave => "@magpie-community/agent-wave",
         }
     }
@@ -272,6 +291,8 @@ impl Adapter {
                 | Self::Kilo
                 | Self::ChatCut
                 | Self::OpenFish
+                | Self::Pig
+                | Self::Pine
                 | Self::Wave
         )
     }
@@ -288,6 +309,7 @@ impl Adapter {
             Self::PiDesktop => &PI_KEYS,
             Self::Lorca => &LORCA_KEYS,
             Self::Kilo => &KILO_KEYS,
+            Self::Pig | Self::Pine => pair::MODELS,
             Self::Wave => &WAVE_KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::ChatCut
@@ -339,6 +361,8 @@ impl Adapter {
             Self::Kilo => (&[".config", "kilo"], "kilo.jsonc"),
             Self::ChatCut => (&[".config", "chatcut"], "magpie.json"),
             Self::OpenFish => (&[".openfish"], "config.json"),
+            Self::Pig => (&[".pig", "agent"], "models.json"),
+            Self::Pine => (&[".pine"], "models.json"),
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
@@ -536,6 +560,7 @@ impl Adapter {
                 });
                 Ok((updated, report))
             }
+            Self::Pig | Self::Pine => Err(IO.into()),
             Self::Wave => {
                 let base = format!("http://{addr}/agent/wave/v1");
                 let row = catalog_rows::find(rows, model).ok_or(
@@ -704,6 +729,12 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-wave 0.1.1 (Wave Terminal).
     #[command(subcommand)]
     Wave(Action),
+    /// Connect PiG models and startup settings together.
+    #[command(subcommand)]
+    Pig(Action),
+    /// Connect Pine models and startup settings together.
+    #[command(subcommand)]
+    Pine(Action),
     /// Static adapter for @magpie-community/agent-openfish 0.1.0.
     #[command(name = "openfish", subcommand)]
     OpenFish(Action),
@@ -929,7 +960,26 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
 /// declare the model list in their own file.
 fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Result<Value, String> {
     let path = kind.config(home)?;
+    if matches!(kind, Adapter::Pig | Adapter::Pine) {
+        return pair::apply(kind, action, home, &path, rows);
+    }
     apply_at(kind, action, home, &path, rows)
+}
+
+fn binding_address(target: &Target) -> Result<SocketAddr, String> {
+    let addr = if let Some(explicit) = target.listen {
+        explicit
+    } else {
+        let configured = std::env::var("MAGPIE_RUST_LISTEN")
+            .unwrap_or_else(|_| "127.0.0.1:8787".into())
+            .parse()
+            .map_err(|_| "invalid MAGPIE_RUST_LISTEN")?;
+        crate::clients::resolve_listen(None, configured, true)?
+    };
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err("Agent binding requires a loopback gateway with a nonzero port".into());
+    }
+    Ok(addr)
 }
 
 fn apply_at(
@@ -1136,22 +1186,12 @@ fn apply_at(
                 Adapter::Kilo=>"Restart Kilo. Its other providers and settings are unchanged",
                 Adapter::ChatCut=>"Start a new ChatCut session",
                 Adapter::OpenFish=>"Restart OpenFish",
+                Adapter::Pig | Adapter::Pine=> "Start a fresh session",
                 Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
-            let addr = if let Some(explicit) = target.listen {
-                explicit
-            } else {
-                let configured = std::env::var("MAGPIE_RUST_LISTEN")
-                    .unwrap_or_else(|_| "127.0.0.1:8787".into())
-                    .parse()
-                    .map_err(|_| "invalid MAGPIE_RUST_LISTEN")?;
-                crate::clients::resolve_listen(None, configured, true)?
-            };
-            if !addr.ip().is_loopback() || addr.port() == 0 {
-                return Err("Agent binding requires a loopback gateway with a nonzero port".into());
-            }
+            let addr = binding_address(&target)?;
             let model = target.model.as_deref().unwrap_or_default();
             // Keep a Lorca-selected default at the front on a repeated connect.
             // When refreshing, retain it if the user moved it and it still exists.
@@ -1340,6 +1380,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Kilo(a) => (Adapter::Kilo, a),
         Agent::ChatCut(a) => (Adapter::ChatCut, a),
         Agent::OpenFish(a) => (Adapter::OpenFish, a),
+        Agent::Pig(a) => (Adapter::Pig,a),
+        Agent::Pine(a) => (Adapter::Pine,a),
         Agent::Wave(a) => (Adapter::Wave, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (

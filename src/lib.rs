@@ -3786,6 +3786,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         || (path_agent == Some("kilo") && local_marker(&headers, KILO_LOCAL))
         || (path_agent == Some("chatcut") && local_marker(&headers, "magpie-chatcut"))
         || (path_agent == Some("openfish") && local_marker(&headers, "magpie-openfish"))
+        || (path_agent == Some("pig") && local_marker(&headers, "magpie-pig"))
+        || (path_agent == Some("pine") && local_marker(&headers, "magpie-pine"))
         || (path_agent == Some("wave") && local_marker(&headers, WAVE_LOCAL))
     {
         headers.remove(header::AUTHORIZATION);
