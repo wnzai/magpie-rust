@@ -2622,6 +2622,74 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
 }
 
 #[tokio::test]
+async fn native_responses_compaction_only_is_forwarded_once_for_json_and_sse() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/prefix", server.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let app = Router::new().fallback(move |request: Request| {
+        let hits = Arc::clone(&hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let body = to_bytes(request.into_body(), 65536).await.unwrap();
+            let request_json: Value = serde_json::from_slice(&body).unwrap();
+            let is_stream = request_json["stream"] == true;
+            let response = json!({
+                "id": if is_stream { "resp_compact_stream" } else { "resp_compact_json" },
+                "object": "response",
+                "status": "completed",
+                "model": "gpt-5-codex",
+                "output": [{"type": "compaction", "id": "cmp_1", "status": "completed", "encrypted_content":"opaque-test-data"}],
+            });
+            if is_stream {
+                let sse = format!(
+                    "event: response.created\ndata: {}\n\nevent: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"compaction\",\"id\":\"cmp_1\"}}}}\n\nevent: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"compaction\",\"id\":\"cmp_1\",\"status\":\"completed\"}}}}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{}}}\n\n",
+                    json!({"type":"response.created","response":{"id":"resp_compact_stream","model":"gpt-5-codex","status":"in_progress"}}),
+                    response
+                );
+                return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+            }
+            ([(header::CONTENT_TYPE, "application/json")], response.to_string()).into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+    let gateway = Gateway::start_with(&base, &[]).await;
+    let json_response = client()
+        .post(gateway.url("/v1/responses"))
+        .bearer_auth("synthetic")
+        .json(&json!({"model":"gpt-5-codex","input":"compact"}))
+        .send()
+        .await
+        .unwrap();
+    let json_status = json_response.status();
+    let json_text = json_response.text().await.unwrap();
+    assert_eq!(json_status, StatusCode::OK, "{json_text}");
+    let json_body: Value = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(json_body["output"][0]["type"], "compaction");
+    assert_eq!(
+        json_body["output"][0]["encrypted_content"],
+        "opaque-test-data"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let sse_response = client()
+        .post(gateway.url("/v1/responses"))
+        .bearer_auth("synthetic")
+        .json(&json!({"model":"gpt-5-codex","stream":true,"input":"compact"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_response.status(), StatusCode::OK);
+    let sse_body = sse_response.text().await.unwrap();
+    assert!(sse_body.contains("response.output_item.added"));
+    assert!(sse_body.contains("response.completed"));
+    assert!(sse_body.contains("compaction"));
+    assert!(sse_body.contains("opaque-test-data"));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    task.abort();
+}
+
+#[tokio::test]
 async fn responses_stream_non_sse_content_type_is_actionable_502() {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
