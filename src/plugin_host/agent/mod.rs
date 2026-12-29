@@ -311,11 +311,15 @@ impl Adapter {
                 digest: "c2c4da417b1d26819bbe9f0280de9e0654f8e2ac457d7eb4f6baf1fee73d134d",
             },
             Self::Nanobot => Package {
-                id: "nanobot", version: "0.1.2", entry: "./nanobot.agent.js",
+                id: "nanobot",
+                version: "0.1.2",
+                entry: "./nanobot.agent.js",
                 digest: "b8843cdee000061aa48dcee290c2d6a6e2f72c72aac46f47a93a508144749b47",
             },
             Self::Uebox => Package {
-                id: "uebox", version: "0.1.3", entry: "./uebox.agent.js",
+                id: "uebox",
+                version: "0.1.3",
+                entry: "./uebox.agent.js",
                 digest: "694c06c16bec70752adb06e0d7e5b27fbc64027283a8366379f7cdaf96542fdd",
             },
             Self::Wave => Package {
@@ -380,7 +384,12 @@ impl Adapter {
     fn connect_only(self) -> bool {
         matches!(
             self,
-            Self::Eta | Self::PiDesktop | Self::DesignWindows | Self::DesignMac | Self::Lorca
+            Self::Eta
+                | Self::PiDesktop
+                | Self::DesignWindows
+                | Self::DesignMac
+                | Self::Lorca
+                | Self::Uebox
         )
     }
     /// Agents whose file lists the gateway's models, so connect can refresh it.
@@ -510,8 +519,31 @@ impl Adapter {
             Self::Agy => (&[".gemini", "antigravity-cli"], "magpie-settings.json"),
             Self::Cowork => (&[".codely"], "ide-settings.json"),
             Self::Junie => (&[".junie", "magpie"], "connection.json"),
-            Self::Nanobot => (&[".config", "magpie-nanobot"], "connection.json"),
-            Self::Uebox => (&[".config", "magpie"], "uebox-link.json"),
+            Self::Nanobot => (&[".nanobot"], "config.json"),
+            Self::Uebox => {
+                let override_dir = std::env::var_os("UEBOX_USER_DATA").filter(|x| !x.is_empty());
+                appdata = if let Some(dir) = override_dir {
+                    roaming_parts(home, Some(dir), [])?
+                } else if cfg!(windows) {
+                    roaming_parts(home, roaming, ["unreal-box"])?
+                } else if cfg!(target_os = "macos") {
+                    vec![
+                        "Library".into(),
+                        "Application Support".into(),
+                        "unreal-box".into(),
+                    ]
+                } else {
+                    let base = std::env::var_os("XDG_CONFIG_HOME")
+                        .filter(|x| !x.is_empty())
+                        .unwrap_or_else(|| home.join(".config").into_os_string());
+                    roaming_parts(home, Some(base), ["unreal-box"])?
+                };
+                if appdata.is_empty() {
+                    return Err(IO.into());
+                }
+                owned = appdata.iter().map(String::as_str).collect();
+                (&owned, "models.json")
+            }
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -851,6 +883,7 @@ impl Adapter {
             self.check_format(current)?;
         }
         match self {
+            Self::Nanobot | Self::Uebox => nanobot_uebox::restore(self, original, applied, current),
             Self::ChatCut | Self::OpenFish => desktop::restore(self, original, applied, current),
             Self::Freehand | Self::BestAgent => profiles::restore(self, original, applied, current),
             Self::Aider => aider_yaml::restore(original, applied, current),
@@ -1067,6 +1100,12 @@ fn read(path: &Path, limit: u64, private: bool) -> Result<Option<String>, String
 fn reviewed_adapter(report: &Value) -> Option<Adapter> {
     ALL.into_iter().find(|kind| {
         let p = kind.package();
+        if matches!(kind, Adapter::Nanobot | Adapter::Uebox) && report["review_only"] != true {
+            return report["sha256"] == p.digest
+                && report["package"] == kind.npm()
+                && report["version"] == p.version
+                && report["entry"] == "./index.mjs";
+        }
         report["review_only"] == true
             && report["sha256"] == p.digest
             && report["review_files"]["agent"] == p.entry
@@ -1256,12 +1295,12 @@ fn apply_at(
         .transpose()?;
     let text = current.as_deref().unwrap_or_default();
     // A path that depends on APPDATA must stay the one connect wrote.
-    let pinned = kind.design().is_some() || matches!(kind, Adapter::Meowcode);
+    let pinned = kind.design().is_some() || matches!(kind, Adapter::Meowcode | Adapter::Uebox);
     if pinned
         && let Some(r) = &saved
         && r.path.as_deref() != Some(path.as_path())
     {
-        return Err("Agent settings folder changed since connect (APPDATA differs). Restore APPDATA to its earlier value, then disconnect; nothing was written".into());
+        return Err("Agent settings folder changed since connect. Restore the original APPDATA or client data directory before disconnecting".into());
     }
     if let Some(r) = &mut saved
         && let Some(prior) = r.previous.take()
@@ -1297,6 +1336,44 @@ fn apply_at(
                 Some(_) => "conflict",
             };
             let mut report = json!({"state":state,"agent":id});
+            if matches!(kind, Adapter::Nanobot | Adapter::Uebox) && state == "configured" {
+                if matches!(kind, Adapter::Uebox) {
+                    let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
+                    report["selected"] = json!(nanobot_uebox::ue_selected(&doc).next().is_some());
+                }
+                let r = saved.as_ref().ok_or(IO)?;
+                let addr = binding_address(&Target {
+                    listen: Some(r.listen.ok_or(IO)?),
+                    model: None,
+                })?;
+                let applied: Value = serde_json::from_str(&r.applied).map_err(|_| IO)?;
+                let model = if matches!(kind, Adapter::Nanobot) {
+                    let stored = applied["modelPresets"]["magpie"]["model"]
+                        .as_str()
+                        .ok_or(IO)?;
+                    stored.strip_prefix("magpie/").unwrap_or(stored)
+                } else {
+                    ""
+                };
+                let stale = nanobot_uebox::edit(
+                    kind,
+                    r.original.as_deref().unwrap_or_default(),
+                    addr,
+                    model,
+                    rows,
+                )
+                .map_or(true, |(expected, _)| expected != r.applied)
+                    || matches!(crate::background::detect_active_gateway_listen(),crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() && a!=addr);
+                report["listen"] = json!(addr);
+                if !model.is_empty() {
+                    report["model"] = json!(model)
+                }
+                report["refresh_required"] = json!(stale);
+                if stale {
+                    report["state"] = json!("stale");
+                    report["refresh"] = json!("Run connect again to refresh the catalog")
+                }
+            }
             if matches!(kind, Adapter::Agy | Adapter::Meowcode) && state == "configured" {
                 let r = saved.as_ref().ok_or(IO)?;
                 let addr = binding_address(&Target {
@@ -1475,6 +1552,14 @@ fn apply_at(
             let Some(r) = saved else {
                 return Ok(json!({"state":"unmanaged"}));
             };
+            if matches!(kind, Adapter::Uebox) && current != r.original {
+                let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
+                if nanobot_uebox::ue_selected(&doc).next().is_some() {
+                    return Err(
+                        "Change or clear UEBox roles using magpie before disconnecting".into(),
+                    );
+                }
+            }
             if current != r.original {
                 let restored =
                     kind.restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)?;
@@ -1549,7 +1634,9 @@ fn apply_at(
             let cleaned;
             let input = if matches!(
                 kind,
-                Adapter::Agy
+                Adapter::Nanobot
+                    | Adapter::Uebox
+                    | Adapter::Agy
                     | Adapter::Meowcode
                     | Adapter::OpenFish
                     | Adapter::ChatCut
@@ -1597,7 +1684,10 @@ fn apply_at(
             } else {
                 text
             };
-            let overlay = matches!(kind, Adapter::Agy | Adapter::Meowcode);
+            let overlay = matches!(
+                kind,
+                Adapter::Agy | Adapter::Meowcode | Adapter::Nanobot | Adapter::Uebox
+            );
             if overlay && !input.is_empty() {
                 let doc: Value = serde_json::from_str(input).map_err(|_| IO)?;
                 if kind
@@ -2115,10 +2205,10 @@ fn meowcode_appdata(
 fn design_appdata(home: &Path, appdata: Option<std::ffi::OsString>) -> Result<Vec<String>, String> {
     roaming_parts(home, appdata, ["@hilo", "desktop"])
 }
-fn roaming_parts(
+fn roaming_parts<const N: usize>(
     home: &Path,
     appdata: Option<std::ffi::OsString>,
-    suffix: [&str; 2],
+    suffix: [&str; N],
 ) -> Result<Vec<String>, String> {
     use std::path::Component;
     let base = appdata

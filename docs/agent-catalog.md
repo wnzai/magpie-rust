@@ -45,20 +45,33 @@ are removed on disconnect only when their contents are unchanged.
 
 ```sh
 magpie-rust agent nanobot connect --model PROVIDER/MODEL
-magpie-rust agent uebox connect --model PROVIDER/MODEL
+magpie-rust agent uebox connect
 magpie-rust agent nanobot disconnect
 magpie-rust agent uebox disconnect
 ```
 
-These adapters write only the reviewed link files at `~/.config/magpie-nanobot/connection.json`
-and `~/.config/magpie/uebox-link.json`. The plugin hosts merge those links into each client's
-native configuration. Disconnect restores the link file transactionally and refuses a conflict.
-The adapters do not run nanobot, UEBox, Node, Bun, Library synchronization, or background polling.
+Use preview in place of connect to inspect the plan. Keep the client closed while writing.
+The native adapters bypass the original link files and background watchers. Stop any original
+Magpie sync for this client first. No package code runs. MCP and skill sync are separate.
 
-这两个适配器只写审核过的链接文件 `~/.config/magpie-nanobot/connection.json` 和
-`~/.config/magpie/uebox-link.json`，插件宿主再把链接合并到客户端原生配置。断开会事务性
-恢复链接文件，发现冲突时拒绝写入。适配器不会启动 nanobot、UEBox、Node、Bun，也不会执行
-资源库同步或后台轮询。
+- nanobot uses the default ~/.nanobot/config.json. The adapter adds a magpie provider and preset,
+  selects that preset and restores the old selection on disconnect. Start a new session.
+- UEBox uses the v3 models.json under unreal-box in the platform data directory.
+  An explicit UEBOX_USER_DATA must stay inside your home and stay unchanged until disconnect.
+  The adapter appends one Responses provider. Its key command prints only a fixed local placeholder.
+  Pick a model in UEBox. Change or clear roles using magpie before disconnecting.
+- Check status and repeat connect to refresh after a catalog change. Existing magpie entries and
+  manual edits to managed fields block writes.
+
+先退出客户端并停止原版的配置同步。将 connect 换成 preview 可预览改动。
+Rust 直接编辑原生配置，不执行插件脚本或后台轮询。本次不含 MCP 和技能同步。
+
+- nanobot 使用默认的 ~/.nanobot/config.json，新增并选中 magpie 预设，请新开会话。
+  断开时恢复原来的预设。
+- UEBox 在系统数据目录 unreal-box 下的 models.json（版本 3）新增一个 Responses 服务商。
+  密钥命令只输出固定的本机占位符。在应用内选模型，断开前请切换或清空使用 magpie 的角色。
+  自定义 UEBOX_USER_DATA 必须在用户目录内，断开前不要改变路径。
+- 用 status 检查状态，模型目录过期时再次 connect。已有同名配置或托管字段被手改时会拒绝写入。
 
 Both adapters use the isolated `--home` root, owner-only writes, and a lock per
 agent. Keep the client closed while connecting or disconnecting.

@@ -29,6 +29,8 @@ pub fn normalize_client(agent: &str, user_agent: Option<&str>) -> &'static str {
         "kilo" => return "Kilo Code",
         "agy" => return "Antigravity CLI",
         "meowcode" => return "MeowCode",
+        "nanobot" => return "nanobot",
+        "uebox" => return "UEBox",
         "cowork" => return "Tuanjie Cowork",
         "junie" => return "Junie CLI",
         "freehand" => return "FreeHand",
