@@ -503,3 +503,111 @@ async fn pace_routing_allocates_by_remaining_quota_over_time_to_reset() {
     s1.abort();
     s2.abort();
 }
+
+#[tokio::test]
+async fn count_tokens_is_local_and_enforces_gateway_limits() {
+    let home = tempfile::tempdir().unwrap();
+    let key = run_ok(
+        home.path(),
+        &["key", "add", "counter", "--models", "allowed"],
+        &[],
+    );
+    let secret = key
+        .lines()
+        .find_map(|line| line.split_once("save it now): "))
+        .unwrap()
+        .1
+        .trim();
+    let gw = RunningGateway::start(
+        home.path(),
+        &[
+            "--require-key-local",
+            "--share",
+            "--max-request-bytes",
+            "512",
+            "--upstream",
+            "http://127.0.0.1:1",
+        ],
+        &[],
+    )
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{}/v1/messages/count_tokens", gw.addr);
+    let post = |model: &str, text: &str| {
+        client.post(&url).json(&json!({
+            "model":model,"messages":[{"role":"user","content":text}]
+        }))
+    };
+    assert_eq!(
+        post("allowed", "x").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let authorized = |model: &str, text: &str| post(model, text).bearer_auth(secret);
+    assert_eq!(
+        authorized("other", "x").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        authorized("allowed", &"x".repeat(513))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            == StatusCode::BAD_REQUEST
+    );
+    for (text, tokens) in [("x", 0), ("你好ab", 2)] {
+        let response = authorized("allowed", text).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"input_tokens":tokens,"estimated":true})
+        );
+    }
+}
+
+// Kimi Work 0.1.8 converts Chat tool calls to this Messages DTO before generation.
+#[tokio::test]
+async fn kimi_count_tokens_handles_tools_and_never_contacts_the_upstream() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = hits.clone();
+    let app = Router::new().fallback(move || async move {
+        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StatusCode::BAD_GATEWAY
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let gw = RunningGateway::start(home.path(), &["--upstream", &upstream], &[]).await;
+    let url = format!("http://{}/v1/messages/count_tokens", gw.addr);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let supported = json!({
+        "model":"kimi/demo",
+        "system":[{"type":"text","text":"system"}],
+        "messages":[
+            {"role":"user","content":[{"type":"text","text":"hello"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{"q":"x"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"result"}]}]}
+        ],
+        "tools":[{"name":"lookup","description":"look up","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]
+    });
+    let response = client.post(&url).json(&supported).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.json::<Value>().await.unwrap();
+    assert!(body["input_tokens"].as_u64().unwrap() > 10);
+    assert_eq!(body["estimated"], true);
+    for content in [
+        json!([{"type":"image","source":{"type":"url","url":"https://example.invalid/image.png"}}]),
+        json!([{"type":"audio","source":{"type":"base64","media_type":"audio/wav","data":"AA=="}}]),
+    ] {
+        let body = json!({"model":"kimi/demo","messages":[{"role":"user","content":content}]});
+        let response = client.post(&url).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    task.abort();
+}

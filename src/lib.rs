@@ -2,6 +2,7 @@ mod background;
 mod block_patterns;
 mod bridge;
 mod clients;
+mod count_tokens;
 mod dashboard_html;
 mod decompress;
 mod gate;
@@ -1177,6 +1178,7 @@ fn public_path(path: &str) -> &str {
     let stripped = strip_agent_prefix(path).1;
     match stripped {
         "/v1/messages"
+        | "/v1/messages/count_tokens"
         | "/bridge/v1/messages"
         | "/bridge/v1/chat/completions"
         | "/bridge/v1/responses"
@@ -3579,6 +3581,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     };
     let estimate = body.len() as u64;
     let privacy_on = state.privacy_enabled(&reg_snap);
+    if route == "/v1/messages/count_tokens" {
+        return count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
+    }
     let mut parsed_json_body: Option<Value> = None;
     let mut raw_json_index: Option<RawObjectIndex> = None;
     let mut has_duplicate_keys = false;
