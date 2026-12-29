@@ -84,3 +84,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Connect MiniMax Design on macOS or Windows using the reviewed original package · 在 macOS 或 Windows 上使用原版 MiniMax Design 插件接线](agent-minimax-design.md)
 
 [Connect Lorca using the reviewed original package · 使用原版 Lorca 插件接线](agent-lorca.md)
+
+[Connect Kilo Code and Wave using the reviewed original packages · 使用原版 Kilo Code 与 Wave 插件接线](agent-kilo-wave.md)

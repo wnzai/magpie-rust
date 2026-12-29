@@ -2,11 +2,15 @@
 //! Never interpret agent JavaScript or accept configuration paths from a package.
 mod aider_yaml;
 mod bub_yaml;
+mod catalog_rows;
 mod design_catalog;
 mod freefall_toml;
 mod json_keys;
+mod kilo;
 mod lorca;
+mod ordered;
 mod pi_manifest;
+mod wave;
 use super::{source, state_path};
 use crate::paths;
 use clap::{Args, Subcommand};
@@ -32,8 +36,10 @@ enum Adapter {
     DesignWindows,
     DesignMac,
     Lorca,
+    Kilo,
+    Wave,
 }
-const ALL: [Adapter; 11] = [
+const ALL: [Adapter; 13] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -45,6 +51,8 @@ const ALL: [Adapter; 11] = [
     Adapter::DesignWindows,
     Adapter::DesignMac,
     Adapter::Lorca,
+    Adapter::Kilo,
+    Adapter::Wave,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -87,6 +95,19 @@ const LORCA_KEYS: [json_keys::Path; 6] = [
 const LORCA_KEY: &str = crate::LORCA_LOCAL;
 const LORCA_RESTART: &str = "Lorca reads credentials.json once, when its local service starts: fully quit and reopen Lorca, then pick a model under Magpie.";
 const LORCA_REFRESH: &str = "The gateway's models or address changed. Run magpie-rust agent lorca preview, then connect with the current --listen address, then fully quit and reopen Lorca.";
+// The original writes provider.magpie whole and the top-level model.
+const KILO_KEYS: [json_keys::Path; 2] = [&["provider", "magpie"], &["model"]];
+/// The original's public key name for Kilo; the local gateway does not check it.
+const KILO_KEY: &str = crate::KILO_LOCAL;
+const KILO_RESTART: &str =
+    "Kilo reads its settings when it starts: restart it to use the new model.";
+const KILO_REFRESH: &str = "The gateway's models or address changed. Run magpie-rust agent kilo preview, then connect with the same --model and the current --listen address, and restart Kilo.";
+// The original writes the whole "magpie" mode, ai:model included.
+const WAVE_KEYS: [json_keys::Path; 1] = [&[wave::MODE]];
+/// The original's public key name for Wave; the local gateway does not check it.
+const WAVE_KEY: &str = crate::WAVE_LOCAL;
+const WAVE_RESTART: &str = "Wave reads waveai.json live; pick the Magpie mode in Wave AI's mode dropdown once, or run wsh setconfig waveai:defaultmode=magpie.";
+const WAVE_REFRESH: &str = "The gateway's model details or address changed. Run magpie-rust agent wave preview, then connect with the same --model and the current --listen address.";
 const PI_REFRESH: &str = "Run magpie-rust agent pi-desktop-app preview and connect with the current --listen address, then restart Pi-Desktop or reload Magpie Gateway under Extensions.";
 
 struct Package {
@@ -165,6 +186,18 @@ impl Adapter {
                 entry: "./lorca.agent.js",
                 digest: "3a0d305ae77c63eb840a1b7e70e30a72b5a2341a5567c38077da4d390b5aa424",
             },
+            Self::Kilo => Package {
+                id: "kilo",
+                version: "0.1.0",
+                entry: "./kilo.agent.js",
+                digest: "08060ea1697acfc4765f60891cedacfdf0d3905e03c9695c6597ee3deb769a74",
+            },
+            Self::Wave => Package {
+                id: "wave",
+                version: "0.1.1",
+                entry: "./wave.agent.js",
+                digest: "2ec74bf7806e382afedd0c84914c52f7fa221cddf4c5185514f3decf6fbeeb01",
+            },
         }
     }
     /// The npm name of the reviewed package.
@@ -181,6 +214,8 @@ impl Adapter {
             Self::Bub => "@magpie-community/agent-bub",
             Self::Eta => "@magpie-community/agent-eta",
             Self::Lorca => "@magpie-community/agent-lorca",
+            Self::Kilo => "@magpie-community/agent-kilo",
+            Self::Wave => "@magpie-community/agent-wave",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -207,6 +242,22 @@ impl Adapter {
             Self::Eta | Self::PiDesktop | Self::DesignWindows | Self::DesignMac | Self::Lorca
         )
     }
+    /// Agents whose file lists the gateway's models, so connect can refresh it.
+    fn reads_catalog(self) -> bool {
+        matches!(
+            self,
+            Self::PiDesktop
+                | Self::DesignWindows
+                | Self::DesignMac
+                | Self::Lorca
+                | Self::Kilo
+                | Self::Wave
+        )
+    }
+    /// Agents whose binding a later connect may replace in place.
+    fn refreshable(self) -> bool {
+        self.reads_catalog()
+    }
     fn keys(self) -> &'static [json_keys::Path] {
         match self {
             Self::Rhino => &RHINO_KEYS,
@@ -215,6 +266,8 @@ impl Adapter {
             Self::Eta => &ETA_KEYS,
             Self::PiDesktop => &PI_KEYS,
             Self::Lorca => &LORCA_KEYS,
+            Self::Kilo => &KILO_KEYS,
+            Self::Wave => &WAVE_KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::Aider | Self::Freefall | Self::Bub | Self::DesignWindows | Self::DesignMac => &[],
         }
@@ -255,6 +308,9 @@ impl Adapter {
             Self::Eta => (&[".config", "eta"], "magpie.json"),
             // The original's config, ~/.lorca/credentials.json.
             Self::Lorca => (&[".lorca"], "credentials.json"),
+            // The originals' files: Kilo's global config and Wave's AI modes.
+            Self::Kilo => (&[".config", "kilo"], "kilo.jsonc"),
+            Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -304,6 +360,16 @@ impl Adapter {
             }
             Self::Type4me if crate::mcp_client::jsonc::has_comments(text) => {
                 Err("Type4Me does not accept comments in magpie-agent.json")
+            }
+            // Wave reads its config with Go's encoding/json.
+            Self::Wave if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
+                Err("Wave requires plain JSON in waveai.json")
+            }
+            Self::Wave
+                if serde_json::from_str::<Value>(text)
+                    .is_ok_and(|v| v.get(wave::MODE).is_some_and(|m| !m.is_object())) =>
+            {
+                Err("waveai.json has an unexpected magpie value")
             }
             Self::Eta if text.len() > 64 * 1024 => {
                 Err("Eta requires magpie.json to fit within 64 KiB")
@@ -412,6 +478,56 @@ impl Adapter {
                 });
                 Ok((updated, report))
             }
+            Self::Kilo => {
+                let base = format!("http://{addr}/agent/kilo/v1");
+                if catalog_rows::find(rows, model).is_none() {
+                    return Err("the model is not in the gateway's model list for Kilo; check magpie-rust models".into());
+                }
+                let provider = kilo::provider(&base, KILO_KEY, rows);
+                let picked = format!("magpie/{model}");
+                if !input.trim().is_empty() {
+                    self.check_format(input)?;
+                }
+                let updated =
+                    json_keys::edit(input, self.keys(), &[provider.value(), json!(picked)])?;
+                let updated = ordered::splice(&updated, KILO_KEYS[0], &provider)?;
+                self.check_format(&updated)?;
+                let report = json!({
+                    "config": "~/.config/kilo/kilo.jsonc",
+                    "provider": "provider.magpie",
+                    "model": picked,
+                    "baseURL": base,
+                    "apiKey": KILO_KEY,
+                    "models": kilo::count(&provider),
+                    "restart": KILO_RESTART,
+                });
+                Ok((updated, report))
+            }
+            Self::Wave => {
+                let base = format!("http://{addr}/agent/wave/v1");
+                let row = catalog_rows::find(rows, model).ok_or(
+                    "the model is not in the gateway's model list for Wave; check magpie-rust models",
+                )?;
+                let mode = wave::mode(&base, WAVE_KEY, row);
+                if !input.trim().is_empty() {
+                    self.check_format(input)?;
+                }
+                let updated = json_keys::edit(input, self.keys(), &[mode.value()])?;
+                let updated = ordered::splice(&updated, WAVE_KEYS[0], &mode)?;
+                self.check_format(&updated)?;
+                let v = mode.value();
+                let report = json!({
+                    "config": "~/.config/waveterm/waveai.json",
+                    "mode": wave::MODE,
+                    "display:name": v["display:name"],
+                    "ai:model": model,
+                    "ai:endpoint": v["ai:endpoint"],
+                    "ai:apitoken": WAVE_KEY,
+                    "ai:capabilities": v["ai:capabilities"],
+                    "restart": WAVE_RESTART,
+                });
+                Ok((updated, report))
+            }
             Self::Aider => {
                 let base = format!("http://{addr}/v1");
                 let model = format!("openai/{model}");
@@ -507,6 +623,13 @@ impl Adapter {
                     self.keys(),
                 )
             }
+            // Kilo or Wave may rewrite a file without changing a managed value.
+            Self::Kilo | Self::Wave => json_keys::restore(
+                original,
+                applied,
+                &ordered::align(applied, current, self.keys()),
+                self.keys(),
+            ),
             _ => json_keys::restore(original, applied, current, self.keys()),
         }
     }
@@ -541,6 +664,12 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-lorca 0.1.0 (no --model).
     #[command(subcommand)]
     Lorca(Action),
+    /// Use the static adapter for @magpie-community/agent-kilo 0.1.0 (Kilo Code).
+    #[command(subcommand)]
+    Kilo(Action),
+    /// Use the static adapter for @magpie-community/agent-wave 0.1.1 (Wave Terminal).
+    #[command(subcommand)]
+    Wave(Action),
     /// Use the static adapter for @magpie-community/agent-pi-desktop 0.2.0 (no --model).
     #[command(name = "pi-desktop-app", subcommand)]
     PiDesktop(Action),
@@ -738,20 +867,13 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
                 "this adapter requires a loopback gateway without mandatory caller keys".into(),
             );
         }
-        if matches!(
-            kind,
-            Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac | Adapter::Lorca
-        ) {
+        if kind.reads_catalog() {
             // The rows /v1/models serves, read from the local registry only.
             let catalog = crate::model_catalog(&reg, Some(kind.package().id), false, None);
             return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
         }
     }
-    if matches!(
-        kind,
-        Adapter::PiDesktop | Adapter::DesignWindows | Adapter::DesignMac | Adapter::Lorca
-    ) && matches!(action, Action::Status)
-    {
+    if kind.reads_catalog() && matches!(action, Action::Status) {
         let reg = crate::registry::load().map_err(|_| "cannot read the gateway registry")?;
         let catalog = crate::model_catalog(&reg, Some(kind.package().id), false, None);
         return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
@@ -799,7 +921,7 @@ fn apply_at(
     if let Some(r) = &mut saved
         && let Some(prior) = r.previous.take()
     {
-        if !matches!(kind, Adapter::PiDesktop | Adapter::Lorca) && kind.design().is_none() {
+        if !kind.refreshable() {
             return Err(IO.into());
         }
         let original = r.original.as_deref().unwrap_or_default();
@@ -872,6 +994,53 @@ fn apply_at(
                     report["refresh"] = json!(LORCA_REFRESH);
                 }
             }
+            if matches!(kind, Adapter::Kilo | Adapter::Wave) && state == "configured" {
+                let doc = crate::mcp_client::jsonc::parse_value(text).map_err(|_| IO)?;
+                let (have, model, prior) = if matches!(kind, Adapter::Kilo) {
+                    let have = doc["provider"]["magpie"].clone();
+                    let model = doc["model"]
+                        .as_str()
+                        .and_then(|m| m.strip_prefix("magpie/"));
+                    let prior = have["options"]["baseURL"].as_str();
+                    (
+                        have.clone(),
+                        model.map(str::to_owned),
+                        prior.map(str::to_owned),
+                    )
+                } else {
+                    let have = doc[wave::MODE].clone();
+                    let model = have["ai:model"].as_str().map(str::to_owned);
+                    let prior = wave::base_of(&have).map(str::to_owned);
+                    (have, model, prior)
+                };
+                let (model, prior) = model.zip(prior).ok_or(IO)?;
+                let url = match crate::background::detect_active_gateway_listen() {
+                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
+                        format!("http://{a}/agent/{id}/v1")
+                    }
+                    _ => prior,
+                };
+                let listed = catalog_rows::find(rows, &model);
+                let want = match (kind, listed) {
+                    (Adapter::Kilo, Some(_)) => Some(kilo::provider(&url, KILO_KEY, rows).value()),
+                    (_, Some(row)) => Some(wave::mode(&url, WAVE_KEY, row).value()),
+                    (_, None) => None,
+                };
+                let stale = want.as_ref() != Some(&have);
+                report["model"] = json!(model);
+                report["refresh_required"] = json!(stale);
+                if stale {
+                    report["state"] = json!("stale");
+                    report["refresh"] = json!(if matches!(kind, Adapter::Kilo) {
+                        KILO_REFRESH
+                    } else {
+                        WAVE_REFRESH
+                    });
+                    if listed.is_none() {
+                        report["model_missing"] = json!(true);
+                    }
+                }
+            }
             if matches!(kind, Adapter::PiDesktop) && state == "configured" {
                 report["refresh"] = json!(PI_REFRESH);
                 let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
@@ -921,6 +1090,8 @@ fn apply_at(
                 Adapter::PiDesktop=>"Pi-Desktop keeps the cards it last read until it restarts; to remove them, uninstall Magpie Gateway under Extensions",
                 Adapter::DesignWindows | Adapter::DesignMac=>"Reopen MiniMax Design. Its other custom models are unchanged",
                 Adapter::Lorca=>"Fully quit and reopen Lorca. Its other custom providers are unchanged",
+                Adapter::Kilo=>"Restart Kilo. Its other providers and settings are unchanged",
+                Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1005,7 +1176,7 @@ fn apply_at(
                 if applied == text {
                     return Ok(json!({"state":"configured","changed":false}));
                 }
-                if !matches!(kind, Adapter::PiDesktop | Adapter::Lorca) && kind.design().is_none() {
+                if !kind.refreshable() {
                     return Err("Agent already has a binding; disconnect before changing it".into());
                 }
                 // Use the original file as the template so that later user
@@ -1055,6 +1226,21 @@ fn apply_at(
                         .into(),
                 );
             }
+            // Never take over a provider or mode named magpie that is already there.
+            if let Ok(doc) = crate::mcp_client::jsonc::parse_value(text) {
+                if matches!(kind, Adapter::Kilo) && doc["provider"].get("magpie").is_some() {
+                    return Err(
+                        "kilo.jsonc already has a provider named magpie; remove or rename it before connecting"
+                            .into(),
+                    );
+                }
+                if matches!(kind, Adapter::Wave) && doc.get(wave::MODE).is_some() {
+                    return Err(
+                        "waveai.json already has a magpie mode; remove or rename it before connecting"
+                            .into(),
+                    );
+                }
+            }
             // Never take over a manifest someone else wrote there.
             if matches!(kind, Adapter::PiDesktop)
                 && serde_json::from_str::<Value>(text)
@@ -1095,6 +1281,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Bub(a) => (Adapter::Bub, a),
         Agent::Eta(a) => (Adapter::Eta, a),
         Agent::Lorca(a) => (Adapter::Lorca, a),
+        Agent::Kilo(a) => (Adapter::Kilo, a),
+        Agent::Wave(a) => (Adapter::Wave, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(
@@ -1125,6 +1313,14 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
             "BUB_MAGPIE_API_KEY",
             "BUB_MAGPIE_API_BASE",
         ],
+        // Each moves or overrides the file the originals write.
+        Adapter::Kilo => &[
+            "KILO_CONFIG",
+            "KILO_CONFIG_DIR",
+            "KILO_CONFIG_CONTENT",
+            "XDG_CONFIG_HOME",
+        ],
+        Adapter::Wave => &["WAVETERM_CONFIG_HOME", "WAVETERM_HOME", "XDG_CONFIG_HOME"],
         _ => &[],
     };
     if matches!(report["state"].as_str(), Some("preview" | "configured")) {
@@ -1135,6 +1331,21 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
             .collect();
         if !overrides.is_empty() {
             report["check_environment"] = json!(overrides);
+        }
+        // Files the agent reads after the one written, which win over it.
+        let later: &[&str] = match kind {
+            Adapter::Kilo => &[".config/kilo/opencode.json", ".config/kilo/opencode.jsonc"],
+            // Wave keeps using the legacy folder while it holds wave.lock.
+            Adapter::Wave => &[".waveterm/wave.lock"],
+            _ => &[],
+        };
+        let found: Vec<_> = later
+            .iter()
+            .filter(|f| home.join(f).symlink_metadata().is_ok())
+            .map(|f| format!("~/{f}"))
+            .collect();
+        if !found.is_empty() {
+            report["check_files"] = json!(found);
         }
     }
     println!("{report}");
@@ -1379,6 +1590,8 @@ mod tests_eta;
 mod tests_freefall;
 #[cfg(test)]
 mod tests_json;
+#[cfg(test)]
+mod tests_kilo_wave;
 #[cfg(test)]
 mod tests_lorca;
 #[cfg(test)]

@@ -1,0 +1,370 @@
+//! Kilo Code and Wave adapters with the original packages
+//! (MAGPIE_TEST_AGENT_DIST, a folder with agent-kilo.tgz and agent-wave.tgz)
+//! and a real loopback gateway. A synthetic upstream stands in for the
+//! provider. Each client is simulated from the file connect wrote, the way
+//! it uses it: Kilo's openai-compatible provider lists models and chats at
+//! options.baseURL; Wave posts to the mode's ai:endpoint. Neither app is started.
+use axum::{Json, Router, routing::post};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+const KILO_PIN: &str = "08060ea1697acfc4765f60891cedacfdf0d3905e03c9695c6597ee3deb769a74";
+const KILO_SRI: &str = "sha512-F7Da9SFD90zAnRnEWbQmbzZWHc1UMU3/f3o4B/wPO83O5N3Uy/hryKrwZSxIXyqyuW/xF5Bo1Lxa/CgNgwbP0A==";
+const WAVE_PIN: &str = "2ec74bf7806e382afedd0c84914c52f7fa221cddf4c5185514f3decf6fbeeb01";
+const WAVE_SRI: &str = "sha512-SvDEO9LON2CBg2ky0kNcZmf5wNmJzlAX4vBeGyK7lhTI7sA6wmEdYjn25PuQg+ZK/R7BbxWXZHV5SZZ3MGsAHg==";
+
+/// Kilo's global config with a comment, another provider and MCP servers.
+const KILO_USER: &str = "{\n  // keep me\n  \"$schema\": \"https://app.kilo.ai/config.json\",\n  \"provider\": {\n    \"other\": {\"options\": {\"apiKey\": \"TEST_PRIVATE\"}}\n  },\n  \"mcp\": {\"fs\": {\"type\": \"local\", \"command\": [\"x\"]}},\n  \"model\": \"other/fast\"\n}\n";
+/// Wave's AI modes with one of the user's own.
+const WAVE_USER: &str =
+    "{\n  \"local\": {\"display:name\": \"Local\", \"ai:apitoken\": \"TEST_PRIVATE\"}\n}\n";
+
+fn cli(home: &Path, args: &[&str], ok: bool) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+        .env_clear()
+        .current_dir(home)
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("PATH", home)
+        .arg("--home")
+        .arg(home)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        ok,
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for bytes in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains("TEST_PRIVATE"));
+    }
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn json_out(home: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&cli(home, args, true)).unwrap()
+}
+
+fn unpack(h: &Path, dist: &Path, name: &str, pin: &str, sri: &str) -> std::path::PathBuf {
+    let pkg = h.join(".config/magpie-rust/plugin-packages").join(pin);
+    fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+    let tar = dist.join(name);
+    let args = [
+        "plugin",
+        "host",
+        "unpack",
+        tar.to_str().unwrap(),
+        "--integrity",
+        sri,
+        "--dir",
+        pkg.to_str().unwrap(),
+        "--json",
+    ];
+    let report = json_out(h, &args);
+    assert_eq!(report["source"]["sha256"], pin);
+    assert_eq!(report["source"]["review_only"], true);
+    pkg
+}
+
+/// A synthetic OpenAI upstream that echoes a ticket and checks the
+/// placeholder key never reaches it.
+async fn upstream() -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer synthetic");
+            let text = body["messages"].to_string();
+            let reply = if text.contains("KILO_TICKET") {
+                "Receipt-K"
+            } else if text.contains("WAVE_TICKET") {
+                "Receipt-W"
+            } else {
+                "no"
+            };
+            Json(json!({"id":"c1","object":"chat.completion","created":1,"model":body["model"],
+                "choices":[{"index":0,"message":{"role":"assistant","content":reply},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}))
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+async fn gateway(h: &Path) -> (tokio::process::Child, String) {
+    let mut gw = tokio::process::Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+        .env_clear()
+        .env("HOME", h)
+        .env("TMPDIR", h)
+        .env("PATH", h)
+        .arg("--home")
+        .arg(h)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(gw.stderr.take().unwrap()).lines();
+    let ready: Value = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["event"] == "listening"
+            {
+                return v;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    let addr = ready["address"].as_str().unwrap().to_owned();
+    (gw, addr)
+}
+
+fn attributed(h: &Path, agent: &str, client: &str) -> bool {
+    let tail = cli(h, &["tail", "-n", "10", "--json"], true);
+    tail.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|row| row["agent"] == agent && row["client"] == client)
+}
+
+fn parse(path: &Path) -> Value {
+    // Kilo's file is JSONC; strip the one comment line this test writes.
+    let text: String = fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn original_kilo_and_wave_packages_route_through_the_gateway() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let dist = Path::new(&dist);
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let up = upstream().await;
+    let provider = |models: &str| {
+        let base = format!("http://{up}");
+        let args = [
+            "provider",
+            "add",
+            "demo",
+            "--base-url",
+            &base,
+            "--api-key",
+            "synthetic",
+            "--models",
+            models,
+        ];
+        cli(h, &args, true);
+    };
+    provider("alpha,beta");
+    let kilo_pkg = unpack(h, dist, "agent-kilo.tgz", KILO_PIN, KILO_SRI);
+    let wave_pkg = unpack(h, dist, "agent-wave.tgz", WAVE_PIN, WAVE_SRI);
+    let (gw, addr) = gateway(h).await;
+    let http = reqwest::Client::new();
+
+    // Kilo: preview writes nothing, connect lists every gateway model.
+    let kilo = h.join(".config/kilo/kilo.jsonc");
+    fs::create_dir_all(kilo.parent().unwrap()).unwrap();
+    fs::write(&kilo, KILO_USER).unwrap();
+    let k = |verb: &str, model: &str| -> Value {
+        json_out(
+            h,
+            &["agent", "kilo", verb, "--model", model, "--listen", &addr],
+        )
+    };
+    assert_eq!(k("preview", "demo/alpha")["state"], "preview");
+    assert_eq!(fs::read_to_string(&kilo).unwrap(), KILO_USER);
+    cli(h, &["agent", "kilo", "connect", "--listen", &addr], false);
+    k("connect", "demo/alpha");
+    let doc = parse(&kilo);
+    assert_eq!(doc["model"], "magpie/demo/alpha");
+    assert_eq!(
+        doc["provider"]["other"]["options"]["apiKey"],
+        "TEST_PRIVATE"
+    );
+    let p = &doc["provider"]["magpie"];
+    assert_eq!(p["npm"], "@ai-sdk/openai-compatible");
+    let base = p["options"]["baseURL"].as_str().unwrap().to_owned();
+    let key = p["options"]["apiKey"].as_str().unwrap().to_owned();
+    assert_eq!(base, format!("http://{addr}/agent/kilo/v1"));
+    assert_eq!(key, "magpie-kilo");
+    assert!(fs::read_to_string(&kilo).unwrap().contains("// keep me"));
+    assert_eq!(
+        json_out(h, &["agent", "kilo", "status"])["state"],
+        "configured"
+    );
+
+    // What Kilo does with it: list models, then chat with the picked one.
+    let listed: Value = http
+        .get(format!("{base}/models"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let served: Vec<&str> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    let declared: Vec<&str> = p["models"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(served, declared);
+    let model = doc["model"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("magpie/")
+        .unwrap();
+    let reply: Value = http
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(&key)
+        .header("user-agent", "opencode/1.0 kilo")
+        .json(&json!({"model": model, "messages":[{"role":"user","content":"KILO_TICKET"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-K");
+    assert!(attributed(h, "kilo", "Kilo Code"));
+
+    // Wave: one mode beside the user's.
+    let wave = h.join(".config/waveterm/waveai.json");
+    fs::create_dir_all(wave.parent().unwrap()).unwrap();
+    fs::write(&wave, WAVE_USER).unwrap();
+    let w = |verb: &str, model: &str| -> Value {
+        json_out(
+            h,
+            &["agent", "wave", verb, "--model", model, "--listen", &addr],
+        )
+    };
+    assert_eq!(w("preview", "demo/beta")["state"], "preview");
+    assert_eq!(fs::read_to_string(&wave).unwrap(), WAVE_USER);
+    w("connect", "demo/beta");
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&wave).unwrap()).unwrap();
+    assert_eq!(doc["local"]["ai:apitoken"], "TEST_PRIVATE");
+    let mode = &doc["magpie"];
+    assert_eq!(mode["ai:apitype"], "openai-chat");
+    let endpoint = mode["ai:endpoint"].as_str().unwrap();
+    assert_eq!(
+        endpoint,
+        format!("http://{addr}/agent/wave/v1/chat/completions")
+    );
+    let reply: Value = http
+        .post(endpoint)
+        .bearer_auth(mode["ai:apitoken"].as_str().unwrap())
+        .header("user-agent", "waveterm/0.12")
+        .json(&json!({"model": mode["ai:model"], "stream": false,
+                      "messages":[{"role":"user","content":"WAVE_TICKET"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-W");
+    assert!(attributed(h, "wave", "Wave"));
+    assert_eq!(
+        json_out(h, &["agent", "wave", "status"])["state"],
+        "configured"
+    );
+
+    // The catalog changes and the user edits elsewhere: stale, then refresh.
+    let later = fs::read_to_string(&kilo).unwrap().replacen(
+        "\"mcp\"",
+        "\"theme\": \"dark\",\n  \"mcp\"",
+        1,
+    );
+    fs::write(&kilo, &later).unwrap();
+    provider("alpha,beta,gamma");
+    assert_eq!(json_out(h, &["agent", "kilo", "status"])["state"], "stale");
+    assert_eq!(fs::read_to_string(&kilo).unwrap(), later);
+    assert_eq!(k("connect", "demo/gamma")["changed"], true);
+    let doc = parse(&kilo);
+    assert_eq!(doc["theme"], "dark");
+    assert_eq!(doc["model"], "magpie/demo/gamma");
+    assert_eq!(
+        doc["provider"]["magpie"]["models"]
+            .as_object()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        json_out(h, &["agent", "kilo", "status"])["state"],
+        "configured"
+    );
+    assert_eq!(w("connect", "demo/gamma")["changed"], true);
+    let doc: Value = serde_json::from_str(&fs::read_to_string(&wave).unwrap()).unwrap();
+    assert_eq!(doc["magpie"]["ai:model"], "demo/gamma");
+
+    // Disconnect works after the packages are gone and keeps later edits.
+    fs::remove_dir_all(kilo_pkg).unwrap();
+    fs::remove_dir_all(wave_pkg).unwrap();
+    cli(h, &["agent", "kilo", "disconnect"], true);
+    cli(h, &["agent", "wave", "disconnect"], true);
+    assert_eq!(
+        fs::read_to_string(&kilo).unwrap(),
+        KILO_USER.replacen("\"mcp\"", "\"theme\": \"dark\",\n  \"mcp\"", 1)
+    );
+    assert_eq!(fs::read_to_string(&wave).unwrap(), WAVE_USER);
+    assert_eq!(
+        json_out(h, &["agent", "kilo", "status"])["state"],
+        "unmanaged"
+    );
+    drop(gw);
+}
+
+/// Without the reviewed package, preview and connect write nothing.
+#[test]
+fn refuses_without_the_reviewed_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    for agent in ["kilo", "wave"] {
+        for verb in ["preview", "connect"] {
+            let args = [
+                "agent",
+                agent,
+                verb,
+                "--model",
+                "demo/a",
+                "--listen",
+                "127.0.0.1:9",
+            ];
+            cli(h, &args, false);
+        }
+        assert!(
+            !h.join(format!(".magpie-rust-{agent}.restore.json"))
+                .exists()
+        );
+        cli(h, &["agent", agent, "disconnect"], true);
+    }
+    assert!(!h.join(".config/kilo").exists());
+    assert!(!h.join(".config/waveterm").exists());
+}
