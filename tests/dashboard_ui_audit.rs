@@ -41,14 +41,31 @@ fn magpie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_magpie-rust")
 }
 
-fn run_ok(home: &Path, args: &[&str]) -> String {
+// Keep doctor, fixture setup, quota and the gateway on the same ledger even
+// when the runner has exported a separate XDG config directory.
+fn isolated_command(home: &Path) -> StdCommand {
     let mut cmd = StdCommand::new(magpie_bin());
     for (k, _) in std::env::vars() {
-        if k.starts_with("MAGPIE_RUST_") {
+        if k.starts_with("MAGPIE_RUST_") || k.starts_with("MAGPIE_LEDGER_") {
             cmd.env_remove(k);
         }
     }
-    cmd.env("HOME", home).arg("--home").arg(home).args(args);
+    for key in [
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "OPENCODE_CONFIG",
+        "GEMINI_CLI_HOME",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("HOME", home).arg("--home").arg(home);
+    cmd
+}
+
+fn run_ok(home: &Path, args: &[&str]) -> String {
+    let mut cmd = isolated_command(home);
+    cmd.args(args);
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
@@ -66,16 +83,7 @@ struct Gateway {
 
 impl Gateway {
     async fn start(home: &Path, ctrl: &Path) -> Self {
-        let mut cmd = Command::new(magpie_bin());
-        for (k, _) in std::env::vars() {
-            if k.starts_with("MAGPIE_RUST_") {
-                cmd.env_remove(k);
-            }
-        }
-        cmd.env("HOME", home);
-        let mut child = cmd
-            .arg("--home")
-            .arg(home)
+        let mut child = Command::from(isolated_command(home))
             .arg("serve")
             .args(["--listen", "127.0.0.1:0"])
             .arg("--control-dir")

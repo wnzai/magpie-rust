@@ -219,6 +219,7 @@ const labels={
   storage:["Ledger Storage Health","账本存储健康","帳本儲存健康"],
   activeFile:["Active","活跃文件","使用中檔案"],archive:["Archive","压缩归档","壓縮封存"],
   coldDays:["days","天","天"],storageOk:["Healthy","正常","正常"],
+  backupDegraded:["Backup missing or damaged","备份缺失或损坏","備份遺失或損壞"],
   backupUsed:["Using backup","已启用备份","已啟用備份"],
   pending:["Rotation pending","等待轮转","等待輪替"],
   unreadable:["Read failed","读取失败","讀取失敗"],
@@ -527,6 +528,7 @@ function renderStorage(value){
   if(!Object.keys(s).length){el.textContent="";return}
   const warnings=[];
   if(s.unreadable===true)warnings.push(t("unreadable"));
+  if(s.backup_degraded===true)warnings.push(t("backupDegraded"));
   if(s.backup_used===true)warnings.push(t("backupUsed"));
   if(s.rotation_pending===true)warnings.push(t("pending"));
   if(num(s.skipped_lines)>0)warnings.push(t("skippedRows")+" "+num(s.skipped_lines));

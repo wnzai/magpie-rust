@@ -647,7 +647,10 @@ footer a:hover { color: var(--text); }
   header.top nav { order: 3; width: 100%; }
 }
 @media (max-width: 600px) {
-  .c-actions .btn, .copy-btn, .ext-step .copy-btn, .pill-btn, .mode-btn { min-height: 2.75rem; }
+  .c-actions .btn, .copy-btn, .ext-step .copy-btn, .pill-btn, .mode-btn,
+  .star-btn, .agent, .seg { min-height: 44px; }
+  .agents, .profiles { gap: .5rem; }
+  .seg { min-width: 0; overflow-wrap: anywhere; }
 }
 @media (max-width: 36rem) {
   .wrap, .wrap-wide { width: 100%; max-width: 100%; padding-inline: 1rem; }

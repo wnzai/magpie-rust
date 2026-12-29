@@ -46,7 +46,7 @@ const VIEWPORTS = [
   { name: "320x568", width: 320, height: 568 },
 ];
 const THEMES = ["light", "dark"];
-const SITE_LANGS = ["en", "zh-CN", "ja", "de"];
+const SITE_LANGS = ["en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr"];
 const DASH_LANGS = ["en", "zh-CN"];
 // Warm beige / cream and coffee brown-black tokens that the visual rules forbid.
 const FORBIDDEN_HEX = ["#F4EFE6", "#14110E", "#F7F3EA", "#1A1612", "#FEF7E8", "#8A5300", "#FBF7F0", "#F5F0E8", "#1C1814", "#2A241D"];
@@ -293,10 +293,19 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
   }
   const taps = [];
   if (tapCheck) {
+    const controls = [];
     for (const el of document.querySelectorAll(tapCheck)) {
       if (!visible(el)) continue;
       const r = el.getBoundingClientRect();
-      if (r.height < 43.5 || r.width < 24) taps.push(`${el.id || el.textContent.trim().slice(0, 20)} ${Math.round(r.width)}x${Math.round(r.height)}`);
+      if (el.matches(".star-btn, .agent, .seg")) {
+        for (const other of controls) {
+          if (r.left < other.right && r.right > other.left && r.top < other.bottom && r.bottom > other.top) {
+            taps.push("overlapping mobile controls: " + el.className);
+          }
+        }
+        controls.push(r);
+      }
+      if (r.height < 44 || r.width < 24) taps.push(`${el.id || el.textContent.trim().slice(0, 20)} ${Math.round(r.width)}x${Math.round(r.height)}`);
     }
   }
   return {
@@ -348,8 +357,13 @@ async function auditSite(browser, siteUrl) {
         errors.length = 0;
         await page.goto(`${siteUrl}/index.html?lang=${encodeURIComponent(lang)}`, { waitUntil: "load" });
         await page.waitForTimeout(150);
-        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header .theme-btn, header select, header #theme, header #language, .c-actions .btn, .copy-btn, .mode-btn, .pill-btn" : null });
+        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header .theme-btn, header select, header #theme, header #language, .c-actions .btn, .copy-btn, .mode-btn, .pill-btn, .star-btn, .agent, .seg" : null });
         const extra = [];
+        if (vp.width <= 600) {
+          for (const selector of [".star-btn", ".agent", ".seg"]) {
+            if (!(await page.locator(selector + ":visible").count())) extra.push("missing tap target " + selector);
+          }
+        }
         const docLang = await page.evaluate(() => document.documentElement.lang);
         if (docLang !== lang) extra.push(`html lang=${docLang}`);
         const dataTheme = await page.evaluate(() => document.documentElement.dataset.theme || "");
@@ -500,7 +514,7 @@ async function auditMalformed(browser, gw) {
         fx.status.ledger_storage = {
           active_bytes: 1024, rollup_bytes: 4096, rollup_days: 12,
           backup_used: i === 1 || i === 4, rotation_pending: i === 2 || i === 4, unreadable: i === 3,
-          skipped_lines: i === 4 ? 2 : 0,
+          backup_degraded: i === 4, skipped_lines: i === 4 ? 2 : 0,
         };
         const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme, reducedMotion: "reduce" });
         await context.addInitScript(t => { try { localStorage.setItem("magpie.dashboard.theme", t); localStorage.setItem("magpie.dashboard.lang", "en"); } catch {} }, theme);
@@ -515,6 +529,7 @@ async function auditMalformed(browser, gw) {
         await page.waitForTimeout(1200);
         const extra = [];
         const health = await page.locator("#storage-health").innerText();
+        if (i === 4 && (!health.includes("Backup missing or damaged") || health.includes("Healthy"))) extra.push("backup warning missing");
         const expected = ["Healthy", "Using backup", "Rotation pending", "Read failed", "Skipped lines"];
         if (!health.includes(expected[i]) || health.includes("quota --offline --json") !== (i !== 0)) extra.push("storage warning mismatch");
         // refresh() runs inside Promise.allSettled, which swallows render exceptions; call the

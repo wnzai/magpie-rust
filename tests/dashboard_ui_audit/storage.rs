@@ -36,8 +36,7 @@ async fn storage_health_tracks_rotation_and_backup_recovery() {
         "priced":true
     });
     fs::write(dir.join("usage.jsonl"), format!("{event}\n").repeat(100)).unwrap();
-    let out = StdCommand::new(magpie_bin())
-        .env("HOME", &home)
+    let out = isolated_command(&home)
         .env("MAGPIE_LEDGER_MAX_BYTES", "4096")
         .args(["quota", "--offline", "--json"])
         .output()
@@ -63,20 +62,49 @@ async fn storage_health_tracks_rotation_and_backup_recovery() {
         "storage-health",
         "flex-wrap:wrap",
         "backup_used",
+        "backup_degraded",
+        "Backup missing or damaged",
         "rotation_pending",
         "quota --offline --json",
     ] {
         assert!(html.contains(token), "{token}");
     }
-    let primary = fs::read_dir(dir)
+    let primary = fs::read_dir(&dir)
         .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|s| s == "gz") && !p.to_string_lossy().contains(".bak"))
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name().unwrap().to_string_lossy().ends_with(".gz")
+                && !p
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".bak.gz")
+        })
         .unwrap();
-    for recovered in [false, true] {
-        if recovered {
-            fs::write(&primary, b"truncated").unwrap();
+    let backup = primary.with_extension("bak.gz");
+    let valid = fs::read(&backup).unwrap();
+    assert_eq!(fs::read(&primary).unwrap(), valid);
+    for state in ["healthy", "missing", "damaged", "recovered"] {
+        match state {
+            "missing" => fs::remove_file(&backup).unwrap(),
+            "damaged" => fs::write(&backup, vec![0; valid.len()]).unwrap(),
+            "recovered" => {
+                fs::write(&backup, &valid).unwrap();
+                fs::write(&primary, b"truncated").unwrap();
+            }
+            _ => {}
+        }
+        let actual = [dir.join("usage.jsonl"), primary.clone(), backup.clone()]
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum::<u64>();
+        let mut expected = report["ledger_storage"].clone();
+        expected["total_bytes"] = json!(actual);
+        expected["backup_used"] = json!(state == "recovered");
+        expected["backup_degraded"] = json!(matches!(state, "missing" | "damaged"));
+        // Wait for the shared status/quota cache to expire after each mutation.
+        if state != "healthy" {
             tokio::time::sleep(Duration::from_millis(2100)).await;
         }
         for endpoint in ["/api/status", "/api/quota"] {
@@ -88,9 +116,7 @@ async fn storage_health_tracks_rotation_and_backup_recovery() {
                 .json()
                 .await
                 .unwrap();
-            let mut expected = report["ledger_storage"].clone();
-            expected["backup_used"] = json!(recovered);
-            assert_eq!(data["ledger_storage"], expected, "{endpoint}");
+            assert_eq!(data["ledger_storage"], expected, "{state} {endpoint}");
             assert!(!expected.to_string().contains("private-provider"));
         }
     }

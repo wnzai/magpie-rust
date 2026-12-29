@@ -2269,7 +2269,7 @@ impl UsageLedger {
             return value.clone();
         }
         let result = tokio::task::spawn_blocking(move || {
-            scan_rows(rotation::read_since(&path, None), |_| {}).storage_json()
+            scan_rows(rotation::health(&path), |_| {}).storage_json()
         })
         .await
         .unwrap_or(Value::Null);
@@ -3028,6 +3028,8 @@ struct JsonlReadStats {
     rollup_records: usize,
     rollup_days: usize,
     rollup_bytes: u64,
+    archive_bytes: u64,
+    backup_degraded: bool,
     skipped: usize,
     slot: bool,
     recovered: bool,
@@ -3041,9 +3043,10 @@ impl JsonlReadStats {
             "rollup_days": self.rollup_days,
             "rollup_records": self.rollup_records,
             "rollup_bytes": self.rollup_bytes,
-            "total_bytes": self.active_bytes + 2 * self.rollup_bytes,
+            "total_bytes": self.active_bytes.saturating_add(self.archive_bytes),
             "skipped_lines": self.skipped + self.corrupt_lines,
             "backup_used": self.recovered,
+            "backup_degraded": self.backup_degraded,
             "unreadable": self.unreadable,
             "rotation_pending": self.active_bytes > rotation::limit(),
         })
