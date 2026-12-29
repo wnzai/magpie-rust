@@ -95,6 +95,14 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
 }
 
 pub(super) fn check_permissions(magpie: &Value) -> Result<()> {
+    if magpie["permissions"] == json!(["usage:day"]) {
+        if magpie.get("hooks").is_some_and(|v| !v.is_null()) {
+            return Err(
+                "daily page needs background hooks unavailable offline. Try @magpie-community/page-day-card",
+            );
+        }
+        return Ok(());
+    }
     usage_granted(magpie, false).map(|_| ())
 }
 fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
@@ -104,9 +112,7 @@ fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
         _ => return Err("invalid page permissions"),
     };
     if permissions.iter().any(|p| p == "usage:day") {
-        return Err(
-            "this page needs usage:day, which offline snapshots do not provide; use @magpie-community/page-usage for usage:summary",
-        );
+        return Err("daily pages require --allow-usage-day alone, without other permissions");
     }
     if permissions.iter().any(|p| p != "usage:summary") {
         return Err("page requires permissions unsupported by offline snapshots");
@@ -115,6 +121,19 @@ fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
         return Err("page did not declare usage:summary");
     }
     Ok(allow)
+}
+
+// Day Card 0.3.9 dynamically requests these assets. Only this reviewed
+// tree gets extra script tags. The same local-only frame rules apply.
+fn page_html(entry: &Path, digest: &str) -> Result<String> {
+    let html = fs::read_to_string(entry).map_err(|_| BAD)?;
+    if digest != "f310a7279e93d273cd069094f6dce8976598362d74660cc57d76e3e02e916c3c" {
+        return Ok(html);
+    }
+    let assets = ["thumbs", "alpine", "dunes", "lake", "sea"]
+        .map(|file| format!(r#"<script src="bg/{file}.js"></script>"#))
+        .join("");
+    Ok(html.replacen("</head>", &format!("{assets}</head>"), 1))
 }
 
 // Render the same asset graph as export, using a private snapshot and no ledger.
@@ -128,7 +147,7 @@ pub(super) fn preflight(path: &Path, expected: &str) -> Result<()> {
     let magpie = &pkg["magpie"];
     check_permissions(magpie)?;
     let entry = local(&root, magpie["page"]["file"].as_str().ok_or(BAD)?)?;
-    let html = fs::read_to_string(&entry).map_err(|_| BAD)?;
+    let html = page_html(&entry, &actual)?;
     frame(
         &html,
         entry.parent().ok_or(BAD)?,
@@ -137,7 +156,13 @@ pub(super) fn preflight(path: &Path, expected: &str) -> Result<()> {
     .map(|_| ())
 }
 
-pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) -> Result<Value> {
+pub(super) fn export(
+    sha: &str,
+    output: &Path,
+    allow: bool,
+    day_offset: Option<i32>,
+    lang: Option<&str>,
+) -> Result<Value> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected installed SHA-256");
     }
@@ -166,17 +191,36 @@ pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) 
     ) {
         return Err(BAD);
     }
-    let html = fs::read_to_string(&entry).map_err(|_| BAD)?;
-    let usage = if usage_granted(magpie, allow)? {
+    let html = page_html(&entry, &actual)?;
+    check_permissions(magpie)?;
+    let usage = if let Some(offset) = day_offset {
+        if magpie["permissions"] != json!(["usage:day"]) {
+            return Err("page did not declare usage:day");
+        }
+        page_usage::daily(offset)?
+    } else if usage_granted(magpie, allow)? {
         page_usage::summaries()?
     } else {
         Value::Null
     };
-    let doc = frame(
+    let mut doc = frame(
         &html,
         entry.parent().ok_or(BAD)?,
         &bridge(&magpie["options"], &usage, lang),
     )?;
+    if let Some(offset) = day_offset {
+        let sign = if offset < 0 { "-" } else { "+" };
+        let minutes = offset.unsigned_abs();
+        doc = doc.replacen(
+            "</header>",
+            &format!(
+                " · UTC{sign}{:02}:{:02} · Daily totals / 每日汇总 · Right-click the card to save / 右键保存卡片</header>",
+                minutes / 60,
+                minutes % 60
+            ),
+            1,
+        );
+    }
     let mut file = tempfile::NamedTempFile::new_in(
         output
             .parent()
@@ -186,7 +230,9 @@ pub(super) fn export(sha: &str, output: &Path, allow: bool, lang: Option<&str>) 
     .map_err(|_| IO)?;
     file.write_all(doc.as_bytes()).map_err(|_| IO)?;
     file.persist_noclobber(output).map_err(|_| IO)?;
-    Ok(json!({"output":output,"usage_summary":allow,"snapshot":true,"persistent_options":false}))
+    Ok(
+        json!({"output":output,"usage_summary":allow,"usage_day":day_offset.is_some(),"day_offset_minutes":day_offset,"snapshot":true,"persistent_options":false}),
+    )
 }
 
 #[cfg(test)]

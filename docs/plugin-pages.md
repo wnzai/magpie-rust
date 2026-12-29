@@ -8,7 +8,7 @@
 magpie-rust plugin add @magpie-community/page-usage@0.1.3 --json
 ~~~
 
-请使用上面的包名安装。传入本地路径只做检查，不会把文件安装到插件目录。需要逐日明细（`usage:day`）的页面目前无法导出。
+请使用上面的包名安装。传入本地路径只做检查，不会把文件安装到插件目录。每日用量卡需要单独授权，见下文。
 
 在自己的私人目录中运行下一条命令。把 `DIGEST` 换成审阅过的 64 位摘要，使用新的文件名。
 
@@ -22,7 +22,7 @@ magpie-rust plugin host page --sha256 DIGEST --output usage.html --lang zh --all
 
 ## Export the original Usage glance page
 
-Use the exact registry name shown above. Local paths only inspect files in place. Pages requiring daily details (`usage:day`) are refused before export. Use the two commands above with `--lang en` for English. Replace `DIGEST` with the reviewed `source.sha256` from the install report. Inspect the source files before opening any export. No Bun or background service is needed. Choose a new file in a private directory. Existing files are never replaced.
+Use the exact registry name shown above. Local paths only inspect files in place. Daily aggregates use a separate permission, described below. Use the two commands above with `--lang en` for English. Replace `DIGEST` with the reviewed `source.sha256` from the install report. Inspect the source files before opening any export. No Bun or background service is needed. Choose a new file in a private directory. Existing files are never replaced.
 
 The HTML snapshot includes package defaults and local scripts and styles. The page runs inside an opaque-origin iframe with only `allow-scripts`. The content policy blocks direct fetches and external scripts. The host provides no parent RPC or gateway credentials. This browser boundary applies only to the page. Bun workers run with your OS privileges.
 
@@ -33,3 +33,16 @@ This supports self-contained static pages with quoted local asset paths and the 
 The page reads only the current local `usage.jsonl`. Today starts at midnight UTC. The other windows cover the preceding 7 or 30 days. Rotated or reset history is absent, and unpriced calls contribute no known cost. The exporter refuses incomplete records or logs above 8 MiB or 8,192 entries instead of reporting partial totals.
 
 统计只读取当前 `usage.jsonl`。今天从 UTC 零点开始，近 7 天和 30 天按滚动时间计算。已轮换或重置的历史不在其中，费用只统计有价格的部分。文件超过 8 MiB、记录超过 8,192 条或存在未写完的记录时会停止导出，避免把部分数据当成总数。
+
+## 每日用量卡 · Day Card
+
+~~~sh
+magpie-rust plugin check @magpie-community/page-day-card@0.3.9
+magpie-rust plugin add @magpie-community/page-day-card@0.3.9
+# Review the installed files. Replace DIGEST with source.sha256.
+magpie-rust plugin host page --sha256 DIGEST --output day.html --lang zh --allow-usage-day --day-offset-minutes 480
+~~~
+
+先审阅文件再授权。上例按北京时间切分日期。打开本地 HTML 可看当天、近七天、近三十天和全部历史。右键点击卡片保存图片。导出的 HTML 含本地账本中所有日期按客户端、供应商和模型汇总的数据，请勿直接分享。Coding Daily 还依赖后台生成的报告，离线模式暂不支持。
+
+Use a private output file. Day Card 0.3.9 reads an offline snapshot of daily totals by agent, provider and model. Account names, caller IDs and per-request timestamps are excluded. No data is read during preflight. The daily grant is separate from the summary grant. The default boundary is UTC. The example uses a fixed UTC+8 offset for the entire history, with no daylight-saving adjustment. Re-export for fresh data. Use the browser canvas context menu to save a picture. Native copy and save controls require the original image bridge. Pages relying on background hooks to populate a daily report cannot run offline.

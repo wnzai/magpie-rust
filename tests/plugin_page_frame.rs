@@ -71,4 +71,28 @@ fn only_reviewed_pages_export_and_grants_are_explicit() {
     fs::write(installed.join("app.js"), "changed").unwrap();
     cli(&args, false);
     assert!(!output.exists());
+
+    fs::write(installed.join("package.json"),json!({"name":"unit-page","version":"1.0.0","magpie":{"page":{"file":"page.html"},"permissions":["usage:day"]}}).to_string()).unwrap();
+    let inspect = cli(&["inspect", installed.to_str().unwrap()], true);
+    let daily = inspect["sha256"].as_str().unwrap();
+    fs::rename(&installed, store.join(daily)).unwrap();
+    let args = ["page", "--sha256", daily, "--output", path];
+    cli(&args, false);
+    cli(&[&args[..], &["--allow-usage-summary"]].concat(), false);
+    cli(
+        &[&args[..], &["--allow-usage-day", "--allow-usage-summary"]].concat(),
+        false,
+    );
+    assert!(!output.exists());
+    let report = cli(
+        &[
+            &args[..],
+            &["--allow-usage-day", "--day-offset-minutes", "480"],
+        ]
+        .concat(),
+        true,
+    );
+    assert_eq!(report["usage_day"], true);
+    assert_eq!(report["usage_summary"], false);
+    assert!(fs::read_to_string(&output).unwrap().contains("UTC+08:00"));
 }

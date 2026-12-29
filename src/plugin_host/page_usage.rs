@@ -80,6 +80,38 @@ pub(super) fn summaries() -> Result<Value> {
     }
     Ok(result)
 }
+pub(super) fn daily(offset: i32) -> Result<Value> {
+    let dir = crate::ledger::ledger_dir().ok_or("usage ledger is not configured")?;
+    let events = read_events(&dir.join("usage.jsonl"))?;
+    Ok(day_rows(events, crate::share::now_unix_ms(), offset))
+}
+
+fn day_rows(events: Vec<UsageEvent>, now: u128, offset: i32) -> Value {
+    let day = |t: u128| {
+        crate::share::format_utc_iso8601(t.saturating_add_signed(i128::from(offset) * 60000))[..10]
+            .to_owned()
+    };
+    let mut buckets = std::collections::BTreeMap::new();
+    for ev in events.into_iter().filter(|ev| ev.time_unix_ms <= now) {
+        let key = (
+            day(ev.time_unix_ms),
+            ev.agent.clone(),
+            ev.provider.clone(),
+            ev.model.clone().unwrap_or_default(),
+        );
+        buckets
+            .entry(key)
+            .or_insert_with(crate::ledger::Bucket::default)
+            .apply_event(&ev);
+    }
+    let rows:Vec<_>=buckets.into_iter().map(|((date,agent,provider,model),b)|json!({
+        "date":date,"agent":agent,"provider":provider,"model":model,"calls":b.requests,
+        "input":b.input_tokens,"output":b.output_tokens,"cacheRead":b.cache_read_tokens,
+        "cacheWrite":b.cache_write_tokens,"errors":b.errors,"unpriced":b.unpriced_requests,"cost":b.cost_usd
+    })).collect();
+    json!({"daily":rows,"today":day(now),"offset":offset})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +144,33 @@ mod tests {
             priced: false,
             ttfb_ms: None,
             duration_ms: None,
+        }
+    }
+    #[test]
+    fn daily_projected_before_export() {
+        let d = day_rows(
+            vec![
+                ev("m", 57599999),
+                ev("m", 57600000),
+                ev("m", 57600001),
+                ev("future", 58000000),
+            ],
+            57700000,
+            480,
+        );
+        assert_eq!(d["today"], "1970-01-02");
+        assert_eq!(d["daily"][0]["date"], "1970-01-01");
+        assert_eq!(d["daily"][1]["calls"], 2);
+        assert_eq!(d["daily"][1]["input"], 20);
+        for needle in [
+            "secret",
+            "future",
+            "time_unix_ms",
+            "route",
+            "caller",
+            "account",
+        ] {
+            assert!(!d.to_string().contains(needle));
         }
     }
     #[test]
