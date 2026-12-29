@@ -35,6 +35,8 @@ pub fn normalize_client(agent: &str, user_agent: Option<&str>) -> &'static str {
         "junie" => return "Junie CLI",
         "freehand" => return "FreeHand",
         "best-agent" => return "Best Agent",
+        "deepzora" => return "Deepzora",
+        "reasonix-desktop" => return "Reasonix Desktop",
         "chatcut" => return "ChatCut",
         "openfish" => return "OpenFish",
         "pig" => return "PiG",

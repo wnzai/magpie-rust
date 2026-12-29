@@ -101,3 +101,5 @@ Installation verifies the archive and manifest before publishing a new directory
 
 [Antigravity CLI and MeowCode · 独立配置、启动与恢复](agent-overlays.md)
 [Cowork and Junie · 多文件接入与恢复](agent-catalog.md)
+
+[Deepzora and Reasonix Desktop 1.x · 原生 TOML 配置与撤销](agent-deepzora-reasonix.md)

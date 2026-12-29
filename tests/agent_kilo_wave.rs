@@ -133,10 +133,22 @@ async fn gateway(h: &Path) -> (tokio::process::Child, String) {
 }
 
 fn attributed(h: &Path, agent: &str, client: &str) -> bool {
-    let tail = cli(h, &["tail", "-n", "10", "--json"], true);
-    tail.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .any(|row| row["agent"] == agent && row["client"] == client)
+    // The async ledger may still be flushing after the last response byte.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let tail = cli(h, &["tail", "-n", "10", "--json"], true);
+        if tail
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| row["agent"] == agent && row["client"] == client)
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
 }
 
 fn parse(path: &Path) -> Value {
@@ -1017,5 +1029,199 @@ async fn freehand_and_best_agent_restore_profiles_and_local_keys() {
         let mut expected = original;
         expected["user_added"]["after"] = json!(true);
         assert_eq!(parse(&cfg), expected);
+    }
+}
+
+#[tokio::test]
+async fn original_deepzora_and_reasonix_desktop_loopback() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_DESKTOP_TOML_DIST") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let up = upstream().await;
+    cli(
+        h,
+        &[
+            "provider",
+            "add",
+            "demo",
+            "--base-url",
+            &format!("http://{up}"),
+            "--api-key",
+            "synthetic",
+            "--models",
+            "alpha,beta",
+        ],
+        true,
+    );
+    let (_gateway, addr) = gateway(h).await;
+    for (agent, label, folder, version, pin, sri) in [
+        (
+            "deepzora",
+            "Deepzora",
+            ".deepzora",
+            "0.2.1",
+            "3adf792606c6e89867e542047750c8a6570e50000625af6e4d75e28f425b08d6",
+            "sha512-Isck70EV9eYXqkXxYQMiFSp1QrIZBTjOWOB0kZOpsaUyfO1YfFsvKf0Xc+y7U6rTtC8llqbg4ol0giE7atOaFg==",
+        ),
+        (
+            "reasonix-desktop",
+            "Reasonix Desktop",
+            ".reasonix",
+            "0.1.1",
+            "1b72318885e21f19c7c9daa15d9970dcc75c40ed238d543882b08c71a8218c11",
+            "sha512-ZVCuI8UBdnI95ZLOpCuPyrK+wGoZ0kaEur+VT41HneJJ4NmFKgZJyp8EuorDsWvziuY5JfwYDWYzTufRsRsX1g==",
+        ),
+    ] {
+        let pkg = h.join(".config/magpie-rust/plugin-packages").join(pin);
+        fs::create_dir_all(pkg.parent().unwrap()).unwrap();
+        let archive =
+            Path::new(&dist).join(format!("magpie-community-agent-{agent}-{version}.tgz"));
+        let report = json_out(
+            h,
+            &[
+                "plugin",
+                "host",
+                "unpack",
+                archive.to_str().unwrap(),
+                "--integrity",
+                sri,
+                "--dir",
+                pkg.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(report["source"]["sha256"], pin);
+        assert_eq!(report["source"]["version"], version);
+        let path = h.join(folder).join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "# local\ndefault_model = 'old/a' # selection\n[desktop]\nprovider_access = ['old'] # allow\n[[providers]]\nname = 'old'\nmodels = ['a','b'] # keep\n";
+        fs::write(&path, original).unwrap();
+        let override_key = if agent == "deepzora" {
+            "DEEPZORA_HOME"
+        } else {
+            "REASONIX_HOME"
+        };
+        let mismatched = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+            .env_clear()
+            .env("HOME", h)
+            .env(override_key, h.join("elsewhere"))
+            .arg("--home")
+            .arg(h)
+            .args([
+                "agent",
+                agent,
+                "connect",
+                "--model",
+                "demo/alpha",
+                "--listen",
+                &addr,
+            ])
+            .output()
+            .unwrap();
+        assert!(!mismatched.status.success());
+        assert!(String::from_utf8_lossy(&mismatched.stderr).contains(override_key));
+        let bind = |verb: &str, model: &str, ok| {
+            cli(
+                h,
+                &["agent", agent, verb, "--listen", &addr, "--model", model],
+                ok,
+            )
+        };
+        bind("preview", "demo/alpha", true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        bind("connect", "demo/alpha", true);
+        assert_eq!(
+            json_out(h, &["agent", agent, "status"])["state"],
+            "configured"
+        );
+        cli(
+            h,
+            &[
+                "provider",
+                "add",
+                "demo",
+                "--base-url",
+                &format!("http://{up}"),
+                "--api-key",
+                "synthetic",
+                "--models",
+                "beta",
+            ],
+            true,
+        );
+        assert_eq!(
+            json_out(h, &["agent", agent, "status"])["model_missing"],
+            true
+        );
+        bind("connect", "demo/alpha", false);
+        cli(
+            h,
+            &[
+                "provider",
+                "add",
+                "demo",
+                "--base-url",
+                &format!("http://{up}"),
+                "--api-key",
+                "synthetic",
+                "--models",
+                "alpha,beta",
+            ],
+            true,
+        );
+        let wired = fs::read_to_string(&path).unwrap();
+        let doc = wired.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc["default_model"].as_str(),
+            Some("magpie-agent/demo/alpha")
+        );
+        assert_eq!(
+            doc["desktop"]["provider_access"][1].as_str(),
+            Some("magpie-agent")
+        );
+        let provider = &doc["providers"][1];
+        assert!(provider.get("api_key").is_none() && provider.get("api_key_env").is_none());
+        assert!(wired.contains("models = ['a','b'] # keep"));
+        assert!(wired.contains("# selection") && wired.contains("# allow"));
+        assert!(!h.join(folder).join("magpie-agent.json").exists());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = json!({"model":provider["default"].as_str().unwrap(),"messages":[{"role":"user","content":"WAVE_TICKET"}]});
+        let reply: Value = client
+            .post(format!(
+                "{}/chat/completions",
+                provider["base_url"].as_str().unwrap()
+            ))
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            reply["choices"][0]["message"]["content"], "Receipt-W",
+            "{reply}"
+        );
+        assert!(attributed(h, agent, label));
+        let drift = wired.replace("kind = \"openai\"", "kind = \"other\"");
+        fs::write(&path, &drift).unwrap();
+        bind("connect", "demo/beta", false);
+        cli(h, &["agent", agent, "disconnect"], false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), drift);
+        fs::write(&path, &wired).unwrap();
+        bind("connect", "demo/beta", true);
+        fs::write(pkg.join("index.mjs"), "changed").unwrap();
+        bind("connect", "demo/alpha", false);
+        let changed = fs::read_to_string(&path)
+            .unwrap()
+            .replace("# keep", "# still mine");
+        fs::write(&path, changed).unwrap();
+        cli(h, &["agent", agent, "disconnect"], true);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("# keep", "# still mine")
+        );
     }
 }
