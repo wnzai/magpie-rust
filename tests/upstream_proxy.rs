@@ -124,28 +124,42 @@ fn spawn_gateway(home: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> (Chi
 #[derive(Clone)]
 struct ProxyHit {
     request_line: String,
-    proxy_auth: Option<String>,
+    has_basic_auth: bool,
 }
 
 impl std::fmt::Debug for ProxyHit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut parts = self.request_line.split_ascii_whitespace();
-        let method = match parts.next() {
-            Some(method @ ("GET" | "HEAD" | "POST" | "OPTIONS" | "CONNECT")) => method,
-            _ => "OTHER",
-        };
+        let method = parts
+            .next()
+            .filter(|m| matches!(*m, "GET" | "HEAD" | "POST" | "OPTIONS" | "CONNECT"))
+            .unwrap_or("OTHER");
         let target = parts.next().unwrap_or_default();
         let path = reqwest::Url::parse(target)
             .ok()
             .map(|url| url.path().to_owned())
-            .unwrap_or_else(|| target.split(['?', '#']).next().unwrap_or_default().to_owned());
+            .unwrap_or_else(|| {
+                target
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
         let route = match (method, path.as_str()) {
             ("CONNECT", _) => "tunnel",
             (_, "/v1/messages") => "messages",
+            (_, "/v1/chat/completions") => "chat",
+            (_, "/v1/responses") => "responses",
+            (_, "/v1/messages/count_tokens") => "count",
             (_, "/v1/models" | "/models") => "models",
             _ => "other",
         };
-        let generation = method == "POST" && route == "messages";
+        // A tunnel or unrecognized path says nothing about the enclosed request.
+        let generation = match (method, route) {
+            ("POST", "messages" | "chat" | "responses") => "true",
+            (_, "other" | "tunnel") => "unknown",
+            _ => "false",
+        };
         write!(f, "{method} route={route} generation={generation}")
     }
 }
@@ -153,15 +167,42 @@ impl std::fmt::Debug for ProxyHit {
 #[test]
 fn proxy_hit_diagnostics_only_emit_allowlisted_fields() {
     for (line, expected) in [
-        ("POST http://account:password@private.invalid/v1/messages?key=secret HTTP/1.1", "POST route=messages generation=true"),
-        ("GET /v1/models?token=secret HTTP/1.1", "GET route=models generation=false"),
-        ("CONNECT private.invalid:443 HTTP/1.1", "CONNECT route=tunnel generation=false"),
-        ("secret /account/private HTTP/1.1", "OTHER route=other generation=false"),
-        ("POST /private/v1/messages HTTP/1.1", "POST route=other generation=false"),
+        (
+            "POST http://account:password@private.invalid/v1/messages?key=secret HTTP/1.1",
+            "POST route=messages generation=true",
+        ),
+        (
+            "POST /v1/chat/completions?x=secret HTTP/1.1",
+            "POST route=chat generation=true",
+        ),
+        (
+            "POST /v1/responses HTTP/1.1",
+            "POST route=responses generation=true",
+        ),
+        (
+            "POST /v1/messages/count_tokens HTTP/1.1",
+            "POST route=count generation=false",
+        ),
+        (
+            "GET /v1/models?token=secret HTTP/1.1",
+            "GET route=models generation=false",
+        ),
+        (
+            "CONNECT private.invalid:443 HTTP/1.1",
+            "CONNECT route=tunnel generation=unknown",
+        ),
+        (
+            "secret /account/private HTTP/1.1",
+            "OTHER route=other generation=unknown",
+        ),
+        (
+            "POST /private/v1/messages HTTP/1.1",
+            "POST route=other generation=unknown",
+        ),
     ] {
         let hit = ProxyHit {
             request_line: line.to_owned(),
-            proxy_auth: Some("Basic synthetic-secret".to_owned()),
+            has_basic_auth: true,
         };
         assert_eq!(format!("{hit:?}"), expected);
     }
@@ -170,6 +211,28 @@ fn proxy_hit_diagnostics_only_emit_allowlisted_fields() {
 fn assert_proxy_count(hits: &Mutex<Vec<ProxyHit>>, expected: usize) {
     let hits = hits.lock().unwrap();
     assert_eq!(hits.len(), expected, "mock proxy hits: {hits:?}");
+}
+
+#[test]
+fn count_failure_reports_both_routes_without_request_details() {
+    let hits = Mutex::new(
+        [
+            "POST /v1/messages?key=private-marker HTTP/1.1",
+            "GET http://private-marker.invalid/v1/models HTTP/1.1",
+        ]
+        .map(|line| ProxyHit {
+            request_line: line.to_owned(),
+            has_basic_auth: true,
+        })
+        .to_vec(),
+    );
+    let panic = std::panic::catch_unwind(|| assert_proxy_count(&hits, 1))
+        .expect_err("a second request must still fail the count check");
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("POST route=messages generation=true, GET route=models generation=false")
+    );
+    assert!(!message.contains("private-marker"));
 }
 
 async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::Sender<()>) {
@@ -194,7 +257,7 @@ async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::
                             return;
                         }
                         let request_line = request_line.trim_end_matches(['\r', '\n']).to_owned();
-                        let mut proxy_auth = None;
+                        let mut has_basic_auth = false;
                         let mut content_length = 0usize;
                         loop {
                             let mut header_line = String::new();
@@ -204,7 +267,7 @@ async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::
                             }
                             if let Some((name, val)) = header_line.split_once(':') {
                                 if name.eq_ignore_ascii_case("proxy-authorization") {
-                                    proxy_auth = Some(val.trim().to_owned());
+                                    has_basic_auth = val.trim().starts_with("Basic ");
                                 } else if name.eq_ignore_ascii_case("content-length") {
                                     content_length = val.trim().parse().unwrap_or(0);
                                 }
@@ -216,7 +279,7 @@ async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::
                         }
                         hits_conn.lock().unwrap().push(ProxyHit {
                             request_line: request_line.clone(),
-                            proxy_auth,
+                            has_basic_auth,
                         });
                         if request_line.starts_with("CONNECT ") {
                             let _ = write_half
@@ -446,10 +509,7 @@ async fn upstream_proxy_routing_default_direct_env_and_loopback_bypass() {
             hits[0]
         );
         assert!(
-            hits[0]
-                .proxy_auth
-                .as_deref()
-                .is_some_and(|v| v.starts_with("Basic ")),
+            hits[0].has_basic_auth,
             "expected Proxy-Authorization Basic header: {:?}",
             hits[0]
         );
@@ -475,10 +535,7 @@ async fn upstream_proxy_routing_default_direct_env_and_loopback_bypass() {
             hits[1]
         );
         assert!(
-            hits[1]
-                .proxy_auth
-                .as_deref()
-                .is_some_and(|v| v.starts_with("Basic ")),
+            hits[1].has_basic_auth,
             "expected Proxy-Authorization on CONNECT: {:?}",
             hits[1]
         );
@@ -543,7 +600,7 @@ async fn upstream_proxy_routing_default_direct_env_and_loopback_bypass() {
         .await
         .unwrap();
     assert_eq!(r_env.status(), 200);
-    assert_eq!(proxy_hits.lock().unwrap().len(), 1);
+    assert_proxy_count(&proxy_hits, 1);
     drop(_gw_env);
 }
 
