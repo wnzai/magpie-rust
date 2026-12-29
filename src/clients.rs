@@ -140,6 +140,7 @@ fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<Clien
 
 fn write_with_mode(path: &Path, data: &[u8], new: bool, mode: Option<u32>) -> io::Result<()> {
     crate::paths::write_atomic(path, data, new, mode)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, path)))
 }
 
 pub fn write(path: &Path, data: &[u8], new: bool) -> io::Result<()> {
