@@ -102,3 +102,26 @@ Checked against [yetone/magpie at ba1603f](https://github.com/yetone/magpie/tree
 - [Plugin reference](https://github.com/yetone/magpie/blob/ba1603f2ce8f1fec7e5a128e5b6da5438e82ac34/docs/reference.md#plugins) and [inventory format](https://github.com/yetone/magpie/blob/ba1603f2ce8f1fec7e5a128e5b6da5438e82ac34/internal/plugin/store.go)
 - [Cached provider data](https://github.com/yetone/magpie/blob/ba1603f2ce8f1fec7e5a128e5b6da5438e82ac34/internal/plugin/providers.go) and [provider ID rules](https://github.com/yetone/magpie/blob/ba1603f2ce8f1fec7e5a128e5b6da5438e82ac34/internal/provider/plugins.go)
 - [Gateway model catalog](https://github.com/yetone/magpie/blob/ba1603f2ce8f1fec7e5a128e5b6da5438e82ac34/internal/gateway/gateway.go), [listen settings](https://github.com/yetone/magpie/blob/ba1603f2ce8f1fec7e5a128e5b6da5438e82ac34/internal/settings/settings.go) and [local authentication](https://github.com/yetone/magpie/blob/ba1603f2ce8f1fec7e5a128e5b6da5438e82ac34/internal/gateway/localkey.go)
+
+### zycode 0.2.0
+
+Start zycode once to initialize its directory. Close it before making changes. Use a visible model on a loopback gateway that allows requests without local caller keys.
+
+```sh
+magpie-rust plugin add @magpie-community/agent-zycode@0.2.0
+magpie-rust agent zycode preview --model demo/alpha
+magpie-rust agent zycode connect --model demo/alpha
+magpie-rust agent zycode status
+magpie-rust agent zycode disconnect
+```
+
+The native adapter checks the installed digest. It edits four single-line settings in the plain `[model]` table in `agent.toml` and adds one public placeholder to `local.env`. No JS watcher or control file is needed. It refuses existing Magpie state and occupied placeholder names. Disconnect the original bridge first. Other env values are never copied into the recovery record. Keep that private record safe because it contains the original TOML.
+
+The directory must already exist under your home without symlinks. Priority is `ZYCODE_HOME`, `PI_HOME`, then `~/.zycode` and finally `~/.pi-python`. Disconnect **before** migrating directories. If the path changes, point ZYCODE_HOME back to the original directory before disconnecting. After an interrupted write, retry disconnect to recover. Conflicting manual edits block writes. Restart zycode after changes.
+
+### zycode 接入与撤销
+
+先启动一次 zycode 建立目录，退出后再按上例接入。选择可见模型，本机回环网关需允许免密调用。
+适配器核对原包摘要，修改 agent.toml 中普通 [model] 表的四项设置，并向 local.env 添加一行公开占位符。无需后台脚本。若已有原版连接、旧版记录或同名变量，请先用原工具断开。恢复记录不复制其他环境变量，但含原始 TOML，请妥善保管。
+
+按 ZYCODE_HOME、PI_HOME、已有的 ~/.zycode、已有的 ~/.pi-python 顺序选目录。只使用用户目录内没有符号链接的现有路径。迁移前先断开。若已切换路径，请将 ZYCODE_HOME 指回原目录再断开。中断后可重试 disconnect，手动修改托管值时会停止写入。改动后请重新启动客户端。

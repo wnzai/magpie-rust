@@ -3786,6 +3786,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         || (path_agent == Some("kilo") && local_marker(&headers, KILO_LOCAL))
         || (path_agent == Some("best-agent") && local_marker(&headers, "magpie-best-agent"))
         || (path_agent == Some("meowcode") && local_marker(&headers, "magpie-meowcode"))
+        || (path_agent == Some("zycode") && local_marker(&headers, "magpie-zycode"))
         || (path_agent == Some("nanobot") && local_marker(&headers, "magpie-nanobot"))
         || (path_agent == Some("uebox") && local_marker(&headers, "magpie-uebox"))
         || (path_agent == Some("cowork") && local_marker(&headers, "magpie-cowork"))
