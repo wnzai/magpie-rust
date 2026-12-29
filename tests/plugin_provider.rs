@@ -162,7 +162,8 @@ async fn provider_host_through_existing_plugin_routes() {
                      implicit: {id:"upstream-implicit",api:{npm:"@ai-sdk/openai"}},
                      full: {id:"upstream-full",protocol:"responses",api:{url:"http://127.0.0.1:1/v1/responses",npm:"@ai-sdk/openai"}},
                      chatfull: {id:"upstream-chatfull",protocol:"chat",provider:{api:"http://127.0.0.1:1/v1/chat/completions",npm:"@ai-sdk/openai-compatible"}},
-                     blocked: {provider:{npm:"@ai-sdk/anthropic"}} }
+                     claude: {id:"upstream-claude",api:{npm:"@ai-sdk/anthropic"}},
+                     blocked: {provider:{npm:"@ai-sdk/unknown"}} }
           }},
           auth: {provider:"demo", async loader(getAuth) {
             writeFileSync(MARKER,String(process.pid))
@@ -170,6 +171,15 @@ async fn provider_host_through_existing_plugin_routes() {
             return {fetch: async (url, init) => {
               appendFileSync(CALLS, url + "\n")
               const body = JSON.parse(init.body)
+              if (url === "http://127.0.0.1:1/v1/messages") {
+                if (init.headers.has("authorization") || init.headers.has("cookie") ||
+                    init.headers.get("x-api-key") !== key || init.headers.get("anthropic-version") !== "2023-06-01" ||
+                    body.model !== "upstream-claude" || body.tools[0].name !== "lookup" ||
+                    body.messages[0].content[0].type !== "tool_result") throw Error("bad Messages request")
+                if (body.system === "fail") return new Response("private " + key,{status:429})
+                if (body.stream) return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n',{headers:{"content-type":"text/event-stream"}})
+                return Response.json({type:"message",content:[{type:"tool_use",name:"lookup",id:"t",input:{q:"ok"}}]})
+              }
               if (init.headers.get("authorization") !== "Bearer " + key || init.headers.has("cookie")) throw Error("bad request")
               if (url === "http://127.0.0.1:1/v1/responses") {
                 if ((body.model !== "upstream-native" && body.model !== "upstream-implicit" && body.model !== "upstream-full") || body.input !== "hello") throw Error("bad Responses request")
@@ -250,7 +260,7 @@ async fn provider_host_through_existing_plugin_routes() {
         .json::<Value>()
         .await
         .unwrap();
-    assert_eq!(catalog["data"].as_array().unwrap().len(), 5);
+    assert_eq!(catalog["data"].as_array().unwrap().len(), 6);
     assert_eq!(catalog["data"][0]["id"], "demo/echo");
     assert_eq!(catalog["data"][0]["magpie_protocol"], "chat");
     assert_eq!(catalog["data"][2]["magpie_protocol"], "responses");
@@ -277,6 +287,7 @@ async fn provider_host_through_existing_plugin_routes() {
         65536
     );
     assert_eq!(discovery["protocols"]["demo/implicit"], "responses");
+    assert_eq!(discovery["protocols"]["demo/claude"], "messages");
     let direct = |model: &str, content: &str, stream: bool| {
         client.post(format!("{origin}/v1/chat/completions"))
             .bearer_auth("sk-magpie-gateway-test")
@@ -394,6 +405,19 @@ async fn provider_host_through_existing_plugin_routes() {
         ],
     )
     .await;
+    cli(
+        home,
+        &[
+            "add",
+            "--gateway",
+            &origin,
+            "--model",
+            "demo/claude",
+            "--key-env",
+            "MAGPIE_PLUGIN_LOCAL_KEY",
+        ],
+    )
+    .await;
     let mut gateway = command(home);
     gateway.args(["serve", "--listen", "127.0.0.1:0"]);
     let (_gateway, addr) = start(gateway, "address").await;
@@ -414,6 +438,30 @@ async fn provider_host_through_existing_plugin_routes() {
     assert_eq!(echo["max_output_tokens"], 2048);
     assert_eq!(echo["reasoning_levels"], json!(["low", "high"]));
     assert_eq!(echo["modalities"]["input"], json!(["text", "image"]));
+    let messages = |stream: bool, system: &str| {
+        client.post(format!("http://{addr}/v1/messages"))
+            .header("cookie", "private")
+            .header("x-api-key", "private")
+            .header("anthropic-version", "private")
+            .json(&json!({"model":"plugin/demo/claude","stream":stream,"system":system,"max_tokens":64,
+                "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+                "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"previous","content":"ok"}]}]}))
+            .send()
+    };
+    let reply = messages(false, "ok").await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(
+        reply.json::<Value>().await.unwrap()["content"][0]["input"]["q"],
+        "ok"
+    );
+    let stream = messages(true, "ok").await.unwrap();
+    assert_eq!(
+        stream.text().await.unwrap(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let error = messages(false, "fail").await.unwrap();
+    assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(error.bytes().await.unwrap().is_empty());
     let native = client
         .post(format!("http://{addr}/v1/responses"))
         .header("cookie", "private")

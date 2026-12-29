@@ -25,15 +25,16 @@ export async function provider(hooks, request) {
     const npm = model?.provider?.npm ?? model?.api?.npm ?? info.npm
     const protocol = model?.protocol ?? model?.api?.protocol ?? model?.provider?.protocol
       ?? declaration?.protocol
+      ?? (npm === "@ai-sdk/anthropic" ? "messages" : undefined)
       ?? (npm === "@ai-sdk/openai" ? "responses" : "chat")
-    return protocol === "responses" || protocol === "chat" ? protocol : undefined
+    return protocol === "messages" || protocol === "responses" || protocol === "chat" ? protocol : undefined
   }
   const supported = model => {
     const npm = model.provider?.npm ?? model.api?.npm ?? info.npm
-    return (!npm || ["@ai-sdk/openai-compatible", "@ai-sdk/openai"].includes(npm))
+    return (!npm || ["@ai-sdk/anthropic", "@ai-sdk/openai-compatible", "@ai-sdk/openai"].includes(npm))
       && protocolOf(model) !== undefined
   }
-  if (!request.chat && !request.responses) {
+  if (!request.chat && !request.responses && !request.messages) {
     const ids = Object.keys(info.models)
     const models = ids.filter(id => supported(info.models[id]))
     // Send only capability hints to Rust, never the provider's full model or options.
@@ -50,8 +51,7 @@ export async function provider(hooks, request) {
       }
     }), unsupported: ids.length - models.length }
   }
-  const kind = request.chat ? "chat" : request.responses ? "responses" : undefined
-  if (!kind) throw Error("unsupported API")
+  const kind = ["chat", "responses", "messages"].find(protocol => request[protocol])
   const body = request[kind]
   if (!Object.hasOwn(info.models, body.model)) throw Error("model unavailable")
   const model = info.models[body.model]
@@ -67,8 +67,8 @@ export async function provider(hooks, request) {
     throw Error("invalid base")
   }
   const path = url.pathname.replace(/\/+$/, "")
-  const endpoint = kind === "responses" ? "/responses" : "/chat/completions"
-  if (path.endsWith("/responses") || path.endsWith("/chat/completions")) {
+  const endpoint = kind === "chat" ? "/chat/completions" : "/" + kind
+  if (path.endsWith("/messages") || path.endsWith("/responses") || path.endsWith("/chat/completions")) {
     if (!path.endsWith(endpoint)) throw Error("invalid base")
   } else {
     url.pathname = path + endpoint
@@ -76,7 +76,11 @@ export async function provider(hooks, request) {
   const headers = new Headers(options.headers)
   headers.set("content-type", "application/json")
   const apiKey = options.apiKey ?? auth?.key
-  if (apiKey && !headers.has("authorization")) headers.set("authorization", "Bearer " + apiKey)
+  if (kind === "messages" && !headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
+  if (apiKey && !headers.has("authorization") && (kind !== "messages" || !headers.has("x-api-key"))) {
+    if (kind === "messages") headers.set("x-api-key", apiKey)
+    else headers.set("authorization", "Bearer " + apiKey)
+  }
   const response = await (options.fetch ?? fetch)(url.href, {
     method: "POST", headers, body: JSON.stringify({ ...body, model: model.id ?? body.model }),
     redirect: "error", signal,
