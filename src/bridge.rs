@@ -596,6 +596,19 @@ pub fn responses_stream_content_type_error(content_type: &str) -> Response {
         .into_response()
 }
 
+pub fn messages_stream_content_type_error(content_type: &str) -> Response {
+    let shown = match sanitize_content_type(content_type).trim() {
+        "" => "(missing)".to_owned(),
+        value => value.to_owned(),
+    };
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"type":"error","error":{"type":"api_error","message":format!(
+            "Magpie-Rust: upstream returned {shown} instead of text/event-stream for a streaming Messages request"
+        )}})),
+    ).into_response()
+}
+
 fn sanitize_content_type(content_type: &str) -> String {
     content_type
         .chars()

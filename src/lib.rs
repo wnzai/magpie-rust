@@ -6151,7 +6151,32 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             {
                 let media_type = response_media_type(&resp_headers);
                 if media_type != "text/event-stream" {
-                    return bridge::responses_stream_content_type_error(&media_type);
+                    let recorded = record_upstream_body_failure(
+                        &state,
+                        &parts.method,
+                        route,
+                        estimate,
+                        attempts,
+                        req_started,
+                        task_id_str,
+                        ticket,
+                        ledger_ctx,
+                        active_mode,
+                        "invalid_upstream_content_type",
+                        did_failover,
+                        last_failover_from,
+                        last_failover_reason,
+                        redacted_count,
+                        did_oauth_refresh,
+                        &failover_diag_headers,
+                    );
+                    let mut diagnostic = if active_mode == Some(bridge::Mode::MessagesToResponses) {
+                        bridge::messages_stream_content_type_error(&media_type)
+                    } else {
+                        bridge::responses_stream_content_type_error(&media_type)
+                    };
+                    diagnostic.headers_mut().extend(recorded.headers().clone());
+                    return diagnostic;
                 }
             }
             if privacy_on && let Some(response) = &mut completed_response {
@@ -6276,7 +6301,32 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         Some(bridge::Mode::MessagesToResponses | bridge::Mode::ResponsesToMessages)
                     ))
             {
-                return bridge::responses_stream_content_type_error(&media_type);
+                let recorded = record_upstream_body_failure(
+                    &state,
+                    &parts.method,
+                    route,
+                    estimate,
+                    attempts,
+                    req_started,
+                    task_id_str,
+                    ticket,
+                    ledger_ctx,
+                    active_mode,
+                    "invalid_upstream_content_type",
+                    did_failover,
+                    last_failover_from,
+                    last_failover_reason,
+                    redacted_count,
+                    did_oauth_refresh,
+                    &failover_diag_headers,
+                );
+                let mut diagnostic = if active_mode == Some(bridge::Mode::MessagesToResponses) {
+                    bridge::messages_stream_content_type_error(&media_type)
+                } else {
+                    bridge::responses_stream_content_type_error(&media_type)
+                };
+                diagnostic.headers_mut().extend(recorded.headers().clone());
+                return diagnostic;
             }
             if middleware.is_some() && status.is_success() && !(event_worker.is_some() && is_sse) {
                 return record_upstream_body_failure(
