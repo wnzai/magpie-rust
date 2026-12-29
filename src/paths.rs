@@ -405,22 +405,34 @@ fn explicit_home_beats_roaming_profile() {
 
 #[test]
 fn storage_full_message_detects_enospc_and_edquot() {
-    let mut codes = vec![28];
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    codes.push(122);
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )
     ))]
-    codes.push(69);
+    let codes = [28, 69].as_slice();
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
+    let codes = [28, 122].as_slice();
     #[cfg(windows)]
-    codes.extend([112, 39]);
+    let codes = [112, 39].as_slice();
     for code in codes {
-        let err = io::Error::from_raw_os_error(code);
+        let err = io::Error::from_raw_os_error(*code);
         let msg = storage_full_message(&err, Some(Path::new("/tmp/magpie.json"))).unwrap();
         assert!(msg.contains("disk full / no space left on device"));
         assert!(msg.contains("/tmp/magpie.json"));
@@ -442,22 +454,34 @@ fn storage_full_message_walks_nested_io_error_chain() {
             Some(&self.0)
         }
     }
-    let mut codes = vec![28];
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    codes.push(122);
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )
     ))]
-    codes.push(69);
+    let codes = [28, 69].as_slice();
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
+    let codes = [28, 122].as_slice();
     #[cfg(windows)]
-    codes.extend([112, 39]);
+    let codes = [112, 39].as_slice();
     for code in codes {
-        let inner = io::Error::from_raw_os_error(code);
+        let inner = io::Error::from_raw_os_error(*code);
         let wrapped = Nested(inner);
         let msg = storage_full_message(&wrapped, Some(Path::new("/state/usage.json"))).unwrap();
         assert!(msg.contains("/state/usage.json"));

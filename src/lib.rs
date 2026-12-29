@@ -6176,6 +6176,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         bridge::responses_stream_content_type_error(&media_type)
                     };
                     diagnostic.headers_mut().extend(recorded.headers().clone());
+                    diagnostic.extensions_mut().insert(status::TraceRecorded);
                     return diagnostic;
                 }
             }
@@ -6326,6 +6327,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     bridge::responses_stream_content_type_error(&media_type)
                 };
                 diagnostic.headers_mut().extend(recorded.headers().clone());
+                diagnostic.extensions_mut().insert(status::TraceRecorded);
                 return diagnostic;
             }
             if middleware.is_some() && status.is_success() && !(event_worker.is_some() && is_sse) {
