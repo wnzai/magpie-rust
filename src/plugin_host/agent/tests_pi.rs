@@ -234,7 +234,7 @@ fn installation_hints_match_the_agent_arguments() {
         let p = kind.package();
         let report = if matches!(
             kind,
-            Adapter::Deepzora | Adapter::ReasonixDesktop | Adapter::Zycode
+            Adapter::Deepzora | Adapter::ReasonixDesktop | Adapter::Nowledge | Adapter::Zycode
         ) {
             json!({"package":kind.npm(),"version":p.version,"entry":"./index.mjs","sha256":p.digest})
         } else {
