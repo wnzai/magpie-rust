@@ -471,7 +471,7 @@ pub fn parse_reset_timestamp_ms(raw: &str, now_ms: u128) -> Option<u128> {
     })
 }
 
-fn parse_rfc3339_utc_ms(s: &str) -> Option<u128> {
+pub(crate) fn parse_rfc3339_utc_ms(s: &str) -> Option<u128> {
     // Supports `YYYY-MM-DDTHH:MM:SSZ`, `YYYY-MM-DDTHH:MM:SS.sssZ`, and `+00:00`.
     let trimmed = s
         .strip_suffix('Z')

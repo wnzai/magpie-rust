@@ -4,6 +4,7 @@ mod bun_setup;
 mod events;
 pub(crate) mod gateway;
 pub(super) mod install;
+pub(super) mod mail_watch;
 mod mcp;
 mod middleware;
 mod options;
@@ -38,6 +39,12 @@ pub(super) struct Named {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Preview Mail Watch alerts from stdin, or explicitly read recent local gateway errors. Never sends mail.
+    MailWatch {
+        /// Read the local ledger instead of stdin, for up to one day.
+        #[arg(long,value_parser=clap::value_parser!(u32).range(1..=1440))]
+        recent_minutes: Option<u32>,
+    },
     /// Export a reviewed plugin page as a local, sandboxed HTML snapshot.
     Page {
         /// Reviewed digest from plugin add.
@@ -431,6 +438,7 @@ impl Approval {
 
 pub(super) async fn run(command: Command) -> Result<Value> {
     match command {
+        Command::MailWatch { recent_minutes } => mail_watch::run(recent_minutes),
         Command::Page {
             sha256,
             output,

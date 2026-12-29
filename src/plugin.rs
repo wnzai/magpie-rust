@@ -588,6 +588,10 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
 
 pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
     let preflight = matches!(args.command, PluginCmd::Check { .. });
+    let mail_preview = matches!(
+        args.command,
+        PluginCmd::Host(plugin_host::Command::MailWatch { .. })
+    );
     let check = matches!(
         args.command,
         PluginCmd::Host(plugin_host::Command::CheckMiddleware { .. })
@@ -617,6 +621,8 @@ pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
     }
     if args.json {
         println!("{value}")
+    } else if mail_preview {
+        plugin_host::mail_watch::display(&value);
     } else if preflight {
         plugin_host::install::display(&value);
     } else {

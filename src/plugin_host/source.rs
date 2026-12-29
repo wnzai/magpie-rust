@@ -355,6 +355,9 @@ pub(super) const GATEWAY_NEXT: &str = "Review the gateway file as text. To check
 
 /// Next step for a review-only report. A gateway file alone can be checked offline after trust.
 pub(super) fn review_next(report: &Value) -> &'static str {
+    if report["sha256"] == super::mail_watch::DIGEST {
+        return "After installation, preview alerts with plugin host mail-watch --json using JSON on stdin. No hooks or email delivery.";
+    }
     let files = &report["review_files"];
     if files.get("gateway").is_some()
         && files.get("agent").is_none()

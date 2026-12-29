@@ -317,7 +317,12 @@ fn assessment(report: &Value) -> (&'static str, String) {
         };
     }
     if report["review_only"] == true {
-        return ("review_only", source::review_next(report).into());
+        let status = if report["sha256"] == super::mail_watch::DIGEST {
+            "mail_preview"
+        } else {
+            "review_only"
+        };
+        return (status, source::review_next(report).into());
     }
     if report["page_only"] == true {
         if let Some(reason) = report["page_preview_error"].as_str() {
