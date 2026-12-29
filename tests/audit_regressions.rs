@@ -92,34 +92,36 @@ impl RunningGateway {
             .unwrap_or_else(|_| panic!("gateway failed to spawn (status unavailable)"));
         let stderr = child.stderr.take().unwrap();
         let mut lines = BufReader::new(stderr).lines();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut addr = None;
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await {
-                Ok(Ok(Some(line))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&line)
-                        && v["event"] == "listening"
-                    {
-                        addr = serde_json::from_value::<SocketAddr>(v["address"].clone()).ok();
-                        if addr.is_some() {
-                            break;
-                        }
-                    }
+        // Keep the port bound from selection through use. Only trust the address
+        // reported by this instance, never a port probed before spawning it.
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let line = lines
+                    .next_line()
+                    .await
+                    .map_err(|_| "stderr read failed")?
+                    .ok_or("stderr closed")?;
+                if let Ok(event) = serde_json::from_str::<Value>(&line)
+                    && event["event"] == "listening"
+                {
+                    return event["address"]
+                        .as_str()
+                        .and_then(|s| s.parse::<SocketAddr>().ok())
+                        .filter(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST && a.port() != 0)
+                        .ok_or("invalid listening address");
                 }
-                Err(_) => continue,
-                _ => break,
             }
-        }
-        let addr = match addr {
-            Some(addr) => addr,
-            None => {
+        })
+        .await
+        .unwrap_or(Err("startup timeout"));
+        let addr = match ready {
+            Ok(addr) => addr,
+            Err(reason) => {
                 let status = child.try_wait().ok().flatten();
-                let _ = child.start_kill();
-                panic!("gateway failed to become ready (status: {status:?})");
+                let _ = child.kill().await;
+                panic!("gateway failed to become ready ({reason}, status: {status:?})");
             }
         };
-        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
-        assert_ne!(addr.port(), 0);
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         Self { addr, child }
     }
@@ -132,6 +134,29 @@ impl RunningGateway {
 impl Drop for RunningGateway {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_audit_gateways_use_distinct_live_ports() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", upstream.local_addr().unwrap());
+    let args = ["--upstream", url.as_str()];
+    let (first, second) = tokio::join!(
+        RunningGateway::start(a.path(), &args, &[]),
+        RunningGateway::start(b.path(), &args, &[]),
+    );
+    assert_ne!(first.addr, second.addr);
+    for gateway in [&first, &second] {
+        let response = raw_no_decompress_client()
+            .get(gateway.url("/dashboard"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
 
