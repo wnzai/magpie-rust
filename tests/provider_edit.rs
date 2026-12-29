@@ -243,3 +243,23 @@ fn update_ua_preserves_the_imported_field_spelling() {
         );
     }
 }
+
+#[test]
+fn one_change_keeps_every_other_provider_in_a_large_registry() {
+    let home = tempfile::tempdir().unwrap();
+    let (path, mut doc) = fixture(home.path());
+    for i in 0..1000 {
+        let name = format!("other{i}");
+        doc["providers"][&name] = json!({"name":name,"protocol":"openai","base_url":"https://local.invalid","api_key":"private-key","models":["m1"],"future_field":"LARGE_NUMBER"});
+    }
+    let number = "123456789012345678901234567891";
+    fs::write(&path, doc.to_string().replace("\"LARGE_NUMBER\"", number)).unwrap();
+    let mut expected = read(&path);
+    run(home.path(), &["pool", "--priority", "8"], true);
+    expected["providers"]["pool"]["priority"] = json!(8);
+    assert_eq!(read(&path), expected);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap().matches(number).count(),
+        1000
+    );
+}

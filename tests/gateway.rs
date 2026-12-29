@@ -2639,7 +2639,7 @@ async fn native_responses_compaction_only_is_forwarded_once_for_json_and_sse() {
                 "object": "response",
                 "status": "completed",
                 "model": "gpt-5-codex",
-                "output": [{"type": "compaction", "id": "cmp_1", "status": "completed"}],
+                "output": [{"type": "compaction", "id": "cmp_1", "status": "completed", "encrypted_content":"opaque-test-data"}],
             });
             if is_stream {
                 let sse = format!(
@@ -2666,6 +2666,11 @@ async fn native_responses_compaction_only_is_forwarded_once_for_json_and_sse() {
     assert_eq!(json_status, StatusCode::OK, "{json_text}");
     let json_body: Value = serde_json::from_str(&json_text).unwrap();
     assert_eq!(json_body["output"][0]["type"], "compaction");
+    assert_eq!(
+        json_body["output"][0]["encrypted_content"],
+        "opaque-test-data"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     let sse_response = client()
         .post(gateway.url("/v1/responses"))
@@ -2679,6 +2684,7 @@ async fn native_responses_compaction_only_is_forwarded_once_for_json_and_sse() {
     assert!(sse_body.contains("response.output_item.added"));
     assert!(sse_body.contains("response.completed"));
     assert!(sse_body.contains("compaction"));
+    assert!(sse_body.contains("opaque-test-data"));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     task.abort();
 }
