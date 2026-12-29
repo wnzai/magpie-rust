@@ -2652,6 +2652,15 @@ async fn responses_stream_non_sse_content_type_is_actionable_502() {
     let event = event_kind(&mut gateway.events, "request").await;
     assert_eq!(event["status"], 502);
     assert_eq!(event["reason"], "invalid_upstream_content_type");
+    let status: Value = client()
+        .get(gateway.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recent_requests"].as_array().unwrap().len(), 1);
     task.abort();
 }
 

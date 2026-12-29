@@ -732,10 +732,13 @@ impl File {
             return Err(self.rebind_error());
         }
         let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
-        crate::paths::preflight_dir_writable(write_dir)?;
+        crate::paths::preflight_dir_writable(write_dir)
+            .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, write_dir)))?;
         let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
         if sidecar_dir != write_dir {
-            crate::paths::preflight_dir_writable(sidecar_dir)?;
+            crate::paths::preflight_dir_writable(sidecar_dir).map_err(|e| {
+                io::Error::new(e.kind(), crate::paths::display_io_error(&e, sidecar_dir))
+            })?;
         }
         Ok(())
     }
@@ -745,17 +748,23 @@ impl File {
         if existed {
             self.ensure_writable()?;
             let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
-            crate::paths::preflight_dir_writable(write_dir)?;
+            crate::paths::preflight_dir_writable(write_dir).map_err(|e| {
+                io::Error::new(e.kind(), crate::paths::display_io_error(&e, write_dir))
+            })?;
             let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
             if sidecar_dir != write_dir {
-                crate::paths::preflight_dir_writable(sidecar_dir)?;
+                crate::paths::preflight_dir_writable(sidecar_dir).map_err(|e| {
+                    io::Error::new(e.kind(), crate::paths::display_io_error(&e, sidecar_dir))
+                })?;
             }
         } else {
             if self.is_symlink {
                 return Err(io::Error::other("refusing to remove a symlink"));
             }
             let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
-            crate::paths::preflight_dir_writable(sidecar_dir)?;
+            crate::paths::preflight_dir_writable(sidecar_dir).map_err(|e| {
+                io::Error::new(e.kind(), crate::paths::display_io_error(&e, sidecar_dir))
+            })?;
         }
         Ok(())
     }
@@ -807,9 +816,10 @@ impl File {
                             return Ok(Some(bytes));
                         }
                         self.ensure_writable()?;
-                        crate::paths::preflight_dir_writable(
-                            self.write_path.parent().unwrap_or(Path::new(".")),
-                        )?;
+                        let dir = self.write_path.parent().unwrap_or(Path::new("."));
+                        crate::paths::preflight_dir_writable(dir).map_err(|e| {
+                            io::Error::new(e.kind(), crate::paths::display_io_error(&e, dir))
+                        })?;
                         bytes
                     }
                     // An empty plan writes the backup back, or removes a file
