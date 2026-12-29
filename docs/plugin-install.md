@@ -92,3 +92,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Reeve · 逐项合并模型与恢复默认值](agent-reeve.md)
 
 [PiG and Pine · 同时配置模型目录与启动模型](agent-pair.md)
+
+[FreeHand and Best Agent · 独立连接与配置恢复](agent-freehand-best.md)

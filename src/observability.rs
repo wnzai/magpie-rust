@@ -27,6 +27,8 @@ pub fn normalize_client(agent: &str, user_agent: Option<&str>) -> &'static str {
         "minimax-design" => return "MiniMax Design",
         "lorca" => return "Lorca",
         "kilo" => return "Kilo Code",
+        "freehand" => return "FreeHand",
+        "best-agent" => return "Best Agent",
         "chatcut" => return "ChatCut",
         "openfish" => return "OpenFish",
         "pig" => return "PiG",

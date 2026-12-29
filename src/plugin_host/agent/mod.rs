@@ -12,6 +12,7 @@ mod lorca;
 mod ordered;
 mod pair;
 mod pi_manifest;
+mod profiles;
 mod reeve;
 mod wave;
 use super::{source, state_path};
@@ -46,8 +47,10 @@ enum Adapter {
     Pine,
     Reeve,
     Wave,
+    Freehand,
+    BestAgent,
 }
-const ALL: [Adapter; 18] = [
+const ALL: [Adapter; 20] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -66,6 +69,8 @@ const ALL: [Adapter; 18] = [
     Adapter::Pine,
     Adapter::Reeve,
     Adapter::Wave,
+    Adapter::Freehand,
+    Adapter::BestAgent,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -235,6 +240,18 @@ impl Adapter {
                 entry: "./openfish.agent.js",
                 digest: "d94a5933421592ed430e0016fd1c54a53b67064ff845d6102c2c4a75ca4172cf",
             },
+            Self::Freehand => Package {
+                id: "freehand",
+                version: "0.1.3",
+                entry: "./freehand.agent.js",
+                digest: "e544f55604f7da3e5dc3b93c20b8572684c0f803b679b012ad8c850cc3ce1ea1",
+            },
+            Self::BestAgent => Package {
+                id: "best-agent",
+                version: "0.1.0",
+                entry: "./best-agent.agent.js",
+                digest: "1706926a7348e67bdbeb0904b74d58fe8c777fa4a0f82b830bca4a0e67deb1ee",
+            },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -264,6 +281,8 @@ impl Adapter {
             Self::Pine => "@magpie-community/agent-pine",
             Self::Reeve => "@magpie-community/agent-reeve",
             Self::Wave => "@magpie-community/agent-wave",
+            Self::Freehand => "@magpie-community/agent-freehand",
+            Self::BestAgent => "@magpie-community/agent-best-agent",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -299,6 +318,8 @@ impl Adapter {
                 | Self::DesignMac
                 | Self::Lorca
                 | Self::Kilo
+                | Self::Freehand
+                | Self::BestAgent
                 | Self::ChatCut
                 | Self::OpenFish
                 | Self::Pig
@@ -331,7 +352,9 @@ impl Adapter {
             Self::Pig | Self::Pine => pair::MODELS,
             Self::Wave => &WAVE_KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
-            Self::ChatCut
+            Self::Freehand
+            | Self::BestAgent
+            | Self::ChatCut
             | Self::OpenFish
             | Self::Reeve
             | Self::Aider
@@ -385,6 +408,8 @@ impl Adapter {
             Self::Pine => (&[".pine"], "models.json"),
             Self::Reeve => (&[".config", "reeve"], "models.json"),
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
+            Self::Freehand => (&[".freehand"], "config.json"),
+            Self::BestAgent => (&[".best-agent"], "provider.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -436,7 +461,9 @@ impl Adapter {
                 Err("Type4Me does not accept comments in magpie-agent.json")
             }
             // Wave reads its config with Go's encoding/json.
-            Self::ChatCut | Self::OpenFish if serde_json::from_str::<Value>(text).is_err() => {
+            Self::Freehand | Self::BestAgent | Self::ChatCut | Self::OpenFish
+                if serde_json::from_str::<Value>(text).is_err() =>
+            {
                 Err("Expected plain JSON")
             }
             Self::Wave if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
@@ -500,6 +527,7 @@ impl Adapter {
     ) -> Result<(String, Value), String> {
         match self {
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
+            Self::Freehand | Self::BestAgent => profiles::edit(self, input, addr, model, rows),
             Self::Reeve => reeve::edit(input, addr, model, rows),
             Self::Lorca => self.lorca_edit(input, addr, rows, lorca::created_at(input)),
             Self::DesignWindows | Self::DesignMac => {
@@ -683,6 +711,7 @@ impl Adapter {
     fn restore(self, original: &str, applied: &str, current: &str) -> Result<String, &'static str> {
         match self {
             Self::ChatCut | Self::OpenFish => desktop::restore(self, original, applied, current),
+            Self::Freehand | Self::BestAgent => profiles::restore(self, original, applied, current),
             Self::Aider => aider_yaml::restore(original, applied, current),
             Self::Freefall => freefall_toml::restore(original, applied, current),
             Self::Bub => bub_yaml::restore(original, applied, current),
@@ -752,6 +781,12 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-wave 0.1.1 (Wave Terminal).
     #[command(subcommand)]
     Wave(Action),
+    /// Use the static adapter for FreeHand.
+    #[command(subcommand)]
+    Freehand(Action),
+    /// Use the static adapter for Best Agent.
+    #[command(name = "best-agent", subcommand)]
+    Best(Action),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -1121,7 +1156,11 @@ fn apply_at(
                     report["state"] = json!("stale");
                 }
             }
-            if matches!(kind, Adapter::ChatCut | Adapter::OpenFish) && state == "configured" {
+            if matches!(
+                kind,
+                Adapter::ChatCut | Adapter::OpenFish | Adapter::BestAgent | Adapter::Freehand
+            ) && state == "configured"
+            {
                 desktop::status(kind, text, saved.as_ref().ok_or(IO)?, rows, &mut report)?;
             }
             if matches!(kind, Adapter::Kilo | Adapter::Wave) && state == "configured" {
@@ -1226,6 +1265,8 @@ fn apply_at(
                 Adapter::Pig | Adapter::Pine=> "Start a fresh session",
                 Adapter::Reeve=>"Reeve reloads models on the next turn",
                 Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
+                Adapter::Freehand=>"Start a new FreeHand session",
+                Adapter::BestAgent=>"Restart Best Agent",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1258,7 +1299,14 @@ fn apply_at(
             // Rebuild the dynamic set from a clean copy in memory. This
             // removes obsolete overflow entries without touching user models.
             let cleaned;
-            let input = if matches!(kind, Adapter::OpenFish | Adapter::ChatCut | Adapter::Reeve) {
+            let input = if matches!(
+                kind,
+                Adapter::OpenFish
+                    | Adapter::ChatCut
+                    | Adapter::Reeve
+                    | Adapter::Freehand
+                    | Adapter::BestAgent
+            ) {
                 if !text.is_empty() {
                     kind.check_format(text)?;
                 }
@@ -1422,6 +1470,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Pine(a) => (Adapter::Pine,a),
         Agent::Reeve(a) => (Adapter::Reeve,a),
         Agent::Wave(a) => (Adapter::Wave, a),
+        Agent::Freehand(a) => (Adapter::Freehand, a),
+        Agent::Best(a) => (Adapter::BestAgent, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(
@@ -1433,8 +1483,18 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
     if matches!(kind, Adapter::Bub) {
         config_home_matches(&home, "BUB_HOME", ".bub")?;
+    } else if matches!(kind, Adapter::Freehand) {
+        config_home_matches(&home, "FREEHAND_HOME", ".freehand")?;
     } else if matches!(kind, Adapter::OpenFish) {
         config_home_matches(&home, "OPENFISH_HOME", ".openfish")?;
+    }
+    if matches!(kind, Adapter::BestAgent)
+        && let Some(path) = std::env::var_os("BEST_AGENT_PROVIDER_CONFIG")
+        && Path::new(&path) != home.join(".best-agent/provider.json")
+    {
+        return Err(
+            "BEST_AGENT_PROVIDER_CONFIG differs from the reviewed provider.json path".into(),
+        );
     }
     let mut report = execute(kind, action, &home)?;
     let watched: &[&str] = match kind {
