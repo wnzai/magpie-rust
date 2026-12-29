@@ -28,7 +28,7 @@ fn local(root: &Path, name: &str) -> Result<PathBuf> {
 
 fn bridge(options: &Value, summaries: &Value, lang: Option<&str>) -> String {
     format!(
-        "((snapshot) => {{\n{}\n}})(JSON.parse({}));",
+        "((snapshot) => {{\n{}\nif (snapshot.usage?.daily) {{\n  const rows = snapshot.usage.daily.filter(r => r.date === snapshot.usage.today);\n  const byAgent = {{}}; let turns = 0, tokens = 0;\n  for (const r of rows) {{ const a = byAgent[r.agent] ||= {{agent:r.agent,name:r.agent,turns:0,tokens:0}}; a.turns += r.calls || 0; a.tokens += (r.input || 0) + (r.output || 0); turns += r.calls || 0; tokens += (r.input || 0) + (r.output || 0); }}\n  globalThis.__MagpieOfflineUsage = {{hasUsage: tokens > 0 || turns > 0, turns, tokens, agentCount:Object.keys(byAgent).length, byAgent, projects:[], contexts:[]}};\n}}\n}})(JSON.parse({}));",
         include_str!("page.js"),
         json!(json!({"options":options,"usage":summaries,"lang":lang}).to_string())
     )
@@ -62,7 +62,11 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
         }
         let m = cap.get(0).unwrap();
         out.push_str(&html[start..m.start()]);
-        let name = &cap[2];
+        let requested = &cap[2];
+        let name = requested.split(['?', '#']).next().ok_or(BAD)?;
+        if name.is_empty() {
+            return Err(BAD);
+        }
         let mime = if name == "_magpie/bridge.js" {
             "text/javascript"
         } else {
@@ -113,6 +117,7 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
 }
 
 const CODING_DAILY: &str = "ebd3b49a00a509f3f0be000c5eeecf9adbbcbd185918cad48555b5b3fe03b40f";
+const AGENT_OFFICE: &str = "93284719a571652f654f2973490bd4aefec16a29c909e6f4f8af5c162dc9b63f";
 fn check_permissions(magpie: &Value, digest: &str) -> Result<()> {
     if magpie["permissions"] == json!(["usage:day"]) {
         if digest != CODING_DAILY && magpie.get("hooks").is_some_and(|v| !v.is_null()) {
@@ -120,6 +125,9 @@ fn check_permissions(magpie: &Value, digest: &str) -> Result<()> {
                 "daily page needs background hooks unavailable offline. Try @magpie-community/page-day-card",
             );
         }
+        return Ok(());
+    }
+    if digest == AGENT_OFFICE && magpie["permissions"] == json!([]) {
         return Ok(());
     }
     usage_granted(magpie, false).map(|_| ())
@@ -197,6 +205,20 @@ fn page_html(entry: &Path, digest: &str) -> Result<String> {
         .replace("+(g.handoffs||0)+", "+'—'+");
         fs::write(script, adapted).map_err(|_| BAD)?;
     }
+    if digest == AGENT_OFFICE {
+        let script = entry.parent().ok_or(BAD)?.join("app.js");
+        let js = String::from_utf8(read_bounded(&script, MAX)?).map_err(|_| BAD)?;
+        let js = js
+            .replace(
+                "  function load() {\n    if (loading || !looking()) return",
+                "  function load() {\n    return",
+            )
+            .replace("  setInterval(load, 1000)\n", "")
+            .replace("  setInterval(() => { if (looking()) refresh() }, 1000)\n", "")
+            .replace("live.js", "offline snapshot")
+            .replace("const data = M.today(state.list)", "const data = globalThis.__MagpieOfflineUsage || M.today(state.list)");
+        fs::write(script, js).map_err(|_| BAD)?;
+    }
     if digest != "f310a7279e93d273cd069094f6dce8976598362d74660cc57d76e3e02e916c3c" {
         return Ok(html);
     }
@@ -264,7 +286,7 @@ pub(super) fn export(
     let html = page_html(&entry, &actual)?;
     check_permissions(magpie, &actual)?;
     let usage = if let Some(offset) = day_offset {
-        if magpie["permissions"] != json!(["usage:day"]) {
+        if magpie["permissions"] != json!(["usage:day"]) && actual != AGENT_OFFICE {
             return Err("page did not declare usage:day");
         }
         page_usage::daily(offset)?

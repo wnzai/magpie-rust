@@ -445,7 +445,7 @@ impl Snapshot {
         if !self.directory
             || page.get("service").is_some()
             || magpie.get("middleware").is_some()
-            || ["main", "exports", "module", "bin"]
+            || ["main", "exports", "module"]
                 .iter()
                 .any(|key| pkg.get(key).is_some())
             || self.has_index

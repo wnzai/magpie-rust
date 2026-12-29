@@ -162,3 +162,14 @@ magpie-rust agent nowledge-mem disconnect --service 127.0.0.1:19191
 预览只读远程模型配置。连接仅管理 `magpie:nowledge-agent` 和默认、AI Now、后台三组模型选择，并在撤销时恢复远程模式原值。服务缺少条件写入，请在操作期间暂停其他写入。每次提交前，客户端会把待执行的变化原子写入所选主目录的私有恢复文件。中断后使用同一地址重试原命令。发现冲突时先手动恢复预期值，再重试。断开中断时须先完成断开，才能重新连接。
 
 [Kimi Work 主副角色预算](kimi-work.md) · 可选的双角色 Chat 接入地址和本地输入估算。
+# 本地 Agent Office 用量快照
+
+经审阅的 `@magpie-community/page-agent-office` 0.3.23 页面可以导出为本地静态 HTML 快照。先审阅包和摘要，只有确实需要读取本地账本时才单独传入 `--allow-usage-day`。导出内容按已知 Agent 汇总今日输入和输出 token，并标明所选 UTC 偏移，不嵌入原始事件、路径、提示词、模型、任务、账户或密钥。未传该选项时不会打开账本。不会运行 hooks、包内 bin 或实时轮询。
+
+~~~sh
+magpie-rust plugin host inspect /absolute/path/page-agent-office --json
+magpie-rust plugin host page --sha256 REVIEWED_DIGEST --output /absolute/path/office.html \
+  --allow-usage-day --day-offset-minutes 480 --lang zh
+~~~
+
+生成文件离线且固定，重新导出前不会反映当前活动状态。请妥善保护输出文件，因为其中包含你明确授权的聚合数据。
