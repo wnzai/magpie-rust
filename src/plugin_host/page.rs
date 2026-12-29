@@ -1,6 +1,7 @@
 //! Static, offline page snapshots. The outer document never executes plugin
 //! markup, handles messages or serves a local API.
 mod office;
+pub(super) mod usage;
 pub(super) const OFFICE: &str = office::DIGEST;
 use super::{Result, page_usage, source, state_path};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -47,6 +48,19 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
         return Err(BAD);
     }
     Ok(bytes)
+}
+
+fn save(output: &Path, doc: &str) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(
+        output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .map_err(|_| IO)?;
+    file.write_all(doc.as_bytes()).map_err(|_| IO)?;
+    file.persist_noclobber(output).map_err(|_| IO)?;
+    Ok(())
 }
 
 fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
@@ -319,15 +333,7 @@ pub(super) fn export(
         }
         doc
     };
-    let mut file = tempfile::NamedTempFile::new_in(
-        output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )
-    .map_err(|_| IO)?;
-    file.write_all(doc.as_bytes()).map_err(|_| IO)?;
-    file.persist_noclobber(output).map_err(|_| IO)?;
+    save(output, &doc)?;
     Ok(
         json!({"output":output,"usage_summary":allow,"usage_day":day_offset.is_some(),"day_offset_minutes":day_offset,"snapshot":true,"persistent_options":false}),
     )

@@ -215,3 +215,16 @@ magpie-rust group list
 - `reserve/accounts-first` 优先使用 OAuth 订阅，备用 API 可能产生费用。
 
 两种策略均使用本地账本，不查询远程余额。详见[验证方法和策略差异](../tests/registry_reserve.md)。
+
+## 用单次会话生成技能用量看板
+
+安装指定版本后，主动传入一份 Codex 或 Claude Code 的单会话 JSONL。请将新文件放在私有目录。分享前先检查页面，里面有技能名称、客户端类别和每日次数。
+
+```sh
+magpie-rust plugin add @magpie-community/page-skill-usage@0.3.1
+magpie-rust plugin host skill-usage --agent codex --output skills.html --lang zh < session.jsonl
+```
+
+Claude Code 请用 `--agent claude`。输入最大 8 MiB，时间戳使用 UTC。看板覆盖含今天在内的最近 90 个 UTC 日，默认显示 30 天。空输入显示零。安装后可离线导出，无需 Bun。导出前重新核对安装包，只从标准输入读取会话，不扫描目录或启动插件服务。沙箱内仅运行审阅过的本地展示逻辑，无后台刷新和来源编辑。
+
+显式调用包括结构化技能调用、Claude 命令标签和 Codex 技能注入标签。普通文本提及和环境变量不计入。读取 SKILL.md 仅作为推断，同一技能在同一 Codex 轮次内只计一次，缺少轮次时按 UTC 日合并，显式记录优先。已识别的失败调用会被排除。本功能只覆盖原版的部分采集方式，复杂脚本、其他客户端和未识别记录可能漏计。

@@ -314,7 +314,7 @@ fn install_bytes(
         json!(hint)
     } else if dry {
         json!("Preview only. Run without --dry-run to install.")
-    } else if result["source"]["page_only"] == true {
+    } else if result["source"]["page_only"] == true || status == "skill_snapshot" {
         json!(hint)
     } else if let Some(command) = super::agent::install_hint(&result["source"]) {
         json!(command)
@@ -339,6 +339,12 @@ fn assessment(report: &Value) -> (&'static str, String) {
         } else {
             ("platform_mismatch", hint)
         };
+    }
+    if report["sha256"] == super::page::usage::DIGEST
+        && report["package"] == "@magpie-community/page-skill-usage"
+        && report["version"] == "0.3.1"
+    {
+        return ("skill_snapshot","After installation, use magpie-rust plugin host skill-usage --agent codex --output skills.html < session.jsonl (or --agent claude). Offline only. The file includes skill names and daily counts.".into());
     }
     if let Some(hint) = reserve_native_hint(report) {
         return ("native_strategies", hint.into());
