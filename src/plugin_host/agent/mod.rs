@@ -1001,6 +1001,9 @@ const KEY: &str = "magpie-rust-local";
 
 #[derive(Subcommand)]
 pub(crate) enum Agent {
+    /// Prepare Kimi Work tools or resolve completed Agent calls from JSON on stdin.
+    #[command(subcommand)]
+    KimiWork(crate::kimi_desktop::agent::Action),
     /// Use the static adapter for @magpie-community/agent-aider 0.1.1.
     #[command(subcommand)]
     Aider(Action),
@@ -1949,6 +1952,7 @@ fn apply_at(
 
 pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     let (kind, action) = match agent {
+        Agent::KimiWork(action) => return action.run(),
         Agent::Aider(a) => (Adapter::Aider, a),
         Agent::Deepzora(a) => (Adapter::Deepzora, a),
         Agent::ReasonixDesktop(a) => (Adapter::ReasonixDesktop, a),
