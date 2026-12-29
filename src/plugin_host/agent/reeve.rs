@@ -47,7 +47,10 @@ pub(super) fn stale(clean: &str, text: &str, catalog: &[Value]) -> Result<bool, 
         crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => a,
         _ => prior,
     };
-    Ok(!matches!(edit(clean,addr,model,catalog),Ok((next,_)) if next==text))
+    let Ok((next, _)) = edit(clean, addr, model, catalog) else {
+        return Ok(true);
+    };
+    Ok(config(&next)? != doc)
 }
 
 fn entry(row: &Value, id: &str) -> Value {
@@ -178,7 +181,12 @@ pub(super) fn restore(
     ids.sort_unstable();
     let keys = paths(ids.into_iter());
     let refs: Vec<_> = keys.iter().map(Vec::as_slice).collect();
-    json_keys::restore(original, applied, current, &refs)
+    json_keys::restore(
+        original,
+        applied,
+        &super::ordered::align(applied, current, &refs),
+        &refs,
+    )
 }
 
 #[cfg(test)]
@@ -207,6 +215,23 @@ mod tests {
         for text in [&prior, &next] {
             assert_eq!(restore(original, text, text).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn reformatted_model_objects_do_not_block_restore() {
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let catalog = [json!({"id":"p/a"})];
+        let original = r#"{"models":{"own":{"source":"reeve"}},"defaultModel":"own"}"#;
+        let (applied, _) = edit(original, addr, "p/a", &catalog).unwrap();
+        let mut doc = config(&applied).unwrap();
+        doc["extra"] = json!(9007199254740993u64);
+        let text = serde_json::to_string_pretty(&doc).unwrap();
+        let restored = restore(original, &applied, &text).unwrap();
+        let mut expected = config(original).unwrap();
+        expected["extra"] = json!(9007199254740993u64);
+        assert_eq!(config(&restored).unwrap(), expected);
+        doc["models"]["p/a"]["name"] = json!("changed");
+        assert!(restore(original, &applied, &doc.to_string()).is_err());
     }
 
     #[test]
