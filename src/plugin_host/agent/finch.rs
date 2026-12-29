@@ -1,5 +1,5 @@
 //! Finch 0.1.3 external integration.
-use super::{catalog_rows as rows, json_keys, lorca};
+use super::{catalog_rows as rows, json_keys};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -44,7 +44,11 @@ fn label(row: &Value, id: &str) -> (String, String) {
         .rsplit_once(['·', '•', '‧', '∙', '⋅', '・', '･'])
         .unwrap_or((name, ""));
     let provider = if suffix.trim().is_empty() {
-        row["owned_by"].as_str().unwrap_or(owner).trim()
+        row["owned_by"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(owner)
     } else {
         suffix.trim()
     };
@@ -57,6 +61,7 @@ fn label(row: &Value, id: &str) -> (String, String) {
         provider.into(),
     )
 }
+
 fn counts<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
     let mut counts = HashMap::new();
     for name in names {
@@ -64,6 +69,7 @@ fn counts<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
     }
     counts
 }
+
 fn models(rows: &[Value], model: &str) -> Result<Value, String> {
     let mut ids = HashSet::new();
     let mut items = vec![];
@@ -73,7 +79,7 @@ fn models(rows: &[Value], model: &str) -> Result<Value, String> {
             continue;
         };
         let id = rows::id(row).ok_or("Missing Finch model ID")?;
-        if id.trim() != id || !ids.insert(id) {
+        if id.is_empty() || id.trim() != id || !ids.insert(id) {
             return Err("Invalid or duplicate Finch model ID".into());
         }
         labels.push(label(row, id));
@@ -145,12 +151,6 @@ pub(super) fn edit(
     model: &str,
     rows: &[Value],
 ) -> Result<(String, Value), String> {
-    if !input.is_empty()
-        && (lorca::has_duplicate_keys(input)
-            || !serde_json::from_str::<Value>(input).is_ok_and(|v| v.is_object()))
-    {
-        return Err("Expected plain Finch JSON with unique keys".into());
-    }
     let base = format!("http://{addr}/agent/finch/v1");
     let list = models(rows, model)?;
     let report = json!({"agent":"finch","model":model,"models":list.as_array().unwrap().len(),"baseUrl":base,"notice":"Finch syncs automatically"});
@@ -171,4 +171,28 @@ pub(super) fn stale(text: &str, rows: &[Value]) -> Result<bool, String> {
     let model = doc["defaultModel"].as_str().ok_or(super::IO)?;
     Ok(models(rows, model).ok().as_ref() != Some(&doc["models"])
         || matches!(crate::background::detect_active_gateway_listen(),crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() && doc["baseUrl"]!=format!("http://{a}/agent/finch/v1")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eligibility_names_and_effort_aliases() {
+        let rows = [
+            json!({"id":"p/a","name":"Same · P","context_window":8000,
+                "reasoning_levels":["none","light","HIGH","extra_high"]}),
+            json!({"id":"p/b","name":"Same · P","context_window":16000}),
+            json!({"id":"p/c","name":"Same (P) [p/a]","context_window":2000}),
+            json!({"id":"p/unknown"}),
+        ];
+        let list = models(&rows, "p/a").unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 3);
+        assert_eq!(list[0]["name"], "Same (P) [p/a] (2)");
+        assert_eq!(list[0]["reasoningLevels"], json!(["low", "high", "xhigh"]));
+        assert_eq!(list[0]["thinkingModes"], json!(["on", "off"]));
+        assert_eq!(list[0]["defaultReasoningEffort"], "high");
+        assert!(models(&rows, "p/unknown").is_err());
+        assert!(models(&[rows[0].clone(), rows[0].clone()], "p/a").is_err());
+    }
 }

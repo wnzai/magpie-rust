@@ -32,6 +32,7 @@ pub fn normalize_client(agent: &str, user_agent: Option<&str>) -> &'static str {
         "pig" => return "PiG",
         "pine" => return "Pine",
         "finch" => return "Finch",
+        "aemeath" => return "Aemeath",
         "reeve" => return "Reeve",
         "wave" => return "Wave",
         "opencode" | "open-code" => return "OpenCode",

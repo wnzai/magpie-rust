@@ -84,7 +84,7 @@ async fn upstream() -> std::net::SocketAddr {
         post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer synthetic");
             let text = body["messages"].to_string();
-            let reply = if text.contains("KILO_TICKET") || text.contains("REEVE_TICKET") || text.contains("FINCH_TICKET") {
+            let reply = if text.contains("KILO_TICKET") || text.contains("REEVE_TICKET") || text.contains("AEMEATH_TICKET") || text.contains("FINCH_TICKET") {
                 "Receipt-K"
             } else if text.contains("WAVE_TICKET") {
                 "Receipt-W"
@@ -703,7 +703,7 @@ async fn original_reeve_loopback() {
     assert_eq!(fs::read_to_string(path).unwrap(), add(original));
 }
 
-fn set_caps_finch(home: &Path, models: &[&str]) {
+fn set_agent_caps(home: &Path, models: &[&str]) {
     let path = home.join(".config/magpie-rust/magpie.json");
     let mut reg: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let demo = &mut reg["providers"]["demo"];
@@ -754,7 +754,7 @@ async fn original_finch_loopback() {
         )
     };
     provider("alpha,beta");
-    set_caps_finch(h, &["alpha", "beta"]);
+    set_agent_caps(h, &["alpha", "beta"]);
     let (_gw, addr) = gateway(h).await;
     let path = h.join(".finch/config/integrations/magpie.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -799,7 +799,7 @@ async fn original_finch_loopback() {
     assert!(attributed(h, "finch", "Finch"));
 
     provider("beta,gamma");
-    set_caps_finch(h, &["beta", "gamma"]);
+    set_agent_caps(h, &["beta", "gamma"]);
     assert_eq!(json_out(h, &["agent", "finch", "status"])["state"], "stale");
     run("connect", "demo/beta", true);
     let next = fs::read_to_string(&path).unwrap();
@@ -810,5 +810,111 @@ async fn original_finch_loopback() {
     assert_eq!(fs::read_to_string(&path).unwrap(), changed);
     fs::write(&path, next).unwrap();
     cli(h, &["agent", "finch", "disconnect"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn original_aemeath_loopback() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    unpack(
+        h,
+        Path::new(&dist),
+        "agent-aemeath.tgz",
+        "8e84fb264ea01b8cb4f2f007b83c911c0f5406ba5e2f833224719303df32fd50",
+        "sha512-647n+Nzh1bJDJYl0MhxmdJOm2UZlYfN5SDVFDmQtzGWHePMQRhGeBC/67H+Ha0sacdLuzhjMdMwSMiZ7cQuwuw==",
+    );
+    let up = upstream().await;
+    let provider = |models: &str| {
+        cli(
+            h,
+            &[
+                "provider",
+                "add",
+                "demo",
+                "--base-url",
+                &format!("http://{up}"),
+                "--api-key",
+                "synthetic",
+                "--models",
+                models,
+            ],
+            true,
+        )
+    };
+    provider("alpha,beta");
+    set_agent_caps(h, &["alpha", "beta"]);
+    let (_gw, addr) = gateway(h).await;
+    let path = h.join(".agents/aemeath.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let run = |verb, model, ok| {
+        cli(
+            h,
+            &[
+                "agent", "aemeath", verb, "--model", model, "--listen", &addr,
+            ],
+            ok,
+        )
+    };
+    let original = r#"{"api":{"user_agent":"TEST_PRIVATE"},"models":{"default":"local","providers":{"Magpie":{"extra":5,"driver":"local"}}}}"#;
+    fs::write(&path, original).unwrap();
+    run("preview", "demo/alpha", true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    run("connect", "demo/alpha", true);
+    let first = fs::read_to_string(&path).unwrap();
+    run("connect", "demo/alpha", true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    let doc: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(
+        doc["models"]["providers"]["Magpie"]["models"][0]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(doc["models"]["providers"]["Magpie"]["extra"], 5);
+    let base = doc["models"]["providers"]["Magpie"]["baseUrl"]
+        .as_str()
+        .unwrap();
+    assert_eq!(base, format!("http://{addr}/agent/aemeath/v1"));
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = json!({
+        "model":doc["models"]["default"].as_str().unwrap().strip_prefix("Magpie/").unwrap(),
+        "messages":[{"role":"user","content":"AEMEATH_TICKET"}]
+    });
+    let reply: Value = http
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(
+            doc["models"]["providers"]["Magpie"]["apiKey"]
+                .as_str()
+                .unwrap(),
+        )
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-K");
+    assert!(attributed(h, "aemeath", "Aemeath"));
+
+    provider("beta,gamma");
+    set_agent_caps(h, &["beta", "gamma"]);
+    assert_eq!(
+        json_out(h, &["agent", "aemeath", "status"])["state"],
+        "stale"
+    );
+    run("connect", "demo/beta", true);
+    let next = fs::read_to_string(&path).unwrap();
+    assert!(!next.contains("demo/alpha") && next.contains("demo/gamma"));
+    let changed = next.replace("demo/beta", "manual");
+    fs::write(&path, &changed).unwrap();
+    cli(h, &["agent", "aemeath", "disconnect"], false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    fs::write(&path, next).unwrap();
+    cli(h, &["agent", "aemeath", "disconnect"], true);
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
