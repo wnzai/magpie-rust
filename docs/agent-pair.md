@@ -23,9 +23,9 @@ magpie-rust agent pine status
 | PiG | `~/.pig/agent/models.json` | `~/.pig/agent/settings.json` uses `defaultProvider=magpie` and `defaultModel=demo/alpha` |
 | Pine | `~/.pine/models.json` | `~/.pine/pine.json` uses `defaults.model=magpie/demo/alpha` |
 
-Restart the client and open a new session. Both adapters use Responses and a snapshot of the client-specific model catalog. Repeat connect to refresh it. Existing Magpie providers are never claimed. These commands cover the default paths only. They do not sync Pine skills.
+Restart the client and open a new session. Both adapters use Responses and a snapshot of the client-specific model catalog. Repeat connect to refresh it. Existing Magpie providers are never claimed. Pine uses its default paths. Skills are not synced. For PiG, a nonempty `PIG_CODING_AGENT_DIR` overrides the agent directory. Otherwise PiG uses `PIG_HOME/agent`, then `XDG_CONFIG_HOME/pig/agent`, then the default. Use the same environment when disconnecting. Shared Pi state and paths outside the selected home are refused.
 
-重启客户端并新建会话。两端使用 Responses 协议，目录随接入更新，模型变化后再次接入即可刷新。仅支持上表的默认路径，不覆盖已有 magpie 供应商，不同步 Pine 技能。
+重启客户端并新建会话。两端使用 Responses 协议，目录随接入更新，模型变化后再次接入即可刷新。不覆盖已有 magpie 供应商，不同步 Pine 技能。PiG 会依次识别 PIG_CODING_AGENT_DIR、PIG_HOME 和 XDG_CONFIG_HOME。断开时请保持相同目录。共享 Pi 目录或主目录之外的路径会被拒绝。
 
 ## Disconnect · 断开
 

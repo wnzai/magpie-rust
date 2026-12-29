@@ -361,7 +361,7 @@ impl Adapter {
             Self::Kilo => (&[".config", "kilo"], "kilo.jsonc"),
             Self::ChatCut => (&[".config", "chatcut"], "magpie.json"),
             Self::OpenFish => (&[".openfish"], "config.json"),
-            Self::Pig => (&[".pig", "agent"], "models.json"),
+            Self::Pig => return pair::pig_path(home),
             Self::Pine => (&[".pine"], "models.json"),
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             // The folder Pi-Desktop loads as a local plugin.

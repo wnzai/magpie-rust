@@ -13,6 +13,49 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// PiG 0.9.6 resolves the agent directory before opening either file.
+/// Refuse shared Pi state, relative overrides and paths outside the chosen home.
+pub(super) fn pig_path(home: &Path) -> Result<PathBuf, String> {
+    if std::env::var_os("PIG_USE_PI_DIRS").is_some_and(|v| v == "1") {
+        return Err(
+            "PiG is sharing Pi settings. Use a separate PiG directory before connecting.".into(),
+        );
+    }
+    let get = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let dir = get("PIG_CODING_AGENT_DIR")
+        .or_else(|| get("PIG_HOME").map(|p| p.join("agent")))
+        .or_else(|| get("XDG_CONFIG_HOME").map(|p| p.join("pig/agent")))
+        .unwrap_or_else(|| home.join(".pig/agent"));
+    let dir = if let Ok(tail) = dir.strip_prefix("~") {
+        std::env::home_dir().ok_or(IO)?.join(tail)
+    } else {
+        dir
+    };
+    let tail = dir
+        .strip_prefix(home)
+        .map_err(|_| "PiG configuration must be inside the selected home")?;
+    if tail.as_os_str().is_empty() {
+        return Err(IO.into());
+    }
+    let mut parent = home.to_owned();
+    for component in tail.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err(IO.into());
+        };
+        parent.push(part);
+        match parent.symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(IO.into()),
+        }
+    }
+    Ok(parent.join("models.json"))
+}
+
 pub(super) const MODELS: &[json_keys::Path] = &[&["providers", "magpie"]];
 type Files = [Option<String>; 2];
 type Paths = [PathBuf; 2];
@@ -132,6 +175,7 @@ struct Pending {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
+    path: PathBuf,
     agent: String,
     saved: Option<Saved>,
     pending: Option<Pending>,
@@ -196,6 +240,7 @@ fn commit(
         save(
             backup,
             &Journal {
+                path: journal.path.clone(),
                 agent: journal.agent.clone(),
                 saved: next,
                 pending: None,
@@ -239,11 +284,18 @@ pub(super) fn apply(
     let mut journal = match read(&backup, LIMIT * 24, true)? {
         Some(raw) => serde_json::from_str::<Journal>(&raw).map_err(|_| IO)?,
         None => Journal {
+            path: path.to_owned(),
             agent: id.into(),
             saved: None,
             pending: None,
         },
     };
+    if journal.path != path {
+        return Err(
+            "Configuration path changed. Restore the original directory override before retrying."
+                .into(),
+        );
+    }
     if journal.agent != id {
         return Err(IO.into());
     }
@@ -366,6 +418,7 @@ mod tests {
         fs::write(&files[0], "old").unwrap();
         fs::write(&files[1], "user").unwrap();
         let journal = Journal {
+            path: files[0].clone(),
             agent: "pig".into(),
             saved: None,
             pending: None,
@@ -390,6 +443,7 @@ mod tests {
         save(
             &backup,
             &Journal {
+                path: path.clone(),
                 agent: "pig".into(),
                 saved: None,
                 pending: Some(transaction()),

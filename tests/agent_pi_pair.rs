@@ -138,7 +138,7 @@ async fn exercise(agent: &str) {
             ".pig/agent",
             "settings.json",
             "313b0e2e4151f3029a8cd56d47b04f4cab4a975cc7d965341bbcd5a00fdbbe51",
-            "sha512-FYxASEQzhhhkCI/pMVFQnc3n+z3OVSvgOSApxe9zCj7ztk+Bo67oVm8XE0HKcKg6fN7XR+5oev4Y2lSH5DlXhA==",
+            PIG_SRI,
         ),
         "pine" => (
             "Pine",
@@ -303,3 +303,70 @@ async fn exercise(agent: &str) {
         fs::rename(&target, path).unwrap();
     }
 }
+
+#[test]
+fn pig_directory_resolution_is_pinned_until_disconnect() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let pin = "313b0e2e4151f3029a8cd56d47b04f4cab4a975cc7d965341bbcd5a00fdbbe51";
+    unpack(h, Path::new(&dist), "agent-pig.tgz", pin, PIG_SRI);
+    cli(
+        h,
+        &[
+            "provider",
+            "add",
+            "demo",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "--api-key",
+            "demo",
+            "--models",
+            "alpha",
+        ],
+        true,
+    );
+    let run = |action: &str, vars: &[(&str, &Path)], ok: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        cmd.env_clear()
+            .current_dir(h)
+            .env("HOME", h)
+            .env("TMPDIR", h)
+            .arg("--home")
+            .arg(h)
+            .args(["agent", "pig", action]);
+        for (key, path) in vars {
+            cmd.env(key, path);
+        }
+        if action == "connect" {
+            cmd.args(["--model", "demo/alpha", "--listen", "127.0.0.1:8787"]);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let xdg = h.join(".config");
+    let agent = xdg.join("pig/agent");
+    let vars = [("XDG_CONFIG_HOME", xdg.as_path())];
+    run("connect", &vars, true);
+    assert!(agent.join("models.json").is_file() && agent.join("settings.json").is_file());
+    run("disconnect", &[], false);
+    assert!(agent.join("models.json").is_file() && !h.join(".pig").exists());
+    run("disconnect", &vars, true);
+    assert!(!agent.join("models.json").exists() && !agent.join("settings.json").exists());
+    run("connect", &[("PIG_USE_PI_DIRS", Path::new("1"))], false);
+    run("connect", &[("PIG_HOME", h.parent().unwrap())], false);
+    run(
+        "connect",
+        &[("PIG_CODING_AGENT_DIR", &h.join("../elsewhere"))],
+        false,
+    );
+}
+
+const PIG_SRI: &str = "sha512-FYxASEQzhhhkCI/pMVFQnc3n+z3OVSvgOSApxe9zCj7ztk+Bo67oVm8XE0HKcKg6fN7XR+5oev4Y2lSH5DlXhA==";
