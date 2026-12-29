@@ -1,7 +1,7 @@
 //! Offline policy for already resolved desktop roles. The caller owns routing,
 //! catalog lookup, and transport. Only a successful preflight returns a payload.
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const COUNT: &str = "context_count_unavailable";
@@ -70,11 +70,28 @@ pub fn apply(mut payload: Value, options: Option<&Options>) -> Result<Value> {
 
 /// Counter supplies HTTP status and bounded response bytes, or None on transport failure.
 pub fn preflight(
-    mut payload: Value,
+    payload: Value,
     role: Role,
     bindings: &Value,
     caps: &Value,
     count: impl FnOnce(Value) -> Option<(u16, Vec<u8>)>,
+) -> Result<Value> {
+    check_budget(payload, role, bindings, caps, |dto| {
+        let (status, body) = count(dto)?;
+        if !(200..300).contains(&status) || body.len() > 8192 {
+            return None;
+        }
+        let response: Value = serde_json::from_slice(&body).ok()?;
+        integer(&response["input_tokens"])
+    })
+}
+
+fn check_budget(
+    mut payload: Value,
+    role: Role,
+    bindings: &Value,
+    caps: &Value,
+    count: impl FnOnce(Value) -> Option<u64>,
 ) -> Result<Value> {
     let model = nonempty(&payload["model"])?;
     let saved = match role {
@@ -88,15 +105,10 @@ pub fn preflight(
         Options::default()
     };
     payload = apply(payload, Some(&options))?;
-    if let Some(limit) = options.budget {
-        let (status, body) = count(build_count_request(&payload)?).ok_or(COUNT)?;
-        if !(200..300).contains(&status) || body.len() > 8192 {
-            return Err(COUNT);
-        }
-        let response: Value = serde_json::from_slice(&body).map_err(|_| COUNT)?;
-        if integer(&response["input_tokens"]).ok_or(COUNT)? > limit {
-            return Err("context_length_exceeded");
-        }
+    if let Some(limit) = options.budget
+        && count(build_count_request(&payload)?).ok_or(COUNT)? > limit
+    {
+        return Err("context_length_exceeded");
     }
     Ok(payload)
 }
@@ -240,6 +252,102 @@ pub fn build_count_request(chat: &Value) -> Result<Value> {
     Ok(dto)
 }
 
+const ENV: &str = "MAGPIE_RUST_KIMI_ROLES";
+type CapabilityCache = Mutex<Option<(Weak<crate::registry::Registry>, Value)>>;
+pub(crate) struct Roles {
+    bindings: Value,
+    // At most two rows, invalidated on registry reload. Do not retain the registry.
+    cache: [CapabilityCache; 2],
+}
+
+impl Roles {
+    pub(crate) fn load() -> Result<Option<Self>> {
+        match std::env::var(ENV) {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(INVALID),
+            Ok(s) => Self::parse(s.as_bytes()).map(Some),
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let Ok((v, false)) = crate::block_patterns::parse_json_checking_duplicates(bytes) else {
+            return Err(INVALID);
+        };
+        let roles = v.as_object().ok_or(INVALID)?;
+        if !roles.contains_key("primary") {
+            return Err(INVALID);
+        }
+        for (name, binding) in roles {
+            if !matches!(name.as_str(), "primary" | "secondary")
+                || !binding.as_object().is_some_and(|o| {
+                    o.keys().all(|key| {
+                        matches!(key.as_str(), "model" | "reasoningEffort" | "contextTokens")
+                    })
+                })
+                || !binding["model"]
+                    .as_str()
+                    .is_some_and(crate::plugin::qualified)
+                || binding
+                    .get("reasoningEffort")
+                    .is_some_and(|e| !e.is_string())
+                || (!binding["contextTokens"].is_null()
+                    && integer(&binding["contextTokens"]).unwrap_or(0) == 0)
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(Self {
+            bindings: v,
+            cache: Default::default(),
+        })
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        role: Role,
+        agent: &str,
+        body: &[u8],
+        reg: &Arc<crate::registry::Registry>,
+    ) -> Result<Vec<u8>> {
+        let Ok((payload, false)) = crate::block_patterns::parse_json_checking_duplicates(body)
+        else {
+            return Err("invalid_request_json");
+        };
+        let name = match role {
+            Role::Primary => "primary",
+            Role::Secondary => "secondary",
+            Role::Unscoped => return Err(INVALID),
+        };
+        let model = payload["model"].as_str().ok_or(INVALID)?;
+        if self.bindings[name]["model"] != model {
+            return Err("kimi_role_model_mismatch");
+        }
+        let cache = &self.cache[usize::from(matches!(role, Role::Secondary))];
+        let caps = {
+            let mut entry = cache.lock().map_err(|_| INVALID)?;
+            if let Some((snapshot, caps)) = entry.as_ref()
+                && snapshot.ptr_eq(&Arc::downgrade(reg))
+            {
+                caps.clone()
+            } else {
+                // Resolve the visible model from the same snapshot as the request.
+                let catalog = crate::model_catalog(reg, Some(agent), false, None);
+                let row = catalog["data"]
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|r| r["id"] == model))
+                    .ok_or("kimi_model_unavailable")?;
+                let caps = json!({"contextWindow":row["context_window"],"reasoningEfforts":row["reasoning_levels"]});
+                *entry = Some((Arc::downgrade(reg), caps.clone()));
+                caps
+            }
+        };
+        let out = check_budget(payload, role, &self.bindings, &caps, |dto| {
+            crate::count_tokens::estimate(&dto).map(|n| n as u64)
+        })?;
+        serde_json::to_vec(&out).map_err(|_| INVALID)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +359,23 @@ mod tests {
     }
     fn saved() -> Value {
         json!({"primary":{"model":"synthetic","contextTokens":10,"reasoningEffort":"low"},"secondary":{"model":"synthetic","contextTokens":20}})
+    }
+    #[test]
+    fn strict_role_config() {
+        assert!(
+            Roles::parse(
+                br#"{"primary":{"model":"p/m"},"secondary":{"model":"p/m","contextTokens":20}}"#
+            )
+            .is_ok()
+        );
+        for bad in [
+            r#"{}"#,
+            r#"{"primary":{"model":"p/m","contextToken":2}}"#,
+            r#"{"primary":{"model":"p/m","model":"p/n"}}"#,
+            r#"{"primary":{"model":"p/m","contextTokens":0}}"#,
+        ] {
+            assert!(Roles::parse(bad.as_bytes()).is_err());
+        }
     }
     #[test]
     fn roles() {

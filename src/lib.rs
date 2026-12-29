@@ -591,6 +591,7 @@ impl DuplicateTracker {
 }
 
 struct Gateway {
+    kimi_roles: Option<kimi_desktop::Roles>,
     shutdown: tokio_util::sync::CancellationToken,
     middleware: Option<plugin::gateway::Binding>,
     guard: Option<block_patterns::Guard>,
@@ -1007,6 +1008,9 @@ async fn serve(
 ) -> Result<(), Box<dyn Error>> {
     // Reject invalid/mismatched/symlinked MAGPIE_RUST_BACKGROUND_LEASE before any side effects.
     background::validate_lease_env()?;
+    let kimi_roles = kimi_desktop::Roles::load().map_err(|_| {
+        "Invalid MAGPIE_RUST_KIMI_ROLES. Expected a primary and optionally a secondary model binding."
+    })?;
     let guard = block_patterns::load()?;
     let middleware = plugin::gateway::Binding::start(&config).await?;
     let registry_path = registry::registry_path();
@@ -1091,6 +1095,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        kimi_roles,
         shutdown: tokio_util::sync::CancellationToken::new(),
         middleware,
         guard,
@@ -1238,6 +1243,14 @@ const REJECTED: StatusCode = StatusCode::BAD_REQUEST;
 /// Explains a rejection in one sentence that tells the user what to change.
 fn message(reason: &str, estimate: u64, limit: u64) -> String {
     let text = match reason {
+        "kimi_roles_not_configured" => "Set MAGPIE_RUST_KIMI_ROLES before starting the gateway.".into(),
+        "kimi_agent_mismatch" => "Use the same Kimi role in the URL and agent header.".into(),
+        "kimi_model_unavailable" => "Select a visible model from this role’s /v1/models list.".into(),
+        "kimi_role_model_mismatch" => "Use the model bound to this Kimi role.".into(),
+        "unsupported_reasoning_effort" => "Choose a reasoning level advertised by this model.".into(),
+        "unsupported_context_length" => "Use a budget within the model’s published context window.".into(),
+        "context_length_exceeded" => "The estimated input exceeds this role’s context budget. Shorten the conversation.".into(),
+        "context_count_unavailable" => "Cannot estimate this input. Check the text and tools or remove unsupported media.".into(),
         "request_bytes_exceeded" => format!(
             "request body is {estimate} bytes, over the per-request limit of {limit}. Restart magpie-rust with a larger --max-request-bytes (or MAGPIE_RUST_MAX_REQUEST_BYTES)."
         ),
@@ -3585,6 +3598,43 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     if route == "/v1/messages/count_tokens" {
         return count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
     }
+    let body = if let Some(agent @ ("kimi-primary" | "kimi-secondary")) = path_agent
+        && route == "/v1/chat/completions"
+        && parts.method == Method::POST
+    {
+        let Some(roles) = &state.kimi_roles else {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "kimi_roles_not_configured",
+                0,
+                0,
+                "request",
+            );
+        };
+        if explicit_agent.as_deref() != Some(agent) {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "kimi_agent_mismatch",
+                0,
+                0,
+                "request",
+            );
+        }
+        let role = if agent == "kimi-primary" {
+            kimi_desktop::Role::Primary
+        } else {
+            kimi_desktop::Role::Secondary
+        };
+        match roles.prepare(role, agent, &body, &reg_snap) {
+            Ok(out) if out.len() as u64 <= limit => Bytes::from(out),
+            Ok(_) => {
+                return body_failure(route, REJECTED, "request_bytes_exceeded", estimate, limit);
+            }
+            Err(code) => return failure(StatusCode::BAD_REQUEST, code, 0, 0, "request"),
+        }
+    } else {
+        body
+    };
     let mut parsed_json_body: Option<Value> = None;
     let mut raw_json_index: Option<RawObjectIndex> = None;
     let mut has_duplicate_keys = false;

@@ -149,7 +149,7 @@ fn safe_name(s: &str) -> bool {
         && !(s.starts_with("local-") && s.len() > 22)
 }
 
-fn qualified(model: &str) -> bool {
+pub(crate) fn qualified(model: &str) -> bool {
     model.len() <= 512
         && model.contains('/')
         && !model.starts_with("group/")
