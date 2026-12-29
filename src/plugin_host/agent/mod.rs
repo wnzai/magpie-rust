@@ -4,6 +4,7 @@ mod aemeath;
 mod agy;
 mod aider_yaml;
 mod bub_yaml;
+mod catalog_agents;
 mod catalog_rows;
 mod design_catalog;
 mod desktop;
@@ -57,8 +58,10 @@ enum Adapter {
     BestAgent,
     Meowcode,
     Agy,
+    Cowork,
+    Junie,
 }
-const ALL: [Adapter; 24] = [
+const ALL: [Adapter; 26] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -83,6 +86,8 @@ const ALL: [Adapter; 24] = [
     Adapter::BestAgent,
     Adapter::Meowcode,
     Adapter::Agy,
+    Adapter::Cowork,
+    Adapter::Junie,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -288,6 +293,18 @@ impl Adapter {
                 entry: "./agy.agent.js",
                 digest: "4cc4187c7d61034d0e23055fa64e8e7a07efc888fcbd7ea97870dcad26c05c6b",
             },
+            Self::Cowork => Package {
+                id: "cowork",
+                version: "0.1.1",
+                entry: "./cowork.agent.js",
+                digest: "674e7a3a20e200ca0f2b6e9d1d1e32589a9423b37fd39f2f8baf997e857fd09e",
+            },
+            Self::Junie => Package {
+                id: "junie",
+                version: "0.1.0",
+                entry: "./junie.agent.js",
+                digest: "c2c4da417b1d26819bbe9f0280de9e0654f8e2ac457d7eb4f6baf1fee73d134d",
+            },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -323,6 +340,8 @@ impl Adapter {
             Self::BestAgent => "@magpie-community/agent-best-agent",
             Self::Meowcode => "@magpie-community/agent-meowcode",
             Self::Agy => "@magpie-community/agent-agy",
+            Self::Cowork => "@magpie-community/agent-cowork",
+            Self::Junie => "@magpie-community/agent-junie",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -360,6 +379,8 @@ impl Adapter {
                 | Self::Kilo
                 | Self::Freehand
                 | Self::BestAgent
+                | Self::Cowork
+                | Self::Junie
                 | Self::ChatCut
                 | Self::OpenFish
                 | Self::Pig
@@ -402,6 +423,8 @@ impl Adapter {
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::Freehand
             | Self::BestAgent
+            | Self::Cowork
+            | Self::Junie
             | Self::ChatCut
             | Self::OpenFish
             | Self::Reeve
@@ -466,6 +489,8 @@ impl Adapter {
                 (&owned, "magpie.json")
             }
             Self::Agy => (&[".gemini", "antigravity-cli"], "magpie-settings.json"),
+            Self::Cowork => (&[".codely"], "ide-settings.json"),
+            Self::Junie => (&[".junie", "magpie"], "connection.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -533,6 +558,8 @@ impl Adapter {
             | Self::Agy
             | Self::ChatCut
             | Self::OpenFish
+            | Self::Cowork
+            | Self::Junie
                 if serde_json::from_str::<Value>(text).is_err() =>
             {
                 Err("Expected plain JSON")
@@ -599,6 +626,7 @@ impl Adapter {
         match self {
             Self::Meowcode => meowcode::edit(input, addr, model, rows),
             Self::Agy => Err("AGY requires the base settings".into()),
+            Self::Cowork | Self::Junie => unreachable!("catalog adapters use multi-file path"),
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
             Self::Freehand | Self::BestAgent => profiles::edit(self, input, addr, model, rows),
             Self::Finch | Self::Aemeath => {
@@ -882,6 +910,12 @@ pub(crate) enum Agent {
     Meowcode(Action),
     #[command(subcommand)]
     Agy(AgyAction),
+    /// Use the static adapter for Tuanjie Cowork.
+    #[command(subcommand)]
+    Cowork(Action),
+    /// Use the static adapter for Junie CLI.
+    #[command(subcommand)]
+    Junie(Action),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -1142,6 +1176,14 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
 /// declare the model list in their own file.
 fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Result<Value, String> {
     let path = kind.config(home)?;
+    if matches!(kind, Adapter::Cowork | Adapter::Junie) {
+        if matches!(kind, Adapter::Cowork) {
+            config_home_matches(home, "CODELY_CLI_HOME", ".codely")?
+        } else {
+            config_home_matches(home, "JUNIE_HOME", ".junie")?
+        }
+        return catalog_agents::apply(kind, action, home, rows);
+    }
     if matches!(kind, Adapter::Pig | Adapter::Pine) {
         return pair::apply(kind, action, home, &path, rows);
     }
@@ -1439,6 +1481,8 @@ fn apply_at(
                 Adapter::BestAgent=>"Restart Best Agent",
                 Adapter::Meowcode=>"Restart MeowCode",
                 Adapter::Agy=>"Restart agy",
+                Adapter::Cowork=>"Restart Cowork",
+                Adapter::Junie=>"Restart Junie",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1679,6 +1723,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Best(a) => (Adapter::BestAgent, a),
         Agent::Meowcode(a) => (Adapter::Meowcode, a),
         Agent::Agy(AgyAction::Run{args}) =>return agy::launch(&home.or_else(std::env::home_dir).ok_or("set --home")?,args), Agent::Agy(AgyAction::Config(a)) => (Adapter::Agy, a),
+        Agent::Cowork(a) => (Adapter::Cowork, a),
+        Agent::Junie(a) => (Adapter::Junie, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(

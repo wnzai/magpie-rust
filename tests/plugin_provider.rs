@@ -1,6 +1,15 @@
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -579,4 +588,159 @@ async fn provider_host_through_existing_plugin_routes() {
     assert!(!response.text().await.unwrap().contains("fake-upstream-key"));
     cli(home, &["host", "disable", "--name", "fixture"]).await;
     assert!(!send(false, "hello").await.unwrap().status().is_success());
+}
+
+#[tokio::test]
+async fn provider_host_enforces_manifest_max_concurrency_for_streams() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let calls = upstream_calls.clone();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let content = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                    ));
+                    if content == "cancel" {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    yield Ok(axum::body::Bytes::from_static(b"data: [DONE]\n\n"));
+                };
+                axum::http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let upstream = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let package = home.join("provider");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"synthetic-concurrency","version":"1.0.0","main":"./index.mjs","magpie":{"maxConcurrency":1}}"#,
+    )
+    .unwrap();
+    fs::write(
+        package.join("index.mjs"),
+        format!(
+            r#"
+export const fixture = async () => ({{
+  config(cfg) {{ cfg.provider.demo = {{api:"http://{upstream_addr}/v1"}} }},
+  provider: {{ id:"demo", models() {{
+    return {{ echo: {{id:"upstream-echo", protocol:"chat", api:{{npm:"@ai-sdk/openai"}}}} }}
+  }} }},
+  auth: {{ provider:"demo", async loader(getAuth) {{
+    const {{key}} = await getAuth()
+    return {{fetch: (url, init) => {{ init.headers.set("authorization", "Bearer " + key); return fetch(url, init) }}}}
+  }} }}
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let path = package.to_str().unwrap();
+    let inspect = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "fixture",
+            path,
+            "--sha256",
+            inspect["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "fixture"]).await;
+    let mut host = command(home);
+    host.args([
+        "plugin",
+        "host",
+        "serve",
+        "--name",
+        "fixture",
+        "--provider",
+        "demo",
+        "--listen",
+        "127.0.0.1:0",
+        "--gateway-key-env",
+        "MAGPIE_PLUGIN_LOCAL_KEY",
+        "--api-key-env",
+        "MAGPIE_PLUGIN_API_KEY",
+    ]);
+    let (_host, origin) = start(host, "gateway").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let send = |content: &str| {
+        client
+            .post(format!("{origin}/v1/chat/completions"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":"demo/echo","messages":[{"role":"user","content":content}],"stream":true}))
+            .send()
+    };
+
+    let first = send("normal").await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        first.bytes().await.unwrap().as_ref(),
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+    );
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+
+    let first = send("cancel").await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let mut first_stream = first;
+    assert!(first_stream.chunk().await.unwrap().is_some());
+    let rejected = send("blocked").await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(rejected.headers()["retry-after"], "1");
+    let list = client
+        .get(format!("{origin}/v1/models"))
+        .bearer_auth("sk-magpie-gateway-test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(first_stream);
+    let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = send("recovered").await.unwrap();
+            if response.status() != StatusCode::TOO_MANY_REQUESTS {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+    assert!(recovered.text().await.unwrap().contains("[DONE]"));
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 3);
+    upstream.abort();
 }

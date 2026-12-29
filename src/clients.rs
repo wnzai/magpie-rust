@@ -49,6 +49,7 @@ pub struct Client {
 mod codex_restore;
 mod gemini_env;
 mod json_restore;
+pub(crate) use json_restore::canonical_numbers;
 
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))

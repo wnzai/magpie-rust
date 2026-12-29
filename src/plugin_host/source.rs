@@ -668,11 +668,11 @@ fn describe(report: &mut Value, manifest: &Value, selection: Option<(&Path, Entr
                     declared.insert("config");
                     non_executable_declared.insert("config");
                 }
-                if map.get("maxConcurrency").is_some_and(|v| !v.is_null()) {
+                if map.contains_key("maxConcurrency") {
                     declared.insert("max_concurrency");
                     non_executable_declared.insert("max_concurrency");
                     redacted_fields.insert("magpie.maxConcurrency");
-                    limitations.push("Declares magpie.maxConcurrency; concurrency hints are not enforced automatically by magpie-rust plugin host.");
+                    limitations.push("plugin host serve enforces magpie.maxConcurrency (integer 1–1000) per host across model discovery and generation, including streams. Larger integers are capped at 1000. Invalid values are ignored.");
                 }
                 let has_unknown = map.keys().any(|k| {
                     !matches!(

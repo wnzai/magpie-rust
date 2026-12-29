@@ -191,7 +191,7 @@ pub(super) fn wire_settings(
 
 // JSON numbers outside the native integer range can compare equal after
 // rounding. Do not replace a user-supplied spelling with the old text.
-fn canonical_numbers(node: &JsonNode) -> bool {
+pub(crate) fn canonical_numbers(node: &JsonNode) -> bool {
     match &node.kind {
         JsonKind::Number(n) => node
             .to_value()

@@ -100,3 +100,4 @@ Installation verifies the archive and manifest before publishing a new directory
 [FreeHand and Best Agent · 独立连接与配置恢复](agent-freehand-best.md)
 
 [Antigravity CLI and MeowCode · 独立配置、启动与恢复](agent-overlays.md)
+[Cowork and Junie · 多文件接入与恢复](agent-catalog.md)
