@@ -194,3 +194,30 @@ magpie-rust provider update example --magpie-user-agent false
 普通供应商的 user_agent 字段可显式指定真实的自定义 UA，优先于上述开关。导入原版配置时读取 magpieUserAgent 和 headers 中大小写不敏感的 User-Agent。OAuth 由账号协议处理，插件路由和 OpenCode、Cline、Kilo 专用服务默认使用网关身份。网关不会生成第三方客户端身份。
 
 在仓库根目录运行 `cargo test --offline --lib --test magpie_pool user_agent` 验证策略和 HTTP 回环，再运行 `cargo test --offline --test magpie_pool group_failover_429` 验证跨协议切换。两项回环测试均使用随机本地端口、临时配置及合成密钥。
+
+### Apple signing for release maintainers
+
+The macOS ARM64 desktop release job can sign both bundled executables, the
+application and the disk image, submit the DMG to Apple and attach its ticket.
+This path does not sign the standalone CLI archives or Windows installers.
+
+1. Create a protected GitHub Actions environment named `mac-distribution`.
+   Restrict it to reviewed release tags and require a trusted reviewer. Verify
+   the tag's commit, workflow and signing script before granting access.
+2. Set **environment secrets** `APPLE_CERTIFICATE_BASE64` (a base64 PKCS#12
+   export of a Developer ID Application identity including its private key),
+   `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, and `APPLE_APP_PASSWORD` (an
+   app-specific password). Never place these in source, build artifacts or logs.
+3. Set the **repository variable** `APPLE_TEAM_ID` to the ten-character team ID.
+   This enables the signing gate for new release tags. With no variable the
+   existing ad-hoc release path remains active. Once enabled, a missing
+   secret, timeout, rejected submission or failed verification blocks publication.
+4. The isolated macOS job runs after packaging. PRs and dry builds receive no
+   signing secrets. Linux publication stages only the verified image when
+   signing succeeds and computes checksums afterwards. Validate the published
+   download with `xcrun stapler validate FILE.dmg`, then mount read-only and run
+   `codesign --verify --deep --strict APP_PATH` and
+   `spctl --assess --type execute --verbose=4 APP_PATH`. Confirm the expected
+   team before updating download notices for that specific release.
+
+See [Apple's notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
