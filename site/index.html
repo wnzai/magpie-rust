@@ -646,6 +646,9 @@ footer a:hover { color: var(--text); }
   header.top { position: static; }
   header.top nav { order: 3; width: 100%; }
 }
+@media (max-width: 600px) {
+  .c-actions .btn, .copy-btn, .ext-step .copy-btn, .pill-btn, .mode-btn { min-height: 2.75rem; }
+}
 @media (max-width: 36rem) {
   .wrap, .wrap-wide { width: 100%; max-width: 100%; padding-inline: 1rem; }
   .top-inner { padding-block: .5rem; gap: .38rem .55rem; }
@@ -1219,7 +1222,7 @@ magpie-rust up &amp;&amp; magpie-rust doctor</code></pre>
       <article class="bento-card bento-narrow">
         <span class="bento-tag" data-i18n="b2Tag">CLI WORKFLOW</span>
         <h3 data-i18n="b2Title">Focused local gateway commands.</h3>
-        <p data-i18n="b2Desc">Add API-key accounts or local models, build flat routing groups, bind supported CLIs, save profiles, and inspect request/token ledgers.</p>
+        <p data-i18n="b2Desc">Add API-key accounts or local models, build flat routing groups, bind supported CLIs, save profiles, and inspect usage. The ledger automatically compresses older requests and keeps a backup.</p>
         <pre class="bento-code"><code>magpie-rust provider add deepseek --api-key-env DEEPSEEK_API_KEY
 magpie-rust claude group/safe-g
 magpie-rust up</code></pre>

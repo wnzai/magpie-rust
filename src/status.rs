@@ -767,7 +767,9 @@ pub async fn handler(
         })
         .collect();
     let history = state.history.lock().unwrap().clone();
+    let storage = state.usage_ledger.storage_json().await;
     let body = json!({
+        "ledger_storage": storage,
         "pid": std::process::id(),
         "upstreams": upstreams,
         "current_upstream": history.current,
@@ -885,7 +887,9 @@ pub async fn quota_handler(
         .into_iter()
         .filter(|p| p["auth"].as_str() == Some("oauth"))
         .collect();
+    let storage = state.usage_ledger.storage_json().await;
     let body = json!({
+        "ledger_storage": storage,
         "window": window.as_str(),
         "totals": ledger::bucket_with_cache_metrics(&snap.totals),
         "by_provider": ledger::buckets_with_metrics(&snap.by_provider),

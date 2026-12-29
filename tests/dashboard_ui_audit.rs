@@ -121,6 +121,13 @@ fn client() -> reqwest::Client {
 /// Provider / group / caller names are validated to `[A-Za-z0-9._-]` by the CLI; model
 /// names, task IDs and client headers are the untrusted strings the dashboard renders.
 fn seed(home: &Path) {
+    let doctor: Value =
+        serde_json::from_str(&run_ok(home, &["doctor", "--clients-only", "--json"])).unwrap();
+    let paths = doctor["client_paths"].as_object().unwrap();
+    assert!(!paths.is_empty());
+    for path in paths.values() {
+        assert!(Path::new(path.as_str().unwrap()).starts_with(home));
+    }
     run_ok(
         home,
         &[
@@ -211,6 +218,9 @@ fn assert_no_banned_colors(what: &str, text: &str) {
         );
     }
 }
+
+#[path = "dashboard_ui_audit/storage.rs"]
+mod storage;
 
 /// 1 + 2 + 4: headers, palette, Safety Controls markup and plain-language quota sections.
 #[tokio::test]

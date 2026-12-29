@@ -144,6 +144,7 @@ function startUpstream(kind) {
 function cleanEnv(home) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("MAGPIE_RUST_")) env[k] = v;
+  for (const key of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "OPENCODE_CONFIG", "GEMINI_CLI_HOME"]) delete env[key];
   env.HOME = home;
   env.NO_PROXY = "127.0.0.1,localhost";
   return env;
@@ -162,6 +163,8 @@ async function startGateway() {
   const gatePath = join(ctrl, "magpie-rust.gate");
   writeFileSync(gatePath, "active 1");
 
+  const paths = Object.values(JSON.parse(cli(home, ["doctor", "--clients-only", "--json"])).client_paths);
+  if (!paths.length || paths.some(path => !path.startsWith(home + sep))) throw new Error("Unsafe client paths");
   const good = await startUpstream("ok");
   const down = await startUpstream("down");
   // Provider and group names are validated to [A-Za-z0-9._-]; model names, task IDs and
@@ -246,6 +249,7 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     }
     return true;
   };
+  let minimum = 21;
   const contrast = [];
   let checked = 0;
   const seen = new Set();
@@ -263,10 +267,8 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     if (!fg || !bg || fg.a === 0) continue;
     checked++;
     const r = ratio(blend(fg, bg), bg);
-    const size = parseFloat(cs.fontSize);
-    const bold = Number(cs.fontWeight) >= 700;
-    const large = size >= 24 || (bold && size >= 18.66);
-    const need = large ? 3 : 4.5;
+    const need = 4.5;
+    minimum = Math.min(minimum, r);
     if (r + 0.005 < need) {
       contrast.push({ text: node.textContent.trim().slice(0, 48), ratio: Math.round(r * 100) / 100, need, sel: el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""), color: cs.color, bg: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})` });
     }
@@ -274,10 +276,10 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
   // Elements that stick out of the viewport horizontally (the real cause of page overflow).
   const vw = document.documentElement.clientWidth;
   const offenders = [];
-  if (document.documentElement.scrollWidth > vw + 1) {
+  if (document.documentElement.scrollWidth > vw) {
     for (const el of document.body.querySelectorAll("*")) {
       const r = el.getBoundingClientRect();
-      if (r.right > vw + 1 && r.width > 0 && visible(el)) offenders.push(el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className ? "." + el.className.trim().split(/\s+/)[0] : ""));
+      if (r.right > vw && r.width > 0 && visible(el)) offenders.push(el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className ? "." + el.className.trim().split(/\s+/)[0] : ""));
       if (offenders.length > 6) break;
     }
   }
@@ -298,9 +300,10 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     }
   }
   return {
-    overflow: document.documentElement.scrollWidth > vw + 1 ? document.documentElement.scrollWidth - vw : 0,
+    overflow: document.documentElement.scrollWidth > vw ? document.documentElement.scrollWidth - vw : 0,
     overflowOffenders: offenders,
     contrast,
+    minimum,
     contrastChecked: checked,
     paletteHits: [...paletteHits],
     taps,
@@ -345,7 +348,7 @@ async function auditSite(browser, siteUrl) {
         errors.length = 0;
         await page.goto(`${siteUrl}/index.html?lang=${encodeURIComponent(lang)}`, { waitUntil: "load" });
         await page.waitForTimeout(150);
-        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header .theme-btn, header select, header #theme, header #language" : null });
+        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header .theme-btn, header select, header #theme, header #language, .c-actions .btn, .copy-btn, .mode-btn, .pill-btn" : null });
         const extra = [];
         const docLang = await page.evaluate(() => document.documentElement.lang);
         if (docLang !== lang) extra.push(`html lang=${docLang}`);
@@ -381,6 +384,11 @@ async function auditDashboard(browser, gw) {
   if (/<(script|link)[^>]+(src|href)=["']?https?:/i.test(html)) headerIssues.push("external asset reference");
   const srcHits = sourcePaletteHits(html);
   const status = await (await fetch(`${gw.base}/api/status`)).text();
+  const quota = await (await fetch(`${gw.base}/api/quota`)).json();
+  for (const report of [JSON.parse(status), quota]) {
+    if (!Number.isSafeInteger(report.ledger_storage?.active_bytes)) headerIssues.push("missing ledger storage");
+  }
+  console.log("ledger_storage", JSON.stringify(quota.ledger_storage));
   if (/sk-audit-(primary|backup)-never-leak/.test(status)) headerIssues.push("api key leaked in /api/status");
 
   for (const vp of VIEWPORTS) {
@@ -489,6 +497,11 @@ async function auditMalformed(browser, gw) {
       for (let i = 0; i < gates.length; i++) {
         const fx = malformedFixtures(i);
         fx.status.gate = gates[i];
+        fx.status.ledger_storage = {
+          active_bytes: 1024, rollup_bytes: 4096, rollup_days: 12,
+          backup_used: i === 1 || i === 4, rotation_pending: i === 2 || i === 4, unreadable: i === 3,
+          skipped_lines: i === 4 ? 2 : 0,
+        };
         const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme, reducedMotion: "reduce" });
         await context.addInitScript(t => { try { localStorage.setItem("magpie.dashboard.theme", t); localStorage.setItem("magpie.dashboard.lang", "en"); } catch {} }, theme);
         await context.route(/\/api\/status/, r => r.fulfill({ contentType: "application/json", body: JSON.stringify(fx.status) }));
@@ -501,6 +514,9 @@ async function auditMalformed(browser, gw) {
         await page.goto(`${gw.base}/dashboard`, { waitUntil: "load" });
         await page.waitForTimeout(1200);
         const extra = [];
+        const health = await page.locator("#storage-health").innerText();
+        const expected = ["Healthy", "Using backup", "Rotation pending", "Read failed", "Skipped lines"];
+        if (!health.includes(expected[i]) || health.includes("quota --offline --json") !== (i !== 0)) extra.push("storage warning mismatch");
         // refresh() runs inside Promise.allSettled, which swallows render exceptions; call the
         // renderers directly so a TypeError (e.g. "pct.toFixed is not a function") is reported.
         for (const fn of ["renderQuota", "renderStatusPanels", "renderTraces", "renderCooldowns"]) {
@@ -537,7 +553,7 @@ async function auditMalformed(browser, gw) {
 async function main() {
   if (!existsSync(BIN)) throw new Error(`magpie-rust binary not found at ${BIN}; run cargo build --release --locked first`);
   const { chromium } = loadPlaywright();
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH });
   cleanups.push(() => browser.close());
   const siteUrl = await startSiteServer();
   const gw = await startGateway();

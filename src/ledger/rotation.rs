@@ -60,7 +60,7 @@ pub(super) struct Disk {
     pub tail: usize,
 }
 
-fn limit() -> u64 {
+pub(super) fn limit() -> u64 {
     std::env::var("MAGPIE_LEDGER_MAX_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
