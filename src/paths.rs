@@ -54,15 +54,16 @@ pub(crate) fn strip_temp_path(err: &io::Error) -> io::Error {
 
 /// Formats storage exhaustion errors consistently, including wrapped OS errors.
 /// The supplied path is included when the caller knows which file was affected.
+#[allow(dead_code)]
 pub(crate) fn storage_full_message(
     err: &(dyn Error + 'static),
     path: Option<&Path>,
 ) -> Option<String> {
     let mut current = Some(err);
     while let Some(source) = current {
-        let is_full = source.downcast_ref::<io::Error>().is_some_and(|ioe| {
-            ioe.kind() == io::ErrorKind::StorageFull || matches!(ioe.raw_os_error(), Some(28 | 122))
-        });
+        let is_full = source
+            .downcast_ref::<io::Error>()
+            .is_some_and(is_storage_full_io_error);
         if is_full {
             let location = path
                 .map(|p| format!(" at {}", p.display()))
@@ -76,10 +77,35 @@ pub(crate) fn storage_full_message(
     None
 }
 
+#[allow(dead_code)]
 pub(crate) fn display_io_error(err: &io::Error, path: &Path) -> String {
     storage_full_message(err, Some(path))
         .unwrap_or_else(|| format!("cannot write {}: {err}", path.display()))
         .to_owned()
+}
+
+fn is_storage_full_io_error(ioe: &io::Error) -> bool {
+    if ioe.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    match ioe.raw_os_error() {
+        #[cfg(unix)]
+        Some(28) => true,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(122) => true,
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        Some(69) => true,
+        #[cfg(windows)]
+        Some(112 | 39) => true,
+        _ => false,
+    }
 }
 
 pub(crate) struct ResolvedFile {
@@ -379,7 +405,21 @@ fn explicit_home_beats_roaming_profile() {
 
 #[test]
 fn storage_full_message_detects_enospc_and_edquot() {
-    for code in [28, 122] {
+    let mut codes = vec![28];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    codes.push(122);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    codes.push(69);
+    #[cfg(windows)]
+    codes.extend([112, 39]);
+    for code in codes {
         let err = io::Error::from_raw_os_error(code);
         let msg = storage_full_message(&err, Some(Path::new("/tmp/magpie.json"))).unwrap();
         assert!(msg.contains("disk full / no space left on device"));
@@ -402,7 +442,21 @@ fn storage_full_message_walks_nested_io_error_chain() {
             Some(&self.0)
         }
     }
-    for code in [28, 122] {
+    let mut codes = vec![28];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    codes.push(122);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    codes.push(69);
+    #[cfg(windows)]
+    codes.extend([112, 39]);
+    for code in codes {
         let inner = io::Error::from_raw_os_error(code);
         let wrapped = Nested(inner);
         let msg = storage_full_message(&wrapped, Some(Path::new("/state/usage.json"))).unwrap();
