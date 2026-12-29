@@ -10,10 +10,11 @@ work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/magpie-sign.XXXXXXXX")
 kc="$work/sign.keychain-db"
 mnt="$work/mount"
 cleanup() {
+  security delete-keychain "$kc" >/dev/null 2>&1 || true
+  rm -f "$work/identity.p12" "$kc"
   if mount | grep -Fq " on $mnt "; then
     hdiutil detach "$mnt" >/dev/null || return 1
   fi
-  security delete-keychain "$kc" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT

@@ -182,8 +182,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          shopt -s globstar nullglob
-          dmg=(incoming/**/*.dmg)
+          dmg=()
+          while IFS= read -r -d '' path; do
+            dmg+=("$path")
+          done < <(find incoming -type f -name '*.dmg' -print0)
           [[ ${#dmg[@]} == 1 ]] || exit 1
           bash scripts/notarize-macos.sh "${dmg[0]}" verified.dmg
         shell: bash
