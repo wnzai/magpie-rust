@@ -155,13 +155,15 @@ pub(super) fn status(
     report: &mut Value,
 ) -> Result<(), String> {
     let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
-    let cfg = if matches!(kind, Adapter::ChatCut) {
-        &doc
-    } else {
-        &doc["provider"]
+    let (cfg, url) = match kind {
+        Adapter::Freehand => (&doc, &doc["gateway"]["api_base"]),
+        Adapter::BestAgent => (&doc, &doc["baseURL"]),
+        Adapter::ChatCut => (&doc, &doc["baseUrl"]),
+        Adapter::OpenFish => (&doc["provider"], &doc["provider"]["baseUrl"]),
+        _ => return Err(IO.into()),
     };
     let model = cfg["model"].as_str().ok_or(IO)?;
-    let prior: SocketAddr = cfg["baseUrl"]
+    let prior: SocketAddr = url
         .as_str()
         .and_then(|s| s.strip_prefix("http://"))
         .and_then(|s| s.split_once('/'))

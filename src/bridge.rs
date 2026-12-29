@@ -653,6 +653,13 @@ fn fields(v: &V, allowed: &str) -> Option<()> {
         .then_some(())
 }
 
+// Anthropic's per-tool streaming hint affects argument chunk boundaries,
+// not the schema. OpenAI controls its own chunking. Never forward the hint.
+fn supported_messages_tool_fields(tool: &V) -> bool {
+    fields(tool,"name description input_schema cache_control type strict defer_loading eager_input_streaming").is_some()
+        && tool.get("eager_input_streaming").is_none_or(V::is_boolean)
+}
+
 fn parse_data_url(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("data:")?;
     let (media_type, data) = rest.split_once(";base64,")?;
@@ -1381,12 +1388,7 @@ pub fn request_from_value(mut v: V) -> Result<(Bytes, bool), BridgeReject> {
                 web_search_options = Some(anthropic_web_search_to_chat_options(t)?);
                 continue;
             }
-            if fields(
-                t,
-                "name description input_schema cache_control type strict defer_loading",
-            )
-            .is_none()
-            {
+            if !supported_messages_tool_fields(t) {
                 return Err((
                     "unsupported_messages_tool",
                     "tool contains unsupported fields for Chat Completions",
@@ -1745,9 +1747,13 @@ impl Events {
         if data.trim() == "[DONE]" {
             let mut out = String::new();
             let mut d = json!({"type":"message_delta","delta":{"stop_reason":self.stop?,"stop_sequence":null}});
-            if let Some(u) = self.counts.take() {
-                d["usage"] = u;
-            }
+            // Anthropic SDKs update the initial usage object unconditionally.
+            // A missing upstream count is zero on the wire only. Accounting
+            // consumes the original upstream stream before translation.
+            d["usage"] = self
+                .counts
+                .take()
+                .unwrap_or_else(|| json!({"output_tokens":0}));
             emit(&mut out, d);
             emit(&mut out, json!({"type":"message_stop"}));
             self.done = true;
@@ -1821,7 +1827,7 @@ impl Events {
         if !self.started {
             emit(
                 &mut out,
-                json!({"type":"message_start","message":{"id":v["id"].as_str()?,"model":v["model"].as_str()?,"type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null}}),
+                json!({"type":"message_start","message":{"id":v["id"].as_str()?,"model":v["model"].as_str()?,"type":"message","role":"assistant","usage":{"input_tokens":0,"output_tokens":0},"content":[],"stop_reason":null,"stop_sequence":null}}),
             );
             self.started = true;
         }
@@ -2091,12 +2097,7 @@ pub fn messages_to_responses_request_from_value(v: &V) -> Result<(Bytes, bool), 
                 mapped.push(anthropic_web_search_to_responses_tool(t)?);
                 continue;
             }
-            if fields(
-                t,
-                "name description input_schema cache_control type strict defer_loading",
-            )
-            .is_none()
-            {
+            if !supported_messages_tool_fields(t) {
                 return Err((
                     "unsupported_messages_tool",
                     "tool contains unsupported fields for OpenAI Responses",
@@ -2606,6 +2607,9 @@ impl MessagesFromResponsesEvents {
                 {
                     msg["usage"] = mapped;
                 }
+                if msg.get("usage").is_none() {
+                    msg["usage"] = json!({"input_tokens":0,"output_tokens":0});
+                }
                 emit(&mut out, json!({"type": "message_start", "message": msg}));
                 self.started = true;
                 Some(out)
@@ -2883,6 +2887,7 @@ impl MessagesFromResponsesEvents {
                 let stop_reason = responses_to_anthropic_stop(resp, self.has_tools)?;
                 let mut delta = json!({
                     "type": "message_delta",
+                    "usage": {"output_tokens":0},
                     "delta": {"stop_reason": stop_reason, "stop_sequence": null},
                 });
                 if let Some(u) = resp.get("usage").filter(|x| !x.is_null())
@@ -5864,6 +5869,46 @@ pub fn responses_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_sdk_can_accumulate_chat_usage_even_if_provider_omits_it() {
+        for count in [None, Some(7)] {
+            let mut state = Events::default();
+            let start=state.push(br#"data: {"id":"c1","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#).unwrap();
+            assert!(start.contains(r#""usage":{"input_tokens":0,"output_tokens":0}"#));
+            if count.is_some() {
+                state.push(br#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7}}"#).unwrap();
+            }
+            let end = state.push(b"data: [DONE]").unwrap();
+            let delta: V =
+                serde_json::from_str(end.lines().find_map(|l| l.strip_prefix("data: ")).unwrap())
+                    .unwrap();
+            assert_eq!(delta["usage"]["output_tokens"], count.unwrap_or(0));
+        }
+    }
+
+    #[test]
+    fn messages_tool_streaming_hint_is_local_to_anthropic() {
+        let original = json!({"model":"demo","messages":[{"role":"user","content":"hi"}],"max_tokens":64,"stream":true,
+            "tools":[{"name":"lookup","description":"Read","input_schema":{"type":"object","properties":{"id":{"type":"string"}}}}]});
+        let chat = request_from_value(original.clone()).unwrap();
+        let responses = messages_to_responses_request_from_value(&original).unwrap();
+        for flag in [json!(true), json!(false)] {
+            let mut v = original.clone();
+            v["tools"][0]["eager_input_streaming"] = flag;
+            assert_eq!(request_from_value(v.clone()).unwrap(), chat);
+            assert_eq!(
+                messages_to_responses_request_from_value(&v).unwrap(),
+                responses
+            );
+        }
+        for field in ["eager_input_streaming", "other_setting"] {
+            let mut v = original.clone();
+            v["tools"][0][field] = json!("invalid");
+            assert!(request_from_value(v.clone()).is_err());
+            assert!(messages_to_responses_request_from_value(&v).is_err());
+        }
+    }
 
     #[test]
     fn content_type_diagnostic_strips_controls_and_bounds_length() {

@@ -3784,14 +3784,25 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         || (path_agent == Some("minimax-design") && local_marker(&headers, MINIMAX_DESIGN_LOCAL))
         || (path_agent == Some("lorca") && local_marker(&headers, LORCA_LOCAL))
         || (path_agent == Some("kilo") && local_marker(&headers, KILO_LOCAL))
+        || (path_agent == Some("best-agent") && local_marker(&headers, "magpie-best-agent"))
+        || (path_agent == Some("freehand") && local_marker(&headers, "magpie-freehand"))
         || (path_agent == Some("chatcut") && local_marker(&headers, "magpie-chatcut"))
         || (path_agent == Some("openfish") && local_marker(&headers, "magpie-openfish"))
         || (path_agent == Some("pig") && local_marker(&headers, "magpie-pig"))
         || (path_agent == Some("pine") && local_marker(&headers, "magpie-pine"))
+        || (path_agent == Some("finch") && local_marker(&headers, "magpie-finch"))
+        || (path_agent == Some("aemeath") && local_marker(&headers, "magpie-aemeath"))
         || (path_agent == Some("reeve") && local_marker(&headers, "magpie-reeve"))
         || (path_agent == Some("wave") && local_marker(&headers, WAVE_LOCAL))
     {
         headers.remove(header::AUTHORIZATION);
+    }
+    if path_agent == Some("freehand")
+        && headers
+            .get("x-api-key")
+            .is_some_and(|v| v == "magpie-freehand")
+    {
+        headers.remove("x-api-key");
     }
     let caller_ua = caller_user_agent(&headers);
     headers.remove(header::USER_AGENT);
