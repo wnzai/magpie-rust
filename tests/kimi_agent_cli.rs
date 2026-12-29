@@ -7,32 +7,7 @@ use std::{
 const ROLES: &str = r#"{"primary":{"model":"demo/alpha","contextTokens":10,"reasoningEffort":"low"},"secondary":{"model":"demo/alpha","contextTokens":20}}"#;
 
 fn run(action: &str, roles: &str, input: &Value) -> Value {
-    let home = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
-    cmd.env_clear()
-        .current_dir(home.path())
-        .arg("--home")
-        .arg(home.path());
-    for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP", "PATH"] {
-        cmd.env(key, home.path());
-    }
-    #[cfg(windows)]
-    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
-    let mut child = cmd
-        .env("MAGPIE_RUST_KIMI_ROLES", roles)
-        .args(["agent", "kimi-work", action])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = invoke(action, roles, &[], input.to_string().as_bytes());
     assert!(
         out.status.success(),
         "{action}: {}",
@@ -126,4 +101,112 @@ fn primary_alone_leaves_tools_unchanged_and_routes_empty() {
     let body = chat();
     assert_eq!(run("prepare", roles, &body), body);
     assert_eq!(run("route", roles, &message()), json!({"routes":[]}));
+}
+
+fn invoke(action: &str, roles: &str, flags: &[&str], input: &[u8]) -> std::process::Output {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    cmd.env_clear()
+        .current_dir(home.path())
+        .arg("--home")
+        .arg(home.path());
+    for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP", "PATH"] {
+        cmd.env(key, home.path());
+    }
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    let mut child = cmd
+        .env("MAGPIE_RUST_KIMI_ROLES", roles)
+        .args(["agent", "kimi-work", action])
+        .args(flags)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn route_chat_stream_atomically() {
+    let args = r#"{"prompt":"你好","description":"test"}"#;
+    let call =
+        |id: &str| json!({"id":id,"type":"function","function":{"name":"Agent","arguments":args}});
+    let expected = run(
+        "route",
+        ROLES,
+        &json!({"role":"assistant","tool_calls":[call("a"),call("b")]}),
+    );
+    let mut first = call("b");
+    first["index"] = json!(1);
+    first["function"] = json!({"name":"Ag","arguments":"{"});
+    let mut second = call("a");
+    second["index"] = json!(0);
+    let frame = |calls: Value, reason: Value| {
+        format!(
+            "data: {}\r\n\r\n",
+            json!({"choices":[{"index":0,"delta":{"tool_calls":calls},"finish_reason":reason}]})
+        )
+    };
+    let start = frame(json!([first, second]), Value::Null);
+    let end = frame(
+        json!([{"index":1,"function":{"name":"ent","arguments":&args[1..]}}]),
+        json!("tool_calls"),
+    );
+    let body = format!(": heartbeat\n\n{start}{end}data: [DONE]\n\n");
+    let stream = |raw: &str| invoke("route", ROLES, &["--sse"], raw.as_bytes());
+    let out = stream(&body);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        expected
+    );
+    let usage = "data: {\"choices\":[],\"usage\":{\"total_tokens\":10}}\n\n";
+    let with_usage = format!("\u{feff}{start}{end}{usage}data: [DONE]\n\n\n");
+    for variant in [with_usage, body.replace("\r\n", "\n").replace('\n', "\r")] {
+        let out = stream(&variant);
+        assert!(out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            expected
+        );
+    }
+    let plain = "data: {\"choices\":[{\"index\":0,\ndata: \"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stream(plain).stdout).unwrap(),
+        json!({"routes":[]})
+    );
+    for bad in [
+        format!("\u{feff}event: error\n{start}{end}data: [DONE]\n\n"),
+        format!(
+            "{}{}data: [DONE]\n\n",
+            start.replacen('{', "{\"id\":\"one\",", 1),
+            end.replacen('{', "{\"id\":\"two\",", 1)
+        ),
+        body.replace("\"index\":1", "\"index\":2"),
+        body.replace(
+            "\"finish_reason\":\"tool_calls\"",
+            "\"finish_reason\":\"length\"",
+        ),
+        body.replace(
+            "data: [DONE]",
+            "data: {\"error\":{\"message\":\"private-marker\"}}\n\ndata: [DONE]",
+        ),
+        start.clone(),
+        format!("{start}{end}"),
+        format!("{start}data: [DONE]\n\n"),
+        body.replace("tool_calls\"", "length\""),
+        body.replace("\"b\"", "\"a\""),
+        body.replace("data: [DONE]", "event: error\ndata: [DONE]"),
+        body.replace("\"choices\":[", "\"choices\":[{}, "),
+        body.trim_end().to_owned(),
+        format!("{body}data: {{}}\n\n"),
+        body.replace("你好", "\\x"),
+        " ".repeat(8 * 1024 * 1024 + 1),
+    ] {
+        let out = stream(&bad);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-marker"));
+    }
 }
