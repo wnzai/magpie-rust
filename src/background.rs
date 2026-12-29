@@ -463,6 +463,9 @@ pub fn validate_lease_env() -> io::Result<()> {
 
 fn io_err_with_path(op: &str, path: &Path, err: io::Error) -> io::Error {
     let clean = crate::paths::strip_temp_path(&err);
+    if let Some(msg) = crate::paths::storage_full_message(&clean, Some(path)) {
+        return io::Error::new(clean.kind(), msg);
+    }
     let msg = clean.to_string();
     let path_str = path.display().to_string();
     if msg.contains(&path_str) {

@@ -114,7 +114,8 @@ fn lock_dir_for(home: Option<&Path>, client_path: &Path) -> PathBuf {
 
 fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<ClientLockGuard> {
     let lock_dir = lock_dir_for(home, client_path);
-    fs::create_dir_all(&lock_dir)?;
+    fs::create_dir_all(&lock_dir)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_dir)))?;
     let key = normalize_for_lock(client_path);
     let lock_path = lock_dir.join(format!(
         "{}.lock",
@@ -125,13 +126,15 @@ fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<Clien
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&lock_path)?;
+        .open(&lock_path)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_path)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    fs2::FileExt::lock_exclusive(&file)?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_path)))?;
     Ok(ClientLockGuard { _file: file })
 }
 
