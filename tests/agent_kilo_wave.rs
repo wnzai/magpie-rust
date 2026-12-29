@@ -84,7 +84,7 @@ async fn upstream() -> std::net::SocketAddr {
         post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer synthetic");
             let text = body["messages"].to_string();
-            let reply = if text.contains("KILO_TICKET") || text.contains("REEVE_TICKET") || text.contains("AEMEATH_TICKET") || text.contains("FINCH_TICKET") {
+            let reply = if text.contains("KILO_TICKET") || text.contains("REEVE_TICKET") || text.contains("AEMEATH_TICKET") || text.contains("FINCH_TICKET") || text.contains("PROFILE_TICKET") {
                 "Receipt-K"
             } else if text.contains("WAVE_TICKET") {
                 "Receipt-W"
@@ -917,4 +917,105 @@ async fn original_aemeath_loopback() {
     fs::write(&path, next).unwrap();
     cli(h, &["agent", "aemeath", "disconnect"], true);
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn freehand_and_best_agent_restore_profiles_and_local_keys() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let upstream_addr = upstream().await;
+    for (agent, client, client_file, pin, sri) in [
+        (
+            "freehand",
+            "FreeHand",
+            ".freehand/config.json",
+            "e544f55604f7da3e5dc3b93c20b8572684c0f803b679b012ad8c850cc3ce1ea1",
+            "sha512-Xdc26IQSzyn5KmlgKLqdlh+nalsRvyDShTKKGB3THiOJdSynmWd7hgSbPGHrNOrMAe5TQazT2j7m30ZkPLzf8w==",
+        ),
+        (
+            "best-agent",
+            "Best Agent",
+            ".best-agent/provider.json",
+            "1706926a7348e67bdbeb0904b74d58fe8c777fa4a0f82b830bca4a0e67deb1ee",
+            "sha512-qsvOV3iy1snwF0xzLFGhtlouTN1grUZzFn0058EE/j6gTLB97yjyD+xgwpN0R6qk6G2CwxTmVXFExsdWHhFa2w==",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = tmp.path();
+        let pkg = unpack(h, Path::new(&dist), &format!("agent-{agent}.tgz"), pin, sri);
+        let original = if agent == "freehand" {
+            json!({"model":"vendor/old","gateway":{"api_base":"https://old.invalid/v1","api_key_env":"OLD_KEY","nested":{"keep":true}},"connections":{"work":{"name":"work","config":{"model":"work/old"}}},"mcp_servers":{"keep":{"command":"local"}},"user_added":{"after":false}})
+        } else {
+            json!({"kind":"anthropic","providerId":"old","baseURL":"https://old.invalid/v1","apiKey":"TEST_PRIVATE","compatibilityMode":"old","credentialRef":"old-ref","keychainRef":"old-key","transportProfile":"old","accountId":"old","reasoningEffort":"low","maxPromptTokens":100,"contextWindowTokens":200,"maxOutputTokens":50,"user_added":{"after":false}})
+        };
+        let cfg = h.join(client_file);
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        fs::write(&cfg, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+
+        cli(
+            h,
+            &[
+                "provider",
+                "add",
+                "demo",
+                "--base-url",
+                &format!("http://{upstream_addr}"),
+                "--api-key",
+                "synthetic",
+                "--models",
+                "alpha,beta",
+            ],
+            true,
+        );
+        let (_gw, addr) = gateway(h).await;
+        let bind = |verb, model| {
+            json_out(
+                h,
+                &["agent", agent, verb, "--model", model, "--listen", &addr],
+            )
+        };
+        bind("preview", "demo/alpha");
+        assert_eq!(
+            fs::read(&cfg).unwrap(),
+            serde_json::to_vec_pretty(&original).unwrap()
+        );
+        bind("connect", "demo/alpha");
+        bind("connect", "demo/beta");
+        let mut doc = parse(&cfg);
+        assert_eq!(doc["model"], "demo/beta");
+        let base = if agent == "freehand" {
+            assert_eq!(doc["connections"]["magpie"]["config"]["model"], "demo/beta");
+            assert_eq!(doc["connections"]["work"], original["connections"]["work"]);
+            assert_eq!(doc["gateway"]["api_key_env"], "MAGPIE_GATEWAY_KEY");
+            &doc["gateway"]["api_base"]
+        } else {
+            assert_eq!(doc["apiKey"], "magpie-best-agent");
+            assert_eq!(doc["credentialRef"], Value::Null);
+            &doc["baseURL"]
+        };
+        assert_eq!(base, &format!("http://{addr}/agent/{agent}/v1"));
+        let reply:Value=reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(format!("{}/chat/completions",base.as_str().unwrap()))
+            .bearer_auth(format!("magpie-{agent}"))
+            .json(&json!({"model":doc["model"],"messages":[{"role":"user","content":"PROFILE_TICKET"}]}))
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-K");
+        assert!(attributed(h, agent, client), "{agent}");
+        doc["user_added"]["after"] = json!(true);
+        let changed = doc.to_string().replace("demo/beta", "user/model");
+        fs::write(&cfg, &changed).unwrap();
+        cli(h, &["agent", agent, "disconnect"], false);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), changed);
+        fs::write(&cfg, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        assert_eq!(
+            json_out(h, &["agent", agent, "status"])["state"],
+            "configured"
+        );
+        fs::remove_dir_all(pkg).unwrap();
+        cli(h, &["agent", agent, "disconnect"], true);
+        let mut expected = original;
+        expected["user_added"]["after"] = json!(true);
+        assert_eq!(parse(&cfg), expected);
+    }
 }
