@@ -53,6 +53,21 @@ jobs:
           test "$(./bun --version)" = 1.5.0
           echo "MAGPIE_TEST_BUN=$dir/bun" >> "$GITHUB_ENV"
       - run: cargo test --locked
+      - name: Check the original UOS AI package against isolated SQLite databases
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y sqlite3
+          fi
+          dir="$(mktemp -d "$RUNNER_TEMP/uos-ai.XXXXXXXX")"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 3 --max-time 60 -o "$dir/agent-uos-ai.tgz" \
+            https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-agent-uos-ai-0.1.1.tgz
+          # The tests pin SHA-512 and the unpacked tree digest. No package code is executed.
+          MAGPIE_TEST_AGENT_DIST="$dir" cargo test --locked --test agent_uos_ai
       - name: Verify native reserve routing with synthetic loopback providers
         timeout-minutes: 2
         run: |

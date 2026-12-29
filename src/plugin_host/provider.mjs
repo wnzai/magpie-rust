@@ -45,6 +45,7 @@ export async function provider(hooks, request) {
         context_window: m.limit?.context ?? m.context_window,
         max_output_tokens: m.limit?.output ?? m.max_output_tokens,
         modalities: { input: m.modalities?.input },
+        tool_call: m.tool_call ?? m.capabilities?.toolcall ?? m.capabilities?.tool_call,
         reasoning: m.reasoning ?? m.capabilities?.reasoning,
         reasoning_levels: m.reasoning_levels ?? m.efforts ?? m.supported_reasoning_levels
           ?? Object.values(m.variants ?? {}).map(v => v?.reasoningEffort).filter(v => typeof v === "string"),
