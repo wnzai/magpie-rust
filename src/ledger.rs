@@ -514,7 +514,6 @@ pub fn estimate_tokens(bytes: u64) -> u64 {
 
 const FLUSHER_QUEUE_CAP: usize = 65_536;
 const FLUSHER_MAX_BATCH: usize = 2_048;
-const MAX_WINDOW_EVENTS: usize = 8_192;
 const DAY_MS: u128 = 86_400_000;
 const WINDOW_BATCH_SIZE: usize = 128;
 /// Coalesce atomic `usage-state.json` rewrites under burst load while batching
@@ -2337,10 +2336,188 @@ impl WindowBucketsOwned {
     }
 }
 
+const BURN_RATE_WINDOW_MINS: u64 = 60;
+const BURN_RATE_WINDOW_MS: u128 = BURN_RATE_WINDOW_MINS as u128 * 60_000;
+
 fn burn_rate_cutoff(now: u128) -> u128 {
     crate::share::utc_day_window(now)
         .0
-        .min(now.saturating_sub(3_600_000))
+        .min(now.saturating_sub(BURN_RATE_WINDOW_MS))
+}
+
+/// Shared live and disk accounting. Keep totals and per-dimension counters so
+/// disk replay can account for every relevant event without retaining the rows.
+struct BurnRateWindow {
+    now_ms: u128,
+    since: u128,
+    day_start: u128,
+    recent_usd: f64,
+    samples: u64,
+    unpriced_requests: u64,
+    recent_tokens: u64,
+    earliest_recent_ms: Option<u128>,
+    provider_today_tokens: BTreeMap<String, u64>,
+    caller_today_tokens: BTreeMap<String, u64>,
+}
+
+impl BurnRateWindow {
+    fn new(now_ms: u128) -> Self {
+        Self {
+            now_ms,
+            since: now_ms.saturating_sub(BURN_RATE_WINDOW_MS),
+            day_start: crate::share::utc_day_window(now_ms).0,
+            recent_usd: 0.0,
+            samples: 0,
+            unpriced_requests: 0,
+            recent_tokens: 0,
+            earliest_recent_ms: None,
+            provider_today_tokens: BTreeMap::new(),
+            caller_today_tokens: BTreeMap::new(),
+        }
+    }
+
+    fn record(&mut self, ev: &UsageEvent) {
+        let toks = ev.input_tokens.saturating_add(ev.output_tokens);
+        if ev.time_unix_ms >= self.since {
+            self.samples += u64::from(!ev.failover);
+            self.unpriced_requests += u64::from(ev.is_unpriced_usage());
+            self.recent_usd += ev.cost_usd;
+            self.recent_tokens = self.recent_tokens.saturating_add(toks);
+            self.earliest_recent_ms = Some(
+                self.earliest_recent_ms
+                    .map_or(ev.time_unix_ms, |prev| prev.min(ev.time_unix_ms)),
+            );
+        }
+        if ev.time_unix_ms >= self.day_start {
+            if !ev.provider.is_empty() {
+                Self::add_tokens(&mut self.provider_today_tokens, &ev.provider, toks);
+            }
+            if let Some(caller) = ev.caller.as_deref() {
+                Self::add_tokens(&mut self.caller_today_tokens, caller, toks);
+            }
+        }
+    }
+
+    fn add_tokens(totals: &mut BTreeMap<String, u64>, key: &str, tokens: u64) {
+        if let Some(total) = totals.get_mut(key) {
+            *total = total.saturating_add(tokens);
+        } else {
+            totals.insert(key.to_owned(), tokens);
+        }
+    }
+
+    fn report(
+        self,
+        reg: &crate::registry::Registry,
+        upstream_quotas: &[UpstreamQuotaResult],
+    ) -> BurnRate {
+        let Self {
+            now_ms,
+            recent_usd,
+            samples,
+            unpriced_requests,
+            recent_tokens,
+            earliest_recent_ms,
+            provider_today_tokens,
+            caller_today_tokens,
+            ..
+        } = self;
+
+        // A single short request is not a sustained rate. Keep the actual span
+        // for display and use a one-minute floor for burst estimates.
+        let elapsed_mins = match earliest_recent_ms {
+            Some(first) => {
+                let span_ms = now_ms.saturating_sub(first);
+                (span_ms as f64 / 60_000.0).clamp(1.0, BURN_RATE_WINDOW_MINS as f64)
+            }
+            None => BURN_RATE_WINDOW_MINS as f64,
+        };
+        let observed_seconds = earliest_recent_ms.map_or(0, |first| {
+            now_ms.saturating_sub(first).div_ceil(1000) as u64
+        });
+        let enough_data = samples >= 2 || observed_seconds >= 60;
+        let tokens_per_minute = if enough_data && recent_tokens > 0 {
+            ((recent_tokens as f64 / elapsed_mins) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let usd_per_hour = if enough_data && recent_usd > 0.0 {
+            (((recent_usd / elapsed_mins) * 60.0) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+
+        // Estimate shortest time until any configured daily limit is hit at the current burn rate.
+        let mut best_eta: Option<(u64, String)> = None;
+        let mut consider = |eta_secs: u64, target: String| {
+            if best_eta.as_ref().is_none_or(|(cur, _)| eta_secs < *cur) {
+                best_eta = Some((eta_secs, target));
+            }
+        };
+
+        if tokens_per_minute > 0.0 {
+            for p in reg.providers.values().filter(|p| p.enabled) {
+                if p.quota_reset == Some(crate::registry::QuotaReset::Daily)
+                    && let Some(limit) = p.quota_limit
+                {
+                    let used = provider_today_tokens
+                        .get(p.name.as_str())
+                        .copied()
+                        .unwrap_or(0);
+                    let rem = limit.saturating_sub(used);
+                    let eta = if rem == 0 {
+                        0
+                    } else {
+                        ((rem as f64 / tokens_per_minute) * 60.0).round() as u64
+                    };
+                    consider(eta, format!("provider:{}", p.name));
+                }
+            }
+            for c in reg.caller_keys.values() {
+                if let Some(limit) = c.daily_tokens {
+                    let used = caller_today_tokens
+                        .get(c.name.as_str())
+                        .copied()
+                        .unwrap_or(0);
+                    let rem = limit.saturating_sub(used);
+                    let eta = if rem == 0 {
+                        0
+                    } else {
+                        ((rem as f64 / tokens_per_minute) * 60.0).round() as u64
+                    };
+                    consider(eta, format!("caller:{}", c.name));
+                }
+            }
+        }
+        if usd_per_hour > 0.0 {
+            for q in upstream_quotas {
+                if q.ok
+                    && q.unit
+                        .as_deref()
+                        .is_some_and(|u| u.eq_ignore_ascii_case("USD"))
+                    && let Some(rem) = q.remaining
+                {
+                    let eta = if rem <= 0.0 {
+                        0
+                    } else {
+                        ((rem / usd_per_hour) * 3600.0).round() as u64
+                    };
+                    consider(eta, format!("{}/{}", q.provider, q.group));
+                }
+            }
+        }
+
+        BurnRate {
+            window_minutes: BURN_RATE_WINDOW_MINS,
+            samples,
+            observed_seconds,
+            unpriced_requests,
+            usd_per_hour,
+            tokens_per_minute,
+            estimated_daily_limit_eta_seconds: best_eta.as_ref().map(|(s, _)| *s),
+            estimated_daily_limit_target: best_eta.map(|(_, t)| t),
+        }
+    }
 }
 
 pub fn compute_burn_rate<'a>(
@@ -2349,138 +2526,11 @@ pub fn compute_burn_rate<'a>(
     upstream_quotas: &[UpstreamQuotaResult],
     now_ms: u128,
 ) -> BurnRate {
-    const WINDOW_MINS: u64 = 60;
-    let since_60m = now_ms.saturating_sub(u128::from(WINDOW_MINS) * 60_000);
-    let day_start = crate::share::utc_day_window(now_ms).0;
-
-    let mut recent_usd = 0.0f64;
-    let mut samples = 0;
-    let mut unpriced_requests = 0;
-    let mut recent_tokens = 0u64;
-    let mut earliest_recent_ms: Option<u128> = None;
-    let mut provider_today_tokens: BTreeMap<&'a str, u64> = BTreeMap::new();
-    let mut caller_today_tokens: BTreeMap<&'a str, u64> = BTreeMap::new();
-
-    for ev in events {
-        let toks = ev.input_tokens.saturating_add(ev.output_tokens);
-        if ev.time_unix_ms >= since_60m {
-            samples += u64::from(!ev.failover);
-            if ev.is_unpriced_usage() {
-                unpriced_requests += 1;
-            }
-            recent_usd += ev.cost_usd;
-            recent_tokens = recent_tokens.saturating_add(toks);
-            earliest_recent_ms = Some(match earliest_recent_ms {
-                Some(prev) => prev.min(ev.time_unix_ms),
-                None => ev.time_unix_ms,
-            });
-        }
-        if ev.time_unix_ms >= day_start {
-            if !ev.provider.is_empty() {
-                *provider_today_tokens
-                    .entry(ev.provider.as_str())
-                    .or_default() += toks;
-            }
-            if let Some(caller) = ev.caller.as_deref() {
-                *caller_today_tokens.entry(caller).or_default() += toks;
-            }
-        }
+    let mut window = BurnRateWindow::new(now_ms);
+    for event in events {
+        window.record(event);
     }
-
-    // A single short request is not a sustained rate. Keep the actual span
-    // for display and use a one-minute floor for burst estimates.
-    let elapsed_mins = match earliest_recent_ms {
-        Some(first) => {
-            let span_ms = now_ms.saturating_sub(first);
-            (span_ms as f64 / 60_000.0).clamp(1.0, WINDOW_MINS as f64)
-        }
-        None => WINDOW_MINS as f64,
-    };
-    let observed_seconds = earliest_recent_ms.map_or(0, |first| {
-        now_ms.saturating_sub(first).div_ceil(1000) as u64
-    });
-    let enough_data = samples >= 2 || observed_seconds >= 60;
-    let tokens_per_minute = if enough_data && recent_tokens > 0 {
-        ((recent_tokens as f64 / elapsed_mins) * 10.0).round() / 10.0
-    } else {
-        0.0
-    };
-    let usd_per_hour = if enough_data && recent_usd > 0.0 {
-        (((recent_usd / elapsed_mins) * 60.0) * 10_000.0).round() / 10_000.0
-    } else {
-        0.0
-    };
-
-    // Estimate shortest time until any configured daily limit is hit at the current burn rate.
-    let mut best_eta: Option<(u64, String)> = None;
-    let mut consider = |eta_secs: u64, target: String| {
-        if best_eta.as_ref().is_none_or(|(cur, _)| eta_secs < *cur) {
-            best_eta = Some((eta_secs, target));
-        }
-    };
-
-    if tokens_per_minute > 0.0 {
-        for p in reg.providers.values().filter(|p| p.enabled) {
-            if p.quota_reset == Some(crate::registry::QuotaReset::Daily)
-                && let Some(limit) = p.quota_limit
-            {
-                let used = provider_today_tokens
-                    .get(p.name.as_str())
-                    .copied()
-                    .unwrap_or(0);
-                let rem = limit.saturating_sub(used);
-                let eta = if rem == 0 {
-                    0
-                } else {
-                    ((rem as f64 / tokens_per_minute) * 60.0).round() as u64
-                };
-                consider(eta, format!("provider:{}", p.name));
-            }
-        }
-        for c in reg.caller_keys.values() {
-            if let Some(limit) = c.daily_tokens {
-                let used = caller_today_tokens
-                    .get(c.name.as_str())
-                    .copied()
-                    .unwrap_or(0);
-                let rem = limit.saturating_sub(used);
-                let eta = if rem == 0 {
-                    0
-                } else {
-                    ((rem as f64 / tokens_per_minute) * 60.0).round() as u64
-                };
-                consider(eta, format!("caller:{}", c.name));
-            }
-        }
-    }
-    if usd_per_hour > 0.0 {
-        for q in upstream_quotas {
-            if q.ok
-                && q.unit
-                    .as_deref()
-                    .is_some_and(|u| u.eq_ignore_ascii_case("USD"))
-                && let Some(rem) = q.remaining
-            {
-                let eta = if rem <= 0.0 {
-                    0
-                } else {
-                    ((rem / usd_per_hour) * 3600.0).round() as u64
-                };
-                consider(eta, format!("{}/{}", q.provider, q.group));
-            }
-        }
-    }
-
-    BurnRate {
-        window_minutes: WINDOW_MINS,
-        samples,
-        observed_seconds,
-        unpriced_requests,
-        usd_per_hour,
-        tokens_per_minute,
-        estimated_daily_limit_eta_seconds: best_eta.as_ref().map(|(s, _)| *s),
-        estimated_daily_limit_target: best_eta.map(|(_, t)| t),
-    }
+    window.report(reg, upstream_quotas)
 }
 
 fn csv_escape(field: &str) -> String {
@@ -3118,7 +3168,7 @@ struct QuotaDiskScan {
     prefix_matches: bool,
     all_replayed: LedgerSnapshot,
     window_replayed: Option<LedgerSnapshot>,
-    window_events: VecDeque<UsageEvent>,
+    burn_window: BurnRateWindow,
     today_totals: Bucket,
     stats: JsonlReadStats,
 }
@@ -3140,9 +3190,8 @@ fn scan_ledger_for_quota(
     let mut prefix_matches = matches_prefix(&all_replayed);
     let window_since = window.since_ms(now);
     let mut window_replayed = window_since.map(|_| LedgerSnapshot::default());
-    let mut window_events = VecDeque::new();
+    let mut burn_window = BurnRateWindow::new(now);
     let mut today_totals = Bucket::default();
-    let window_cutoff = now.saturating_sub(35 * 86_400 * 1_000);
     let today_since = TimeWindow::Today.since_ms(now).unwrap_or_default();
 
     let stats = if let Some(path) = jsonl_path {
@@ -3157,12 +3206,7 @@ fn scan_ledger_for_quota(
             if ev.time_unix_ms >= today_since {
                 today_totals.apply_event(&ev);
             }
-            if ev.time_unix_ms >= window_cutoff {
-                if window_events.len() >= MAX_WINDOW_EVENTS {
-                    window_events.pop_front();
-                }
-                window_events.push_back(ev);
-            }
+            burn_window.record(&ev);
         })
     } else {
         JsonlReadStats::default()
@@ -3173,7 +3217,7 @@ fn scan_ledger_for_quota(
         prefix_matches,
         all_replayed,
         window_replayed,
-        window_events,
+        burn_window,
         today_totals,
         stats,
     }
@@ -3181,7 +3225,7 @@ fn scan_ledger_for_quota(
 
 fn resolve_quota_snapshot_and_health(
     scan: QuotaDiskScan,
-) -> (LedgerSnapshot, VecDeque<UsageEvent>, Bucket, DiskReadHealth) {
+) -> (LedgerSnapshot, BurnRateWindow, Bucket, DiskReadHealth) {
     let state_load = scan.snapshot;
     let stats = scan.stats;
 
@@ -3251,7 +3295,7 @@ fn resolve_quota_snapshot_and_health(
         }
     };
 
-    (selected, scan.window_events, scan.today_totals, disk_health)
+    (selected, scan.burn_window, scan.today_totals, disk_health)
 }
 
 fn load_snapshot(state_path: Option<&Path>, jsonl_path: Option<&Path>) -> LedgerSnapshot {
@@ -3391,7 +3435,7 @@ fn collect_quota_report(
         live_status,
         snap,
         today_totals,
-        window_events,
+        burn_window,
         dir_exists,
         lock_state,
         live_flush,
@@ -3438,10 +3482,10 @@ fn collect_quota_report(
                 continue;
             }
         }
-        let (mut snap, window_events, mut today_totals, disk_health) = if !dir_exists {
+        let (mut snap, burn_window, mut today_totals, disk_health) = if !dir_exists {
             (
                 LedgerSnapshot::default(),
-                VecDeque::new(),
+                BurnRateWindow::new(now),
                 Bucket::default(),
                 DiskReadHealth::Healthy,
             )
@@ -3464,7 +3508,7 @@ fn collect_quota_report(
             live_status,
             snap,
             today_totals,
-            window_events,
+            burn_window,
             dir_exists,
             lock_state,
             live_flush,
@@ -3568,7 +3612,7 @@ fn collect_quota_report(
     {
         br
     } else {
-        compute_burn_rate(window_events.iter(), reg, &upstream_quotas, now)
+        burn_window.report(reg, &upstream_quotas)
     };
 
     // Build a temporary ledger view only when local provider/caller limits exist so alerts
@@ -4409,6 +4453,58 @@ mod tests {
             input_bytes: 120,
             price,
             ttfb_ms: Some(12.5),
+        }
+    }
+
+    #[test]
+    fn burn_rate_retains_all_8300_samples_after_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::try_open(Some(dir.path().to_path_buf())).unwrap();
+        let reg = crate::registry::Registry::default();
+        // Freeze both the event and report timestamps so disk I/O or UTC midnight
+        // cannot change the measured window.
+        let now = now_ms();
+        let entry: UsageEvent = serde_json::from_value(json!({
+            "time_unix_ms": now,
+            "provider": "fixture",
+            "agent": "claude",
+            "client": "claude",
+            "caller": "example",
+            "route": "/v1/messages",
+            "status": 200,
+            "failed": false,
+            "failover": false,
+            "input_bytes": 100,
+            "output_bytes": 70,
+            "input_tokens": 11,
+            "output_tokens": 7,
+            "estimated_input_tokens": 0,
+            "estimated_output_tokens": 0,
+        }))
+        .unwrap();
+        for _ in 0..8_300 {
+            ledger.record_event(entry.clone());
+        }
+        let live = ledger.burn_rate(&reg, &[], now);
+        assert_eq!((live.samples, live.tokens_per_minute), (8_300, 149_400.0));
+        assert!(ledger.shutdown().is_persisted());
+        drop(ledger);
+
+        let scan = scan_ledger_for_quota(
+            Some(&dir.path().join("usage-state.json")),
+            Some(&dir.path().join("usage.jsonl")),
+            TimeWindow::Today,
+            now,
+        );
+        let (snapshot, burn_window, _, health) = resolve_quota_snapshot_and_health(scan);
+        assert_eq!(health, DiskReadHealth::Healthy);
+        assert_eq!(snapshot.totals.requests, 8_300);
+        assert_eq!(snapshot.totals.total_tokens(), 149_400);
+        let disk = burn_window.report(&reg, &[]);
+        let reopened = UsageLedger::try_open(Some(dir.path().to_path_buf())).unwrap();
+        let after_restart = reopened.burn_rate(&reg, &[], now);
+        for burn in [disk, after_restart] {
+            assert_eq!(serde_json::to_value(burn).unwrap(), json!(live));
         }
     }
 
