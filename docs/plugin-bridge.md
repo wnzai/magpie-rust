@@ -125,3 +125,16 @@ The directory must already exist under your home without symlinks. Priority is `
 适配器核对原包摘要，修改 agent.toml 中普通 [model] 表的四项设置，并向 local.env 添加一行公开占位符。无需后台脚本。若已有原版连接、旧版记录或同名变量，请先用原工具断开。恢复记录不复制其他环境变量，但含原始 TOML，请妥善保管。
 
 按 ZYCODE_HOME、PI_HOME、已有的 ~/.zycode、已有的 ~/.pi-python 顺序选目录。只使用用户目录内没有符号链接的现有路径。迁移前先断开。若已切换路径，请将 ZYCODE_HOME 指回原目录再断开。中断后可重试 disconnect，手动修改托管值时会停止写入。改动后请重新启动客户端。
+
+### Nowledge Mem 0.1.2 · local service only
+
+Install the reviewed local archive with `magpie-rust plugin add /path/to/agent-nowledge-mem.tgz`. The native adapter checks the unpacked SHA-256 `403de1e6505512e09bac75d10383d654057eea11e4a8f534732ede8e52e9f7a6` for preview and connect. Use an enabled Nowledge HTTP service on a dedicated 127.0.0.1 port. The adapter accepts loopback services only and never discovers ports or contacts external services. Use a separate loopback gateway with a visible model and optional local keys.
+
+```sh
+magpie-rust agent nowledge-mem preview --service 127.0.0.1:19191 --model demo/alpha
+magpie-rust agent nowledge-mem connect --service 127.0.0.1:19191 --model demo/alpha
+magpie-rust agent nowledge-mem status --service 127.0.0.1:19191
+magpie-rust agent nowledge-mem disconnect --service 127.0.0.1:19191
+```
+
+Preview reads the local service's remote LLM config without writing. Connect owns only `magpie:nowledge-agent` and the default, AI Now and background model pairs. The adapter enables remote mode on connect and restores its previous value on disconnect. Keep the service exclusive during edits because its API lacks conditional writes. A private journal in the selected home records each pending change before POST. Retry the same command after interruption. On drift, restore the expected assignment manually and retry. Finish an interrupted disconnect before reconnecting.

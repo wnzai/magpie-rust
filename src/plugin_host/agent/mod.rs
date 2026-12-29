@@ -16,6 +16,7 @@ mod kilo;
 mod lorca;
 mod meowcode;
 mod nanobot_uebox;
+mod nowledge;
 mod ordered;
 mod pair;
 mod pi_manifest;
@@ -70,8 +71,9 @@ enum Adapter {
     Uebox,
     Zycode,
     UosAi,
+    Nowledge,
 }
-const ALL: [Adapter; 32] = [
+const ALL: [Adapter; 33] = [
     Adapter::Aider,
     Adapter::Deepzora,
     Adapter::ReasonixDesktop,
@@ -104,6 +106,7 @@ const ALL: [Adapter; 32] = [
     Adapter::Uebox,
     Adapter::Zycode,
     Adapter::UosAi,
+    Adapter::Nowledge,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -345,6 +348,12 @@ impl Adapter {
                 entry: "./uebox.agent.js",
                 digest: "694c06c16bec70752adb06e0d7e5b27fbc64027283a8366379f7cdaf96542fdd",
             },
+            Self::Nowledge => Package {
+                id: "nowledge-mem",
+                version: "0.1.2",
+                entry: "./nowledge-mem.agent.js",
+                digest: "403de1e6505512e09bac75d10383d654057eea11e4a8f534732ede8e52e9f7a6",
+            },
             Self::Zycode => Package {
                 id: "zycode",
                 version: "0.2.0",
@@ -398,6 +407,7 @@ impl Adapter {
             Self::Junie => "@magpie-community/agent-junie",
             Self::Nanobot => "@magpie-community/agent-nanobot",
             Self::Uebox => "@magpie-community/agent-uebox",
+            Self::Nowledge => "@magpie-community/agent-nowledge-mem",
             Self::Zycode => "@magpie-community/agent-zycode",
             Self::UosAi => "@magpie-community/agent-uos-ai",
         }
@@ -491,7 +501,8 @@ impl Adapter {
             Self::Meowcode => meowcode::KEYS,
             Self::Agy => agy::KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
-            Self::Zycode
+            Self::Nowledge
+            | Self::Zycode
             | Self::Freehand
             | Self::BestAgent
             | Self::Cowork
@@ -598,6 +609,7 @@ impl Adapter {
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
             Self::Zycode => return Err(IO.into()),
             Self::UosAi => return Err(IO.into()),
+            Self::Nowledge => return Err(IO.into()),
         };
         // Refuse a linked or special parent so a write cannot leave the home.
         let mut parent = home.to_owned();
@@ -735,7 +747,7 @@ impl Adapter {
             Self::UosAi => unreachable!(),
             Self::Meowcode => meowcode::edit(input, addr, model, rows),
             Self::Agy => Err("AGY requires the base settings".into()),
-            Self::Cowork | Self::Junie | Self::Zycode => {
+            Self::Cowork | Self::Junie | Self::Nowledge | Self::Zycode => {
                 unreachable!("catalog adapters use multi-file path")
             }
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
@@ -1053,6 +1065,8 @@ pub(crate) enum Agent {
     /// Configure UOS AI's SQLite model catalogue.
     #[command(name = "uos-ai", subcommand)]
     UosAi(Action),
+    /// Configure a local Nowledge Mem service.
+    NowledgeMem(nowledge::Options),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -1176,7 +1190,7 @@ fn reviewed_adapter(report: &Value) -> Option<Adapter> {
         let p = kind.package();
         if matches!(
             kind,
-            Adapter::Deepzora | Adapter::ReasonixDesktop | Adapter::Zycode
+            Adapter::Deepzora | Adapter::ReasonixDesktop | Adapter::Nowledge | Adapter::Zycode
         ) {
             return report["sha256"] == p.digest
                 && report["version"] == p.version
@@ -1219,6 +1233,9 @@ pub(super) fn install_hint(report: &Value) -> Option<String> {
             return Some("MeowCode requires Windows APPDATA. On Windows run magpie-rust agent meowcode preview --model PROVIDER/MODEL".into());
         }
         return Some(design_elsewhere(kind));
+    }
+    if matches!(kind, Adapter::Nowledge) {
+        return Some("Use agent nowledge-mem preview --service 127.0.0.1:PORT --model PROVIDER/MODEL with a local Nowledge service".into());
     }
     let model = if kind.connect_only() {
         ""
@@ -1703,6 +1720,7 @@ fn apply_at(
                 Adapter::Junie=>"Restart Junie",
                 Adapter::Nanobot=>"Restart nanobot",
                 Adapter::Uebox=>"Restart UEBox",
+                Adapter::Nowledge=> unreachable!(),
                 Adapter::Zycode=>"Restart zycode",
                 Adapter::UosAi=>"Restart UOS AI",
             }}))
@@ -1958,6 +1976,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Junie(a) => (Adapter::Junie, a),
         Agent::Nanobot(a) => (Adapter::Nanobot, a),
         Agent::Uebox(a) => (Adapter::Uebox, a),
+        Agent::NowledgeMem(options) => return nowledge::run(options, home.or_else(std::env::home_dir).ok_or(IO)?),
         Agent::Zycode(a) => (Adapter::Zycode, a),
         Agent::UosAi(a) => (Adapter::UosAi, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),

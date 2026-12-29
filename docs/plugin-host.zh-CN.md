@@ -147,3 +147,16 @@ Apple M5、macOS 26.5.1、Rust 1.100.1 调试构建、Bun 1.5.0。每套预热�
 运行 Rust 回归时，将 `MAGPIE_TEST_BUN` 设为可信 Bun 可执行文件的绝对路径，然后执行 `cargo test --locked --test plugin_host --test mcp --test plugin_bridge`。Ubuntu 的拉取请求和主线任务会校验 Bun 1.5.0，并在运行 Cargo 前设置该变量。未设置时会跳过需要 Bun 的进程测试。
 
 中间件回归覆盖离线断言、请求拦截、guard、扩写后的预算、响应改写和双流隔离。测试在确认账本落盘后核对用量，并在重启网关后再次核对。另有取消、超时和版本回退后旧授权失效的用例。测试使用本地样例，无需 MCP Hub 或外部提供商。
+
+### Nowledge Mem 0.1.2 本地服务适配
+
+用 `magpie-rust plugin add /path/to/agent-nowledge-mem.tgz` 安装已审核的本地原包。Rust 在预览和连接时校验解包摘要。请使用已启用的本地 Nowledge HTTP 服务，并为其指定独占的 127.0.0.1 端口。适配器只接受显式回环地址，不扫描端口，不访问外部服务或真实账号。网关需使用另一个回环端口，允许免密本地访问，且列出指定模型。
+
+```sh
+magpie-rust agent nowledge-mem preview --service 127.0.0.1:19191 --model demo/alpha
+magpie-rust agent nowledge-mem connect --service 127.0.0.1:19191 --model demo/alpha
+magpie-rust agent nowledge-mem status --service 127.0.0.1:19191
+magpie-rust agent nowledge-mem disconnect --service 127.0.0.1:19191
+```
+
+预览只读远程模型配置。连接仅管理 `magpie:nowledge-agent` 和默认、AI Now、后台三组模型选择，并在撤销时恢复远程模式原值。服务缺少条件写入，请在操作期间暂停其他写入。每次提交前，客户端会把待执行的变化原子写入所选主目录的私有恢复文件。中断后使用同一地址重试原命令。发现冲突时先手动恢复预期值，再重试。断开中断时须先完成断开，才能重新连接。
