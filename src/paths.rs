@@ -80,7 +80,7 @@ pub(crate) fn storage_full_message(
 #[allow(dead_code)]
 pub(crate) fn display_io_error(err: &io::Error, path: &Path) -> String {
     storage_full_message(err, Some(path))
-        .unwrap_or_else(|| format!("cannot write {}: {err}", path.display()))
+        .unwrap_or_else(|| format!("cannot write {}: {}", path.display(), strip_temp_path(err)))
         .to_owned()
 }
 
@@ -488,4 +488,12 @@ fn storage_full_message_walks_nested_io_error_chain() {
         assert!(msg.contains("free disk space"));
         assert!(msg.contains("MAGPIE_HOME"));
     }
+}
+
+#[test]
+fn display_io_error_strips_temp_path_in_generic_fallback() {
+    let err = io::Error::other("permission denied at path \"/tmp/.tmp123/usage.jsonl\"");
+    let msg = display_io_error(&err, Path::new("/state/usage.jsonl"));
+    assert!(!msg.contains(".tmp123"));
+    assert!(msg.contains("cannot write /state/usage.jsonl"));
 }

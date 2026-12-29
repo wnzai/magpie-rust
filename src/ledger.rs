@@ -786,14 +786,10 @@ pub fn reset_ledger_dir(dir: &Path) -> Result<(), String> {
     let jsonl_path = dir.join("usage.jsonl");
     let state_path = dir.join("usage-state.json");
 
-    let lock_file = open_lock_file(&lock_path)
-        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
-    let _guard = FileLockGuard::lock_exclusive(&lock_file).map_err(|e| {
-        format!(
-            "cannot acquire exclusive lock on {}: {e}",
-            lock_path.display()
-        )
-    })?;
+    let lock_file =
+        open_lock_file(&lock_path).map_err(|e| crate::paths::display_io_error(&e, &lock_path))?;
+    let _guard = FileLockGuard::lock_exclusive(&lock_file)
+        .map_err(|e| crate::paths::display_io_error(&e, &lock_path))?;
 
     // Check both data files before committing the epoch. A failed reset must
     // not tell a live gateway to discard its counters for an invalid target.
@@ -816,7 +812,7 @@ pub fn reset_ledger_dir(dir: &Path) -> Result<(), String> {
     }
     if state.is_symlink {
         write_snapshot(&state_path, &LedgerSnapshot::default())
-            .map_err(|e| format!("cannot clear {}: {e}", state_path.display()))?;
+            .map_err(|e| crate::paths::display_io_error(&e, &state_path))?;
     } else if state.exists {
         remove_file_resilient(&state_path)
             .map_err(|e| format!("cannot remove {}: {e}", state_path.display()))?;
