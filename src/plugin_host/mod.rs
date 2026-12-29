@@ -427,7 +427,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             allow_usage_day.then_some(day_offset_minutes.unwrap_or(0)),
             lang.as_deref(),
         ),
-        Command::Bun => Ok(bun::report()),
+        Command::Bun => Ok(bun::report().await),
         Command::SetupBun => bun_setup::run().await,
         Command::Unpack {
             archive,

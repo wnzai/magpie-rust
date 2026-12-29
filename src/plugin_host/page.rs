@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -34,6 +34,19 @@ fn bridge(options: &Value, summaries: &Value, lang: Option<&str>) -> String {
     )
 }
 
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| BAD)?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| BAD)?;
+    if bytes.len() > limit {
+        return Err(BAD);
+    }
+    Ok(bytes)
+}
+
 fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
     // Only rewrite the upstream local asset references. Browser-enforced
     // sandbox and CSP apply even to markup outside this supported subset.
@@ -50,28 +63,33 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
         let m = cap.get(0).unwrap();
         out.push_str(&html[start..m.start()]);
         let name = &cap[2];
-        let (mime, bytes) = if name == "_magpie/bridge.js" {
-            ("text/javascript", bridge.as_bytes().to_vec())
+        let mime = if name == "_magpie/bridge.js" {
+            "text/javascript"
         } else {
-            let mime = match name.rsplit('.').next() {
+            match name.rsplit('.').next() {
                 Some("js") => "text/javascript",
                 Some("css") => "text/css",
                 Some("svg") => "image/svg+xml",
                 Some("png") => "image/png",
                 Some("webp") => "image/webp",
                 _ => return Err(BAD),
-            };
-            (mime, fs::read(local(root, name)?).map_err(|_| BAD)?)
+            }
         };
-        if out.len() + bytes.len() > MAX {
+        out.push_str(&format!("{}=\"data:{mime};base64,", &cap[1]));
+        let raw_limit = MAX.saturating_sub(out.len() + 1) / 4 * 3;
+        if out.len() >= MAX {
             return Err(BAD);
         }
-        out.push_str(&format!(
-            "{}=\"data:{};base64,{}\"",
-            &cap[1],
-            mime,
-            STANDARD.encode(bytes)
-        ));
+        if name == "_magpie/bridge.js" {
+            if bridge.len() > raw_limit {
+                return Err(BAD);
+            }
+            STANDARD.encode_string(bridge, &mut out);
+        } else {
+            let bytes = read_bounded(&local(root, name)?, raw_limit)?;
+            STANDARD.encode_string(bytes, &mut out);
+        }
+        out.push('"');
         start = m.end();
     }
     out.push_str(&html[start..]);
@@ -126,7 +144,7 @@ fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
 // Day Card 0.3.9 dynamically requests these assets. Only this reviewed
 // tree gets extra script tags. The same local-only frame rules apply.
 fn page_html(entry: &Path, digest: &str) -> Result<String> {
-    let html = fs::read_to_string(entry).map_err(|_| BAD)?;
+    let html = String::from_utf8(read_bounded(entry, MAX)?).map_err(|_| BAD)?;
     if digest != "f310a7279e93d273cd069094f6dce8976598362d74660cc57d76e3e02e916c3c" {
         return Ok(html);
     }

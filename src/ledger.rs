@@ -2128,38 +2128,33 @@ impl UsageLedger {
     }
 
     pub fn windows_summary_json(&self, now_ms: u128) -> Value {
-        let (today, d7_only, d30_only, all_snap) = {
+        let (events, all_snap) = {
             let state = self.lock_synced(true);
-            let (today, d7_only, d30_only) =
-                Self::collect_window_buckets(&state.window_events, now_ms);
-            (today, d7_only, d30_only, state.snapshot.clone())
+            (state.window_events.clone(), state.snapshot.clone())
         };
+        let (today, d7_only, d30_only) = Self::collect_window_buckets(&events, now_ms);
         Self::windows_summary_from_parts(today, d7_only, d30_only, &all_snap)
     }
 
-    /// Computes `(usage_ledger, usage_windows, burn_rate)` in a single short lock
-    /// acquisition and a single epoch check, releasing the mutex before building
-    /// `serde_json::Value` maps so concurrent SSE completions never stall on `/api/status`.
+    /// Capture totals and shared event references under one lock and epoch check.
+    /// Window aggregation and serialization run after releasing the writer mutex.
     pub fn status_bundle(
         &self,
         reg: &crate::registry::Registry,
         upstream_quotas: &[UpstreamQuotaResult],
         now_ms: u128,
     ) -> (Value, Value, BurnRate) {
-        let (snap, seen_epoch, today, d7_only, d30_only, burn_rate) = {
+        let (snap, seen_epoch, events) = {
             let state = self.lock_synced(true);
-            let snap = state.snapshot.clone();
-            let seen_epoch = state.seen_epoch;
-            let (today, d7_only, d30_only) =
-                Self::collect_window_buckets(&state.window_events, now_ms);
-            let burn_rate = compute_burn_rate(
-                state.window_events.iter().map(Arc::as_ref),
-                reg,
-                upstream_quotas,
-                now_ms,
-            );
-            (snap, seen_epoch, today, d7_only, d30_only, burn_rate)
+            (
+                state.snapshot.clone(),
+                state.seen_epoch,
+                state.window_events.clone(),
+            )
         };
+        let (today, d7_only, d30_only) = Self::collect_window_buckets(&events, now_ms);
+        let burn_rate =
+            compute_burn_rate(events.iter().map(Arc::as_ref), reg, upstream_quotas, now_ms);
         let mut usage_ledger = self.build_status_json_from_snapshot(&snap, seen_epoch);
         if let Some(obj) = usage_ledger.as_object_mut() {
             let by_auth = by_auth_breakdown(reg, &snap);
@@ -2175,13 +2170,8 @@ impl UsageLedger {
         upstream_quotas: &[UpstreamQuotaResult],
         now_ms: u128,
     ) -> BurnRate {
-        let state = self.lock_synced(true);
-        compute_burn_rate(
-            state.window_events.iter().map(Arc::as_ref),
-            reg,
-            upstream_quotas,
-            now_ms,
-        )
+        let events = self.lock_synced(true).window_events.clone();
+        compute_burn_rate(events.iter().map(Arc::as_ref), reg, upstream_quotas, now_ms)
     }
 
     #[allow(dead_code)]

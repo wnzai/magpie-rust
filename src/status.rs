@@ -14,10 +14,7 @@ use std::{
     convert::Infallible,
     io::{self, Write},
     net::SocketAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -141,7 +138,6 @@ pub struct TraceCompletion {
 
 pub struct Recent {
     entries: Mutex<VecDeque<TraceEntry>>,
-    next_seq: AtomicU64,
     tx: broadcast::Sender<TraceEntry>,
 }
 
@@ -150,7 +146,6 @@ impl Default for Recent {
         let (tx, _) = broadcast::channel(128);
         Self {
             entries: Mutex::new(VecDeque::with_capacity(RECENT)),
-            next_seq: AtomicU64::new(1),
             tx,
         }
     }
@@ -182,10 +177,9 @@ impl Recent {
     /// Inserts a request trace into the ring buffer. If `broadcast_now` is true
     /// (for non-streaming / rejected requests), notifies SSE subscribers immediately.
     pub fn push_trace(&self, start: TraceStart, broadcast_now: bool) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let ttfb = round3(start.ttfb_ms);
-        let entry = TraceEntry {
-            seq,
+        let mut entry = TraceEntry {
+            seq: 0,
             time_unix_ms: now_ms(),
             method: start.method,
             path: start.path,
@@ -216,12 +210,16 @@ impl Recent {
         let broadcast = broadcast_now && self.tx.receiver_count() > 0;
         let to_send = broadcast.then(|| entry.clone());
         let mut entries = self.entries.lock().expect("request log poisoned");
+        // A cursor must never skip a slower insert with a lower sequence number.
+        let seq = entries.back().map_or(1, |last| last.seq.saturating_add(1));
+        entry.seq = seq;
         if entries.len() == RECENT {
             entries.pop_front();
         }
         entries.push_back(entry);
         drop(entries);
-        if let Some(entry) = to_send {
+        if let Some(mut entry) = to_send {
+            entry.seq = seq;
             let _ = self.tx.send(entry);
         }
         seq
@@ -307,15 +305,16 @@ impl Recent {
     ) -> (Vec<TraceEntry>, u64) {
         let entries = self.entries.lock().expect("request log poisoned");
         let latest_seq = entries.back().map_or(0, |e| e.seq);
-        let filtered: Vec<TraceEntry> = entries
+        let mut selected: Vec<TraceEntry> = entries
             .iter()
+            .rev()
             .filter(|e| after_seq.is_none_or(|a| e.seq > a))
             .filter(|e| !errors_only || e.is_error())
+            .take(limit.clamp(1, RECENT))
             .cloned()
             .collect();
-        let take = limit.clamp(1, RECENT);
-        let start = filtered.len().saturating_sub(take);
-        (filtered[start..].to_vec(), latest_seq)
+        selected.reverse();
+        (selected, latest_seq)
     }
 
     fn json(&self) -> (Vec<TraceEntry>, Value) {
@@ -702,7 +701,7 @@ pub async fn handler(
             value
         })
         .collect();
-    let history = state.history.lock().unwrap();
+    let history = state.history.lock().unwrap().clone();
     let body = json!({
         "pid": std::process::id(),
         "upstreams": upstreams,
@@ -710,7 +709,7 @@ pub async fn handler(
         "current_provider": history.current_provider,
         "gate": state.gate.as_ref().map(|rx| rx.borrow().mode),
         "failover_count": history.count,
-        "failovers": history.events,
+        "failovers": history.events.iter().map(Arc::as_ref).collect::<Vec<_>>(),
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": state.started.elapsed().as_secs(),
         "config": {
@@ -912,7 +911,9 @@ pub async fn events_handler(
 
     let rx = state.requests.subscribe();
     let (initial, _) = state.requests.list(limit, query.after, errors_only);
-    let stream = sse_trace_stream(initial, rx, errors_only);
+    let shutdown = state.shutdown.clone();
+    let stream = sse_trace_stream(initial, rx, errors_only)
+        .take_until(async move { shutdown.cancelled().await });
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()

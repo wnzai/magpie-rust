@@ -15,11 +15,25 @@ const BAD: &str = "usage ledger could not be read";
 const LARGE: &str = "usage history exceeds the page snapshot limit; refusing to truncate";
 
 fn read_events(path: &Path) -> Result<Vec<UsageEvent>> {
-    let meta = match path.symlink_metadata() {
-        Ok(m) => m,
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
         _ => return Err(BAD),
     };
+    let meta = file.metadata().map_err(|_| BAD)?;
     if !meta.is_file() {
         return Err("usage ledger is not a regular file");
     }
@@ -27,9 +41,7 @@ fn read_events(path: &Path) -> Result<Vec<UsageEvent>> {
         return Err(LARGE);
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .map_err(|_| BAD)?
-        .take(MAX_LEDGER_BYTES + 1)
+    file.take(MAX_LEDGER_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| BAD)?;
     if bytes.len() as u64 > MAX_LEDGER_BYTES {

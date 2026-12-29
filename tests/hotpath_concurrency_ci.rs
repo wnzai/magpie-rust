@@ -27,7 +27,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::Request,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::post,
 };
@@ -44,12 +44,23 @@ fn magpie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_magpie-rust")
 }
 
+const CLIENT_ENV: [&str; 5] = [
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "OPENCODE_CONFIG",
+    "GEMINI_CLI_HOME",
+];
+
 fn clean_std_cmd(home: &Path) -> StdCommand {
     let mut cmd = StdCommand::new(magpie_bin());
     for (k, _) in std::env::vars() {
         if k.starts_with("MAGPIE_RUST_") {
             cmd.env_remove(k);
         }
+    }
+    for key in CLIENT_ENV {
+        cmd.env_remove(key);
     }
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
@@ -65,6 +76,9 @@ fn clean_tokio_cmd(home: &Path) -> Command {
         if k.starts_with("MAGPIE_RUST_") {
             cmd.env_remove(k);
         }
+    }
+    for key in CLIENT_ENV {
+        cmd.env_remove(key);
     }
     cmd.env("HOME", home)
         .env("USERPROFILE", home)
@@ -533,6 +547,230 @@ async fn hotpath_72_concurrent_mixed_protocol_sse_and_exact_ledger_accounting() 
         .map(|l| serde_json::from_str::<Value>(l).expect("valid jsonl line"))
         .collect();
     assert_eq!(valid_lines.len(), 72);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_streams_json_and_failover_preserve_wire_and_ledger_at_60_concurrency() {
+    const CLIENT_REQUESTS: u64 = 60;
+    const FAILOVER_ATTEMPTS: u64 = 20;
+    const CHAT_JSON: &str = r#"{"id":"chat-json","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"Tokyo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}"#;
+
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                match headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    Some("Bearer mock-429") => {
+                        (StatusCode::TOO_MANY_REQUESTS, "{}").into_response()
+                    }
+                    Some("Bearer mock-503") => {
+                        (StatusCode::SERVICE_UNAVAILABLE, "{}").into_response()
+                    }
+                    _ if body["stream"] == true => {
+                        fragmented_sse_response(CHAT_SSE_WITH_TOOLS, &[13, 23, 3])
+                    }
+                    _ => ([(header::CONTENT_TYPE, "application/json")], CHAT_JSON).into_response(),
+                }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(|| async { fragmented_sse_response(MESSAGES_SSE_WITH_TOOLS, &[17, 7, 37]) }),
+        )
+        .route(
+            "/v1/responses",
+            post(|| async { fragmented_sse_response(RESPONSES_SSE_WITH_TOOLS, &[23, 4, 43]) }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let doctor: Value = serde_json::from_str(&run_cli_ok(
+        home.path(),
+        &["doctor", "--offline", "--clients-only", "--json"],
+    ))
+    .unwrap();
+    let client_paths = doctor["client_paths"].as_object().unwrap();
+    assert_eq!(client_paths.len(), 4);
+    assert!(
+        client_paths
+            .values()
+            .all(|value| std::path::Path::new(value.as_str().unwrap()).starts_with(home.path()))
+    );
+    for (name, key) in [
+        ("primary-429", "mock-429"),
+        ("primary-503", "mock-503"),
+        ("backup", "mock-backup"),
+    ] {
+        run_cli_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                "openai",
+                "--base-url",
+                &upstream,
+                "--api-key",
+                key,
+            ],
+        );
+    }
+    for code in [429, 503] {
+        run_cli_ok(
+            home.path(),
+            &[
+                "group",
+                "add",
+                &format!("burst-{code}"),
+                &format!("models=primary-{code}/gpt-4o,backup/gpt-4o"),
+                "routing=failover",
+            ],
+        );
+    }
+    let mut gw = TestGateway::start(
+        home.path(),
+        &[
+            "--upstream",
+            &upstream,
+            "--duplicate-window-ms",
+            "0",
+            "--failover-on-5xx",
+        ],
+    )
+    .await;
+    let client = http_client();
+    let start = Arc::new(tokio::sync::Barrier::new(CLIENT_REQUESTS as usize));
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..CLIENT_REQUESTS {
+        let variant = i % 6;
+        let (path, model, expected) = match variant {
+            1 => (
+                "/v1/messages",
+                "claude-sonnet-4-20250514",
+                MESSAGES_SSE_WITH_TOOLS,
+            ),
+            2 => ("/v1/responses", "gpt-4o", RESPONSES_SSE_WITH_TOOLS),
+            3 => ("/v1/chat/completions", "gpt-4o", CHAT_JSON.as_bytes()),
+            4 => (
+                "/v1/chat/completions",
+                "group/burst-429",
+                CHAT_SSE_WITH_TOOLS,
+            ),
+            5 => (
+                "/v1/chat/completions",
+                "group/burst-503",
+                CHAT_SSE_WITH_TOOLS,
+            ),
+            _ => ("/v1/chat/completions", "gpt-4o", CHAT_SSE_WITH_TOOLS),
+        };
+        let start = Arc::clone(&start);
+        let client = client.clone();
+        let url = gw.url(path);
+        requests.spawn(async move {
+            let prompt = format!("burst request {i}");
+            let mut body = json!({"model":model, "stream":variant != 3});
+            if variant == 2 {
+                body["input"] = json!(prompt);
+            } else {
+                body["messages"] = json!([{"role":"user","content":prompt}]);
+                body["max_tokens"] = json!(128);
+            }
+            start.wait().await;
+            let response = client
+                .post(url)
+                .header("idempotency-key", format!("burst-{i}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "request {i}");
+            if variant >= 4 {
+                assert_eq!(response.headers()["x-magpie-provider"], "backup");
+            }
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                expected,
+                "request {i}"
+            );
+        });
+    }
+    while let Some(result) = requests.join_next().await {
+        result.unwrap();
+    }
+
+    let status: Value = timeout(Duration::from_secs(5), async {
+        loop {
+            let status: Value = client
+                .get(gw.url("/api/status?flush=true"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let recent = status["recent_requests"].as_array().unwrap();
+            if recent.len() == CLIENT_REQUESTS as usize
+                && recent.iter().all(|row| row["output_tokens"] == 50)
+                && status["usage_ledger"]["totals"]["success"] == CLIENT_REQUESTS
+                && status["usage_ledger"]["disk_synced"] == true
+            {
+                break status;
+            }
+        }
+    })
+    .await
+    .expect("ledger did not settle");
+    let totals = &status["usage_ledger"]["totals"];
+    assert_eq!(totals["requests"], CLIENT_REQUESTS + FAILOVER_ATTEMPTS);
+    assert_eq!(totals["errors"], FAILOVER_ATTEMPTS);
+    assert_eq!(totals["status_429"], 10);
+    assert_eq!(totals["input_tokens"], 6_300);
+    assert_eq!(totals["output_tokens"], 3_000);
+    assert_eq!(status["usage_ledger"]["dropped_events"], 0);
+    let recent = status["recent_requests"].as_array().unwrap();
+    assert!(
+        recent
+            .iter()
+            .zip(1..=CLIENT_REQUESTS)
+            .all(|(row, seq)| row["seq"] == seq)
+    );
+    assert!(recent.iter().all(|row| row["status"] == 200));
+    assert_eq!(
+        recent
+            .iter()
+            .map(|row| row["input_tokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        6_300
+    );
+    let jsonl = fs::read_to_string(config_dir(home.path()).join("usage.jsonl")).unwrap();
+    let attempts: Vec<Value> = jsonl
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        attempts.len(),
+        (CLIENT_REQUESTS + FAILOVER_ATTEMPTS) as usize
+    );
+    for code in [429, 503] {
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|row| row["failover"] == true && row["status"] == code)
+                .count(),
+            10
+        );
+    }
+    gw.child.kill().await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 // =========================================================================

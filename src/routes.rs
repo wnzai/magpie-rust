@@ -4,6 +4,7 @@ use reqwest::{Response, Url};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -71,26 +72,21 @@ impl Config {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct History {
     pub current: Option<String>,
     pub current_provider: Option<String>,
     pub count: u64,
-    pub events: VecDeque<Value>,
+    pub events: VecDeque<Arc<Value>>,
 }
 impl History {
-    pub fn change(&mut self, from: &Url, to: &Url, reason: &str) {
-        self.count += 1;
+    pub fn change(history: &Mutex<Self>, from: &Url, to: &Url, reason: &str) {
         let event = json!({"event":"failover","from":from.origin().ascii_serialization(),"to":to.origin().ascii_serialization(),"reason":reason,"time_unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()});
-        crate::paths::write_stderr_line(&event);
-        if self.events.len() == 20 {
-            self.events.pop_front();
-        }
-        self.events.push_back(event);
+        Self::record(history, event);
     }
 
     pub fn change_named(
-        &mut self,
+        history: &Mutex<Self>,
         from: &Url,
         to: &Url,
         reason: &str,
@@ -98,7 +94,6 @@ impl History {
         provider_from: &str,
         provider_to: &str,
     ) {
-        self.count += 1;
         let event = json!({
             "event": "failover",
             "from": from.origin().ascii_serialization(),
@@ -109,11 +104,20 @@ impl History {
             "reason": reason,
             "time_unix_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
         });
-        crate::paths::write_stderr_line(&event);
-        if self.events.len() == 20 {
-            self.events.pop_front();
+        Self::record(history, event);
+    }
+
+    fn record(history: &Mutex<Self>, event: Value) {
+        let event = Arc::new(event);
+        {
+            let mut history = history.lock().unwrap();
+            history.count += 1;
+            if history.events.len() == 20 {
+                history.events.pop_front();
+            }
+            history.events.push_back(Arc::clone(&event));
         }
-        self.events.push_back(event);
+        crate::paths::write_stderr_json(event.as_ref());
     }
 }
 
