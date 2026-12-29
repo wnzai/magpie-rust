@@ -84,7 +84,152 @@ pub(crate) enum Action {
     /// Add the optional role selector to matching Agent tools in a Chat request.
     Prepare,
     /// Resolve an assistant message's complete tool calls without running any tool.
-    Route,
+    Route {
+        /// Read a complete Chat Completions event stream from stdin.
+        #[arg(long)]
+        sse: bool,
+    },
+}
+
+#[derive(Default)]
+struct Call {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+    function: bool,
+}
+
+fn stream_message(bytes: &[u8]) -> Result<Value, &'static str> {
+    const INVALID: &str = "Invalid or incomplete Chat SSE";
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|_| INVALID)?
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut calls = std::collections::BTreeMap::<u64, Call>::new();
+    let mut finished = false;
+    let mut done = false;
+    let mut start = 0;
+    for (offset, line) in raw.match_indices('\n') {
+        if offset == start {
+            start += line.len();
+            continue;
+        }
+        if raw.as_bytes()[offset - 1] != b'\n' {
+            continue;
+        }
+        let event = &raw[start..offset];
+        start = offset + 1;
+        if event.lines().any(|line| {
+            line.strip_prefix("event:")
+                .is_some_and(|v| v.trim() == "error")
+        }) {
+            return Err(INVALID);
+        }
+        let Some((_, data)) = crate::privacy::parse_sse_event(event) else {
+            if event
+                .lines()
+                .all(|line| line.is_empty() || line.starts_with(':'))
+            {
+                continue;
+            }
+            return Err(INVALID);
+        };
+        if done {
+            return Err(INVALID);
+        }
+        if data == "[DONE]" {
+            if !finished {
+                return Err(INVALID);
+            }
+            done = true;
+            continue;
+        }
+        let Ok((chunk, false)) = parse_json_checking_duplicates(data.as_bytes()) else {
+            return Err(INVALID);
+        };
+        if !chunk["error"].is_null() || chunk["type"] == "error" {
+            return Err(INVALID);
+        }
+        let choices = chunk["choices"].as_array().ok_or(INVALID)?;
+        if choices.is_empty() && chunk["usage"].is_object() {
+            continue;
+        }
+        let [choice] = choices.as_slice() else {
+            return Err(INVALID);
+        };
+        let delta = &choice["delta"];
+        if finished
+            || choice["index"] != 0
+            || !delta.is_object()
+            || (!delta["role"].is_null() && delta["role"] != "assistant")
+        {
+            return Err(INVALID);
+        }
+        if !delta["tool_calls"].is_null() {
+            for part in delta["tool_calls"].as_array().ok_or(INVALID)? {
+                let index = part["index"].as_u64().ok_or(INVALID)?;
+                let call = calls.entry(index).or_default();
+                if !part["id"].is_null() {
+                    let id = part["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or(INVALID)?;
+                    if call.id.replace(id.to_owned()).is_some() {
+                        return Err(INVALID);
+                    }
+                }
+                if !part["type"].is_null() {
+                    if part["type"] != "function" {
+                        return Err(INVALID);
+                    }
+                    call.function = true;
+                }
+                let f = &part["function"];
+                if !f.is_null() && !f.is_object() {
+                    return Err(INVALID);
+                }
+                for (key, target) in [("name", &mut call.name), ("arguments", &mut call.arguments)]
+                {
+                    if !f[key].is_null() {
+                        target.push_str(f[key].as_str().ok_or(INVALID)?)
+                    }
+                }
+            }
+        }
+        if !choice["finish_reason"].is_null() {
+            if choice["finish_reason"]
+                != if calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                }
+            {
+                return Err(INVALID);
+            }
+            finished = true;
+        }
+    }
+    if !done || !raw[start..].lines().all(|line| line.starts_with(':')) {
+        return Err(INVALID);
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut tools = Vec::new();
+    for (expected, (index, call)) in calls.into_iter().enumerate() {
+        let id = call.id.ok_or(INVALID)?;
+        if index != expected as u64
+            || !call.function
+            || call.name.is_empty()
+            || !ids.insert(id.clone())
+            || !matches!(
+                parse_json_checking_duplicates(call.arguments.as_bytes()),
+                Ok((Value::Object(_), false))
+            )
+        {
+            return Err(INVALID);
+        }
+        tools.push(json!({"id":id,"type":"function","function":{"name":call.name,"arguments":call.arguments}}));
+    }
+    Ok(json!({"role":"assistant","tool_calls":tools}))
 }
 
 impl Action {
@@ -98,7 +243,11 @@ impl Action {
         if bytes.len() as u64 > LIMIT {
             return Err("Kimi input exceeds 8 MiB".into());
         }
-        let Ok((mut input, false)) = parse_json_checking_duplicates(&bytes) else {
+        let mut input = if matches!(self, Self::Route { sse: true }) {
+            stream_message(&bytes)?
+        } else if let Ok((value, false)) = parse_json_checking_duplicates(&bytes) {
+            value
+        } else {
             return Err("Expected one JSON object without duplicate keys".into());
         };
         if !input.is_object() {
@@ -116,7 +265,7 @@ impl Action {
                 }
                 input
             }
-            Self::Route => {
+            Self::Route { .. } => {
                 if input["role"] != "assistant" {
                     return Err("Expected a complete assistant message".into());
                 }

@@ -2029,7 +2029,7 @@ impl<'a> Iterator for SseFrames<'a> {
     }
 }
 
-fn parse_sse_event(raw: &str) -> Option<(Option<&str>, Cow<'_, str>)> {
+pub(crate) fn parse_sse_event(raw: &str) -> Option<(Option<&str>, Cow<'_, str>)> {
     let mut event_name = None;
     let mut data: Option<Cow<'_, str>> = None;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
