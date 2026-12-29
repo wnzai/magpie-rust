@@ -89,4 +89,6 @@ Installation verifies the archive and manifest before publishing a new directory
 
 [ChatCut and OpenFish · 原版插件接线与恢复](agent-chatcut-openfish.md)
 
+[Reeve · 逐项合并模型与恢复默认值](agent-reeve.md)
+
 [PiG and Pine · 同时配置模型目录与启动模型](agent-pair.md)

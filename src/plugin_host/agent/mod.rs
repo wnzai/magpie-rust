@@ -12,6 +12,7 @@ mod lorca;
 mod ordered;
 mod pair;
 mod pi_manifest;
+mod reeve;
 mod wave;
 use super::{source, state_path};
 use crate::paths;
@@ -43,9 +44,10 @@ enum Adapter {
     OpenFish,
     Pig,
     Pine,
+    Reeve,
     Wave,
 }
-const ALL: [Adapter; 17] = [
+const ALL: [Adapter; 18] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -62,6 +64,7 @@ const ALL: [Adapter; 17] = [
     Adapter::OpenFish,
     Adapter::Pig,
     Adapter::Pine,
+    Adapter::Reeve,
     Adapter::Wave,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
@@ -177,6 +180,12 @@ impl Adapter {
                 entry: "./pig.agent.js",
                 digest: "313b0e2e4151f3029a8cd56d47b04f4cab4a975cc7d965341bbcd5a00fdbbe51",
             },
+            Self::Reeve => Package {
+                id: "reeve",
+                version: "0.1.0",
+                entry: "./reeve.agent.js",
+                digest: "2ae1a1d3fbb09c05816362518f57d40ad5a13d3b3c64e9717a17765bca295444",
+            },
             Self::Pine => Package {
                 id: "pine",
                 version: "0.1.0",
@@ -253,6 +262,7 @@ impl Adapter {
             Self::OpenFish => "@magpie-community/agent-openfish",
             Self::Pig => "@magpie-community/agent-pig",
             Self::Pine => "@magpie-community/agent-pine",
+            Self::Reeve => "@magpie-community/agent-reeve",
             Self::Wave => "@magpie-community/agent-wave",
         }
     }
@@ -293,6 +303,7 @@ impl Adapter {
                 | Self::OpenFish
                 | Self::Pig
                 | Self::Pine
+                | Self::Reeve
                 | Self::Wave
         )
     }
@@ -300,6 +311,14 @@ impl Adapter {
     fn refreshable(self) -> bool {
         self.reads_catalog()
     }
+    fn catalog(self, reg: &crate::registry::Registry) -> Result<Value, &'static str> {
+        let mut catalog = crate::model_catalog(reg, Some(self.package().id), false, None);
+        if matches!(self, Self::Reeve) {
+            reeve::prices(reg, catalog["data"].as_array_mut().ok_or(IO)?);
+        }
+        Ok(catalog)
+    }
+
     fn keys(self) -> &'static [json_keys::Path] {
         match self {
             Self::Rhino => &RHINO_KEYS,
@@ -314,6 +333,7 @@ impl Adapter {
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::ChatCut
             | Self::OpenFish
+            | Self::Reeve
             | Self::Aider
             | Self::Freefall
             | Self::Bub
@@ -363,6 +383,7 @@ impl Adapter {
             Self::OpenFish => (&[".openfish"], "config.json"),
             Self::Pig => return pair::pig_path(home),
             Self::Pine => (&[".pine"], "models.json"),
+            Self::Reeve => (&[".config", "reeve"], "models.json"),
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
@@ -479,6 +500,7 @@ impl Adapter {
     ) -> Result<(String, Value), String> {
         match self {
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
+            Self::Reeve => reeve::edit(input, addr, model, rows),
             Self::Lorca => self.lorca_edit(input, addr, rows, lorca::created_at(input)),
             Self::DesignWindows | Self::DesignMac => {
                 let mode = self.design().ok_or(IO)?;
@@ -673,6 +695,7 @@ impl Adapter {
                 let refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
                 json_keys::restore(original, applied, current, &refs)
             }
+            Self::Reeve => reeve::restore(original, applied, current),
             Self::Lorca => {
                 self.check_format(current)?;
                 json_keys::restore(
@@ -735,6 +758,9 @@ pub(crate) enum Agent {
     /// Connect Pine models and startup settings together.
     #[command(subcommand)]
     Pine(Action),
+    /// Connect Reeve models and defaultModel.
+    #[command(subcommand)]
+    Reeve(Action),
     /// Static adapter for @magpie-community/agent-openfish 0.1.0.
     #[command(name = "openfish", subcommand)]
     OpenFish(Action),
@@ -940,13 +966,13 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
         }
         if kind.reads_catalog() {
             // The rows /v1/models serves, read from the local registry only.
-            let catalog = crate::model_catalog(&reg, Some(kind.package().id), false, None);
+            let catalog = kind.catalog(&reg)?;
             return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
         }
     }
     if kind.reads_catalog() && matches!(action, Action::Status) {
         let reg = crate::registry::load().map_err(|_| "cannot read the gateway registry")?;
-        let catalog = crate::model_catalog(&reg, Some(kind.package().id), false, None);
+        let catalog = kind.catalog(&reg)?;
         return apply_rows(kind, action, home, catalog["data"].as_array().ok_or(IO)?);
     }
     apply(kind, action, home)
@@ -1018,7 +1044,8 @@ fn apply_at(
         // Removing a card can leave the remaining entries byte-identical.
         // In that case the former file also matches the smaller subset.
         if (kind.restore(original, &r.applied, text).is_err()
-            || (kind.design().is_some() && design_entries(text)? == design_entries(&prior)?))
+            || (kind.design().is_some() && design_entries(text)? == design_entries(&prior)?)
+            || (matches!(kind, Adapter::Reeve) && reeve::matches_prior(text, &prior, &r.applied)?))
             && kind.restore(original, &prior, text).is_ok()
         {
             r.applied = prior;
@@ -1082,6 +1109,16 @@ fn apply_at(
                 if stale {
                     report["state"] = json!("stale");
                     report["refresh"] = json!(LORCA_REFRESH);
+                }
+            }
+            if matches!(kind, Adapter::Reeve) && state == "configured" {
+                let r = saved.as_ref().ok_or(IO)?;
+                let original = r.original.as_deref().unwrap_or_default();
+                let clean = kind.restore(original, &r.applied, text)?;
+                let stale = reeve::stale(&clean, text, rows)?;
+                report["refresh_required"] = json!(stale);
+                if stale {
+                    report["state"] = json!("stale");
                 }
             }
             if matches!(kind, Adapter::ChatCut | Adapter::OpenFish) && state == "configured" {
@@ -1187,6 +1224,7 @@ fn apply_at(
                 Adapter::ChatCut=>"Start a new ChatCut session",
                 Adapter::OpenFish=>"Restart OpenFish",
                 Adapter::Pig | Adapter::Pine=> "Start a fresh session",
+                Adapter::Reeve=>"Reeve reloads models on the next turn",
                 Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
             }}))
         }
@@ -1220,7 +1258,7 @@ fn apply_at(
             // Rebuild the dynamic set from a clean copy in memory. This
             // removes obsolete overflow entries without touching user models.
             let cleaned;
-            let input = if matches!(kind, Adapter::OpenFish | Adapter::ChatCut) {
+            let input = if matches!(kind, Adapter::OpenFish | Adapter::ChatCut | Adapter::Reeve) {
                 if !text.is_empty() {
                     kind.check_format(text)?;
                 }
@@ -1382,6 +1420,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::OpenFish(a) => (Adapter::OpenFish, a),
         Agent::Pig(a) => (Adapter::Pig,a),
         Agent::Pine(a) => (Adapter::Pine,a),
+        Agent::Reeve(a) => (Adapter::Reeve,a),
         Agent::Wave(a) => (Adapter::Wave, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (

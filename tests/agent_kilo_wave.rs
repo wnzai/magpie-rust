@@ -84,7 +84,7 @@ async fn upstream() -> std::net::SocketAddr {
         post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer synthetic");
             let text = body["messages"].to_string();
-            let reply = if text.contains("KILO_TICKET") {
+            let reply = if text.contains("KILO_TICKET") || text.contains("REEVE_TICKET") {
                 "Receipt-K"
             } else if text.contains("WAVE_TICKET") {
                 "Receipt-W"
@@ -577,4 +577,128 @@ fn openfish_refuses_an_unrelated_home_before_writing() {
             assert!(!h.path().join(".openfish").exists());
         }
     }
+}
+
+#[tokio::test]
+async fn original_reeve_loopback() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    unpack(
+        h,
+        Path::new(&dist),
+        "agent-reeve.tgz",
+        "2ae1a1d3fbb09c05816362518f57d40ad5a13d3b3c64e9717a17765bca295444",
+        "sha512-/KwRQtPaMu1HhgGElYEeGRNF2XRwDNxKZmTshPBR9MqGlcZMuZTYCvnE5YGnuwRKTjyI5DFbosvlh4fYbEXrYw==",
+    );
+    let up = upstream().await;
+    let provider = |models: &str| {
+        cli(
+            h,
+            &[
+                "provider",
+                "add",
+                "demo",
+                "--base-url",
+                &format!("http://{up}"),
+                "--api-key",
+                "synthetic",
+                "--models",
+                models,
+            ],
+            true,
+        )
+    };
+    provider("alpha,beta");
+    cli(
+        h,
+        &[
+            "price",
+            "set",
+            "demo/alpha",
+            "--input",
+            "0.3",
+            "--output",
+            "1.2",
+        ],
+        true,
+    );
+    let (_gw, addr) = gateway(h).await;
+    let path = h.join(".config/reeve/models.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let run = |verb, model, ok| {
+        cli(
+            h,
+            &["agent", "reeve", verb, "--model", model, "--listen", &addr],
+            ok,
+        )
+    };
+    let original = r#"{"defaultModel":"own", "models":{"own": {"source":"reeve","id":"own","apiKey":"TEST_PRIVATE"},"other":{"id":"other"}}}"#;
+    for bad in [
+        original.replace("own", "demo/alpha"),
+        original.replace("other", "demo/beta"),
+    ] {
+        fs::write(&path, &bad).unwrap();
+        run("preview", "demo/alpha", false);
+        run("connect", "demo/alpha", false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+    fs::write(&path, original).unwrap();
+    run("preview", "demo/alpha", true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    run("connect", "demo/alpha", true);
+    let first = fs::read_to_string(&path).unwrap();
+    run("connect", "demo/alpha", true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    let doc: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(doc["models"]["demo/alpha"]["inputPrice"], 0.3);
+    assert_eq!(doc["models"]["demo/beta"]["provider"], "openai-compatible");
+    let base = doc["gateway"]["baseUrl"].as_str().unwrap();
+    assert_eq!(base, format!("http://{addr}/agent/reeve/v1"));
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = json!({
+        "model":doc["defaultModel"],
+        "messages":[{"role":"user","content":"REEVE_TICKET"}]
+    });
+    let reply: Value = http
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(doc["gateway"]["apiKey"].as_str().unwrap())
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-K");
+    assert!(attributed(h, "reeve", "Reeve"));
+    let add = |s: &str| s.replace(r#""own": {"#, r#""added":{"id":"added"},"own": {"#);
+    fs::write(&path, add(&first)).unwrap();
+    provider("beta,gamma");
+    assert_eq!(json_out(h, &["agent", "reeve", "status"])["state"], "stale");
+    let collision = add(&first).replace("added", "demo/gamma");
+    fs::write(&path, &collision).unwrap();
+    run("preview", "demo/beta", false);
+    run("connect", "demo/beta", false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), collision);
+    fs::write(&path, add(&first)).unwrap();
+    run("connect", "demo/beta", true);
+    let refreshed = fs::read_to_string(&path).unwrap();
+    assert!(!refreshed.contains("demo/alpha"));
+    assert!(refreshed.contains("demo/gamma"));
+    let changed = refreshed.replace("openai-compatible", "manual");
+    fs::write(&path, &changed).unwrap();
+    assert_eq!(
+        json_out(h, &["agent", "reeve", "status"])["state"],
+        "conflict"
+    );
+    cli(h, &["agent", "reeve", "disconnect"], false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    fs::write(&path, refreshed).unwrap();
+    cli(h, &["agent", "reeve", "disconnect"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), add(original));
 }
