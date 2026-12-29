@@ -151,7 +151,10 @@ fn page_html(entry: &Path, digest: &str) -> Result<String> {
     if digest == RESPIRE {
         let script = entry.parent().ok_or(BAD)?.join("settings.js");
         let js = String::from_utf8(read_bounded(&script, MAX)?).map_err(|_| BAD)?;
+        // The opaque frame disallows form submission. Run the original
+        // validation on a local button click without granting allow-forms.
         let js = js
+            .replace("$('form').onsubmit", "$('save').onclick")
             .replace(
                 "配置已读取。这里不检测 Runtime 连接状态。",
                 "离线预览。仅在本页试填，不会连接记忆服务。",
@@ -161,7 +164,9 @@ fn page_html(entry: &Path, digest: &str) -> Result<String> {
                 "已在本页试用。关闭即失效，未写入配置。",
             );
         fs::write(script, js).map_err(|_| BAD)?;
-        let mut html = html.replace("保存配置", "仅在本页试用");
+        let mut html = html
+            .replace("保存配置", "仅在本页试用")
+            .replace(r#"type="submit""#, r#"type="button""#);
         for suffix in ["", "/releases", "/blob/main/docs/runtime.md"] {
             let link = format!(r#"href="https://github.com/risense-ai/respire-cli{suffix}""#);
             html = html.replace(&link, r#"aria-disabled="true""#);
@@ -355,4 +360,29 @@ fn only_reviewed_coding_daily_can_replace_the_background_hook() {
     assert!(check_permissions(&daily, CODING_DAILY).is_ok());
     assert!(check_permissions(&daily, "different").is_err());
     assert!(usage_granted(&daily, true).is_err());
+}
+
+#[test]
+fn respire_preview_uses_local_validation_only_on_the_reviewed_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = dir.path().join("settings.html");
+    let script = dir.path().join("settings.js");
+    let original = r#"<a href="https://github.com/risense-ai/respire-cli">docs</a><button type="submit">保存配置</button>"#;
+    let js = "$('form').onsubmit = () => '配置已保存，将用于后续请求。'";
+    fs::write(&entry, original).unwrap();
+    fs::write(&script, js).unwrap();
+    assert_eq!(page_html(&entry, "different").unwrap(), original);
+    assert_eq!(fs::read_to_string(&script).unwrap(), js);
+    assert!(frame(original, dir.path(), "").is_err());
+    let adapted = page_html(&entry, RESPIRE).unwrap();
+    assert!(!adapted.contains("href="));
+    assert!(adapted.contains(r#"type="button""#));
+    let handler = fs::read_to_string(&script).unwrap();
+    assert!(handler.contains("$('save').onclick"));
+    assert!(handler.contains("未写入配置"));
+    assert!(
+        !frame(&adapted, dir.path(), "")
+            .unwrap()
+            .contains("allow-forms")
+    );
 }
