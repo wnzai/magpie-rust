@@ -1,6 +1,7 @@
 //! Static adapters for reviewed Magpie agent packages.
 //! Never interpret agent JavaScript or accept configuration paths from a package.
 mod aemeath;
+mod agy;
 mod aider_yaml;
 mod bub_yaml;
 mod catalog_rows;
@@ -11,6 +12,7 @@ mod freefall_toml;
 mod json_keys;
 mod kilo;
 mod lorca;
+mod meowcode;
 mod ordered;
 mod pair;
 mod pi_manifest;
@@ -53,8 +55,10 @@ enum Adapter {
     Wave,
     Freehand,
     BestAgent,
+    Meowcode,
+    Agy,
 }
-const ALL: [Adapter; 22] = [
+const ALL: [Adapter; 24] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -77,6 +81,8 @@ const ALL: [Adapter; 22] = [
     Adapter::Wave,
     Adapter::Freehand,
     Adapter::BestAgent,
+    Adapter::Meowcode,
+    Adapter::Agy,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -270,6 +276,18 @@ impl Adapter {
                 entry: "./best-agent.agent.js",
                 digest: "1706926a7348e67bdbeb0904b74d58fe8c777fa4a0f82b830bca4a0e67deb1ee",
             },
+            Self::Meowcode => Package {
+                id: "meowcode",
+                version: "0.1.0",
+                entry: "./meowcode.agent.js",
+                digest: "b2d187c415971773afec555a5976656495a7b732758b31ef46eb4b6a89ed1db5",
+            },
+            Self::Agy => Package {
+                id: "agy",
+                version: "0.2.1",
+                entry: "./agy.agent.js",
+                digest: "4cc4187c7d61034d0e23055fa64e8e7a07efc888fcbd7ea97870dcad26c05c6b",
+            },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -303,6 +321,8 @@ impl Adapter {
             Self::Wave => "@magpie-community/agent-wave",
             Self::Freehand => "@magpie-community/agent-freehand",
             Self::BestAgent => "@magpie-community/agent-best-agent",
+            Self::Meowcode => "@magpie-community/agent-meowcode",
+            Self::Agy => "@magpie-community/agent-agy",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -348,6 +368,8 @@ impl Adapter {
                 | Self::Aemeath
                 | Self::Reeve
                 | Self::Wave
+                | Self::Meowcode
+                | Self::Agy
         )
     }
     /// Agents whose binding a later connect may replace in place.
@@ -375,6 +397,8 @@ impl Adapter {
             Self::Finch => finch::KEYS,
             Self::Aemeath => aemeath::KEYS,
             Self::Wave => &WAVE_KEYS,
+            Self::Meowcode => meowcode::KEYS,
+            Self::Agy => agy::KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::Freehand
             | Self::BestAgent
@@ -436,6 +460,12 @@ impl Adapter {
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             Self::Freehand => (&[".freehand"], "config.json"),
             Self::BestAgent => (&[".best-agent"], "provider.json"),
+            Self::Meowcode => {
+                appdata = meowcode_appdata(home, roaming)?;
+                owned = appdata.iter().map(String::as_str).collect();
+                (&owned, "magpie.json")
+            }
+            Self::Agy => (&[".gemini", "antigravity-cli"], "magpie-settings.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -470,6 +500,9 @@ impl Adapter {
             Self::Lorca if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
                 Err("Lorca requires plain JSON in credentials.json")
             }
+            Self::Agy | Self::Meowcode if lorca::has_duplicate_keys(text) => {
+                Err("Duplicate overlay keys")
+            }
             Self::Lorca if lorca::has_duplicate_keys(text) => {
                 Err("Lorca requires credentials.json without repeated keys")
             }
@@ -494,7 +527,12 @@ impl Adapter {
                 Err("Type4Me does not accept comments in magpie-agent.json")
             }
             // Wave reads its config with Go's encoding/json.
-            Self::Freehand | Self::BestAgent | Self::ChatCut | Self::OpenFish
+            Self::Freehand
+            | Self::BestAgent
+            | Self::Meowcode
+            | Self::Agy
+            | Self::ChatCut
+            | Self::OpenFish
                 if serde_json::from_str::<Value>(text).is_err() =>
             {
                 Err("Expected plain JSON")
@@ -559,6 +597,8 @@ impl Adapter {
         rows: &[Value],
     ) -> Result<(String, Value), String> {
         match self {
+            Self::Meowcode => meowcode::edit(input, addr, model, rows),
+            Self::Agy => Err("AGY requires the base settings".into()),
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
             Self::Freehand | Self::BestAgent => profiles::edit(self, input, addr, model, rows),
             Self::Finch | Self::Aemeath => {
@@ -752,7 +792,10 @@ impl Adapter {
         }
     }
     fn restore(self, original: &str, applied: &str, current: &str) -> Result<String, &'static str> {
-        if matches!(self, Self::Finch | Self::Aemeath) {
+        if matches!(
+            self,
+            Self::Agy | Self::Meowcode | Self::Finch | Self::Aemeath
+        ) {
             self.check_format(current)?;
         }
         match self {
@@ -781,12 +824,14 @@ impl Adapter {
                 )
             }
             // Clients may reformat the file without changing managed values.
-            Self::Finch | Self::Aemeath | Self::Kilo | Self::Wave => json_keys::restore(
-                original,
-                applied,
-                &ordered::align(applied, current, self.keys()),
-                self.keys(),
-            ),
+            Self::Meowcode | Self::Agy | Self::Finch | Self::Aemeath | Self::Kilo | Self::Wave => {
+                json_keys::restore(
+                    original,
+                    applied,
+                    &ordered::align(applied, current, self.keys()),
+                    self.keys(),
+                )
+            }
             _ => json_keys::restore(original, applied, current, self.keys()),
         }
     }
@@ -833,6 +878,10 @@ pub(crate) enum Agent {
     /// Use the static adapter for Best Agent.
     #[command(name = "best-agent", subcommand)]
     Best(Action),
+    #[command(name = "meowcode", subcommand)]
+    Meowcode(Action),
+    #[command(subcommand)]
+    Agy(AgyAction),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -862,6 +911,16 @@ pub(crate) enum Agent {
     MinimaxDesign(Action),
 }
 
+#[derive(Subcommand)]
+pub(crate) enum AgyAction {
+    #[command(flatten)]
+    Config(Action),
+    /// Start the installed agy CLI with this binding. Pass arguments after --.
+    Run {
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+}
 #[derive(Subcommand)]
 pub(crate) enum Action {
     /// Check the installed digest and show the intended changes without writing.
@@ -895,6 +954,10 @@ struct Recovery {
     // The file connect wrote, for agents whose path depends on the environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listen: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_listen: Option<SocketAddr>,
 }
 
 impl Recovery {
@@ -953,6 +1016,9 @@ pub(super) fn adapter(report: &Value) -> Option<&'static str> {
 
 pub(super) fn supported_here(report: &Value) -> bool {
     reviewed_adapter(report).is_some_and(|kind| {
+        if matches!(kind, Adapter::Meowcode) {
+            return cfg!(windows) || std::env::var_os("APPDATA").is_some_and(|v| !v.is_empty());
+        }
         kind.design().is_none()
             || Adapter::design_here().map(|k| k.package().digest) == Some(kind.package().digest)
     })
@@ -961,6 +1027,9 @@ pub(super) fn supported_here(report: &Value) -> bool {
 pub(super) fn install_hint(report: &Value) -> Option<String> {
     let kind = reviewed_adapter(report)?;
     if !supported_here(report) {
+        if matches!(kind, Adapter::Meowcode) {
+            return Some("MeowCode requires Windows APPDATA. On Windows run magpie-rust agent meowcode preview --model PROVIDER/MODEL".into());
+        }
         return Some(design_elsewhere(kind));
     }
     let model = if kind.connect_only() {
@@ -1115,11 +1184,12 @@ fn apply_at(
         .transpose()?;
     let text = current.as_deref().unwrap_or_default();
     // A path that depends on APPDATA must stay the one connect wrote.
-    if kind.design().is_some()
+    let pinned = kind.design().is_some() || matches!(kind, Adapter::Meowcode);
+    if pinned
         && let Some(r) = &saved
         && r.path.as_deref() != Some(path.as_path())
     {
-        return Err("MiniMax Design's settings folder changed since connect (APPDATA differs). Restore APPDATA to its earlier value, then disconnect; nothing was written".into());
+        return Err("Agent settings folder changed since connect (APPDATA differs). Restore APPDATA to its earlier value, then disconnect; nothing was written".into());
     }
     if let Some(r) = &mut saved
         && let Some(prior) = r.previous.take()
@@ -1136,6 +1206,7 @@ fn apply_at(
             && kind.restore(original, &prior, text).is_ok()
         {
             r.applied = prior;
+            r.listen = r.previous_listen;
         }
     }
     match action {
@@ -1154,6 +1225,37 @@ fn apply_at(
                 Some(_) => "conflict",
             };
             let mut report = json!({"state":state,"agent":id});
+            if matches!(kind, Adapter::Agy | Adapter::Meowcode) && state == "configured" {
+                let r = saved.as_ref().ok_or(IO)?;
+                let addr = binding_address(&Target {
+                    listen: Some(r.listen.ok_or(IO)?),
+                    model: None,
+                })?;
+                let current: Value = serde_json::from_str(text).map_err(|_| IO)?;
+                let model = current[if matches!(kind, Adapter::Agy) {
+                    "model"
+                } else {
+                    "providerId"
+                }]
+                .as_str()
+                .and_then(|s| s.strip_prefix("magpie/"))
+                .ok_or(IO)?;
+                let want = if matches!(kind, Adapter::Agy) {
+                    agy::edit("", addr, model, rows, &agy::settings(&path)?)
+                } else {
+                    meowcode::edit("", addr, model, rows)
+                };
+                let stale = want.map_or(true, |(expected, _)| {
+                    kind.restore("", &expected, text).is_err()
+                }) || matches!(crate::background::detect_active_gateway_listen(),crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() && a!=addr);
+                report["listen"] = json!(addr);
+                report["model"] = json!(format!("magpie/{model}"));
+                report["refresh_required"] = json!(stale);
+                if stale {
+                    report["state"] = json!("stale");
+                    report["refresh"] = json!("Run connect again with a visible model")
+                }
+            }
             if let Some(mode) = kind.design()
                 && state == "configured"
             {
@@ -1335,6 +1437,8 @@ fn apply_at(
                 Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
                 Adapter::Freehand=>"Start a new FreeHand session",
                 Adapter::BestAgent=>"Restart Best Agent",
+                Adapter::Meowcode=>"Restart MeowCode",
+                Adapter::Agy=>"Restart agy",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1369,7 +1473,9 @@ fn apply_at(
             let cleaned;
             let input = if matches!(
                 kind,
-                Adapter::OpenFish
+                Adapter::Agy
+                    | Adapter::Meowcode
+                    | Adapter::OpenFish
                     | Adapter::ChatCut
                     | Adapter::Freehand
                     | Adapter::BestAgent
@@ -1415,7 +1521,28 @@ fn apply_at(
             } else {
                 text
             };
-            let (applied, mut report) = kind.edit(input, addr, model, rows)?;
+            let overlay = matches!(kind, Adapter::Agy | Adapter::Meowcode);
+            if overlay && !input.is_empty() {
+                let doc: Value = serde_json::from_str(input).map_err(|_| IO)?;
+                if kind
+                    .keys()
+                    .iter()
+                    .any(|k| doc.pointer(&format!("/{}", k.join("/"))).is_some())
+                {
+                    return Err("Existing overlay contains managed keys".into());
+                }
+            }
+            let base = matches!(kind, Adapter::Agy)
+                .then(|| agy::settings(&path))
+                .transpose()?;
+            let edit = |input: &str| match &base {
+                Some(b) => agy::edit(input, addr, model, rows, b),
+                None => kind.edit(input, addr, model, rows),
+            };
+            let (applied, mut report) = edit(input)?;
+            if overlay {
+                kind.check_format(&applied)?;
+            }
             if kind.restore(input, &applied, &applied)? != input {
                 return Err("Agent settings cannot be restored exactly".into());
             }
@@ -1425,7 +1552,7 @@ fn apply_at(
             if let Some(mut r) = saved {
                 let original = r.original.as_deref().unwrap_or_default();
                 let before = kind.restore(original, &r.applied, text)?;
-                if applied == text {
+                if applied == text && (!overlay || r.listen == Some(addr)) {
                     return Ok(json!({"state":"configured","changed":false}));
                 }
                 if !kind.refreshable() {
@@ -1436,7 +1563,7 @@ fn apply_at(
                 let (template, _) = if matches!(kind, Adapter::Lorca) {
                     kind.lorca_edit(original, addr, rows, lorca::created_at(text))?
                 } else {
-                    kind.edit(original, addr, model, rows)?
+                    edit(original)?
                 };
                 if template.len() as u64 > LIMIT
                     || kind.restore(original, &template, &applied)? != before
@@ -1444,10 +1571,14 @@ fn apply_at(
                     return Err("Agent refresh would change unrelated settings".into());
                 }
                 if !preview {
+                    if overlay {
+                        r.previous_listen = r.listen.replace(addr);
+                    }
                     r.previous = Some(std::mem::replace(&mut r.applied, template));
                     r.save(&backup, false)?;
                     write_config(&path, &current, Some(&applied))?;
                     r.previous = None;
+                    r.previous_listen = None;
                     r.save(&backup, false)?;
                 }
                 report["state"] = json!(if preview { "preview" } else { "configured" });
@@ -1508,7 +1639,9 @@ fn apply_at(
                     original: current.clone(),
                     applied,
                     previous: None,
-                    path: kind.design().map(|_| path.clone()),
+                    path: pinned.then(|| path.clone()),
+                    listen: overlay.then_some(addr),
+                    previous_listen: None,
                 };
                 r.save(&backup, true)?;
                 if let Err(e) = write_config(&path, &current, Some(&r.applied)) {
@@ -1544,6 +1677,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Wave(a) => (Adapter::Wave, a),
         Agent::Freehand(a) => (Adapter::Freehand, a),
         Agent::Best(a) => (Adapter::BestAgent, a),
+        Agent::Meowcode(a) => (Adapter::Meowcode, a),
+        Agent::Agy(AgyAction::Run{args}) =>return agy::launch(&home.or_else(std::env::home_dir).ok_or("set --home")?,args), Agent::Agy(AgyAction::Config(a)) => (Adapter::Agy, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(
@@ -1888,14 +2023,30 @@ fn design_keys(original: &str, applied: &str) -> Result<Vec<String>, &'static st
 /// `%APPDATA%` as path parts below `home`, then `@hilo/desktop`. APPDATA
 /// must be absolute, plain and inside the home; unset, it is the Windows
 /// default `<home>/AppData/Roaming`.
+fn meowcode_appdata(
+    home: &Path,
+    appdata: Option<std::ffi::OsString>,
+) -> Result<Vec<String>, String> {
+    if !cfg!(windows) && appdata.as_ref().is_none_or(|v| v.is_empty()) {
+        return Err("MeowCode requires Windows APPDATA".into());
+    }
+    roaming_parts(home, appdata, ["MeowCode", "agent"])
+}
 fn design_appdata(home: &Path, appdata: Option<std::ffi::OsString>) -> Result<Vec<String>, String> {
+    roaming_parts(home, appdata, ["@hilo", "desktop"])
+}
+fn roaming_parts(
+    home: &Path,
+    appdata: Option<std::ffi::OsString>,
+    suffix: [&str; 2],
+) -> Result<Vec<String>, String> {
     use std::path::Component;
     let base = appdata
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("AppData").join("Roaming"));
     let outside = || {
-        "APPDATA must be an absolute folder inside the home directory; MiniMax Design was not changed"
+        "APPDATA must be an absolute folder inside the home directory; no configuration changed"
             .to_owned()
     };
     if !base.is_absolute()
@@ -1913,7 +2064,7 @@ fn design_appdata(home: &Path, appdata: Option<std::ffi::OsString>) -> Result<Ve
         };
         parts.push(part.to_str().ok_or_else(outside)?.to_owned());
     }
-    parts.extend(["@hilo".to_owned(), "desktop".to_owned()]);
+    parts.extend(suffix.map(str::to_owned));
     Ok(parts)
 }
 

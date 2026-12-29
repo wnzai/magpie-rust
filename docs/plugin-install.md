@@ -98,3 +98,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [PiG and Pine · 同时配置模型目录与启动模型](agent-pair.md)
 
 [FreeHand and Best Agent · 独立连接与配置恢复](agent-freehand-best.md)
+
+[Antigravity CLI and MeowCode · 独立配置、启动与恢复](agent-overlays.md)
