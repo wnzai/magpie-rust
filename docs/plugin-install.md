@@ -103,3 +103,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Cowork and Junie · 多文件接入与恢复](agent-catalog.md)
 
 [Deepzora and Reasonix Desktop 1.x · 原生 TOML 配置与撤销](agent-deepzora-reasonix.md)
+
+[UOS AI · SQLite model catalog and rollback · 模型库接入与撤销](agent-uos-ai.md)

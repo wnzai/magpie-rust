@@ -25,6 +25,8 @@ pub struct ModelCaps {
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     levels: Option<Vec<String>>,
 }
 
@@ -36,6 +38,7 @@ impl<'de> Deserialize<'de> for ModelCaps {
             context: raw.get("context").and_then(positive),
             output: raw.get("output").and_then(positive),
             inputs: raw.get("inputs").and_then(modalities),
+            tool_call: raw.get("tool_call").and_then(Value::as_bool),
             reasoning: raw.get("reasoning").and_then(Value::as_bool),
             levels: raw.get("levels").and_then(levels),
         })
@@ -159,6 +162,12 @@ impl ModelCaps {
             output,
             inputs,
             reasoning,
+            tool_call: row.get("tool_call").and_then(Value::as_bool).or_else(|| {
+                row.get("supported_parameters")?
+                    .as_array()?
+                    .contains(&json!("tools"))
+                    .then_some(true)
+            }),
             levels,
         };
         (caps != Self::default()).then_some(caps)
@@ -191,6 +200,9 @@ impl ModelCaps {
                 *modalities = Value::Object(Map::new());
             }
             modalities["input"] = json!(inputs);
+        }
+        if let Some(tool) = self.tool_call {
+            obj.insert("tool_call".into(), json!(tool));
         }
         let levels = if self.reasoning == Some(false) {
             &[][..]
@@ -231,6 +243,7 @@ mod tests {
                 output: Some(64000),
                 inputs: Some(vec!["text".into(), "image".into()]),
                 reasoning: None,
+                tool_call: None,
                 levels: Some(vec!["none".into(), "low".into(), "high".into()]),
             }
         );

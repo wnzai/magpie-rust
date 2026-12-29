@@ -21,6 +21,7 @@ mod pair;
 mod pi_manifest;
 mod profiles;
 mod reeve;
+mod uosai;
 mod wave;
 mod zycode;
 use super::{source, state_path};
@@ -68,8 +69,9 @@ enum Adapter {
     Nanobot,
     Uebox,
     Zycode,
+    UosAi,
 }
-const ALL: [Adapter; 31] = [
+const ALL: [Adapter; 32] = [
     Adapter::Aider,
     Adapter::Deepzora,
     Adapter::ReasonixDesktop,
@@ -101,6 +103,7 @@ const ALL: [Adapter; 31] = [
     Adapter::Nanobot,
     Adapter::Uebox,
     Adapter::Zycode,
+    Adapter::UosAi,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -348,6 +351,12 @@ impl Adapter {
                 entry: "./zycode.agent.js",
                 digest: "7b9b141c03f513e321b823f84360351619293e0ca4d156d2175fc90b2636daad",
             },
+            Self::UosAi => Package {
+                id: "uos-ai",
+                version: "0.1.1",
+                entry: "./uos-ai.agent.js",
+                digest: "9f596e1d0c8b0fbbed60c3dd2a2e2c307cbf40793dd8089775364a99f67cb74a",
+            },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -390,6 +399,7 @@ impl Adapter {
             Self::Nanobot => "@magpie-community/agent-nanobot",
             Self::Uebox => "@magpie-community/agent-uebox",
             Self::Zycode => "@magpie-community/agent-zycode",
+            Self::UosAi => "@magpie-community/agent-uos-ai",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -419,6 +429,7 @@ impl Adapter {
                 | Self::DesignMac
                 | Self::Lorca
                 | Self::Uebox
+                | Self::UosAi
         )
     }
     /// Agents whose file lists the gateway's models, so connect can refresh it.
@@ -438,6 +449,7 @@ impl Adapter {
                 | Self::Junie
                 | Self::Nanobot
                 | Self::Uebox
+                | Self::UosAi
                 | Self::ChatCut
                 | Self::OpenFish
                 | Self::Pig
@@ -495,7 +507,8 @@ impl Adapter {
             | Self::Freefall
             | Self::Bub
             | Self::DesignWindows
-            | Self::DesignMac => &[],
+            | Self::DesignMac
+            | Self::UosAi => &[],
         }
     }
     fn config(self, home: &Path) -> Result<PathBuf, String> {
@@ -584,6 +597,7 @@ impl Adapter {
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
             Self::Zycode => return Err(IO.into()),
+            Self::UosAi => return Err(IO.into()),
         };
         // Refuse a linked or special parent so a write cannot leave the home.
         let mut parent = home.to_owned();
@@ -718,6 +732,7 @@ impl Adapter {
     ) -> Result<(String, Value), String> {
         match self {
             Self::Nanobot | Self::Uebox => nanobot_uebox::edit(self, input, addr, model, rows),
+            Self::UosAi => unreachable!(),
             Self::Meowcode => meowcode::edit(input, addr, model, rows),
             Self::Agy => Err("AGY requires the base settings".into()),
             Self::Cowork | Self::Junie | Self::Zycode => {
@@ -927,6 +942,7 @@ impl Adapter {
         }
         match self {
             Self::Nanobot | Self::Uebox => nanobot_uebox::restore(self, original, applied, current),
+            Self::UosAi => Err(IO),
             Self::ChatCut | Self::OpenFish => desktop::restore(self, original, applied, current),
             Self::Freehand | Self::BestAgent => profiles::restore(self, original, applied, current),
             Self::Aider => aider_yaml::restore(original, applied, current),
@@ -1034,6 +1050,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for zycode.
     #[command(subcommand)]
     Zycode(Action),
+    /// Configure UOS AI's SQLite model catalogue.
+    #[command(name = "uos-ai", subcommand)]
+    UosAi(Action),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -1164,7 +1183,9 @@ fn reviewed_adapter(report: &Value) -> Option<Adapter> {
                 && report["package"] == kind.npm()
                 && report["entry"] == "./index.mjs";
         }
-        if matches!(kind, Adapter::Nanobot | Adapter::Uebox) && report["review_only"] != true {
+        if matches!(kind, Adapter::Nanobot | Adapter::Uebox | Adapter::UosAi)
+            && report["review_only"] != true
+        {
             return report["sha256"] == p.digest
                 && report["package"] == kind.npm()
                 && report["version"] == p.version
@@ -1308,6 +1329,9 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
 /// `rows` are the gateway's `/v1/models` rows, read only by agents that
 /// declare the model list in their own file.
 fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Result<Value, String> {
+    if matches!(kind, Adapter::UosAi) {
+        return uosai::apply(action, home, rows);
+    }
     if matches!(kind, Adapter::Zycode) {
         return zycode::apply_entry(action, home, rows);
     }
@@ -1680,6 +1704,7 @@ fn apply_at(
                 Adapter::Nanobot=>"Restart nanobot",
                 Adapter::Uebox=>"Restart UEBox",
                 Adapter::Zycode=>"Restart zycode",
+                Adapter::UosAi=>"Restart UOS AI",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1934,6 +1959,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Nanobot(a) => (Adapter::Nanobot, a),
         Agent::Uebox(a) => (Adapter::Uebox, a),
         Agent::Zycode(a) => (Adapter::Zycode, a),
+        Agent::UosAi(a) => (Adapter::UosAi, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(
