@@ -94,6 +94,7 @@ pub(super) enum EntrySource {
     Exports,
     Index,
     MagpieMiddleware,
+    MagpieGateway,
 }
 
 impl EntrySource {
@@ -106,12 +107,13 @@ impl EntrySource {
             Self::Exports => "exports",
             Self::Index => "index",
             Self::MagpieMiddleware => "magpie.middleware",
+            Self::MagpieGateway => "magpie.gateway",
         }
     }
 
     fn hosts(self) -> &'static [&'static str] {
         match self {
-            Self::MagpieMiddleware => &["middleware"],
+            Self::MagpieMiddleware | Self::MagpieGateway => &["middleware"],
             _ => &["mcp", "provider", "middleware"],
         }
     }
@@ -160,8 +162,29 @@ fn entry(
                 .as_str()
                 .map(|p| (PathBuf::from(p), EntrySource::MagpieMiddleware)),
         )
+        // Like upstream, magpie.gateway is the module only without magpie.middleware.
+        // Only an explicit --middleware-entry selects it, so review-only digests stay put.
+        .chain(
+            pkg["magpie"]["gateway"]
+                .as_str()
+                .filter(|p| {
+                    middleware_entry
+                        && pkg["magpie"].get("middleware").is_none()
+                        && pkg["magpie"].get("agent").is_none()
+                        && pkg["magpie"].get("hooks").is_none()
+                        && [".gateway.js", ".gateway.mjs"]
+                            .iter()
+                            .any(|s| p.ends_with(s))
+                })
+                .map(|p| (PathBuf::from(p), EntrySource::MagpieGateway)),
+        )
     {
-        if middleware_entry && !matches!(source, EntrySource::MagpieMiddleware) {
+        if middleware_entry
+            && !matches!(
+                source,
+                EntrySource::MagpieMiddleware | EntrySource::MagpieGateway
+            )
+        {
             continue;
         }
         if candidate
@@ -325,6 +348,23 @@ pub(super) fn inspect_report(path: &Path, middleware_entry: bool) -> Result<Valu
 }
 
 pub(super) const PAGE_NEXT: &str = "Review the HTML and assets. After installation use plugin host page --sha256 DIGEST --output FILE.html. Page-only packages cannot run as Bun plugins.";
+
+pub(super) const GATEWAY_SELECTED: &str = "Selected entry comes from magpie.gateway; plugin host check-middleware can run its strategies.json cases offline. magpie-rust routing groups never call plugin strategies. Bun runs it with your OS privileges in a private copy with a cleared environment, not an OS sandbox.";
+
+pub(super) const GATEWAY_NEXT: &str = "Review the gateway file as text. To check its strategies offline, run plugin host inspect PATH --middleware-entry, trust the reviewed digest with --middleware-entry, enable it, then plugin host check-middleware --cases strategies.json. Bun runs it with your OS privileges and is not an OS sandbox. Routing groups never call it.";
+
+/// Next step for a review-only report. A gateway file alone can be checked offline after trust.
+pub(super) fn review_next(report: &Value) -> &'static str {
+    let files = &report["review_files"];
+    if files.get("gateway").is_some()
+        && files.get("agent").is_none()
+        && files.get("hooks").is_none()
+    {
+        GATEWAY_NEXT
+    } else {
+        REVIEW_NEXT
+    }
+}
 
 pub(super) const REVIEW_NEXT: &str = "Review these files offline. This package has no Bun host entry and cannot be trusted or enabled.";
 
@@ -499,7 +539,9 @@ fn describe(report: &mut Value, manifest: &Value, selection: Option<(&Path, Entr
     if manifest.is_object() {
         if !matches!(
             entry_source,
-            None | Some(EntrySource::File | EntrySource::MagpieMiddleware)
+            None | Some(
+                EntrySource::File | EntrySource::MagpieMiddleware | EntrySource::MagpieGateway
+            )
         ) {
             declared.insert("module_entry");
             executable_declared.insert("module_entry");
@@ -555,8 +597,13 @@ fn describe(report: &mut Value, manifest: &Value, selection: Option<(&Path, Entr
                 }
                 if map.get("gateway").is_some_and(non_empty_field) {
                     declared.insert("gateway");
-                    non_executable_declared.insert("gateway");
-                    limitations.push("Declares magpie.gateway; custom gateway extension points are not executed by magpie-rust plugin host.");
+                    if entry_source == Some(EntrySource::MagpieGateway) {
+                        executable_declared.insert("gateway");
+                        limitations.push(GATEWAY_SELECTED);
+                    } else {
+                        non_executable_declared.insert("gateway");
+                        limitations.push("Declares magpie.gateway; custom gateway extension points are not executed by magpie-rust plugin host. Without magpie.middleware, use --middleware-entry on inspect and trust to check its strategies offline.");
+                    }
                 }
                 if let Some(perms) = map.get("permissions").filter(|v| !v.is_null()) {
                     let empty_list = perms.as_array().is_some_and(Vec::is_empty);
@@ -788,6 +835,7 @@ fn approve(
     hash_field(&mut tree.hash, entry.to_str().ok_or(INVALID)?.as_bytes());
     let approval = Approval {
         middleware_entry,
+        strategies_only: entry_source == EntrySource::MagpieGateway,
         path,
         entry,
         package: tree.package["name"].as_str().map(String::from),

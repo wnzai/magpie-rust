@@ -311,7 +311,7 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
         );
     }
     if result["source"]["review_only"] == true {
-        result["next"] = json!(source::REVIEW_NEXT);
+        result["next"] = json!(source::review_next(&result["source"]));
         result["risk"] =
             json!("Integrity verifies bytes only. Review files as text without executing them.");
     }
