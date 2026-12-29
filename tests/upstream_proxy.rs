@@ -121,10 +121,55 @@ fn spawn_gateway(home: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> (Chi
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ProxyHit {
     request_line: String,
     proxy_auth: Option<String>,
+}
+
+impl std::fmt::Debug for ProxyHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = self.request_line.split_ascii_whitespace();
+        let method = match parts.next() {
+            Some(method @ ("GET" | "HEAD" | "POST" | "OPTIONS" | "CONNECT")) => method,
+            _ => "OTHER",
+        };
+        let target = parts.next().unwrap_or_default();
+        let path = reqwest::Url::parse(target)
+            .ok()
+            .map(|url| url.path().to_owned())
+            .unwrap_or_else(|| target.split(['?', '#']).next().unwrap_or_default().to_owned());
+        let route = match (method, path.as_str()) {
+            ("CONNECT", _) => "tunnel",
+            (_, "/v1/messages") => "messages",
+            (_, "/v1/models" | "/models") => "models",
+            _ => "other",
+        };
+        let generation = method == "POST" && route == "messages";
+        write!(f, "{method} route={route} generation={generation}")
+    }
+}
+
+#[test]
+fn proxy_hit_diagnostics_only_emit_allowlisted_fields() {
+    for (line, expected) in [
+        ("POST http://account:password@private.invalid/v1/messages?key=secret HTTP/1.1", "POST route=messages generation=true"),
+        ("GET /v1/models?token=secret HTTP/1.1", "GET route=models generation=false"),
+        ("CONNECT private.invalid:443 HTTP/1.1", "CONNECT route=tunnel generation=false"),
+        ("secret /account/private HTTP/1.1", "OTHER route=other generation=false"),
+        ("POST /private/v1/messages HTTP/1.1", "POST route=other generation=false"),
+    ] {
+        let hit = ProxyHit {
+            request_line: line.to_owned(),
+            proxy_auth: Some("Basic synthetic-secret".to_owned()),
+        };
+        assert_eq!(format!("{hit:?}"), expected);
+    }
+}
+
+fn assert_proxy_count(hits: &Mutex<Vec<ProxyHit>>, expected: usize) {
+    let hits = hits.lock().unwrap();
+    assert_eq!(hits.len(), expected, "mock proxy hits: {hits:?}");
 }
 
 async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::Sender<()>) {
@@ -688,7 +733,7 @@ async fn up_persists_upstream_proxy_across_restart_and_doctor_hints_shell_proxy(
         .await
         .unwrap();
     assert_eq!(r1.status(), 200);
-    assert_eq!(proxy_hits.lock().unwrap().len(), 1);
+    assert_proxy_count(&proxy_hits, 1);
 
     // 2. Restart (`down` then bare `up --listen` WITHOUT --upstream-proxy) -> persisted proxy still works!
     assert!(
@@ -716,11 +761,7 @@ async fn up_persists_upstream_proxy_across_restart_and_doctor_hints_shell_proxy(
         .await
         .unwrap();
     assert_eq!(r2.status(), 200);
-    assert_eq!(
-        proxy_hits.lock().unwrap().len(),
-        2,
-        "persisted upstream proxy must stay active after down && up"
-    );
+    assert_proxy_count(&proxy_hits, 2);
 
     // Doctor reports the redacted persisted proxy and succeeds (mock proxy is reachable!).
     let doc_proxy = clean_cmd(home.path())
