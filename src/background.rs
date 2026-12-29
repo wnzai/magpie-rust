@@ -603,7 +603,12 @@ pub fn record_shutdown_result(
         bytes.push(b'\n');
         let _ = file.set_len(0);
         let _ = file.seek(SeekFrom::Start(0));
-        let _ = file.write_all(&bytes);
+        if let Err(err) = file.write_all(&bytes) {
+            crate::paths::write_stderr_line(format!(
+                "warning: could not persist .running shutdown state: {}",
+                crate::paths::display_io_error(&err, Path::new(".running"))
+            ));
+        }
         let _ = file.flush();
     }
 }

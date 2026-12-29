@@ -805,11 +805,11 @@ pub fn reset_ledger_dir(dir: &Path) -> Result<(), String> {
     let state = check(&state_path)?;
     let next_epoch = read_reset_epoch(Some(&epoch_path)).saturating_add(1);
     write_reset_epoch(&epoch_path, next_epoch)
-        .map_err(|e| format!("cannot write {}: {e}", epoch_path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, &epoch_path))?;
 
     if jsonl.is_symlink {
         crate::paths::write_atomic(&jsonl_path, b"", false, Some(0o600))
-            .map_err(|e| format!("cannot clear {}: {e}", jsonl_path.display()))?;
+            .map_err(|e| crate::paths::display_io_error(&e, &jsonl_path))?;
     } else if jsonl.exists {
         remove_file_resilient(&jsonl_path)
             .map_err(|e| format!("cannot remove {}: {e}", jsonl_path.display()))?;

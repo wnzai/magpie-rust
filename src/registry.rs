@@ -1599,7 +1599,7 @@ fn write_document(path: &Path, document: &impl Serialize) -> Result<PathBuf, Str
     let mut data = serde_json::to_vec_pretty(document).map_err(|e| e.to_string())?;
     data.push(b'\n');
     let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, path))?;
     retry_persist_loop(
         tmp,
         WINDOWS_FS_MAX_RETRIES,
