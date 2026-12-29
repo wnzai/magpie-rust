@@ -283,6 +283,84 @@ fn failures(report: &Value) -> Vec<Value> {
 }
 
 #[test]
+fn exact_package_preflight_exposes_native_fallback_and_changed_package_falls_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let Some(tgz) = std::env::var_os("MAGPIE_TEST_RESERVE_TGZ") else {
+        return;
+    };
+    fs::copy(tgz, home.join("reserve.tgz")).unwrap();
+    run(
+        home,
+        None,
+        &[
+            "host",
+            "unpack",
+            "reserve.tgz",
+            "--integrity",
+            "sha512-rFtHdBSdRFYnZQCLAHRq6NZYAfl0VhXSSvTAdNU/3qK6zzyzwpt1qpwlIKbYQNvV2ZjcOwoN8Fhh60/BWUjx3A==",
+            "--dir",
+            "pkg",
+        ],
+        true,
+    );
+    let checked = run(home, None, &["check", "./pkg"], true);
+    assert_eq!(checked["items"][0]["status"], "native_strategies");
+    assert!(
+        checked["items"][0]["next"]
+            .as_str()
+            .unwrap()
+            .contains("reserve/ceiling")
+    );
+    assert!(
+        checked["items"][0]["next"]
+            .as_str()
+            .unwrap()
+            .contains("reserve/accounts-first")
+    );
+    assert!(
+        checked["items"][0]["next"]
+            .as_str()
+            .unwrap()
+            .contains("never run the package JavaScript")
+    );
+
+    let added = run(home, None, &["add", "./pkg"], true);
+    assert_eq!(added["compatibility"]["status"], "native_strategies");
+    assert!(
+        added["next"]
+            .as_str()
+            .unwrap()
+            .contains("configured token budgets"),
+        "{added}"
+    );
+    assert_eq!(added["source"]["review_only"], true);
+
+    // Keep the exact name, version and entry point, changing just one byte.
+    let path = home.join("pkg/reserve.gateway.js");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.push(b'\n');
+    fs::write(path, bytes).unwrap();
+    let changed = run(home, None, &["check", "./pkg"], false);
+    assert_eq!(changed["items"][0]["status"], "review_only");
+    assert_eq!(changed["failed"], 1);
+    let changed_add = run(home, None, &["add", "./pkg"], true);
+    assert_eq!(changed_add["compatibility"]["status"], "review_only");
+    assert!(
+        !changed_add["next"]
+            .as_str()
+            .unwrap()
+            .contains("reserve/ceiling")
+    );
+    assert!(
+        !changed["items"][0]["next"]
+            .as_str()
+            .unwrap()
+            .contains("reserve/ceiling")
+    );
+}
+
+#[test]
 fn both_reserve_strategies_follow_the_community_contract() {
     let Some(bun) = bun() else { return };
     let tmp = tempfile::tempdir().unwrap();
