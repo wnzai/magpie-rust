@@ -160,6 +160,9 @@ pub(super) enum Command {
 struct Approval {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     middleware_entry: bool,
+    /// Selected from magpie.gateway: only check-middleware strategy cases may run it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    strategies_only: bool,
     path: PathBuf,
     entry: PathBuf,
     package: Option<String>,
@@ -382,6 +385,10 @@ pub(super) fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)
             "plugin_disabled",
             "Review the approval, then use plugin host enable --name NAME.",
         )),
+        Err(STRATEGIES_ONLY) => Some((
+            "plugin_strategies_only",
+            "This approval only runs strategy cases with plugin host check-middleware.",
+        )),
         Ok(entry) if entry.approval.check(None).is_err() => Some((
             "plugin_changed",
             "Check the source with plugin host inspect, review the new digest, then trust and enable it.",
@@ -391,7 +398,18 @@ pub(super) fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)
     }
 }
 
+const STRATEGIES_ONLY: &str = "this approval selects magpie.gateway strategies, which only plugin host check-middleware can run";
+
+// MCP, provider and gateway hooks never run a strategy-only approval.
 fn registration(name: &str) -> Result<Registration> {
+    let entry = any_registration(name)?;
+    if entry.approval.strategies_only {
+        return Err(STRATEGIES_ONLY);
+    }
+    Ok(entry)
+}
+
+fn any_registration(name: &str) -> Result<Registration> {
     if !valid_name(name) {
         return Err("invalid local plugin name");
     }

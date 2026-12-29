@@ -180,7 +180,7 @@ async fn acquire(
         } else if report["page_only"] == true {
             source::PAGE_NEXT
         } else if report["review_only"] == true {
-            source::REVIEW_NEXT
+            source::review_next(&report)
         } else {
             "Review this path, then use plugin host trust and enable."
         };
@@ -295,7 +295,7 @@ fn install_bytes(
     } else if let Some(command) = super::agent::install_hint(&result["source"]) {
         json!(command)
     } else if result["source"]["review_only"] == true {
-        json!(source::REVIEW_NEXT)
+        json!(source::review_next(&result["source"]))
     } else {
         json!(
             "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed."
@@ -317,7 +317,7 @@ fn assessment(report: &Value) -> (&'static str, String) {
         };
     }
     if report["review_only"] == true {
-        return ("review_only", source::REVIEW_NEXT.into());
+        return ("review_only", source::review_next(report).into());
     }
     if report["page_only"] == true {
         if let Some(reason) = report["page_preview_error"].as_str() {

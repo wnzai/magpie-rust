@@ -1,4 +1,5 @@
-// Adapted from magpie-community/plugins scripts/middleware.mjs at 3d180bd.
+// Adapted from magpie-community/plugins scripts/middleware.mjs at 3d180bd,
+// including order() and checkStrategies() for strategies.json cases.
 /*
 MIT License
 
@@ -47,6 +48,64 @@ function valid(c) {
   if (c.events != null && (!Array.isArray(c.events) || !c.events.every(e =>
     record(e) && Object.hasOwn(e, "data") && (e.event == null || typeof e.event === "string")))) return false
   return !!(c.request || c.response || c.events?.length)
+}
+
+// Strategy cases follow checkStrategies(): the seats hold only gateway seat
+// fields, the rest filled in as order() does, and expect lists their keys.
+const seatTypes = {
+  key: "string", account: "boolean", known: "boolean", learns: "boolean", used: "number",
+  soon: "array", pace: "number", weight: "number", resting: "boolean", tokens: "number",
+}
+const strategyFields = new Set(["name", "strategy", "pool", "seats", "options", "expect"])
+const strategyName = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const isStrategyCase = c => record(c) && Object.hasOwn(c, "strategy")
+const typed = (v, t) => t === "array" ? Array.isArray(v) && v.every(Number.isInteger) :
+  typeof v === t && (t !== "number" || Number.isFinite(v))
+
+function validStrategy(c) {
+  if (typeof c.name !== "string" || !c.name.trim()) return false
+  if (Object.keys(c).some(k => !strategyFields.has(k))) return false
+  if (typeof c.strategy !== "string" || !strategyName.test(c.strategy)) return false
+  if (c.pool != null && typeof c.pool !== "string") return false
+  if (c.options != null && !record(c.options)) return false
+  if (!Array.isArray(c.seats) || !c.seats.length || c.seats.length > 64) return false
+  if (!c.seats.every(x => record(x) &&
+    Object.entries(x).every(([k, v]) => Object.hasOwn(seatTypes, k) && typed(v, seatTypes[k])))) return false
+  const keys = c.seats.map(x => x.key).filter(k => k !== undefined)
+  if (new Set(keys).size !== keys.length) return false
+  const ids = c.seats.map((x, i) => x.key ?? i)
+  return Array.isArray(c.expect) && c.expect.length === ids.length &&
+    new Set(c.expect).size === ids.length && c.expect.every(k => ids.includes(k))
+}
+
+// As the gateway and order() do: strategies[name] or strategies[name].order,
+// called with copies and never awaited. Anything but a permutation of the
+// seats' indexes is the listed order, which counts as a failure.
+function order(m, c) {
+  const s = record(m.strategies) && Object.hasOwn(m.strategies, c.strategy) ? m.strategies[c.strategy] : undefined
+  const fn = typeof s === "function" ? s : s?.order
+  if (typeof fn !== "function") return { failure: "missing_strategy" }
+  const full = c.seats.map((x, i) => ({
+    key: `seat-${i}`, account: false, known: false, learns: false, used: 0,
+    soon: [], pace: 0, weight: 1, resting: false, tokens: 0, ...x,
+  }))
+  let got
+  try {
+    got = fn(c.pool ?? "test-pool", copy(full), copy(c.options ?? {}))
+  } catch {
+    return { failure: "hook_error" }
+  }
+  const ok = Array.isArray(got) && got.length === full.length &&
+    Array.from(got).every(i => Number.isInteger(i) && i >= 0 && i < full.length) && new Set(got).size === full.length
+  return ok ? { order: got.slice() } : { failure: "invalid_order" }
+}
+
+function checkStrategy(m, c) {
+  const got = order(m, c)
+  if (got.failure) return { name: c.name, failures: [got.failure] }
+  const keys = got.order.map(i => c.seats[i].key ?? i)
+  return Bun.deepEquals(keys, c.expect) ? { name: c.name, failures: [] } :
+    { name: c.name, failures: ["order"], order: got.order }
 }
 
 // Each hook gets a copy. Mutating it and returning undefined preserves the input.
@@ -108,14 +167,14 @@ async function check(m, c) {
 }
 
 async function suite(entry, cases) {
-  if (!cases.every(valid)) return "invalid_cases"
+  if (!cases.every(c => isStrategyCase(c) ? validStrategy(c) : valid(c))) return "invalid_cases"
   const mod = await import(pathToFileURL(entry).href)
   const m = mod.default ?? mod
-  if (!["onRequest", "onProvider", "onEvent", "onResponse"].some(key => typeof m[key] === "function")) {
-    return "missing_hooks"
-  }
+  const hooks = ["onRequest", "onProvider", "onEvent", "onResponse"].some(key => typeof m[key] === "function")
+  if (cases.some(c => !isStrategyCase(c)) && !hooks) return "missing_hooks"
+  if (cases.some(isStrategyCase) && !record(m.strategies)) return "missing_strategies"
   const results = []
-  for (const c of cases) results.push(await check(m, c))
+  for (const c of cases) results.push(isStrategyCase(c) ? checkStrategy(m, c) : await check(m, c))
   return results
 }
 
