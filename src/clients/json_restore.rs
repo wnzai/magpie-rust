@@ -87,9 +87,9 @@ impl<'a> Settings<'a> {
     fn parse(&self, bytes: &[u8], what: &str) -> Result<Doc, String> {
         let bad = || format!("{what} is not a plain JSON object without repeated keys");
         let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
-        // Claude Code and Gemini CLI both parse settings.json with strict JSON.
-        // (Gemini strips comments first, then calls JSON.parse.) Keep rejecting
-        // JSONC here so Magpie never writes a file the client itself cannot read.
+        // Claude Code accepts strict JSON only. Gemini strips comments and then
+        // calls JSON.parse, so comments are supported but trailing commas are
+        // not. OpenCode accepts comments, trailing commas and a UTF-8 BOM.
         if !self.jsonc {
             serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(|err| {
                 format!(
@@ -114,7 +114,13 @@ impl<'a> Settings<'a> {
         }
         // The parser returns byte offsets into the original document.
         let padded;
+        if !self.allow_trailing_commas && text.starts_with('\u{feff}') {
+            return Err(format!(
+                "{what} starts with an unsupported UTF-8 BOM (line 1, column 1); Gemini CLI cannot read this file"
+            ));
+        }
         let input = if self.jsonc
+            && self.allow_trailing_commas
             && let Some(body) = text.strip_prefix('\u{feff}')
         {
             padded = format!("   {body}");
@@ -456,6 +462,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored, Restored::Write(original.into_bytes()));
+    }
+
+    #[test]
+    fn gemini_rejects_utf8_bom() {
+        let err = Settings::for_client("gemini", &[])
+            .parse(b"\xef\xbb\xbf{}", "settings.json")
+            .err()
+            .expect("Gemini must reject UTF-8 BOM");
+        assert!(err.contains("UTF-8 BOM"), "{err}");
+        assert!(err.contains("line 1, column 1"), "{err}");
     }
 
     #[test]

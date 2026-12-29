@@ -326,6 +326,11 @@ fn serialized_patch(
     let mut doc: Value = if name == "gemini" {
         let text = std::str::from_utf8(slice)
             .map_err(|_| io::Error::other("Gemini settings.json must be UTF-8 JSON"))?;
+        if text.starts_with('\u{feff}') {
+            return Err(io::Error::other(
+                "Gemini settings.json starts with an unsupported UTF-8 BOM (line 1, column 1); Gemini CLI cannot read this file",
+            ));
+        }
         if let Some(offset) = crate::mcp_client::jsonc::trailing_comma_offset(text) {
             let (line, column) = text[..offset].chars().fold((1, 1), |(line, column), ch| {
                 if ch == '\n' {
