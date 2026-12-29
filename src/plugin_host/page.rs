@@ -142,11 +142,32 @@ fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
     Ok(allow)
 }
 
-// Day Card 0.3.9 dynamically requests these assets. Only this reviewed
-// tree gets extra script tags. The same local-only frame rules apply.
+const RESPIRE: &str = "54432dacce78cb2f9fcd68bfa9bd5ead018782c57d7f66c2eef3d189f8b28c06";
+
+// Adapt only exact reviewed trees in the disposable copy. Generic asset
+// validation, sandbox and CSP still apply to the resulting frame.
 fn page_html(entry: &Path, digest: &str) -> Result<String> {
     let html = String::from_utf8(read_bounded(entry, MAX)?).map_err(|_| BAD)?;
-    // Only modify the disposable snapshot, after verifying the full tree.
+    if digest == RESPIRE {
+        let script = entry.parent().ok_or(BAD)?.join("settings.js");
+        let js = String::from_utf8(read_bounded(&script, MAX)?).map_err(|_| BAD)?;
+        let js = js
+            .replace(
+                "配置已读取。这里不检测 Runtime 连接状态。",
+                "离线预览。仅在本页试填，不会连接记忆服务。",
+            )
+            .replace(
+                "配置已保存，将用于后续请求。",
+                "已在本页试用。关闭即失效，未写入配置。",
+            );
+        fs::write(script, js).map_err(|_| BAD)?;
+        let mut html = html.replace("保存配置", "仅在本页试用");
+        for suffix in ["", "/releases", "/blob/main/docs/runtime.md"] {
+            let link = format!(r#"href="https://github.com/risense-ai/respire-cli{suffix}""#);
+            html = html.replace(&link, r#"aria-disabled="true""#);
+        }
+        return Ok(html);
+    }
     if digest == CODING_DAILY {
         let script = entry.parent().ok_or(BAD)?.join("app.js");
         let js = String::from_utf8(read_bounded(&script, MAX)?).map_err(|_| BAD)?;

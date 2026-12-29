@@ -58,3 +58,15 @@ magpie-rust plugin host page --sha256 DIGEST --allow-usage-day --day-offset-minu
 打开 daily.html 即可查看日、周、月的请求量、Token 和已计价费用。只在导出副本中替换原版的报告加载方式，不启动后台任务。项目、会话、工具和小时明细不可用。数据以导出时为准。
 
 The reviewed version renders daily, weekly and monthly gateway totals from the same private snapshot as Day Card. The exporter adapts a temporary copy. It does not run background hooks or read project or session files. Native image controls are unavailable.
+
+## Respire Memory 0.3.17
+
+~~~sh
+magpie-rust plugin add @magpie-community/gateway-respire-memory@0.3.17 --json
+# Review the files and replace DIGEST with source.sha256.
+magpie-rust plugin host page --sha256 DIGEST --output respire.html
+~~~
+
+可试填并校验本地地址、项目和归档选项。关闭页面即失效，不连接记忆服务。外部链接在离线副本中停用。
+
+The settings preview validates options in memory only. It does not configure a runtime, archive conversations or persist changes. External links are disabled in the exported copy.
