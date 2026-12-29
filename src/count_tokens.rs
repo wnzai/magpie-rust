@@ -56,7 +56,7 @@ fn object_bytes(value: &Value) -> Option<usize> {
 }
 
 // Match the gateway fallback: sum UTF-8 bytes before rounding once.
-fn estimate(request: &Value) -> Option<usize> {
+pub(crate) fn estimate(request: &Value) -> Option<usize> {
     let mut bytes = request.get("system").map_or(Some(0), text_bytes)?;
     let messages = request["messages"].as_array()?;
     if messages.is_empty() {

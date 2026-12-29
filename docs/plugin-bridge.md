@@ -138,3 +138,5 @@ magpie-rust agent nowledge-mem disconnect --service 127.0.0.1:19191
 ```
 
 Preview reads the local service's remote LLM config without writing. Connect owns only `magpie:nowledge-agent` and the default, AI Now and background model pairs. The adapter enables remote mode on connect and restores its previous value on disconnect. Keep the service exclusive during edits because its API lacks conditional writes. A private journal in the selected home records each pending change before POST. Retry the same command after interruption. On drift, restore the expected assignment manually and retry. Finish an interrupted disconnect before reconnecting.
+
+[Kimi Work role budgets](kimi-work.md) · Optional per-role Chat endpoints and local input estimates.
