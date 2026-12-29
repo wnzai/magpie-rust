@@ -84,7 +84,7 @@ impl Host {
         let mut rows = Vec::new();
         for entry in models {
             let protocol = match entry["protocol"].as_str() {
-                Some(p @ ("chat" | "responses")) => p,
+                Some(p @ ("chat" | "responses" | "messages")) => p,
                 _ => return Err("invalid provider protocol"),
             };
             let id = entry["id"].as_str().ok_or("invalid provider model")?;
@@ -122,6 +122,7 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
 enum Protocol {
     Chat,
     Responses,
+    Messages,
 }
 
 async fn chat(
@@ -137,6 +138,13 @@ async fn responses(
     Json(body): Json<Value>,
 ) -> Response {
     generate(host, headers, body, Protocol::Responses).await
+}
+async fn messages(
+    State(host): State<Arc<Host>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    generate(host, headers, body, Protocol::Messages).await
 }
 async fn generate(
     host: Arc<Host>,
@@ -155,7 +163,7 @@ async fn generate(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let valid_input = match protocol {
-        Protocol::Chat => body["messages"].is_array(),
+        Protocol::Chat | Protocol::Messages => body["messages"].is_array(),
         Protocol::Responses => body["input"].is_array() || body["input"].is_string(),
     };
     if provider != host.options.provider
@@ -172,6 +180,7 @@ async fn generate(
     request[match protocol {
         Protocol::Chat => "chat",
         Protocol::Responses => "responses",
+        Protocol::Messages => "messages",
     }] = body;
     let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
     match forward(
@@ -296,11 +305,12 @@ async fn read_response(
             return Err(FAILED);
         }
         let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
-        if matches!(protocol, Protocol::Responses) {
-            if value["object"] != "response" {
-                return Err(FAILED);
-            }
-        } else if !value["choices"].is_array() {
+        let valid = match protocol {
+            Protocol::Chat => value["choices"].is_array(),
+            Protocol::Responses => value["object"] == "response",
+            Protocol::Messages => value["type"] == "message" && value["content"].is_array(),
+        };
+        if !valid {
             return Err(FAILED);
         }
         return Ok(Reply::Complete(Json(value).into_response()));
@@ -379,6 +389,7 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/responses", post(responses))
+        .route("/v1/messages", post(messages))
         .layer(DefaultBodyLimit::max(super::super::LIMIT))
         .with_state(host);
     crate::paths::write_stderr_line(json!({"gateway":format!("http://{addr}")}));

@@ -43,6 +43,30 @@ magpie-rust plugin add @magpie-community/page-day-card@0.3.9
 magpie-rust plugin host page --sha256 DIGEST --output day.html --lang zh --allow-usage-day --day-offset-minutes 480
 ~~~
 
-先审阅文件再授权。上例按北京时间切分日期。打开本地 HTML 可看当天、近七天、近三十天和全部历史。右键点击卡片保存图片。导出的 HTML 含本地账本中所有日期按客户端、供应商和模型汇总的数据，请勿直接分享。Coding Daily 还依赖后台生成的报告，离线模式暂不支持。
+先审阅文件再授权。上例按北京时间切分日期。打开本地 HTML 可看当天、近七天、近三十天和全部历史。右键点击卡片保存图片。导出的 HTML 含本地账本中所有日期按客户端、供应商和模型汇总的数据，请勿直接分享。
 
-Use a private output file. Day Card 0.3.9 reads an offline snapshot of daily totals by agent, provider and model. Account names, caller IDs and per-request timestamps are excluded. No data is read during preflight. The daily grant is separate from the summary grant. The default boundary is UTC. The example uses a fixed UTC+8 offset for the entire history, with no daylight-saving adjustment. Re-export for fresh data. Use the browser canvas context menu to save a picture. Native copy and save controls require the original image bridge. Pages relying on background hooks to populate a daily report cannot run offline.
+Use a private output file. Day Card 0.3.9 reads an offline snapshot of daily totals by agent, provider and model. Account names, caller IDs and per-request timestamps are excluded. No data is read during preflight. The daily grant is separate from the summary grant. The default boundary is UTC. The example uses a fixed UTC+8 offset for the entire history, with no daylight-saving adjustment. Re-export for fresh data. Use the browser canvas context menu to save a picture. Native copy and save controls require the original image bridge.
+
+## 编程日报 · Coding Daily 1.4.2
+
+~~~sh
+magpie-rust plugin add @magpie-community/page-coding-daily@1.4.2 --json
+# Review the files and replace DIGEST with source.sha256.
+magpie-rust plugin host page --sha256 DIGEST --allow-usage-day --day-offset-minutes 480 --output daily.html
+~~~
+
+打开 daily.html 即可查看日、周、月的请求量、Token 和已计价费用。只在导出副本中替换原版的报告加载方式，不启动后台任务。项目、会话、工具和小时明细不可用。数据以导出时为准。
+
+The reviewed version renders daily, weekly and monthly gateway totals from the same private snapshot as Day Card. The exporter adapts a temporary copy. It does not run background hooks or read project or session files. Native image controls are unavailable.
+
+## Respire Memory 0.3.17
+
+~~~sh
+magpie-rust plugin add @magpie-community/gateway-respire-memory@0.3.17 --json
+# Review the files and replace DIGEST with source.sha256.
+magpie-rust plugin host page --sha256 DIGEST --output respire.html
+~~~
+
+可试填并校验本地地址、项目和归档选项。关闭页面即失效，不连接记忆服务。外部链接在离线副本中停用。
+
+The settings preview validates options in memory only. It does not configure a runtime, archive conversations or persist changes. External links are disabled in the exported copy.

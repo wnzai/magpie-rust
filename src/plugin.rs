@@ -393,6 +393,7 @@ async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
         }
         // Older gateways omit protocol hints. Do not infer an endpoint for them.
         let protocol = match row["magpie_protocol"].as_str() {
+            Some("messages") => "messages",
             Some("responses") => "responses",
             Some("chat") => "chat",
             _ => continue,
@@ -438,19 +439,25 @@ fn edit(
     }
     let change = |reg: &mut registry::Registry| -> Result<(), &'static str> {
         let existing = reg.plugin_routes.get(model);
+        let mut bindings = reg
+            .agent_routes
+            .values()
+            .chain(reg.profiles.values().flat_map(|p| p.agent_routes.values()))
+            .filter_map(|s| s.strip_prefix("plugin/"));
         if remove {
             if existing.is_none_or(|r| r.gateway != route.gateway) {
                 return Err("no matching route for that model and gateway");
+            }
+            if bindings.any(|id| id == model) {
+                return Err(
+                    "plugin model is still bound. Reset the client or update its profile first",
+                );
             }
             reg.plugin_routes.remove(model);
         } else {
             if reg.providers.contains_key("plugin")
                 || existing.is_some()
-                || reg
-                    .agent_routes
-                    .values()
-                    .chain(reg.profiles.values().flat_map(|p| p.agent_routes.values()))
-                    .any(|s| s.starts_with("plugin/"))
+                || bindings.any(|id| !reg.plugin_routes.contains_key(id))
                 || reg
                     .groups
                     .values()
@@ -671,7 +678,7 @@ pub(crate) fn selection<'a>(
     normalized.strip_prefix("plugin/")
 }
 
-// Only the two native text-generation endpoints are supported. A missing or unsafe route fails closed,
+// Only the three native text-generation endpoints are supported. A missing or unsafe route fails closed,
 // even if another agent binding or a legacy default upstream is configured.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
@@ -686,7 +693,10 @@ pub(crate) fn prepare(
     caller: Option<&share::CallerKey>,
 ) -> Option<PreparedCandidate> {
     if method != axum::http::Method::POST
-        || !matches!(route, "/v1/chat/completions" | "/v1/responses")
+        || !matches!(
+            route,
+            "/v1/chat/completions" | "/v1/responses" | "/v1/messages"
+        )
         || !qualified(model)
         || reg.providers.contains_key("plugin")
         || !state.listen.ip().is_loopback()

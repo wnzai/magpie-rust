@@ -507,7 +507,7 @@ impl Registry {
             })
     }
 
-    pub fn validate_target_spec(&self, spec: &str) -> Result<(), String> {
+    fn validate_target_spec(&self, agent: &str, spec: &str) -> Result<(), String> {
         let trimmed = spec.trim();
         if let Some(group_name) = trimmed.strip_prefix("group/") {
             if group_name.is_empty() {
@@ -519,6 +519,18 @@ impl Registry {
                 ));
             }
             return Ok(());
+        }
+        if let Some(id) = trimmed.strip_prefix("plugin/")
+            && !self.providers.contains_key("plugin")
+        {
+            if agent == "gemini" {
+                return Err("plugin routes do not support Gemini generateContent".into());
+            }
+            return if crate::plugin::models(self).any(|m| m == id) {
+                Ok(())
+            } else {
+                Err("unknown plugin model. Check plugin routes before binding".into())
+            };
         }
         let target = GroupTarget::parse(trimmed)?;
         if !self.providers.contains_key(&target.provider) {
@@ -2364,7 +2376,7 @@ pub fn bind_agent(
     }
     let (_, uses_passthrough) = update_with_client_wiring(
         |reg| {
-            reg.validate_target_spec(target)?;
+            reg.validate_target_spec(agent, target)?;
             let uses_passthrough = reg.target_uses_passthrough(target);
             reg.agent_routes.insert(agent.to_owned(), target.to_owned());
             Ok(uses_passthrough)
@@ -2457,7 +2469,7 @@ pub fn run_profile(cmd: ProfileCmd, home: Option<PathBuf>) -> Result<(), String>
                     let agent = agent.trim();
                     let target = target.trim();
                     validate_agent(agent)?;
-                    reg.validate_target_spec(target)?;
+                    reg.validate_target_spec(agent, target)?;
                     agent_routes.insert(agent.to_owned(), target.to_owned());
                 }
                 let count = agent_routes.len();
@@ -2484,8 +2496,8 @@ pub fn run_profile(cmd: ProfileCmd, home: Option<PathBuf>) -> Result<(), String>
                             "profile '{name}' not found. Run `magpie-rust save {name}` first or check `magpie-rust profile list`."
                         ));
                     };
-                    for target in profile.agent_routes.values() {
-                        reg.validate_target_spec(target)?;
+                    for (agent, target) in &profile.agent_routes {
+                        reg.validate_target_spec(agent, target)?;
                     }
                     let wire_plan: Vec<(String, Option<String>)> = profile
                         .agent_routes
