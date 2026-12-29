@@ -75,7 +75,27 @@ impl Home {
             } else {
                 (1 + i % 35) * 86400000 + 3600000
             };
-            let event = json!({"time_unix_ms":now-age as u128,"provider":format!("p{}",i%3),"model":format!("m{}",i%4),"agent":"test","client":"cli","route":"/v1","status":if i%7==0{429}else{200},"failed":i%7==0,"failover":i%13==0,"input_bytes":123,"output_bytes":27,"input_tokens":i%57,"output_tokens":13,"cache_read_tokens":2,"cache_write_tokens":1,"estimated_input_tokens":0,"estimated_output_tokens":0,"cost_usd":0.125,"priced":true});
+            let event = json!({
+                "time_unix_ms":now-age as u128,
+                "provider":format!("p{}",i%3),
+                "model":format!("m{}",i%4),
+                "agent":"test",
+                "client":"cli",
+                "route":"/v1",
+                "status":if i%7==0{429}else{200},
+                "failed":i%7==0,
+                "failover":i%13==0,
+                "input_bytes":123,
+                "output_bytes":27,
+                "input_tokens":i%57,
+                "output_tokens":13,
+                "cache_read_tokens":2,
+                "cache_write_tokens":1,
+                "estimated_input_tokens":0,
+                "estimated_output_tokens":0,
+                "cost_usd":0.125,
+                "priced":true
+            });
             writeln!(out, "{event}").unwrap();
         }
         out.flush().unwrap();
@@ -194,7 +214,14 @@ fn staging_failure_and_link_refusal_preserve_source() {
     fs::rename(h.file(), &victim).unwrap();
     symlink(&victim, h.file()).unwrap();
     assert_eq!(h.quota()["totals"]["requests"], 0);
-    assert_eq!(fs::read(victim).unwrap(), original);
+    assert_eq!(fs::read(&victim).unwrap(), original);
+    fs::remove_file(h.file()).unwrap();
+    fs::rename(&victim, h.file()).unwrap();
+    assert_eq!(h.quota()["totals"]["requests"], 100);
+    fs::rename(&slot, &victim).unwrap();
+    symlink(&victim, &slot).unwrap();
+    assert_eq!(h.quota()["disk_read_status"], "unreadable");
+    assert_eq!(fs::read(&victim).unwrap()[..2], [31, 139]);
 }
 
 #[test]
@@ -220,4 +247,50 @@ fn cold_days_are_summarized_without_losing_dimensions() {
     );
     h.append(150);
     assert_eq!(h.quota()["totals"]["requests"], 2650);
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_source_keeps_legacy_bytes_until_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    home.append(201);
+    let bytes = fs::read(home.file()).unwrap();
+    fs::set_permissions(home.file(), fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(home.quota()["totals"]["requests"], 201);
+    assert_eq!(fs::read(home.file()).unwrap(), bytes);
+    assert_eq!(
+        fs::read_dir(home.dir())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "gz"))
+            .count(),
+        0
+    );
+    fs::set_permissions(home.file(), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(home.quota()["ledger_storage"]["rollup_records"], 201);
+}
+
+#[test]
+fn parallel_quota_processes_commit_one_legacy_prefix() {
+    let home = Home::new();
+    home.append(2100);
+    let original = fs::read(home.file()).unwrap();
+    for invalid in [0, 1, 4095, u64::MAX] {
+        assert_eq!(
+            home.run(&["quota", "--offline", "--json"], invalid)["totals"]["requests"],
+            2100
+        );
+        assert_eq!(fs::read(home.file()).unwrap(), original);
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let report = home.quota();
+                assert_eq!(report["totals"]["requests"], 2100);
+                assert_eq!(report["ledger_storage"]["rollup_records"], 2100);
+            });
+        }
+    });
+    assert_eq!(home.quota()["totals"]["requests"], 2100);
 }

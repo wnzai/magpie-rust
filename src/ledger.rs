@@ -713,12 +713,12 @@ fn write_reset_epoch(path: &Path, epoch: u64) -> io::Result<()> {
 }
 
 fn open_jsonl_for_append(path: &Path) -> io::Result<fs::File> {
-    if path.is_symlink() && !rotation::legacy_link(path) {
-        return Err(io::Error::other("linked active ledger"));
-    }
     let resolved = crate::paths::resolve_file(path)?;
     if resolved.is_symlink {
         crate::paths::ensure_writable(&resolved.write_path)?;
+        if !rotation::legacy_link(path) {
+            return Err(io::Error::other("linked active ledger"));
+        }
     }
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -3136,7 +3136,7 @@ fn replay_jsonl_since_with_stats(
     since_ms: Option<u128>,
 ) -> (LedgerSnapshot, JsonlReadStats) {
     let mut snap = LedgerSnapshot::default();
-    let mut disk = rotation::read(jsonl_path);
+    let mut disk = rotation::read_since(jsonl_path, since_ms);
     if let Ok(data) = &mut disk
         && let Some(summary) = data.summary.take()
     {
@@ -3149,7 +3149,7 @@ fn replay_jsonl_since_with_stats(
             data.stats.valid_lines = summary.retired.totals.requests as usize;
         } else {
             snap = summary.all;
-            data.rows.drain(..data.tail);
+
             data.stats.valid_lines = data.stats.rollup_records;
         }
     }
@@ -3257,24 +3257,15 @@ fn scan_ledger_for_quota(
     let today_since = TimeWindow::Today.since_ms(now).unwrap_or_default();
 
     let stats = if let Some(path) = jsonl_path {
-        let mut disk = rotation::read(path);
+        let earliest = burn_rate_cutoff(now).min(window_since.unwrap_or(now));
+        let mut disk = rotation::read_since(path, Some(earliest));
         let mut history_count = 0;
         if let Ok(data) = &mut disk
             && let Some(summary) = data.summary.take()
         {
             all_replayed = summary.all;
             prefix_matches |= matches_prefix(&all_replayed);
-            let earliest = burn_rate_cutoff(now).min(window_since.unwrap_or(now));
-            let offset = summary
-                .cutoffs
-                .iter()
-                .filter(|(since, _)| *since <= earliest)
-                .map(|(_, offset)| *offset)
-                .max()
-                .unwrap_or(0)
-                .min(data.tail);
-            data.rows.drain(..offset);
-            history_count = data.rows[..data.tail - offset]
+            history_count = data.rows[..data.tail]
                 .iter()
                 .filter(|b| **b == b'\n')
                 .count();

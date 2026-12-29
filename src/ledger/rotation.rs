@@ -106,6 +106,12 @@ pub(super) fn legacy_link(path: &Path) -> bool {
 }
 
 pub(super) fn read(path: &Path) -> io::Result<Disk> {
+    read_since(path, Some(0))
+}
+
+// None needs only the committed all-time summary and unsealed tail.
+pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
+    use std::io::BufRead;
     // Legacy deployments support explicitly linked targets. Never follow a
     // link to a rollup or rotate through an active link.
     let data = if path.is_symlink() && legacy_link(path) {
@@ -137,7 +143,7 @@ pub(super) fn read(path: &Path) -> io::Result<Disk> {
     if !h.usage_rollup_v1 {
         return Err(io::Error::other("invalid rollup version"));
     }
-    let mut history = Vec::new();
+    let mut compressed = None;
     for backup in [false, true] {
         let p = archive(path, h.slot, backup);
         if p.is_symlink() {
@@ -146,30 +152,38 @@ pub(super) fn read(path: &Path) -> io::Result<Disk> {
         if let Ok(bytes) = read_regular(&p)
             && format!("{:x}", Sha256::digest(&bytes)) == h.digest
         {
-            GzDecoder::new(bytes.as_slice()).read_to_end(&mut history)?;
             stats.recovered = backup;
+            compressed = Some(bytes);
             break;
         }
     }
-    if history.is_empty() {
-        return Err(io::Error::other("invalid rollup"));
-    }
+    let compressed = compressed.ok_or_else(|| io::Error::other("invalid rollup"))?;
     stats.rollup_records = h.records;
     stats.rollup_bytes = h.bytes as u64;
     stats.skipped = h.skipped;
     stats.slot = h.slot;
-    let split = history
-        .iter()
-        .position(|&b| b == b'\n')
-        .ok_or_else(|| io::Error::other("missing rollup summary"))?;
-    let summary: Summary = serde_json::from_slice(&history[..split])?;
+    let mut input = io::BufReader::new(GzDecoder::new(compressed.as_slice()));
+    let mut line = Vec::new();
+    input.read_until(b'\n', &mut line)?;
+    let summary: Summary = serde_json::from_slice(&line)?;
     if summary.all.totals.requests != h.records as u64
         || summary.retired.totals.requests > h.records as u64
     {
         return Err(io::Error::other("invalid history count"));
     }
     stats.rollup_days = summary.daily.len();
-    history.drain(..=split);
+    let mut history = Vec::new();
+    if let Some(earliest) = since {
+        let offset = summary
+            .cutoffs
+            .iter()
+            .filter(|(start, _)| *start <= earliest)
+            .map(|(_, offset)| *offset)
+            .max()
+            .unwrap_or(0);
+        io::copy(&mut input.by_ref().take(offset as u64), &mut io::sink())?;
+        input.read_to_end(&mut history)?;
+    }
     let tail = history.len();
     history.extend_from_slice(&data[end + 1..]);
     Ok(Disk {
@@ -287,15 +301,24 @@ pub(super) fn compact(path: &Path) -> io::Result<u64> {
         bytes: compressed.len(),
     })?;
     header.push(b'\n');
-    for backup in [false, true] {
-        let p = archive(path, slot, backup);
-        if p.is_symlink() {
-            return Err(io::Error::other("linked rollup"));
+    let staged = (|| -> io::Result<()> {
+        for backup in [false, true] {
+            replace(&archive(path, slot, backup), &compressed)?;
         }
-        replace(&p, &compressed)?;
+        sync_dir(path)?;
+        replace(path, &header)
+    })();
+    if let Err(e) = staged {
+        // Leave existing obstacles (including links) untouched. A staged
+        // generation has no authority until the header points at it.
+        for backup in [false, true] {
+            let target = archive(path, slot, backup);
+            if read_regular(&target).is_ok_and(|v| v == compressed) {
+                let _ = fs::remove_file(target);
+            }
+        }
+        return Err(e);
     }
-    sync_dir(path)?;
-    replace(path, &header)?;
     sync_dir(path)?;
     cleanup(path, stats.slot);
     Ok(header.len() as u64)

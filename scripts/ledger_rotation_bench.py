@@ -19,8 +19,7 @@ def run(binary, home, *args):
     rss = next(int(line.split()[0]) for line in proc.stderr.splitlines() if b"maximum resident set size" in line)
     return json.loads(proc.stdout), elapsed, rss
 
-def dataset(path):
-    now = int(time.time()*1000)
+def dataset(path, now):
     with path.open("w") as fp:
         for i in range(68300):
             age = (30-i//2000)*86400000 - 7200000 if i<60000 else 1000
@@ -31,14 +30,14 @@ def dataset(path):
                        cache_read_tokens=2, cache_write_tokens=1, cost_usd=0.03125, priced=True)
             print(json.dumps(row,separators=(",",":")),file=fp)
 
-def benchmark(binary):
+def benchmark(binary, now):
     with tempfile.TemporaryDirectory() as tmp:
         home = pathlib.Path(tmp)
         doctor, _, _ = run(binary, home, "doctor", "--clients-only", "--json")
         assert doctor["client_paths"] and all(pathlib.Path(p).is_relative_to(home) for p in doctor["client_paths"].values())
         root = home/".config/magpie-rust"
         root.mkdir(parents=True,exist_ok=True)
-        dataset(root/"usage.jsonl")
+        dataset(root/"usage.jsonl", now)
         quota = ["quota","--offline","--json"]
         _, first, _ = run(binary, home, *quota)
         print(binary, "binary",os.stat(binary).st_size,"ledger",sum(p.stat().st_size for p in root.glob("usage*")),"first ms",round(first,2))
@@ -57,7 +56,8 @@ def benchmark(binary):
         return results
 
 if __name__=="__main__":
-    before,after=map(benchmark,sys.argv[1:])
+    now = int(time.time()*1000)
+    before,after=(benchmark(binary,now) for binary in sys.argv[1:])
     for key in before:
         for field,v in before[key].items():
             assert v==after[key][field], (key,field,v,after[key][field])
