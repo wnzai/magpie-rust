@@ -93,11 +93,31 @@ pub(super) fn restore(
 ) -> Result<String, &'static str> {
     kind.check_format(current)?;
     let mut paths = CHAT.to_vec();
+    let mut normalized = std::borrow::Cow::Borrowed(current);
     let host;
     let key_path;
     if matches!(kind, Adapter::OpenFish) {
         let doc: Value = serde_json::from_str(applied).map_err(|_| super::IO)?;
         let provider = &doc["provider"];
+        // OpenFish sanitizeConfig removes cleared optional fields and saves
+        // immediately on startup. Reconstruct only these missing nulls in
+        // memory so real profile/header edits still fail the normal checks.
+        let live: Value = serde_json::from_str(current).map_err(|_| IO)?;
+        let absent: Vec<_> = ["activeProfile", "utilityProfile", "headers"]
+            .into_iter()
+            .filter(|key| {
+                provider.get(key) == Some(&Value::Null) && live["provider"].get(key).is_none()
+            })
+            .map(|key| ["provider", key])
+            .collect();
+        if !absent.is_empty() {
+            let keys: Vec<_> = absent.iter().map(|path| path.as_slice()).collect();
+            normalized = std::borrow::Cow::Owned(json_keys::edit(
+                current,
+                &keys,
+                &vec![Value::Null; keys.len()],
+            )?);
+        }
         let addr = provider["baseUrl"]
             .as_str()
             .and_then(|s| s.strip_prefix("http://"))
@@ -108,14 +128,21 @@ pub(super) fn restore(
         paths = FISH.to_vec();
         key_path = ["provider", "keys", &host];
         paths.push(&key_path);
-        if provider.get("vision").is_some() {
+        // When model capabilities are unknown the original vision flag passes
+        // through untouched. A pre-existing flag is not proof of ownership.
+        let previous: Value = if original.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(original).map_err(|_| IO)?
+        };
+        if provider.get("vision") != previous["provider"].get("vision") {
             paths.push(&["provider", "vision"]);
         }
     }
     json_keys::restore(
         original,
         applied,
-        &ordered::align(applied, current, &paths),
+        &ordered::align(applied, &normalized, &paths),
         &paths,
     )
 }
@@ -182,6 +209,34 @@ mod tests {
     }
 
     #[test]
+    fn openfish_startup_omits_null_options_but_new_values_conflict() {
+        let kind = Adapter::OpenFish;
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        let old = r#"{"provider":{"activeProfile":"work","utilityProfile":"tools","headers":{"X":"old"}}}"#;
+        let (applied, _) = edit(kind, old, addr, "demo/a", &[json!({"id":"demo/a"})]).unwrap();
+        let mut live: Value = serde_json::from_str(&applied).unwrap();
+        for key in ["activeProfile", "utilityProfile", "headers"] {
+            live["provider"].as_object_mut().unwrap().remove(key);
+        }
+        live["theme"] = json!("dark");
+        let restored = restore(
+            kind,
+            old,
+            &applied,
+            &serde_json::to_string_pretty(&live).unwrap(),
+        )
+        .unwrap();
+        let mut expected: Value = serde_json::from_str(old).unwrap();
+        expected["theme"] = json!("dark");
+        assert_eq!(serde_json::from_str::<Value>(&restored).unwrap(), expected);
+        for key in ["activeProfile", "utilityProfile", "headers"] {
+            let mut changed = live.clone();
+            changed["provider"][key] = json!("user value");
+            assert!(restore(kind, old, &applied, &changed.to_string()).is_err());
+        }
+    }
+
+    #[test]
     fn catalog_changes_and_reversible_profiles() {
         let addr = "127.0.0.1:8080".parse().unwrap();
         let rows = [
@@ -198,6 +253,14 @@ mod tests {
             );
             assert_eq!(restore(Adapter::OpenFish, old, &out, &out).unwrap(), old);
         }
+        let (applied, _) = edit(Adapter::OpenFish, old, addr, "demo/c", &rows).unwrap();
+        let edited = applied.replace(r#""vision":true"#, r#""vision":false"#);
+        assert_ne!(edited, applied);
+        let restored = restore(Adapter::OpenFish, old, &applied, &edited).unwrap();
+        assert_eq!(
+            restored,
+            old.replace(r#""vision":true"#, r#""vision":false"#)
+        );
         let (out, _) = edit(Adapter::ChatCut, "", addr, "demo/a", &rows).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&out).unwrap()["contextWindow"],

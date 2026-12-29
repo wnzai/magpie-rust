@@ -1351,7 +1351,9 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
     if matches!(kind, Adapter::Bub) {
-        bub_home_matches(&home)?;
+        config_home_matches(&home, "BUB_HOME", ".bub")?;
+    } else if matches!(kind, Adapter::OpenFish) {
+        config_home_matches(&home, "OPENFISH_HOME", ".openfish")?;
     }
     let mut report = execute(kind, action, &home)?;
     let watched: &[&str] = match kind {
@@ -1378,7 +1380,13 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
             "KILO_CONFIG_CONTENT",
             "XDG_CONFIG_HOME",
         ],
-        Adapter::OpenFish => &["OPENFISH_HOME"],
+        Adapter::OpenFish => &[
+            "OPENFISH_HOME",
+            "OPENFISH_PROVIDER",
+            "OPENFISH_BASE_URL",
+            "OPENFISH_API_KEY",
+            "OPENFISH_MODEL",
+        ],
         Adapter::Wave => &["WAVETERM_CONFIG_HOME", "WAVETERM_HOME", "XDG_CONFIG_HOME"],
         _ => &[],
     };
@@ -1411,11 +1419,9 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Bub reads `$BUB_HOME/config.yml` when BUB_HOME is set. Only bind a
-/// BUB_HOME that is the reviewed `<home>/.bub`, so the edited file is the one
-/// Bub reads and never one outside the chosen home.
-fn bub_home_matches(home: &Path) -> Result<(), String> {
-    let Some(raw) = std::env::var_os("BUB_HOME") else {
+/// Only operate on the reviewed path when the client overrides its config root.
+fn config_home_matches(home: &Path, var: &str, dir: &str) -> Result<(), String> {
+    let Some(raw) = std::env::var_os(var) else {
         return Ok(());
     };
     let raw = PathBuf::from(raw);
@@ -1423,13 +1429,15 @@ fn bub_home_matches(home: &Path) -> Result<(), String> {
         Ok(rest) => std::env::home_dir().ok_or(IO)?.join(rest),
         Err(_) => raw,
     };
-    let want = home.join(".bub");
+    let want = home.join(dir);
     let same = expanded == want
         || matches!((expanded.canonicalize(), want.canonicalize()), (Ok(a), Ok(b)) if a == b);
     if same {
         Ok(())
     } else {
-        Err("BUB_HOME points somewhere other than <home>/.bub; unset it for this command and for Bub, or use --home with the matching parent".into())
+        Err(format!(
+            "{var} points somewhere other than <home>/{dir}; unset it for this command and the client, or use --home with the matching parent"
+        ))
     }
 }
 

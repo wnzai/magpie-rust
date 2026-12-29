@@ -549,3 +549,32 @@ async fn original_chatcut_and_openfish_packages() {
         assert_eq!(parse(&path), expected);
     }
 }
+
+#[test]
+fn openfish_refuses_an_unrelated_home_before_writing() {
+    let h = tempfile::tempdir().unwrap();
+    for dir in ["", "TEST_PRIVATE"] {
+        for action in ["connect", "preview", "status", "disconnect"] {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+            c.env_clear()
+                .env("HOME", h.path())
+                .env("OPENFISH_HOME", dir)
+                .current_dir(h.path())
+                .arg("--home")
+                .arg(h.path())
+                .args(["agent", "openfish", action]);
+            if matches!(action, "connect" | "preview") {
+                c.args(["--model", "demo/alpha"]);
+            }
+            let result = c.output().unwrap();
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success()
+                    && err.contains("OPENFISH_HOME")
+                    && !err.contains("TEST_PRIVATE"),
+                "{err}"
+            );
+            assert!(!h.path().join(".openfish").exists());
+        }
+    }
+}
