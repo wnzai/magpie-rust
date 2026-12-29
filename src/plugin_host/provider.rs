@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
 };
 
@@ -37,7 +38,33 @@ pub(in crate::plugin) struct Options {
     timeout: u64,
 }
 
+#[derive(Default)]
+struct Capacity(Option<Arc<Semaphore>>);
+
+impl Capacity {
+    fn from_manifest(manifest: &Value) -> Self {
+        let slots = manifest["magpie"]["maxConcurrency"]
+            .as_f64()
+            .filter(|n| *n > 0.0 && n.fract() == 0.0)
+            .map(|n| Arc::new(Semaphore::new(n.min(1000.0) as usize)));
+        Self(slots)
+    }
+
+    fn acquire(&self) -> std::result::Result<Option<OwnedSemaphorePermit>, StatusCode> {
+        self.0
+            .as_ref()
+            .map(|slots| slots.clone().try_acquire_owned())
+            .transpose()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
+fn busy(status: StatusCode) -> Response {
+    (status, [(header::RETRY_AFTER, "1")], Json(json!({"error":{"message":"Provider busy, retry later","code":"provider_busy","retryable":true}}))).into_response()
+}
+
 struct Host {
+    capacity: Capacity,
     options: Options,
     registration: Registration,
     gateway_hash: [u8; 32],
@@ -112,6 +139,10 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
     if !host.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let _permit = match host.capacity.acquire() {
+        Ok(permit) => permit,
+        Err(status) => return busy(status),
+    };
     match host.catalog().await {
         Ok(data) => Json(data).into_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
@@ -173,6 +204,10 @@ async fn generate(
         return StatusCode::BAD_REQUEST.into_response();
     }
     body["model"] = json!(id);
+    let permit = match host.capacity.acquire() {
+        Ok(permit) => permit,
+        Err(status) => return busy(status),
+    };
     let stream = body["stream"] == true;
     let Ok(mut request) = host.request() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -188,6 +223,7 @@ async fn generate(
         request,
         stream,
         protocol,
+        permit,
         deadline,
     )
     .await
@@ -205,6 +241,7 @@ async fn forward(
     mut request: Value,
     stream: bool,
     protocol: Protocol,
+    permit: Option<OwnedSemaphorePermit>,
     deadline: Instant,
 ) -> Result<Response> {
     // Bun and native dependencies may write directly to stdout. Use a
@@ -222,7 +259,7 @@ async fn forward(
     )
     .await;
     match result {
-        Ok(Ok(Reply::Stream(reader))) => Ok(stream_response(worker, reader, deadline)),
+        Ok(Ok(Reply::Stream(reader))) => Ok(stream_response(worker, reader, deadline, permit)),
         Ok(Ok(Reply::Complete(response))) => {
             worker.stop().await;
             Ok(response)
@@ -318,19 +355,26 @@ async fn read_response(
     Ok(Reply::Stream(reader))
 }
 
-fn stream_response(mut worker: worker::Worker, mut reader: Reader, deadline: Instant) -> Response {
+fn stream_response(
+    mut worker: worker::Worker,
+    mut reader: Reader,
+    deadline: Instant,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Response {
     // Dropping the body on disconnect signals the supervising task.
     let chunks = async_stream::stream! {
+        let _permit = permit;
         let mut buffer = vec![0;16*1024];
         loop {
             match timeout_at(deadline,reader.read(&mut buffer)).await {
                 Ok(Ok(0)) => break,
                 Ok(Ok(count)) => yield Ok(Bytes::copy_from_slice(&buffer[..count])),
-                _ => { worker.stop().await; yield Err(io::Error::other(FAILED)); return; }
+                _ => { worker.stop().await; drop(_permit); yield Err(io::Error::other(FAILED)); return; }
             }
         }
         if !matches!(timeout_at(deadline,worker.wait()).await,Ok(Ok((status,_))) if status.success()) {
             worker.stop().await;
+            drop(_permit);
             yield Err(io::Error::other(FAILED));
         }
     };
@@ -372,7 +416,13 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
     if api_key.as_deref() == Some(&gateway) {
         return Err("use separate upstream and gateway keys");
     }
+    let approval = &registration.approval;
+    let (report, manifest) = super::source::review(&approval.path, approval.middleware_entry)?;
+    if report["sha256"] != approval.sha256 {
+        return Err("plugin source changed, review it again");
+    }
     let host = Arc::new(Host {
+        capacity: Capacity::from_manifest(&manifest),
         options,
         registration,
         gateway_hash: hash_key(&gateway),
@@ -397,4 +447,67 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
         .await
         .map_err(|_| "provider host failed")?;
     Ok(json!({"stopped":true}))
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_bounds_and_default() {
+        assert!(Capacity::from_manifest(&json!({})).0.is_none());
+        for value in [
+            json!(null),
+            json!(true),
+            json!("1"),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+        ] {
+            assert!(
+                Capacity::from_manifest(&json!({"magpie":{"maxConcurrency":value}}))
+                    .0
+                    .is_none()
+            );
+        }
+        for (value, expected) in [
+            (json!(2.0), 2),
+            (json!(1000), 1000),
+            (json!(1001), 1000),
+            (json!(u64::MAX), 1000),
+        ] {
+            let capacity = Capacity::from_manifest(&json!({"magpie":{"maxConcurrency":value}}));
+            assert_eq!(capacity.0.unwrap().available_permits(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_slots_release_on_completion_error_and_cancellation() {
+        let capacity = Capacity::from_manifest(&json!({"magpie":{"maxConcurrency":1}}));
+        for cancel in [true, false] {
+            let permit = capacity.acquire().unwrap();
+            let chunks = async_stream::stream! {
+                let _permit = permit;
+                yield Ok::<_,io::Error>(Bytes::from_static(b"data: hello\n\n"));
+            };
+            let mut body = Body::from_stream(chunks).into_data_stream();
+            use futures_util::StreamExt;
+            assert!(body.next().await.unwrap().is_ok());
+            let response = busy(capacity.acquire().unwrap_err());
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            if cancel {
+                drop(body);
+            } else {
+                assert!(body.next().await.is_none());
+            }
+            assert!(capacity.acquire().is_ok());
+        }
+        let failed = || -> Result<()> {
+            let _permit = capacity.acquire().unwrap();
+            Err(FAILED)
+        };
+        assert!(failed().is_err());
+        assert!(capacity.acquire().is_ok());
+    }
 }

@@ -1,5 +1,7 @@
 # Local Bun plugins
 
+Set `magpie.maxConcurrency` in package.json to an integer from 1 to 1000. Each `plugin host serve` process shares that many slots across model discovery and Chat, Responses and Messages generation. Streams hold a slot until completion, failure or disconnect. A full host immediately returns HTTP 429 with `Retry-After: 1`. Omit the field for unlimited concurrency. Larger integers are capped at 1000. Invalid values are ignored. Separate processes have independent limits.
+
 [Install a community package by name](plugin-install.md)
 
 [Community packages, skill grants and Chat scopes](community-compatibility.md)

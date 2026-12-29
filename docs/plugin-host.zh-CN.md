@@ -1,5 +1,7 @@
 # 本地 Bun 中间件
 
+在 package.json 中将 `magpie.maxConcurrency` 设为 1 到 1000 的整数。每个 `plugin host serve` 进程内，模型发现与 Chat、Responses、Messages 生成共享并发额度。流式请求在结束、失败或断开时释放额度。满载时立即返回 HTTP 429 和 `Retry-After: 1`，可在一秒后重试。省略字段时不限制并发，大于 1000 的整数按 1000 处理，非法值会被忽略。不同进程独立计数。
+
 [按包名安装 Magpie 社区插件](plugin-install.md)
 
 [社区包入口、技能授权和 Chat 参数](community-compatibility.md)
