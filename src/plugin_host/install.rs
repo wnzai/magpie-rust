@@ -323,6 +323,9 @@ fn assessment(report: &Value) -> (&'static str, String) {
         if let Some(reason) = report["page_preview_error"].as_str() {
             return ("unsupported_page", reason.into());
         }
+        if report["sha256"] == super::page::OFFICE {
+            return ("offline_page","Agent Office offline token totals only. After review, use plugin host page --sha256 DIGEST --output FILE.html --allow-usage-day. No live sessions.".into());
+        }
         if report["manifest"]["permissions"]
             .as_array()
             .is_some_and(|items| items.iter().any(|v| v == "usage:day"))

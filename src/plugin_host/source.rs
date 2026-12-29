@@ -453,6 +453,10 @@ impl Snapshot {
             return None;
         }
         let file = page["file"].as_str()?;
+        // Only the exact reviewed Office tree has a native, script-free renderer.
+        if pkg.get("bin").is_some() && self.page_digest(file) != super::page::OFFICE {
+            return None;
+        }
         let relative = file.strip_prefix("./").unwrap_or(file);
         if !relative.split('/').all(super::unpack::valid_component)
             || !relative.ends_with(".html")

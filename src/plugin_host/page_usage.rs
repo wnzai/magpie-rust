@@ -59,14 +59,19 @@ fn day_rows(events: Vec<UsageEvent>, now: u128, offset: i32) -> Value {
     };
     let mut buckets = std::collections::BTreeMap::new();
     for ev in events.into_iter().filter(|ev| ev.time_unix_ms <= now) {
-        let key = (day(ev.time_unix_ms), ev.agent.clone());
+        let key = (
+            day(ev.time_unix_ms),
+            ev.agent.clone(),
+            ev.provider.clone(),
+            ev.model.clone().unwrap_or_default(),
+        );
         buckets
             .entry(key)
             .or_insert_with(crate::ledger::Bucket::default)
             .apply_event(&ev);
     }
-    let rows:Vec<_>=buckets.into_iter().map(|((date,agent),b)|json!({
-        "date":date,"agent":agent,"calls":b.requests,
+    let rows:Vec<_>=buckets.into_iter().map(|((date,agent,provider,model),b)|json!({
+        "date":date,"agent":agent,"provider":provider,"model":model,"calls":b.requests,
         "input":b.input_tokens,"output":b.output_tokens,"cacheRead":b.cache_read_tokens,
         "cacheWrite":b.cache_write_tokens,"errors":b.errors,"unpriced":b.unpriced_requests,"cost":b.cost_usd
     })).collect();

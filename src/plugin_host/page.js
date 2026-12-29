@@ -30,7 +30,7 @@ function readDay(params) {
   const empty = () => ({calls:0,errors:0,input:0,output:0,cacheRead:0,cacheWrite:0,cost:0,unpriced:0,reasoning:0,cacheUnknown:0});
   const fields = Object.keys(empty());
   const add = (to, row) => { for(const field of fields) to[field] += row[field] || 0; };
-  const tokens = r => r.input+r.output;
+  const tokens = r => r.input+r.output+r.cacheRead+r.cacheWrite;
   const top = map => [...map.values()].sort((a,b)=>tokens(b)-tokens(a)).slice(0,12);
   const days = new Map(), agents = new Map(), totals=empty();
   for(const r of daily) {
@@ -39,10 +39,11 @@ function readDay(params) {
     const d=days.get(r.date);
     add(d,r);d.tokens+=tokens(r);
     if(from!=="all" && r.date<(from||date)) continue;
-    if(!agents.has(r.agent)) agents.set(r.agent,{...empty(),id:r.agent,name:r.agent});
-    const a=agents.get(r.agent);
-    add(a,r);add(totals,r);
+    if(!agents.has(r.agent)) agents.set(r.agent,{...empty(),id:r.agent,name:r.agent,models:new Map()});
+    const a=agents.get(r.agent), key=JSON.stringify([r.provider,r.model]);
+    if(!a.models.has(key)) a.models.set(key,{...empty(),model:r.model,provider:r.provider,providerName:r.provider});
+    add(a.models.get(key),r);add(a,r);add(totals,r);
   }
-  const selected=top(agents);
+  const selected=top(agents).map(a=>({...a,models:top(a.models),moreModels:Math.max(0,a.models.size-12)}));
   return {...totals,from,date,today,days:[...days.values()],agents:selected,moreAgents:Math.max(0,agents.size-12),icons:{},currency:"usd",rate:1,zone:offset===0?"UTC":undefined};
 }
