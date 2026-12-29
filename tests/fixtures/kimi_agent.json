@@ -1,0 +1,26 @@
+{
+  "calls": [
+    [{}, "secondary"],
+    [{"subagent_type": "Explore"}, "native"],
+    [{"model": "primary"}, "primary"],
+    [{"model": "primary", "subagent_type": "Explore"}, "primary"],
+    [{"model": "secondary"}, "secondary"],
+    [{"model": "secondary", "subagent_type": "Explore"}, "secondary"],
+    [{"model": "native"}, "native"],
+    [{"model": "native", "subagent_type": "Explore"}, "native"],
+    [{"subagent_type": null}, "native"],
+    [{"subagent_type": ""}, "native"],
+    [{"model": null}, "unchanged"],
+    [{"model": "other"}, "unchanged"],
+    [{"resume": "existing", "model": "primary"}, "existing"],
+    [{"fork": true, "model": "secondary"}, "existing"],
+    [{"resume": "", "fork": 1}, "secondary"]
+  ],
+  "schemas": [
+    [{}, true],
+    [{"name":"Task"}, false],
+    [{"type":"array"}, false],
+    [{"required":["prompt"]}, false],
+    [{"properties":{"prompt":{"type":"number"},"description":{"type":"string"}}}, false]
+  ]
+}
