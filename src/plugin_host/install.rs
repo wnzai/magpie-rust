@@ -291,7 +291,7 @@ fn install_bytes(
     } else if dry {
         json!("Preview only. Run without --dry-run to install.")
     } else if result["source"]["page_only"] == true {
-        json!(source::PAGE_NEXT)
+        json!(hint)
     } else if let Some(command) = super::agent::install_hint(&result["source"]) {
         json!(command)
     } else if result["source"]["review_only"] == true {
@@ -322,6 +322,12 @@ fn assessment(report: &Value) -> (&'static str, String) {
     if report["page_only"] == true {
         if let Some(reason) = report["page_preview_error"].as_str() {
             return ("unsupported_page", reason.into());
+        }
+        if report["manifest"]["permissions"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == "usage:day"))
+        {
+            return ("offline_page","After review and installation, use plugin host page --sha256 DIGEST --output FILE.html --allow-usage-day to share daily totals with this page.".into());
         }
         return ("offline_page", source::PAGE_NEXT.into());
     }

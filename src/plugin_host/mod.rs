@@ -49,6 +49,12 @@ pub(super) enum Command {
         /// Include aggregated model usage only when declared by the page.
         #[arg(long)]
         allow_usage_summary: bool,
+        /// Share daily totals per agent/provider/model, without account IDs or request times.
+        #[arg(long, conflicts_with = "allow_usage_summary")]
+        allow_usage_day: bool,
+        /// Fixed UTC offset in minutes for daily boundaries, e.g. 480 for UTC+8.
+        #[arg(long,requires="allow_usage_day",allow_negative_numbers=true,value_parser=clap::value_parser!(i32).range(-720..=840))]
+        day_offset_minutes: Option<i32>,
         /// Display language for the exported page (defaults to the browser language).
         #[arg(long, value_parser = ["en", "zh"])]
         lang: Option<String>,
@@ -411,8 +417,16 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             sha256,
             output,
             allow_usage_summary,
+            allow_usage_day,
+            day_offset_minutes,
             lang,
-        } => page::export(&sha256, &output, allow_usage_summary, lang.as_deref()),
+        } => page::export(
+            &sha256,
+            &output,
+            allow_usage_summary,
+            allow_usage_day.then_some(day_offset_minutes.unwrap_or(0)),
+            lang.as_deref(),
+        ),
         Command::Bun => Ok(bun::report()),
         Command::SetupBun => bun_setup::run().await,
         Command::Unpack {

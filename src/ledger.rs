@@ -187,7 +187,7 @@ impl Bucket {
         self.input_tokens.saturating_add(self.output_tokens)
     }
 
-    fn apply_event(&mut self, ev: &UsageEvent) {
+    pub(crate) fn apply_event(&mut self, ev: &UsageEvent) {
         self.requests = self.requests.saturating_add(1);
         if (200..300).contains(&ev.status) && !ev.failed {
             self.success = self.success.saturating_add(1);
