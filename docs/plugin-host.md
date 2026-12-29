@@ -295,3 +295,16 @@ Supply chronological scans with now_ms in milliseconds. Each scan processes new 
 
 - Handed-on attempts are skipped. Errors cool down by provider and err_type (status if absent). Quotas cool down by account, window and severity. Exhaustion alerts are on by default. Set watch.quotaLow to true for early alerts at watch.quotaLowPct (default 90).
 - Default cooldownMinutes.error and cooldownMinutes.quota are 10 and 240. maxMailsPerHour defaults to 20. The optional watch.clearOnRecovery releases a cooldown on a matching successful error type or a quota below the threshold. State lasts one invocation. The capped count reports alerts skipped by the rolling hourly limit.
+
+## Skill Usage from one exported session
+
+Install the reviewed dashboard and pipe **one** Codex or Claude Code JSONL session to it. Use a new file in a private folder. The HTML includes skill names, the client and daily counts, so check it before sharing.
+
+```sh
+magpie-rust plugin add @magpie-community/page-skill-usage@0.3.1
+magpie-rust plugin host skill-usage --agent codex --output skills.html --lang en < session.jsonl
+```
+
+For Claude Code use `--agent claude`. The input limit is 8 MiB. Use UTC timestamps. The dashboard covers the last 90 UTC days through today, initially showing 30. Empty input shows zero. After installation, export works offline without Bun. It checks the installed tree again, reads stdin only for session data and never starts the package service. The sandboxed page runs the reviewed display logic locally. No session discovery, live updates, or source editor.
+
+Explicit counts include structured skill calls, Claude command tags and Codex skill injection tags. Plain text mentions and shell variables are ignored. A recognized read of SKILL.md is an inference, counted once per skill per Codex turn or per UTC day without a turn. Explicit activity takes priority. Recognized failed tool calls are excluded. Complex shell commands, other clients and unrecognized records can be missed. This is a subset of upstream collection.

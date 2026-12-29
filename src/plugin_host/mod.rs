@@ -13,6 +13,7 @@ mod page_usage;
 mod provider;
 mod queue;
 mod session;
+mod skill_events;
 mod skills;
 mod source;
 mod unpack;
@@ -39,6 +40,15 @@ pub(super) struct Named {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Render a reviewed Skill Usage dashboard from one JSONL session on stdin.
+    SkillUsage {
+        #[arg(long,value_parser=["codex","claude"])]
+        agent: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long,default_value="en",value_parser=["zh","en"])]
+        lang: String,
+    },
     /// Preview Mail Watch alerts from stdin, or explicitly read recent local gateway errors. Never sends mail.
     MailWatch {
         /// Read the local ledger instead of stdin, for up to one day.
@@ -438,6 +448,11 @@ impl Approval {
 
 pub(super) async fn run(command: Command) -> Result<Value> {
     match command {
+        Command::SkillUsage {
+            agent,
+            output,
+            lang,
+        } => page::usage::export(&agent, &output, &lang),
         Command::MailWatch { recent_minutes } => mail_watch::run(recent_minutes),
         Command::Page {
             sha256,
