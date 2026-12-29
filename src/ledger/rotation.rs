@@ -22,6 +22,12 @@ struct Header {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Summary {
     pub all: LedgerSnapshot,
+    // Ordered recent usage remains authoritative once the first sample
+    // leaves the hour or UTC day changes. Never extrapolate a cached rate.
+    #[serde(default)]
+    pub hot: Option<Hot>,
+    #[serde(default)]
+    pub page_prefix: usize,
     // Only a contiguous, expired prefix can be retired. Preserve the
     // insertion order of the tail and every floating-point addition.
     pub retired: LedgerSnapshot,
@@ -29,7 +35,25 @@ pub(super) struct Summary {
     pub cutoffs: [(u128, usize); 3],
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct Hot {
+    pub burn: BurnRateWindow,
+    pub today: Bucket,
+}
+
+impl Hot {
+    fn valid_at(&self, now: u128) -> bool {
+        now >= self.burn.now_ms
+            && self.burn.day_start == TimeWindow::Today.since_ms(now).unwrap()
+            && self
+                .burn
+                .earliest_recent_ms
+                .is_none_or(|ms| ms >= now.saturating_sub(BURN_RATE_WINDOW_MS))
+    }
+}
+
 pub(super) struct Disk {
+    pub page: Vec<u8>,
     pub rows: Vec<u8>,
     pub stats: JsonlReadStats,
     pub summary: Option<Summary>,
@@ -53,6 +77,9 @@ fn archive(path: &Path, slot: bool, backup: bool) -> PathBuf {
 }
 
 fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded(path, u64::MAX)
+}
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -60,15 +87,28 @@ fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::other("linked ledger"));
     }
-    let mut file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(io::Error::other("invalid ledger"));
     }
     let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
+    file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     Ok(data)
 }
 
@@ -111,13 +151,36 @@ pub(super) fn read(path: &Path) -> io::Result<Disk> {
 
 // None needs only the committed all-time summary and unsealed tail.
 pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
+    decode(path, since, Reader::Replay)
+}
+
+pub(super) fn quota(path: &Path, since: u128, now: u128, window: TimeWindow) -> io::Result<Disk> {
+    let reader = if window == TimeWindow::All {
+        Reader::AllQuota(now)
+    } else {
+        Reader::Replay
+    };
+    decode(path, Some(since), reader)
+}
+
+#[derive(Clone, Copy)]
+enum Reader {
+    Replay,
+    AllQuota(u128),
+    Compact,
+    Page,
+}
+
+fn decode(path: &Path, since: Option<u128>, reader: Reader) -> io::Result<Disk> {
     use std::io::BufRead;
+    let is_page = matches!(reader, Reader::Page);
+    let limit = if is_page { PAGE_BYTES } else { u64::MAX };
     // Legacy deployments support explicitly linked targets. Never follow a
     // link to a rollup or rotate through an active link.
-    let data = if path.is_symlink() && legacy_link(path) {
+    let data = if !is_page && path.is_symlink() && legacy_link(path) {
         read_regular(&path.canonicalize()?)?
     } else {
-        read_regular(path)?
+        read_bounded(path, limit)?
     };
     let mut stats = JsonlReadStats {
         exists: true,
@@ -126,6 +189,7 @@ pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
     };
     if !data.starts_with(PREFIX) {
         return Ok(Disk {
+            page: vec![],
             rows: data,
             stats,
             summary: None,
@@ -143,13 +207,16 @@ pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
     if !h.usage_rollup_v1 {
         return Err(io::Error::other("invalid rollup version"));
     }
+    if is_page && h.records > PAGE_EVENTS {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     let mut compressed = None;
     for backup in [false, true] {
         let p = archive(path, h.slot, backup);
         if p.is_symlink() {
             return Err(io::Error::other("linked rollup"));
         }
-        if let Ok(bytes) = read_regular(&p)
+        if let Ok(bytes) = read_bounded(&p, limit)
             && format!("{:x}", Sha256::digest(&bytes)) == h.digest
         {
             stats.recovered = backup;
@@ -164,7 +231,13 @@ pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
     stats.slot = h.slot;
     let mut input = io::BufReader::new(GzDecoder::new(compressed.as_slice()));
     let mut line = Vec::new();
-    input.read_until(b'\n', &mut line)?;
+    input
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_until(b'\n', &mut line)?;
+    if line.len() as u64 > limit {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     let summary: Summary = serde_json::from_slice(&line)?;
     if summary.all.totals.requests != h.records as u64
         || summary.retired.totals.requests > h.records as u64
@@ -173,7 +246,20 @@ pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
     }
     stats.rollup_days = summary.daily.len();
     let mut history = Vec::new();
-    if let Some(earliest) = since {
+    let mut page = Vec::new();
+    if matches!(reader, Reader::Page | Reader::Compact) {
+        if summary.page_prefix as u64 > limit {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        input
+            .by_ref()
+            .take(summary.page_prefix as u64)
+            .read_to_end(&mut page)?;
+    }
+    let hit = matches!(reader,Reader::AllQuota(now) if summary.hot.as_ref().is_some_and(|h|h.valid_at(now)));
+    if let Some(earliest) = since
+        && !hit
+    {
         let offset = summary
             .cutoffs
             .iter()
@@ -181,12 +267,19 @@ pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
             .map(|(_, offset)| *offset)
             .max()
             .unwrap_or(0);
-        io::copy(&mut input.by_ref().take(offset as u64), &mut io::sink())?;
-        input.read_to_end(&mut history)?;
+        let skip = offset.saturating_add(summary.page_prefix.saturating_sub(page.len()));
+        io::copy(&mut input.by_ref().take(skip as u64), &mut io::sink())?;
+        input
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut history)?;
+        if history.len() as u64 > limit {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
     }
     let tail = history.len();
     history.extend_from_slice(&data[end + 1..]);
     Ok(Disk {
+        page,
         rows: history,
         stats,
         summary: Some(summary),
@@ -205,7 +298,9 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    // Close the staging handle before MoveFileExW replaces the entry.
+    // TempPath::persist keeps the same atomic, replace-existing semantics.
+    tmp.into_temp_path().persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -220,14 +315,20 @@ fn sync_dir(_: &Path) -> io::Result<()> {
 
 pub(super) fn compact(path: &Path) -> io::Result<u64> {
     let Disk {
+        mut page,
         rows: bytes,
         stats,
         summary: previous,
         ..
-    } = read(path)?;
+    } = decode(path, Some(0), Reader::Compact)?;
     let (retired, daily) = previous.map(|s| (s.retired, s.daily)).unwrap_or_default();
     let now = now_ms();
     let mut summary = Summary {
+        hot: Some(Hot {
+            burn: BurnRateWindow::new(now),
+            today: Bucket::default(),
+        }),
+        page_prefix: 0,
         all: retired.clone(),
         retired,
         daily,
@@ -251,9 +352,21 @@ pub(super) fn compact(path: &Path) -> io::Result<u64> {
             continue;
         };
         summary.all.apply(&event);
+        if let Some(hot) = &mut summary.hot {
+            hot.burn.record(&event);
+            if event.time_unix_ms >= hot.burn.day_start {
+                hot.today.apply_event(&event);
+            }
+        }
         remaining = remaining.saturating_sub(1);
         prefix &= remaining >= 1000 && event.time_unix_ms < keep_since;
         if prefix {
+            // Daily pages project agent/provider/model jointly at an arbitrary
+            // timezone offset. Preserve that order only within the page grant.
+            if records < PAGE_EVENTS && page.len() + line.len() < PAGE_BYTES as usize {
+                page.extend_from_slice(line);
+                page.push(b'\n');
+            }
             summary.retired.apply(&event);
             summary
                 .daily
@@ -278,8 +391,13 @@ pub(super) fn compact(path: &Path) -> io::Result<u64> {
     for (_, start) in &mut summary.cutoffs {
         *start = (*start).min(rows.len());
     }
+    if records > PAGE_EVENTS {
+        page.clear();
+    }
+    summary.page_prefix = page.len();
     serde_json::to_writer(&mut encoder, &summary)?;
     encoder.write_all(b"\n")?;
+    encoder.write_all(&page)?;
     encoder.write_all(&rows)?;
     let compressed = encoder.finish()?;
     let slot = !stats.slot;
@@ -341,4 +459,45 @@ pub(super) fn maintain(path: &Path, len: u64) -> Option<u64> {
             None
         }
     }
+}
+
+pub(crate) const PAGE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const PAGE_EVENTS: usize = 8192;
+pub(crate) const PAGE_BAD: &str = "usage ledger could not be read";
+pub(crate) const PAGE_LARGE: &str =
+    "usage history exceeds the page snapshot limit; refusing to truncate";
+
+// Allow a page to see exactly the same ordered projection as the legacy
+// reader. Do not acquire locks, create files, follow links or truncate.
+pub(crate) fn page_events(path: &Path) -> Result<Vec<UsageEvent>, &'static str> {
+    let disk = match decode(path, Some(0), Reader::Page) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(PAGE_LARGE),
+        Err(_) => return Err(PAGE_BAD),
+    };
+    if disk.stats.skipped > 0 {
+        return Err(PAGE_BAD);
+    }
+    if disk.stats.rollup_records > PAGE_EVENTS
+        || disk.page.len() + disk.rows.len() > PAGE_BYTES as usize
+    {
+        return Err(PAGE_LARGE);
+    }
+    let mut bytes = disk.page;
+    bytes.extend_from_slice(&disk.rows);
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        return Err("usage ledger contains an incomplete record");
+    }
+    let mut events = Vec::new();
+    for line in std::str::from_utf8(&bytes).map_err(|_| PAGE_BAD)?.lines() {
+        if events.len() == PAGE_EVENTS {
+            return Err(PAGE_LARGE);
+        }
+        events.push(serde_json::from_str(line).map_err(|_| "invalid usage record")?);
+    }
+    if events.len() < disk.stats.rollup_records {
+        return Err(PAGE_LARGE);
+    }
+    Ok(events)
 }

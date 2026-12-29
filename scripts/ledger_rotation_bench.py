@@ -19,10 +19,10 @@ def run(binary, home, *args):
     rss = next(int(line.split()[0]) for line in proc.stderr.splitlines() if b"maximum resident set size" in line)
     return json.loads(proc.stdout), elapsed, rss
 
-def dataset(path, now):
+def dataset(path, now, count):
     with path.open("w") as fp:
-        for i in range(68300):
-            age = (30-i//2000)*86400000 - 7200000 if i<60000 else 1000
+        for i in range(count):
+            age = (30-i//2000)*86400000 - 7200000 if i<count-8300 else 1000
             row = dict(time_unix_ms=now-age, provider=f"p{i%3}", model=f"m{i%4}", agent="claude", client="cli",
                        caller=f"client{i%5}", route="/v1/messages", status=429 if i%17==0 else 200,
                        failed=i%17==0, failover=i%31==0, input_bytes=120, output_bytes=80,
@@ -30,14 +30,14 @@ def dataset(path, now):
                        cache_read_tokens=2, cache_write_tokens=1, cost_usd=0.03125, priced=True)
             print(json.dumps(row,separators=(",",":")),file=fp)
 
-def benchmark(binary, now):
+def benchmark(binary, now, count):
     with tempfile.TemporaryDirectory() as tmp:
         home = pathlib.Path(tmp)
         doctor, _, _ = run(binary, home, "doctor", "--clients-only", "--json")
         assert doctor["client_paths"] and all(pathlib.Path(p).is_relative_to(home) for p in doctor["client_paths"].values())
         root = home/".config/magpie-rust"
         root.mkdir(parents=True,exist_ok=True)
-        dataset(root/"usage.jsonl", now)
+        dataset(root/"usage.jsonl", now, count)
         quota = ["quota","--offline","--json"]
         _, first, _ = run(binary, home, *quota)
         print(binary, "binary",os.stat(binary).st_size,"ledger",sum(p.stat().st_size for p in root.glob("usage*")),"first ms",round(first,2))
@@ -52,13 +52,15 @@ def benchmark(binary, now):
             # the one-minute rate floor and check the elapsed span separately.
             assert 1 <= q["burn_rate"].pop("observed_seconds") < 60
             results[q["window"]] = {k:v for k,v in q.items() if k.startswith("by_") or k in ("totals","cache","burn_rate")}
-        assert results["all"]["totals"]["requests"]==68300
+        assert results["all"]["totals"]["requests"]==count
         return results
 
 if __name__=="__main__":
-    now = int(time.time()*1000)
-    before,after=(benchmark(binary,now) for binary in sys.argv[1:])
-    for key in before:
-        for field,v in before[key].items():
-            assert v==after[key][field], (key,field,v,after[key][field])
-    print("Exact parity",sorted(before),sorted(before["all"]))
+    for count in (19500, 68300):
+        print("Events", count)
+        now = int(time.time()*1000)
+        before,after=(benchmark(binary,now,count) for binary in sys.argv[1:])
+        for key in before:
+            for field,v in before[key].items():
+                assert v==after[key][field], (key,field,v,after[key][field])
+        print("Exact parity",sorted(before),sorted(before["all"]))

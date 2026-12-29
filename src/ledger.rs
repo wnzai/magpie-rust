@@ -19,6 +19,9 @@ use std::{
 
 mod rotation;
 use clap::{Args, ValueEnum};
+pub(crate) use rotation::{PAGE_BAD, page_events};
+#[cfg(test)]
+pub(crate) use rotation::{PAGE_BYTES, PAGE_LARGE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -2383,6 +2386,7 @@ fn burn_rate_cutoff(now: u128) -> u128 {
 
 /// Shared live and disk accounting. Keep totals and per-dimension counters so
 /// disk replay can account for every relevant event without retaining the rows.
+#[derive(Serialize, Deserialize)]
 struct BurnRateWindow {
     now_ms: u128,
     since: u128,
@@ -3258,11 +3262,21 @@ fn scan_ledger_for_quota(
 
     let stats = if let Some(path) = jsonl_path {
         let earliest = burn_rate_cutoff(now).min(window_since.unwrap_or(now));
-        let mut disk = rotation::read_since(path, Some(earliest));
+        let mut disk = rotation::quota(path, earliest, now, window);
         let mut history_count = 0;
         if let Ok(data) = &mut disk
             && let Some(summary) = data.summary.take()
         {
+            // A cache hit elides the whole sealed suffix. A real empty
+            // suffix also has no recent rows, so the same totals apply.
+            if data.tail == 0
+                && let Some(hot) = summary.hot
+            {
+                burn_window = hot.burn;
+                burn_window.now_ms = now;
+                burn_window.since = now.saturating_sub(BURN_RATE_WINDOW_MS);
+                today_totals = hot.today;
+            }
             all_replayed = summary.all;
             prefix_matches |= matches_prefix(&all_replayed);
             history_count = data.rows[..data.tail]

@@ -1,63 +1,17 @@
 //! Project only aggregates into reviewed static pages. Opening a live
 //! UsageLedger here would also create locks and a background flusher.
 use super::Result;
+use crate::ledger::PAGE_BAD as BAD;
 use crate::ledger::{LedgerSnapshot, TimeWindow, UsageEvent};
+#[cfg(test)]
+use crate::ledger::{PAGE_BYTES as MAX_LEDGER_BYTES, PAGE_LARGE as LARGE};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{ErrorKind, Read},
-    path::Path,
-};
-
-const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_LEDGER_EVENTS: usize = 8192;
-const BAD: &str = "usage ledger could not be read";
-const LARGE: &str = "usage history exceeds the page snapshot limit; refusing to truncate";
+#[cfg(test)]
+use std::fs;
+use std::path::Path;
 
 fn read_events(path: &Path) -> Result<Vec<UsageEvent>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-        _ => return Err(BAD),
-    };
-    let meta = file.metadata().map_err(|_| BAD)?;
-    if !meta.is_file() {
-        return Err("usage ledger is not a regular file");
-    }
-    if meta.len() > MAX_LEDGER_BYTES {
-        return Err(LARGE);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_LEDGER_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| BAD)?;
-    if bytes.len() as u64 > MAX_LEDGER_BYTES {
-        return Err(LARGE);
-    }
-    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-        return Err("usage ledger contains an incomplete record");
-    }
-    let mut events = Vec::new();
-    for line in std::str::from_utf8(&bytes).map_err(|_| BAD)?.lines() {
-        if events.len() == MAX_LEDGER_EVENTS {
-            return Err(LARGE);
-        }
-        events.push(serde_json::from_str(line).map_err(|_| "invalid usage record")?);
-    }
-    Ok(events)
+    crate::ledger::page_events(path)
 }
 
 fn one(events: &[UsageEvent], period: &str, since: u128, now: u128) -> Value {

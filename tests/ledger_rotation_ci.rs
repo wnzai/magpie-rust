@@ -52,6 +52,7 @@ impl Home {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+
         serde_json::from_slice(&out.stdout).unwrap()
     }
     fn quota(&self) -> Value {
@@ -70,7 +71,7 @@ impl Home {
             .unwrap()
             .as_millis();
         for i in 0..count {
-            let age = if i >= 1100 {
+            let age = if count <= 100 || i >= 1100 {
                 1000
             } else {
                 (1 + i % 35) * 86400000 + 3600000
@@ -146,6 +147,7 @@ fn repeated_rotation_recovers_from_truncation_and_reset() {
         h.append(150);
         let mut file = fs::OpenOptions::new().append(true).open(h.file()).unwrap();
         file.write_all(b"invalid\n{").unwrap();
+        drop(file);
         h.append(21);
         let q = h.quota();
         assert_eq!(q["totals"]["requests"], i * 170);
@@ -235,6 +237,7 @@ fn cold_days_are_summarized_without_losing_dimensions() {
         e["time_unix_ms"] = json!((i as u64 % 20 + 1) * 86400000_u64);
         writeln!(out, "{e}").unwrap();
     }
+    drop(out);
     let expected = h.run(&["quota", "--offline", "--json"], 1 << 25);
     let got = h.quota();
     assert_eq!(got["ledger_storage"]["rollup_days"], 20);
@@ -293,4 +296,84 @@ fn parallel_quota_processes_commit_one_legacy_prefix() {
         }
     });
     assert_eq!(home.quota()["totals"]["requests"], 2100);
+}
+
+#[test]
+fn reviewed_page_matches_legacy_summary_across_rollup_and_tail() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let home = Home::new();
+    let store = home.0.path().join(".config/magpie-rust/plugin-packages");
+    let staging = store.join("stage");
+    fs::create_dir_all(&staging).unwrap();
+    let manifest = json!({"name":"unit-page","version":"1.0.0","magpie":{"page":{"file":"page.html"},"permissions":["usage:summary"]}});
+    fs::write(staging.join("package.json"), manifest.to_string()).unwrap();
+    fs::write(
+        staging.join("page.html"),
+        "<script src='_magpie/bridge.js'></script>",
+    )
+    .unwrap();
+    let report = home.run(
+        &[
+            "plugin",
+            "host",
+            "--json",
+            "inspect",
+            staging.to_str().unwrap(),
+        ],
+        16384,
+    );
+    let digest = report["sha256"].as_str().unwrap();
+    fs::rename(&staging, store.join(digest)).unwrap();
+    let export = |name: &str| {
+        let file = home.0.path().join(name);
+        home.run(
+            &[
+                "plugin",
+                "host",
+                "--json",
+                "page",
+                "--sha256",
+                digest,
+                "--output",
+                file.to_str().unwrap(),
+                "--allow-usage-summary",
+            ],
+            16384,
+        );
+        let html = fs::read_to_string(file).unwrap();
+        let encoded = html
+            .split_once("base64,")
+            .unwrap()
+            .1
+            .split('&')
+            .next()
+            .unwrap();
+        let js = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
+        let payload = js
+            .rsplit_once("JSON.parse(")
+            .unwrap()
+            .1
+            .strip_suffix("));")
+            .unwrap();
+        let raw: String = serde_json::from_str(payload).unwrap();
+        let mut usage = serde_json::from_str::<Value>(&raw).unwrap()["usage"].take();
+        // Different processes compute rolling boundaries at different times.
+        for window in usage.as_object_mut().unwrap().values_mut() {
+            window.as_object_mut().unwrap().remove("since");
+        }
+        usage
+    };
+    home.append(100);
+    let before = export("before.html");
+    assert_eq!(before["30d"]["calls"], 100);
+    assert_eq!(
+        home.run(&["quota", "--offline", "--json"], 16384)["ledger_storage"]["rollup_records"],
+        100
+    );
+    assert_eq!(export("after.html"), before);
+    home.append(2);
+    let with_tail = export("tail.html");
+    assert_eq!(with_tail["30d"]["calls"], 102);
+    assert_eq!(with_tail["30d"]["cost"], 12.75);
+    assert_eq!(with_tail["30d"]["models"].as_array().unwrap().len(), 4);
 }
