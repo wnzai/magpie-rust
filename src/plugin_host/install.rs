@@ -85,23 +85,27 @@ async fn fetch(client: &Client, url: &str, max: usize) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
+#[cfg(test)]
 fn community(bytes: &[u8], name: &str, v: &str) -> Result<(String, String, String)> {
-    let mut index: Index = serde_json::from_slice(bytes).map_err(|_| BAD_INDEX)?;
+    let index: Index = serde_json::from_slice(bytes).map_err(|_| BAD_INDEX)?;
+    resolve(&index, name, v)
+}
+fn resolve(index: &Index, name: &str, v: &str) -> Result<(String, String, String)> {
     if index.version != 1 {
         return Err(BAD_INDEX);
     }
-    let mut pkg = index
+    let pkg = index
         .packages
-        .remove(name)
+        .get(name)
         .ok_or("unknown Magpie community package")?;
     let version = if v == "latest" {
-        pkg.latest
+        pkg.latest.clone()
     } else {
         v.to_owned()
     };
     let release = pkg
         .versions
-        .remove(&version)
+        .get(&version)
         .ok_or("unknown Magpie community version")?;
     let f = release
         .file
@@ -119,7 +123,7 @@ fn community(bytes: &[u8], name: &str, v: &str) -> Result<(String, String, Strin
     Ok((
         version,
         format!("{DIST}/{}", release.file),
-        release.integrity,
+        release.integrity.clone(),
     ))
 }
 fn npm(bytes: &[u8], name: &str, v: &str) -> Result<(String, String, String)> {
@@ -152,6 +156,15 @@ fn explicit_local(path: &Path) -> bool {
 }
 
 pub(in crate::plugin) async fn run(input: &str, pin: Option<&str>, dry: bool) -> Result<Value> {
+    acquire(input, pin, dry, &mut None).await
+}
+
+async fn acquire(
+    input: &str,
+    pin: Option<&str>,
+    dry: bool,
+    index: &mut Option<Result<Index>>,
+) -> Result<Value> {
     let path = Path::new(input);
     if explicit_local(path) {
         if pin.is_some() {
@@ -160,14 +173,21 @@ pub(in crate::plugin) async fn run(input: &str, pin: Option<&str>, dry: bool) ->
             );
         }
         let report = source::inspect_report(path, false)?;
-        let next = if report["page_only"] == true {
+        let next = if let Some(reason) = report["page_preview_error"].as_str() {
+            reason
+        } else if super::agent::install_hint(&report).is_some() {
+            "This matches a reviewed agent adapter. Install the exact community package by name before using agent preview."
+        } else if report["page_only"] == true {
             source::PAGE_NEXT
         } else if report["review_only"] == true {
             source::REVIEW_NEXT
         } else {
             "Review this path, then use plugin host trust and enable."
         };
-        return Ok(json!({"action":"local_review","source":report,"next":next}));
+        let (status, hint) = assessment(&report);
+        return Ok(
+            json!({"action":"local_review","source":report,"next":next,"compatibility":{"status":status,"hint":hint}}),
+        );
     }
     let (name, version) = spec(input)?;
     let client = Client::builder()
@@ -178,8 +198,15 @@ pub(in crate::plugin) async fn run(input: &str, pin: Option<&str>, dry: bool) ->
         .map_err(|_| TRANSPORT)?;
     let is_community = name.starts_with("@magpie-community/");
     let (version, url, integrity) = if is_community {
-        community(
-            &fetch(&client, &format!("{DIST}/index.json"), INDEX_LIMIT).await?,
+        if index.is_none() {
+            *index = Some(
+                fetch(&client, &format!("{DIST}/index.json"), INDEX_LIMIT)
+                    .await
+                    .and_then(|raw| serde_json::from_slice(&raw).map_err(|_| BAD_INDEX)),
+            );
+        }
+        resolve(
+            index.as_ref().ok_or(BAD_INDEX)?.as_ref().map_err(|e| *e)?,
             name,
             version,
         )?
@@ -257,7 +284,11 @@ fn install_bytes(
     } else {
         "npm"
     });
-    result["next"] = if dry {
+    let (status, hint) = assessment(&result["source"]);
+    result["compatibility"] = json!({"status":status,"hint":hint});
+    result["next"] = if status == "unsupported_page" {
+        json!(hint)
+    } else if dry {
         json!("Preview only. Run without --dry-run to install.")
     } else if result["source"]["page_only"] == true {
         json!(source::PAGE_NEXT)
@@ -271,6 +302,88 @@ fn install_bytes(
         )
     };
     Ok(result)
+}
+
+// Static inspection only. A module entry is not evidence of a working hook.
+fn assessment(report: &Value) -> (&'static str, String) {
+    if let Some(hint) = super::agent::install_hint(report) {
+        return if super::agent::supported_here(report) {
+            (
+                "adapter",
+                format!("Install this exact community version first. {hint}"),
+            )
+        } else {
+            ("platform_mismatch", hint)
+        };
+    }
+    if report["review_only"] == true {
+        return ("review_only", source::REVIEW_NEXT.into());
+    }
+    if report["page_only"] == true {
+        if let Some(reason) = report["page_preview_error"].as_str() {
+            return ("unsupported_page", reason.into());
+        }
+        return ("offline_page", source::PAGE_NEXT.into());
+    }
+    if report["manifest"]["executable"]["entry_source"] == "magpie.middleware" {
+        return ("middleware_entry","After review and approval use plugin host check-middleware. This entry does not expose MCP tools.".into());
+    }
+    ("bun_entry","Review the source and imports first. Check Bun with magpie-rust plugin host bun. An entry alone does not verify working tools or login.".into())
+}
+
+pub(in crate::plugin) async fn check(inputs: &[String]) -> Result<Value> {
+    let mut index = None;
+    let mut failed = 0;
+    let mut items = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        match acquire(input, None, true, &mut index).await {
+            Ok(result) => {
+                let r = &result["source"];
+                let (status, next) = assessment(r);
+                if matches!(
+                    status,
+                    "review_only" | "unsupported_page" | "platform_mismatch"
+                ) {
+                    failed += 1;
+                }
+                items.push(json!({"position":i+1,"package":r["package"],"version":r["version"],"sha256":r["sha256"],"status":status,"next":next,"limitations":r["limitations"],"manifest":r["manifest"]}));
+            }
+            Err(message) => {
+                failed += 1;
+                items.push(json!({"position":i+1,"status":"error","next":message}));
+            }
+        }
+    }
+    Ok(json!({"action":"static_check","executed":false,"failed":failed,"items":items}))
+}
+
+pub(in crate::plugin) fn display(value: &Value) {
+    println!("Static checks only. No packages installed or executed.");
+    for row in value["items"].as_array().into_iter().flatten() {
+        let label = row["package"]
+            .as_str()
+            .filter(|s| spec(s).is_ok())
+            .unwrap_or("input");
+        let version = row["version"]
+            .as_str()
+            .filter(|s| version_ok(s))
+            .unwrap_or("?");
+        println!(
+            "#{} {label}@{version}  {}\n  {}",
+            row["position"],
+            row["status"].as_str().unwrap_or("error"),
+            row["next"].as_str().unwrap_or("")
+        );
+        if let Some(sha) = row["sha256"].as_str() {
+            println!("  SHA-256 {sha}");
+        }
+        if row["manifest"]["declared"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "page_service"))
+        {
+            println!("  The bundled page service is unsupported.");
+        }
+    }
 }
 
 #[cfg(test)]

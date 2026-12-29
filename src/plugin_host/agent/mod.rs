@@ -638,11 +638,16 @@ pub(super) fn adapter(report: &Value) -> Option<&'static str> {
     reviewed_adapter(report).map(|kind| kind.package().id)
 }
 
+pub(super) fn supported_here(report: &Value) -> bool {
+    reviewed_adapter(report).is_some_and(|kind| {
+        kind.design().is_none()
+            || Adapter::design_here().map(|k| k.package().digest) == Some(kind.package().digest)
+    })
+}
+
 pub(super) fn install_hint(report: &Value) -> Option<String> {
     let kind = reviewed_adapter(report)?;
-    if kind.design().is_some()
-        && Adapter::design_here().map(|k| k.package().digest) != Some(kind.package().digest)
-    {
+    if !supported_here(report) {
         return Some(design_elsewhere(kind));
     }
     let model = if kind.connect_only() {
