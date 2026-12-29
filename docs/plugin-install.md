@@ -86,3 +86,5 @@ Installation verifies the archive and manifest before publishing a new directory
 [Connect Lorca using the reviewed original package · 使用原版 Lorca 插件接线](agent-lorca.md)
 
 [Connect Kilo Code and Wave using the reviewed original packages · 使用原版 Kilo Code 与 Wave 插件接线](agent-kilo-wave.md)
+
+[ChatCut and OpenFish · 原版插件接线与恢复](agent-chatcut-openfish.md)

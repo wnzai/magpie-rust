@@ -1,9 +1,9 @@
-//! Kilo Code and Wave adapters with the original packages
-//! (MAGPIE_TEST_AGENT_DIST, a folder with agent-kilo.tgz and agent-wave.tgz)
+//! Kilo Code, Wave, ChatCut and OpenFish adapters with the original packages
+//! (MAGPIE_TEST_AGENT_DIST, a folder with agent-<id>.tgz archives)
 //! and a real loopback gateway. A synthetic upstream stands in for the
 //! provider. Each client is simulated from the file connect wrote, the way
 //! it uses it: Kilo's openai-compatible provider lists models and chats at
-//! options.baseURL; Wave posts to the mode's ai:endpoint. Neither app is started.
+//! options.baseURL; Wave posts to the mode's ai:endpoint. ChatCut and OpenFish use baseUrl. No client app is started.
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::{
@@ -346,7 +346,7 @@ async fn original_kilo_and_wave_packages_route_through_the_gateway() {
 fn refuses_without_the_reviewed_package() {
     let tmp = tempfile::tempdir().unwrap();
     let h = tmp.path();
-    for agent in ["kilo", "wave"] {
+    for agent in ["kilo", "wave", "chatcut", "openfish"] {
         for verb in ["preview", "connect"] {
             let args = [
                 "agent",
@@ -367,4 +367,185 @@ fn refuses_without_the_reviewed_package() {
     }
     assert!(!h.join(".config/kilo").exists());
     assert!(!h.join(".config/waveterm").exists());
+}
+
+#[tokio::test]
+async fn original_chatcut_and_openfish_packages() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let up = upstream().await;
+    cli(
+        h,
+        &[
+            "provider",
+            "add",
+            "demo",
+            "--base-url",
+            &format!("http://{up}"),
+            "--api-key",
+            "synthetic",
+            "--models",
+            "alpha,beta",
+        ],
+        true,
+    );
+    let (_gw, addr) = gateway(h).await;
+    for (agent, label, file, pin, sri) in [
+        (
+            "chatcut",
+            "ChatCut",
+            ".config/chatcut/magpie.json",
+            "f1795c192a09dcc300b28d9c66bccb06e9a49660ed8caffb04531bcc1b6cb7a5",
+            "sha512-bXFeqZ/6GI8An4qei+V8OxggPJcPozZlQ0zTiFs4zesJGv64vDZRfG8sVNho4BPhkgssR8nJQ5YWdlhBVcBC8A==",
+        ),
+        (
+            "openfish",
+            "OpenFish",
+            ".openfish/config.json",
+            "d94a5933421592ed430e0016fd1c54a53b67064ff845d6102c2c4a75ca4172cf",
+            "sha512-r4FsjDGDsyAQOH6oxy0CXYCVCUap16S81Jo/taLqUSSIpE0bJm+UF55KplgqXE9Fwc6JjAM6Ld/OPYsz1ZVPtQ==",
+        ),
+    ] {
+        let pkg = unpack(h, Path::new(&dist), &format!("agent-{agent}.tgz"), pin, sri);
+        let path = h.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let slot = format!("custom@{addr}");
+        let original = json!({"extra":23,"provider":{"id":"custom","model":"prior","apiKey":"TEST_PRIVATE","headers":{"Authorization":"TEST_PRIVATE"},"activeProfile":"work","utilityProfile":"tools","keys":{&slot:"TEST_PRIVATE","other":"keep"}}});
+        fs::write(&path, original.to_string()).unwrap();
+        let bind = |verb: &str, m: &str, a: &str, ok| {
+            cli(h, &["agent", agent, verb, "--model", m, "--listen", a], ok)
+        };
+        bind("connect", "demo/missing", &addr, false);
+        bind("preview", "demo/alpha", &addr, true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original.to_string());
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..3)
+                .map(|_| scope.spawn(|| bind("connect", "demo/alpha", &addr, true)))
+                .collect();
+            for job in jobs {
+                job.join().unwrap();
+            }
+        });
+        assert_eq!(
+            json_out(h, &["agent", agent, "status"])["state"],
+            "configured"
+        );
+        let mut doc = parse(&path);
+        let cfg = if agent == "openfish" {
+            let p = &doc["provider"];
+            for field in ["activeProfile", "utilityProfile", "headers"] {
+                assert_eq!(p.get(field), Some(&Value::Null));
+            }
+            assert_eq!(p["keys"][&slot], p["apiKey"]);
+            assert_eq!(p["keys"]["other"], "keep");
+            assert_eq!(p["utilityModel"], "demo/alpha");
+            p
+        } else {
+            assert_eq!(doc["version"], 1);
+            assert!(doc.get("contextWindow").is_some());
+            &doc
+        };
+        assert_eq!(cfg["model"], "demo/alpha");
+        assert_eq!(cfg["baseUrl"], format!("http://{addr}/agent/{agent}/v1"));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let models: Value = client
+            .get(format!("{}/models", cfg["baseUrl"].as_str().unwrap()))
+            .bearer_auth(cfg["apiKey"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == cfg["model"])
+        );
+        let reply: Value = client
+            .post(format!(
+                "{}/chat/completions",
+                cfg["baseUrl"].as_str().unwrap()
+            ))
+            .bearer_auth(cfg["apiKey"].as_str().unwrap())
+            .json(
+                &json!({"model":cfg["model"],"messages":[{"role":"user","content":"WAVE_TICKET"}]}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-W");
+        assert!(attributed(h, agent, label));
+        let replace_models = |models: &str| {
+            cli(
+                h,
+                &[
+                    "provider",
+                    "add",
+                    "demo",
+                    "--base-url",
+                    &format!("http://{up}"),
+                    "--api-key",
+                    "synthetic",
+                    "--models",
+                    models,
+                ],
+                true,
+            );
+        };
+        replace_models("beta");
+        let stale = json_out(h, &["agent", agent, "status"]);
+        assert_eq!(stale["state"], "stale");
+        assert_eq!(stale["model_missing"], true);
+        replace_models("alpha,beta");
+        let connected = doc.clone();
+        if agent == "openfish" {
+            doc["provider"]["headers"] = json!({"x":"changed"});
+        } else {
+            doc["model"] = json!("mine");
+        }
+        fs::write(&path, doc.to_string()).unwrap();
+        assert_eq!(
+            json_out(h, &["agent", agent, "status"])["state"],
+            "conflict"
+        );
+        bind("connect", "demo/beta", &addr, false);
+        cli(h, &["agent", agent, "disconnect"], false);
+        assert_eq!(parse(&path), doc);
+        fs::write(&path, connected.to_string()).unwrap();
+        bind("connect", "demo/beta", "[::1]:80", true);
+        let mut changed = parse(&path);
+        if agent == "openfish" {
+            assert_eq!(changed["provider"]["keys"][&slot], "TEST_PRIVATE");
+            assert_eq!(
+                changed["provider"]["keys"]["custom@[::1]"],
+                "magpie-openfish"
+            );
+            assert_eq!(changed["provider"]["utilityModel"], "demo/beta");
+        } else {
+            assert_eq!(changed["model"], "demo/beta");
+        }
+        changed["extra"] = json!(42);
+        fs::write(&path, changed.to_string()).unwrap();
+        fs::write(
+            pkg.join(format!("{agent}.agent.js")),
+            "throw new Error('tampered')",
+        )
+        .unwrap();
+        bind("connect", "demo/alpha", &addr, false);
+        assert_eq!(parse(&path), changed);
+        fs::remove_dir_all(pkg).unwrap();
+        cli(h, &["agent", agent, "disconnect"], true);
+        let mut expected = original;
+        expected["extra"] = json!(42);
+        assert_eq!(parse(&path), expected);
+    }
 }
