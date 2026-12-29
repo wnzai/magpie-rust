@@ -445,7 +445,7 @@ impl Snapshot {
         if !self.directory
             || page.get("service").is_some()
             || magpie.get("middleware").is_some()
-            || ["main", "exports", "module", "bin"]
+            || ["main", "exports", "module"]
                 .iter()
                 .any(|key| pkg.get(key).is_some())
             || self.has_index
@@ -453,6 +453,10 @@ impl Snapshot {
             return None;
         }
         let file = page["file"].as_str()?;
+        // Only the exact reviewed Office tree has a native, script-free renderer.
+        if pkg.get("bin").is_some() && self.page_digest(file) != super::page::OFFICE {
+            return None;
+        }
         let relative = file.strip_prefix("./").unwrap_or(file);
         if !relative.split('/').all(super::unpack::valid_component)
             || !relative.ends_with(".html")

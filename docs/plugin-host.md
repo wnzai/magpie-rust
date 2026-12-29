@@ -257,3 +257,15 @@ magpie-rust group list
 `reserve/accounts-first` 优先使用 OAuth 订阅，再按权重和历史用量选择 API 线路。已进入冷却的线路仍会跳过。备用 API 可能产生费用。
 
 These built-in policies use local ledger totals and configured token budgets. They do not query the remote subscription balance or run plugin code per request. See the [routing checks and differences](../tests/registry_reserve.md).
+
+### Offline Agent Office usage snapshot
+
+Rust renders a script-free list using the names and icons in 0.3.23. Only recognized clients are included, so totals may differ from gateway usage. Cache tokens are excluded. Defaults are UTC and English. Replace REVIEWED_DIGEST with source.sha256 from the installation result. Review the package and digest first, then pass `--allow-usage-day` only when you want the snapshot to read the local ledger. The export aggregates today's input and output tokens by known agent, labels the selected UTC offset, and embeds no events, paths, prompts, models, tasks, accounts or keys. Without that flag the ledger is not opened. Hooks, package binaries and live polling are never run.
+
+~~~sh
+magpie-rust plugin add @magpie-community/page-agent-office@0.3.23 --json
+magpie-rust plugin host page --sha256 REVIEWED_DIGEST --output /absolute/path/office.html \
+  --allow-usage-day --day-offset-minutes 480 --lang en
+~~~
+
+The resulting file is offline and fixed until it is regenerated. It cannot report current activity. Keep the output file private because it contains the aggregate you explicitly authorized.

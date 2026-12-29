@@ -49,13 +49,13 @@ pub(super) enum Command {
         /// Include aggregated model usage only when declared by the page.
         #[arg(long)]
         allow_usage_summary: bool,
-        /// Share daily totals per agent/provider/model, without account IDs or request times.
+        /// Share daily totals per agent/provider/model. Agent Office gets only today’s recognized agent totals.
         #[arg(long, conflicts_with = "allow_usage_summary")]
         allow_usage_day: bool,
         /// Fixed UTC offset in minutes for daily boundaries, e.g. 480 for UTC+8.
         #[arg(long,requires="allow_usage_day",allow_negative_numbers=true,value_parser=clap::value_parser!(i32).range(-720..=840))]
         day_offset_minutes: Option<i32>,
-        /// Display language for the exported page (defaults to the browser language).
+        /// Display language (browser default, or English for script-free Agent Office).
         #[arg(long, value_parser = ["en", "zh"])]
         lang: Option<String>,
     },

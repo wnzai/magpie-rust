@@ -1,5 +1,7 @@
 //! Static, offline page snapshots. The outer document never executes plugin
 //! markup, handles messages or serves a local API.
+mod office;
+pub(super) const OFFICE: &str = office::DIGEST;
 use super::{Result, page_usage, source, state_path};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
@@ -101,14 +103,23 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    let (scripts, sandbox, banner) = if bridge.is_empty() {
+        ("'none'", "", "Magpie-Rust · Offline / 离线快照")
+    } else {
+        (
+            "data:",
+            "allow-scripts",
+            "Magpie-Rust · Offline snapshot · Changes last until reload / 离线快照，设置仅本次有效",
+        )
+    };
     Ok(format!(
         r#"<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src 'self'; script-src data:; style-src data: 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; worker-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src 'self'; script-src {scripts}; style-src data: 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; worker-src 'none'">
 <meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Magpie-Rust · Local snapshot</title>
 <style>body{{margin:0;display:flex;flex-direction:column;height:100dvh;font:14px system-ui;color:#334155}}header{{padding:10px 16px;background:#f8fafc}}iframe{{display:block;border:0;width:100%;flex:1;min-height:0}}</style></head>
-<body><header>Magpie-Rust · Offline snapshot · Changes last until reload / 离线快照，设置仅本次有效</header>
-<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="Plugin" srcdoc="{escaped}"></iframe></body></html>"#
+<body><header>{banner}</header>
+<iframe sandbox="{sandbox}" referrerpolicy="no-referrer" title="Plugin" srcdoc="{escaped}"></iframe></body></html>"#
     ))
 }
 
@@ -217,6 +228,10 @@ pub(super) fn preflight(path: &Path, expected: &str) -> Result<()> {
     let magpie = &pkg["magpie"];
     check_permissions(magpie, &actual)?;
     let entry = local(&root, magpie["page"]["file"].as_str().ok_or(BAD)?)?;
+    if actual == OFFICE {
+        let root = entry.parent().ok_or(BAD)?;
+        return frame(&office::render(root, None, None)?, root, "").map(|_| ());
+    }
     let html = page_html(&entry, &actual)?;
     frame(
         &html,
@@ -261,27 +276,38 @@ pub(super) fn export(
     ) {
         return Err(BAD);
     }
-    let html = page_html(&entry, &actual)?;
     check_permissions(magpie, &actual)?;
-    let usage = if let Some(offset) = day_offset {
-        if magpie["permissions"] != json!(["usage:day"]) {
-            return Err("page did not declare usage:day");
-        }
-        page_usage::daily(offset)?
-    } else if usage_granted(magpie, allow)? {
-        page_usage::summaries()?
+    let doc = if actual == OFFICE {
+        let offset = day_offset
+            .filter(|_| !allow)
+            .ok_or("Agent Office requires --allow-usage-day alone")?;
+        let dir = crate::ledger::ledger_dir().ok_or("usage ledger is not configured")?;
+        let events = crate::ledger::page_events(&dir.join("usage.jsonl"))?;
+        let root = entry.parent().ok_or(BAD)?;
+        let html = office::render(root, Some((events, offset)), lang)?;
+        frame(&html, root, "")?
     } else {
-        Value::Null
-    };
-    let mut doc = frame(
-        &html,
-        entry.parent().ok_or(BAD)?,
-        &bridge(&magpie["options"], &usage, lang),
-    )?;
-    if let Some(offset) = day_offset {
-        let sign = if offset < 0 { "-" } else { "+" };
-        let minutes = offset.unsigned_abs();
-        doc = doc.replacen(
+        let html = page_html(&entry, &actual)?;
+
+        let usage = if let Some(offset) = day_offset {
+            if magpie["permissions"] != json!(["usage:day"]) {
+                return Err("page did not declare usage:day");
+            }
+            page_usage::daily(offset)?
+        } else if usage_granted(magpie, allow)? {
+            page_usage::summaries()?
+        } else {
+            Value::Null
+        };
+        let mut doc = frame(
+            &html,
+            entry.parent().ok_or(BAD)?,
+            &bridge(&magpie["options"], &usage, lang),
+        )?;
+        if let Some(offset) = day_offset {
+            let sign = if offset < 0 { "-" } else { "+" };
+            let minutes = offset.unsigned_abs();
+            doc = doc.replacen(
             "</header>",
             &format!(
                 " · UTC{sign}{:02}:{:02} · Daily totals / 每日汇总 · Right-click the card to save / 右键保存卡片</header>",
@@ -290,7 +316,9 @@ pub(super) fn export(
             ),
             1,
         );
-    }
+        }
+        doc
+    };
     let mut file = tempfile::NamedTempFile::new_in(
         output
             .parent()
