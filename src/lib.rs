@@ -1193,7 +1193,7 @@ fn strip_agent_prefix(path: &str) -> (Option<&str>, &str) {
     if let Some(rest) = path.strip_prefix("/agent/")
         && let Some((agent, tail)) = rest.split_once('/')
         && !agent.is_empty()
-        && tail.starts_with("v1/")
+        && (tail.starts_with("v1/") || gemini::parse_route(&rest[agent.len()..]).is_some())
     {
         return (Some(agent), &rest[agent.len()..]);
     }
@@ -3785,6 +3785,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         || (path_agent == Some("lorca") && local_marker(&headers, LORCA_LOCAL))
         || (path_agent == Some("kilo") && local_marker(&headers, KILO_LOCAL))
         || (path_agent == Some("best-agent") && local_marker(&headers, "magpie-best-agent"))
+        || (path_agent == Some("meowcode") && local_marker(&headers, "magpie-meowcode"))
         || (path_agent == Some("freehand") && local_marker(&headers, "magpie-freehand"))
         || (path_agent == Some("chatcut") && local_marker(&headers, "magpie-chatcut"))
         || (path_agent == Some("openfish") && local_marker(&headers, "magpie-openfish"))
@@ -3796,6 +3797,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         || (path_agent == Some("wave") && local_marker(&headers, WAVE_LOCAL))
     {
         headers.remove(header::AUTHORIZATION);
+    }
+    if path_agent == Some("agy")
+        && headers
+            .get("x-goog-api-key")
+            .is_some_and(|v| v == "magpie-agy")
+    {
+        headers.remove("x-goog-api-key");
     }
     if path_agent == Some("freehand")
         && headers
