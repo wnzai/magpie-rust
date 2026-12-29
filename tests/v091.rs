@@ -503,3 +503,64 @@ async fn pace_routing_allocates_by_remaining_quota_over_time_to_reset() {
     s1.abort();
     s2.abort();
 }
+
+#[tokio::test]
+async fn count_tokens_is_local_and_enforces_gateway_limits() {
+    let home = tempfile::tempdir().unwrap();
+    let key = run_ok(
+        home.path(),
+        &["key", "add", "counter", "--models", "allowed"],
+        &[],
+    );
+    let secret = key
+        .lines()
+        .find_map(|line| line.split_once("save it now): "))
+        .unwrap()
+        .1
+        .trim();
+    let gw = RunningGateway::start(
+        home.path(),
+        &[
+            "--require-key-local",
+            "--share",
+            "--max-request-bytes",
+            "512",
+            "--upstream",
+            "http://127.0.0.1:1",
+        ],
+        &[],
+    )
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{}/v1/messages/count_tokens", gw.addr);
+    let post = |model: &str, text: &str| {
+        client.post(&url).json(&json!({
+            "model":model,"messages":[{"role":"user","content":text}]
+        }))
+    };
+    assert_eq!(
+        post("allowed", "x").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let authorized = |model: &str, text: &str| post(model, text).bearer_auth(secret);
+    assert_eq!(
+        authorized("other", "x").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        authorized("allowed", &"x".repeat(513))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            == StatusCode::BAD_REQUEST
+    );
+    for (text, tokens) in [("x", 0), ("你好ab", 2)] {
+        let response = authorized("allowed", text).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"input_tokens":tokens,"estimated":true})
+        );
+    }
+}

@@ -299,6 +299,8 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 | `--shared-idempotency` | `MAGPIE_RUST_SHARED_IDEMPOTENCY` | 允许携带非空 `Idempotency-Key` 的 POST 请求在 5xx/超时故障时安全切换 |
 | `--failover-on-5xx` | `MAGPIE_RUST_FAILOVER_ON_5XX` | 显式允许路由组在无幂等键时对 5xx/超时执行 POST 故障转移（用户自行承担潜在重复计费风险） |
 
+`POST /v1/messages/count_tokens` 返回本地估算，例如 `{"input_tokens":2,"estimated":true}`。请提供模型名和非空的 Anthropic 消息列表，调用密钥须允许请求中的模型名。网关将系统和消息文本、工具名称、描述、紧凑 JSON 格式的工具模式和参数、工具结果文本的 UTF-8 字节数相加，除以 4 后向下取整。短输入可能返回零。图片、文档及不支持的内容块返回 400。估算忽略协议开销，可能与供应商分词结果不同。该接口不生成内容、不访问供应商、不计费。
+
 路由组（`group/<name>`）仅按路径匹配（同协议原样透传 `?beta=true` 等查询串），默认**在以下情况**自动切换：TCP 连接失败、HTTP `429` 限流、以及 `402`/`422` 明确额度耗尽。对于 `500`/`502`/`503`/`504` 或读超时等无法确认是否已处理的错误，默认**绝不自动重放 POST**（原样返回 5xx 并附带 `x-magpie-failover-skipped` 响应头与 `failover_blocked` 日志）；需要 5xx 切换时可配合 `--shared-idempotency` + 非空 `Idempotency-Key`，或显式开启 `--failover-on-5xx`。流开始后或 HTTP 200 空回复绝不切换。**只配置可信地址。同协议目标会收到原始请求体和 Authorization 或 x-api-key；跨协议桥接与切换绝不会把一家厂商的凭据转发给另一家厂商。无遥测。**
 
 ### 跨协议桥接与安全故障转移
