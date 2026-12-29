@@ -515,6 +515,8 @@ pub fn estimate_tokens(bytes: u64) -> u64 {
 const FLUSHER_QUEUE_CAP: usize = 65_536;
 const FLUSHER_MAX_BATCH: usize = 2_048;
 const MAX_WINDOW_EVENTS: usize = 8_192;
+const DAY_MS: u128 = 86_400_000;
+const WINDOW_BATCH_SIZE: usize = 128;
 /// Coalesce atomic `usage-state.json` rewrites under burst load while batching
 /// `usage.jsonl` appends on the background group-commit thread, and flushing both
 /// immediately on explicit `flush()` and graceful shutdown / `Drop`.
@@ -823,9 +825,52 @@ pub fn reset_ledger_dir(dir: &Path) -> Result<(), String> {
 #[derive(Default)]
 struct LedgerState {
     snapshot: LedgerSnapshot,
-    window_events: VecDeque<Arc<UsageEvent>>,
+    window_events: WindowHistory,
     seen_epoch: u64,
     epoch_stamp: Option<EpochStamp>,
+}
+
+type UsageBatch = Arc<Vec<Arc<UsageEvent>>>;
+
+/// Keep every event needed by the rolling windows. Sharing complete batches
+/// lets readers snapshot the history without cloning each event under the lock.
+#[derive(Clone, Default)]
+struct WindowHistory {
+    days: BTreeMap<u128, Vec<UsageBatch>>,
+}
+
+impl WindowHistory {
+    fn push(&mut self, event: Arc<UsageEvent>, now: u128) {
+        let oldest = (now / DAY_MS).saturating_sub(35);
+        while let Some(day) = self.days.first_entry() {
+            if *day.key() >= oldest {
+                break;
+            }
+            day.remove_entry();
+        }
+        let day = event.time_unix_ms / DAY_MS;
+        if day < oldest {
+            return;
+        }
+        let batches = self.days.entry(day).or_default();
+        if let Some(tail) = batches.last_mut()
+            && tail.len() < WINDOW_BATCH_SIZE
+        {
+            Arc::make_mut(tail).push(event);
+        } else {
+            let mut batch = Vec::with_capacity(WINDOW_BATCH_SIZE);
+            batch.push(event);
+            batches.push(Arc::new(batch));
+        }
+    }
+
+    fn since(&self, since: u128) -> impl Iterator<Item = &UsageEvent> {
+        self.days
+            .range((since / DAY_MS)..)
+            .flat_map(|(_, batches)| batches)
+            .flat_map(|batch| batch.iter().map(Arc::as_ref))
+            .filter(move |event| event.time_unix_ms >= since)
+    }
 }
 
 struct QueuedRecord {
@@ -1111,7 +1156,7 @@ impl LedgerFlusher {
                 && disk_epoch > state.seen_epoch
             {
                 state.snapshot = LedgerSnapshot::default();
-                state.window_events.clear();
+                state.window_events = WindowHistory::default();
                 state.seen_epoch = disk_epoch;
                 state.epoch_stamp = stamp;
             }
@@ -1631,7 +1676,7 @@ impl UsageLedger {
                         ),
                         load_window_events(Some(&dir.join("usage.jsonl"))),
                     ),
-                    _ => (LedgerSnapshot::default(), VecDeque::new()),
+                    _ => (LedgerSnapshot::default(), WindowHistory::default()),
                 };
                 Self {
                     jsonl_path: None,
@@ -1684,7 +1729,7 @@ impl UsageLedger {
     fn apply_epoch_reset(state: &mut LedgerState, stamp: Option<EpochStamp>, disk_epoch: u64) {
         if disk_epoch > state.seen_epoch {
             state.snapshot = LedgerSnapshot::default();
-            state.window_events.clear();
+            state.window_events = WindowHistory::default();
             state.seen_epoch = disk_epoch;
         }
         state.epoch_stamp = stamp;
@@ -1920,8 +1965,8 @@ impl UsageLedger {
         let state = self.lock_synced(false);
         state
             .window_events
-            .iter()
-            .filter(|e| e.time_unix_ms >= window_start_ms && e.provider == provider)
+            .since(window_start_ms)
+            .filter(|e| e.provider == provider)
             .fold(0u64, |acc, e| {
                 acc.saturating_add(e.input_tokens.saturating_add(e.output_tokens))
             })
@@ -1932,8 +1977,8 @@ impl UsageLedger {
         let state = self.lock_synced(false);
         let mut tokens = 0u64;
         let mut cost = 0.0f64;
-        for e in &state.window_events {
-            if e.time_unix_ms >= window_start_ms && e.caller.as_deref() == Some(caller) {
+        for e in state.window_events.since(window_start_ms) {
+            if e.caller.as_deref() == Some(caller) {
                 tokens = tokens.saturating_add(e.input_tokens.saturating_add(e.output_tokens));
                 cost += e.cost_usd;
             }
@@ -1951,23 +1996,11 @@ impl UsageLedger {
         let ev = Arc::new(ev);
         let mut state = self.lock_synced(false);
 
-        // Retain current month + 5-day buffer in bounded memory so today/7d/30d/burn-rate
-        // queries stay instant without scanning disk on every poll.
-        let cutoff = ev.time_unix_ms.saturating_sub(35 * 86_400 * 1_000);
-        while state
-            .window_events
-            .front()
-            .is_some_and(|e| e.time_unix_ms < cutoff)
-        {
-            state.window_events.pop_front();
-        }
-        if state.window_events.len() >= MAX_WINDOW_EVENTS {
-            state.window_events.pop_front();
-        }
         state.snapshot.apply(&ev);
         let ev_for_flusher = new_line.is_some().then(|| Arc::clone(&ev));
         let epoch = state.seen_epoch;
-        state.window_events.push_back(ev);
+        let now = ev.time_unix_ms;
+        state.window_events.push(ev, now);
 
         // Enqueue while holding `state` (same lock order `state -> queue.mu` as
         // `lock_synced`) so any event visible in `state.snapshot` / `/api/status`
@@ -1998,21 +2031,19 @@ impl UsageLedger {
     }
 
     pub fn window_snapshot(&self, window: TimeWindow, now_ms: u128) -> LedgerSnapshot {
-        let state = self.lock_synced(true);
         let Some(since) = window.since_ms(now_ms) else {
-            return state.snapshot.clone();
+            return self.lock_synced(true).snapshot.clone();
         };
+        let events = self.lock_synced(true).window_events.clone();
         let mut snap = LedgerSnapshot::default();
-        for ev in &state.window_events {
-            if ev.time_unix_ms >= since {
-                snap.apply(ev);
-            }
+        for ev in events.since(since) {
+            snap.apply(ev);
         }
         snap
     }
 
     fn collect_window_buckets(
-        events: &VecDeque<Arc<UsageEvent>>,
+        events: &WindowHistory,
         now_ms: u128,
     ) -> (WindowBucketsOwned, WindowBucketsOwned, WindowBucketsOwned) {
         let today_since = TimeWindow::Today.since_ms(now_ms).unwrap_or(0);
@@ -2023,12 +2054,12 @@ impl UsageLedger {
         let mut d7_only = WindowBucketsOwned::default();
         let mut d30_only = WindowBucketsOwned::default();
 
-        for ev in events {
+        for ev in events.since(d30_since) {
             if ev.time_unix_ms >= today_since {
                 today.apply(ev);
             } else if ev.time_unix_ms >= d7_since {
                 d7_only.apply(ev);
-            } else if ev.time_unix_ms >= d30_since {
+            } else {
                 d30_only.apply(ev);
             }
         }
@@ -2153,8 +2184,12 @@ impl UsageLedger {
             )
         };
         let (today, d7_only, d30_only) = Self::collect_window_buckets(&events, now_ms);
-        let burn_rate =
-            compute_burn_rate(events.iter().map(Arc::as_ref), reg, upstream_quotas, now_ms);
+        let burn_rate = compute_burn_rate(
+            events.since(burn_rate_cutoff(now_ms)),
+            reg,
+            upstream_quotas,
+            now_ms,
+        );
         let mut usage_ledger = self.build_status_json_from_snapshot(&snap, seen_epoch);
         if let Some(obj) = usage_ledger.as_object_mut() {
             let by_auth = by_auth_breakdown(reg, &snap);
@@ -2171,7 +2206,12 @@ impl UsageLedger {
         now_ms: u128,
     ) -> BurnRate {
         let events = self.lock_synced(true).window_events.clone();
-        compute_burn_rate(events.iter().map(Arc::as_ref), reg, upstream_quotas, now_ms)
+        compute_burn_rate(
+            events.since(burn_rate_cutoff(now_ms)),
+            reg,
+            upstream_quotas,
+            now_ms,
+        )
     }
 
     #[allow(dead_code)]
@@ -2295,6 +2335,12 @@ impl WindowBucketsOwned {
         v["by_client"] = buckets_with_metrics(&self.by_client);
         v
     }
+}
+
+fn burn_rate_cutoff(now: u128) -> u128 {
+    crate::share::utc_day_window(now)
+        .0
+        .min(now.saturating_sub(3_600_000))
 }
 
 pub fn compute_burn_rate<'a>(
@@ -3247,17 +3293,12 @@ fn write_snapshot(path: &Path, snap: &LedgerSnapshot) -> io::Result<()> {
     crate::paths::write_atomic(path, &data, false, Some(0o600))
 }
 
-fn load_window_events(jsonl_path: Option<&Path>) -> VecDeque<Arc<UsageEvent>> {
-    let mut out = VecDeque::new();
-    let cutoff = now_ms().saturating_sub(35 * 86_400 * 1_000);
+fn load_window_events(jsonl_path: Option<&Path>) -> WindowHistory {
+    let mut out = WindowHistory::default();
+    let now = now_ms();
     if let Some(path) = jsonl_path {
         for_each_jsonl_event(path, |ev| {
-            if ev.time_unix_ms >= cutoff {
-                if out.len() >= MAX_WINDOW_EVENTS {
-                    out.pop_front();
-                }
-                out.push_back(Arc::new(ev));
-            }
+            out.push(Arc::new(ev), now);
         });
     }
     out
@@ -4845,7 +4886,7 @@ mod tests {
         assert_eq!(recent.len(), 5);
 
         let window = load_window_events(Some(&jsonl_path));
-        assert_eq!(window.len(), 1000);
+        assert_eq!(window.since(0).count(), 1000);
 
         let reopened = UsageLedger::open(Some(dir.path().to_path_buf()));
         let snap = reopened.snapshot();

@@ -17,6 +17,74 @@ const MAX_PERMISSIONS: usize = 32;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const LINKS: &str = "plugin links and special files are refused";
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_source(parent: impl rustix::fd::AsFd, path: &Path) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
+        parent,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            LINKS
+        } else {
+            READ
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_selected(path: &Path) -> Result<fs::File> {
+    let mut directory = open_source(rustix::fs::CWD, Path::new("/"))?;
+    for component in path.components().skip(1) {
+        directory = open_source(&directory, Path::new(component.as_os_str()))?;
+    }
+    Ok(directory)
+}
+
+fn selected_absolute_path(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path).map_err(|_| READ)?;
+    #[cfg(target_os = "macos")]
+    for system in ["var", "tmp", "etc"] {
+        let prefix = Path::new("/").join(system);
+        if let Ok(tail) = path.strip_prefix(&prefix) {
+            let expected = Path::new("private").join(system);
+            let absolute = Path::new("/").join(&expected);
+            if fs::read_link(prefix).is_ok_and(|target| target == expected || target == absolute) {
+                return Ok(absolute.join(tail));
+            }
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn reject_selected_links(path: &Path) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        let meta = prefix.symlink_metadata().map_err(|_| READ)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(LINKS);
+            }
+        }
+        if meta.is_symlink() {
+            return Err(LINKS);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EntrySource {
     File,
@@ -133,32 +201,16 @@ struct Snapshot {
 impl Snapshot {
     fn visit(
         &mut self,
-        path: &Path,
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))] path: &Path,
         relative: &Path,
         copy: Option<&Path>,
         depth: usize,
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))] parent: Option<&fs::File>,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] file: fs::File,
     ) -> Result<()> {
         self.count += 1;
         if depth > MAX_DEPTH || self.count > MAX_ENTRIES {
             return Err("plugin tree too large");
         }
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        let file = {
-            use rustix::fs::{CWD, Mode, OFlags, openat};
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let opened = match parent {
-                Some(dir) => openat(dir, path.file_name().ok_or(INVALID)?, flags, Mode::empty()),
-                None => openat(CWD, path, flags, Mode::empty()),
-            };
-            fs::File::from(opened.map_err(|err| {
-                if err == rustix::io::Errno::LOOP {
-                    LINKS
-                } else {
-                    READ
-                }
-            })?)
-        };
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         let meta = file.metadata().map_err(|_| READ)?;
         #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -195,12 +247,13 @@ impl Snapshot {
             children.sort();
             for child in children {
                 self.visit(
+                    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
                     &path.join(&child),
-                    &relative.join(child),
+                    &relative.join(&child),
                     copy,
                     depth + 1,
                     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-                    Some(&file),
+                    open_source(&file, Path::new(&child))?,
                 )?;
             }
             return Ok(());
@@ -665,7 +718,14 @@ fn describe(report: &mut Value, manifest: &Value, selection: Option<(&Path, Entr
 }
 
 fn load_tree(path: &Path, copy: Option<&Path>) -> Result<(PathBuf, Snapshot)> {
-    let path: PathBuf = path.components().collect();
+    let path = selected_absolute_path(path)?;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let source = open_selected(&path)?;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let meta = source.metadata().map_err(|_| READ)?;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    reject_selected_links(&path)?;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let meta = path.symlink_metadata().map_err(|_| READ)?;
     if meta.is_symlink() {
         return Err("select the real plugin path, not a symlink");
@@ -675,29 +735,24 @@ fn load_tree(path: &Path, copy: Option<&Path>) -> Result<(PathBuf, Snapshot)> {
         directory: meta.is_dir(),
         ..Snapshot::default()
     };
-    if meta.is_dir() {
-        tree.visit(
-            &path,
-            Path::new(""),
-            copy,
-            0,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-            None,
-        )?;
+    let relative = if meta.is_dir() {
+        Path::new("")
     } else {
         let file = path.file_name().ok_or(INVALID)?;
         if let Some(dir) = copy {
             fs::create_dir(dir).map_err(|_| READ)?;
         }
-        tree.visit(
-            &path,
-            Path::new(file),
-            copy,
-            0,
-            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-            None,
-        )?;
-    }
+        Path::new(file)
+    };
+    tree.visit(
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        &path,
+        relative,
+        copy,
+        0,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        source,
+    )?;
     Ok((canonical, tree))
 }
 

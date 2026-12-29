@@ -1,10 +1,11 @@
 use serde_json::Value;
 use std::{
     fs,
+    io::{BufWriter, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 fn cli(home: &Path) -> Command {
@@ -49,6 +50,141 @@ fn verify_client_paths(home: &Path) {
     assert_eq!(paths.len(), 4);
     for path in paths.values() {
         assert!(Path::new(path.as_str().unwrap()).starts_with(home));
+    }
+}
+
+#[tokio::test]
+async fn status_and_quota_keep_all_8300_events_in_each_date_window() {
+    use tokio::io::AsyncBufReadExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    verify_client_paths(home);
+    let config = home.join(".config/magpie-rust");
+    fs::create_dir_all(&config).unwrap();
+    // Keep the fixture in the selected window if UTC midnight passes during startup.
+    let time = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + Duration::from_secs(30))
+        .as_millis() as u64;
+    let row = serde_json::json!({
+        "time_unix_ms": time, "provider": "fixture", "agent": "codex", "client": "codex",
+        "model": "fixture-model", "route": "/v1/responses", "status": 200,
+        "failed": false, "failover": false, "input_bytes": 100, "output_bytes": 30,
+        "input_tokens": 11, "output_tokens": 7, "estimated_input_tokens": 0,
+        "estimated_output_tokens": 0,
+    });
+    let mut log = BufWriter::new(fs::File::create(config.join("usage.jsonl")).unwrap());
+    let line = format!("{row}\n");
+    for _ in 0..8_300 {
+        log.write_all(line.as_bytes()).unwrap();
+    }
+    log.into_inner().unwrap();
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut gateway = tokio::process::Command::from(cli(home));
+    let mut child = gateway
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            &format!("http://{}", upstream.local_addr().unwrap()),
+        ])
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stderr = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let addr = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = stderr
+                .next_line()
+                .await
+                .unwrap()
+                .expect("gateway exited before listening");
+            if let Ok(event) = serde_json::from_str::<Value>(&line)
+                && event["event"] == "listening"
+            {
+                break event["address"].as_str().unwrap().to_owned();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let status: Value = client
+        .get(format!("http://{addr}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for window in ["today", "7d", "30d"] {
+        let quota: Value = client
+            .get(format!(
+                "http://{addr}/api/quota?window={window}&offline=true"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bucket = &status["usage_windows"][window];
+        assert_eq!(bucket, &quota["windows"][window]);
+        assert_eq!(bucket["requests"], 8_300);
+        assert_eq!(bucket["input_tokens"], 91_300);
+        assert_eq!(bucket["output_tokens"], 58_100);
+        for field in ["requests", "input_tokens", "output_tokens"] {
+            assert_eq!(bucket[field], quota["totals"][field], "{window} {field}");
+        }
+    }
+    child.kill().await.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn inspect_refuses_a_selected_symlink_ancestor_but_accepts_real_temp_paths() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let real = home.join("real");
+    let package = real.join("pkg");
+    fs::create_dir_all(&package).unwrap();
+    fs::write(package.join("index.js"), "export default {};").unwrap();
+    let alias = home.join("alias");
+    symlink(&real, &alias).unwrap();
+    for path in [
+        PathBuf::from("alias/pkg"),
+        alias.join("pkg"),
+        alias.join("../real/pkg"),
+    ] {
+        let result = run(home, &["plugin", "host", "inspect", path.to_str().unwrap()]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("plugin links"));
+    }
+    success(run(
+        home,
+        &["plugin", "host", "inspect", package.to_str().unwrap()],
+    ));
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = tempfile::tempdir_in("/var/tmp").unwrap();
+        let file = tmp.path().join("entry.js");
+        fs::write(&file, "export default {};").unwrap();
+        success(run(
+            home,
+            &["plugin", "host", "inspect", file.to_str().unwrap()],
+        ));
     }
 }
 

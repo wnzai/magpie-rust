@@ -6,6 +6,9 @@
 //! - `GET /api/events` (SSE stream when `Accept: text/event-stream` or `?stream=true`, else JSON)
 //! - `GET /dashboard`
 //!
+//! SSE IDs and its `after` cursor follow publication order. The JSON `seq`
+//! remains the request identifier and cursor for the non-streaming endpoints.
+//!
 //! All endpoints enforce the exact same loopback + Host + LAN caller-key rules.
 //! Never exposes API keys, OAuth tokens, request/response bodies, or sensitive domains.
 
@@ -137,15 +140,35 @@ pub struct TraceCompletion {
 }
 
 pub struct Recent {
-    entries: Mutex<VecDeque<TraceEntry>>,
-    tx: broadcast::Sender<TraceEntry>,
+    log: Mutex<TraceLog>,
+    tx: broadcast::Sender<TraceEvent>,
+}
+
+struct TraceLog {
+    entries: VecDeque<(TraceEntry, Option<u64>)>,
+    published: u64,
+}
+
+#[derive(Clone)]
+struct TraceEvent {
+    id: u64,
+    trace: TraceEntry,
+}
+
+struct TraceSubscription {
+    replay: Vec<TraceEvent>,
+    live: broadcast::Receiver<TraceEvent>,
+    after: u64,
 }
 
 impl Default for Recent {
     fn default() -> Self {
         let (tx, _) = broadcast::channel(128);
         Self {
-            entries: Mutex::new(VecDeque::with_capacity(RECENT)),
+            log: Mutex::new(TraceLog {
+                entries: VecDeque::with_capacity(RECENT),
+                published: 0,
+            }),
             tx,
         }
     }
@@ -207,52 +230,53 @@ impl Recent {
             failover_reason: start.failover_reason,
             flags: start.flags,
         };
-        let broadcast = broadcast_now && self.tx.receiver_count() > 0;
-        let to_send = broadcast.then(|| entry.clone());
-        let mut entries = self.entries.lock().expect("request log poisoned");
+        let mut log = self.log.lock().expect("request log poisoned");
         // A cursor must never skip a slower insert with a lower sequence number.
-        let seq = entries.back().map_or(1, |last| last.seq.saturating_add(1));
+        let seq = log.entries.back().map_or(1, |(last, _)| last.seq + 1);
         entry.seq = seq;
-        if entries.len() == RECENT {
-            entries.pop_front();
+        if log.entries.len() == RECENT {
+            log.entries.pop_front();
         }
-        entries.push_back(entry);
-        drop(entries);
-        if let Some(mut entry) = to_send {
-            entry.seq = seq;
-            let _ = self.tx.send(entry);
-        }
+        let event_id = broadcast_now.then(|| self.publish(&mut log.published, &entry));
+        log.entries.push_back((entry, event_id));
         seq
+    }
+
+    // Trace sequence identifies a row. SSE cursors advance independently in
+    // completion order so a slow request cannot block later completions.
+    // Assign and send under the same lock used to take the replay snapshot.
+    fn publish(&self, published: &mut u64, trace: &TraceEntry) -> u64 {
+        *published += 1;
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(TraceEvent {
+                id: *published,
+                trace: trace.clone(),
+            });
+        }
+        *published
     }
 
     /// Updates an existing ring-buffer trace when its response stream finishes,
     /// then broadcasts the finalized entry to SSE subscribers.
     pub fn complete_trace(&self, seq: u64, completion: TraceCompletion) {
-        let need_broadcast = self.tx.receiver_count() > 0;
-        let mut updated: Option<TraceEntry> = None;
-        {
-            let mut entries = self.entries.lock().expect("request log poisoned");
-            if let Some(entry) = entries.iter_mut().rev().find(|e| e.seq == seq) {
-                entry.duration_ms = round3(completion.duration_ms.max(entry.ttfb_ms));
-                entry.input_tokens = completion.input_tokens;
-                entry.output_tokens = completion.output_tokens;
-                entry.cache_read_tokens = completion.cache_read_tokens;
-                entry.cache_write_tokens = completion.cache_write_tokens;
-                entry.cost_usd = completion.cost_usd;
-                entry.priced = completion.priced;
-                entry.cache_saved_usd = completion.cache_saved_usd;
-                if completion.incomplete_stream
-                    && !entry.flags.iter().any(|f| f == "incomplete_stream")
-                {
-                    entry.flags.push("incomplete_stream".to_owned());
-                }
-                if need_broadcast {
-                    updated = Some(entry.clone());
-                }
+        let mut log = self.log.lock().expect("request log poisoned");
+        let TraceLog { entries, published } = &mut *log;
+        if let Some((entry, event_id)) = entries.iter_mut().rev().find(|(e, _)| e.seq == seq) {
+            entry.duration_ms = round3(completion.duration_ms.max(entry.ttfb_ms));
+            entry.input_tokens = completion.input_tokens;
+            entry.output_tokens = completion.output_tokens;
+            entry.cache_read_tokens = completion.cache_read_tokens;
+            entry.cache_write_tokens = completion.cache_write_tokens;
+            entry.cost_usd = completion.cost_usd;
+            entry.priced = completion.priced;
+            entry.cache_saved_usd = completion.cache_saved_usd;
+            if completion.incomplete_stream && !entry.flags.iter().any(|f| f == "incomplete_stream")
+            {
+                entry.flags.push("incomplete_stream".to_owned());
             }
-        }
-        if let Some(entry) = updated {
-            let _ = self.tx.send(entry);
+            if event_id.is_none() {
+                *event_id = Some(self.publish(published, entry));
+            }
         }
     }
 
@@ -293,8 +317,40 @@ impl Recent {
         );
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<TraceEntry> {
-        self.tx.subscribe()
+    fn subscribe(
+        &self,
+        limit: usize,
+        after: u64,
+        resume: Option<u64>,
+        errors_only: bool,
+    ) -> TraceSubscription {
+        let log = self.log.lock().expect("request log poisoned");
+        let live = self.tx.subscribe();
+        // A browser may reconnect to a restarted gateway with the old cursor.
+        // Apply the explicit query regardless of which process sent the header.
+        let after = after.max(resume.filter(|id| *id <= log.published).unwrap_or_default());
+        let mut replay: Vec<_> = log
+            .entries
+            .iter()
+            .filter_map(|(trace, id)| {
+                let id = id.filter(|id| *id > after)?;
+                (!errors_only || trace.is_error()).then_some((id, trace))
+            })
+            .collect();
+        replay.sort_unstable_by_key(|(id, _)| *id);
+        let start = replay.len().saturating_sub(limit.clamp(1, RECENT));
+        let replay = replay[start..]
+            .iter()
+            .map(|&(id, trace)| TraceEvent {
+                id,
+                trace: trace.clone(),
+            })
+            .collect();
+        TraceSubscription {
+            replay,
+            live,
+            after,
+        }
     }
 
     pub fn list(
@@ -303,11 +359,13 @@ impl Recent {
         after_seq: Option<u64>,
         errors_only: bool,
     ) -> (Vec<TraceEntry>, u64) {
-        let entries = self.entries.lock().expect("request log poisoned");
-        let latest_seq = entries.back().map_or(0, |e| e.seq);
-        let mut selected: Vec<TraceEntry> = entries
+        let log = self.log.lock().expect("request log poisoned");
+        let latest_seq = log.entries.back().map_or(0, |(e, _)| e.seq);
+        let mut selected: Vec<TraceEntry> = log
+            .entries
             .iter()
             .rev()
+            .map(|(entry, _)| entry)
             .filter(|e| after_seq.is_none_or(|a| e.seq > a))
             .filter(|e| !errors_only || e.is_error())
             .take(limit.clamp(1, RECENT))
@@ -321,8 +379,8 @@ impl Recent {
         // Clone entries under the lock, then release before sorting and serialization
         // so concurrent proxy requests never block on `/api/status` polling.
         let snapshot: Vec<TraceEntry> = {
-            let entries = self.entries.lock().expect("request log poisoned");
-            entries.iter().cloned().collect()
+            let log = self.log.lock().expect("request log poisoned");
+            log.entries.iter().map(|(entry, _)| entry.clone()).collect()
         };
         let mut forwarded: Vec<f64> = snapshot
             .iter()
@@ -909,10 +967,18 @@ pub async fn events_handler(
             .into_response();
     }
 
-    let rx = state.requests.subscribe();
-    let (initial, _) = state.requests.list(limit, query.after, errors_only);
+    let last_event = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let subscription = state.requests.subscribe(
+        limit,
+        query.after.unwrap_or_default(),
+        last_event,
+        errors_only,
+    );
     let shutdown = state.shutdown.clone();
-    let stream = sse_trace_stream(initial, rx, errors_only)
+    let stream = sse_trace_stream(subscription, errors_only)
         .take_until(async move { shutdown.cancelled().await });
     Sse::new(stream)
         .keep_alive(
@@ -924,28 +990,27 @@ pub async fn events_handler(
 }
 
 fn sse_trace_stream(
-    initial: Vec<TraceEntry>,
-    mut rx: broadcast::Receiver<TraceEntry>,
+    subscription: TraceSubscription,
     errors_only: bool,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
     async_stream::stream! {
-        for entry in initial {
-            if let Ok(data) = serde_json::to_string(&entry) {
-                yield Ok(Event::default().event("request").id(entry.seq.to_string()).data(data));
-            }
-        }
+        let TraceSubscription { replay, mut live, mut after } = subscription;
+        let mut initial = replay.into_iter();
         loop {
-            match rx.recv().await {
-                Ok(entry) => {
-                    if errors_only && !entry.is_error() {
-                        continue;
-                    }
-                    if let Ok(data) = serde_json::to_string(&entry) {
-                        yield Ok(Event::default().event("request").id(entry.seq.to_string()).data(data));
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+            let event = match initial.next() {
+                Some(event) => event,
+                None => match live.recv().await {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            if event.id <= after || (errors_only && !event.trace.is_error()) {
+                continue;
+            }
+            if let Ok(data) = serde_json::to_string(&event.trace) {
+                after = event.id;
+                yield Ok(Event::default().event("request").id(event.id.to_string()).data(data));
             }
         }
     }
@@ -1356,5 +1421,115 @@ mod tests {
                 .any(|e| e.seq == 214 && e.flags.contains(&"incomplete_stream".to_owned()))
         );
         assert!(errs.iter().all(|e| e.is_error()));
+    }
+    fn pending_trace(recent: &Recent) -> u64 {
+        recent.push_trace(
+            TraceStart {
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                client: "claude".into(),
+                agent: "claude".into(),
+                request_model: None,
+                provider: None,
+                routed_model: None,
+                account: None,
+                group: None,
+                status: 200,
+                ttfb_ms: 10.0,
+                reason: None,
+                task: None,
+                failover_from: None,
+                failover_reason: None,
+                flags: Vec::new(),
+            },
+            false,
+        )
+    }
+
+    fn finish(recent: &Recent, seq: u64) {
+        recent.complete_trace(
+            seq,
+            TraceCompletion {
+                duration_ms: 20.0,
+                input_tokens: 15,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: 0.0,
+                priced: true,
+                cache_saved_usd: 0.0,
+                incomplete_stream: false,
+            },
+        );
+    }
+
+    async fn read_trace_events(subscription: TraceSubscription) -> Vec<(u64, u64)> {
+        let body = Sse::new(sse_trace_stream(subscription, false))
+            .into_response()
+            .into_body();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        wire.split("\n\n")
+            .filter(|block| !block.is_empty())
+            .map(|block| {
+                let id = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("id: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let data = block
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                let trace: TraceEntry = serde_json::from_str(data).unwrap();
+                assert_eq!(trace.input_tokens, 15);
+                (id, trace.seq)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn trace_stream_filters_live_events_through_explicit_cursor() {
+        let recent = Recent::default();
+        let subscription = recent.subscribe(20, 100, None, false);
+        for _ in 0..101 {
+            finish(&recent, pending_trace(&recent));
+        }
+        drop(recent);
+        assert_eq!(read_trace_events(subscription).await, [(101, 101)]);
+    }
+
+    #[tokio::test]
+    async fn trace_stream_cursors_increase_when_requests_complete_out_of_order() {
+        let recent = Recent::default();
+        let subscription = recent.subscribe(20, 0, None, false);
+        let slow = pending_trace(&recent);
+        let fast = pending_trace(&recent);
+        finish(&recent, fast);
+        finish(&recent, slow);
+        drop(recent);
+        assert_eq!(
+            read_trace_events(subscription).await,
+            [(1, fast), (2, slow)]
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_stream_replay_and_live_handoff_emit_each_completion_once() {
+        let recent = Recent::default();
+        let slow = pending_trace(&recent);
+        let fast = pending_trace(&recent);
+        finish(&recent, fast);
+        let subscription = recent.subscribe(20, 0, None, false);
+        finish(&recent, slow);
+        // A later subscriber must see the same cursors in publication order.
+        let later = recent.subscribe(20, 0, None, false);
+        let resumed = recent.subscribe(20, 0, Some(1), false);
+        drop(recent);
+        let expected = [(1, fast), (2, slow)];
+        assert_eq!(read_trace_events(subscription).await, expected);
+        assert_eq!(read_trace_events(later).await, expected);
+        assert_eq!(read_trace_events(resumed).await, [(2, slow)]);
     }
 }
