@@ -3874,7 +3874,35 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Check multi-provider / routing-group / agent-route dispatch first.
     // Match on path only so query parameters such as Claude Code's `?beta=true` are preserved.
     let mut pool_dispatch: Option<(Vec<PreparedCandidate>, bool, Vec<String>)> = None;
-    if let Some(model) = plugin::selection(&reg_snap, request_model.as_deref()) {
+    let bound_agent_route = explicit_agent
+        .as_deref()
+        .and_then(|agent| reg_snap.agent_routes.get(agent))
+        .or_else(|| reg_snap.agent_routes.get(&resolved_agent))
+        .or_else(|| {
+            (route == "/v1/chat/completions"
+                && explicit_agent.is_none()
+                && resolved_agent == "opencode"
+                && !reg_snap.agent_routes.contains_key("opencode"))
+            .then(|| reg_snap.agent_routes.get("gemini"))
+            .flatten()
+        });
+    // A named plugin model always wins. A client default applies to bare
+    // model names only, never to explicit provider/group or bridge routes.
+    let selected_plugin = plugin::selection(&reg_snap, request_model.as_deref()).or_else(|| {
+        if explicit_mode.is_none()
+            && gemini_route.is_none()
+            && request_model
+                .as_deref()
+                .is_some_and(|m| !m.is_empty() && !m.contains('/'))
+            && let Some(id) = bound_agent_route.and_then(|s| s.strip_prefix("plugin/"))
+            && !reg_snap.providers.contains_key("plugin")
+        {
+            Some(id)
+        } else {
+            None
+        }
+    });
+    if let Some(model) = selected_plugin {
         let plugin_spec = format!("plugin/{model}");
         if let Some(caller) = &authenticated_caller
             && !caller.allows_model(Some(&plugin_spec), None)
@@ -3932,18 +3960,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 .or_else(|| legacy::strip_model_prefix(m))
                 .unwrap_or(m)
         });
-        let bound_agent_route = explicit_agent
-            .as_deref()
-            .and_then(|agent| reg.agent_routes.get(agent))
-            .or_else(|| reg.agent_routes.get(&resolved_agent))
-            .or_else(|| {
-                (route == "/v1/chat/completions"
-                    && explicit_agent.is_none()
-                    && resolved_agent == "opencode"
-                    && !reg.agent_routes.contains_key("opencode"))
-                .then(|| reg.agent_routes.get("gemini"))
-                .flatten()
-            });
         let target_spec: Option<String> = if let Some(m) = normalized_model
             && m.starts_with("group/")
         {

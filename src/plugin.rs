@@ -439,19 +439,25 @@ fn edit(
     }
     let change = |reg: &mut registry::Registry| -> Result<(), &'static str> {
         let existing = reg.plugin_routes.get(model);
+        let mut bindings = reg
+            .agent_routes
+            .values()
+            .chain(reg.profiles.values().flat_map(|p| p.agent_routes.values()))
+            .filter_map(|s| s.strip_prefix("plugin/"));
         if remove {
             if existing.is_none_or(|r| r.gateway != route.gateway) {
                 return Err("no matching route for that model and gateway");
+            }
+            if bindings.any(|id| id == model) {
+                return Err(
+                    "plugin model is still bound. Reset the client or update its profile first",
+                );
             }
             reg.plugin_routes.remove(model);
         } else {
             if reg.providers.contains_key("plugin")
                 || existing.is_some()
-                || reg
-                    .agent_routes
-                    .values()
-                    .chain(reg.profiles.values().flat_map(|p| p.agent_routes.values()))
-                    .any(|s| s.starts_with("plugin/"))
+                || bindings.any(|id| !reg.plugin_routes.contains_key(id))
                 || reg
                     .groups
                     .values()

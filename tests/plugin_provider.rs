@@ -438,30 +438,103 @@ async fn provider_host_through_existing_plugin_routes() {
     assert_eq!(echo["max_output_tokens"], 2048);
     assert_eq!(echo["reasoning_levels"], json!(["low", "high"]));
     assert_eq!(echo["modalities"]["input"], json!(["text", "image"]));
-    let messages = |stream: bool, system: &str| {
+    let settings = home.join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let original = br#"{"theme":"light","env":{"NO_PROXY":"example.org"}}"#;
+    fs::write(&settings, original).unwrap();
+    assert!(
+        !command(home)
+            .args(["gemini", "plugin/demo/claude", "--no-wire"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let bind = |id: &str| {
+        let mut cmd = command(home);
+        cmd.env("MAGPIE_RUST_LISTEN", &addr).args(["claude", id]);
+        cmd
+    };
+    assert!(
+        !bind("plugin/demo/missing")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&settings).unwrap(), original);
+    assert!(
+        bind("plugin/demo/claude")
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let installed: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(installed["env"]["ANTHROPIC_MODEL"], "plugin/demo/claude");
+    let remove = [
+        "plugin",
+        "remove",
+        "--gateway",
+        &origin,
+        "--model",
+        "demo/claude",
+    ];
+    assert!(
+        !command(home)
+            .args(remove)
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let messages = |stream: bool, system: &str, id: &str| {
         client.post(format!("http://{addr}/v1/messages"))
             .header("cookie", "private")
             .header("x-api-key", "private")
             .header("anthropic-version", "private")
-            .json(&json!({"model":"plugin/demo/claude","stream":stream,"system":system,"max_tokens":64,
+            .json(&json!({"model":id,"stream":stream,"system":system,"max_tokens":64,
                 "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
                 "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"previous","content":"ok"}]}]}))
             .send()
     };
-    let reply = messages(false, "ok").await.unwrap();
+    let reply = messages(false, "ok", "plugin/demo/claude").await.unwrap();
     assert_eq!(reply.status(), StatusCode::OK);
     assert_eq!(
         reply.json::<Value>().await.unwrap()["content"][0]["input"]["q"],
         "ok"
     );
-    let stream = messages(true, "ok").await.unwrap();
+    let stream = messages(true, "ok", "claude").await.unwrap();
     assert_eq!(
         stream.text().await.unwrap(),
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
     );
-    let error = messages(false, "fail").await.unwrap();
+    let error = messages(false, "fail", "plugin/demo/claude").await.unwrap();
     assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(error.bytes().await.unwrap().is_empty());
+    assert!(
+        command(home)
+            .args(["reset", "claude"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&settings).unwrap(), original);
+    assert!(
+        command(home)
+            .args(remove)
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
     let native = client
         .post(format!("http://{addr}/v1/responses"))
         .header("cookie", "private")

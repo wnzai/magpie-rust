@@ -62,3 +62,18 @@ The contract was checked against [Magpie's host](https://github.com/yetone/magpi
 To refresh a registered snapshot, remove the route and add it again after checking the new catalog. Removing a route removes its saved hints. Older routes continue to work without metadata.
 
 插件注册时会保存该模型声明的能力。原插件更新后，先检查新目录，再移除并重新添加对应路由即可刷新。目录里的模型能力来自插件声明，实际可用额度仍以供应商为准。
+
+### Use a registered Messages model with Claude Code
+
+Check the protocol in `plugin discover` before binding. With the provider host and Rust gateway running, replace `demo/claude` with the exact Messages model you registered.
+
+~~~sh
+magpie-rust claude plugin/demo/claude
+# Start a fresh Claude Code process. When finished, preview and undo.
+magpie-rust reset claude --dry-run
+magpie-rust reset claude
+~~~
+
+This changes the client's model and local gateway address. Requests with a bare model name use the bound model. Explicit provider and group names keep their routing rules. Reset restores the previous client settings and route. It leaves the registered plugin available. Remove the registration only after clearing any binding and saved profile references.
+
+Choose a matching protocol for each client. The bridge does not translate across plugin protocols. A registered name alone does not guarantee that the backend accepts a particular endpoint. Gemini generateContent is unsupported here.
