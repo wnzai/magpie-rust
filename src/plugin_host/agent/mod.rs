@@ -14,6 +14,7 @@ mod json_keys;
 mod kilo;
 mod lorca;
 mod meowcode;
+mod nanobot_uebox;
 mod ordered;
 mod pair;
 mod pi_manifest;
@@ -60,8 +61,10 @@ enum Adapter {
     Agy,
     Cowork,
     Junie,
+    Nanobot,
+    Uebox,
 }
-const ALL: [Adapter; 26] = [
+const ALL: [Adapter; 28] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -88,6 +91,8 @@ const ALL: [Adapter; 26] = [
     Adapter::Agy,
     Adapter::Cowork,
     Adapter::Junie,
+    Adapter::Nanobot,
+    Adapter::Uebox,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -305,6 +310,14 @@ impl Adapter {
                 entry: "./junie.agent.js",
                 digest: "c2c4da417b1d26819bbe9f0280de9e0654f8e2ac457d7eb4f6baf1fee73d134d",
             },
+            Self::Nanobot => Package {
+                id: "nanobot", version: "0.1.2", entry: "./nanobot.agent.js",
+                digest: "b8843cdee000061aa48dcee290c2d6a6e2f72c72aac46f47a93a508144749b47",
+            },
+            Self::Uebox => Package {
+                id: "uebox", version: "0.1.3", entry: "./uebox.agent.js",
+                digest: "694c06c16bec70752adb06e0d7e5b27fbc64027283a8366379f7cdaf96542fdd",
+            },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -342,6 +355,8 @@ impl Adapter {
             Self::Agy => "@magpie-community/agent-agy",
             Self::Cowork => "@magpie-community/agent-cowork",
             Self::Junie => "@magpie-community/agent-junie",
+            Self::Nanobot => "@magpie-community/agent-nanobot",
+            Self::Uebox => "@magpie-community/agent-uebox",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -381,6 +396,8 @@ impl Adapter {
                 | Self::BestAgent
                 | Self::Cowork
                 | Self::Junie
+                | Self::Nanobot
+                | Self::Uebox
                 | Self::ChatCut
                 | Self::OpenFish
                 | Self::Pig
@@ -425,6 +442,8 @@ impl Adapter {
             | Self::BestAgent
             | Self::Cowork
             | Self::Junie
+            | Self::Nanobot
+            | Self::Uebox
             | Self::ChatCut
             | Self::OpenFish
             | Self::Reeve
@@ -491,6 +510,8 @@ impl Adapter {
             Self::Agy => (&[".gemini", "antigravity-cli"], "magpie-settings.json"),
             Self::Cowork => (&[".codely"], "ide-settings.json"),
             Self::Junie => (&[".junie", "magpie"], "connection.json"),
+            Self::Nanobot => (&[".config", "magpie-nanobot"], "connection.json"),
+            Self::Uebox => (&[".config", "magpie"], "uebox-link.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -560,6 +581,8 @@ impl Adapter {
             | Self::OpenFish
             | Self::Cowork
             | Self::Junie
+            | Self::Nanobot
+            | Self::Uebox
                 if serde_json::from_str::<Value>(text).is_err() =>
             {
                 Err("Expected plain JSON")
@@ -624,6 +647,7 @@ impl Adapter {
         rows: &[Value],
     ) -> Result<(String, Value), String> {
         match self {
+            Self::Nanobot | Self::Uebox => nanobot_uebox::edit(self, input, addr, model, rows),
             Self::Meowcode => meowcode::edit(input, addr, model, rows),
             Self::Agy => Err("AGY requires the base settings".into()),
             Self::Cowork | Self::Junie => unreachable!("catalog adapters use multi-file path"),
@@ -916,6 +940,12 @@ pub(crate) enum Agent {
     /// Use the static adapter for Junie CLI.
     #[command(subcommand)]
     Junie(Action),
+    /// Use the static adapter for nanobot.
+    #[command(subcommand)]
+    Nanobot(Action),
+    /// Use the static adapter for UEBox.
+    #[command(name = "uebox", subcommand)]
+    Uebox(Action),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -1483,6 +1513,8 @@ fn apply_at(
                 Adapter::Agy=>"Restart agy",
                 Adapter::Cowork=>"Restart Cowork",
                 Adapter::Junie=>"Restart Junie",
+                Adapter::Nanobot=>"Restart nanobot",
+                Adapter::Uebox=>"Restart UEBox",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1725,6 +1757,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Agy(AgyAction::Run{args}) =>return agy::launch(&home.or_else(std::env::home_dir).ok_or("set --home")?,args), Agent::Agy(AgyAction::Config(a)) => (Adapter::Agy, a),
         Agent::Cowork(a) => (Adapter::Cowork, a),
         Agent::Junie(a) => (Adapter::Junie, a),
+        Agent::Nanobot(a) => (Adapter::Nanobot, a),
+        Agent::Uebox(a) => (Adapter::Uebox, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(

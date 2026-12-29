@@ -1,10 +1,10 @@
 # Catalog-seeded agents / 目录型 Agent
 
-Magpie-Rust includes reviewed, static Rust adapters for **Cowork** and **Junie**.
+Magpie-Rust includes reviewed, static Rust adapters for **Cowork**, **Junie**, **nanobot** and **UEBox**.
 The adapters never execute a package's JavaScript or its npm scripts. They read the
 local gateway catalog and write the native files consumed by each client.
 
-Magpie-Rust 为 **Cowork** 和 **Junie** 提供经过审核的纯 Rust 适配器。适配器不会执行
+Magpie-Rust 为 **Cowork**、**Junie**、**nanobot** 和 **UEBox** 提供经过审核的纯 Rust 适配器。适配器不会执行
 社区包 JavaScript 或 npm 脚本，只读取本地网关模型目录，并写入客户端真正读取的原生文件。
 
 ## Cowork
@@ -41,6 +41,25 @@ are removed on disconnect only when their contents are unchanged.
 配置、`~/.junie/config.json` 的发现路径和 `~/.junie/settings.json` 的启动模型。生成的
 配置使用稳定 ID，断开时仅在内容未变化的情况下删除。
 
+## nanobot and UEBox
+
+```sh
+magpie-rust agent nanobot connect --model PROVIDER/MODEL
+magpie-rust agent uebox connect --model PROVIDER/MODEL
+magpie-rust agent nanobot disconnect
+magpie-rust agent uebox disconnect
+```
+
+These adapters write only the reviewed link files at `~/.config/magpie-nanobot/connection.json`
+and `~/.config/magpie/uebox-link.json`. The plugin hosts merge those links into each client's
+native configuration. Disconnect restores the link file transactionally and refuses a conflict.
+The adapters do not run nanobot, UEBox, Node, Bun, Library synchronization, or background polling.
+
+这两个适配器只写审核过的链接文件 `~/.config/magpie-nanobot/connection.json` 和
+`~/.config/magpie/uebox-link.json`，插件宿主再把链接合并到客户端原生配置。断开会事务性
+恢复链接文件，发现冲突时拒绝写入。适配器不会启动 nanobot、UEBox、Node、Bun，也不会执行
+资源库同步或后台轮询。
+
 Both adapters use the isolated `--home` root, owner-only writes, and a lock per
 agent. Keep the client closed while connecting or disconnecting.
 
@@ -52,6 +71,8 @@ agent. Keep the client closed while connecting or disconnecting.
 ```sh
 magpie-rust plugin add @magpie-community/agent-cowork@0.1.1
 magpie-rust plugin add @magpie-community/agent-junie@0.1.0
+magpie-rust plugin add @magpie-community/agent-nanobot@0.1.2
+magpie-rust plugin add @magpie-community/agent-uebox@0.1.3
 ```
 
 Choose the package for your client. Use the default home paths and a visible model.
