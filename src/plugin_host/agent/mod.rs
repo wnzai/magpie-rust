@@ -22,6 +22,7 @@ mod pi_manifest;
 mod profiles;
 mod reeve;
 mod wave;
+mod zycode;
 use super::{source, state_path};
 use crate::paths;
 use clap::{Args, Subcommand};
@@ -66,8 +67,9 @@ enum Adapter {
     Junie,
     Nanobot,
     Uebox,
+    Zycode,
 }
-const ALL: [Adapter; 30] = [
+const ALL: [Adapter; 31] = [
     Adapter::Aider,
     Adapter::Deepzora,
     Adapter::ReasonixDesktop,
@@ -98,6 +100,7 @@ const ALL: [Adapter; 30] = [
     Adapter::Junie,
     Adapter::Nanobot,
     Adapter::Uebox,
+    Adapter::Zycode,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -339,6 +342,12 @@ impl Adapter {
                 entry: "./uebox.agent.js",
                 digest: "694c06c16bec70752adb06e0d7e5b27fbc64027283a8366379f7cdaf96542fdd",
             },
+            Self::Zycode => Package {
+                id: "zycode",
+                version: "0.2.0",
+                entry: "./zycode.agent.js",
+                digest: "7b9b141c03f513e321b823f84360351619293e0ca4d156d2175fc90b2636daad",
+            },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -380,6 +389,7 @@ impl Adapter {
             Self::Junie => "@magpie-community/agent-junie",
             Self::Nanobot => "@magpie-community/agent-nanobot",
             Self::Uebox => "@magpie-community/agent-uebox",
+            Self::Zycode => "@magpie-community/agent-zycode",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -438,6 +448,7 @@ impl Adapter {
                 | Self::Wave
                 | Self::Meowcode
                 | Self::Agy
+                | Self::Zycode
         )
     }
     /// Agents whose binding a later connect may replace in place.
@@ -468,7 +479,8 @@ impl Adapter {
             Self::Meowcode => meowcode::KEYS,
             Self::Agy => agy::KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
-            Self::Freehand
+            Self::Zycode
+            | Self::Freehand
             | Self::BestAgent
             | Self::Cowork
             | Self::Junie
@@ -571,6 +583,7 @@ impl Adapter {
             }
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
+            Self::Zycode => return Err(IO.into()),
         };
         // Refuse a linked or special parent so a write cannot leave the home.
         let mut parent = home.to_owned();
@@ -707,7 +720,9 @@ impl Adapter {
             Self::Nanobot | Self::Uebox => nanobot_uebox::edit(self, input, addr, model, rows),
             Self::Meowcode => meowcode::edit(input, addr, model, rows),
             Self::Agy => Err("AGY requires the base settings".into()),
-            Self::Cowork | Self::Junie => unreachable!("catalog adapters use multi-file path"),
+            Self::Cowork | Self::Junie | Self::Zycode => {
+                unreachable!("catalog adapters use multi-file path")
+            }
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
             Self::Freehand | Self::BestAgent => profiles::edit(self, input, addr, model, rows),
             Self::Finch | Self::Aemeath => {
@@ -1016,6 +1031,9 @@ pub(crate) enum Agent {
     /// Use the static adapter for UEBox.
     #[command(name = "uebox", subcommand)]
     Uebox(Action),
+    /// Use the static adapter for zycode.
+    #[command(subcommand)]
+    Zycode(Action),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -1137,7 +1155,10 @@ fn read(path: &Path, limit: u64, private: bool) -> Result<Option<String>, String
 fn reviewed_adapter(report: &Value) -> Option<Adapter> {
     ALL.into_iter().find(|kind| {
         let p = kind.package();
-        if matches!(kind, Adapter::Deepzora | Adapter::ReasonixDesktop) {
+        if matches!(
+            kind,
+            Adapter::Deepzora | Adapter::ReasonixDesktop | Adapter::Zycode
+        ) {
             return report["sha256"] == p.digest
                 && report["version"] == p.version
                 && report["package"] == kind.npm()
@@ -1287,6 +1308,9 @@ fn apply(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> {
 /// `rows` are the gateway's `/v1/models` rows, read only by agents that
 /// declare the model list in their own file.
 fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Result<Value, String> {
+    if matches!(kind, Adapter::Zycode) {
+        return zycode::apply_entry(action, home, rows);
+    }
     let path = kind.config(home)?;
     if matches!(kind, Adapter::Cowork | Adapter::Junie) {
         if matches!(kind, Adapter::Cowork) {
@@ -1655,6 +1679,7 @@ fn apply_at(
                 Adapter::Junie=>"Restart Junie",
                 Adapter::Nanobot=>"Restart nanobot",
                 Adapter::Uebox=>"Restart UEBox",
+                Adapter::Zycode=>"Restart zycode",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1908,6 +1933,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Junie(a) => (Adapter::Junie, a),
         Agent::Nanobot(a) => (Adapter::Nanobot, a),
         Agent::Uebox(a) => (Adapter::Uebox, a),
+        Agent::Zycode(a) => (Adapter::Zycode, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(
