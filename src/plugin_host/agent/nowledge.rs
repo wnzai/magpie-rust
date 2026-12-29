@@ -342,6 +342,10 @@ async fn sync(
         }
     }
     if j.restoring {
+        // Never disable a newly selected default, or undo a manual switch off.
+        if j.released[0] || !current.enabled {
+            goal.enabled = current.enabled;
+        }
         for i in 0..3 {
             if j.released[i] {
                 goal.pairs[i] = current.pairs[i].clone();

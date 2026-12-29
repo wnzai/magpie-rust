@@ -145,7 +145,7 @@ async fn nowledge_archive_uses_explicit_local_service_and_preserves_manual_purpo
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut expected = original;
+    let mut expected = original.clone();
     expected["purposes"]["ai_now"] = json!({"provider":"manual","model":"keep"});
     assert_eq!(*state.lock().unwrap(), expected);
     let empty = json!({"enabled":false,"providers":{},"purposes":{"default":{"provider":null,"model":null},"background":{"provider":null,"model":null},"ai_now":{"provider":null,"model":null}}});
@@ -161,6 +161,29 @@ async fn nowledge_archive_uses_explicit_local_service_and_preserves_manual_purpo
         .success()
     );
     assert_eq!(*state.lock().unwrap(), empty);
+    for changed_default in [true, false] {
+        let mut before = original.clone();
+        before["enabled"] = json!(!changed_default);
+        *state.lock().unwrap() = before.clone();
+        assert!(cli(home, &args).status.success());
+        if changed_default {
+            let chosen = json!({"provider":"manual","model":"keep"});
+            state.lock().unwrap()["purposes"]["default"] = chosen.clone();
+            before["purposes"]["default"] = chosen;
+        } else {
+            state.lock().unwrap()["enabled"] = json!(false);
+        }
+        before["enabled"] = json!(changed_default);
+        assert!(
+            cli(
+                home,
+                &["agent", "nowledge-mem", "disconnect", "--service", &service]
+            )
+            .status
+            .success()
+        );
+        assert_eq!(*state.lock().unwrap(), before);
+    }
 }
 
 async fn config(State(state): State<Arc<Mutex<Value>>>) -> Json<Value> {
