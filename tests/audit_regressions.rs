@@ -71,13 +71,12 @@ struct RunningGateway {
 
 impl RunningGateway {
     async fn start(home: &Path, extra_args: &[&str], extra_env: &[(&str, &str)]) -> Self {
-        let addr = free_loopback_addr();
         let mut cmd = tokio::process::Command::new(magpie_bin());
         cmd.arg("--home")
             .arg(home)
             .arg("serve")
             .arg("--listen")
-            .arg(addr.to_string())
+            .arg("127.0.0.1:0")
             .args(extra_args);
         cmd.env_remove("MAGPIE_RUST_CONFIG");
         cmd.env_remove("MAGPIE_RUST_UPSTREAM");
@@ -85,27 +84,42 @@ impl RunningGateway {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn gateway");
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd
+            .spawn()
+            .unwrap_or_else(|_| panic!("gateway failed to spawn (status unavailable)"));
         let stderr = child.stderr.take().unwrap();
         let mut lines = BufReader::new(stderr).lines();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut ready = false;
+        let mut addr = None;
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await {
                 Ok(Ok(Some(line))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&line)
                         && v["event"] == "listening"
                     {
-                        ready = true;
-                        break;
+                        addr = serde_json::from_value::<SocketAddr>(v["address"].clone()).ok();
+                        if addr.is_some() {
+                            break;
+                        }
                     }
                 }
                 Err(_) => continue,
                 _ => break,
             }
         }
-        assert!(ready, "gateway did not become ready on {addr}");
+        let addr = match addr {
+            Some(addr) => addr,
+            None => {
+                let status = child.try_wait().ok().flatten();
+                let _ = child.start_kill();
+                panic!("gateway failed to become ready (status: {status:?})");
+            }
+        };
+        assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(addr.port(), 0);
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         Self { addr, child }
     }
