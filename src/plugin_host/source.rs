@@ -14,6 +14,76 @@ pub(super) const LIMIT: usize = 64 * 1024 * 1024;
 pub(super) const MAX_ENTRIES: usize = 8192;
 pub(super) const MAX_DEPTH: usize = 32;
 const MAX_PERMISSIONS: usize = 32;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const LINKS: &str = "plugin links and special files are refused";
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_source(parent: impl rustix::fd::AsFd, path: &Path) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
+        parent,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            LINKS
+        } else {
+            READ
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_selected(path: &Path) -> Result<fs::File> {
+    let mut directory = open_source(rustix::fs::CWD, Path::new("/"))?;
+    for component in path.components().skip(1) {
+        directory = open_source(&directory, Path::new(component.as_os_str()))?;
+    }
+    Ok(directory)
+}
+
+fn selected_absolute_path(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path).map_err(|_| READ)?;
+    #[cfg(target_os = "macos")]
+    for system in ["var", "tmp", "etc"] {
+        let prefix = Path::new("/").join(system);
+        if let Ok(tail) = path.strip_prefix(&prefix) {
+            let expected = Path::new("private").join(system);
+            let absolute = Path::new("/").join(&expected);
+            if fs::read_link(prefix).is_ok_and(|target| target == expected || target == absolute) {
+                return Ok(absolute.join(tail));
+            }
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn reject_selected_links(path: &Path) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        let meta = prefix.symlink_metadata().map_err(|_| READ)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(LINKS);
+            }
+        }
+        if meta.is_symlink() {
+            return Err(LINKS);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EntrySource {
@@ -47,7 +117,11 @@ impl EntrySource {
     }
 }
 
-fn entry(root: &Path, pkg: &Value, middleware_entry: bool) -> Result<(PathBuf, EntrySource)> {
+fn entry(
+    files: &BTreeSet<PathBuf>,
+    pkg: &Value,
+    middleware_entry: bool,
+) -> Result<(PathBuf, EntrySource)> {
     let exports = &pkg["exports"];
     let pick = |value: &Value| {
         value
@@ -96,7 +170,11 @@ fn entry(root: &Path, pkg: &Value, middleware_entry: bool) -> Result<(PathBuf, E
         {
             return Err(INVALID);
         }
-        if root.join(&candidate).is_file() {
+        let relative: PathBuf = candidate
+            .components()
+            .filter(|part| !matches!(part, Component::CurDir))
+            .collect();
+        if files.contains(&relative) {
             return Ok((candidate, source));
         }
     }
@@ -116,24 +194,30 @@ struct Snapshot {
     count: usize,
     package: Value,
     directory: bool,
-    review_files: BTreeSet<PathBuf>,
+    files: BTreeSet<PathBuf>,
     has_index: bool,
 }
 
 impl Snapshot {
     fn visit(
         &mut self,
-        root: &Path,
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))] path: &Path,
         relative: &Path,
         copy: Option<&Path>,
         depth: usize,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] file: fs::File,
     ) -> Result<()> {
         self.count += 1;
         if depth > MAX_DEPTH || self.count > MAX_ENTRIES {
             return Err("plugin tree too large");
         }
-        let path = root.join(relative);
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let meta = file.metadata().map_err(|_| READ)?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let meta = path.symlink_metadata().map_err(|_| READ)?;
+        if depth == 0 && self.directory != meta.is_dir() {
+            return Err(READ);
+        }
         let name = relative.to_str().ok_or(INVALID)?;
         hash_field(&mut self.hash, name.as_bytes());
         if meta.is_dir() {
@@ -141,19 +225,41 @@ impl Snapshot {
             if let Some(dir) = copy {
                 fs::create_dir(dir.join(relative)).map_err(|_| READ)?;
             }
-            let mut children = fs::read_dir(path)
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            let children = {
+                use std::os::unix::ffi::OsStrExt;
+                let dir = rustix::fs::Dir::read_from(&file).map_err(|_| READ)?;
+                dir.map(|item| {
+                    let item = item.map_err(|_| READ)?;
+                    Ok(std::ffi::OsStr::from_bytes(item.file_name().to_bytes()).to_owned())
+                })
+                .filter(|item| !matches!(item.as_deref(), Ok(name) if name == "." || name == ".."))
+            };
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            let children = fs::read_dir(path)
                 .map_err(|_| READ)?
-                .map(|e| e.map(|child| child.file_name()))
-                .collect::<std::io::Result<Vec<_>>>()
-                .map_err(|_| READ)?;
+                .map(|e| e.map(|child| child.file_name()).map_err(|_| READ));
+            let remaining = MAX_ENTRIES - self.count;
+            let mut children = children.take(remaining + 1).collect::<Result<Vec<_>>>()?;
+            if children.len() > remaining {
+                return Err("plugin tree too large");
+            }
             children.sort();
             for child in children {
-                self.visit(root, &relative.join(child), copy, depth + 1)?;
+                self.visit(
+                    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+                    &path.join(&child),
+                    &relative.join(&child),
+                    copy,
+                    depth + 1,
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    open_source(&file, Path::new(&child))?,
+                )?;
             }
             return Ok(());
         }
         if !meta.is_file() {
-            return Err("plugin links and special files are refused");
+            return Err(LINKS);
         }
         if relative
             .file_name()
@@ -161,12 +267,7 @@ impl Snapshot {
         {
             return Err("remove bunfig.toml from the local package");
         }
-        if matches!(
-            relative.extension().and_then(|ext| ext.to_str()),
-            Some("html" | "js" | "mjs" | "ts" | "mts")
-        ) {
-            self.review_files.insert(relative.to_owned());
-        }
+        self.files.insert(relative.to_owned());
         if relative.parent() == Some(Path::new(""))
             && relative
                 .file_stem()
@@ -175,19 +276,27 @@ impl Snapshot {
         {
             self.has_index = true;
         }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        let file = fs::File::open(path).map_err(|_| READ)?;
+        let is_manifest = relative == Path::new("package.json");
+        let mut limit = LIMIT - self.size;
+        if is_manifest {
+            limit = limit.min(MAX_MANIFEST_BYTES);
+        }
         let mut data = Vec::new();
-        fs::File::open(path)
-            .map_err(|_| READ)?
-            .take((LIMIT - self.size + 1) as u64)
+        file.take((limit + 1) as u64)
             .read_to_end(&mut data)
             .map_err(|_| READ)?;
+        if is_manifest && data.len() > MAX_MANIFEST_BYTES {
+            return Err("plugin package.json exceeds 1 MiB");
+        }
         self.size += data.len();
         if self.size > LIMIT {
             return Err("plugin tree exceeds 64 MiB");
         }
         self.hash.update(b"F");
         hash_field(&mut self.hash, &data);
-        if relative == Path::new("package.json") {
+        if is_manifest {
             self.package =
                 serde_json::from_slice(&data).map_err(|_| "invalid plugin package.json")?;
             if !self.package.is_object() {
@@ -280,7 +389,7 @@ impl Snapshot {
             let relative = file.strip_prefix("./").unwrap_or(file);
             if !relative.split('/').all(super::unpack::valid_component)
                 || !suffixes.iter().any(|suffix| relative.ends_with(suffix))
-                || !self.review_files.contains(Path::new(relative))
+                || !self.files.contains(Path::new(relative))
             {
                 return Err(INVALID);
             }
@@ -307,7 +416,7 @@ impl Snapshot {
         let relative = file.strip_prefix("./").unwrap_or(file);
         if !relative.split('/').all(super::unpack::valid_component)
             || !relative.ends_with(".html")
-            || !self.review_files.contains(Path::new(relative))
+            || !self.files.contains(Path::new(relative))
         {
             return None;
         }
@@ -609,25 +718,42 @@ fn describe(report: &mut Value, manifest: &Value, selection: Option<(&Path, Entr
 }
 
 fn load_tree(path: &Path, copy: Option<&Path>) -> Result<(PathBuf, Snapshot)> {
+    let path = selected_absolute_path(path)?;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let source = open_selected(&path)?;
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let meta = source.metadata().map_err(|_| READ)?;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    reject_selected_links(&path)?;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let meta = path.symlink_metadata().map_err(|_| READ)?;
     if meta.is_symlink() {
         return Err("select the real plugin path, not a symlink");
     }
-    let path = path.canonicalize().map_err(|_| READ)?;
+    let canonical = path.canonicalize().map_err(|_| READ)?;
     let mut tree = Snapshot {
         directory: meta.is_dir(),
         ..Snapshot::default()
     };
-    if meta.is_dir() {
-        tree.visit(&path, Path::new(""), copy, 0)?;
+    let relative = if meta.is_dir() {
+        Path::new("")
     } else {
         let file = path.file_name().ok_or(INVALID)?;
         if let Some(dir) = copy {
             fs::create_dir(dir).map_err(|_| READ)?;
         }
-        tree.visit(path.parent().ok_or(INVALID)?, Path::new(file), copy, 0)?;
-    }
-    Ok((path, tree))
+        Path::new(file)
+    };
+    tree.visit(
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        &path,
+        relative,
+        copy,
+        0,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        source,
+    )?;
+    Ok((canonical, tree))
 }
 
 fn executable(entry: &Path) -> bool {
@@ -646,7 +772,7 @@ fn approve(
         return Err("page-only packages cannot be approved for Bun execution");
     }
     let (entry, entry_source) = if tree.directory {
-        entry(&path, &tree.package, middleware_entry)?
+        entry(&tree.files, &tree.package, middleware_entry)?
     } else {
         if middleware_entry {
             return Err(INVALID);

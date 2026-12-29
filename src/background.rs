@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
-    process::{Command as Process, ExitStatus, Stdio},
+    process::{Child, Command as Process, ExitStatus, Stdio},
     time::Duration,
 };
 
@@ -64,6 +64,25 @@ struct LeasePaths {
     version: PathBuf,
     lock: PathBuf,
     log: PathBuf,
+}
+
+struct StartingGateway<'a> {
+    child: Child,
+    lease: &'a LeasePaths,
+    ready: bool,
+}
+
+impl Drop for StartingGateway<'_> {
+    fn drop(&mut self) {
+        if self.ready {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for path in [&self.lease.pid, &self.lease.listen, &self.lease.version] {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn reject_relative_or_traversal(path: &Path, label: &str) -> io::Result<()> {
@@ -1986,9 +2005,12 @@ pub fn run(
         .map_err(|e| io_err_with_path("cannot lock", &lease.lock, e))?;
     let pid = fs::read_to_string(&path)
         .ok()
-        .and_then(|p| p.parse::<u32>().ok());
+        .and_then(|p| p.trim().parse::<u32>().ok());
     if matches!(cmd, Command::Down) {
         let Some(id) = pid else {
+            if is_running_lock_held(&path) {
+                return Err("managed gateway is still active or draining. Wait for it to release the running lock before retrying `magpie-rust down`.".into());
+            }
             let _ = cleanup_stale_live_gateways_for_lease(&lease);
             let _ = cleanup_stale_managed_lease(&lease);
             println!("No managed gateway");
@@ -2679,20 +2701,20 @@ pub fn run(
                 )
                 .into());
             }
+            if own_lock_held {
+                let detail = managed_listen.map_or_else(
+                    || {
+                        "existing gateway lease found. Wait for it to finish draining or run `magpie-rust down` before restarting with `magpie-rust up`.".to_owned()
+                    },
+                    |active| {
+                        format!(
+                            "existing gateway lease found (running on http://{active}). Run `magpie-rust down` before restarting with `magpie-rust up`."
+                        )
+                    },
+                );
+                return Err(detail.into());
+            }
             if path.exists() {
-                if own_lock_held {
-                    let detail = managed_listen.map_or_else(
-                        || {
-                            "existing gateway lease found. Run `magpie-rust down` before restarting with `magpie-rust up`.".to_owned()
-                        },
-                        |active| {
-                            format!(
-                                "existing gateway lease found (running on http://{active}). Run `magpie-rust down` before restarting with `magpie-rust up`."
-                            )
-                        },
-                    );
-                    return Err(detail.into());
-                }
                 // Previous gateway died abruptly (e.g. SIGKILL / crash) and released its OS
                 // `.running` lock, leaving a stale `.pid` lease behind. Clean it up so `up` recovers.
                 let _ = fs::remove_file(&path);
@@ -2704,13 +2726,12 @@ pub fn run(
             let config_path = setup::config_path().ok_or("missing config path")?;
             let log = open_log_file(&log_path, &config_path)?;
             let log_start = log.metadata().map(|m| m.len()).unwrap_or(0);
-            if let Err(e) = write_lease_file(&lease.listen, addr.to_string().as_bytes()) {
-                return Err(e.into());
-            }
-            if let Err(e) = write_lease_file(&lease.version, CLI_VERSION.as_bytes()) {
-                let _ = fs::remove_file(&lease.listen);
-                return Err(e.into());
-            }
+            let probe_http = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_millis(200))
+                .timeout(Duration::from_millis(500))
+                .build()?;
             let mut child = Process::new(env::current_exe()?);
             #[cfg(unix)]
             {
@@ -2736,13 +2757,17 @@ pub fn run(
                     child.arg("--upstream-proxy").arg("off");
                 }
             }
-            let mut child = match child
+            child
                 .env(LEASE, &path)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()
-            {
+                .stderr(log);
+            write_lease_file(&lease.listen, addr.to_string().as_bytes())?;
+            if let Err(e) = write_lease_file(&lease.version, CLI_VERSION.as_bytes()) {
+                let _ = fs::remove_file(&lease.listen);
+                return Err(e.into());
+            }
+            let child = match child.spawn() {
                 Ok(child) => child,
                 Err(e) => {
                     let _ = fs::remove_file(&lease.listen);
@@ -2752,17 +2777,16 @@ pub fn run(
             };
             let id = child.id();
             let pid_str = id.to_string();
-            let probe_http = reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_millis(200))
-                .timeout(Duration::from_millis(500))
-                .build()?;
+            let mut starting = StartingGateway {
+                child,
+                lease: &lease,
+                ready: false,
+            };
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut child_exit: Option<ExitStatus> = None;
             let mut saw_healthz_200 = false;
             while std::time::Instant::now() < deadline {
-                if let Some(status) = child.try_wait()? {
+                if let Some(status) = starting.child.try_wait()? {
                     child_exit = Some(status);
                     break;
                 }
@@ -2790,18 +2814,12 @@ pub fn run(
                                 crate::registry::save(&reg)?;
                             }
                         }
+                        starting.ready = true;
                         println!("Running http://{addr} PID {id}");
                         return Ok(());
                     }
                 }
                 std::thread::sleep(Duration::from_millis(30));
-            }
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(&lease.listen);
-            let _ = fs::remove_file(&lease.version);
-            if child_exit.is_none() {
-                let _ = child.kill();
-                let _ = child.wait();
             }
             let detail = format_startup_failure_detail(
                 &log_path,

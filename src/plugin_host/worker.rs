@@ -29,7 +29,7 @@ const IO: &str = "cannot prepare local plugin worker";
 /// Owns the OS process-tree boundary for one Bun worker.  This is deliberately
 /// created per child so stopping a worker can never signal an unrelated PID or
 /// process group.
-struct ProcessTree {
+pub(super) struct ProcessTree {
     #[cfg(unix)]
     pgid: libc::pid_t,
     #[cfg(windows)]
@@ -38,18 +38,15 @@ struct ProcessTree {
 
 impl ProcessTree {
     #[cfg(unix)]
-    fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
+    pub(super) fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
         let pid = child.id().ok_or(IO)? as libc::pid_t;
-        // setpgid in pre_exec made the child the group leader.  Check it here
-        // so a failed setup never leaves a worker outside our boundary.
-        if unsafe { libc::getpgid(pid) } != pid {
-            return Err(IO);
-        }
+        // A successful spawn with process_group(0) already guarantees setpgid.
+        // A second lookup can race with a short-lived child exiting.
         Ok(Self { pgid: pid })
     }
 
     #[cfg(windows)]
-    fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
+    pub(super) fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::{
             Foundation::{CloseHandle, HANDLE, TRUE},
@@ -90,7 +87,7 @@ impl ProcessTree {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn after_spawn(_child: &tokio::process::Child) -> Result<Self> {
+    pub(super) fn after_spawn(_child: &tokio::process::Child) -> Result<Self> {
         Ok(Self {})
     }
 }

@@ -589,6 +589,7 @@ impl DuplicateTracker {
 }
 
 struct Gateway {
+    shutdown: tokio_util::sync::CancellationToken,
     middleware: Option<plugin::gateway::Binding>,
     guard: Option<block_patterns::Guard>,
     gate: Option<tokio::sync::watch::Receiver<gate::Gate>>,
@@ -1074,7 +1075,7 @@ async fn serve(
     let local_control_token = share::generate_caller_key()
         .unwrap_or_else(|_| format!("lcl_{}_{}", std::process::id(), share::now_unix_ms()));
     let local_control_token_hash = share::hash_key(&local_control_token);
-    let _live_endpoint =
+    let live_endpoint =
         ledger::LiveEndpointGuard::register(ledger::ledger_dir(), address, &local_control_token);
     let persist_path = config.session_store_path.clone().or_else(|| {
         config
@@ -1088,6 +1089,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        shutdown: tokio_util::sync::CancellationToken::new(),
         middleware,
         guard,
         gate: config.control_dir.as_deref().map(gate::watch),
@@ -1136,6 +1138,7 @@ async fn serve(
         Some((stop, tokio::spawn(oauth::renew_idle(state.clone(), rx))))
     };
     let shutdown_ledger = Arc::clone(&state.usage_ledger);
+    let shutdown = state.shutdown.clone();
     let app = Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         // Eta checks this protocol identifier before requesting the catalog.
@@ -1151,13 +1154,18 @@ async fn serve(
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
         .fallback(logged_proxy)
         .with_state(state);
-    let result = http_server::serve(listener, app, background::shutdown()).await;
+    let result = http_server::serve(listener, app, async move {
+        background::shutdown().await;
+        shutdown.cancel();
+    })
+    .await;
     if let Some((stop, task)) = renewal {
         let _ = stop.send(());
         // Do not drop a token rotation between exchange and persistence.
         let _ = task.await;
     }
     let shutdown_outcome = shutdown_ledger.shutdown();
+    drop(live_endpoint);
     background::record_shutdown_result(_managed.as_mut(), &shutdown_outcome);
     drop(_managed);
     shutdown_outcome.check_shutdown()?;
@@ -4301,7 +4309,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 last_failover_from = Some(cand_provider_name.clone());
                                 last_failover_reason = Some(code.to_owned());
                                 state.usage_ledger.record_failover(&cand_ctx, 401);
-                                state.history.lock().unwrap().change_named(
+                                routes::History::change_named(
+                                    &state.history,
                                     &cand_target,
                                     next_target,
                                     code,
@@ -4347,7 +4356,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             last_failover_from = Some(cand_provider_name.clone());
                             last_failover_reason = Some("oauth_refresh_failed".to_owned());
                             state.usage_ledger.record_failover(&cand_ctx, 401);
-                            state.history.lock().unwrap().change_named(
+                            routes::History::change_named(
+                                &state.history,
                                 &cand_target,
                                 next_target,
                                 "oauth_refresh_failed",
@@ -4419,7 +4429,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         last_failover_from = Some(cand_provider_name.clone());
                         last_failover_reason = Some("header_timeout".to_owned());
                         state.usage_ledger.record_failover(&cand_ctx, 504);
-                        state.history.lock().unwrap().change_named(
+                        routes::History::change_named(
+                            &state.history,
                             &cand_target,
                             next_target,
                             "header_timeout",
@@ -4591,7 +4602,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     last_failover_from = Some(cand_provider_name.clone());
                                     last_failover_reason = Some("oauth_refresh_failed".to_owned());
                                     state.usage_ledger.record_failover(&cand_ctx, 401);
-                                    state.history.lock().unwrap().change_named(
+                                    routes::History::change_named(
+                                        &state.history,
                                         &cand_target,
                                         next_target,
                                         "oauth_refresh_failed",
@@ -4720,7 +4732,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 _ => next_provider.clone(),
                             };
-                            state.history.lock().unwrap().change_named(
+                            routes::History::change_named(
+                                &state.history,
                                 &cand_target,
                                 next_target,
                                 reason,
@@ -4819,7 +4832,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 _ => next_provider.clone(),
                             };
-                            state.history.lock().unwrap().change_named(
+                            routes::History::change_named(
+                                &state.history,
                                 &cand_target,
                                 next_target,
                                 reason,
@@ -4948,7 +4962,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                             }
                                             _ => next_provider.clone(),
                                         };
-                                        state.history.lock().unwrap().change_named(
+                                        routes::History::change_named(
+                                            &state.history,
                                             &cand_target,
                                             next_target,
                                             reason,
@@ -5044,7 +5059,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         }
                                         _ => next_provider.clone(),
                                     };
-                                    state.history.lock().unwrap().change_named(
+                                    routes::History::change_named(
+                                        &state.history,
                                         &cand_target,
                                         next_target,
                                         reason,
@@ -5155,7 +5171,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         did_failover = true;
                         last_failover_from = Some(cand_provider_name.clone());
                         last_failover_reason = Some(reason.to_owned());
-                        state.history.lock().unwrap().change_named(
+                        routes::History::change_named(
+                            &state.history,
                             &cand_target,
                             &next_cand.target,
                             reason,
@@ -5571,11 +5588,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ttfb_ms: None,
                         };
                         state.usage_ledger.record_failover(&ctx, 504);
-                        state
-                            .history
-                            .lock()
-                            .unwrap()
-                            .change(target, next, "header_timeout");
+                        routes::History::change(&state.history, target, next, "header_timeout");
                         match next_usable.unwrap().0 {
                             LegacyNext::Target(next_i) => {
                                 index = next_i;
@@ -5679,7 +5692,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ttfb_ms: None,
                         };
                         state.usage_ledger.record_failover(&ctx, status_code);
-                        state.history.lock().unwrap().change(target, next, reason);
+                        routes::History::change(&state.history, target, next, reason);
                         match next_usable.unwrap().0 {
                             LegacyNext::Target(next_i) => {
                                 index = next_i;
@@ -5735,7 +5748,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             last_failover_from = Some(origin.clone());
                             last_failover_reason = Some(reason.to_owned());
                             state.usage_ledger.record_failover(&legacy_ctx, 502);
-                            state.history.lock().unwrap().change(target, next, reason);
+                            routes::History::change(&state.history, target, next, reason);
                             match next_usable.unwrap().0 {
                                 LegacyNext::Target(next_i) => {
                                     index = next_i;
@@ -5852,7 +5865,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         last_failover_from = Some(origin.clone());
                                         last_failover_reason = Some(reason.to_owned());
                                         state.usage_ledger.record_failover(&legacy_ctx(), 502);
-                                        state.history.lock().unwrap().change(target, next, reason);
+                                        routes::History::change(
+                                            &state.history,
+                                            target,
+                                            next,
+                                            reason,
+                                        );
                                         match next_usable.unwrap().0 {
                                             LegacyNext::Target(next_i) => {
                                                 index = next_i;
@@ -5918,7 +5936,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     last_failover_from = Some(origin.clone());
                                     last_failover_reason = Some(reason.to_owned());
                                     state.usage_ledger.record_failover(&legacy_ctx(), 502);
-                                    state.history.lock().unwrap().change(target, next, reason);
+                                    routes::History::change(&state.history, target, next, reason);
                                     match next_usable.unwrap().0 {
                                         LegacyNext::Target(next_i) => {
                                             index = next_i;
@@ -6015,11 +6033,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ttfb_ms: None,
                         };
                         state.usage_ledger.record_failover(&ctx, 502);
-                        state
-                            .history
-                            .lock()
-                            .unwrap()
-                            .change(target, next_url, reason);
+                        routes::History::change(&state.history, target, next_url, reason);
                         match next_slot {
                             LegacyNext::Target(next_i) => {
                                 index = next_i;
