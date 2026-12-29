@@ -2837,6 +2837,10 @@ const MINIMAX_DESIGN_LOCAL: &str = "magpie-minimax-design";
 // The original Lorca package's public key name.
 const LORCA_LOCAL: &str = "magpie-lorca";
 
+// The original Kilo and Wave packages' public key names.
+const KILO_LOCAL: &str = "magpie-kilo";
+const WAVE_LOCAL: &str = "magpie-wave";
+
 fn local_marker(headers: &HeaderMap, marker: &str) -> bool {
     headers
         .get(header::AUTHORIZATION)
@@ -3779,6 +3783,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         || (path_agent == Some("pi-desktop-app") && local_marker(&headers, PI_DESKTOP_LOCAL))
         || (path_agent == Some("minimax-design") && local_marker(&headers, MINIMAX_DESIGN_LOCAL))
         || (path_agent == Some("lorca") && local_marker(&headers, LORCA_LOCAL))
+        || (path_agent == Some("kilo") && local_marker(&headers, KILO_LOCAL))
+        || (path_agent == Some("wave") && local_marker(&headers, WAVE_LOCAL))
     {
         headers.remove(header::AUTHORIZATION);
     }
