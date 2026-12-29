@@ -4,6 +4,7 @@ mod aider_yaml;
 mod bub_yaml;
 mod catalog_rows;
 mod design_catalog;
+mod desktop;
 mod freefall_toml;
 mod json_keys;
 mod kilo;
@@ -37,9 +38,11 @@ enum Adapter {
     DesignMac,
     Lorca,
     Kilo,
+    ChatCut,
+    OpenFish,
     Wave,
 }
-const ALL: [Adapter; 13] = [
+const ALL: [Adapter; 15] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -52,6 +55,8 @@ const ALL: [Adapter; 13] = [
     Adapter::DesignMac,
     Adapter::Lorca,
     Adapter::Kilo,
+    Adapter::ChatCut,
+    Adapter::OpenFish,
     Adapter::Wave,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
@@ -192,6 +197,18 @@ impl Adapter {
                 entry: "./kilo.agent.js",
                 digest: "08060ea1697acfc4765f60891cedacfdf0d3905e03c9695c6597ee3deb769a74",
             },
+            Self::ChatCut => Package {
+                id: "chatcut",
+                version: "0.1.0",
+                entry: "./chatcut.agent.js",
+                digest: "f1795c192a09dcc300b28d9c66bccb06e9a49660ed8caffb04531bcc1b6cb7a5",
+            },
+            Self::OpenFish => Package {
+                id: "openfish",
+                version: "0.1.0",
+                entry: "./openfish.agent.js",
+                digest: "d94a5933421592ed430e0016fd1c54a53b67064ff845d6102c2c4a75ca4172cf",
+            },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -215,6 +232,8 @@ impl Adapter {
             Self::Eta => "@magpie-community/agent-eta",
             Self::Lorca => "@magpie-community/agent-lorca",
             Self::Kilo => "@magpie-community/agent-kilo",
+            Self::ChatCut => "@magpie-community/agent-chatcut",
+            Self::OpenFish => "@magpie-community/agent-openfish",
             Self::Wave => "@magpie-community/agent-wave",
         }
     }
@@ -251,6 +270,8 @@ impl Adapter {
                 | Self::DesignMac
                 | Self::Lorca
                 | Self::Kilo
+                | Self::ChatCut
+                | Self::OpenFish
                 | Self::Wave
         )
     }
@@ -269,7 +290,13 @@ impl Adapter {
             Self::Kilo => &KILO_KEYS,
             Self::Wave => &WAVE_KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
-            Self::Aider | Self::Freefall | Self::Bub | Self::DesignWindows | Self::DesignMac => &[],
+            Self::ChatCut
+            | Self::OpenFish
+            | Self::Aider
+            | Self::Freefall
+            | Self::Bub
+            | Self::DesignWindows
+            | Self::DesignMac => &[],
         }
     }
     fn config(self, home: &Path) -> Result<PathBuf, String> {
@@ -310,6 +337,8 @@ impl Adapter {
             Self::Lorca => (&[".lorca"], "credentials.json"),
             // The originals' files: Kilo's global config and Wave's AI modes.
             Self::Kilo => (&[".config", "kilo"], "kilo.jsonc"),
+            Self::ChatCut => (&[".config", "chatcut"], "magpie.json"),
+            Self::OpenFish => (&[".openfish"], "config.json"),
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
@@ -362,6 +391,9 @@ impl Adapter {
                 Err("Type4Me does not accept comments in magpie-agent.json")
             }
             // Wave reads its config with Go's encoding/json.
+            Self::ChatCut | Self::OpenFish if serde_json::from_str::<Value>(text).is_err() => {
+                Err("Expected plain JSON")
+            }
             Self::Wave if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() => {
                 Err("Wave requires plain JSON in waveai.json")
             }
@@ -422,6 +454,7 @@ impl Adapter {
         rows: &[Value],
     ) -> Result<(String, Value), String> {
         match self {
+            Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
             Self::Lorca => self.lorca_edit(input, addr, rows, lorca::created_at(input)),
             Self::DesignWindows | Self::DesignMac => {
                 let mode = self.design().ok_or(IO)?;
@@ -602,6 +635,7 @@ impl Adapter {
     }
     fn restore(self, original: &str, applied: &str, current: &str) -> Result<String, &'static str> {
         match self {
+            Self::ChatCut | Self::OpenFish => desktop::restore(self, original, applied, current),
             Self::Aider => aider_yaml::restore(original, applied, current),
             Self::Freefall => freefall_toml::restore(original, applied, current),
             Self::Bub => bub_yaml::restore(original, applied, current),
@@ -670,6 +704,12 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-wave 0.1.1 (Wave Terminal).
     #[command(subcommand)]
     Wave(Action),
+    /// Static adapter for @magpie-community/agent-openfish 0.1.0.
+    #[command(name = "openfish", subcommand)]
+    OpenFish(Action),
+    /// Static adapter for @magpie-community/agent-chatcut 0.1.0.
+    #[command(name = "chatcut", subcommand)]
+    ChatCut(Action),
     /// Use the static adapter for @magpie-community/agent-pi-desktop 0.2.0 (no --model).
     #[command(name = "pi-desktop-app", subcommand)]
     PiDesktop(Action),
@@ -994,6 +1034,9 @@ fn apply_at(
                     report["refresh"] = json!(LORCA_REFRESH);
                 }
             }
+            if matches!(kind, Adapter::ChatCut | Adapter::OpenFish) && state == "configured" {
+                desktop::status(kind, text, saved.as_ref().ok_or(IO)?, rows, &mut report)?;
+            }
             if matches!(kind, Adapter::Kilo | Adapter::Wave) && state == "configured" {
                 let doc = crate::mcp_client::jsonc::parse_value(text).map_err(|_| IO)?;
                 let (have, model, prior) = if matches!(kind, Adapter::Kilo) {
@@ -1091,6 +1134,8 @@ fn apply_at(
                 Adapter::DesignWindows | Adapter::DesignMac=>"Reopen MiniMax Design. Its other custom models are unchanged",
                 Adapter::Lorca=>"Fully quit and reopen Lorca. Its other custom providers are unchanged",
                 Adapter::Kilo=>"Restart Kilo. Its other providers and settings are unchanged",
+                Adapter::ChatCut=>"Start a new ChatCut session",
+                Adapter::OpenFish=>"Restart OpenFish",
                 Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
             }}))
         }
@@ -1135,7 +1180,18 @@ fn apply_at(
             // Rebuild the dynamic set from a clean copy in memory. This
             // removes obsolete overflow entries without touching user models.
             let cleaned;
-            let input = if let Some(mode) = kind.design() {
+            let input = if matches!(kind, Adapter::OpenFish | Adapter::ChatCut) {
+                if !text.is_empty() {
+                    kind.check_format(text)?;
+                }
+                if let Some(r) = &saved {
+                    cleaned =
+                        kind.restore(r.original.as_deref().unwrap_or_default(), &r.applied, text)?;
+                    cleaned.as_str()
+                } else {
+                    text
+                }
+            } else if let Some(mode) = kind.design() {
                 if !text.trim().is_empty() {
                     kind.check_format(text)?;
                 }
@@ -1282,6 +1338,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Eta(a) => (Adapter::Eta, a),
         Agent::Lorca(a) => (Adapter::Lorca, a),
         Agent::Kilo(a) => (Adapter::Kilo, a),
+        Agent::ChatCut(a) => (Adapter::ChatCut, a),
+        Agent::OpenFish(a) => (Adapter::OpenFish, a),
         Agent::Wave(a) => (Adapter::Wave, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
@@ -1293,7 +1351,9 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
     if matches!(kind, Adapter::Bub) {
-        bub_home_matches(&home)?;
+        config_home_matches(&home, "BUB_HOME", ".bub")?;
+    } else if matches!(kind, Adapter::OpenFish) {
+        config_home_matches(&home, "OPENFISH_HOME", ".openfish")?;
     }
     let mut report = execute(kind, action, &home)?;
     let watched: &[&str] = match kind {
@@ -1319,6 +1379,13 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
             "KILO_CONFIG_DIR",
             "KILO_CONFIG_CONTENT",
             "XDG_CONFIG_HOME",
+        ],
+        Adapter::OpenFish => &[
+            "OPENFISH_HOME",
+            "OPENFISH_PROVIDER",
+            "OPENFISH_BASE_URL",
+            "OPENFISH_API_KEY",
+            "OPENFISH_MODEL",
         ],
         Adapter::Wave => &["WAVETERM_CONFIG_HOME", "WAVETERM_HOME", "XDG_CONFIG_HOME"],
         _ => &[],
@@ -1352,11 +1419,9 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// Bub reads `$BUB_HOME/config.yml` when BUB_HOME is set. Only bind a
-/// BUB_HOME that is the reviewed `<home>/.bub`, so the edited file is the one
-/// Bub reads and never one outside the chosen home.
-fn bub_home_matches(home: &Path) -> Result<(), String> {
-    let Some(raw) = std::env::var_os("BUB_HOME") else {
+/// Only operate on the reviewed path when the client overrides its config root.
+fn config_home_matches(home: &Path, var: &str, dir: &str) -> Result<(), String> {
+    let Some(raw) = std::env::var_os(var) else {
         return Ok(());
     };
     let raw = PathBuf::from(raw);
@@ -1364,13 +1429,15 @@ fn bub_home_matches(home: &Path) -> Result<(), String> {
         Ok(rest) => std::env::home_dir().ok_or(IO)?.join(rest),
         Err(_) => raw,
     };
-    let want = home.join(".bub");
+    let want = home.join(dir);
     let same = expanded == want
         || matches!((expanded.canonicalize(), want.canonicalize()), (Ok(a), Ok(b)) if a == b);
     if same {
         Ok(())
     } else {
-        Err("BUB_HOME points somewhere other than <home>/.bub; unset it for this command and for Bub, or use --home with the matching parent".into())
+        Err(format!(
+            "{var} points somewhere other than <home>/{dir}; unset it for this command and the client, or use --home with the matching parent"
+        ))
     }
 }
 
