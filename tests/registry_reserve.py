@@ -10,6 +10,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 calls = []
+custom = '--custom' in sys.argv
 
 
 class Backend(BaseHTTPRequestHandler):
@@ -42,7 +43,7 @@ with tempfile.TemporaryDirectory() as home:
         cli('provider', 'add', name, '--protocol', 'openai-responses',
             '--base-url', f'http://127.0.0.1:{server.server_port}',
             '--api-key', 'dummy', '--models', 'm', '--weight', weight,
-            '--quota-limit', '10' if name == 'a' else '1000')
+            '--quota-limit', ('16' if custom else '10') if name == 'a' else '1000')
     auth = os.path.join(home, 'mock.json')
     payload = base64.urlsafe_b64encode(b'{"exp":4102444800}').decode().rstrip('=')
     with open(auth, 'w') as f:
@@ -52,7 +53,14 @@ with tempfile.TemporaryDirectory() as home:
     cli('auth', 'import', 'codex', '--from', auth, '--base-url', local + '/backend-api/codex',
         '--token-url', local + '/token')
     cli('group', 'add', 'subs', 'models=a/m,codex-oauth/gpt-5.3-codex', 'routing=reserve/accounts-first')
-    cli('group', 'add', 'fill', 'models=a/m,b/m', 'routing=reserve/ceiling')
+    for strategy, value in [('reserve/ceiling','0'),('reserve/ceiling','101'),('usage','50')]:
+        invalid = binary + ['group','add','invalid','models=a/m,b/m','routing='+strategy,'--ceiling',value]
+        assert subprocess.run(invalid, env=env, capture_output=True).returncode != 0
+    cli('group', 'add', 'fill', 'models=a/m,b/m', 'routing=reserve/ceiling',
+        *(['--ceiling', '50'] if custom else []))
+    groups = json.loads(subprocess.check_output(binary + ['group','list','--json'], env=env))
+    assert all(g['name'] != 'invalid' for g in groups)
+    assert next(g for g in groups if g['name']=='fill')['reserve_ceiling'] == (50 if custom else 80)
     cli('group', 'add', 'keys', '--models', 'a/m,b/m', '--strategy', 'reserve/accounts-first')
     gateway = subprocess.Popen(binary + ['serve', '--listen', '127.0.0.1:0',
                                '--duplicate-window-ms', '0'], env=env, stderr=subprocess.PIPE)

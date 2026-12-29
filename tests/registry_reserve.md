@@ -7,8 +7,8 @@ The test creates a temporary home, synthetic credentials and two loopback server
 
 Compared with @magpie-community/middleware-reserve 0.1.0 (reserve.gateway.js):
 
-* Ceiling uses the upstream default 80% inclusive. Group strategy names carry
-  no options, so custom thresholds such as 50% are unsupported. Unknown shares
+* Ceiling uses the upstream default 80% inclusive. Set a whole percentage
+  from 1 to 100 with `--ceiling 50`. Unknown shares
   stay in the initial ordered tier. Above the threshold, lower shares win.
 * Only OAuth providers count as subscriptions. Unknown subscription usage
   ties with zero for sorting only. Other targets use descending weight then

@@ -515,6 +515,7 @@ pub fn run_with_io(
             Group {
                 name: group_name.clone(),
                 strategy,
+                reserve_ceiling: None,
                 targets,
             },
         );
@@ -536,12 +537,15 @@ pub fn run_with_io(
             let strat_str = prompt_line(
                 reader,
                 out,
-                "Strategy (failover / round-robin / usage)",
+                "Strategy (failover / round-robin / usage / pace / reserve/ceiling / reserve/accounts-first)",
                 Some("failover"),
             )?;
             let strategy = match strat_str.trim().to_ascii_lowercase().as_str() {
                 "round-robin" | "rr" => GroupStrategy::RoundRobin,
                 "usage" | "least-used" => GroupStrategy::Usage,
+                "pace" => GroupStrategy::Pace,
+                "reserve/ceiling" => GroupStrategy::ReserveCeiling,
+                "reserve/accounts-first" => GroupStrategy::ReserveAccountsFirst,
                 _ => GroupStrategy::Failover,
             };
             let mut targets = vec![GroupTarget {
@@ -585,6 +589,7 @@ pub fn run_with_io(
                 Group {
                     name: gname.clone(),
                     strategy,
+                    reserve_ceiling: None,
                     targets,
                 },
             );

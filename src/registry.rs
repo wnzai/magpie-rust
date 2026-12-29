@@ -388,6 +388,7 @@ impl ReserveRank {
 
 fn reserve_rank(
     strategy: GroupStrategy,
+    ceiling: u8,
     account: bool,
     share: Option<(u64, u64)>,
     weight: u32,
@@ -401,7 +402,9 @@ fn reserve_rank(
         tokens: 0,
     };
     if strategy == GroupStrategy::ReserveCeiling {
-        if share.is_some_and(|(used, limit)| u128::from(used) * 5 >= u128::from(limit) * 4) {
+        if share.is_some_and(|(used, limit)| {
+            u128::from(used) * 100 >= u128::from(limit) * u128::from(ceiling)
+        }) {
             rank.tier = 1;
             rank.share = share;
         }
@@ -466,12 +469,19 @@ pub struct Group {
     pub name: String,
     #[serde(default = "default_strategy")]
     pub strategy: GroupStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_ceiling: Option<u8>,
     pub targets: Vec<GroupTarget>,
 }
 
 impl Group {
+    fn ceiling(&self) -> u8 {
+        self.reserve_ceiling
+            .filter(|n| (1..=100).contains(n))
+            .unwrap_or(80)
+    }
     pub fn public_json(&self) -> Value {
-        json!({
+        let mut data = json!({
             "name": self.name,
             "strategy": self.strategy.as_str(),
             "targets": self.targets.iter().map(|t| json!({
@@ -479,7 +489,11 @@ impl Group {
                 "model": t.model,
                 "spec": t.spec(),
             })).collect::<Vec<_>>(),
-        })
+        });
+        if self.strategy == GroupStrategy::ReserveCeiling {
+            data["reserve_ceiling"] = json!(self.ceiling());
+        }
+        data
     }
 }
 
@@ -886,7 +900,10 @@ impl RegistryStore {
                     let mut ranked = Vec::with_capacity(enabled_targets.len());
                     for target in enabled_targets {
                         let provider = &reg.providers[&target.provider];
+                        let account = provider.auth == AuthMode::Oauth;
+                        let by_share = group.strategy == GroupStrategy::ReserveCeiling || account;
                         let share = usage
+                            .filter(|_| by_share)
                             .zip(provider.quota_limit.filter(|&limit| limit > 0))
                             .map(|(ledger, limit)| {
                                 let (start, _) = provider
@@ -895,12 +912,13 @@ impl RegistryStore {
                                     .window(now);
                                 (ledger.provider_window_usage(&provider.name, start), limit)
                             });
-                        let tokens = usage.map_or(0, |ledger| {
+                        let tokens = usage.filter(|_| !by_share).map_or(0, |ledger| {
                             ledger.target_usage(&target.provider, &target.model).0
                         });
                         let rank = reserve_rank(
                             group.strategy,
-                            matches!(provider.auth, AuthMode::Oauth),
+                            group.ceiling(),
+                            account,
                             share,
                             provider.weight,
                             tokens,
@@ -1953,6 +1971,9 @@ pub struct GroupAddArgs {
     /// Routing strategy across targets in the group.
     #[arg(long, alias = "routing", value_enum)]
     pub strategy: Option<GroupStrategy>,
+    /// Local budget percentage at which reserve/ceiling defers a provider (1–100, default 80).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+    pub ceiling: Option<u8>,
     /// Optional yetone/magpie-style arguments (`models=a,b`, `routing=failover|round-robin|usage|pace|reserve/ceiling|reserve/accounts-first`).
     #[arg(value_name = "SPEC")]
     pub specs: Vec<String>,
@@ -2305,6 +2326,9 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 }
             }
             let strategy = strategy.unwrap_or(GroupStrategy::Failover);
+            if args.ceiling.is_some() && strategy != GroupStrategy::ReserveCeiling {
+                return Err("--ceiling requires --strategy reserve/ceiling".into());
+            }
             let (_, specs) = update(|reg| {
                 let mut targets = Vec::new();
                 for raw in &raw_models {
@@ -2327,6 +2351,7 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 let group = Group {
                     name: args.name.clone(),
                     strategy,
+                    reserve_ceiling: args.ceiling,
                     targets,
                 };
                 reg.groups.insert(args.name.clone(), group);
@@ -2370,7 +2395,10 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 println!(
                     "group/{:<16} {:<14} {}",
                     g["name"].as_str().unwrap_or_default(),
-                    g["strategy"].as_str().unwrap_or_default(),
+                    match g["reserve_ceiling"].as_u64() {
+                        Some(n) => format!("reserve/ceiling ({n}%)"),
+                        None => g["strategy"].as_str().unwrap_or_default().to_string(),
+                    },
                     targets
                 );
             }
@@ -2744,6 +2772,7 @@ mod tests {
             "pool".into(),
             Group {
                 name: "pool".into(),
+                reserve_ceiling: None,
                 strategy: GroupStrategy::RoundRobin,
                 targets: vec![
                     GroupTarget {
@@ -2812,6 +2841,7 @@ mod tests {
         let rank = |account, share, weight, tokens| {
             reserve_rank(
                 GroupStrategy::ReserveAccountsFirst,
+                80,
                 account,
                 share,
                 weight,
@@ -2838,7 +2868,7 @@ mod tests {
 
     #[test]
     fn reserve_ceiling_is_inclusive_and_keeps_backups() {
-        let rank = |share| reserve_rank(GroupStrategy::ReserveCeiling, false, share, 1, 0);
+        let rank = |share| reserve_rank(GroupStrategy::ReserveCeiling, 80, false, share, 1, 0);
         assert!(rank(None).compare(&rank(Some((79, 100)))).is_eq());
         assert!(rank(Some((79, 100))).compare(&rank(Some((4, 5)))).is_lt());
         assert!(
@@ -2904,6 +2934,7 @@ mod tests {
             "pace-pool".into(),
             Group {
                 name: "pace-pool".into(),
+                reserve_ceiling: None,
                 strategy: GroupStrategy::Pace,
                 targets: vec![
                     GroupTarget {
@@ -2921,6 +2952,7 @@ mod tests {
             "usage-pool".into(),
             Group {
                 name: "usage-pool".into(),
+                reserve_ceiling: None,
                 strategy: GroupStrategy::Usage,
                 targets: vec![
                     GroupTarget {
