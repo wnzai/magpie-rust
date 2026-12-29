@@ -1,5 +1,6 @@
 //! Offline policy for already resolved desktop roles. The caller owns routing,
 //! catalog lookup, and transport. Only a successful preflight returns a payload.
+pub(crate) mod agent;
 use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 

@@ -38,3 +38,26 @@ The second request generates a real response and may incur costs. Supply your no
 - 规则只作用于上表两个地址下的 Chat 请求。客户端能自行选地址，其他路径仍按既有规则处理。请保留调用权限和费用限制。
 - 请求模型须与绑定一致。省略 secondary 可关闭副角色。角色设置取代请求中的推理选项，省略 reasoningEffort 时使用服务商默认值。
 - 省略 contextTokens 跳过计数。启用后按文本和支持的工具内容的 UTF-8 字节数除以四向下取整，结果是估算值。超限或无法计数时在本地停止，包括图片输入。不限制输出，不截断历史。
+
+## Agent tool calls · 子任务分配
+
+An external bridge can use the following two local JSON filters. Give the gateway and both commands the same exported MAGPIE_RUST_KIMI_ROLES value. Use a visible model in place of demo/alpha.
+
+桥接程序可以用下面两个本地命令处理 JSON。网关和两个命令需要相同的 MAGPIE_RUST_KIMI_ROLES 设置。请用目录中实际可见的模型替换 demo/alpha。
+
+```sh
+export MAGPIE_RUST_KIMI_ROLES='{"primary":{"model":"demo/alpha"},"secondary":{"model":"demo/alpha"}}'
+magpie-rust agent kimi-work prepare < chat-request.json
+printf '%s\n' '{"role":"assistant","tool_calls":[{"id":"job1","type":"function","function":{"name":"Agent","arguments":"{\"prompt\":\"Summarize\",\"description\":\"Notes\"}"}}]}' | magpie-rust agent kimi-work route
+```
+
+- Before generation, send a Chat request object through prepare. It adds an optional model selector only to Agent definitions requiring string prompt and description. Without a secondary binding both commands leave routing to the host.
+- After generation, give route one complete assistant message, e.g. choices[0].message. Assemble streaming fragments first. Match routes by id. An explicit primary or secondary overrides subagent_type. With neither field, a fresh task uses secondary.
+- For each new worker, use the returned path on your own trusted gateway and model in a new Chat request. The bridge owns task execution. For native and existing, keep the client's own handler and binding. Leave unlisted calls untouched. Store the original message in history and pair each tool result with its original tool_call_id.
+- Both filters read at most 8 MiB. They do not start agents or contact a service. Output can contain prompt text. Keep it local.
+
+生成前用 prepare 处理 Chat 请求，仅为同时要求字符串 prompt 和 description 的 Agent 工具增加可选模型。未设置副模型时不会改写工具或分配角色。
+
+生成后将完整的 assistant 消息传给 route。流式返回需先拼好分片。按 id 匹配任务。显式指定主副角色会替代原类型，两者都不指定时新任务走副模型。桥接程序用返回的 path 和 model 向自己的网关发起新请求。native 由原客户端处理，existing 保留恢复或分叉前的绑定，未列出的调用保持原样。历史记录保留原消息和原工具编号。
+
+两个命令最多读取 8 MiB，均不会启动任务或联网，输出可能含提示词。这里验证的是网关与桥接程序之间的调用流程，未接管桌面应用。
