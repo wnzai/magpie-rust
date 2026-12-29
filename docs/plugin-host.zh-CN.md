@@ -174,3 +174,22 @@ magpie-rust plugin host page --sha256 REVIEWED_DIGEST --output /absolute/path/of
 ~~~
 
 生成文件离线且固定，重新导出前不会反映当前活动状态。请妥善保护输出文件，因为其中包含你明确授权的聚合数据。
+
+## Mail Watch 本地预览
+
+先安装已核验的 0.1.0 原包，再预览网关最近一小时的错误。只有显式指定 `--recent-minutes` 才读取本地用量账本，支持 1 到 1440 分钟。命令只读，不会连接邮箱、发送邮件、执行插件脚本或保存提醒状态。
+
+~~~sh
+magpie-rust plugin add @magpie-community/hooks-mail-watch@0.1.0
+magpie-rust plugin host mail-watch --recent-minutes 60
+~~~
+
+也可以从标准输入传入模拟数据，预览额度和错误提醒。下面的例子会显示一次限流和一次低额度提醒。
+
+~~~sh
+printf '%s\n' '{"watch":{"quotaLow":true},"scans":[{"now_ms":1800000000000,"usage":[{"provider":"demo","status":429}],"quotas":{"demo/example":{"quota":{"windows":[{"name":"day","used":92}]}}}}]}' | magpie-rust plugin host mail-watch --json
+~~~
+
+- 输入最多 8 MiB。按时间先后排列 scans，now_ms 使用毫秒。每轮先处理新增的 usage 记录，再处理 quotas。可用 watch.providers 限定供应商。额度窗口的 resetsAt 可用秒、毫秒或 RFC 3339 时间。
+- 已转交其他线路的 handed_on 记录会跳过。错误按供应商与错误类型去重，缺少类型时用状态码。默认冷却 10 分钟。额度按账号、窗口、级别分别冷却 240 分钟，耗尽提醒默认开启。低额度提醒需开启 quotaLow，默认阈值 90%。每个滚动小时最多预览 20 条。
+- 可配置 cooldownMinutes.error、cooldownMinutes.quota、maxMailsPerHour 和 watch.quotaLowPct。额外选项 watch.clearOnRecovery 可在同类型的成功记录或额度降到阈值以下后清除对应冷却。冷却与上限只在本次运行内有效。JSON 中 capped 表示超过小时上限的条数。

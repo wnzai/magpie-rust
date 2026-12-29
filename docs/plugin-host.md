@@ -269,3 +269,23 @@ magpie-rust plugin host page --sha256 REVIEWED_DIGEST --output /absolute/path/of
 ~~~
 
 The resulting file is offline and fixed until it is regenerated. It cannot report current activity. Keep the output file private because it contains the aggregate you explicitly authorized.
+
+## Mail Watch local preview
+
+Install the reviewed 0.1.0 package, then preview recent gateway errors. Only `--recent-minutes` reads the usage ledger (1–1440 minutes). This command runs locally without executing plugin hooks, contacting a mail service, sending messages or saving a cursor.
+
+~~~sh
+magpie-rust plugin add @magpie-community/hooks-mail-watch@0.1.0
+magpie-rust plugin host mail-watch --recent-minutes 60
+~~~
+
+For a simulation, pipe one JSON object of up to 8 MiB. This example shows one rate limit and one low quota.
+
+~~~sh
+printf '%s\n' '{"watch":{"quotaLow":true},"scans":[{"now_ms":1800000000000,"usage":[{"provider":"demo","status":429}],"quotas":{"demo/example":{"quota":{"windows":[{"name":"day","used":92}]}}}}]}' | magpie-rust plugin host mail-watch --json
+~~~
+
+Supply chronological scans with now_ms in milliseconds. Each scan processes new usage rows first, then quota snapshots. An optional watch.providers list limits providers. The resetsAt field accepts epoch seconds, milliseconds or RFC 3339 timestamps.
+
+- Handed-on attempts are skipped. Errors cool down by provider and err_type (status if absent). Quotas cool down by account, window and severity. Exhaustion alerts are on by default. Set watch.quotaLow to true for early alerts at watch.quotaLowPct (default 90).
+- Default cooldownMinutes.error and cooldownMinutes.quota are 10 and 240. maxMailsPerHour defaults to 20. The optional watch.clearOnRecovery releases a cooldown on a matching successful error type or a quota below the threshold. State lasts one invocation. The capped count reports alerts skipped by the rolling hourly limit.

@@ -11,7 +11,6 @@ mod http_server;
 mod import;
 pub mod kimi_desktop;
 mod ledger;
-pub mod mail_watch;
 mod legacy;
 mod mcp;
 mod mcp_client;
