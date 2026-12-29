@@ -101,31 +101,29 @@ struct Call {
 
 fn stream_message(bytes: &[u8]) -> Result<Value, &'static str> {
     const INVALID: &str = "Invalid or incomplete Chat SSE";
-    let raw = std::str::from_utf8(bytes)
-        .map_err(|_| INVALID)?
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let raw = std::str::from_utf8(bytes).map_err(|_| INVALID)?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let normalized;
+    let mut rest = if raw.contains('\r') {
+        normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        raw
+    };
     let mut calls = std::collections::BTreeMap::<u64, Call>::new();
     let mut finished = false;
     let mut done = false;
-    let mut start = 0;
-    for (offset, line) in raw.match_indices('\n') {
-        if offset == start {
-            start += line.len();
-            continue;
-        }
-        if raw.as_bytes()[offset - 1] != b'\n' {
-            continue;
-        }
-        let event = &raw[start..offset];
-        start = offset + 1;
+    let mut response_id = None;
+    // Only dispatch complete events. A final unframed [DONE] is truncated.
+    while let Some((event, tail)) = rest.split_once("\n\n") {
+        rest = tail;
         if event.lines().any(|line| {
             line.strip_prefix("event:")
                 .is_some_and(|v| v.trim() == "error")
         }) {
             return Err(INVALID);
         }
-        let Some((_, data)) = crate::privacy::parse_sse_event(event) else {
+        let Some((event_name, data)) = crate::privacy::parse_sse_event(event) else {
             if event
                 .lines()
                 .all(|line| line.is_empty() || line.starts_with(':'))
@@ -134,7 +132,7 @@ fn stream_message(bytes: &[u8]) -> Result<Value, &'static str> {
             }
             return Err(INVALID);
         };
-        if done {
+        if done || event_name == Some("error") {
             return Err(INVALID);
         }
         if data == "[DONE]" {
@@ -149,6 +147,13 @@ fn stream_message(bytes: &[u8]) -> Result<Value, &'static str> {
         };
         if !chunk["error"].is_null() || chunk["type"] == "error" {
             return Err(INVALID);
+        }
+        if let Some(id) = chunk.get("id") {
+            let id = id.as_str().ok_or(INVALID)?;
+            if response_id.as_deref().is_some_and(|prev| prev != id) {
+                return Err(INVALID);
+            }
+            response_id.get_or_insert_with(|| id.to_owned());
         }
         let choices = chunk["choices"].as_array().ok_or(INVALID)?;
         if choices.is_empty() && chunk["usage"].is_object() {
@@ -197,19 +202,22 @@ fn stream_message(bytes: &[u8]) -> Result<Value, &'static str> {
             }
         }
         if !choice["finish_reason"].is_null() {
-            if choice["finish_reason"]
-                != if calls.is_empty() {
-                    "stop"
-                } else {
-                    "tool_calls"
-                }
-            {
+            let expected = if calls.is_empty() {
+                "stop"
+            } else {
+                "tool_calls"
+            };
+            if choice["finish_reason"] != expected {
                 return Err(INVALID);
             }
             finished = true;
         }
     }
-    if !done || !raw[start..].lines().all(|line| line.starts_with(':')) {
+    if !done
+        || !rest
+            .lines()
+            .all(|line| line.is_empty() || line.starts_with(':'))
+    {
         return Err(INVALID);
     }
     let mut ids = std::collections::HashSet::new();

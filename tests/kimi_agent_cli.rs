@@ -125,8 +125,7 @@ fn invoke(action: &str, roles: &str, flags: &[&str], input: &[u8]) -> std::proce
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    out
+    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -163,7 +162,37 @@ fn route_chat_stream_atomically() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         expected
     );
+    let usage = "data: {\"choices\":[],\"usage\":{\"total_tokens\":10}}\n\n";
+    let with_usage = format!("\u{feff}{start}{end}{usage}data: [DONE]\n\n\n");
+    for variant in [with_usage, body.replace("\r\n", "\n").replace('\n', "\r")] {
+        let out = stream(&variant);
+        assert!(out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            expected
+        );
+    }
+    let plain = "data: {\"choices\":[{\"index\":0,\ndata: \"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stream(plain).stdout).unwrap(),
+        json!({"routes":[]})
+    );
     for bad in [
+        format!("\u{feff}event: error\n{start}{end}data: [DONE]\n\n"),
+        format!(
+            "{}{}data: [DONE]\n\n",
+            start.replacen('{', "{\"id\":\"one\",", 1),
+            end.replacen('{', "{\"id\":\"two\",", 1)
+        ),
+        body.replace("\"index\":1", "\"index\":2"),
+        body.replace(
+            "\"finish_reason\":\"tool_calls\"",
+            "\"finish_reason\":\"length\"",
+        ),
+        body.replace(
+            "data: [DONE]",
+            "data: {\"error\":{\"message\":\"private-marker\"}}\n\ndata: [DONE]",
+        ),
         start.clone(),
         format!("{start}{end}"),
         format!("{start}data: [DONE]\n\n"),
@@ -178,5 +207,6 @@ fn route_chat_stream_atomically() {
     ] {
         let out = stream(&bad);
         assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-marker"));
     }
 }

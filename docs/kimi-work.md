@@ -67,3 +67,11 @@ printf '%s\n' '{"role":"assistant","tool_calls":[{"id":"job1","type":"function",
 Within the 8 MiB stdin limit, use one choice (index 0). The CLI joins function names and JSON arguments by tool index and returns the same routes as JSON after `finish_reason: "tool_calls"` and `data: [DONE]`. Text-only responses ending in `stop` and `[DONE]` yield empty routes. Errors, truncation, multiple choices and duplicate call IDs fail with empty stdout. The CLI never runs tools.
 
 标准输入上限为 8 MiB，仅接受一个编号为 0 的候选。命令按工具索引拼接函数名和 JSON 参数，收到 `finish_reason: "tool_calls"` 和 `data: [DONE]` 后输出与 JSON 模式一致的路由。纯文本以 `stop` 和 `[DONE]` 结束时返回空路由。错误、截断、多个候选或重复调用 ID 会导致命令失败，标准输出为空。命令不会执行工具。
+
+```sh
+magpie-rust agent kimi-work route --sse < chat-response.sse
+```
+
+Use the same role settings as for JSON input. Feed the response body without HTTP headers. The command waits for EOF and rejects conflicting response IDs. If the stream breaks, discard the partial input. Never append a retry to a previous response.
+
+沿用 JSON 模式的角色配置。只传响应体，去掉 HTTP 头。命令等到输入结束才输出。不同回复编号不能混用。断流时请丢弃不完整的输入，重新取得完整响应。
