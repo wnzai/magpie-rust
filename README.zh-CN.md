@@ -139,7 +139,7 @@ Magpie-Rust v0.14.5 · yetone/magpie v0.1.7847 · [对照来源](https://github.
 | OAuth 与订阅 | 部分 | 可导入 Codex、Claude 或 Gemini 凭据。核对模型和协议。Copilot 和插件登录继续使用 Magpie。 |
 | 提供商插件 | 部分 | 可选本机 Bun `plugin host serve` 支持已审阅的显式 API Key Chat/Responses/SSE 提供商（不含 OAuth、刷新、用量与协议转换）。插件登录与完整提供商插件继续使用原版 Magpie + 本机回环桥接。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
 | 网关中间件 | 部分 | 原生 `block-patterns` 规则、离线 `cases.json` 检查（`check-middleware`）及前台按需开启的 Bun `serve --middleware`（仅回环直连 `POST /v1/chat/completions` 纯文本 `request`/`response`/`both`/`event`）。`moejs` 完整钩子、工具参数改写、其他协议和 `magpie.hooks` 仍需原版 Magpie。 [↗](docs/block-patterns.md) · [↗](docs/plugin-host.zh-CN.md) |
-| 插件工具与扩展 | 部分 | 可选本机 Bun `plugin host mcp` 经 MCP stdio 运行已审阅的 OpenCode 工具插件，支持 SHA-256 审批及 `unpack`/`update`/`rollback` 独立切版回退。`skills:read` 只能通过 `plugin host skills import|revoke|show` 明确授权；内置 Agent 适配器和离线页面取决于包与平台。没有共享 JS 会话或运行时扩展。先运行 `magpie-rust plugin check --help`，检查结果只代表审阅发现，不能证明插件一定可执行。 [↗](docs/plugin-host.md) |
+| 插件工具与扩展 | 部分 | 可选本机 Bun `plugin host mcp` 经 MCP stdio 运行已审阅的 OpenCode 工具插件，支持 SHA-256 审批及 `unpack`/`update`/`rollback` 独立切版回退。`skills:read` 只能通过 `plugin host skills --help` 明确授权；内置 Agent 适配器和离线页面取决于包与平台。没有共享 JS 会话或运行时扩展。先运行 `magpie-rust plugin check --help` (main)，检查结果只代表审阅发现，不能证明插件一定可执行。 [↗](docs/plugin-host.md) |
 | 客户端插件 | 缺失 | 不提供 Library 的 Claude 插件或 Pi 包同步。客户端扩展需单独管理。 |
 | MCP 与资源库 | 部分 | 原生 Rust `mcp serve` stdio 路由、可选回环 `mcp hub`、`--on-demand`、`mcp doctor --probe`、`mcp pin`、6 客户端 `mcp-client`（含 OpenWork）及桌面端扩展面板。不含 MCP OAuth、SSE 传输、远程/局域网 MCP 共享或 Library/共享技能同步。 [↗](docs/mcp.md#中文) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
 | 共享与同步 | 部分 | 局域网调用方密钥支持每日 token 和每月美元额度（`mcp hub` 仅限本机回环）。远程配置及 WebDAV 或 S3 同步请保留 Magpie。 |
