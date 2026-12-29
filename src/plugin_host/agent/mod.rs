@@ -1,6 +1,8 @@
 //! Static adapters for reviewed Magpie agent packages.
 //! Never interpret agent JavaScript or accept configuration paths from a package.
 mod aemeath;
+mod agy;
+mod meowcode;
 mod aider_yaml;
 mod bub_yaml;
 mod catalog_rows;
@@ -53,8 +55,10 @@ enum Adapter {
     Wave,
     Freehand,
     BestAgent,
+    Meowcode,
+    Agy,
 }
-const ALL: [Adapter; 22] = [
+const ALL: [Adapter; 24] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -77,6 +81,8 @@ const ALL: [Adapter; 22] = [
     Adapter::Wave,
     Adapter::Freehand,
     Adapter::BestAgent,
+    Adapter::Meowcode,
+    Adapter::Agy,
 ];
 const RHINO_KEYS: [json_keys::Path; 3] = [&["model"], &["baseUrl"], &["apiKey"]];
 const TYPE4ME_KEYS: [json_keys::Path; 3] = [&["model"], &["baseURL"], &["apiKey"]];
@@ -270,6 +276,8 @@ impl Adapter {
                 entry: "./best-agent.agent.js",
                 digest: "1706926a7348e67bdbeb0904b74d58fe8c777fa4a0f82b830bca4a0e67deb1ee",
             },
+            Self::Meowcode => Package { id: "meowcode", version: "0.1.0", entry: "./meowcode.agent.js", digest: "abdc3c4fae248bea440cbfebc03d0d35272f1c01512cfe0aa89969214bf1e439" },
+            Self::Agy => Package { id: "agy", version: "0.2.1", entry: "./agy.agent.js", digest: "59d3dfdb060cdef728d61484f04860c275a742800d733fc786742867839d189f" },
             Self::Wave => Package {
                 id: "wave",
                 version: "0.1.1",
@@ -303,6 +311,8 @@ impl Adapter {
             Self::Wave => "@magpie-community/agent-wave",
             Self::Freehand => "@magpie-community/agent-freehand",
             Self::BestAgent => "@magpie-community/agent-best-agent",
+            Self::Meowcode => "@magpie-community/agent-meowcode",
+            Self::Agy => "@magpie-community/agent-agy",
         }
     }
     fn design(self) -> Option<design_catalog::Mode> {
@@ -348,6 +358,8 @@ impl Adapter {
                 | Self::Aemeath
                 | Self::Reeve
                 | Self::Wave
+                | Self::Meowcode
+                | Self::Agy
         )
     }
     /// Agents whose binding a later connect may replace in place.
@@ -375,6 +387,8 @@ impl Adapter {
             Self::Finch => finch::KEYS,
             Self::Aemeath => aemeath::KEYS,
             Self::Wave => &WAVE_KEYS,
+            Self::Meowcode => meowcode::KEYS,
+            Self::Agy => agy::KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::Freehand
             | Self::BestAgent
@@ -436,6 +450,12 @@ impl Adapter {
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             Self::Freehand => (&[".freehand"], "config.json"),
             Self::BestAgent => (&[".best-agent"], "provider.json"),
+            Self::Meowcode => {
+                appdata = meowcode_appdata(home, roaming)?;
+                owned = appdata.iter().map(String::as_str).collect();
+                (&owned, "magpie.json")
+            },
+            Self::Agy => (&[".gemini", "antigravity-cli"], "magpie-settings.json"),
             // The folder Pi-Desktop loads as a local plugin.
             Self::PiDesktop => (&[".config", "magpie-pi-desktop", "plugin"], "manifest.json"),
         };
@@ -494,7 +514,7 @@ impl Adapter {
                 Err("Type4Me does not accept comments in magpie-agent.json")
             }
             // Wave reads its config with Go's encoding/json.
-            Self::Freehand | Self::BestAgent | Self::ChatCut | Self::OpenFish
+            Self::Freehand | Self::BestAgent | Self::Meowcode | Self::Agy | Self::ChatCut | Self::OpenFish
                 if serde_json::from_str::<Value>(text).is_err() =>
             {
                 Err("Expected plain JSON")
@@ -559,6 +579,8 @@ impl Adapter {
         rows: &[Value],
     ) -> Result<(String, Value), String> {
         match self {
+            Self::Meowcode => meowcode::edit(input, addr, model, rows),
+            Self::Agy => agy::edit(input, addr, model, rows),
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
             Self::Freehand | Self::BestAgent => profiles::edit(self, input, addr, model, rows),
             Self::Finch | Self::Aemeath => {
@@ -833,6 +855,10 @@ pub(crate) enum Agent {
     /// Use the static adapter for Best Agent.
     #[command(name = "best-agent", subcommand)]
     Best(Action),
+    #[command(name = "meowcode", subcommand)]
+    Meowcode(Action),
+    #[command(subcommand)]
+    Agy(Action),
     /// Connect PiG models and startup settings together.
     #[command(subcommand)]
     Pig(Action),
@@ -1335,6 +1361,8 @@ fn apply_at(
                 Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
                 Adapter::Freehand=>"Start a new FreeHand session",
                 Adapter::BestAgent=>"Restart Best Agent",
+                Adapter::Meowcode=>"Restart MeowCode",
+                Adapter::Agy=>"Restart agy",
             }}))
         }
         Action::Preview(target) | Action::Connect(target) => {
@@ -1544,6 +1572,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Wave(a) => (Adapter::Wave, a),
         Agent::Freehand(a) => (Adapter::Freehand, a),
         Agent::Best(a) => (Adapter::BestAgent, a),
+        Agent::Meowcode(a) => (Adapter::Meowcode, a),
+        Agent::Agy(a) => (Adapter::Agy, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
         Agent::MinimaxDesign(a) => (
             Adapter::design_here().ok_or(
@@ -1888,6 +1918,13 @@ fn design_keys(original: &str, applied: &str) -> Result<Vec<String>, &'static st
 /// `%APPDATA%` as path parts below `home`, then `@hilo/desktop`. APPDATA
 /// must be absolute, plain and inside the home; unset, it is the Windows
 /// default `<home>/AppData/Roaming`.
+fn meowcode_appdata(home: &Path, appdata: Option<std::ffi::OsString>) -> Result<Vec<String>, String> {
+    let mut parts = design_appdata(home, appdata)?;
+    if parts.len() >= 2 && parts[parts.len()-2] == "@hilo" { parts.truncate(parts.len()-2); }
+    parts.extend(["MeowCode".to_owned(), "agent".to_owned()]);
+    Ok(parts)
+}
+
 fn design_appdata(home: &Path, appdata: Option<std::ffi::OsString>) -> Result<Vec<String>, String> {
     use std::path::Component;
     let base = appdata
