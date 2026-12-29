@@ -463,6 +463,9 @@ pub fn validate_lease_env() -> io::Result<()> {
 
 fn io_err_with_path(op: &str, path: &Path, err: io::Error) -> io::Error {
     let clean = crate::paths::strip_temp_path(&err);
+    if let Some(msg) = crate::paths::storage_full_message(&clean, Some(path)) {
+        return io::Error::new(clean.kind(), msg);
+    }
     let msg = clean.to_string();
     let path_str = path.display().to_string();
     if msg.contains(&path_str) {
@@ -600,7 +603,12 @@ pub fn record_shutdown_result(
         bytes.push(b'\n');
         let _ = file.set_len(0);
         let _ = file.seek(SeekFrom::Start(0));
-        let _ = file.write_all(&bytes);
+        if let Err(err) = file.write_all(&bytes) {
+            crate::paths::write_stderr_line(format!(
+                "warning: could not persist .running shutdown state: {}",
+                crate::paths::display_io_error(&err, Path::new(".running"))
+            ));
+        }
         let _ = file.flush();
     }
 }

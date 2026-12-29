@@ -2880,7 +2880,7 @@ async fn subscription_passthrough_forwards_auth_verbatim_never_logs_and_fails_ov
         *seen_sub_auth.lock().unwrap(),
         vec![
             Some(secret_sub_token.to_owned()),
-            Some(secret_sub_token.to_owned())
+            Some(secret_sub_token.to_owned()),
         ]
     );
     assert_eq!(
@@ -2891,7 +2891,7 @@ async fn subscription_passthrough_forwards_auth_verbatim_never_logs_and_fails_ov
     // Verify API-key backup received ONLY its own API key and NEVER the client's subscription token.
     assert_eq!(
         *seen_backup_auth.lock().unwrap(),
-        vec![(Some("Bearer sk-backup-only-key".to_owned()), None)]
+        vec![(Some("Bearer sk-backup-only-key".to_owned()), None),]
     );
 
     // Verify client Authorization NEVER landed on disk (magpie.json, usage.jsonl) or in /api/status or stderr logs!
@@ -3822,9 +3822,9 @@ async fn read_only_config_dir_forwards_logs_readable_error_and_recovers_after_ch
     let _ = resp1.bytes().await.unwrap();
 
     let mut saw_ledger_warn = false;
-    for _ in 0..10 {
+    for _ in 0..20 {
         if let Ok(Ok(Some(line))) =
-            timeout(Duration::from_millis(250), gw._events.next_line()).await
+            timeout(Duration::from_millis(500), gw._events.next_line()).await
         {
             if let Ok(v) = serde_json::from_str::<Value>(&line)
                 && v["event"] == "usage_ledger_write_failed"

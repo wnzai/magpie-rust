@@ -52,6 +52,62 @@ pub(crate) fn strip_temp_path(err: &io::Error) -> io::Error {
     io::Error::new(err.kind(), msg)
 }
 
+/// Formats storage exhaustion errors consistently, including wrapped OS errors.
+/// The supplied path is included when the caller knows which file was affected.
+#[allow(dead_code)]
+pub(crate) fn storage_full_message(
+    err: &(dyn Error + 'static),
+    path: Option<&Path>,
+) -> Option<String> {
+    let mut current = Some(err);
+    while let Some(source) = current {
+        let is_full = source
+            .downcast_ref::<io::Error>()
+            .is_some_and(is_storage_full_io_error);
+        if is_full {
+            let location = path
+                .map(|p| format!(" at {}", p.display()))
+                .unwrap_or_default();
+            return Some(format!(
+                "disk full / no space left on device{location}. free disk space or point MAGPIE_HOME/config dir to another volume."
+            ));
+        }
+        current = source.source();
+    }
+    None
+}
+
+#[allow(dead_code)]
+pub(crate) fn display_io_error(err: &io::Error, path: &Path) -> String {
+    storage_full_message(err, Some(path))
+        .unwrap_or_else(|| format!("cannot write {}: {}", path.display(), strip_temp_path(err)))
+        .to_owned()
+}
+
+fn is_storage_full_io_error(ioe: &io::Error) -> bool {
+    if ioe.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    match ioe.raw_os_error() {
+        #[cfg(unix)]
+        Some(28) => true,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(122) => true,
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        Some(69) => true,
+        #[cfg(windows)]
+        Some(112 | 39) => true,
+        _ => false,
+    }
+}
+
 pub(crate) struct ResolvedFile {
     pub(crate) write_path: PathBuf,
     // The desktop crate only needs this flag when preserving Unix mode bits.
@@ -345,4 +401,99 @@ fn explicit_home_beats_roaming_profile() {
             Some(PathBuf::from(expected))
         );
     }
+}
+
+#[test]
+fn storage_full_message_detects_enospc_and_edquot() {
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )
+    ))]
+    let codes = [28, 69].as_slice();
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
+    let codes = [28, 122].as_slice();
+    #[cfg(windows)]
+    let codes = [112, 39].as_slice();
+    for code in codes {
+        let err = io::Error::from_raw_os_error(*code);
+        let msg = storage_full_message(&err, Some(Path::new("/tmp/magpie.json"))).unwrap();
+        assert!(msg.contains("disk full / no space left on device"));
+        assert!(msg.contains("/tmp/magpie.json"));
+        assert!(msg.contains("free disk space"));
+    }
+}
+
+#[test]
+fn storage_full_message_walks_nested_io_error_chain() {
+    #[derive(Debug)]
+    struct Nested(io::Error);
+    impl fmt::Display for Nested {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "nested: {}", self.0)
+        }
+    }
+    impl Error for Nested {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )
+    ))]
+    let codes = [28, 69].as_slice();
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
+    let codes = [28, 122].as_slice();
+    #[cfg(windows)]
+    let codes = [112, 39].as_slice();
+    for code in codes {
+        let inner = io::Error::from_raw_os_error(*code);
+        let wrapped = Nested(inner);
+        let msg = storage_full_message(&wrapped, Some(Path::new("/state/usage.json"))).unwrap();
+        assert!(msg.contains("/state/usage.json"));
+        assert!(msg.contains("free disk space"));
+        assert!(msg.contains("MAGPIE_HOME"));
+    }
+}
+
+#[test]
+fn display_io_error_strips_temp_path_in_generic_fallback() {
+    let err = io::Error::other("permission denied at path \"/tmp/.tmp123/usage.jsonl\"");
+    let msg = display_io_error(&err, Path::new("/state/usage.jsonl"));
+    assert!(!msg.contains(".tmp123"));
+    assert!(msg.contains("cannot write /state/usage.jsonl"));
 }

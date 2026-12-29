@@ -578,6 +578,45 @@ pub fn responses_error(status: StatusCode) -> Response {
         .into_response()
 }
 
+/// Returns a bounded, control-character-free diagnostic for a successful
+/// streaming response that did not use Server-Sent Events.
+pub fn responses_stream_content_type_error(content_type: &str) -> Response {
+    let sanitized = sanitize_content_type(content_type);
+    let shown = if sanitized.trim().is_empty() {
+        "(missing)".to_owned()
+    } else {
+        sanitized
+    };
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error": {"message": format!(
+            "Magpie-Rust: upstream returned {shown} instead of text/event-stream for a streaming Responses request",
+        ), "type": "server_error", "code": "invalid_upstream_content_type"}})),
+    )
+        .into_response()
+}
+
+pub fn messages_stream_content_type_error(content_type: &str) -> Response {
+    let shown = match sanitize_content_type(content_type).trim() {
+        "" => "(missing)".to_owned(),
+        value => value.to_owned(),
+    };
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"type":"error","error":{"type":"api_error","message":format!(
+            "Magpie-Rust: upstream returned {shown} instead of text/event-stream for a streaming Messages request"
+        )}})),
+    ).into_response()
+}
+
+fn sanitize_content_type(content_type: &str) -> String {
+    content_type
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect()
+}
+
 pub fn responses_reject(reason: &'static str, detail: &'static str) -> Response {
     let mut response = (
         StatusCode::BAD_REQUEST,
@@ -5825,6 +5864,16 @@ pub fn responses_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_type_diagnostic_strips_controls_and_bounds_length() {
+        let raw = format!("application/json\u{7}\u{1b}{}", "x".repeat(200));
+        let sanitized = sanitize_content_type(&raw);
+        assert!(!sanitized.chars().any(char::is_control));
+        assert_eq!(sanitized.len(), 128);
+        assert_eq!(&sanitized[..16], "application/json");
+    }
+
     #[test]
     fn invalid_data_never_completes() {
         for data in ["data: [DONE]", "data: nonsense", "data: {\"error\":{}}"] {

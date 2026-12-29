@@ -1231,10 +1231,10 @@ pub(crate) fn open_renewal_lock(path: &Path, provider: &str) -> io::Result<fs::F
 }
 
 fn lock_registry_dir(dir: &Path, target_path: &Path) -> Result<RegistryLockGuard, String> {
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| crate::paths::display_io_error(&e, dir))?;
     let lock_path = dir.join("magpie.lock");
     reject_non_regular_lock_path(&lock_path)
-        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, &lock_path))?;
     let mut opts = OpenOptions::new();
     opts.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -1245,16 +1245,16 @@ fn lock_registry_dir(dir: &Path, target_path: &Path) -> Result<RegistryLockGuard
     }
     let lock_file = opts
         .open(&lock_path)
-        .map_err(|e| format!("cannot write {}: {e}", target_path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, target_path))?;
     verify_opened_lock_file(&lock_path, &lock_file)
-        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, &lock_path))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = lock_file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     fs2::FileExt::lock_exclusive(&lock_file)
-        .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, &lock_path))?;
     Ok(RegistryLockGuard(lock_file))
 }
 
@@ -1269,7 +1269,7 @@ where
     let _guard = lock_registry_dir(dir, path)?;
     let (_, mut reg) = load_with_stamp_unlocked(path)?;
     crate::paths::preflight_atomic_write(path)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, path))?;
     let (dirty, out) = mutate(&mut reg)?;
     if dirty {
         save_to_path(path, &reg)?;
@@ -1333,7 +1333,7 @@ fn prepare_registry_write(
     .map_err(|e| e.to_string())?;
     data.push(b'\n');
     let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, path))?;
     Ok(PreparedRegistryWrite {
         tmp,
         target,
@@ -1358,7 +1358,7 @@ fn persist_prepared_registry_write(prepared: PreparedRegistryWrite) -> Result<Pa
                 .map_err(|e| (e.file, crate::paths::strip_temp_path(&e.error)))
         },
     )
-    .map_err(|e| format!("cannot write {}: {e}", display_path.display()))?;
+    .map_err(|e| crate::paths::display_io_error(&e, &display_path))?;
     Ok(display_path)
 }
 
@@ -1599,7 +1599,7 @@ fn write_document(path: &Path, document: &impl Serialize) -> Result<PathBuf, Str
     let mut data = serde_json::to_vec_pretty(document).map_err(|e| e.to_string())?;
     data.push(b'\n');
     let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        .map_err(|e| crate::paths::display_io_error(&e, path))?;
     retry_persist_loop(
         tmp,
         WINDOWS_FS_MAX_RETRIES,
@@ -1611,7 +1611,7 @@ fn write_document(path: &Path, document: &impl Serialize) -> Result<PathBuf, Str
                 .map_err(|e| (e.file, crate::paths::strip_temp_path(&e.error)))
         },
     )
-    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    .map_err(|e| crate::paths::display_io_error(&e, path))?;
     Ok(path.to_path_buf())
 }
 

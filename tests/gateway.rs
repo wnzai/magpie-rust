@@ -2621,6 +2621,75 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
     task.abort();
 }
 
+#[tokio::test]
+async fn responses_stream_non_sse_content_type_is_actionable_502() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let app = Router::new().fallback(|_req: Request| async move {
+        let ct = "application/json";
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, ct)],
+            Json(json!({"ok": true})),
+        )
+            .into_response()
+    });
+    let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+    let mut gateway = Gateway::start_with(&base, &[]).await;
+    let response = client()
+        .post(gateway.url("/v1/responses"))
+        .json(&json!({"model":"gpt-5", "stream":true, "input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "invalid_upstream_content_type");
+    assert_eq!(
+        body["error"]["message"],
+        "Magpie-Rust: upstream returned application/json instead of text/event-stream for a streaming Responses request"
+    );
+    let event = event_kind(&mut gateway.events, "request").await;
+    assert_eq!(event["status"], 502);
+    assert_eq!(event["reason"], "invalid_upstream_content_type");
+    let status: Value = client()
+        .get(gateway.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["recent_requests"].as_array().unwrap().len(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn responses_stream_missing_content_type_is_actionable_502() {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let app = Router::new().fallback(|| async {
+        let mut response = Response::new(Body::from("{}"));
+        response.headers_mut().remove(header::CONTENT_TYPE);
+        response
+    });
+    let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+    let gateway = Gateway::start_with(&base, &[]).await;
+    let response = client()
+        .post(gateway.url("/v1/responses"))
+        .json(&json!({"model":"gpt-5", "stream":true, "input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "Magpie-Rust: upstream returned (missing) instead of text/event-stream for a streaming Responses request"
+    );
+    task.abort();
+}
+
 #[path = "gateway/block_patterns.rs"]
 mod block_patterns;
 

@@ -1640,6 +1640,7 @@ impl OAuthManager {
             "Cannot coordinate subscription renewal. Check configuration directory permissions.";
         const BUSY: &str = "Subscription renewal is busy. Retry after the active refresh finishes.";
         let provider = name.to_owned();
+        let error_path = path.clone();
         let file = tokio::time::timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || registry::open_renewal_lock(&path, &provider)),
@@ -1647,7 +1648,10 @@ impl OAuthManager {
         .await
         .map_err(|_| BUSY)?
         .map_err(|_| LOCK)?
-        .map_err(|_| LOCK)?;
+        .map_err(|e| {
+            crate::paths::storage_full_message(&e, Some(&error_path))
+                .unwrap_or_else(|| LOCK.to_owned())
+        })?;
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(BUSY.into());

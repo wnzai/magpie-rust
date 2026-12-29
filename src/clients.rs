@@ -114,7 +114,8 @@ fn lock_dir_for(home: Option<&Path>, client_path: &Path) -> PathBuf {
 
 fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<ClientLockGuard> {
     let lock_dir = lock_dir_for(home, client_path);
-    fs::create_dir_all(&lock_dir)?;
+    fs::create_dir_all(&lock_dir)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_dir)))?;
     let key = normalize_for_lock(client_path);
     let lock_path = lock_dir.join(format!(
         "{}.lock",
@@ -125,18 +126,21 @@ fn lock_client_path(home: Option<&Path>, client_path: &Path) -> io::Result<Clien
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&lock_path)?;
+        .open(&lock_path)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_path)))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    fs2::FileExt::lock_exclusive(&file)?;
+    fs2::FileExt::lock_exclusive(&file)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, &lock_path)))?;
     Ok(ClientLockGuard { _file: file })
 }
 
 fn write_with_mode(path: &Path, data: &[u8], new: bool, mode: Option<u32>) -> io::Result<()> {
     crate::paths::write_atomic(path, data, new, mode)
+        .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, path)))
 }
 
 pub fn write(path: &Path, data: &[u8], new: bool) -> io::Result<()> {
@@ -728,10 +732,13 @@ impl File {
             return Err(self.rebind_error());
         }
         let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
-        crate::paths::preflight_dir_writable(write_dir)?;
+        crate::paths::preflight_dir_writable(write_dir)
+            .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, write_dir)))?;
         let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
         if sidecar_dir != write_dir {
-            crate::paths::preflight_dir_writable(sidecar_dir)?;
+            crate::paths::preflight_dir_writable(sidecar_dir).map_err(|e| {
+                io::Error::new(e.kind(), crate::paths::display_io_error(&e, sidecar_dir))
+            })?;
         }
         Ok(())
     }
@@ -741,17 +748,23 @@ impl File {
         if existed {
             self.ensure_writable()?;
             let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
-            crate::paths::preflight_dir_writable(write_dir)?;
+            crate::paths::preflight_dir_writable(write_dir).map_err(|e| {
+                io::Error::new(e.kind(), crate::paths::display_io_error(&e, write_dir))
+            })?;
             let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
             if sidecar_dir != write_dir {
-                crate::paths::preflight_dir_writable(sidecar_dir)?;
+                crate::paths::preflight_dir_writable(sidecar_dir).map_err(|e| {
+                    io::Error::new(e.kind(), crate::paths::display_io_error(&e, sidecar_dir))
+                })?;
             }
         } else {
             if self.is_symlink {
                 return Err(io::Error::other("refusing to remove a symlink"));
             }
             let sidecar_dir = self.path.parent().unwrap_or(Path::new("."));
-            crate::paths::preflight_dir_writable(sidecar_dir)?;
+            crate::paths::preflight_dir_writable(sidecar_dir).map_err(|e| {
+                io::Error::new(e.kind(), crate::paths::display_io_error(&e, sidecar_dir))
+            })?;
         }
         Ok(())
     }
@@ -803,9 +816,10 @@ impl File {
                             return Ok(Some(bytes));
                         }
                         self.ensure_writable()?;
-                        crate::paths::preflight_dir_writable(
-                            self.write_path.parent().unwrap_or(Path::new(".")),
-                        )?;
+                        let dir = self.write_path.parent().unwrap_or(Path::new("."));
+                        crate::paths::preflight_dir_writable(dir).map_err(|e| {
+                            io::Error::new(e.kind(), crate::paths::display_io_error(&e, dir))
+                        })?;
                         bytes
                     }
                     // An empty plan writes the backup back, or removes a file
