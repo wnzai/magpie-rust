@@ -112,9 +112,10 @@ fn frame(html: &str, root: &Path, bridge: &str) -> Result<String> {
     ))
 }
 
-pub(super) fn check_permissions(magpie: &Value) -> Result<()> {
+const CODING_DAILY: &str = "ebd3b49a00a509f3f0be000c5eeecf9adbbcbd185918cad48555b5b3fe03b40f";
+fn check_permissions(magpie: &Value, digest: &str) -> Result<()> {
     if magpie["permissions"] == json!(["usage:day"]) {
-        if magpie.get("hooks").is_some_and(|v| !v.is_null()) {
+        if digest != CODING_DAILY && magpie.get("hooks").is_some_and(|v| !v.is_null()) {
             return Err(
                 "daily page needs background hooks unavailable offline. Try @magpie-community/page-day-card",
             );
@@ -145,6 +146,31 @@ fn usage_granted(magpie: &Value, allow: bool) -> Result<bool> {
 // tree gets extra script tags. The same local-only frame rules apply.
 fn page_html(entry: &Path, digest: &str) -> Result<String> {
     let html = String::from_utf8(read_bounded(entry, MAX)?).map_err(|_| BAD)?;
+    // Only modify the disposable snapshot, after verifying the full tree.
+    if digest == CODING_DAILY {
+        let script = entry.parent().ok_or(BAD)?.join("app.js");
+        let js = String::from_utf8(read_bounded(&script, MAX)?).map_err(|_| BAD)?;
+        let (before, rest) = js.split_once("  function readBundle()").ok_or(BAD)?;
+        let (_, after) = rest.split_once("  async function loadCost").ok_or(BAD)?;
+        let adapted = format!(
+            "{before}{}\n  async function loadCost{after}",
+            include_str!("coding_daily.js")
+        )
+        .replace(
+            "if(force||!reports.has(r.id))",
+            "if(force||!reports.has(r.id)||reports.get(r.id).partial)",
+        )
+        .replace(
+            "const today=()=>key(new Date())",
+            "const today=()=>bridge.snapshotDay",
+        )
+        .replace(
+            "new Date(data.generated).toLocaleTimeString('zh-CN')+' 更新 · 公开版'",
+            "'离线快照 · 仅网关统计'",
+        )
+        .replace("+(g.handoffs||0)+", "+'—'+");
+        fs::write(script, adapted).map_err(|_| BAD)?;
+    }
     if digest != "f310a7279e93d273cd069094f6dce8976598362d74660cc57d76e3e02e916c3c" {
         return Ok(html);
     }
@@ -163,7 +189,7 @@ pub(super) fn preflight(path: &Path, expected: &str) -> Result<()> {
         return Err("plugin changed during review");
     }
     let magpie = &pkg["magpie"];
-    check_permissions(magpie)?;
+    check_permissions(magpie, &actual)?;
     let entry = local(&root, magpie["page"]["file"].as_str().ok_or(BAD)?)?;
     let html = page_html(&entry, &actual)?;
     frame(
@@ -210,7 +236,7 @@ pub(super) fn export(
         return Err(BAD);
     }
     let html = page_html(&entry, &actual)?;
-    check_permissions(magpie)?;
+    check_permissions(magpie, &actual)?;
     let usage = if let Some(offset) = day_offset {
         if magpie["permissions"] != json!(["usage:day"]) {
             return Err("page did not declare usage:day");
@@ -300,4 +326,12 @@ mod tests {
             assert!(frame(&format!("<script src='{path}'></script>"), dir.path(), "").is_err());
         }
     }
+}
+
+#[test]
+fn only_reviewed_coding_daily_can_replace_the_background_hook() {
+    let daily = json!({"permissions":["usage:day"],"hooks":"./daily.hooks.mjs"});
+    assert!(check_permissions(&daily, CODING_DAILY).is_ok());
+    assert!(check_permissions(&daily, "different").is_err());
+    assert!(usage_granted(&daily, true).is_err());
 }

@@ -2,6 +2,7 @@
 const theme = { lang: snapshot.lang || (navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en"), dark: false, tokens: {} };
 let options = snapshot.options || {};
 window.magpie = Object.freeze({
+  snapshotDay: snapshot.usage?.today,
   theme,
   ready: Promise.resolve(theme),
   onTheme(fn) { fn(theme); return () => {}; },
@@ -34,9 +35,9 @@ function readDay(params) {
   const days = new Map(), agents = new Map(), totals=empty();
   for(const r of daily) {
     if(r.date > date) continue;
-    if(!days.has(r.date)) days.set(r.date,{date:r.date,calls:0,tokens:0,cost:0});
+    if(!days.has(r.date)) days.set(r.date,{date:r.date,...empty(),tokens:0});
     const d=days.get(r.date);
-    d.calls+=r.calls;d.cost+=r.cost;d.tokens+=tokens(r);
+    add(d,r);d.tokens+=tokens(r);
     if(from!=="all" && r.date<(from||date)) continue;
     if(!agents.has(r.agent)) agents.set(r.agent,{...empty(),id:r.agent,name:r.agent,models:new Map()});
     const a=agents.get(r.agent), key=JSON.stringify([r.provider,r.model]);
