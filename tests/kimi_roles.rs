@@ -15,18 +15,22 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 const ROLES: &str = r#"{"primary":{"model":"demo/alpha","contextTokens":10,"reasoningEffort":"low"},"secondary":{"model":"demo/alpha","contextTokens":20}}"#;
 
+fn isolated(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    cmd.env_clear().current_dir(home).arg("--home").arg(home);
+    for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP", "PATH"] {
+        cmd.env(key, home);
+    }
+    #[cfg(windows)]
+    cmd.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows networking needs SystemRoot"),
+    );
+    cmd
+}
+
 fn cli(home: &Path, args: &[&str]) {
-    let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
-        .env_clear()
-        .current_dir(home)
-        .env("HOME", home)
-        .env("TMPDIR", home)
-        .env("PATH", "/usr/bin:/bin")
-        .arg("--home")
-        .arg(home)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = isolated(home).args(args).output().unwrap();
     assert!(
         out.status.success(),
         "{args:?}: {}",
@@ -62,14 +66,8 @@ async fn upstream() -> (
 }
 
 async fn gateway(home: &Path) -> (tokio::process::Child, String) {
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
-        .env_clear()
-        .env("HOME", home)
-        .env("TMPDIR", home)
-        .env("PATH", "/usr/bin:/bin")
+    let mut child = tokio::process::Command::from(isolated(home))
         .env("MAGPIE_RUST_KIMI_ROLES", ROLES)
-        .arg("--home")
-        .arg(home)
         .args(["serve", "--listen", "127.0.0.1:0"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -78,14 +76,16 @@ async fn gateway(home: &Path) -> (tokio::process::Child, String) {
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     let address = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut last = String::new();
         while let Some(line) = lines.next_line().await.unwrap() {
             if let Ok(value) = serde_json::from_str::<Value>(&line)
                 && value["address"].is_string()
             {
                 return value["address"].as_str().unwrap().to_owned();
             }
+            last = line;
         }
-        panic!("gateway exited before listening");
+        panic!("gateway exited before listening: {last}");
     })
     .await
     .unwrap();
