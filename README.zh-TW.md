@@ -102,7 +102,7 @@ magpie-rust quota
   magpie-rust mcp-client preview openwork --project /abs/path/to/workspace
   ```
   [MCP 路由](docs/mcp.md#中文) · [回送 Hub](docs/mcp-hub.md) · [按需發現](docs/mcp-on-demand.md) · [用戶端接線與 OpenWork](docs/mcp-client.md) · [桌面端擴充](docs/desktop-extensions.md#中文)
-- **選用本機 Bun 宿主（`plugin host`，預設關閉）：** 需另行安裝 Bun（以目前使用者權限執行，非沙箱）。按 SHA-256 審閱啟用（`inspect` → `trust` → `enable`），支援不升級 Magpie-Rust 獨立切換與回退外掛版本（`unpack`/`update`/`rollback`）。涵蓋 OpenCode 工具外掛（`plugin host mcp`）、顯式 API 金鑰的 Chat/SSE 供應商（`plugin host serve`）、離線 `cases.json` 檢查（`check-middleware`）與前景 `POST /v1/chat/completions` 中介軟體（`serve --middleware`）。
+- **選用本機 Bun 宿主（`plugin host`，預設關閉）：** 需另行安裝 Bun（以目前使用者權限執行，非沙箱）。按 SHA-256 審閱啟用（`inspect` → `trust` → `enable`），支援不升級 Magpie-Rust 獨立切換與回退外掛版本（`unpack`/`update`/`rollback`）。涵蓋 OpenCode 工具外掛（`plugin host mcp`）、顯式 API 金鑰的 Chat/Responses/SSE 供應商（`plugin host serve`）、離線 `cases.json` 檢查（`check-middleware`）與前景 `POST /v1/chat/completions` 中介軟體（`serve --middleware`）。
   ```sh
   magpie-rust plugin host inspect /abs/path/to/plugin --json
   ```
@@ -137,9 +137,9 @@ Magpie-Rust v0.14.5 · yetone/magpie v0.1.7847 · [對照來源](https://github.
 | 用戶端設定 | 部分 | HTTP 閘道支援 Claude Code、Codex、OpenCode、Gemini CLI；`mcp-client` 支援 6 類用戶端（`openwork`、`opencode`、`claude`、`codex`、`gemini`、`cursor`）防衝突 MCP 接線且不寫自動核准。Pi 等其他整合繼續使用 Magpie。 [↗](docs/mcp-client.md) |
 | 群組路由 | 部分 | 手動重建單層群組。`order` 對應 `failover`，`rotate` 對應 `round-robin`。核對 `usage` 和 `pace` 設定。缺少 `smart`、巢狀群組和意圖分類器。 |
 | OAuth 與訂閱 | 部分 | 可匯入 Codex、Claude 或 Gemini 憑證。核對模型與協定。Copilot 和外掛登入繼續使用 Magpie。 |
-| 供應商外掛 | 部分 | 選用本機 Bun `plugin host serve` 支援已審閱的顯式 API 金鑰 Chat/SSE 供應商（不含 OAuth、重新整理、用量與協定轉換）。外掛登入與完整供應商外掛繼續使用原版 Magpie + 本機回送橋接。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
+| 供應商外掛 | 部分 | 選用本機 Bun `plugin host serve` 支援已審閱的顯式 API 金鑰 Chat/Responses/SSE 供應商（不含 OAuth、重新整理、用量與協定轉換）。外掛登入與完整供應商外掛繼續使用原版 Magpie + 本機回送橋接。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
 | 閘道中介軟體 | 部分 | 原生 `block-patterns` 規則、離線 `cases.json` 檢查（`check-middleware`）及前景按需開啟的 Bun `serve --middleware`（僅回送直連 `POST /v1/chat/completions` 純文字 `request`/`response`/`both`/`event`）。`moejs` 完整掛鉤、工具參數改寫、其他協定與 `magpie.hooks` 仍需原版 Magpie。 [↗](docs/block-patterns.md) · [↗](docs/plugin-host.zh-CN.md) |
-| 外掛工具與擴充 | 部分 | 選用本機 Bun `plugin host mcp` 經 MCP stdio 執行已審閱的 OpenCode 工具外掛，支援 SHA-256 核准與 `unpack`/`update`/`rollback` 獨立版本切換回退。不支援 `skills:read`、共享 JS 工作階段、自訂用戶端介接器、執行階段擴充或外掛頁面。 [↗](docs/plugin-host.md) |
+| 外掛工具與擴充 | 部分 | 選用本機 Bun `plugin host mcp` 經 MCP stdio 執行已審閱的 OpenCode 工具外掛，支援 SHA-256 核准與 `unpack`/`update`/`rollback` 獨立版本切換回退。`skills:read` 僅能透過 `plugin host skills import|revoke|show` 明確授權；內建 Agent 介接器與離線頁面取決於套件和平台。沒有共享 JS 工作階段或執行階段擴充。請先執行 `magpie-rust plugin check --help`，檢查結果只代表審閱發現，不能證明外掛一定可執行。 [↗](docs/plugin-host.md) |
 | 用戶端外掛 | 缺少 | 不提供 Library 的 Claude 外掛或 Pi 套件同步。用戶端擴充功能需單獨管理。 |
 | MCP 與資源庫 | 部分 | 原生 Rust `mcp serve` stdio 路由、選用回送 `mcp hub`、`--on-demand`、`mcp doctor --probe`、`mcp pin`、6 用戶端 `mcp-client`（含 OpenWork）及桌面端擴充面板。不含 MCP OAuth、SSE 傳輸、遠端/區域網路 MCP 共享或 Library/共享技能同步。 [↗](docs/mcp.md#中文) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
 | 共享與同步 | 部分 | 區域網路呼叫端金鑰支援每日 token 和每月美元額度（`mcp hub` 僅限本機回送）。遠端設定和 WebDAV 或 S3 同步請保留 Magpie。 |
@@ -312,7 +312,7 @@ curl --fail http://127.0.0.1:8787/healthz
 Magpie-Rust 將三層執行模式清楚區分，全部按需開啟：
 
 - **Rust/Tauri 原生閘道與 MCP（預設，零 Bun/Node 相依）：** HTTP 模型閘道、原生 [`block-patterns`](docs/block-patterns.md) 規則、內建 [`mcp serve`](docs/mcp.md#中文) stdio 路由（空表啟動、依用戶端 `--allow`/`--limit` 策略、唯讀 `mcp doctor --probe`、`mcp pin` 漂移攔截）、選用回送 [`mcp hub`](docs/mcp-hub.md)（依用戶端權杖檔、`--idle` 回收、顯式 `--share-stateless`）、選用 [`--on-demand`](docs/mcp-on-demand.md) 按需發現（`find_tools` + 重新整理 `tools/list`）、支援 6 類用戶端的防衝突 [`mcp-client`](docs/mcp-client.md) 接線，以及桌面端 **擴充** 面板（[`desktop-extensions.md`](docs/desktop-extensions.md#中文)）。
-- **選用本機 Bun 外掛宿主（`plugin host`，預設關閉）：** 需另行安裝 Bun（以目前作業系統使用者權限執行，非沙箱；不自動下載、無線上市場）。須經 `inspect` → `trust --sha256`（預設停用）→ 顯式 `enable`，支援不升級 Magpie-Rust 獨立驗證解包、切換與回退外掛版本（`unpack`/`update`/`rollback --accept`）。支援已審閱的 OpenCode 工具外掛（`plugin host mcp`，選用無狀態 `--reuse-idle-ms`）、顯式 API 金鑰的 Chat/SSE 供應商外掛（`plugin host serve`）、離線 `cases.json` 檢查（`check-middleware`）與前景 `POST /v1/chat/completions` 中介軟體（`serve --middleware`）。
+- **選用本機 Bun 外掛宿主（`plugin host`，預設關閉）：** 需另行安裝 Bun（以目前作業系統使用者權限執行，非沙箱；不自動下載、無線上市場）。須經 `inspect` → `trust --sha256`（預設停用）→ 顯式 `enable`，支援不升級 Magpie-Rust 獨立驗證解包、切換與回退外掛版本（`unpack`/`update`/`rollback --accept`）。支援已審閱的 OpenCode 工具外掛（`plugin host mcp`，選用無狀態 `--reuse-idle-ms`）、顯式 API 金鑰的 Chat/Responses/SSE 供應商外掛（`plugin host serve`）、離線 `cases.json` 檢查（`check-middleware`）與前景 `POST /v1/chat/completions` 中介軟體（`serve --middleware`）。
 - **原版 Magpie 回送橋接（`plugin discover`/`add`）：** 僅在需要外掛 OAuth 登入、託管帳號/自動更新、完整 `moejs`/`magpie.hooks`、GUI 外掛頁或 Library 同步時保留原版運作（[`plugin-bridge.md`](docs/plugin-bridge.md#中文)）。
 - **呼叫核准與 OpenWork 邊界：** `mcp-client` 絕不寫入自動核准旗標（Claude `.mcp.json` 保持待核准，Codex 需信任專案，Gemini 省略 `trust`，選用唯讀 `mcp-client deskdive-guide` 保留 DeskDive 本機 HUD `Confirm`）。OpenWork 僅支援 `--project <WORKSPACE>` 扁平 `mcp` 結構、不改動 `runtime.sqlite`、拒絕 UTF-8 BOM 與扁平/巢狀混用，修改後需在 OpenWork 執行 **Reload engine**。
 

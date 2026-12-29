@@ -102,7 +102,7 @@ Bun 없이 여섯 가지 클라이언트를 MCP에 연결합니다. 검토한 �
   magpie-rust mcp-client preview openwork --project /abs/path/to/workspace
   ```
   [MCP 라우터](docs/mcp.md) · [Hub](docs/mcp-hub.md) · [온디맨드 도구](docs/mcp-on-demand.md) · [클라이언트 연결 및 OpenWork](docs/mcp-client.md) · [데스크톱 Extensions](docs/desktop-extensions.md)
-- **선택형 로컬 Bun 호스트(`plugin host`, 기본 비활성):** 별도 설치된 Bun 필요(사용자 OS 권한으로 실행, 샌드박스 아님). SHA-256 검토·승인(`inspect` → `trust` → `enable`) 및 Magpie-Rust 업데이트 없는 독립 버전 전환·복원(`unpack`/`update`/`rollback`)을 지원하며 OpenCode 도구 플러그인(`plugin host mcp`), 명시적 API 키 Chat/SSE 제공자(`plugin host serve`), 오프라인 `cases.json` 검사(`check-middleware`), 포그라운드 `POST /v1/chat/completions` 미들웨어(`serve --middleware`)를 다룹니다.
+- **선택형 로컬 Bun 호스트(`plugin host`, 기본 비활성):** 별도 설치된 Bun 필요(사용자 OS 권한으로 실행, 샌드박스 아님). SHA-256 검토·승인(`inspect` → `trust` → `enable`) 및 Magpie-Rust 업데이트 없는 독립 버전 전환·복원(`unpack`/`update`/`rollback`)을 지원하며 OpenCode 도구 플러그인(`plugin host mcp`), 명시적 API 키 Chat/Responses/SSE 제공자(`plugin host serve`), 오프라인 `cases.json` 검사(`check-middleware`), 포그라운드 `POST /v1/chat/completions` 미들웨어(`serve --middleware`)를 다룹니다.
   ```sh
   magpie-rust plugin host inspect /abs/path/to/plugin --json
   ```
@@ -137,9 +137,9 @@ Magpie-Rust v0.14.5 · yetone/magpie v0.1.7847 · [비교 자료](https://github
 | 클라이언트 설정 | 부분 지원 | HTTP 게이트웨이는 위 4개 CLI 어댑터를 지원합니다. `mcp-client`는 OpenWork 포함 6개 클라이언트(`openwork`, `opencode`, `claude`, `codex`, `gemini`, `cursor`)의 MCP 설정을 충돌 방지·자동 승인 없이 연결합니다. Pi 등은 Magpie를 유지하세요. [↗](docs/mcp-client.md) |
 | 그룹 라우팅 | 부분 지원 | 단일 단계 그룹을 다시 만드세요. order는 failover로, rotate는 round-robin으로 바꾸고 usage와 `pace` 설정을 확인하세요. `smart`, 중첩 그룹, 의도 분류는 지원하지 않습니다. |
 | OAuth와 구독 | 부분 지원 | Codex, Claude, Gemini 자격 증명을 가져올 수 있습니다. 모델과 프로토콜을 확인하세요. Copilot과 플러그인 로그인에는 Magpie를 유지하세요. |
-| 제공자 플러그인 | 부분 지원 | 선택형 로컬 Bun `plugin host serve`로 검토된 Chat/SSE 제공자(명시적 API 키)를 호스팅할 수 있습니다(OAuth, 갱신, 사용량, SDK 변환 제외). 플러그인 로그인과 전체 제공자 플러그인은 원본 Magpie + 루프백 브리지를 사용하세요. [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md) |
+| 제공자 플러그인 | 부분 지원 | 선택형 로컬 Bun `plugin host serve`로 검토된 Chat/Responses/SSE 제공자(명시적 API 키)를 호스팅할 수 있습니다(OAuth, 갱신, 사용량, SDK 변환 제외). 플러그인 로그인과 전체 제공자 플러그인은 원본 Magpie + 루프백 브리지를 사용하세요. [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md) |
 | 게이트웨이 미들웨어 | 부분 지원 | 네이티브 `block-patterns`, 오프라인 `cases.json` 검사(`check-middleware`), 선택형 포그라운드 Bun `serve --middleware`(직접 루프백 `POST /v1/chat/completions` 일반 텍스트 `request`/`response`/`both`/`event` 한정). 전체 `moejs`/도구 인자 재작성, 기타 프로토콜, `magpie.hooks`에는 원본 Magpie가 필요합니다. [↗](docs/block-patterns.md) · [↗](docs/plugin-host.md#gateway-middleware) |
-| 플러그인 도구와 확장 | 부분 지원 | 선택형 로컬 Bun `plugin host mcp`로 검토된 OpenCode 도구 플러그인을 MCP stdio로 실행하며 SHA-256 승인 및 독립 `unpack`/`update`/`rollback`을 지원합니다. `skills:read`, 공유 JS 세션, 사용자 정의 에이전트 어댑터, 런타임 확장, 플러그인 페이지는 미지원입니다. [↗](docs/plugin-host.md) |
+| 플러그인 도구와 확장 | 부분 지원 | 선택형 로컬 Bun `plugin host mcp`로 검토된 OpenCode 도구 플러그인을 MCP stdio로 실행하며 SHA-256 승인 및 독립 `unpack`/`update`/`rollback`을 지원합니다. `skills:read`는 `plugin host skills import|revoke|show`로 명시적으로 승인할 수 있습니다. 기본 제공 Agent 어댑터와 오프라인 페이지는 패키지와 플랫폼에 따라 달라집니다. 공유 JS 세션과 런타임 확장은 없습니다. 먼저 `magpie-rust plugin check --help`를 확인하고, 발견 결과만으로 실행 가능하다고 판단하지 마세요. [↗](docs/plugin-host.md) |
 | 클라이언트 플러그인 | 미지원 | Library에서 Claude 플러그인이나 Pi 패키지를 동기화할 수 없습니다. 클라이언트 확장을 따로 관리하세요. |
 | MCP와 라이브러리 | 부분 지원 | 네이티브 Rust `mcp serve` stdio 라우터, 선택형 루프백 `mcp hub`, `--on-demand`, `mcp doctor --probe`, `mcp pin`, 6개 클라이언트 `mcp-client`(OpenWork 포함), 데스크톱 Extensions 탭을 제공합니다. MCP OAuth, SSE 전송, 원격/LAN MCP 공유, Library/스킬 동기화는 제외됩니다. [↗](docs/mcp.md) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
 | 공유와 동기화 | 부분 지원 | LAN 호출자 키에 일일 토큰과 월간 USD 한도를 설정할 수 있습니다(`mcp hub`는 루프백 전용). 원격 설정과 WebDAV 또는 S3 동기화에는 Magpie를 유지하세요. |
@@ -401,7 +401,7 @@ curl --fail http://127.0.0.1:8787/healthz
 Magpie-Rust는 세 가지 실행 계층을 명확히 분리하며 모두 필요 시에만 켭니다.
 
 - **Rust/Tauri 네이티브 계층(기본, Bun/Node 불필요):** HTTP 게이트웨이, 네이티브 [`block-patterns`](docs/block-patterns.md), 내장 [`mcp serve`](docs/mcp.md) stdio 라우터(빈 레지스트리로 시작, 클라이언트별 `--allow`/`--limit`, 읽기 전용 `mcp doctor --probe`, `mcp pin` 변조 차단), 선택형 루프백 [`mcp hub`](docs/mcp-hub.md)(클라이언트별 토큰 파일, `--idle` 회수, 명시적 `--share-stateless`), 선택형 [`--on-demand`](docs/mcp-on-demand.md) 검색(`find_tools` + `tools/list` 갱신), 6개 클라이언트용 [`mcp-client`](docs/mcp-client.md), 데스크톱 **Extensions** 탭([`desktop-extensions.md`](docs/desktop-extensions.md)).
-- **선택형 로컬 Bun 호스트(`plugin host`, 기본 비활성):** 별도 설치된 Bun 사용(OS 사용자 권한으로 실행, 샌드박스 아님, 자동 다운로드·온라인 마켓 없음). `inspect` → `trust --sha256`(비활성 등록) → 명시적 `enable`이 필요하며, Magpie-Rust를 업데이트하지 않고도 `unpack`/`update`/`rollback --accept`로 독립 버전 전환·복원이 가능합니다. 검토된 OpenCode 도구 플러그인(`plugin host mcp`, 선택형 무상태 `--reuse-idle-ms`), 명시적 API 키 Chat/SSE 제공자(`plugin host serve`), 오프라인 `cases.json` 검사(`check-middleware`), 포그라운드 `POST /v1/chat/completions` 미들웨어(`serve --middleware`)를 지원합니다.
+- **선택형 로컬 Bun 호스트(`plugin host`, 기본 비활성):** 별도 설치된 Bun 사용(OS 사용자 권한으로 실행, 샌드박스 아님, 자동 다운로드·온라인 마켓 없음). `inspect` → `trust --sha256`(비활성 등록) → 명시적 `enable`이 필요하며, Magpie-Rust를 업데이트하지 않고도 `unpack`/`update`/`rollback --accept`로 독립 버전 전환·복원이 가능합니다. 검토된 OpenCode 도구 플러그인(`plugin host mcp`, 선택형 무상태 `--reuse-idle-ms`), 명시적 API 키 Chat/Responses/SSE 제공자(`plugin host serve`), 오프라인 `cases.json` 검사(`check-middleware`), 포그라운드 `POST /v1/chat/completions` 미들웨어(`serve --middleware`)를 지원합니다.
 - **원본 Magpie 루프백 브리지(`plugin discover`/`add`):** 플러그인 OAuth 로그인, 관리형 계정/자동 업데이트, 전체 `moejs`/`magpie.hooks`, GUI 페이지, Library 동기화가 필요할 때만 병행하세요([`plugin-bridge.md`](docs/plugin-bridge.md)).
 - **승인 경계 및 OpenWork:** `mcp-client`는 자동 승인 플래그를 기록하지 않습니다(Claude `.mcp.json`은 승인 대기, Codex는 신뢰 프로젝트 필요, Gemini는 `trust` 생략, 선택형 `mcp-client deskdive-guide`도 DeskDive 로컬 HUD `Confirm` 유지). OpenWork는 `--project <WORKSPACE>` 평면 `mcp` 형식만 지원하며 `runtime.sqlite`를 수정하지 않고 UTF-8 BOM 및 혼합 형식을 거부합니다(수정 후 OpenWork에서 **Reload engine** 실행).
 
