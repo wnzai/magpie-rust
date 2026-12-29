@@ -120,6 +120,10 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
  .push{margin-left:0}
  .btn,.seg button{min-height:2.75rem}
 }
+#storage-health{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem .85rem;overflow-wrap:anywhere}
+#storage-health:empty{display:none}
+#storage-health .pill{white-space:normal;max-width:100%}
+#storage-health code{white-space:normal;user-select:all}
 </style>
 </head>
 <body>
@@ -158,6 +162,7 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
   <div id="cooldowns"></div>
   <section class="kpis" id="kpis"></section>
   <div class="small muted" data-label="estimate"></div>
+  <section id="storage-health" class="card small" role="status" aria-live="polite"></section>
   <section class="card hidden" id="by-auth-card" data-section="by-auth">
     <h2><span data-label="byAuth"></span><span class="small muted mono" id="by-auth-sub"></span></h2>
     <div id="by-auth"></div>
@@ -211,6 +216,14 @@ let win="today",errOnly=false,traceFilter="all",extClient="all",traces=[],quota=
 const $=id=>document.getElementById(id);
 const MCP_CLIENTS=[["all","All"],["claude","Claude"],["codex","Codex"],["opencode","OpenCode"],["gemini","Gemini"],["cursor","Cursor"],["openwork","OpenWork"]];
 const labels={
+  storage:["Ledger Storage Health","账本存储健康","帳本儲存健康"],
+  activeFile:["Active","活跃文件","使用中檔案"],archive:["Archive","压缩归档","壓縮封存"],
+  coldDays:["days","天","天"],storageOk:["Healthy","正常","正常"],
+  backupDegraded:["Backup missing or damaged","备份缺失或损坏","備份遺失或損壞"],
+  backupUsed:["Using backup","已启用备份","已啟用備份"],
+  pending:["Rotation pending","等待轮转","等待輪替"],
+  unreadable:["Read failed","读取失败","讀取失敗"],
+  skippedRows:["Skipped lines","跳过行数","略過行數"],
   today:["Today","今天","今天"],all:["All","全部","全部"],errors:["Errors only","仅错误","僅錯誤"],export:["Export CSV","导出 CSV","匯出 CSV"],
   refresh:["Refresh","刷新","重新整理"],byAuth:["Subscription vs API Key","订阅 OAuth vs API Key","訂閱 OAuth vs API Key"],
   authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],
@@ -510,8 +523,23 @@ function renderExtensions(ext){
   }
   $("plugin-list").innerHTML=extra.join("");
 }
+function renderStorage(value){
+  const el=$("storage-health"),s=obj(value);
+  if(!Object.keys(s).length){el.textContent="";return}
+  const warnings=[];
+  if(s.unreadable===true)warnings.push(t("unreadable"));
+  if(s.backup_degraded===true)warnings.push(t("backupDegraded"));
+  if(s.backup_used===true)warnings.push(t("backupUsed"));
+  if(s.rotation_pending===true)warnings.push(t("pending"));
+  if(num(s.skipped_lines)>0)warnings.push(t("skippedRows")+" "+num(s.skipped_lines));
+  const bytes=n=>n>=1048576?(n/1048576).toFixed(1)+" MiB":n>=1024?(n/1024).toFixed(1)+" KiB":n+" B";
+  const metrics=s.unreadable===true?"":`<span>${t("activeFile")} · ${bytes(num(s.active_bytes))}</span><span>${t("archive")} · ${bytes(num(s.rollup_bytes))}</span><span>${num(s.rollup_days)} ${t("coldDays")}</span>`;
+  const content=`<strong>${t("storage")}</strong><span class="pill ${warnings.length?"warn":""}">${warnings.join(" · ")||t("storageOk")}</span>${metrics}${warnings.length?"<code>magpie-rust quota --offline --json</code>":""}`;
+  if(el.innerHTML!==content)el.innerHTML=content;
+}
 function renderStatusPanels(){
   const st=obj(statusData);
+  renderStorage(st.ledger_storage);
   renderSafety(st);
   renderGate(st.gate);
   $("serving-pill").textContent=str(st.current_provider)?`${t("serving")}: ${str(st.current_provider)}`:"";

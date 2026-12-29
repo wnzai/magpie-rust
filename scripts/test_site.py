@@ -62,6 +62,23 @@ class SiteRegressionTests(unittest.TestCase):
                 self.assertIsInstance(val, str, f"{lang}.{key} is not a string")
                 self.assertTrue(val.strip(), f"{lang}.{key} is empty")
 
+    def test_ledger_compression_and_backup_in_every_locale(self) -> None:
+        terms = {
+            "en": ("compresses", "backup"),
+            "zh-CN": ("压缩", "备份"),
+            "zh-TW": ("壓縮", "備份"),
+            "ja": ("圧縮", "バックアップ"),
+            "ko": ("압축", "백업"),
+            "es": ("comprime", "copia de seguridad"),
+            "de": ("komprimiert", "Sicherungskopie"),
+            "fr": ("compresse", "sauvegarde"),
+        }
+        self.assertEqual(set(terms), set(self.translations))
+        for lang, words in terms.items():
+            with self.subTest(lang=lang):
+                for word in words:
+                    self.assertIn(word, self.translations[lang]["b2Desc"])
+
     def test_every_html_i18n_and_alt_key_exists_in_all_languages(self) -> None:
         html_keys = set(re.findall(r'data-i18n(?:-rich)?="([^"]+)"', self.html))
         html_keys.update(re.findall(r'data-alt="([^"]+)"', self.html))

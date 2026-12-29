@@ -1535,6 +1535,7 @@ impl LedgerFlusher {
 }
 
 pub struct UsageLedger {
+    storage_cache: tokio::sync::Mutex<Option<(Instant, Value)>>,
     jsonl_path: Option<PathBuf>,
     state_path: Option<PathBuf>,
     epoch_path: Option<PathBuf>,
@@ -1681,6 +1682,7 @@ impl UsageLedger {
         };
 
         Ok(Self {
+            storage_cache: Default::default(),
             jsonl_path,
             state_path,
             epoch_path,
@@ -1717,6 +1719,7 @@ impl UsageLedger {
                     _ => (LedgerSnapshot::default(), WindowHistory::default()),
                 };
                 Self {
+                    storage_cache: Default::default(),
                     jsonl_path: None,
                     state_path: None,
                     epoch_path: None,
@@ -2250,6 +2253,28 @@ impl UsageLedger {
             upstream_quotas,
             now_ms,
         )
+    }
+
+    // Verify the committed archive and scan only the unsealed tail off the
+    // async executor. Management reads must never trigger compaction.
+    pub async fn storage_json(&self) -> Value {
+        let Some(path) = self.jsonl_path.clone() else {
+            return Value::Null;
+        };
+        // Coalesce simultaneous status/quota polls across dashboard tabs.
+        let mut cache = self.storage_cache.lock().await;
+        if let Some((at, value)) = cache.as_ref()
+            && at.elapsed() < Duration::from_secs(2)
+        {
+            return value.clone();
+        }
+        let result = tokio::task::spawn_blocking(move || {
+            scan_rows(rotation::health(&path), |_| {}).storage_json()
+        })
+        .await
+        .unwrap_or(Value::Null);
+        *cache = Some((Instant::now(), result.clone()));
+        result
     }
 
     #[allow(dead_code)]
@@ -3003,9 +3028,29 @@ struct JsonlReadStats {
     rollup_records: usize,
     rollup_days: usize,
     rollup_bytes: u64,
+    archive_bytes: u64,
+    backup_degraded: bool,
     skipped: usize,
     slot: bool,
     recovered: bool,
+}
+
+impl JsonlReadStats {
+    fn storage_json(&self) -> Value {
+        json!({
+            "active_bytes": self.active_bytes,
+            "rotated_segments": 0,
+            "rollup_days": self.rollup_days,
+            "rollup_records": self.rollup_records,
+            "rollup_bytes": self.rollup_bytes,
+            "total_bytes": self.active_bytes.saturating_add(self.archive_bytes),
+            "skipped_lines": self.skipped + self.corrupt_lines,
+            "backup_used": self.recovered,
+            "backup_degraded": self.backup_degraded,
+            "unreadable": self.unreadable,
+            "rotation_pending": self.active_bytes > rotation::limit(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3860,16 +3905,7 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             .cloned()
             .unwrap_or(Value::Null);
         let mut out = json!({
-            "ledger_storage": {
-                "active_bytes": report.storage.active_bytes,
-                "rotated_segments": 0,
-                "rollup_days":report.storage.rollup_days,
-                "rollup_records": report.storage.rollup_records,
-                "rollup_bytes":report.storage.rollup_bytes,
-                "total_bytes":report.storage.active_bytes+2*report.storage.rollup_bytes,
-                "skipped_lines":report.storage.skipped+report.storage.corrupt_lines,
-                "backup_used":report.storage.recovered,
-            },
+            "ledger_storage": report.storage.storage_json(),
             "window": report.window.as_str(),
             "current_provider": current_provider,
             "totals": bucket_with_cache_metrics(&report.snap.totals),

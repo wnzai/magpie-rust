@@ -60,7 +60,7 @@ pub(super) struct Disk {
     pub tail: usize,
 }
 
-fn limit() -> u64 {
+pub(super) fn limit() -> u64 {
     std::env::var("MAGPIE_LEDGER_MAX_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -154,17 +154,23 @@ pub(super) fn read_since(path: &Path, since: Option<u128>) -> io::Result<Disk> {
     decode(path, since, Reader::Replay)
 }
 
+pub(super) fn health(path: &Path) -> io::Result<Disk> {
+    decode(path, None, Reader::Health)
+}
+
 pub(super) fn quota(path: &Path, since: u128, now: u128, window: TimeWindow) -> io::Result<Disk> {
     let reader = if window == TimeWindow::All {
         Reader::AllQuota(now)
     } else {
-        Reader::Replay
+        Reader::WindowQuota
     };
     decode(path, Some(since), reader)
 }
 
 #[derive(Clone, Copy)]
 enum Reader {
+    Health,
+    WindowQuota,
     Replay,
     AllQuota(u128),
     Compact,
@@ -210,18 +216,35 @@ fn decode(path: &Path, since: Option<u128>, reader: Reader) -> io::Result<Disk> 
     if is_page && h.records > PAGE_EVENTS {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
+    // Verify both committed copies for health reports only. Ordinary replay
+    // stops after the first good copy, including on the append/flush path.
+    let check_copies = matches!(
+        reader,
+        Reader::Health | Reader::WindowQuota | Reader::AllQuota(_)
+    );
     let mut compressed = None;
     for backup in [false, true] {
         let p = archive(path, h.slot, backup);
-        if p.is_symlink() {
-            return Err(io::Error::other("linked rollup"));
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_symlink() {
+                return Err(io::Error::other("linked rollup"));
+            }
+            if meta.is_file() {
+                stats.archive_bytes = stats.archive_bytes.saturating_add(meta.len());
+            }
         }
         if let Ok(bytes) = read_bounded(&p, limit)
             && format!("{:x}", Sha256::digest(&bytes)) == h.digest
         {
-            stats.recovered = backup;
-            compressed = Some(bytes);
-            break;
+            if compressed.is_none() {
+                stats.recovered = backup;
+                compressed = Some(bytes);
+            }
+            if !check_copies {
+                break;
+            }
+        } else if backup {
+            stats.backup_degraded = true;
         }
     }
     let compressed = compressed.ok_or_else(|| io::Error::other("invalid rollup"))?;
