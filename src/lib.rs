@@ -9,6 +9,7 @@ mod gate;
 mod gemini;
 mod http_server;
 mod import;
+pub mod kimi_desktop;
 mod ledger;
 mod legacy;
 mod mcp;
