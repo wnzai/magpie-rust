@@ -242,9 +242,16 @@ For cancellation coverage, run python3 tests/plugin_queue.py target/debug/magpie
 
 The upstream reference is [host.js](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/internal/plugin/host.js) and [plugin tools](https://github.com/yetone/magpie/blob/00a6e1dc651544fe0f7297556e5372739c2d473c/docs/subsystems/plugin-tools.md).
 
-### Native Reserve routing · 原生路由策略
+### Native Reserve routing
 
-已有两个供应商时，可按本地用量调整先后顺序。把示例中的模型名替换成实际配置。两条命令创建不同分组，调用时选择对应的 `group/名称`。无需安装 Bun 或启动插件。
+`plugin check` and `plugin add` recognize the reviewed name, version and source digest of Reserve 0.1.0. The status `native_strategies` points to two built-in policies. The JavaScript package remains `review_only`. Modifying its entry file removes the dedicated hint. Neither Bun nor a plugin installation is required to use the built-in policies.
+
+~~~sh
+magpie-rust plugin check @magpie-community/middleware-reserve@0.1.0
+magpie-rust plugin add @magpie-community/middleware-reserve@0.1.0
+~~~
+
+Replace team/alpha and backup/beta with your configured targets. Select group/work or group/preferred as the request model.
 
 ~~~sh
 magpie-rust group add work --models team/alpha,backup/beta --strategy reserve/ceiling --ceiling 80
@@ -252,11 +259,10 @@ magpie-rust group add preferred --models team/alpha,backup/beta --strategy reser
 magpie-rust group list
 ~~~
 
-`reserve/ceiling` 达到本地预算的指定百分比时优先尝试其他供应商。默认 80%，可选 1 到 100 的整数。额度未知时保持原顺序，所有供应商都达到阈值后优先用占比最低的。此阈值只影响顺序，不能代替消费上限。
+- `reserve/ceiling` prefers other targets at 80% of a configured local token budget. Choose a whole percentage from 1 to 100. This changes the order and does not cap spending.
+- `reserve/accounts-first` prefers OAuth subscriptions before API targets. Paid fallback can incur charges.
 
-`reserve/accounts-first` 优先使用 OAuth 订阅，再按权重和历史用量选择 API 线路。已进入冷却的线路仍会跳过。备用 API 可能产生费用。
-
-These built-in policies use local ledger totals and configured token budgets. They do not query the remote subscription balance or run plugin code per request. See the [routing checks and differences](../tests/registry_reserve.md).
+Both policies use local ledger data without querying remote balances. See [routing checks and differences](../tests/registry_reserve.md).
 
 ### Offline Agent Office usage snapshot
 

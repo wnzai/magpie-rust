@@ -193,3 +193,25 @@ printf '%s\n' '{"watch":{"quotaLow":true},"scans":[{"now_ms":1800000000000,"usag
 - 输入最多 8 MiB。按时间先后排列 scans，now_ms 使用毫秒。每轮先处理新增的 usage 记录，再处理 quotas。可用 watch.providers 限定供应商。额度窗口的 resetsAt 可用秒、毫秒或 RFC 3339 时间。
 - 已转交其他线路的 handed_on 记录会跳过。错误按供应商与错误类型去重，缺少类型时用状态码。默认冷却 10 分钟。额度按账号、窗口、级别分别冷却 240 分钟，耗尽提醒默认开启。低额度提醒需开启 quotaLow，默认阈值 90%。每个滚动小时最多预览 20 条。
 - 可配置 cooldownMinutes.error、cooldownMinutes.quota、maxMailsPerHour 和 watch.quotaLowPct。额外选项 watch.clearOnRecovery 可在同类型的成功记录或额度降到阈值以下后清除对应冷却。冷却与上限只在本次运行内有效。JSON 中 capped 表示超过小时上限的条数。
+
+## Reserve 原生路由
+
+检查或安装原包时，如果名称、版本及源码摘要均与已审阅的 0.1.0 一致，会显示 `native_strategies` 和下方两条原生路由命令。包内 JavaScript 保持 `review_only`。修改入口文件后将恢复普通审阅提示。
+
+~~~sh
+magpie-rust plugin check @magpie-community/middleware-reserve@0.1.0
+magpie-rust plugin add @magpie-community/middleware-reserve@0.1.0
+~~~
+
+直接使用原生策略无需安装插件或 Bun。将 team/alpha、backup/beta 换成已配置的模型，调用时选择 `group/work` 或 `group/preferred`。
+
+~~~sh
+magpie-rust group add work --models team/alpha,backup/beta --strategy reserve/ceiling --ceiling 80
+magpie-rust group add preferred --models team/alpha,backup/beta --strategy reserve/accounts-first
+magpie-rust group list
+~~~
+
+- `reserve/ceiling` 达到本地 Token 预算的 80% 时优先尝试其他线路。阈值可设为 1 到 100 的整数，只调整顺序，不能限制消费。
+- `reserve/accounts-first` 优先使用 OAuth 订阅，备用 API 可能产生费用。
+
+两种策略均使用本地账本，不查询远程余额。详见[验证方法和策略差异](../tests/registry_reserve.md)。

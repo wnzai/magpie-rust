@@ -9,6 +9,30 @@ const INDEX_LIMIT: usize = 32 * 1024 * 1024;
 const INVALID: &str = "expected an npm package name with optional exact version or latest, or an explicit local path (./package)";
 const BAD_INDEX: &str = "invalid plugin catalog entry";
 const TRANSPORT: &str = "cannot download plugin metadata or archive";
+
+// This is the review-only source digest produced from the exact 0.1.0 archive.
+// Keep the native routing hint gated by both package identity and this digest.
+const RESERVE_PACKAGE: &str = "@magpie-community/middleware-reserve";
+const RESERVE_VERSION: &str = "0.1.0";
+const RESERVE_REVIEW_DIGEST: &str =
+    "d557dbd548fd22ac7eeb994cd319eb36bfbbaa15907d2d0d58462a5f93a60bda";
+const RESERVE_NEXT: &str = concat!(
+    "Package JavaScript stays review-only. Replace the example models with configured targets. ",
+    "At 80% of a local budget, prefer another target: ",
+    "magpie-rust group add work --models team/alpha,backup/beta --strategy reserve/ceiling --ceiling 80\n",
+    "  Prefer subscriptions: magpie-rust group add preferred --models team/alpha,backup/beta --strategy reserve/accounts-first\n",
+    "  Select group/work or group/preferred. Native strategies use local usage and configured token budgets, ",
+    "never run the package JavaScript or query remote balances. API fallback may incur charges."
+);
+
+fn reserve_native_hint(report: &Value) -> Option<&'static str> {
+    (report["package"] == RESERVE_PACKAGE
+        && report["version"] == RESERVE_VERSION
+        && report["sha256"] == RESERVE_REVIEW_DIGEST
+        && report["review_only"] == true)
+        .then_some(RESERVE_NEXT)
+}
+
 #[derive(Deserialize)]
 struct Index {
     version: u32,
@@ -173,6 +197,7 @@ async fn acquire(
             );
         }
         let report = source::inspect_report(path, false)?;
+        let (status, hint) = assessment(&report);
         let next = if let Some(reason) = report["page_preview_error"].as_str() {
             reason
         } else if super::agent::install_hint(&report).is_some() {
@@ -180,11 +205,10 @@ async fn acquire(
         } else if report["page_only"] == true {
             source::PAGE_NEXT
         } else if report["review_only"] == true {
-            source::review_next(&report)
+            hint.as_str()
         } else {
             "Review this path, then use plugin host trust and enable."
         };
-        let (status, hint) = assessment(&report);
         return Ok(
             json!({"action":"local_review","source":report,"next":next,"compatibility":{"status":status,"hint":hint}}),
         );
@@ -295,7 +319,7 @@ fn install_bytes(
     } else if let Some(command) = super::agent::install_hint(&result["source"]) {
         json!(command)
     } else if result["source"]["review_only"] == true {
-        json!(source::review_next(&result["source"]))
+        json!(hint)
     } else {
         json!(
             "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed."
@@ -315,6 +339,9 @@ fn assessment(report: &Value) -> (&'static str, String) {
         } else {
             ("platform_mismatch", hint)
         };
+    }
+    if let Some(hint) = reserve_native_hint(report) {
+        return ("native_strategies", hint.into());
     }
     if report["review_only"] == true {
         let status = if report["sha256"] == super::mail_watch::DIGEST {
@@ -406,6 +433,22 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha512};
+
+    #[test]
+    fn reserve_guidance_requires_reviewed_identity() {
+        let report = json!({"package":RESERVE_PACKAGE,"version":RESERVE_VERSION,"sha256":RESERVE_REVIEW_DIGEST,"review_only":true});
+        assert_eq!(assessment(&report).0, "native_strategies");
+        for (key, value) in [
+            ("package", json!("other")),
+            ("version", json!("0.1.1")),
+            ("sha256", json!("changed")),
+            ("review_only", json!(false)),
+        ] {
+            let mut changed = report.clone();
+            changed[key] = value;
+            assert!(reserve_native_hint(&changed).is_none());
+        }
+    }
 
     #[test]
     fn package_lookup_is_independent_of_local_names() {

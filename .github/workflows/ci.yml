@@ -88,6 +88,16 @@ jobs:
             --retry 3 --max-time 60 -o "$archive" \
             https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-hooks-mail-watch-0.1.0.tgz
           python3 -IB scripts/check_mail_watch.py target/debug/magpie-rust "$archive"
+      - name: Verify the reviewed Reserve package and changed-entry fallback
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          archive="$(mktemp "$RUNNER_TEMP/reserve.XXXXXXXX")"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 3 --max-time 60 -o "$archive" \
+            https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-middleware-reserve-0.1.0.tgz
+          MAGPIE_TEST_RESERVE_TGZ="$archive" cargo test --locked --test plugin_strategies exact_package_preflight
       - name: Verify native reserve routing with synthetic loopback providers
         timeout-minutes: 2
         run: |
