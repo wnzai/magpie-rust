@@ -353,6 +353,70 @@ pub enum GroupStrategy {
     RoundRobin,
     Usage,
     Pace,
+    #[serde(rename = "reserve/ceiling")]
+    #[value(name = "reserve/ceiling")]
+    ReserveCeiling,
+    #[serde(rename = "reserve/accounts-first")]
+    #[value(name = "reserve/accounts-first")]
+    ReserveAccountsFirst,
+}
+
+struct ReserveRank {
+    tier: u8,
+    share: Option<(u64, u64)>,
+    weight: u32,
+    tokens: u64,
+}
+
+impl ReserveRank {
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.tier
+            .cmp(&other.tier)
+            .then_with(|| match (self.share, other.share) {
+                (Some((a, b)), Some((c, d))) => {
+                    (u128::from(a) * u128::from(d)).cmp(&(u128::from(c) * u128::from(b)))
+                }
+                (None, Some((used, _))) => 0.cmp(&used),
+                (Some((used, _)), None) => used.cmp(&0),
+                (None, None) => other
+                    .weight
+                    .cmp(&self.weight)
+                    .then(self.tokens.cmp(&other.tokens)),
+            })
+    }
+}
+
+fn reserve_rank(
+    strategy: GroupStrategy,
+    ceiling: u8,
+    account: bool,
+    share: Option<(u64, u64)>,
+    weight: u32,
+    tokens: u64,
+) -> ReserveRank {
+    // Stable sort preserves declaration order within the fill tier and on ties.
+    let mut rank = ReserveRank {
+        tier: 0,
+        share: None,
+        weight: 0,
+        tokens: 0,
+    };
+    if strategy == GroupStrategy::ReserveCeiling {
+        if share.is_some_and(|(used, limit)| {
+            u128::from(used) * 100 >= u128::from(limit) * u128::from(ceiling)
+        }) {
+            rank.tier = 1;
+            rank.share = share;
+        }
+    } else if account {
+        // Unknown and measured zero tie only for ordering.
+        rank.share = share;
+    } else {
+        rank.tier = 1;
+        rank.weight = weight.max(1);
+        rank.tokens = tokens;
+    }
+    rank
 }
 
 impl GroupStrategy {
@@ -362,6 +426,8 @@ impl GroupStrategy {
             Self::RoundRobin => "round-robin",
             Self::Usage => "usage",
             Self::Pace => "pace",
+            Self::ReserveCeiling => "reserve/ceiling",
+            Self::ReserveAccountsFirst => "reserve/accounts-first",
         }
     }
 }
@@ -403,12 +469,19 @@ pub struct Group {
     pub name: String,
     #[serde(default = "default_strategy")]
     pub strategy: GroupStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_ceiling: Option<u8>,
     pub targets: Vec<GroupTarget>,
 }
 
 impl Group {
+    fn ceiling(&self) -> u8 {
+        self.reserve_ceiling
+            .filter(|n| (1..=100).contains(n))
+            .unwrap_or(80)
+    }
     pub fn public_json(&self) -> Value {
-        json!({
+        let mut data = json!({
             "name": self.name,
             "strategy": self.strategy.as_str(),
             "targets": self.targets.iter().map(|t| json!({
@@ -416,7 +489,11 @@ impl Group {
                 "model": t.model,
                 "spec": t.spec(),
             })).collect::<Vec<_>>(),
-        })
+        });
+        if self.strategy == GroupStrategy::ReserveCeiling {
+            data["reserve_ceiling"] = json!(self.ceiling());
+        }
+        data
     }
 }
 
@@ -817,6 +894,39 @@ impl RegistryStore {
                         .collect();
                     indexed.sort_by_key(|&(idx, tokens, reqs, _)| (tokens, reqs, idx));
                     indexed.into_iter().map(|(_, _, _, t)| t).collect()
+                }
+                GroupStrategy::ReserveCeiling | GroupStrategy::ReserveAccountsFirst => {
+                    let now = crate::share::now_unix_ms();
+                    let mut ranked = Vec::with_capacity(enabled_targets.len());
+                    for target in enabled_targets {
+                        let provider = &reg.providers[&target.provider];
+                        let account = provider.auth == AuthMode::Oauth;
+                        let by_share = group.strategy == GroupStrategy::ReserveCeiling || account;
+                        let share = usage
+                            .filter(|_| by_share)
+                            .zip(provider.quota_limit.filter(|&limit| limit > 0))
+                            .map(|(ledger, limit)| {
+                                let (start, _) = provider
+                                    .quota_reset
+                                    .unwrap_or(QuotaReset::Daily)
+                                    .window(now);
+                                (ledger.provider_window_usage(&provider.name, start), limit)
+                            });
+                        let tokens = usage.filter(|_| !by_share).map_or(0, |ledger| {
+                            ledger.target_usage(&target.provider, &target.model).0
+                        });
+                        let rank = reserve_rank(
+                            group.strategy,
+                            group.ceiling(),
+                            account,
+                            share,
+                            provider.weight,
+                            tokens,
+                        );
+                        ranked.push((rank, target));
+                    }
+                    ranked.sort_by(|a, b| a.0.compare(&b.0));
+                    ranked.into_iter().map(|(_, target)| target).collect()
                 }
                 GroupStrategy::Pace => {
                     // Pace routing: prioritize targets with the highest available burn rate
@@ -1858,10 +1968,13 @@ pub struct GroupAddArgs {
     /// Ordered comma-separated `provider/model` targets (e.g. `anthropic/claude-opus-5-5,openai/gpt-5.2`).
     #[arg(long, alias = "targets", value_delimiter = ',')]
     pub models: Vec<String>,
-    /// Routing strategy across targets in the group (`failover`, `round-robin`, `usage`, or `pace`).
+    /// Routing strategy across targets in the group.
     #[arg(long, alias = "routing", value_enum)]
     pub strategy: Option<GroupStrategy>,
-    /// Optional yetone/magpie-style arguments (`models=a,b`, `routing=failover|round-robin|usage|pace`).
+    /// Local budget percentage at which reserve/ceiling defers a provider (1–100, default 80).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+    pub ceiling: Option<u8>,
+    /// Optional yetone/magpie-style arguments (`models=a,b`, `routing=failover|round-robin|usage|pace|reserve/ceiling|reserve/accounts-first`).
     #[arg(value_name = "SPEC")]
     pub specs: Vec<String>,
 }
@@ -2190,9 +2303,11 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                         "round-robin" | "round_robin" | "rr" => GroupStrategy::RoundRobin,
                         "usage" | "least-used" | "least_used" => GroupStrategy::Usage,
                         "pace" => GroupStrategy::Pace,
+                        "reserve/ceiling" => GroupStrategy::ReserveCeiling,
+                        "reserve/accounts-first" => GroupStrategy::ReserveAccountsFirst,
                         other => {
                             return Err(format!(
-                                "invalid routing strategy '{other}': expected 'failover', 'round-robin', 'usage', or 'pace'. Example: `magpie-rust group add {} models=... routing=pace`",
+                                "invalid routing strategy '{other}': expected 'failover', 'round-robin', 'usage', 'pace', 'reserve/ceiling', or 'reserve/accounts-first'. Example: `magpie-rust group add {} models=... routing=pace`",
                                 args.name
                             ));
                         }
@@ -2206,11 +2321,14 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                     }
                 } else {
                     return Err(format!(
-                        "unrecognized group argument '{spec}': use --models a,b / models=a,b and --strategy / routing=failover|round-robin|usage|pace"
+                        "unrecognized group argument '{spec}': use --models a,b / models=a,b and --strategy / routing=failover|round-robin|usage|pace|reserve/ceiling|reserve/accounts-first"
                     ));
                 }
             }
             let strategy = strategy.unwrap_or(GroupStrategy::Failover);
+            if args.ceiling.is_some() && strategy != GroupStrategy::ReserveCeiling {
+                return Err("--ceiling requires --strategy reserve/ceiling".into());
+            }
             let (_, specs) = update(|reg| {
                 let mut targets = Vec::new();
                 for raw in &raw_models {
@@ -2233,6 +2351,7 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 let group = Group {
                     name: args.name.clone(),
                     strategy,
+                    reserve_ceiling: args.ceiling,
                     targets,
                 };
                 reg.groups.insert(args.name.clone(), group);
@@ -2276,7 +2395,10 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 println!(
                     "group/{:<16} {:<14} {}",
                     g["name"].as_str().unwrap_or_default(),
-                    g["strategy"].as_str().unwrap_or_default(),
+                    match g["reserve_ceiling"].as_u64() {
+                        Some(n) => format!("reserve/ceiling ({n}%)"),
+                        None => g["strategy"].as_str().unwrap_or_default().to_string(),
+                    },
                     targets
                 );
             }
@@ -2650,6 +2772,7 @@ mod tests {
             "pool".into(),
             Group {
                 name: "pool".into(),
+                reserve_ceiling: None,
                 strategy: GroupStrategy::RoundRobin,
                 targets: vec![
                     GroupTarget {
@@ -2714,6 +2837,48 @@ mod tests {
     }
 
     #[test]
+    fn reserve_accounts_distinguish_auth_and_preserve_unknown_ties() {
+        let rank = |account, share, weight, tokens| {
+            reserve_rank(
+                GroupStrategy::ReserveAccountsFirst,
+                80,
+                account,
+                share,
+                weight,
+                tokens,
+            )
+        };
+        let unknown = rank(true, None, 1, 100);
+        let used = rank(true, Some((1, 2)), 1, 0);
+        assert!(unknown.compare(&rank(true, Some((0, 10)), 9, 0)).is_eq());
+        assert!(unknown.compare(&used).is_lt());
+        assert!(used.compare(&rank(true, Some((2, 3)), 1, 0)).is_lt());
+        assert!(used.compare(&rank(false, Some((0, 100)), 99, 0)).is_lt());
+        assert!(
+            rank(false, None, 3, 900)
+                .compare(&rank(false, None, 1, 0))
+                .is_lt()
+        );
+        assert!(
+            rank(false, None, 1, 2)
+                .compare(&rank(false, None, 1, 3))
+                .is_lt()
+        );
+    }
+
+    #[test]
+    fn reserve_ceiling_is_inclusive_and_keeps_backups() {
+        let rank = |share| reserve_rank(GroupStrategy::ReserveCeiling, 80, false, share, 1, 0);
+        assert!(rank(None).compare(&rank(Some((79, 100)))).is_eq());
+        assert!(rank(Some((79, 100))).compare(&rank(Some((4, 5)))).is_lt());
+        assert!(
+            rank(Some((4, 5)))
+                .compare(&rank(Some((u64::MAX, u64::MAX))))
+                .is_lt()
+        );
+    }
+
+    #[test]
     fn pace_prefers_higher_remaining_per_time_over_usage_order() {
         let mut reg = Registry::default();
         // monthly_big has 150k remaining over a whole month; daily_urgent has 100k remaining today.
@@ -2769,6 +2934,7 @@ mod tests {
             "pace-pool".into(),
             Group {
                 name: "pace-pool".into(),
+                reserve_ceiling: None,
                 strategy: GroupStrategy::Pace,
                 targets: vec![
                     GroupTarget {
@@ -2786,6 +2952,7 @@ mod tests {
             "usage-pool".into(),
             Group {
                 name: "usage-pool".into(),
+                reserve_ceiling: None,
                 strategy: GroupStrategy::Usage,
                 targets: vec![
                     GroupTarget {

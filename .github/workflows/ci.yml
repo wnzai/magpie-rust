@@ -53,6 +53,11 @@ jobs:
           test "$(./bun --version)" = 1.5.0
           echo "MAGPIE_TEST_BUN=$dir/bun" >> "$GITHUB_ENV"
       - run: cargo test --locked
+      - name: Verify native reserve routing with synthetic loopback providers
+        timeout-minutes: 2
+        run: |
+          python3 -IB tests/registry_reserve.py target/debug/magpie-rust
+          python3 -IB tests/registry_reserve.py target/debug/magpie-rust --custom
       - name: Exercise plugin cancellation directly and through MCP
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         timeout-minutes: 3
