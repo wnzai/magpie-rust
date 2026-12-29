@@ -5,6 +5,7 @@ mod bub_yaml;
 mod catalog_rows;
 mod design_catalog;
 mod desktop;
+mod finch;
 mod freefall_toml;
 mod json_keys;
 mod kilo;
@@ -44,10 +45,11 @@ enum Adapter {
     OpenFish,
     Pig,
     Pine,
+    Finch,
     Reeve,
     Wave,
 }
-const ALL: [Adapter; 18] = [
+const ALL: [Adapter; 19] = [
     Adapter::Aider,
     Adapter::Freefall,
     Adapter::Rhino,
@@ -64,6 +66,7 @@ const ALL: [Adapter; 18] = [
     Adapter::OpenFish,
     Adapter::Pig,
     Adapter::Pine,
+    Adapter::Finch,
     Adapter::Reeve,
     Adapter::Wave,
 ];
@@ -180,6 +183,12 @@ impl Adapter {
                 entry: "./pig.agent.js",
                 digest: "313b0e2e4151f3029a8cd56d47b04f4cab4a975cc7d965341bbcd5a00fdbbe51",
             },
+            Self::Finch => Package {
+                id: "finch",
+                version: "0.1.3",
+                entry: "./finch.agent.js",
+                digest: "7c02ab739a4f80656e8278d24ccc0cc1be828e81563c85cc4f74cc420114730f",
+            },
             Self::Reeve => Package {
                 id: "reeve",
                 version: "0.1.0",
@@ -262,6 +271,7 @@ impl Adapter {
             Self::OpenFish => "@magpie-community/agent-openfish",
             Self::Pig => "@magpie-community/agent-pig",
             Self::Pine => "@magpie-community/agent-pine",
+            Self::Finch => "@magpie-community/agent-finch",
             Self::Reeve => "@magpie-community/agent-reeve",
             Self::Wave => "@magpie-community/agent-wave",
         }
@@ -303,6 +313,7 @@ impl Adapter {
                 | Self::OpenFish
                 | Self::Pig
                 | Self::Pine
+                | Self::Finch
                 | Self::Reeve
                 | Self::Wave
         )
@@ -329,6 +340,7 @@ impl Adapter {
             Self::Lorca => &LORCA_KEYS,
             Self::Kilo => &KILO_KEYS,
             Self::Pig | Self::Pine => pair::MODELS,
+            Self::Finch => finch::KEYS,
             Self::Wave => &WAVE_KEYS,
             // MiniMax Design's keys depend on the model count; see design_keys.
             Self::ChatCut
@@ -383,6 +395,7 @@ impl Adapter {
             Self::OpenFish => (&[".openfish"], "config.json"),
             Self::Pig => return pair::pig_path(home),
             Self::Pine => (&[".pine"], "models.json"),
+            Self::Finch => (&[".finch", "config", "integrations"], "magpie.json"),
             Self::Reeve => (&[".config", "reeve"], "models.json"),
             Self::Wave => (&[".config", "waveterm"], "waveai.json"),
             // The folder Pi-Desktop loads as a local plugin.
@@ -500,6 +513,7 @@ impl Adapter {
     ) -> Result<(String, Value), String> {
         match self {
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
+            Self::Finch => finch::edit(input, addr, model, rows),
             Self::Reeve => reeve::edit(input, addr, model, rows),
             Self::Lorca => self.lorca_edit(input, addr, rows, lorca::created_at(input)),
             Self::DesignWindows | Self::DesignMac => {
@@ -695,6 +709,12 @@ impl Adapter {
                 let refs: Vec<&[&str]> = paths.iter().map(|p| &p[..]).collect();
                 json_keys::restore(original, applied, current, &refs)
             }
+            Self::Finch => json_keys::restore(
+                original,
+                applied,
+                &ordered::align(applied, current, self.keys()),
+                self.keys(),
+            ),
             Self::Reeve => reeve::restore(original, applied, current),
             Self::Lorca => {
                 self.check_format(current)?;
@@ -758,6 +778,9 @@ pub(crate) enum Agent {
     /// Connect Pine models and startup settings together.
     #[command(subcommand)]
     Pine(Action),
+    /// Connect Finch models.
+    #[command(subcommand)]
+    Finch(Action),
     /// Connect Reeve models and defaultModel.
     #[command(subcommand)]
     Reeve(Action),
@@ -1111,6 +1134,13 @@ fn apply_at(
                     report["refresh"] = json!(LORCA_REFRESH);
                 }
             }
+            if matches!(kind, Adapter::Finch) && state == "configured" {
+                let stale = finch::stale(text, rows)?;
+                report["refresh_required"] = json!(stale);
+                if stale {
+                    report["state"] = json!("stale");
+                }
+            }
             if matches!(kind, Adapter::Reeve) && state == "configured" {
                 let r = saved.as_ref().ok_or(IO)?;
                 let original = r.original.as_deref().unwrap_or_default();
@@ -1224,6 +1254,7 @@ fn apply_at(
                 Adapter::ChatCut=>"Start a new ChatCut session",
                 Adapter::OpenFish=>"Restart OpenFish",
                 Adapter::Pig | Adapter::Pine=> "Start a fresh session",
+                Adapter::Finch=>"Finch syncs automatically",
                 Adapter::Reeve=>"Reeve reloads models on the next turn",
                 Adapter::Wave=>"Wave reloads waveai.json; pick another mode in Wave AI if Magpie was selected",
             }}))
@@ -1258,7 +1289,10 @@ fn apply_at(
             // Rebuild the dynamic set from a clean copy in memory. This
             // removes obsolete overflow entries without touching user models.
             let cleaned;
-            let input = if matches!(kind, Adapter::OpenFish | Adapter::ChatCut | Adapter::Reeve) {
+            let input = if matches!(
+                kind,
+                Adapter::OpenFish | Adapter::ChatCut | Adapter::Finch | Adapter::Reeve
+            ) {
                 if !text.is_empty() {
                     kind.check_format(text)?;
                 }
@@ -1420,6 +1454,7 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::OpenFish(a) => (Adapter::OpenFish, a),
         Agent::Pig(a) => (Adapter::Pig,a),
         Agent::Pine(a) => (Adapter::Pine,a),
+        Agent::Finch(a) => (Adapter::Finch,a),
         Agent::Reeve(a) => (Adapter::Reeve,a),
         Agent::Wave(a) => (Adapter::Wave, a),
         Agent::PiDesktop(a) => (Adapter::PiDesktop, a),
@@ -1533,6 +1568,34 @@ mod tests {
             model: Some("demo/alpha".into()),
             listen: Some("127.0.0.1:9876".parse().unwrap()),
         }
+    }
+    #[test]
+    fn finch_disconnect_preserves_later_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let kind = Adapter::Finch;
+        let path = kind.config(home).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"{"defaultModel":"own","models":[],"extra":1}"#;
+        std::fs::write(&path, original).unwrap();
+        let rows = [json!({"id":"demo/alpha","context_window":32000})];
+        let run = |action| super::apply_rows(kind, action, home, &rows).unwrap();
+        run(Action::Connect(target()));
+        let mut doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        doc["later"] = json!(9);
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        run(Action::Disconnect);
+        let mut want: Value = serde_json::from_str(original).unwrap();
+        want["later"] = json!(9);
+        assert_eq!(
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+            want
+        );
+        std::fs::remove_file(&path).unwrap();
+        run(Action::Connect(target()));
+        run(Action::Disconnect);
+        assert!(!path.exists());
     }
     #[test]
     fn preview_connect_repeat_and_remove() {

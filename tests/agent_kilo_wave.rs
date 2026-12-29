@@ -84,7 +84,7 @@ async fn upstream() -> std::net::SocketAddr {
         post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
             assert_eq!(headers["authorization"], "Bearer synthetic");
             let text = body["messages"].to_string();
-            let reply = if text.contains("KILO_TICKET") || text.contains("REEVE_TICKET") {
+            let reply = if text.contains("KILO_TICKET") || text.contains("REEVE_TICKET") || text.contains("FINCH_TICKET") {
                 "Receipt-K"
             } else if text.contains("WAVE_TICKET") {
                 "Receipt-W"
@@ -701,4 +701,114 @@ async fn original_reeve_loopback() {
     fs::write(&path, refreshed).unwrap();
     cli(h, &["agent", "reeve", "disconnect"], true);
     assert_eq!(fs::read_to_string(path).unwrap(), add(original));
+}
+
+fn set_caps_finch(home: &Path, models: &[&str]) {
+    let path = home.join(".config/magpie-rust/magpie.json");
+    let mut reg: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let demo = &mut reg["providers"]["demo"];
+    demo["models"] = json!(models);
+    demo["model_caps"] = models
+        .iter()
+        .map(|m| {
+            (
+                m.to_string(),
+                json!({"context": 100000, "output": 8192, "levels": ["low", "high"]}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    fs::write(&path, serde_json::to_vec_pretty(&reg).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn original_finch_loopback() {
+    let Some(dist) = std::env::var_os("MAGPIE_TEST_AGENT_DIST") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    unpack(
+        h,
+        Path::new(&dist),
+        "agent-finch.tgz",
+        "7c02ab739a4f80656e8278d24ccc0cc1be828e81563c85cc4f74cc420114730f",
+        "sha512-pUPsNtveaFCHzrnjKNhHLRCaSJQlNy5317EL9t0Qu4gomAhQ2CONGrUeq576rmh6MZ/ufXb5F7RO5qclY21Fnw==",
+    );
+    let up = upstream().await;
+    let provider = |models: &str| {
+        cli(
+            h,
+            &[
+                "provider",
+                "add",
+                "demo",
+                "--base-url",
+                &format!("http://{up}"),
+                "--api-key",
+                "synthetic",
+                "--models",
+                models,
+            ],
+            true,
+        )
+    };
+    provider("alpha,beta");
+    set_caps_finch(h, &["alpha", "beta"]);
+    let (_gw, addr) = gateway(h).await;
+    let path = h.join(".finch/config/integrations/magpie.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let run = |verb, model, ok| {
+        cli(
+            h,
+            &["agent", "finch", verb, "--model", model, "--listen", &addr],
+            ok,
+        )
+    };
+    let original = r#"{"other":"TEST_PRIVATE"}"#;
+    fs::write(&path, original).unwrap();
+    run("preview", "demo/alpha", true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    run("connect", "demo/alpha", true);
+    let first = fs::read_to_string(&path).unwrap();
+    run("connect", "demo/alpha", true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    let doc: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(doc["models"][0]["contextLength"], 100000);
+    assert_eq!(doc["models"][0]["defaultReasoningEffort"], "high");
+    let base = doc["baseUrl"].as_str().unwrap();
+    assert_eq!(base, format!("http://{addr}/agent/finch/v1"));
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = json!({
+        "model":doc["defaultModel"],
+        "messages":[{"role":"user","content":"FINCH_TICKET"}]
+    });
+    let reply: Value = http
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(doc["apiKey"].as_str().unwrap())
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "Receipt-K");
+    assert!(attributed(h, "finch", "Finch"));
+
+    provider("beta,gamma");
+    set_caps_finch(h, &["beta", "gamma"]);
+    assert_eq!(json_out(h, &["agent", "finch", "status"])["state"], "stale");
+    run("connect", "demo/beta", true);
+    let next = fs::read_to_string(&path).unwrap();
+    assert!(!next.contains("demo/alpha") && next.contains("demo/gamma"));
+    let changed = next.replace("demo/beta", "manual");
+    fs::write(&path, &changed).unwrap();
+    cli(h, &["agent", "finch", "disconnect"], false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    fs::write(&path, next).unwrap();
+    cli(h, &["agent", "finch", "disconnect"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
