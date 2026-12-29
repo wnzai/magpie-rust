@@ -147,7 +147,13 @@ fn ue_edit(input: &str, provider: Value) -> Result<String, &'static str> {
     let arr = parsed.get_path(&["providers"]).ok_or(INVALID)?;
     let mut out = input.to_owned();
     let sep = if list.is_empty() { "" } else { "," };
-    out.insert_str(arr.span.end - 1, &format!("{sep}{provider}"));
+    // Keep trailing indentation after the inserted item. Removing the item
+    // then recovers the exact array bytes even after UEBox pretty-prints.
+    let JsonKind::Array(nodes) = &arr.kind else {
+        return Err(INVALID);
+    };
+    let offset = nodes.last().map_or(arr.span.start + 1, |n| n.span.end);
+    out.insert_str(offset, &format!("{sep}{provider}"));
     Ok(out)
 }
 
@@ -308,5 +314,27 @@ mod tests {
             cleaned
         );
         assert!(ue_provider("local", &[]).is_err());
+    }
+}
+
+#[test]
+fn ue_refresh_preserves_indentation_after_client_save() {
+    let provider = ue_provider(
+        "http://127.0.0.1:8787/agent/uebox/v1",
+        &[json!({"id":"demo/alpha"})],
+    )
+    .unwrap();
+    let old = ue_edit("", provider.clone()).unwrap();
+    for list in [
+        json!([]),
+        json!([{"id":"other"}]),
+        json!([{"id":"other"},{"id":"later"}]),
+    ] {
+        let clean = serde_json::to_string_pretty(
+            &json!({"version":3,"providers":list,"roles":{},"theme":"dark"}),
+        )
+        .unwrap();
+        let next = ue_edit(&clean, provider.clone()).unwrap();
+        assert_eq!(restore(Adapter::Uebox, "", &old, &next).unwrap(), clean);
     }
 }
