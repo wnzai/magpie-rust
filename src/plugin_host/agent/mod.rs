@@ -8,6 +8,7 @@ mod catalog_agents;
 mod catalog_rows;
 mod design_catalog;
 mod desktop;
+mod desktop_toml;
 mod finch;
 mod freefall_toml;
 mod json_keys;
@@ -36,6 +37,8 @@ use std::{
 #[derive(Clone, Copy)]
 enum Adapter {
     Aider,
+    Deepzora,
+    ReasonixDesktop,
     Freefall,
     Rhino,
     Type4me,
@@ -64,8 +67,10 @@ enum Adapter {
     Nanobot,
     Uebox,
 }
-const ALL: [Adapter; 28] = [
+const ALL: [Adapter; 30] = [
     Adapter::Aider,
+    Adapter::Deepzora,
+    Adapter::ReasonixDesktop,
     Adapter::Freefall,
     Adapter::Rhino,
     Adapter::Type4me,
@@ -164,6 +169,18 @@ impl Adapter {
                 version: "0.1.1",
                 entry: "./aider.agent.js",
                 digest: "0aa0a4a494f34d02cf8039fa44555beb099ccf1cdaae4e3193510d5e6d21ca69",
+            },
+            Self::Deepzora => Package {
+                id: "deepzora",
+                version: "0.2.1",
+                entry: "./deepzora.agent.js",
+                digest: "3adf792606c6e89867e542047750c8a6570e50000625af6e4d75e28f425b08d6",
+            },
+            Self::ReasonixDesktop => Package {
+                id: "reasonix-desktop",
+                version: "0.1.1",
+                entry: "./reasonix-desktop.agent.js",
+                digest: "1b72318885e21f19c7c9daa15d9970dcc75c40ed238d543882b08c71a8218c11",
             },
             Self::Freefall => Package {
                 id: "freefall",
@@ -337,6 +354,8 @@ impl Adapter {
             Self::DesignWindows => "@magpie-community/agent-minimax-design",
             Self::DesignMac => "@magpie-community/agent-minimax-design-mac",
             Self::Aider => "@magpie-community/agent-aider",
+            Self::Deepzora => "@magpie-community/agent-deepzora",
+            Self::ReasonixDesktop => "@magpie-community/agent-reasonix-desktop",
             Self::Freefall => "@magpie-community/agent-freefall",
             Self::Rhino => "@magpie-community/agent-rhino9-ai",
             Self::Type4me => "@magpie-community/agent-type4me",
@@ -396,7 +415,9 @@ impl Adapter {
     fn reads_catalog(self) -> bool {
         matches!(
             self,
-            Self::PiDesktop
+            Self::Deepzora
+                | Self::ReasonixDesktop
+                | Self::PiDesktop
                 | Self::DesignWindows
                 | Self::DesignMac
                 | Self::Lorca
@@ -457,6 +478,8 @@ impl Adapter {
             | Self::OpenFish
             | Self::Reeve
             | Self::Aider
+            | Self::Deepzora
+            | Self::ReasonixDesktop
             | Self::Freefall
             | Self::Bub
             | Self::DesignWindows
@@ -486,6 +509,8 @@ impl Adapter {
                 (&owned, "hub-config.json")
             }
             Self::Aider => (&[], ".aider.conf.yml"),
+            Self::Deepzora => (&[".deepzora"], "config.toml"),
+            Self::ReasonixDesktop => (&[".reasonix"], "config.toml"),
             Self::Freefall => (&[".config", "freefall"], "config.toml"),
             Self::Rhino => (&[".config", "rhino9-magpie"], "settings.json"),
             Self::Type4me => (
@@ -812,6 +837,9 @@ impl Adapter {
                     json!({"model":model,"openai-api-base":base,"openai-api-key":"[redacted]","show-model-warnings":false,"restart":"Restart Aider after connecting"}),
                 ))
             }
+            Self::Deepzora | Self::ReasonixDesktop => {
+                desktop_toml::edit(self, input, addr, model, rows)
+            }
             Self::Freefall => {
                 let base = format!("http://{addr}/agent/freefall/v1");
                 let provider = format!("openai-compatible:{model}");
@@ -887,6 +915,9 @@ impl Adapter {
             Self::ChatCut | Self::OpenFish => desktop::restore(self, original, applied, current),
             Self::Freehand | Self::BestAgent => profiles::restore(self, original, applied, current),
             Self::Aider => aider_yaml::restore(original, applied, current),
+            Self::Deepzora | Self::ReasonixDesktop => {
+                desktop_toml::restore(original, applied, current)
+            }
             Self::Freefall => freefall_toml::restore(original, applied, current),
             Self::Bub => bub_yaml::restore(original, applied, current),
             Self::DesignWindows | Self::DesignMac => {
@@ -930,6 +961,12 @@ pub(crate) enum Agent {
     /// Use the static adapter for @magpie-community/agent-aider 0.1.1.
     #[command(subcommand)]
     Aider(Action),
+    /// Configure Deepzora 0.2.1 via its native config.toml.
+    #[command(subcommand)]
+    Deepzora(Action),
+    /// Configure Reasonix Desktop 0.1.1 via its native config.toml.
+    #[command(subcommand)]
+    ReasonixDesktop(Action),
     /// Use the static adapter for @magpie-community/agent-freefall 0.1.0.
     #[command(subcommand)]
     Freefall(Action),
@@ -1100,6 +1137,12 @@ fn read(path: &Path, limit: u64, private: bool) -> Result<Option<String>, String
 fn reviewed_adapter(report: &Value) -> Option<Adapter> {
     ALL.into_iter().find(|kind| {
         let p = kind.package();
+        if matches!(kind, Adapter::Deepzora | Adapter::ReasonixDesktop) {
+            return report["sha256"] == p.digest
+                && report["version"] == p.version
+                && report["package"] == kind.npm()
+                && report["entry"] == "./index.mjs";
+        }
         if matches!(kind, Adapter::Nanobot | Adapter::Uebox) && report["review_only"] != true {
             return report["sha256"] == p.digest
                 && report["package"] == kind.npm()
@@ -1405,6 +1448,16 @@ fn apply_at(
                     report["refresh"] = json!("Run connect again with a visible model")
                 }
             }
+            if matches!(kind, Adapter::Deepzora | Adapter::ReasonixDesktop) && state == "configured"
+            {
+                let original = saved
+                    .as_ref()
+                    .ok_or(IO)?
+                    .original
+                    .as_deref()
+                    .unwrap_or_default();
+                desktop_toml::status(kind, original, text, rows, &mut report)?;
+            }
             if let Some(mode) = kind.design()
                 && state == "configured"
             {
@@ -1575,6 +1628,8 @@ fn apply_at(
             )?;
             Ok(json!({"state":"disconnected","restart":match kind {
                 Adapter::Aider=>"Restart Aider",
+                Adapter::Deepzora=>"Restart deepzora",
+                Adapter::ReasonixDesktop=>"Restart reasonix",
                 Adapter::Freefall=>"Restart freefall serve",
                 Adapter::Rhino=>"Start a new turn in the Rhino panel",
                 Adapter::Type4me=>"The next dictation uses the restored settings",
@@ -1645,6 +1700,8 @@ fn apply_at(
                     | Adapter::Finch
                     | Adapter::Aemeath
                     | Adapter::Reeve
+                    | Adapter::Deepzora
+                    | Adapter::ReasonixDesktop
             ) {
                 if !text.is_empty() {
                     kind.check_format(text)?;
@@ -1825,6 +1882,8 @@ fn apply_at(
 pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
     let (kind, action) = match agent {
         Agent::Aider(a) => (Adapter::Aider, a),
+        Agent::Deepzora(a) => (Adapter::Deepzora, a),
+        Agent::ReasonixDesktop(a) => (Adapter::ReasonixDesktop, a),
         Agent::Freefall(a) => (Adapter::Freefall, a),
         Agent::Rhino(a) => (Adapter::Rhino, a),
         Agent::Type4me(a) => (Adapter::Type4me, a),
@@ -1858,6 +1917,12 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         ),
     };
     let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
+    if matches!(kind, Adapter::Deepzora) {
+        config_home_matches(&home, "DEEPZORA_HOME", ".deepzora")?;
+    }
+    if matches!(kind, Adapter::ReasonixDesktop) {
+        config_home_matches(&home, "REASONIX_HOME", ".reasonix")?;
+    }
     if matches!(kind, Adapter::Bub) {
         config_home_matches(&home, "BUB_HOME", ".bub")?;
     } else if matches!(kind, Adapter::Freehand) {

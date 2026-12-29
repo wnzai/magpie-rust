@@ -19,7 +19,7 @@ const STATE: &str = "saved Freefall config.toml state is inconsistent";
 
 /// Line endings of a document magpie-rust can write back unchanged.
 #[derive(Clone, Copy, PartialEq)]
-enum Endings {
+pub(super) enum Endings {
     Lf,
     Crlf,
 }
@@ -172,11 +172,11 @@ fn rebuild(original: &str, applied: &str, current: &str) -> Result<String, &'sta
     Ok(denormalize(out, endings))
 }
 
-fn notes(decor: &toml_edit::Decor) -> [&str; 2] {
+pub(super) fn notes(decor: &toml_edit::Decor) -> [&str; 2] {
     [decor.prefix(), decor.suffix()].map(|v| v.and_then(|r| r.as_str()).unwrap_or_default().trim())
 }
 
-fn check_key_notes(
+pub(super) fn check_key_notes(
     now: &dyn toml_edit::TableLike,
     before: &dyn toml_edit::TableLike,
     key: &str,
@@ -235,7 +235,7 @@ fn check_layout(doc: &DocumentMut) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn set_value(table: &mut Table, key: &str, value: &str) {
+pub(super) fn set_value(table: &mut Table, key: &str, value: &str) {
     match table.get_mut(key).and_then(Item::as_value_mut) {
         Some(old) => {
             let decor = old.decor().clone();
@@ -254,7 +254,7 @@ fn parse(text: &str) -> Result<DocumentMut, &'static str> {
 
 /// Converts a uniformly CRLF document to LF for editing. Lone carriage
 /// returns and mixed endings are refused.
-fn normalize(input: &str) -> Result<(String, Endings), &'static str> {
+pub(super) fn normalize(input: &str) -> Result<(String, Endings), &'static str> {
     if input.chars().any(bad_char) {
         return Err(CHARS);
     }
@@ -271,7 +271,7 @@ fn normalize(input: &str) -> Result<(String, Endings), &'static str> {
     }
 }
 
-fn denormalize(text: String, endings: Endings) -> String {
+pub(super) fn denormalize(text: String, endings: Endings) -> String {
     match endings {
         Endings::Lf => text,
         Endings::Crlf => text.replace('\n', "\r\n"),

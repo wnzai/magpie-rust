@@ -232,7 +232,11 @@ fn splits_a_large_catalog_into_cards() {
 fn installation_hints_match_the_agent_arguments() {
     for kind in ALL {
         let p = kind.package();
-        let report = json!({"review_only":true,"sha256":p.digest,"review_files":{"agent":p.entry}});
+        let report = if matches!(kind, Adapter::Deepzora | Adapter::ReasonixDesktop) {
+            json!({"package":kind.npm(),"version":p.version,"entry":"./index.mjs","sha256":p.digest})
+        } else {
+            json!({"review_only":true,"sha256":p.digest,"review_files":{"agent":p.entry}})
+        };
         let cmd = install_hint(&report).unwrap();
         assert_eq!(cmd.contains("--model"), !kind.connect_only());
     }
