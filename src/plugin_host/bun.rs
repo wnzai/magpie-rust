@@ -33,7 +33,7 @@ async fn version(path: &std::path::Path) -> Option<String> {
         return None;
     };
     let stdout = child.stdout.take()?;
-    let result = timeout(Duration::from_secs(2), async {
+    let result = timeout(Duration::from_secs(5), async {
         tokio::try_join!(
             async {
                 let status = child.wait().await;
