@@ -323,7 +323,34 @@ fn serialized_patch(
     let slice = original
         .filter(|b| !b.iter().all(u8::is_ascii_whitespace))
         .unwrap_or(b"{}");
-    let mut doc: Value = serde_json::from_slice(slice)?;
+    let mut doc: Value = if name == "gemini" {
+        let text = std::str::from_utf8(slice)
+            .map_err(|_| io::Error::other("Gemini settings.json must be UTF-8 JSON"))?;
+        if text.starts_with('\u{feff}') {
+            return Err(io::Error::other(
+                "Gemini settings.json starts with an unsupported UTF-8 BOM (line 1, column 1); Gemini CLI cannot read this file",
+            ));
+        }
+        if let Some(offset) = crate::mcp_client::jsonc::trailing_comma_offset(text) {
+            let (line, column) = text[..offset].chars().fold((1, 1), |(line, column), ch| {
+                if ch == '\n' {
+                    (line + 1, 1)
+                } else {
+                    (line, column + 1)
+                }
+            });
+            return Err(io::Error::other(format!(
+                "Gemini settings.json contains an unsupported trailing comma (line {line}, column {column}); Gemini CLI accepts comments but requires valid JSON commas"
+            )));
+        }
+        crate::mcp_client::jsonc::parse_value(text).map_err(|err| {
+            io::Error::other(format!(
+                "Gemini settings.json is not valid JSON (line and column unavailable: {err}); Gemini CLI cannot read it"
+            ))
+        })?
+    } else {
+        serde_json::from_slice(slice)?
+    };
     let claude_has_cred = doc.get("env").and_then(Value::as_object).is_some_and(|e| {
         e.contains_key("ANTHROPIC_API_KEY") || e.contains_key("ANTHROPIC_AUTH_TOKEN")
     });
