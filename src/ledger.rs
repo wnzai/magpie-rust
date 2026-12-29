@@ -1,7 +1,7 @@
 //! Persistent usage & quota ledger across providers, routing groups, and agents.
 //!
 //! Records every forwarded attempt and final response into:
-//! - `<config_dir>/usage.jsonl`: append-only JSONL event log (never includes prompts or keys)
+//! - `<config_dir>/usage.jsonl`: active JSONL tail with optional compressed history pointer (never includes prompts or keys)
 //! - `<config_dir>/usage-state.json`: aggregated counters for fast `quota` & `/api/status` queries
 
 use std::{
@@ -17,7 +17,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod rotation;
 use clap::{Args, ValueEnum};
+pub(crate) use rotation::{PAGE_BAD, page_events};
+#[cfg(test)]
+pub(crate) use rotation::{PAGE_BYTES, PAGE_LARGE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -715,15 +719,25 @@ fn open_jsonl_for_append(path: &Path) -> io::Result<fs::File> {
     let resolved = crate::paths::resolve_file(path)?;
     if resolved.is_symlink {
         crate::paths::ensure_writable(&resolved.write_path)?;
+        if !rotation::legacy_link(path) {
+            return Err(io::Error::other("linked active ledger"));
+        }
     }
-    match OpenOptions::new()
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match options
         .create(!resolved.exists)
         .read(true)
         .append(true)
         .open(&resolved.write_path)
     {
         Ok(file) => Ok(file),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => OpenOptions::new()
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => options
+            .read(false)
             .create(!resolved.exists)
             .append(true)
             .open(resolved.write_path),
@@ -811,6 +825,8 @@ pub fn reset_ledger_dir(dir: &Path) -> Result<(), String> {
         remove_file_resilient(&jsonl_path)
             .map_err(|e| format!("cannot remove {}: {e}", jsonl_path.display()))?;
     }
+    rotation::cleanup(&jsonl_path, false);
+    rotation::cleanup(&jsonl_path, true);
     if state.is_symlink {
         write_snapshot(&state_path, &LedgerSnapshot::default())
             .map_err(|e| crate::paths::display_io_error(&e, &state_path))?;
@@ -1081,6 +1097,8 @@ struct LedgerFlusher {
     flushed_snapshot: LedgerSnapshot,
     seen_epoch: u64,
     last_written_jsonl_len: Option<u64>,
+    // Consecutive headers can be the same size after another writer rotates.
+    last_file_id: Option<u64>,
     tail_newline_verified: bool,
     state_dirty: bool,
     last_state_flush: Option<Instant>,
@@ -1139,6 +1157,7 @@ impl LedgerFlusher {
             self.flushed_snapshot = LedgerSnapshot::default();
             self.seen_epoch = disk_epoch;
             self.last_written_jsonl_len = Some(0);
+            self.last_file_id = None;
             self.tail_newline_verified = false;
             if let Ok(mut q) = self.queue.mu.lock() {
                 q.pending.retain(|r| r.epoch >= disk_epoch);
@@ -1254,9 +1273,13 @@ impl LedgerFlusher {
 
             match open_jsonl_for_append(&self.jsonl_path) {
                 Ok(mut file) => {
-                    let orig_len = file.metadata().map(|m| m.len()).ok();
-                    let external_modified =
-                        orig_len.unwrap_or(0) != self.last_written_jsonl_len.unwrap_or(0);
+                    let meta = file.metadata().ok();
+                    let orig_len = meta.as_ref().map(fs::Metadata::len);
+                    let file_id = meta.as_ref().map(rotation::identity);
+                    let external_modified = orig_len.unwrap_or(0)
+                        != self.last_written_jsonl_len.unwrap_or(0)
+                        || (self.last_file_id.is_some() && self.last_file_id != file_id);
+                    self.last_file_id = file_id;
                     if external_modified {
                         self.tail_newline_verified = false;
                     }
@@ -1369,6 +1392,15 @@ impl LedgerFlusher {
                     self.last_written_jsonl_len = current_jsonl_len;
                     self.tail_newline_verified = false;
                 }
+            }
+            if let Some(len) = self.last_written_jsonl_len
+                && let Some(new_len) = rotation::maintain(&self.jsonl_path, len)
+            {
+                self.last_written_jsonl_len = Some(new_len);
+                self.last_file_id = fs::metadata(&self.jsonl_path)
+                    .ok()
+                    .map(|meta| rotation::identity(&meta));
+                self.tail_newline_verified = true;
             }
             let mut snap = self.flushed_snapshot.clone();
             snap.jsonl_bytes = self.last_written_jsonl_len;
@@ -1578,6 +1610,12 @@ impl UsageLedger {
         };
         let seen_epoch = read_reset_epoch(epoch_path.as_deref());
         let epoch_stamp = epoch_path.as_deref().and_then(stat_epoch_file);
+        if _guard.is_some()
+            && let Some(path) = &jsonl_path
+            && let Ok(meta) = fs::symlink_metadata(path)
+        {
+            rotation::maintain(path, meta.len());
+        }
         let snapshot = load_snapshot(state_path.as_deref(), jsonl_path.as_deref());
         let window_events = load_window_events(jsonl_path.as_deref());
         let jsonl_bytes_on_disk = jsonl_path
@@ -1609,7 +1647,7 @@ impl UsageLedger {
                 q.last_flush_outcome.status = FlushStatus::PendingRetry;
             }
             let flusher = LedgerFlusher {
-                jsonl_path: jp,
+                jsonl_path: jp.clone(),
                 state_path: sp,
                 epoch_path: ep,
                 lock_path: lp,
@@ -1622,6 +1660,7 @@ impl UsageLedger {
                 flushed_snapshot,
                 seen_epoch,
                 last_written_jsonl_len: jsonl_bytes_on_disk,
+                last_file_id: fs::metadata(&jp).ok().map(|meta| rotation::identity(&meta)),
                 tail_newline_verified: false,
                 state_dirty: false,
                 last_state_flush: None,
@@ -2347,6 +2386,7 @@ fn burn_rate_cutoff(now: u128) -> u128 {
 
 /// Shared live and disk accounting. Keep totals and per-dimension counters so
 /// disk replay can account for every relevant event without retaining the rows.
+#[derive(Serialize, Deserialize)]
 struct BurnRateWindow {
     now_ms: u128,
     since: u128,
@@ -2959,6 +2999,13 @@ struct JsonlReadStats {
     unreadable: bool,
     valid_lines: usize,
     corrupt_lines: usize,
+    active_bytes: u64,
+    rollup_records: usize,
+    rollup_days: usize,
+    rollup_bytes: u64,
+    skipped: usize,
+    slot: bool,
+    recovered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3042,26 +3089,28 @@ fn same_usage(a: &LedgerSnapshot, b: &LedgerSnapshot, legacy_dimensions: bool) -
                 && same_map(&a.by_account, &b.by_account)))
 }
 
-fn scan_jsonl_events(jsonl_path: &Path, mut visit: impl FnMut(UsageEvent)) -> JsonlReadStats {
-    let bytes = match fs::read(jsonl_path) {
-        Ok(b) => b,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return JsonlReadStats::default();
-        }
+fn scan_jsonl_events(jsonl_path: &Path, visit: impl FnMut(UsageEvent)) -> JsonlReadStats {
+    scan_rows(rotation::read(jsonl_path), visit)
+}
+
+fn scan_rows(
+    data: io::Result<rotation::Disk>,
+    mut visit: impl FnMut(UsageEvent),
+) -> JsonlReadStats {
+    let rotation::Disk {
+        rows: bytes,
+        mut stats,
+        ..
+    } = match data {
+        Ok(data) => data,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return JsonlReadStats::default(),
         Err(_) => {
             return JsonlReadStats {
                 exists: true,
                 unreadable: true,
-                valid_lines: 0,
-                corrupt_lines: 0,
+                ..Default::default()
             };
         }
-    };
-    let mut stats = JsonlReadStats {
-        exists: true,
-        unreadable: false,
-        valid_lines: 0,
-        corrupt_lines: 0,
     };
     for raw_line in bytes.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -3091,7 +3140,24 @@ fn replay_jsonl_since_with_stats(
     since_ms: Option<u128>,
 ) -> (LedgerSnapshot, JsonlReadStats) {
     let mut snap = LedgerSnapshot::default();
-    let stats = scan_jsonl_events(jsonl_path, |ev| {
+    let mut disk = rotation::read_since(jsonl_path, since_ms);
+    if let Ok(data) = &mut disk
+        && let Some(summary) = data.summary.take()
+    {
+        if let Some(cutoff) = since_ms {
+            for (day, total) in summary.daily {
+                if day.parse::<u128>().is_ok_and(|d| d * 86_400_000 >= cutoff) {
+                    snap.merge_from(&total);
+                }
+            }
+            data.stats.valid_lines = summary.retired.totals.requests as usize;
+        } else {
+            snap = summary.all;
+
+            data.stats.valid_lines = data.stats.rollup_records;
+        }
+    }
+    let stats = scan_rows(disk, |ev| {
         if since_ms.is_none_or(|cutoff| ev.time_unix_ms >= cutoff) {
             snap.apply(&ev);
         }
@@ -3195,9 +3261,37 @@ fn scan_ledger_for_quota(
     let today_since = TimeWindow::Today.since_ms(now).unwrap_or_default();
 
     let stats = if let Some(path) = jsonl_path {
-        scan_jsonl_events(path, |ev| {
-            all_replayed.apply(&ev);
+        let earliest = burn_rate_cutoff(now).min(window_since.unwrap_or(now));
+        let mut disk = rotation::quota(path, earliest, now, window);
+        let mut history_count = 0;
+        if let Ok(data) = &mut disk
+            && let Some(summary) = data.summary.take()
+        {
+            // A cache hit elides the whole sealed suffix. A real empty
+            // suffix also has no recent rows, so the same totals apply.
+            if data.tail == 0
+                && let Some(hot) = summary.hot
+            {
+                burn_window = hot.burn;
+                burn_window.now_ms = now;
+                burn_window.since = now.saturating_sub(BURN_RATE_WINDOW_MS);
+                today_totals = hot.today;
+            }
+            all_replayed = summary.all;
             prefix_matches |= matches_prefix(&all_replayed);
+            history_count = data.rows[..data.tail]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count();
+            data.stats.valid_lines = data.stats.rollup_records.saturating_sub(history_count);
+        }
+        let mut pos = 0;
+        scan_rows(disk, |ev| {
+            if pos >= history_count {
+                all_replayed.apply(&ev);
+                prefix_matches |= matches_prefix(&all_replayed);
+            }
+            pos += 1;
             if let (Some(since), Some(ws)) = (window_since, window_replayed.as_mut())
                 && ev.time_unix_ms >= since
             {
@@ -3387,6 +3481,7 @@ pub fn by_auth_breakdown(
 }
 
 struct QuotaReport {
+    storage: JsonlReadStats,
     window: TimeWindow,
     snap: LedgerSnapshot,
     by_auth: BTreeMap<String, Bucket>,
@@ -3431,6 +3526,7 @@ fn collect_quota_report(
     // Flush before taking usage.lock. A gateway's in-memory snapshot can omit
     // other writers, so use the shared disk prefix plus only uncommitted events.
     let mut attempts = 0;
+    let mut storage = JsonlReadStats::default();
     let (
         live_status,
         snap,
@@ -3490,7 +3586,15 @@ fn collect_quota_report(
                 DiskReadHealth::Healthy,
             )
         } else {
+            if _guard.is_some()
+                && pending.is_empty()
+                && let Some(path) = &jsonl
+                && let Ok(meta) = fs::symlink_metadata(path)
+            {
+                rotation::maintain(path, meta.len());
+            }
             let scan = scan_ledger_for_quota(state.as_deref(), jsonl.as_deref(), window, now);
+            storage = scan.stats;
             resolve_quota_snapshot_and_health(scan)
         };
         for overlay in pending {
@@ -3684,6 +3788,7 @@ fn collect_quota_report(
     let by_auth = by_auth_breakdown(reg, &snap);
 
     Ok(QuotaReport {
+        storage,
         window,
         snap,
         by_auth,
@@ -3755,6 +3860,16 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             .cloned()
             .unwrap_or(Value::Null);
         let mut out = json!({
+            "ledger_storage": {
+                "active_bytes": report.storage.active_bytes,
+                "rotated_segments": 0,
+                "rollup_days":report.storage.rollup_days,
+                "rollup_records": report.storage.rollup_records,
+                "rollup_bytes":report.storage.rollup_bytes,
+                "total_bytes":report.storage.active_bytes+2*report.storage.rollup_bytes,
+                "skipped_lines":report.storage.skipped+report.storage.corrupt_lines,
+                "backup_used":report.storage.recovered,
+            },
             "window": report.window.as_str(),
             "current_provider": current_provider,
             "totals": bucket_with_cache_metrics(&report.snap.totals),
@@ -4490,6 +4605,8 @@ mod tests {
         assert!(ledger.shutdown().is_persisted());
         drop(ledger);
 
+        let path = dir.path().join("usage.jsonl");
+        rotation::compact(&path).unwrap();
         let scan = scan_ledger_for_quota(
             Some(&dir.path().join("usage-state.json")),
             Some(&dir.path().join("usage.jsonl")),
@@ -4503,6 +4620,14 @@ mod tests {
         let disk = burn_window.report(&reg, &[]);
         let reopened = UsageLedger::try_open(Some(dir.path().to_path_buf())).unwrap();
         let after_restart = reopened.burn_rate(&reg, &[], now);
+        assert_eq!(reopened.status_json()["totals"]["requests"], 8300);
+        assert_eq!(
+            reopened
+                .window_snapshot(TimeWindow::Today, now)
+                .totals
+                .requests,
+            8300
+        );
         for burn in [disk, after_restart] {
             assert_eq!(serde_json::to_value(burn).unwrap(), json!(live));
         }
@@ -5707,5 +5832,47 @@ mod tests {
             assert_eq!(snap.totals.requests, 3);
             assert_eq!(health, DiskReadHealth::Healthy);
         }
+    }
+    #[test]
+    fn rotated_ledger_survives_concurrent_flush_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let ledger = UsageLedger::open(Some(dir.path().to_owned()));
+        let ctx = test_ctx("p", None, "cli", None, Some("test"), None);
+        for round in 1..=3 {
+            std::thread::scope(|scope| {
+                for _ in 0..64 {
+                    scope.spawn(|| {
+                        for _ in 0..16 {
+                            ledger.record_completion(&ctx, 200, false, 90, Some(10), Some(2));
+                        }
+                    });
+                }
+                scope.spawn(|| {
+                    for _ in 0..12 {
+                        let _ = ledger.status_json();
+                        ledger.flush();
+                        let file = open_lock_file(&dir.path().join("usage.lock")).unwrap();
+                        let _guard = FileLockGuard::lock_exclusive(&file).unwrap();
+                        if path.metadata().is_ok_and(|m| m.len() > 4096) {
+                            rotation::compact(&path).unwrap();
+                        }
+                        let scan =
+                            scan_ledger_for_quota(None, Some(&path), TimeWindow::All, now_ms());
+                        assert!(!scan.stats.unreadable);
+                        assert!(scan.stats.valid_lines <= round * 1024);
+                    }
+                });
+            });
+            ledger.flush().check_shutdown().unwrap();
+            assert_eq!(
+                replay_jsonl(&path).unwrap().totals.requests,
+                round as u64 * 1024
+            );
+        }
+        ledger.shutdown().check_shutdown().unwrap();
+        let reopened = UsageLedger::open(Some(dir.path().to_owned()));
+        assert_eq!(reopened.snapshot().totals.requests, 3072);
+        assert_eq!(reopened.status_json()["totals"]["input_tokens"], 30720);
     }
 }
