@@ -62,7 +62,10 @@ export async function provider(hooks, request) {
     ? await loader.loader(async () => ({ ...auth }), info)
     : {}
   const options = { ...info.options, ...loaded }
-  const base = options.baseURL ?? model.provider?.api ?? model.api?.url ?? info.api
+  // OpenCode loaders can explicitly defer to each model's endpoint.
+  const base = options.baseURL === "" || options.baseURL == null
+    ? model.provider?.api ?? model.api?.url ?? info.api
+    : options.baseURL
   const url = new URL(base)
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw Error("invalid base")

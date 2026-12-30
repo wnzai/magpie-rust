@@ -83,6 +83,10 @@ screen. To build installers headless, run `npx tauri build --ci` from `app/`.
 4. Confirm the `android-apk` verification job, the Homebrew tap update
    (`wnzai/homebrew-tap`), and the Pages deployment.
 
+PRs are welcome, including reports with a minimal plugin reproduction. In release notes, describe what changed for users, link the relevant PRs and call out any remaining limitations.
+
+欢迎提交 PR，也欢迎附上最小插件复现步骤。发布说明请写清用户能感知的变化、相关 PR 和仍有的限制。
+
 ## Pull request checklist
 
 - [ ] Link the related issue (`Closes #` / `Refs #`) and describe user-visible

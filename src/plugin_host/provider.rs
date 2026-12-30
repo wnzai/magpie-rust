@@ -406,6 +406,11 @@ fn upstream_key(options: &Options) -> Result<Option<String>> {
     Ok(Some(key))
 }
 
+pub(super) async fn auth_methods(plugin: Named) -> Result<Value> {
+    let registered = registration(&plugin.name)?;
+    worker::invoke(&registered.approval, json!({"authMethods":true}), 30).await
+}
+
 pub(super) async fn serve(options: Options) -> Result<Value> {
     if !options.listen.ip().is_loopback() || !super::super::safe_name(&options.provider) {
         return Err("expected a loopback listener and a valid provider ID");

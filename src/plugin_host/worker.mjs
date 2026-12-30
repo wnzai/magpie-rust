@@ -181,6 +181,19 @@ async function tools(hooks, request, directory) {
   return toolResult(output)
 }
 
+// Report declarations only. Labels, prompts and callback URLs are plugin-controlled.
+function authMethods(hooks) {
+  const providers = []
+  for (const { auth } of hooks) {
+    if (!Array.isArray(auth?.methods) || typeof auth.provider !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(auth.provider)) continue
+    const methods = auth.methods.slice(0, 32).map(method =>
+      ["api", "oauth"].includes(method?.type) ? method.type : "unknown")
+    providers.push({ provider: auth.provider, methods })
+  }
+  return { providers }
+}
+
 const [entry, outputPath] = process.argv.slice(2)
 async function reuse(hooks, request, directory) {
   const socket = createConnection({ host: "127.0.0.1", port: request.reuse.port })
@@ -202,6 +215,7 @@ try {
   const directory = process.cwd()
   const hooks = await load(entry, directory, request.toolOptions)
   const output = request.reuse ? await reuse(hooks, request, directory)
+    : request.authMethods ? authMethods(hooks)
     : request.provider ? await provider(hooks, request) : await tools(hooks, request, directory)
   if (output) writeFileSync(outputPath, JSON.stringify(output))
   process.exit(0)
