@@ -43,6 +43,10 @@ fn run_bin(home: &Path, args: &[&str]) -> Output {
             cmd.env_remove(k);
         }
     }
+    // Credential diagnostics must not depend on the developer's default port.
+    if args.first() == Some(&"doctor") {
+        cmd.env("MAGPIE_RUST_LISTEN", "127.0.0.1:0");
+    }
     cmd.arg("--home").arg(home).args(args);
     cmd.output().unwrap()
 }
