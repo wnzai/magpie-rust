@@ -34,6 +34,11 @@ jobs:
             platform: linux-x86_64
             extension: tar.gz
             binary: magpie-rust
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+            extension: tar.gz
+            binary: magpie-rust
           - runner: macos-15
             target: aarch64-apple-darwin
             platform: macos-arm64
@@ -228,7 +233,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob globstar
-          assets=(magpie-rust-linux-x86_64.tar.gz magpie-rust-macos-arm64.tar.gz magpie-rust-macos-x86_64.tar.gz magpie-rust-windows-x86_64.zip)
+          assets=(magpie-rust-linux-x86_64.tar.gz magpie-rust-linux-arm64.tar.gz magpie-rust-macos-arm64.tar.gz magpie-rust-macos-x86_64.tar.gz magpie-rust-windows-x86_64.zip)
           sidecars=()
           for archive in "${assets[@]}"; do
             sha256sum --strict --check "$archive.sha256"

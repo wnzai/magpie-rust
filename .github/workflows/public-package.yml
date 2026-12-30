@@ -14,7 +14,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-15, ubuntu-22.04]
+        include:
+          - os: windows-2022
+            package: magpie-rust-windows-x86_64.zip
+          - os: macos-15
+            package: magpie-rust-macos-arm64.tar.gz
+          - os: ubuntu-22.04
+            package: magpie-rust-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            package: magpie-rust-linux-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -22,17 +30,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Download and verify the latest stable CLI
+        if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_run'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag=$(gh release view --json tagName --jq .tagName)
-          case "$RUNNER_OS" in
-            Windows) file="magpie-rust-windows-x86_64.zip" ;;
-            macOS) file="magpie-rust-macos-arm64.tar.gz" ;;
-            Linux) file="magpie-rust-linux-x86_64.tar.gz" ;;
-          esac
+          file="${{ matrix.package }}"
           mkdir package
           echo "$tag" > package/tag.txt
           gh release download "$tag" -p "$file" -p SHA256SUMS.txt -D package
@@ -45,6 +50,7 @@ jobs:
             *) tar xzf "$file" ;;
           esac
       - name: Exercise the packaged binary
+        if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_run'
         shell: bash
         run: |
           exe=package/magpie-rust
@@ -74,3 +80,20 @@ jobs:
             $remove = Start-Process msiexec.exe -ArgumentList "/x `"$path`" /qn /norestart" -Wait -PassThru
             if ($remove.ExitCode -ne 0) { throw "Uninstall failed $($remove.ExitCode)" }
           }
+
+  homebrew:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Install the published Homebrew formula in a clean runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew tap wnzai/tap https://github.com/wnzai/homebrew-tap.git
+          brew trust wnzai/tap
+          formula_version=$(brew info --json=v2 --formula wnzai/tap/magpie-rust | python3 -c 'import json, re, sys; version = json.load(sys.stdin)["formulae"][0]["versions"]["stable"]; assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version); print(version)')
+          test -n "$formula_version"
+          brew install --formula wnzai/tap/magpie-rust
+          test "$(magpie-rust --version)" = "magpie-rust $formula_version"
+          brew test wnzai/tap/magpie-rust
