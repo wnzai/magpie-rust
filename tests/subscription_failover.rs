@@ -1261,3 +1261,165 @@ async fn claude_code_history_survives_primary_quota_without_duplicate_output() {
         assert_eq!(compatible.hits.load(Ordering::SeqCst), 1);
     }
 }
+
+#[tokio::test]
+async fn responses_backup_never_raises_the_messages_budget_or_replays_an_empty_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let primary = spawn_subscription(Kind::Claude).await;
+    *primary.fault.lock().unwrap() = Fault::UsageLimit;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&seen);
+    let app = Router::new().fallback(move |Json(body): Json<Value>| {
+        let observed = Arc::clone(&requests);
+        async move {
+            let cap = body["max_output_tokens"].as_u64().unwrap();
+            let stream = body["stream"].as_bool().unwrap_or(false);
+            let attempt = {
+                let mut calls = observed.lock().unwrap();
+                calls.push((cap, stream));
+                calls.len()
+            };
+            // Simulate a provider with a minimum, then accept the next request.
+            if attempt <= 2 && cap < 16 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{
+                        "type":"invalid_request_error","code":"integer_below_min_value",
+                        "param":"max_output_tokens","message":"minimum is 16"
+                    }})),
+                )
+                    .into_response();
+            }
+            let empty = !attempt.is_multiple_of(2);
+            let mut done = responses_json("Z", "m");
+            done["status"] = json!("incomplete");
+            done["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            done["usage"]["output_tokens"] = json!(cap);
+            done["usage"]["total_tokens"] = json!(cap + 3);
+            if empty {
+                done["output"] = json!([]);
+            }
+            if !stream {
+                return Json(done).into_response();
+            }
+            let events = responses_sse("Z", "m");
+            let stop = if empty {
+                "event: response.output_item.added"
+            } else {
+                "event: response.completed"
+            };
+            let prefix = events.split_once(stop).unwrap().0;
+            let terminal = json!({"type":"response.incomplete","response":done});
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from(format!(
+                    "{prefix}event: response.incomplete\ndata: {terminal}\n\n"
+                )),
+            )
+                .into_response()
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (name, protocol, upstream) in [
+        ("first", "anthropic", primary.addr),
+        ("second", "openai-responses", addr),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                protocol,
+                "--base-url",
+                &format!("http://{upstream}"),
+                "--api-key",
+                "sk-synthetic",
+                "--models",
+                "m",
+            ],
+        );
+    }
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "limits",
+            "models=first/m,second/m",
+            "routing=failover",
+        ],
+    );
+    let gw = Gateway::start(home.path(), &[]).await;
+    let mut expected = Vec::new();
+    for (cap, stream) in [
+        (1, false),
+        (16, false),
+        (1, false),
+        (1, false),
+        (16, false),
+        (16, false),
+        (1, true),
+        (1, true),
+        (16, true),
+        (16, true),
+    ] {
+        let mut body = Route::Messages.body("group/limits", stream);
+        body["max_tokens"] = json!(cap);
+        let out = send_body(&gw, Route::Messages, body).await;
+        expected.push((cap, stream));
+        assert_eq!(*seen.lock().unwrap(), expected);
+        if expected.len() == 1 {
+            assert_eq!(out.status, 400);
+            assert_eq!(
+                serde_json::from_str::<Value>(&out.body).unwrap()["error"]["type"],
+                "invalid_request_error"
+            );
+            continue;
+        }
+        assert_eq!((out.status, out.provider.as_str()), (200, "second"));
+        let empty = expected.len() % 2 == 1;
+        if stream {
+            let events: Vec<Value> = out
+                .body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            assert_eq!(events.first().unwrap()["type"], "message_start");
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|v| v["type"] == "message_stop")
+                    .count(),
+                1
+            );
+            let delta = events
+                .iter()
+                .find(|v| v["type"] == "message_delta")
+                .unwrap();
+            assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+            assert_eq!(delta["usage"]["output_tokens"], cap);
+            if empty {
+                assert_eq!(events.len(), 3);
+                assert_eq!(events[0]["message"]["content"], json!([]));
+            } else {
+                assert_eq!(out.body.matches("text_delta").count(), 1);
+            }
+        } else {
+            let msg: Value = serde_json::from_str(&out.body).unwrap();
+            assert_eq!(msg["stop_reason"], "max_tokens");
+            assert_eq!(msg["usage"]["output_tokens"], cap);
+            if empty {
+                assert_eq!(msg["content"], json!([]));
+            } else {
+                assert_eq!(msg["content"][0]["text"], "Z");
+            }
+        }
+    }
+    assert_eq!(primary.hits.load(Ordering::SeqCst), expected.len());
+}

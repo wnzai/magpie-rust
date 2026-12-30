@@ -2491,6 +2491,16 @@ fn responses_usage_to_anthropic(u: &V) -> Option<V> {
     }))
 }
 
+// The generation budget can run out before the first visible token. Require
+// an explicit empty output: missing items or an untranslatable response must
+// never be mistaken for a successful, empty turn.
+fn empty_output_at_token_limit(resp: &V) -> bool {
+    resp["status"] == "incomplete"
+        && resp["incomplete_details"]["reason"] == "max_output_tokens"
+        && resp["output"].as_array().is_some_and(Vec::is_empty)
+        && resp["error"].is_null()
+}
+
 fn messages_from_responses_answer(v: V) -> Option<V> {
     if v.get("error").is_some_and(|e| !e.is_null()) {
         return None;
@@ -2552,7 +2562,7 @@ fn messages_from_responses_answer(v: V) -> Option<V> {
             _ => return None,
         }
     }
-    if blocks.is_empty() {
+    if blocks.is_empty() && !empty_output_at_token_limit(&v) {
         return None;
     }
     let mut msg = json!({
@@ -2988,10 +2998,16 @@ impl MessagesFromResponsesEvents {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                if !self.started || !self.open.is_empty() || !self.has_output {
+                let resp = &v["response"];
+                let empty_limit =
+                    kind == "response.incomplete" && empty_output_at_token_limit(resp);
+                if !self.started
+                    || !self.open.is_empty()
+                    || !resp["error"].is_null()
+                    || !(self.has_output || empty_limit)
+                {
                     return None;
                 }
-                let resp = &v["response"];
                 let stop_reason = responses_to_anthropic_stop(resp, self.has_tools)?;
                 let mut delta = json!({
                     "type": "message_delta",
@@ -5993,6 +6009,77 @@ mod tests {
                     .unwrap();
             assert_eq!(delta["usage"]["output_tokens"], count.unwrap_or(0));
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_without_a_terminal_event_is_still_an_error() {
+        let start = Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_x\",\"model\":\"m\"}}\n\n",
+        );
+        let input = futures_util::stream::iter([Ok(Chunk::from(start))]);
+        let chunks = messages_from_responses_stream(input)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(chunks.last().unwrap().is_err());
+        let events: String = chunks
+            .iter()
+            .flatten()
+            .map(|c| std::str::from_utf8(&c.bytes).unwrap())
+            .collect();
+        assert!(events.contains("upstream_stream_malformed"));
+        assert!(!events.contains("message_stop"));
+    }
+
+    #[test]
+    fn empty_responses_require_an_explicit_token_limit_terminal() {
+        let valid = json!({"id":"resp_cap","model":"m","output":[],"status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"}});
+        let start = || {
+            let mut state = MessagesFromResponsesEvents::default();
+            state
+                .push_value(
+                    json!({"type":"response.created","response":{"id":"resp_cap","model":"m"}}),
+                )
+                .unwrap();
+            state
+        };
+        for (key, value) in [
+            ("status", json!("completed")),
+            ("status", json!("failed")),
+            ("error", json!({"type":"invalid_request_error"})),
+            ("incomplete_details", json!(null)),
+            ("incomplete_details", json!({"reason":"content_filter"})),
+            ("output", json!(null)),
+            ("output", json!([{"type":"message","content":[]}])),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(messages_from_responses_answer(invalid.clone()).is_none());
+            assert!(
+                start()
+                    .push_value(json!({"type":"response.incomplete","response":invalid}))
+                    .is_none()
+            );
+        }
+        for kind in [
+            "response.completed",
+            "response.failed",
+            "response.cancelled",
+            "error",
+        ] {
+            assert!(
+                start()
+                    .push_value(json!({"type":kind,"response":valid}))
+                    .is_none()
+            );
+        }
+        let mut partial = start();
+        partial.push_value(json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_x","type":"message","role":"assistant"}})).unwrap();
+        assert!(
+            partial
+                .push_value(json!({"type":"response.incomplete","response":valid}))
+                .is_none()
+        );
     }
 
     #[test]
