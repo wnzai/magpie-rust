@@ -4242,3 +4242,83 @@ async fn user_agent_on_loopback() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn bridge_group_reports_last_failure_and_attempt_count() {
+    let home = tempfile::tempdir().unwrap();
+    let mut tasks = Vec::new();
+    for name in ["alpha", "beta"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tasks.push(tokio::spawn(async move {
+            let app = Router::new().fallback(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error":{"message":"rate limit exceeded sk-private"}})),
+                )
+            });
+            axum::serve(listener, app).await.unwrap()
+        }));
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                &url,
+                "--api-key",
+                "sk-test",
+            ],
+            &[],
+        );
+    }
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "pool",
+            "models=alpha/claude-a,beta/claude-b",
+            "routing=failover",
+        ],
+        &[],
+    );
+    let mut gw = RunningGateway::start(home.path(), &[], &[]).await;
+    let response=http_client().post(gw.url("/v1/chat/completions")).json(&json!({"model":"group/pool","messages":[{"role":"user","content":"hi"}],"stream":true})).send().await.unwrap();
+    assert_eq!(response.status(), 429);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "upstream_status");
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("2 attempted group members")
+            && msg.contains("429")
+            && msg.contains("rate limit exceeded")
+            && !msg.contains("sk-"),
+        "{msg}"
+    );
+    for (i, name) in ["alpha", "beta"].iter().enumerate() {
+        let event = timeout(Duration::from_secs(3), async {
+            loop {
+                let line = gw._events.next_line().await.unwrap().unwrap();
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && v["event"] == "upstream_attempt"
+                {
+                    break v;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(event["attempt"], i + 1);
+        assert_eq!(event["member"], *name);
+        assert_eq!(event["status"], 429);
+        assert_eq!(event["content_type"], "application/json");
+        assert!(!event.to_string().contains("sk-"));
+    }
+    for task in tasks {
+        task.abort()
+    }
+}
