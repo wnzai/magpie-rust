@@ -48,6 +48,14 @@ const VIEWPORTS = [
 const THEMES = ["light", "dark"];
 const SITE_LANGS = ["en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr"];
 const DASH_LANGS = ["en", "zh-CN"];
+const HEADER_VIEWPORTS = [
+  { name: "320x568", width: 320, height: 568 },
+  { name: "390x844", width: 390, height: 844 },
+  { name: "600x900", width: 600, height: 900 },
+  { name: "768x900", width: 768, height: 900 },
+  { name: "1024x768", width: 1024, height: 768 },
+  { name: "1440x900", width: 1440, height: 900 },
+];
 // Warm beige / cream and coffee brown-black tokens that the visual rules forbid.
 const FORBIDDEN_HEX = ["#F4EFE6", "#14110E", "#F7F3EA", "#1A1612", "#FEF7E8", "#8A5300", "#FBF7F0", "#F5F0E8", "#1C1814", "#2A241D"];
 const XSS_A = "<img src=x onerror=window.__xss=1>";
@@ -368,8 +376,73 @@ async function auditSite(browser, siteUrl) {
         if (docLang !== lang) extra.push(`html lang=${docLang}`);
         const dataTheme = await page.evaluate(() => document.documentElement.dataset.theme || "");
         if (dataTheme !== theme) extra.push(`data-theme=${dataTheme}`);
+        const cmpA11y = await page.evaluate(() => {
+          const region = document.getElementById("cmp-scroll");
+          const hint = document.getElementById("cmp-scroll-hint");
+          return { role: region?.getAttribute("role"), label: region?.getAttribute("aria-label"), describedBy: region?.getAttribute("aria-describedby"), hint: hint?.textContent.trim(), hintVisible: !!hint && getComputedStyle(hint).display !== "none", scrollable: !!region && region.scrollWidth > region.clientWidth + 1 };
+        });
+        if (cmpA11y.role !== "region" || cmpA11y.describedBy !== "cmp-scroll-hint") extra.push("comparison scroller missing region semantics");
+        if (!cmpA11y.label || cmpA11y.label === cmpA11y.hint) extra.push("comparison aria-label duplicates scroll hint");
+        if (cmpA11y.hintVisible !== cmpA11y.scrollable) extra.push(`comparison hint state mismatch (${cmpA11y.scrollable ? "needed" : "hidden"})`);
+        if (!cmpA11y.hint) extra.push("comparison scroll hint empty");
+        const hiddenReveal = await page.evaluate(() => [...document.querySelectorAll(".reveal")].filter(node => { const cs = getComputedStyle(node); return cs.opacity === "0" || cs.transform !== "none"; }).length);
+        if (hiddenReveal) extra.push(`reduced-motion reveal hidden ${hiddenReveal}`);
+        const headerRows = await page.evaluate(() => { const header = document.querySelector("header.top"); if (!header) return 0; const tops = [...header.querySelectorAll(".top-inner > *")].map(node => node.getBoundingClientRect().top); return tops.length && Math.max(...tops) - Math.min(...tops) > 20 ? 2 : 1; });
+        if (vp.width >= 700 && headerRows > 1) extra.push("header wrapped into multiple rows");
+        if (vp.width <= 600) {
+          await page.locator("#cmp-scroll").focus();
+          if (!(await page.evaluate(() => document.activeElement?.id === "cmp-scroll"))) extra.push("comparison scroller not keyboard focusable");
+        }
         if (SHOTS && lang === "en") { mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: join(SHOTS, `site-${vp.name}-${theme}-${lang}.png`) }); }
         record({ target: "site", viewport: vp.name, theme, lang, ...m, paletteHits: [...m.paletteHits, ...srcHits], errors: [...errors], extra });
+      }
+      await context.close();
+    }
+  }
+}
+
+async function auditHeaderGeometry(browser, siteUrl) {
+  for (const vp of HEADER_VIEWPORTS) {
+    for (const theme of THEMES) {
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme, reducedMotion: "reduce" });
+      await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, route => route.abort());
+      for (const lang of SITE_LANGS) {
+        const page = await context.newPage();
+        await page.goto(`${siteUrl}/index.html?lang=${encodeURIComponent(lang)}`, { waitUntil: "load" });
+        await page.waitForTimeout(80);
+        await page.evaluate(() => { const count = document.querySelector(".star-count"); if (count) { count.hidden = false; count.textContent = "1.2k"; } });
+        const result = await page.evaluate(() => {
+          const header = document.querySelector("header.top");
+          const inner = header?.querySelector(".top-inner");
+          const actions = header?.querySelector(".top-actions");
+          const nav = [...(header?.querySelectorAll("nav a") || [])];
+          const brand = header?.querySelector(".brand");
+          const badge = header?.querySelector(".brand-ver");
+          const star = header?.querySelector(".star-btn");
+          const rect = node => { const r = node?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, height: r.height } : null; };
+          const tops = [...(inner?.children || [])].map(node => node.getBoundingClientRect().top);
+          const navRects = nav.map(rect);
+          const navTops = navRects.filter(Boolean).map(r => r.top);
+          const overlaps = (a, b) => a && b && a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.top + b.height - 1 && a.top + a.height > b.top + 1;
+          return { header: rect(header), inner: rect(inner), innerScroll: inner ? inner.scrollWidth <= inner.clientWidth + 1 : false, actions: rect(actions), nav: navRects, navTopSpread: navTops.length ? Math.max(...navTops) - Math.min(...navTops) : 0, brand: rect(brand), badge: rect(badge), star: rect(star), brandBadgeOverlap: overlaps(rect(brand), rect(badge)), brandActionsOverlap: overlaps(rect(brand), rect(actions)), rows: tops.length ? Math.max(...tops) - Math.min(...tops) > 20 : false, viewport: innerWidth };
+        });
+        const extra = [];
+        if (!result.innerScroll) extra.push("top-inner horizontal overflow");
+        if (result.actions && (result.actions.left < -1 || result.actions.right > vp.width + 1)) extra.push("top-actions outside viewport");
+        if (result.nav.some(r => !r || r.left < -1 || r.right > vp.width + 1)) extra.push("navigation link outside viewport");
+        if (!result.brand || result.brand.height > 34) extra.push("brand wraps vertically");
+        if (!result.badge || result.badge.height > 24 || result.brandBadgeOverlap) extra.push("brand version badge wraps or overlaps");
+        if (result.brandActionsOverlap) extra.push("brand and actions overlap");
+        if (vp.width >= 1024 && result.navTopSpread > 8) extra.push(`navigation links split across rows (${Math.round(result.navTopSpread)}px)`);
+        if (vp.width >= 1152 && result.rows) extra.push("wide header wrapped");
+        if (vp.width >= 768 && vp.width <= 1024) {
+          if (result.header && result.header.height > 125) extra.push(`mid header too tall ${Math.round(result.header.height)}px`);
+          if (result.navTopSpread > 8) extra.push(`mid navigation split ${Math.round(result.navTopSpread)}px`);
+        }
+        if (vp.width <= 600 && result.header && result.header.height > 240) extra.push(`mobile header too tall ${Math.round(result.header.height)}px`);
+        if (vp.width >= 1024 && result.rows) extra.push("desktop header wrapped");
+        if (extra.length) throw new Error(`${vp.name} ${theme} ${lang}: ${extra.join(", ")}`);
+        await page.close();
       }
       await context.close();
     }
@@ -573,6 +646,7 @@ async function main() {
   const siteUrl = await startSiteServer();
   const gw = await startGateway();
   await auditSite(browser, siteUrl);
+  await auditHeaderGeometry(browser, siteUrl);
   await auditDashboard(browser, gw);
   await auditMalformed(browser, gw);
   const sum = target => {
