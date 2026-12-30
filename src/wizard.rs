@@ -516,6 +516,9 @@ pub fn run_with_io(
                 name: group_name.clone(),
                 strategy,
                 reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
                 targets,
             },
         );
@@ -590,6 +593,9 @@ pub fn run_with_io(
                     name: gname.clone(),
                     strategy,
                     reserve_ceiling: None,
+                    rules: Vec::new(),
+                    classifier: None,
+                    intent_sure: None,
                     targets,
                 },
             );

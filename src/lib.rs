@@ -4115,10 +4115,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         headers.remove("x-api-key");
     }
     let caller_ua = caller_user_agent(&headers);
+    let requested_intent = headers
+        .get("x-magpie-intent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     headers.remove(header::USER_AGENT);
     headers.remove(task::HEADER);
     headers.remove(legacy::LEGACY_TASK_HEADER);
     headers.remove("x-magpie-agent");
+    // Intent is a local routing hint and must never reach an upstream.
+    headers.remove("x-magpie-intent");
     headers.remove(legacy::LEGACY_AGENT_HEADER);
     headers.remove("x-magpie-key");
     if let Some(src) = strip_key_source {
@@ -4350,9 +4356,25 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
 
         if let Some(spec) = target_spec {
+            let effort_hint = headers
+                .get("x-magpie-effort")
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| parsed_json_body.as_ref().and_then(|v| v.get("reasoning_effort").and_then(|v| v.as_str())));
+            let rule_context = registry::RuleContext {
+                intent: requested_intent.as_deref(),
+                tokens: estimate / 4,
+                images: body.windows(5).any(|w| w.eq_ignore_ascii_case(b"image")),
+                effort: effort_hint,
+                agent: Some(resolved_agent.as_str()),
+            };
             match state
                 .registry
-                .resolve_in_registry(&reg_snap, &spec, Some(&state.usage_ledger))
+                .resolve_in_registry_with_context(
+                    &reg_snap,
+                    &spec,
+                    Some(&state.usage_ledger),
+                    &rule_context,
+                )
             {
                 Err(reason) => {
                     log(route, REJECTED, estimate, 0, Some(reason));

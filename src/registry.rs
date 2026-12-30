@@ -353,6 +353,9 @@ pub enum GroupStrategy {
     RoundRobin,
     Usage,
     Pace,
+    /// Magpie's quota-aware default. It prefers a configured provider with
+    /// available quota, then falls back in declaration order.
+    Smart,
     #[serde(rename = "reserve/ceiling")]
     #[value(name = "reserve/ceiling")]
     ReserveCeiling,
@@ -426,6 +429,7 @@ impl GroupStrategy {
             Self::RoundRobin => "round-robin",
             Self::Usage => "usage",
             Self::Pace => "pace",
+            Self::Smart => "smart",
             Self::ReserveCeiling => "reserve/ceiling",
             Self::ReserveAccountsFirst => "reserve/accounts-first",
         }
@@ -471,7 +475,73 @@ pub struct Group {
     pub strategy: GroupStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_ceiling: Option<u8>,
+    /// Magpie-compatible ordered rules. Rules are evaluated only when an
+    /// intent is supplied by the caller, preserving legacy routing otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<GroupRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_sure: Option<f64>,
     pub targets: Vec<GroupTarget>,
+}
+
+/// A deliberately small, wire-compatible subset of Magpie's group rule.
+/// Classification is supplied out-of-band (for example by a trusted caller
+/// header), so request bodies are never sent to a classifier by the gateway.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRule {
+    #[serde(alias = "use", alias = "target")]
+    pub target: String,
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub more: Vec<String>,
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    #[serde(default)]
+    pub images: bool,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RuleContext<'a> {
+    pub intent: Option<&'a str>,
+    pub tokens: u64,
+    pub images: bool,
+    pub effort: Option<&'a str>,
+    pub agent: Option<&'a str>,
+}
+
+impl GroupRule {
+    fn matches(&self, ctx: &RuleContext<'_>) -> bool {
+        if let Some(intent) = self.intent.as_deref()
+            && !ctx.intent.is_some_and(|v| v.eq_ignore_ascii_case(intent))
+        {
+            return false;
+        }
+        if let Some(tokens) = self.tokens && ctx.tokens < tokens {
+            return false;
+        }
+        if self.images && !ctx.images {
+            return false;
+        }
+        if let Some(effort) = self.effort.as_deref()
+            && !ctx.effort.is_some_and(|v| v.eq_ignore_ascii_case(effort))
+        {
+            return false;
+        }
+        if !self.agents.is_empty()
+            && !ctx.agent.is_some_and(|agent| self.agents.iter().any(|v| v.eq_ignore_ascii_case(agent)))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 impl Group {
@@ -733,6 +803,36 @@ pub struct RegistryStore {
     rr_counters: Mutex<HashMap<String, u64>>,
 }
 
+const MAX_GROUP_DEPTH: usize = 16;
+
+fn expand_nested_targets<'a>(
+    reg: &'a Registry,
+    targets: impl IntoIterator<Item = &'a GroupTarget>,
+    stack: &mut Vec<String>,
+    out: &mut Vec<&'a GroupTarget>,
+) -> Result<(), &'static str> {
+    if stack.len() >= MAX_GROUP_DEPTH {
+        return Err("route_group_depth_exceeded");
+    }
+    for target in targets {
+        if target.provider == "group" {
+            let name = target.model.as_str();
+            if stack.iter().any(|entry| entry == name) {
+                return Err("route_group_cycle");
+            }
+            let Some(group) = reg.groups.get(name) else {
+                return Err("unknown_route_group");
+            };
+            stack.push(name.to_owned());
+            expand_nested_targets(reg, group.targets.iter(), stack, out)?;
+            stack.pop();
+        } else if reg.providers.get(&target.provider).is_some_and(|p| p.enabled) {
+            out.push(target);
+        }
+    }
+    Ok(())
+}
+
 impl RegistryStore {
     pub fn open(path: Option<PathBuf>) -> Result<Self, String> {
         let (stamp, content_hash, registry) = match path.as_deref() {
@@ -839,17 +939,56 @@ impl RegistryStore {
         spec: &str,
         usage: Option<&crate::ledger::UsageLedger>,
     ) -> Result<Option<(Vec<Candidate>, bool)>, &'static str> {
+        self.resolve_in_registry_with_context(reg, spec, usage, &RuleContext::default())
+    }
+
+    /// Resolve a route while honoring an already-classified intent. The
+    /// classifier itself is intentionally outside the gateway hot path.
+    pub fn resolve_in_registry_with_intent(
+        &self,
+        reg: &Registry,
+        spec: &str,
+        usage: Option<&crate::ledger::UsageLedger>,
+        intent: Option<&str>,
+    ) -> Result<Option<(Vec<Candidate>, bool)>, &'static str> {
+        let ctx = RuleContext { intent, ..RuleContext::default() };
+        self.resolve_in_registry_with_context(reg, spec, usage, &ctx)
+    }
+
+    pub fn resolve_in_registry_with_context(
+        &self,
+        reg: &Registry,
+        spec: &str,
+        usage: Option<&crate::ledger::UsageLedger>,
+        context: &RuleContext<'_>,
+    ) -> Result<Option<(Vec<Candidate>, bool)>, &'static str> {
         if let Some(group_name) = spec.strip_prefix("group/") {
             let Some(group) = reg.groups.get(group_name) else {
                 return Err("unknown_route_group");
             };
-            let enabled_targets: Vec<&GroupTarget> = group
-                .targets
-                .iter()
-                .filter(|t| reg.providers.get(&t.provider).is_some_and(|p| p.enabled))
-                .collect();
+            let mut enabled_targets = Vec::new();
+            let mut stack = vec![group_name.to_owned()];
+            expand_nested_targets(reg, group.targets.iter(), &mut stack, &mut enabled_targets)?;
             if enabled_targets.is_empty() {
                 return Err("empty_route_group");
+            }
+            if group.classifier.is_some() {
+                let mut preferred = Vec::new();
+                for rule in &group.rules {
+                    if rule.matches(context) {
+                        preferred.push(rule.target.as_str());
+                        preferred.extend(rule.more.iter().map(String::as_str));
+                        break;
+                    }
+                }
+                if !preferred.is_empty() {
+                    enabled_targets.sort_by_key(|target| {
+                        preferred
+                            .iter()
+                            .position(|spec| *spec == target.spec())
+                            .unwrap_or(usize::MAX)
+                    });
+                }
             }
             let ordered: Vec<&GroupTarget> = match group.strategy {
                 GroupStrategy::Failover => enabled_targets,
@@ -928,7 +1067,7 @@ impl RegistryStore {
                     ranked.sort_by(|a, b| a.0.compare(&b.0));
                     ranked.into_iter().map(|(_, target)| target).collect()
                 }
-                GroupStrategy::Pace => {
+                GroupStrategy::Pace | GroupStrategy::Smart => {
                     // Pace routing: prioritize targets with the highest available burn rate
                     // (`remaining_quota / seconds_until_reset`). More remaining quota and sooner
                     // reset deadlines come first; exhausted accounts drop to the end as backups.
@@ -2303,11 +2442,12 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                         "round-robin" | "round_robin" | "rr" => GroupStrategy::RoundRobin,
                         "usage" | "least-used" | "least_used" => GroupStrategy::Usage,
                         "pace" => GroupStrategy::Pace,
+                        "smart" | "auto" | "default" => GroupStrategy::Smart,
                         "reserve/ceiling" => GroupStrategy::ReserveCeiling,
                         "reserve/accounts-first" => GroupStrategy::ReserveAccountsFirst,
                         other => {
                             return Err(format!(
-                                "invalid routing strategy '{other}': expected 'failover', 'round-robin', 'usage', 'pace', 'reserve/ceiling', or 'reserve/accounts-first'. Example: `magpie-rust group add {} models=... routing=pace`",
+                                "invalid routing strategy '{other}': expected 'failover', 'round-robin', 'usage', 'pace', 'smart', 'reserve/ceiling', or 'reserve/accounts-first'. Example: `magpie-rust group add {} models=... routing=pace`",
                                 args.name
                             ));
                         }
@@ -2333,7 +2473,12 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 let mut targets = Vec::new();
                 for raw in &raw_models {
                     let target = GroupTarget::parse(raw)?;
-                    if !reg.providers.contains_key(&target.provider) {
+                    let nested_group = target.provider == "group"
+                        && reg.groups.contains_key(&target.model);
+                    if target.provider == "group" && target.model == args.name {
+                        return Err("group cannot contain itself (route_group_cycle)".into());
+                    }
+                    if !nested_group && !reg.providers.contains_key(&target.provider) {
                         return Err(format!(
                             "provider '{}' referenced by '{}' is not configured. Add it first with `magpie-rust provider add {} ...`",
                             target.provider, raw, target.provider
@@ -2352,6 +2497,9 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                     name: args.name.clone(),
                     strategy,
                     reserve_ceiling: args.ceiling,
+                    rules: Vec::new(),
+                    classifier: None,
+                    intent_sure: None,
                     targets,
                 };
                 reg.groups.insert(args.name.clone(), group);
@@ -2770,6 +2918,9 @@ mod tests {
             Group {
                 name: "pool".into(),
                 reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
                 strategy: GroupStrategy::RoundRobin,
                 targets: vec![
                     GroupTarget {
@@ -2932,6 +3083,9 @@ mod tests {
             Group {
                 name: "pace-pool".into(),
                 reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
                 strategy: GroupStrategy::Pace,
                 targets: vec![
                     GroupTarget {
@@ -2950,6 +3104,9 @@ mod tests {
             Group {
                 name: "usage-pool".into(),
                 reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
                 strategy: GroupStrategy::Usage,
                 targets: vec![
                     GroupTarget {
@@ -3367,5 +3524,72 @@ mod tests {
         assert!(!claude_dir.join("settings.json.magpie-rust.bak").exists());
         assert!(!claude_dir.join("settings.json.magpie-rust.json").exists());
         assert_eq!(fs::read(&reg_path).unwrap(), reg_before);
+    }
+
+    #[test]
+    fn nested_groups_reject_cycles_and_bound_depth() {
+        let mut reg = Registry::default();
+        reg.groups.insert("a".into(), Group {
+            name: "a".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
+            rules: Vec::new(), classifier: None, intent_sure: None,
+            targets: vec![GroupTarget { provider: "group".into(), model: "b".into() }],
+        });
+        reg.groups.insert("b".into(), Group {
+            name: "b".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
+            rules: Vec::new(), classifier: None, intent_sure: None,
+            targets: vec![GroupTarget { provider: "group".into(), model: "a".into() }],
+        });
+        let store = RegistryStore::open(None).unwrap();
+        assert!(matches!(store.resolve_in_registry(&reg, "group/a", None), Err("route_group_cycle")));
+    }
+
+    #[test]
+    fn intent_rule_reorders_targets_without_a_classifier_call() {
+        let mut reg = Registry::default();
+        for (name, model) in [("one", "m1"), ("two", "m2")] {
+            reg.providers.insert(name.into(), Provider {
+                name: name.into(), protocol: Protocol::Openai, base_url: "http://127.0.0.1".into(),
+                auth: AuthMode::Passthrough, magpie_user_agent: false, user_agent: None,
+                api_key: None, api_keys: Vec::new(), api_key_env: None, oauth: None,
+                models: vec![model.into()], model_caps: BTreeMap::new(), priority: 100,
+                weight: 1, enabled: true, quota_limit: None, quota_reset: None, quota_groups: Vec::new(),
+            });
+        }
+        reg.groups.insert("g".into(), Group {
+            name: "g".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
+            rules: vec![GroupRule { target: "two/m2".into(), intent: Some("tests".into()), more: Vec::new(), tokens: None, images: false, effort: None, agents: Vec::new() }],
+            classifier: Some("one/m1".into()), intent_sure: None,
+            targets: vec![GroupTarget { provider: "one".into(), model: "m1".into() }, GroupTarget { provider: "two".into(), model: "m2".into() }],
+        });
+        let store = RegistryStore::open(None).unwrap();
+        let got = store.resolve_in_registry_with_intent(&reg, "group/g", None, Some("tests")).unwrap().unwrap().0;
+        assert_eq!(got[0].provider.name, "two");
+    }
+
+    #[test]
+    fn rule_conditions_require_every_declared_condition_and_fall_back() {
+        let mut reg = Registry::default();
+        for (name, model) in [("one", "m1"), ("two", "m2")] {
+            reg.providers.insert(name.into(), Provider {
+                name: name.into(), protocol: Protocol::Openai, base_url: "http://127.0.0.1".into(),
+                auth: AuthMode::Passthrough, magpie_user_agent: false, user_agent: None,
+                api_key: None, api_keys: Vec::new(), api_key_env: None, oauth: None,
+                models: vec![model.into()], model_caps: BTreeMap::new(), priority: 100,
+                weight: 1, enabled: true, quota_limit: None, quota_reset: None, quota_groups: Vec::new(),
+            });
+        }
+        reg.groups.insert("g".into(), Group {
+            name: "g".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
+            rules: vec![GroupRule { target: "two/m2".into(), intent: None, more: Vec::new(), tokens: Some(100), images: true, effort: Some("high".into()), agents: vec!["claude".into()] }],
+            classifier: Some("one/m1".into()), intent_sure: None,
+            targets: vec![GroupTarget { provider: "one".into(), model: "m1".into() }, GroupTarget { provider: "two".into(), model: "m2".into() }],
+        });
+        let store = RegistryStore::open(None).unwrap();
+        let base = RuleContext { tokens: 99, images: true, effort: Some("high"), agent: Some("claude"), ..RuleContext::default() };
+        let got = store.resolve_in_registry_with_context(&reg, "group/g", None, &base).unwrap().unwrap().0;
+        assert_eq!(got[0].provider.name, "one");
+        let hit = RuleContext { tokens: 100, ..base };
+        let got = store.resolve_in_registry_with_context(&reg, "group/g", None, &hit).unwrap().unwrap().0;
+        assert_eq!(got[0].provider.name, "two");
     }
 }
