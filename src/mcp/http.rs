@@ -31,7 +31,6 @@ pub(super) struct Wire {
     oauth_refresh_env: Option<String>,
     oauth_token_url: Option<String>,
     oauth_client_id: Option<String>,
-
     session: Mutex<Option<HeaderValue>>,
     expired: AtomicBool,
 }
@@ -105,7 +104,6 @@ impl Wire {
             oauth_refresh_env: oauth_refresh_env.clone(),
             oauth_token_url: oauth_token_url.clone(),
             oauth_client_id: oauth_client_id.clone(),
-
             session: Mutex::new(None),
             expired: AtomicBool::new(false),
         })
@@ -122,16 +120,20 @@ impl Wire {
             .unwrap()
             .clone()
             .unwrap_or_else(|| self.url.clone());
-        let mut req = self
-            .client
-            .request(method, url)
-            .header("Accept", "application/json, text/event-stream");
+        let accept = if method == Method::GET {
+            "text/event-stream"
+        } else {
+            "application/json, text/event-stream"
+        };
+        let mut req = self.client.request(method, url).header("Accept", accept);
         if let Some(bearer) = &self.bearer {
             req = req.header("Authorization", bearer);
         } else if let Some(token) = self.tokens.access.lock().unwrap().as_ref() {
             req = req.header("Authorization", token);
         }
-        if let Some(version) = version {
+        if !self.sse
+            && let Some(version) = version
+        {
             req = req.header("MCP-Protocol-Version", version);
         }
         if let Some(session) = self.session.lock().unwrap().as_ref() {
@@ -187,7 +189,8 @@ impl Wire {
         if !res.status().is_success() {
             return Err("MCP HTTP request rejected");
         }
-        if version.is_none()
+        if !self.sse
+            && version.is_none()
             && let Some(id) = res.headers().get("Mcp-Session-Id")
         {
             if id.is_empty() || !id.as_bytes().iter().all(|b| (0x21..=0x7e).contains(b)) {

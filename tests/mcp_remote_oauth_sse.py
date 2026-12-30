@@ -38,11 +38,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         name = self.path.split("/")[-1]
+        assert self.headers["Accept"] == "text/event-stream"
         if name == "redirect":
             return self.answer(307, location=trap)
         if name == "bad":
             endpoint = trap
         else:
+            if name == "b" and not counts[name]:
+                return self.answer(401)
             if self.headers.get("Authorization") != "Bearer " + tokens[name, "new" if counts[name] else "old"]:
                 violations.append("get")
                 return self.answer(403)
@@ -192,7 +195,7 @@ with contextlib.ExitStack() as stack:
         n = "aab"[reply["id"] - 3]
         content = reply["result"]["contents"][0]
         assert content["text"] == n and content["uri"] == uris[n]
-    assert counts == {"a": 1, "b": 0}
+    assert counts == {"a": 1, "b": 1}
     send(6, "resources/read", uri=uris["a"], _meta={"hold": True})
     assert started.wait(5)
     send(None, "notifications/cancelled", requestId=6)
@@ -206,9 +209,9 @@ with contextlib.ExitStack() as stack:
             break
     assert connections == {"a": 2, "b": 1}
     assert len(row["result"]["resources"]) == 2
-    assert counts == {"a": 1, "b": 0}
+    assert counts == {"a": 1, "b": 1}
     assert not violations
     p.stdin.close()
     assert p.wait(timeout=5) == 0
     check(p.stderr.read())
-    print("services=2 concurrent_401=2 refresh=1 cancellation=1 reconnect=1 cross_origin=0")
+    print("services=2 concurrent_401=2 refresh_per_service=1 cancellation=1 reconnect=1 cross_origin=0")
