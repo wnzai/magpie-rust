@@ -656,7 +656,9 @@ impl Gateway {
 
 pub fn run_cli(bin_name: &'static str) -> ExitCode {
     // Migrate legacy environment variables before reading any settings.
-    // SAFETY: runs on the main thread before any runtime or threads exist.
+    // SAFETY: runs before any runtime or worker threads exist. `main` may run
+    // this on a larger-stack thread while the original thread only waits in
+    // `join`, so nothing else reads or writes the environment concurrently.
     unsafe { legacy::migrate_env_vars() };
     // Resolve the isolation root before reading any settings.
     let mut args = std::env::args_os().skip(1);
