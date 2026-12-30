@@ -799,3 +799,260 @@ async fn messages_classifier_routes_valid_labels_and_falls_back_safely() {
 async fn responses_classifier_routes_valid_labels_and_falls_back_safely() {
     classifier_matrix("openai-responses", "/v1/responses").await;
 }
+
+/// Injected reply: status, JSON body and extra headers.
+type Fault = (u16, String, Vec<(String, String)>);
+
+/// Upstream answering in its own protocol, with a switchable status and body,
+/// recording which request id reached it.
+struct ProtoMember {
+    addr: SocketAddr,
+    fault: Arc<Mutex<Option<Fault>>>,
+}
+
+async fn proto_upstream(
+    name: &'static str,
+    protocol: &'static str,
+    log: Arc<Mutex<Vec<(String, String)>>>,
+) -> ProtoMember {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fault: Arc<Mutex<Option<Fault>>> = Arc::new(Mutex::new(None));
+    let shared = Arc::clone(&fault);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let log = Arc::clone(&log);
+            let fault = shared.lock().unwrap().clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let start = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..start]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw.len() < start + len {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = String::from_utf8_lossy(&raw[start..]).into_owned();
+                let rid: String = body
+                    .split("rid:")
+                    .nth(1)
+                    .map(|r| {
+                        r.chars()
+                            .take_while(|c| c.is_ascii_alphanumeric())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                log.lock().unwrap().push((rid, name.to_owned()));
+                let (status, payload, extra) = fault.unwrap_or_else(|| {
+                    let text = format!("{name}-ok");
+                    let ok = match protocol {
+                        "anthropic" => serde_json::json!({"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":text}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}),
+                        "openai-responses" => serde_json::json!({"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"message","id":"m1","role":"assistant","status":"completed","content":[{"type":"output_text","text":text,"annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}),
+                        _ => serde_json::json!({"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}),
+                    };
+                    (200, ok.to_string(), Vec::new())
+                });
+                let mut head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+                    payload.len()
+                );
+                for (k, v) in extra {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(payload.as_bytes()).await;
+            });
+        }
+    });
+    ProtoMember { addr, fault }
+}
+
+/// Parent `failover [group/child, c]`, child `round-robin [a, b]`. The client
+/// protocol differs from every member's, so each answer is bridged. A 429 or a
+/// budget 422 from the child's chosen member moves to its sibling and cools the
+/// member down; once both are cooling, the parent falls back to C. Members
+/// outside the request's turn are untouched.
+async fn nested_cross_protocol_cooldown(route: &'static str) {
+    let member_protocol = if route == "/v1/messages" {
+        "openai-responses"
+    } else {
+        "anthropic"
+    };
+    let home = TempDir::new().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let a = proto_upstream("a", member_protocol, Arc::clone(&log)).await;
+    let b = proto_upstream("b", member_protocol, Arc::clone(&log)).await;
+    let c = proto_upstream("c", member_protocol, Arc::clone(&log)).await;
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let provider = |name: &str, url: SocketAddr| serde_json::json!({"name":name,"protocol":member_protocol,"base_url":format!("http://{url}"),"api_key":"synthetic","models":["m"]});
+    let config = serde_json::json!({"schema_version":1,"providers":{"a":provider("a",a.addr),"b":provider("b",b.addr),"c":provider("c",c.addr)},"groups":{
+        "child":{"name":"child","strategy":"round-robin","targets":[{"provider":"a","model":"m"},{"provider":"b","model":"m"}]},
+        "parent":{"name":"parent","strategy":"failover","targets":[{"provider":"group","model":"child"},{"provider":"c","model":"m"}]}
+    },"agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let (mut gw, addr) = gateway(home.path());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let body = |rid: &str| {
+        let text = format!("hello rid:{rid}");
+        if route == "/v1/messages" {
+            serde_json::json!({"model":"group/parent","max_tokens":16,"messages":[{"role":"user","content":text}]})
+        } else {
+            serde_json::json!({"model":"group/parent","input":text})
+        }
+    };
+    let send = |rid: &'static str| {
+        let req = client
+            .post(format!("http://{addr}{route}"))
+            .json(&body(rid));
+        async move {
+            let resp = req.send().await.unwrap();
+            let status = resp.status().as_u16();
+            let provider = resp
+                .headers()
+                .get("x-magpie-provider")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let text = resp.text().await.unwrap();
+            (status, provider, text)
+        }
+    };
+    let hits = |rid: &str| -> Vec<String> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(r, _)| r == rid)
+            .map(|(_, n)| n.clone())
+            .collect()
+    };
+    let cooled = || async {
+        let st: serde_json::Value = client
+            .get(format!("http://{addr}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        st["cooldowns"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|c| c["key"].as_str().unwrap_or("").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let ctx = |rid: &str| format!("{route} {rid}");
+    let shaped = |text: &str, who: &str| {
+        let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+        let want = format!("{who}-ok");
+        if route == "/v1/messages" {
+            v["type"] == "message" && v["content"][0]["text"] == want.as_str()
+        } else {
+            v["object"] == "response" && text.contains(&want)
+        }
+    };
+
+    // Turn 0 enters A: a 429 with retry-after moves to sibling B, bridged.
+    *a.fault.lock().unwrap() = Some((
+        429,
+        r#"{"error":{"type":"rate_limit_error","message":"rate limited"}}"#.into(),
+        vec![("retry-after".into(), "600".into())],
+    ));
+    let (status, provider, text) = send("r1").await;
+    assert_eq!(
+        (status, provider.as_str()),
+        (200, "b"),
+        "{} {text}",
+        ctx("r1")
+    );
+    assert!(shaped(&text, "b"), "{} {text}", ctx("r1"));
+    assert_eq!(hits("r1"), ["a", "b"], "{}", ctx("r1"));
+    assert!(
+        cooled().await.iter().any(|k| k.starts_with("a")),
+        "{}",
+        ctx("a cooldown")
+    );
+
+    // Turn 1 enters B: a budget 422 moves past cooling A to the parent's C.
+    *b.fault.lock().unwrap() = Some((
+        422,
+        r#"{"error":{"code":"budget_exceeded","message":"Budget has been exceeded"}}"#.into(),
+        Vec::new(),
+    ));
+    let (status, provider, text) = send("r2").await;
+    assert_eq!(
+        (status, provider.as_str()),
+        (200, "c"),
+        "{} {text}",
+        ctx("r2")
+    );
+    assert!(shaped(&text, "c"), "{} {text}", ctx("r2"));
+    assert_eq!(hits("r2"), ["b", "c"], "{}", ctx("r2"));
+    let keys = cooled().await;
+    assert!(
+        keys.iter().any(|k| k.starts_with("b")),
+        "{} {keys:?}",
+        ctx("b cooldown")
+    );
+
+    // Both child members cool down even after they recover: C answers alone.
+    *a.fault.lock().unwrap() = None;
+    *b.fault.lock().unwrap() = None;
+    for rid in ["r3", "r4"] {
+        let (status, provider, _) = send(rid).await;
+        assert_eq!((status, provider.as_str()), (200, "c"), "{}", ctx(rid));
+        assert_eq!(hits(rid), ["c"], "{}", ctx(rid));
+    }
+
+    // A validation 422 is not a budget refusal: no move, no cooldown on C.
+    *c.fault.lock().unwrap() = Some((
+        422,
+        r#"{"error":{"code":"invalid_parameter","message":"invalid input"}}"#.into(),
+        Vec::new(),
+    ));
+    let (status, _, _) = send("r5").await;
+    assert_eq!(status, 422, "{}", ctx("r5"));
+    assert_eq!(hits("r5"), ["c"], "{}", ctx("r5"));
+    assert!(
+        !cooled().await.iter().any(|k| k.starts_with("c")),
+        "{}",
+        ctx("c cooldown")
+    );
+    let _ = gw.kill();
+    let _ = gw.wait();
+}
+
+#[tokio::test]
+async fn messages_nested_group_cools_child_members_across_protocols() {
+    nested_cross_protocol_cooldown("/v1/messages").await;
+}
+
+#[tokio::test]
+async fn responses_nested_group_cools_child_members_across_protocols() {
+    nested_cross_protocol_cooldown("/v1/responses").await;
+}
