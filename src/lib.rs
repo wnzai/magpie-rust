@@ -2251,9 +2251,26 @@ fn prepare_value_with_model(
 }
 
 fn allows_keyless_loopback(cand: &registry::Candidate) -> bool {
-    cand.provider.auth == registry::AuthMode::ApiKey
-        && cand.provider.is_loopback()
-        && cand.provider.api_key_env.is_none()
+    if cand.provider.auth != registry::AuthMode::ApiKey || !cand.provider.is_loopback() {
+        return false;
+    }
+    let configured_env = |raw: &str| {
+        let trimmed = raw.trim();
+        trimmed.starts_with("env:") || trimmed.starts_with('$')
+    };
+    cand.provider.api_key_env.is_none()
+        && !cand.provider.api_key.as_deref().is_some_and(configured_env)
+        && !cand.provider.api_keys.iter().any(|key| configured_env(key))
+        && cand
+            .provider
+            .api_key
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty())
+        && cand
+            .provider
+            .api_keys
+            .iter()
+            .all(|key| key.trim().is_empty())
 }
 
 fn missing_credential(cand: &registry::Candidate) -> PrepError {
@@ -7241,6 +7258,30 @@ mod credential_regression_tests {
             };
             assert_eq!(err.describe().0, "missing_provider_credential");
         }
+    }
+
+    #[test]
+    fn loopback_env_key_pool_missing_is_rejected() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var("MAGPIE_TEST_MISSING_KEY") };
+        let sessions = sessions::SessionStore::open(Default::default());
+        let oauth = oauth::OAuthManager::new(None);
+        let mut cand = candidate(Protocol::Openai, AuthMode::ApiKey, "http://127.0.0.1:1");
+        cand.provider.api_key_env = None;
+        cand.provider.api_keys = vec!["env:MAGPIE_TEST_MISSING_KEY".into()];
+        let result = prepare_candidates_for_target(
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            &Bytes::from_static(br#"{"model":"test-model","messages":[]}"#),
+            None,
+            None,
+            &HeaderMap::new(),
+            None,
+            &cand,
+            &sessions,
+            &oauth,
+        );
+        assert!(matches!(result, Err(PrepError::MissingCredential(_))));
     }
 
     #[test]
