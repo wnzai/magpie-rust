@@ -98,10 +98,15 @@ async fn named_upstream(
 }
 
 fn gateway(home: &Path) -> (Child, String) {
+    gateway_with_args(home, &[])
+}
+
+fn gateway_with_args(home: &Path, args: &[&str]) -> (Child, String) {
     let mut c = clean(home);
     let mut child = c
         .arg("serve")
         .args(["--listen", "127.0.0.1:0", "--duplicate-window-ms", "0"])
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -197,23 +202,85 @@ async fn nested_group_keeps_child_round_robin_and_parent_rule_priority() {
             .send()
             .await
             .unwrap();
-        println!(
-            "nested status {} body {}",
-            response.status(),
-            response.text().await.unwrap_or_default()
-        );
+        assert!(response.status().is_success());
     }
     let image = serde_json::json!({"model":"group/parent","messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"http://image.invalid"}}]}]});
-    let _ = client
+    let response = client
         .post(format!("http://{addr}/v1/messages"))
         .json(&image)
         .send()
         .await
         .unwrap();
+    assert!(response.status().is_success());
+    for _ in 0..2 {
+        let response = client
+            .post(format!("http://{addr}/v1/messages"))
+            .json(&body())
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+    }
     let seq = log.lock().unwrap().clone();
-    println!("nested route sequence: {seq:?}");
-    assert_eq!(&seq[..3], ["a", "b", "a"]);
-    assert_eq!(seq[3], "c");
+    assert_eq!(seq, ["a", "b", "a", "c", "b", "a"]);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn nested_group_failures_fall_back_only_after_child_is_exhausted() {
+    let home = TempDir::new().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let a = named_upstream("a", 503, Arc::clone(&log)).await;
+    let b = named_upstream("b", 200, Arc::clone(&log)).await;
+    let c = named_upstream("c", 200, Arc::clone(&log)).await;
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let provider = |name: &str, url: SocketAddr| serde_json::json!({"name":name,"protocol":"anthropic","base_url":format!("http://{url}"),"api_key":"synthetic","models":["m"]});
+    let config = serde_json::json!({"schema_version":1,"providers":{"a":provider("a",a),"b":provider("b",b),"c":provider("c",c)},"groups":{
+        "child":{"name":"child","strategy":"round-robin","targets":[{"provider":"a","model":"m"},{"provider":"b","model":"m"}]},
+        "parent":{"name":"parent","strategy":"failover","targets":[{"provider":"group","model":"child"},{"provider":"c","model":"m"}]}
+    },"agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let (mut child, addr) = gateway_with_args(home.path(), &["--failover-on-5xx"]);
+    let response = reqwest::Client::new().post(format!("http://{addr}/v1/messages"))
+        .json(&serde_json::json!({"model":"group/parent","messages":[{"role":"user","content":"hello"}]}))
+        .send().await.unwrap();
+    assert!(response.status().is_success());
+    let seq = log.lock().unwrap().clone();
+    // One child member may fail, so the sibling recovers the request and C is untouched.
+    assert_eq!(seq, ["a", "b"]);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let home = TempDir::new().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let a = named_upstream("a", 503, Arc::clone(&log)).await;
+    let b = named_upstream("b", 503, Arc::clone(&log)).await;
+    let c = named_upstream("c", 200, Arc::clone(&log)).await;
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let provider = |name: &str, url: SocketAddr| serde_json::json!({"name":name,"protocol":"anthropic","base_url":format!("http://{url}"),"api_key":"synthetic","models":["m"]});
+    let config = serde_json::json!({"schema_version":1,"providers":{"a":provider("a",a),"b":provider("b",b),"c":provider("c",c)},"groups":{
+        "child":{"name":"child","strategy":"round-robin","targets":[{"provider":"a","model":"m"},{"provider":"b","model":"m"}]},
+        "parent":{"name":"parent","strategy":"failover","targets":[{"provider":"group","model":"child"},{"provider":"c","model":"m"}]}
+    },"agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let (mut child, addr) = gateway_with_args(home.path(), &["--failover-on-5xx"]);
+    let response = reqwest::Client::new().post(format!("http://{addr}/v1/messages"))
+        .json(&serde_json::json!({"model":"group/parent","messages":[{"role":"user","content":"hello"}]}))
+        .send().await.unwrap();
+    assert!(response.status().is_success());
+    let seq = log.lock().unwrap().clone();
+    assert_eq!(seq, ["a", "b", "c"]);
     let _ = child.kill();
     let _ = child.wait();
 }
