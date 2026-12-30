@@ -5185,37 +5185,29 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         next_meta.as_ref().is_some_and(|(np, nks, _)| {
                             *np == cand_provider_name && *nks != cand_key_slot
                         });
-                    let mut model_scoped_422 = false;
-                    let (response, reason) =
+                    let (response, reason, model_scoped_422) =
                         if (is_group || allow_5xx_replay || next_is_same_provider_key)
                             && next_meta.is_some()
                         {
-                            // A few providers use 422 for a model's exhausted quota pool.
-                            // Keep the body replayable while checking that wording so the
-                            // cooldown does not unnecessarily sideline the account's other
-                            // models.
-                            if status_code == 422
-                                && !response_media_type(response.headers())
-                                    .starts_with("text/event-stream")
-                            {
-                                let (replayed, peeked) = routes::peek_error_body(
+                            if status_code == 422 {
+                                routes::classify_for_failover_with_model(
                                     response,
+                                    next_is_same_provider_key || subscription_failover,
+                                    Duration::from_secs(timeout_secs),
+                                    Some(&cand_model),
+                                )
+                                .await
+                            } else {
+                                let (response, reason) = routes::classify_for_failover(
+                                    response,
+                                    next_is_same_provider_key || subscription_failover,
                                     Duration::from_secs(timeout_secs),
                                 )
                                 .await;
-                                response = replayed;
-                                model_scoped_422 = peeked.as_deref().is_some_and(|body| {
-                                    routes::model_scoped_limit(body, &cand_model)
-                                });
+                                (response, reason, false)
                             }
-                            routes::classify_for_failover(
-                                response,
-                                next_is_same_provider_key || subscription_failover,
-                                Duration::from_secs(timeout_secs),
-                            )
-                            .await
                         } else {
-                            (response, None)
+                            (response, None, false)
                         };
                     // Some subscription APIs report an exhausted allowance as HTTP 422
                     // instead of 429.  The classifier only marks that response when its
