@@ -90,12 +90,25 @@ pub fn stream(
             None => (None, Duration::ZERO, Duration::ZERO, VecDeque::new()),
         };
         loop {
+            // An upstream error event in the stream ends the reply the same
+            // way a broken connection does. When it can be resumed, hold it
+            // back and try; if that fails, the client gets it unchanged.
+            let mut held_error: Option<Chunk> = None;
             let err = match current.next().await {
                 Some(Ok(chunk)) => {
-                    if let Some(chunk) = view.pass(chunk) {
-                        yield Ok(chunk);
+                    if client.is_some()
+                        && !targets.is_empty()
+                        && view.can_resume()
+                        && is_error_event(proto, &chunk.bytes)
+                    {
+                        held_error = Some(chunk);
+                        io::Error::other("upstream_error_event")
+                    } else {
+                        if let Some(chunk) = view.pass(chunk) {
+                            yield Ok(chunk);
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 None => return,
                 Some(Err(err)) => err,
@@ -133,6 +146,10 @@ pub fn stream(
             if resumed {
                 continue;
             }
+            if let Some(chunk) = held_error {
+                yield Ok(chunk);
+                return;
+            }
             yield Ok(Chunk::from(error_event(proto, &reason, view.tools)));
             yield Err(err);
             return;
@@ -151,6 +168,18 @@ fn resumable(reason: &str) -> bool {
             | "invalid_responses_sse"
             | "empty_tool_calls"
     ) && !reason.contains("tool")
+}
+
+/// An SSE event that reports an upstream error inside a 200 stream.
+fn is_error_event(proto: Proto, bytes: &[u8]) -> bool {
+    let Some(ev) = parse(bytes) else {
+        return false;
+    };
+    match proto {
+        Proto::Chat => ev.data.get("error").is_some_and(|e| !e.is_null()),
+        Proto::Messages => ev.data["type"] == "error" || ev.name.as_deref() == Some("error"),
+        Proto::Responses => matches!(ev.data["type"].as_str(), Some("error" | "response.failed")),
+    }
 }
 
 fn error_event(proto: Proto, reason: &str, tools: bool) -> Bytes {

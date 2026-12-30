@@ -6358,6 +6358,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     }
                     state.history.lock().unwrap().current =
                         Some(target.origin().ascii_serialization());
+                    // Same-protocol passthrough: a cut reply may be resumed on
+                    // this upstream with the same headers and body.
+                    if state.config.stream_resume
+                        && active_mode.is_none()
+                        && parts.method == Method::POST
+                        && let Ok(url) = Url::parse(&format!(
+                            "{}{}",
+                            target.as_str().trim_end_matches('/'),
+                            req_path
+                        ))
+                    {
+                        let mut headers = req_headers.clone();
+                        headers.remove(header::CONTENT_LENGTH);
+                        resume_targets.push(resume::Target {
+                            label: target.origin().ascii_serialization(),
+                            url,
+                            headers,
+                            body: req_body.clone(),
+                        });
+                    }
                     break (
                         UpstreamOutcome::Streaming(response, decoding),
                         target.origin().ascii_serialization(),
