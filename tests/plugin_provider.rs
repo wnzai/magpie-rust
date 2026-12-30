@@ -93,7 +93,7 @@ async fn anonymous_provider_uses_only_the_declared_loopback_api() {
             r#"
         export default () => ({{
           config(c) {{ c.provider.demo = {{ api:"http://{address}/v1", models:{{echo:{{}}}} }} }},
-          auth: {{ provider:"demo", loader() {{ throw Error("unexpected login") }} }}
+          auth: {{ provider:"demo", methods:[{{type:"api",label:"private"}},{{type:"oauth",authorize() {{ throw Error() }} }}], loader() {{ throw Error("unexpected login") }} }}
         }})
     "#
         ),
@@ -115,6 +115,11 @@ async fn anonymous_provider_uses_only_the_declared_loopback_api() {
     )
     .await;
     cli(home, &["host", "enable", "--name", "fixture"]).await;
+    let methods = cli(home, &["host", "auth-methods", "--name", "fixture"]).await;
+    assert_eq!(
+        methods,
+        json!({"providers":[{"provider":"demo","methods":["api","oauth"]}]})
+    );
     let mut host = command(home);
     host.args([
         "plugin",
@@ -177,7 +182,7 @@ async fn provider_host_through_existing_plugin_routes() {
           auth: {provider:"demo", async loader(getAuth) {
             writeFileSync(MARKER,String(process.pid))
             const {key} = await getAuth()
-            return {fetch: async (url, init) => {
+            return {baseURL:"",fetch: async (url, init) => {
               appendFileSync(CALLS, url + "\n")
               const body = JSON.parse(init.body)
               if (url === "http://127.0.0.1:1/v1/messages") {

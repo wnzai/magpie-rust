@@ -86,6 +86,8 @@ A failover group can try a backup on HTTP 429. By default, a POST that returns 5
 
 ## MCP and local plugins · v0.14.7
 
+[Magpie compatibility and provider tests · 与原版 Magpie 的差距清单](docs/magpie-parity.md)
+
 Connect six MCP clients without Bun. Install Bun separately to run reviewed tools, Chat providers or middleware.
 
 **[→ Try Calc with Claude Code or OpenWork](docs/calc-quickstart.md)**

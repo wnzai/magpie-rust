@@ -157,6 +157,8 @@ pub(super) enum Command {
     /// Manage explicit read-only skills:read authorization for a local plugin.
     #[command(subcommand)]
     Skills(skills::Command),
+    /// List sign-in method types from an enabled plugin without starting login.
+    AuthMethods(Named),
     /// Serve a trusted provider plugin on loopback Chat and Responses endpoints.
     Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
@@ -510,6 +512,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             mcp::serve(&plugin.name, timeout, reuse_idle_ms).await?;
             Ok(Value::Null)
         }
+        Command::AuthMethods(plugin) => provider::auth_methods(plugin).await,
         Command::Serve(options) => provider::serve(options).await,
         command => edit(&state_path()?, command),
     }
