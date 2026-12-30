@@ -320,18 +320,18 @@ fn parse_magpie_providers(
         let name = match sanitize_provider_name(raw_name) {
             Ok(n) => n,
             Err(err) => {
-                warnings.push(format!("entry '{}' skipped: {err}", raw_name));
+                warnings.push(format!("entry '{raw_name}' skipped: {err}"));
                 continue;
             }
         };
         if seen_names.iter().any(|existing| existing == &name) {
-            warnings.push(format!("duplicate provider '{}' in source ignored", name));
+            warnings.push(format!("duplicate provider '{name}' in source ignored"));
             continue;
         }
         let (protocol, base_url) = match parse_protocol_and_url(obj) {
             Ok(v) => v,
             Err(err) => {
-                warnings.push(format!("provider '{}' skipped: {err}", name));
+                warnings.push(format!("provider '{name}' skipped: {err}"));
                 continue;
             }
         };

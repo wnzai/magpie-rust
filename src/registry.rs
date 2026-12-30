@@ -2604,10 +2604,7 @@ pub fn run_profile(cmd: ProfileCmd, home: Option<PathBuf>) -> Result<(), String>
                 reg.active_profile = Some(name.clone());
                 Ok((true, count))
             })?;
-            println!(
-                "Saved profile '{}' with {} agent route(s)",
-                name, route_count
-            );
+            println!("Saved profile '{name}' with {route_count} agent route(s)");
             Ok(())
         }
         ProfileCmd::Use { name, no_wire } => {

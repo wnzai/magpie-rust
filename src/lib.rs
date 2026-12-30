@@ -2250,6 +2250,12 @@ fn prepare_value_with_model(
     Some(v)
 }
 
+fn allows_keyless_loopback(cand: &registry::Candidate) -> bool {
+    cand.provider.auth == registry::AuthMode::ApiKey
+        && cand.provider.is_loopback()
+        && cand.provider.api_key_env.is_none()
+}
+
 fn missing_credential(cand: &registry::Candidate) -> PrepError {
     PrepError::MissingCredential(
         cand.provider
@@ -2490,7 +2496,7 @@ fn prepare_candidate_with_key(
                     clean_oauth_headers(idem)
                 } else if let Some(key) = provider_key {
                     openai_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
-                } else if cand.provider.is_loopback() {
+                } else if allows_keyless_loopback(cand) {
                     openai_noauth_headers(idem)
                 } else {
                     return Err(missing_credential(cand));
@@ -2549,7 +2555,7 @@ fn prepare_candidate_with_key(
                 h.insert("x-api-key", val);
                 h.remove(header::AUTHORIZATION);
             } else if cand.provider.auth == registry::AuthMode::ApiKey {
-                if cand.provider.is_loopback() {
+                if allows_keyless_loopback(cand) {
                     h.remove("x-api-key");
                     h.remove(header::AUTHORIZATION);
                 } else {
@@ -2606,7 +2612,7 @@ fn prepare_candidate_with_key(
                 h.insert(header::AUTHORIZATION, val);
                 h.remove("x-api-key");
             } else if cand.provider.auth == registry::AuthMode::ApiKey {
-                if cand.provider.is_loopback() {
+                if allows_keyless_loopback(cand) {
                     h.remove("x-api-key");
                     h.remove(header::AUTHORIZATION);
                 } else {
@@ -2671,7 +2677,7 @@ fn prepare_candidate_with_key(
                 h.insert(header::AUTHORIZATION, val);
                 h.remove("x-api-key");
             } else if cand.provider.auth == registry::AuthMode::ApiKey {
-                if cand.provider.is_loopback() {
+                if allows_keyless_loopback(cand) {
                     h.remove("x-api-key");
                     h.remove(header::AUTHORIZATION);
                 } else {
@@ -2703,7 +2709,7 @@ fn prepare_candidate_with_key(
                 clean_oauth_headers(idem)
             } else if let Some(key) = provider_key {
                 openai_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
-            } else if cand.provider.is_loopback() {
+            } else if allows_keyless_loopback(cand) {
                 openai_noauth_headers(idem)
             } else {
                 return Err(missing_credential(cand));
@@ -2772,7 +2778,7 @@ fn prepare_candidate_with_key(
                 clean_oauth_headers(idem)
             } else if let Some(key) = provider_key {
                 openai_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
-            } else if cand.provider.is_loopback() {
+            } else if allows_keyless_loopback(cand) {
                 openai_noauth_headers(idem)
             } else {
                 return Err(missing_credential(cand));
@@ -4897,7 +4903,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             state.usage_ledger.record_failover(&cand_ctx, status_code);
                             let from_label = match cand_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
-                                    format!("{}#key{slot}/{total}", cand_provider_name)
+                                    format!("{cand_provider_name}#key{slot}/{total}")
                                 }
                                 _ => cand_provider_name.clone(),
                             };
@@ -4905,7 +4911,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             last_failover_reason = Some(reason.to_owned());
                             let to_label = match next_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
-                                    format!("{}#key{slot}/{total}", next_provider)
+                                    format!("{next_provider}#key{slot}/{total}")
                                 }
                                 _ => next_provider.clone(),
                             };
@@ -4997,7 +5003,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             state.usage_ledger.record_failover(&cand_ctx, 502);
                             let from_label = match cand_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
-                                    format!("{}#key{slot}/{total}", cand_provider_name)
+                                    format!("{cand_provider_name}#key{slot}/{total}")
                                 }
                                 _ => cand_provider_name.clone(),
                             };
@@ -5005,7 +5011,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             last_failover_reason = Some(reason.to_owned());
                             let to_label = match next_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
-                                    format!("{}#key{slot}/{total}", next_provider)
+                                    format!("{next_provider}#key{slot}/{total}")
                                 }
                                 _ => next_provider.clone(),
                             };
@@ -5127,7 +5133,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         state.usage_ledger.record_failover(&cand_ctx, 502);
                                         let from_label = match cand_key_slot {
                                             Some((slot, total)) if next_is_same_provider_key => {
-                                                format!("{}#key{slot}/{total}", cand_provider_name)
+                                                format!("{cand_provider_name}#key{slot}/{total}")
                                             }
                                             _ => cand_provider_name.clone(),
                                         };
@@ -5135,7 +5141,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         last_failover_reason = Some(reason.to_owned());
                                         let to_label = match next_key_slot {
                                             Some((slot, total)) if next_is_same_provider_key => {
-                                                format!("{}#key{slot}/{total}", next_provider)
+                                                format!("{next_provider}#key{slot}/{total}")
                                             }
                                             _ => next_provider.clone(),
                                         };
@@ -5224,7 +5230,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     state.usage_ledger.record_failover(&cand_ctx, 502);
                                     let from_label = match cand_key_slot {
                                         Some((slot, total)) if next_is_same_provider_key => {
-                                            format!("{}#key{slot}/{total}", cand_provider_name)
+                                            format!("{cand_provider_name}#key{slot}/{total}")
                                         }
                                         _ => cand_provider_name.clone(),
                                     };
@@ -5232,7 +5238,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     last_failover_reason = Some(reason.to_owned());
                                     let to_label = match next_key_slot {
                                         Some((slot, total)) if next_is_same_provider_key => {
-                                            format!("{}#key{slot}/{total}", next_provider)
+                                            format!("{next_provider}#key{slot}/{total}")
                                         }
                                         _ => next_provider.clone(),
                                     };
@@ -7203,6 +7209,41 @@ mod credential_regression_tests {
     }
 
     #[test]
+    fn explicit_missing_key_env_is_rejected_for_loopback_routes() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var("MAGPIE_TEST_MISSING_KEY") };
+        let sessions = sessions::SessionStore::open(Default::default());
+        let oauth = oauth::OAuthManager::new(None);
+        for protocol in [
+            Protocol::Anthropic,
+            Protocol::Openai,
+            Protocol::OpenaiResponses,
+        ] {
+            let mut cand = candidate(protocol, AuthMode::ApiKey, "http://127.0.0.1:1");
+            cand.provider.api_key_env = Some("MAGPIE_TEST_MISSING_KEY".into());
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", HeaderValue::from_static("client-secret"));
+            let result = prepare_candidates_for_target(
+                route(protocol),
+                route(protocol),
+                &Bytes::from_static(br#"{"model":"test-model","messages":[]}"#),
+                None,
+                None,
+                &headers,
+                None,
+                &cand,
+                &sessions,
+                &oauth,
+            );
+            let err = match result {
+                Ok(_) => panic!("loopback route accepted missing explicit api_key_env"),
+                Err(err) => err,
+            };
+            assert_eq!(err.describe().0, "missing_provider_credential");
+        }
+    }
+
+    #[test]
     fn configured_key_overrides_both_client_auth_headers_for_json_and_sse_bodies() {
         let _guard = ENV_LOCK.lock().unwrap();
         unsafe { std::env::set_var("MAGPIE_TEST_MISSING_KEY", "provider-secret") };
@@ -7295,7 +7336,8 @@ mod credential_regression_tests {
                 headers.get(header::AUTHORIZATION)
             );
 
-            let local = candidate(protocol, AuthMode::ApiKey, "http://127.0.0.1:9");
+            let mut local = candidate(protocol, AuthMode::ApiKey, "http://127.0.0.1:9");
+            local.provider.api_key_env = None;
             let out = prepare_candidates_for_target(
                 route(protocol),
                 route(protocol),

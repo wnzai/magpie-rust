@@ -47,7 +47,7 @@ fn output_retry_etxtbsy(cmd: &mut Command) -> Output {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(err) => panic!("failed to execute command {:?}: {err}", cmd),
+            Err(err) => panic!("failed to execute command {cmd:?}: {err}"),
         }
     }
 }
@@ -61,7 +61,7 @@ fn spawn_retry_etxtbsy(cmd: &mut Command) -> Child {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(err) => panic!("failed to spawn command {:?}: {err}", cmd),
+            Err(err) => panic!("failed to spawn command {cmd:?}: {err}"),
         }
     }
 }
