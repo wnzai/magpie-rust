@@ -3701,6 +3701,56 @@ fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
         .unwrap_or_else(|| text_tokens(&String::from_utf8_lossy(raw)))
 }
 
+async fn classify_group_intent(
+    reg: &registry::Registry,
+    group_name: &str,
+    body: &Value,
+) -> Option<String> {
+    let group = reg.groups.get(group_name)?;
+    let classifier = group.classifier.as_deref()?;
+    let (provider_name, model) = classifier.split_once('/')?;
+    if provider_name == "group" || provider_name == group_name {
+        return None;
+    }
+    let provider = reg.providers.get(provider_name)?.clone();
+    if !provider.enabled {
+        return None;
+    }
+    let text = serde_json::to_string(body).ok()?;
+    let url = upstream_url(&provider.base_url)
+        .ok()?
+        .join("v1/messages")
+        .ok()?;
+    let payload = json!({"model": model, "max_tokens": 32, "messages": [{"role": "user", "content": format!("Classify this synthetic request into one intent name only:\n{text}")} ]});
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .ok()?;
+    let mut request = client.post(url).json(&payload);
+    if let Some(key) = provider.resolve_api_key() {
+        request = request.header("x-api-key", key);
+    }
+    let response = request.send().await.ok()?.error_for_status().ok()?;
+    let value: Value = response.json().await.ok()?;
+    let raw = value["content"][0]["text"]
+        .as_str()
+        .or_else(|| value["output_text"].as_str())
+        .or_else(|| value["text"].as_str())?
+        .trim();
+    group
+        .rules
+        .iter()
+        .filter_map(|rule| rule.intent.as_deref())
+        .find(|intent| {
+            raw.eq_ignore_ascii_case(intent)
+                || raw
+                    .to_ascii_lowercase()
+                    .contains(&intent.to_ascii_lowercase())
+        })
+        .map(str::to_owned)
+}
+
 async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response {
     let req_started = Instant::now();
     let (parts, body) = request.into_parts();
@@ -4410,6 +4460,23 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
 
         if let Some(spec) = target_spec {
+            let automatic_intent = if requested_intent.is_none() {
+                spec.strip_prefix("group/")
+                    .and_then(|name| {
+                        reg_snap
+                            .groups
+                            .get(name)
+                            .and_then(|g| g.classifier.as_ref())
+                            .map(|_| name.to_owned())
+                    })
+                    .and_then(|name| parsed_json_body.as_ref().map(|body| (name, body.clone())))
+            } else {
+                None
+            };
+            let automatic_intent = match automatic_intent {
+                Some((name, body)) => classify_group_intent(&reg_snap, &name, &body).await,
+                None => None,
+            };
             let effort_hint = headers
                 .get("x-magpie-effort")
                 .and_then(|v| v.to_str().ok())
@@ -4419,7 +4486,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         .and_then(|v| v.get("reasoning_effort").and_then(|v| v.as_str()))
                 });
             let rule_context = registry::RuleContext {
-                intent: requested_intent.as_deref(),
+                intent: requested_intent.as_deref().or(automatic_intent.as_deref()),
                 tokens: routing_token_estimate(parsed_json_body.as_ref(), &body),
                 images: body.windows(5).any(|w| w.eq_ignore_ascii_case(b"image")),
                 effort: effort_hint,

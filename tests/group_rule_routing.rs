@@ -166,9 +166,14 @@ async fn messages_and_responses_route_rule_hits_and_fallbacks() {
     }
     let ac = a.load(Ordering::SeqCst);
     let bc = b.load(Ordering::SeqCst);
-    println!("synthetic upstream counts anthropic={ac} openai={bc}");
-    assert!(ac >= 2, "fallback upstream should receive plain requests");
-    assert!(bc >= 2, "image rule upstream should receive image requests");
+    assert_eq!(
+        ac, 4,
+        "two explicit classifier calls plus two fallback requests"
+    );
+    assert_eq!(
+        bc, 2,
+        "one image-rule request per protocol, with no retries"
+    );
     let _ = child.kill();
     let _ = child.wait();
 }
