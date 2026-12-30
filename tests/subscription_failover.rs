@@ -169,6 +169,8 @@ enum Fault {
     UsageLimit,
     Budget422,
     Bad422,
+    Budget422Stream,
+    Bad422Stream,
     ServerError,
     BadGateway,
     Overloaded,
@@ -187,6 +189,8 @@ impl Fault {
             Fault::UsageLimit => "usage_limit",
             Fault::Budget422 => "budget_422",
             Fault::Bad422 => "bad_422",
+            Fault::Budget422Stream => "budget_422_stream",
+            Fault::Bad422Stream => "bad_422_stream",
             Fault::ServerError => "500",
             Fault::BadGateway => "502",
             Fault::Overloaded => "503",
@@ -279,7 +283,9 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
             400,
             json!({"error": {"message": "Unsupported parameter: 'frobnicate'.", "type": "invalid_request_error", "param": "frobnicate", "code": "unsupported_parameter"}}),
         ),
-        (Fault::Ok | Fault::SlowHeaders, _) => unreachable!(),
+        (Fault::Ok | Fault::SlowHeaders | Fault::Budget422Stream | Fault::Bad422Stream, _) => {
+            unreachable!()
+        }
     };
     (
         StatusCode::from_u16(status).unwrap(),
@@ -445,6 +451,18 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
             let fault = *f.lock().unwrap();
             match fault {
                 Fault::Ok => success(&path, &body, "sub-ok", kind == Kind::Codex),
+                Fault::Budget422Stream => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from("data: {\"error\":{\"message\":\"Budget has been exceeded\"}}\n\n"),
+                )
+                    .into_response(),
+                Fault::Bad422Stream => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from("data: {\"error\":{\"message\":\"invalid input\"}}\n\n"),
+                )
+                    .into_response(),
                 Fault::SlowHeaders => {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     success(&path, &body, "sub-late", kind == Kind::Codex)
@@ -915,6 +933,8 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
     for (fault, expect_backup, expect_reason) in [
         (Fault::Budget422, true, "quota_exhausted"),
         (Fault::Bad422, false, ""),
+        (Fault::Budget422Stream, true, "quota_exhausted"),
+        (Fault::Bad422Stream, false, ""),
     ] {
         let home = tempfile::tempdir().unwrap();
         let primary = spawn_subscription(Kind::Claude).await;
@@ -953,7 +973,8 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
         );
         let gw = Gateway::start(home.path(), &[]).await;
         let before = backup_hits.load(Ordering::SeqCst);
-        let first = send(&gw, Route::Chat, "group/quota-422", false).await;
+        let stream = matches!(fault, Fault::Budget422Stream | Fault::Bad422Stream);
+        let first = send(&gw, Route::Chat, "group/quota-422", stream).await;
         assert_eq!(first.status, if expect_backup { 200 } else { 422 });
         if expect_backup {
             assert_eq!(first.provider, "backup-key");
@@ -966,9 +987,9 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
         );
         let cooled = cooldown_keys(&gw).await;
         assert_eq!(
-            cooled
-                .iter()
-                .any(|(key, reason)| key == "primary-key" && reason == "quota_exhausted"),
+            cooled.iter().any(|(key, reason)| {
+                key.starts_with("primary-key") && reason == "quota_exhausted"
+            }),
             expect_backup,
             "fault={fault:?} cooldown state mismatch"
         );
@@ -976,7 +997,7 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
         if expect_backup {
             *primary.fault.lock().unwrap() = Fault::Ok;
             let before = backup_hits.load(Ordering::SeqCst);
-            let second = send(&gw, Route::Chat, "group/quota-422", false).await;
+            let second = send(&gw, Route::Chat, "group/quota-422", stream).await;
             assert_eq!(second.status, 200);
             assert_eq!(second.provider, "backup-key");
             assert!(backup_hits.load(Ordering::SeqCst) > before);

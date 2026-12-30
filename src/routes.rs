@@ -157,17 +157,19 @@ pub async fn classify_for_failover(
         400 | 409 if subscription => None,
         _ => return (response, None),
     };
-    if reason.is_some()
-        || response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.trim()
-                    .to_ascii_lowercase()
-                    .starts_with("text/event-stream")
-            })
-    {
+    let is_event_stream = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        });
+    // A few upstreams encode pre-output budget refusals as a 422 SSE frame.
+    // Inspect that bounded body like a JSON 422, while preserving normal SSE
+    // responses and ordinary validation errors byte-for-byte.
+    if (reason.is_some() || is_event_stream) && !(status == 422 && is_event_stream) {
         let reason = reason.or((status == 403 && subscription).then_some("http_403"));
         return (response, reason);
     }
