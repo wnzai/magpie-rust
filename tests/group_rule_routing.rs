@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -53,6 +53,40 @@ async fn upstream(counter: Arc<AtomicUsize>) -> SocketAddr {
                 let body = br#"{"id":"synthetic","type":"message","content":[],"output":[]}"#;
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+            });
+        }
+    });
+    addr
+}
+
+async fn named_upstream(
+    name: &'static str,
+    status: u16,
+    log: Arc<Mutex<Vec<String>>>,
+) -> SocketAddr {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                if stream.read(&mut buf).await.unwrap_or(0) > 0 {
+                    log.lock().unwrap().push(name.to_owned());
+                }
+                let body = br#"{"id":"synthetic","type":"message","content":[],"output":[]}"#;
+                let reason = if status == 200 {
+                    "OK"
+                } else {
+                    "Service Unavailable"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes()).await;
@@ -130,6 +164,56 @@ async fn messages_and_responses_route_rule_hits_and_fallbacks() {
     println!("synthetic upstream counts anthropic={ac} openai={bc}");
     assert!(ac >= 2, "fallback upstream should receive plain requests");
     assert!(bc >= 2, "image rule upstream should receive image requests");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test]
+async fn nested_group_keeps_child_round_robin_and_parent_rule_priority() {
+    let home = TempDir::new().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let a = named_upstream("a", 200, Arc::clone(&log)).await;
+    let b = named_upstream("b", 200, Arc::clone(&log)).await;
+    let c = named_upstream("c", 200, Arc::clone(&log)).await;
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let provider = |name: &str, url: SocketAddr| serde_json::json!({"name":name,"protocol":"anthropic","base_url":format!("http://{url}"),"api_key":"synthetic","models":["m"]});
+    let config = serde_json::json!({"schema_version":1,"providers":{"a":provider("a",a),"b":provider("b",b),"c":provider("c",c)},"groups":{
+        "child":{"name":"child","strategy":"round-robin","targets":[{"provider":"a","model":"m"},{"provider":"b","model":"m"}]},
+        "parent":{"name":"parent","strategy":"failover","classifier":"a/m","rules":[{"use":"c/m","images":true}],"targets":[{"provider":"group","model":"child"},{"provider":"c","model":"m"}]}
+    },"agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let (mut child, addr) = gateway(home.path());
+    let client = reqwest::Client::new();
+    let body = || serde_json::json!({"model":"group/parent","messages":[{"role":"user","content":"hello"}]});
+    for _ in 0..3 {
+        let response = client
+            .post(format!("http://{addr}/v1/messages"))
+            .json(&body())
+            .send()
+            .await
+            .unwrap();
+        println!(
+            "nested status {} body {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        );
+    }
+    let image = serde_json::json!({"model":"group/parent","messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"http://image.invalid"}}]}]});
+    let _ = client
+        .post(format!("http://{addr}/v1/messages"))
+        .json(&image)
+        .send()
+        .await
+        .unwrap();
+    let seq = log.lock().unwrap().clone();
+    println!("nested route sequence: {seq:?}");
+    assert_eq!(&seq[..3], ["a", "b", "a"]);
+    assert_eq!(seq[3], "c");
     let _ = child.kill();
     let _ = child.wait();
 }
