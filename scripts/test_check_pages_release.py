@@ -27,11 +27,15 @@ def start_mock_api(releases: dict[str, dict | None]) -> tuple[ThreadingHTTPServe
 
         def do_GET(self):
             prefix = "/repos/wnzai/magpie-rust/releases/tags/"
-            if not self.path.startswith(prefix):
+            latest = "/repos/wnzai/magpie-rust/releases/latest"
+            if self.path == latest:
+                tag = "latest"
+            elif self.path.startswith(prefix):
+                tag = self.path[len(prefix):]
+            else:
                 self.send_response(404)
                 self.end_headers()
                 return
-            tag = self.path[len(prefix) :]
             payload = releases.get(tag)
             if payload is None:
                 self.send_response(404)
@@ -185,6 +189,19 @@ class PagesReleaseGateTests(unittest.TestCase):
                 ready, reasons = gate.evaluate_release_readiness(reqs, api_base=base)
                 self.assertFalse(ready)
                 self.assertIn("incomplete asset", "; ".join(reasons))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_latest_download_asset_missing_is_deferred(self):
+        with self._make_site("v0.9.5", 22) as td:
+            path = pathlib.Path(td) / "index.html"
+            path.write_text(path.read_text(encoding="utf-8") + "\n<a href=\"https://github.com/wnzai/magpie-rust/releases/latest/download/magpie-rust-linux-arm64.tar.gz\">arm64</a>", encoding="utf-8")
+            srv, base = start_mock_api({"v0.9.5": full_release("v0.9.5", 22), "latest": full_release("v0.9.5", 22, omit={"magpie-rust-linux-arm64.tar.gz"})})
+            try:
+                ready, reasons = gate.evaluate_release_readiness(gate.extract_requirements(pathlib.Path(td)), api_base=base)
+                self.assertFalse(ready)
+                self.assertIn("latest release missing asset", "; ".join(reasons))
             finally:
                 srv.shutdown()
                 srv.server_close()

@@ -24,6 +24,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_REPO = "wnzai/magpie-rust"
 DEFAULT_API_BASE = "https://api.github.com"
 
+LATEST_RELEASE = "__latest__"
+
 CLI_INSTALL_ASSETS = (
     "magpie-rust-macos-arm64.tar.gz",
     "magpie-rust-macos-arm64.tar.gz.sha256",
@@ -49,6 +51,9 @@ def extract_requirements(
     install_re = re.compile(
         rf"https://raw\.githubusercontent\.com/{escaped_repo}/(v[0-9]+\.[0-9]+\.[0-9]+)/scripts/install\.sh"
     )
+    latest_download_re = re.compile(
+        rf"https://github\.com/{escaped_repo}/releases/latest/download/([A-Za-z0-9._-]+)"
+    )
 
     requirements: dict[str, set[str]] = {}
     for rel in ("index.html", "languages.js"):
@@ -56,6 +61,11 @@ def extract_requirements(
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
+        for asset in latest_download_re.findall(text):
+            assets = requirements.setdefault(LATEST_RELEASE, set())
+            assets.add(asset)
+            if asset.endswith(".apk"):
+                assets.add(f"{asset}.sha256")
         for tag, asset in download_re.findall(text):
             assets = requirements.setdefault(tag, set())
             assets.add(asset)
@@ -75,7 +85,8 @@ def fetch_release(
     token: str | None = None,
     timeout: float = 15.0,
 ) -> tuple[int, dict[str, Any] | None]:
-    url = f"{api_base.rstrip('/')}/repos/{repo}/releases/tags/{tag}"
+    endpoint = "latest" if tag == LATEST_RELEASE else f"tags/{tag}"
+    url = f"{api_base.rstrip('/')}/repos/{repo}/releases/{endpoint}"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "magpie-rust-pages-release-gate",
@@ -117,13 +128,16 @@ def evaluate_release_readiness(
             timeout=timeout,
         )
         if status == 404 or release is None:
-            reasons.append(f"release {tag} is not published yet (HTTP 404)")
+            label = "latest release" if tag == LATEST_RELEASE else f"release {tag}"
+            reasons.append(f"{label} is not published yet (HTTP 404)")
             continue
         if release.get("draft"):
-            reasons.append(f"release {tag} is still a draft")
+            label = "latest release" if tag == LATEST_RELEASE else f"release {tag}"
+            reasons.append(f"{label} is still a draft")
             continue
         if release.get("prerelease"):
-            reasons.append(f"release {tag} is marked as prerelease")
+            label = "latest release" if tag == LATEST_RELEASE else f"release {tag}"
+            reasons.append(f"{label} is marked as prerelease")
             continue
 
         uploaded: dict[str, dict[str, Any]] = {}
@@ -147,9 +161,11 @@ def evaluate_release_readiness(
                 incomplete.append(f"{asset}(state={state},size={size})")
 
         if missing:
-            reasons.append(f"release {tag} missing asset(s): {', '.join(missing)}")
+            label = "latest release" if tag == LATEST_RELEASE else f"release {tag}"
+            reasons.append(f"{label} missing asset(s): {', '.join(missing)}")
         if incomplete:
-            reasons.append(f"release {tag} incomplete asset(s): {', '.join(incomplete)}")
+            label = "latest release" if tag == LATEST_RELEASE else f"release {tag}"
+            reasons.append(f"{label} incomplete asset(s): {', '.join(incomplete)}")
 
     return len(reasons) == 0, reasons
 
