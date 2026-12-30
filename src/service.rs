@@ -50,7 +50,9 @@ fn paths() -> (PathBuf, PathBuf, PathBuf) {
     let logs = h.join(".local/share/magpie-rust/logs");
     (root.join(name), logs.join("service.log"), logs)
 }
-pub(crate) fn installed() -> bool { paths().0.exists() }
+pub(crate) fn installed() -> bool {
+    paths().0.exists()
+}
 fn plist(_path: &Path, log: &Path, exe: &Path) -> String {
     let home = home_dir();
     format!(
