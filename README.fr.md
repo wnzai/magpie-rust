@@ -464,7 +464,7 @@ Les clients interprètent 429 comme une limitation de débit et réessaient ou m
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | Port occupé. Arrêtez l’autre processus ou modifiez le port et l’URL du client. `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | Retirez le suffixe `/v1`. `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | Démarrez le serveur ou corrigez son URL. Pour réessayer `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 1048576 ...` | Résumez la conversation ou augmentez la limite (premier échange Claude Code ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
+| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Résumez la conversation ou augmentez la limite (premier échange Claude Code ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | Quota épuisé. Utilisez un nouvel ID ou augmentez les limites. `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | Quatre envois identiques en 2 s. Vérifiez la boucle de tentatives, augmentez le seuil ou désactivez la détection. `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | Corrigez la valeur et ne répétez pas l’en-tête. `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -497,7 +497,7 @@ Priorité décroissante — CLI → `MAGPIE_RUST_*` → `$MAGPIE_RUST_CONFIG` (`
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | obligatoire |
 | `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off` (direct par défaut ; `env` utilise `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` ou une URL `http://`/`https://`, sans SOCKS, loopback toujours direct, persisté par `up`) |
-| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
+| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 33,554,432 (32 MiB) |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |
 | `--duplicate-window-ms` | `MAGPIE_RUST_DUPLICATE_WINDOW_MS` | 2,000 (0 pour désactiver) |

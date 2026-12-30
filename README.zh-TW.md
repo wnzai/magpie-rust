@@ -447,7 +447,7 @@ magpie-rust serve
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | 必填 |
 | `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off`（預設直連；支援 `env`、`off` 或 `http://`/`https://` 代理 URL，不含 SOCKS；本機回送位址永遠略過代理，`up` 會持久化此設定） |
-| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
+| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 33,554,432 (32 MiB) |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |
 | `--duplicate-window-ms` | `MAGPIE_RUST_DUPLICATE_WINDOW_MS` | 2,000（0 表示關閉） |
@@ -503,7 +503,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | 連接埠被佔用。停止其他程序，或使用 `--listen 127.0.0.1:<port>` 並更新用戶端地址。 |
 | `drop the trailing /v1: clients already send /v1/... paths` | 刪除上游地址末尾的 `/v1`。 |
 | stderr `upstream_unreachable` at start; client shows `502 Magpie-Rust: could not connect to the upstream ...` | 啟動上游或修正 `--upstream`，需要重試時使用 `--retries 2 --max-attempts 3`。 |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 1048576 ...` | 壓縮會話或調高 `--max-request-bytes`（最高 64 MiB）。Claude Code 首輪就約 90 KB。 |
+| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | 壓縮會話或調高 `--max-request-bytes`（最高 64 MiB）。Claude Code 首輪就約 90 KB。 |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | 更換 `X-Magpie-Task-Id`，或調高 `--max-task-requests` / `--max-task-input-bytes`。 |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | 2 秒內提交了 4 次相同請求。檢查重試迴圈，調高 `--max-identical-requests` 或用 `--duplicate-window-ms 0` 關閉檢測。 |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | 檢查任務識別碼是否合法，確保請求頭只傳送一次。 |

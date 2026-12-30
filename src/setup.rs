@@ -152,7 +152,7 @@ pub fn init(args: Init) -> Result<(), String> {
 # command-line flags override these. See `magpie-rust serve --help`.
 MAGPIE_RUST_UPSTREAM={upstream}
 MAGPIE_RUST_LISTEN={listen}
-{routes}# MAGPIE_RUST_MAX_REQUEST_BYTES=1048576
+{routes}# MAGPIE_RUST_MAX_REQUEST_BYTES=33554432
 # MAGPIE_RUST_MAX_TASK_REQUESTS=32
 # MAGPIE_RUST_MAX_TASK_INPUT_BYTES=8388608
 # MAGPIE_RUST_DUPLICATE_WINDOW_MS=2000

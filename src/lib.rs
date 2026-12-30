@@ -309,8 +309,8 @@ struct Config {
     upstream: Option<Url>,
     #[command(flatten)]
     routes: routes::Routes,
-    /// Largest request body, in bytes, forwarded in a single request.
-    #[arg(long, env = "MAGPIE_RUST_MAX_REQUEST_BYTES", default_value_t = 1_048_576, value_parser = clap::value_parser!(u64).range(1..=67_108_864))]
+    /// Largest request body, in bytes, forwarded in a single request (default 32 MiB, maximum 64 MiB).
+    #[arg(long, env = "MAGPIE_RUST_MAX_REQUEST_BYTES", default_value_t = 33_554_432, value_parser = clap::value_parser!(u64).range(1..=67_108_864))]
     max_request_bytes: u64,
     /// Requests allowed per X-Magpie-Task-Id.
     #[arg(long, env = "MAGPIE_RUST_MAX_TASK_REQUESTS", default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
@@ -7541,6 +7541,17 @@ mod bool_flag_tests {
             let err = parse_bool_flag(bad).unwrap_err();
             assert!(err.contains("true, false, 1, 0, yes, no"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn request_limit_accepts_the_ceiling_and_rejects_larger_values() {
+        let parse =
+            |limit| Cli::try_parse_from(["magpie-rust", "serve", "--max-request-bytes", limit]);
+        let Command::Serve(cfg) = parse("67108864").unwrap().command else {
+            panic!("expected serve");
+        };
+        assert_eq!(cfg.max_request_bytes, 64 * 1024 * 1024);
+        assert!(parse("67108865").is_err());
     }
 
     #[test]
