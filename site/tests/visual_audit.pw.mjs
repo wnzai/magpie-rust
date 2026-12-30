@@ -368,6 +368,18 @@ async function auditSite(browser, siteUrl) {
         if (docLang !== lang) extra.push(`html lang=${docLang}`);
         const dataTheme = await page.evaluate(() => document.documentElement.dataset.theme || "");
         if (dataTheme !== theme) extra.push(`data-theme=${dataTheme}`);
+        const cmpA11y = await page.evaluate(() => {
+          const region = document.getElementById("cmp-scroll");
+          const hint = document.getElementById("cmp-scroll-hint");
+          return { role: region?.getAttribute("role"), describedBy: region?.getAttribute("aria-describedby"), hint: hint?.textContent.trim(), hintVisible: !!hint && getComputedStyle(hint).display !== "none" };
+        });
+        if (cmpA11y.role !== "region" || cmpA11y.describedBy !== "cmp-scroll-hint") extra.push("comparison scroller missing region semantics");
+        if (vp.width <= 600 && !cmpA11y.hintVisible) extra.push("comparison scroll hint hidden on mobile");
+        if (!cmpA11y.hint) extra.push("comparison scroll hint empty");
+        if (vp.width <= 600) {
+          await page.locator("#cmp-scroll").focus();
+          if (!(await page.evaluate(() => document.activeElement?.id === "cmp-scroll"))) extra.push("comparison scroller not keyboard focusable");
+        }
         if (SHOTS && lang === "en") { mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: join(SHOTS, `site-${vp.name}-${theme}-${lang}.png`) }); }
         record({ target: "site", viewport: vp.name, theme, lang, ...m, paletteHits: [...m.paletteHits, ...srcHits], errors: [...errors], extra });
       }
