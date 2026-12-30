@@ -16,9 +16,9 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
-SITE_RELEASE_VERSION = "0.14.9"
+SITE_RELEASE_VERSION = "0.14.10"
 SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
-SITE_ANDROID_VC = "56"
+SITE_ANDROID_VC = "57"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
@@ -235,11 +235,11 @@ class SiteRegressionTests(unittest.TestCase):
                 for term in terms:
                     self.assertIn(term, strings[key], f"{lang}.{key}")
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
-            for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
+            for term in ("Claude", "Codex", "MCP", "Linux ARM64"):
                 self.assertIn(term, strings["chg0130Body"], lang)
             self.assertIn(PREVIOUS_TAG, strings["chg0127Title"])
             self.assertIn(PREVIOUS_TAG, strings["linkReleaseNotesPrev"])
-            for term in ("MCP", "30"):
+            for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
                 self.assertIn(term, strings["chg0127Body"], lang)
             for term in ("v0.14.6", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
                 self.assertIn(term, strings["verifiedDetail"], lang)
@@ -376,7 +376,9 @@ class SiteRegressionTests(unittest.TestCase):
             "magpie-rust-macos-arm64.tar.gz",
             "magpie-rust-macos-arm64.tar.gz.sha256",
             "magpie-rust-linux-x86_64.tar.gz",
+            "magpie-rust-linux-arm64.tar.gz",
             "magpie-rust-linux-x86_64.tar.gz.sha256",
+            "magpie-rust-linux-arm64.tar.gz.sha256",
             "magpie-rust-windows-x86_64.zip",
             "magpie-rust-windows-x86_64.zip.sha256",
             "SHA256SUMS.txt",
