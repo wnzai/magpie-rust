@@ -1739,3 +1739,9 @@ async fn relink_dual_install_recovers_probe_and_serve_with_bun() {
 fn remote_oauth_sse_resources() {
     run_fixture("mcp_remote_oauth_sse.py");
 }
+
+#[cfg(unix)]
+#[test]
+fn remote_oauth_rotation_across_processes() {
+    run_fixture("mcp_rotation.py");
+}

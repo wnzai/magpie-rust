@@ -1,4 +1,4 @@
-use super::{MAX_FRAME, Result, error, response};
+use super::{MAX_FRAME, Result, error, grant::Store, response};
 use futures_util::TryStreamExt;
 use reqwest::{Client, Method, Response, StatusCode, header::HeaderValue};
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use tokio_util::io::StreamReader;
 #[derive(Default)]
 pub(super) struct Tokens {
     access: Mutex<Option<HeaderValue>>,
-    refresh: tokio::sync::Mutex<Option<String>>,
+    refresh: tokio::sync::Mutex<()>,
 }
 
 pub(super) struct Wire {
@@ -28,7 +28,7 @@ pub(super) struct Wire {
     pending: Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Value>>>,
     bearer: Option<HeaderValue>,
     tokens: Arc<Tokens>,
-    oauth_refresh_env: Option<String>,
+    store: Option<Store>,
     oauth_token_url: Option<String>,
     oauth_client_id: Option<String>,
     session: Mutex<Option<HeaderValue>>,
@@ -89,7 +89,14 @@ impl Wire {
             })
             .transpose()?
             .flatten();
-        if let Some(token) = oauth_token {
+        let store = oauth_refresh_env
+            .as_deref()
+            .map(|key| Store::new(target, key))
+            .transpose()?;
+        let cached = store.as_ref().map(Store::read).transpose()?.flatten();
+        if let Some(grant) = cached {
+            *tokens.access.lock().unwrap() = Some(grant.header()?);
+        } else if let Some(token) = oauth_token {
             tokens.access.lock().unwrap().get_or_insert(token);
         }
         Ok(Self {
@@ -101,7 +108,7 @@ impl Wire {
             pending: Mutex::default(),
             bearer,
             tokens,
-            oauth_refresh_env: oauth_refresh_env.clone(),
+            store,
             oauth_token_url: oauth_token_url.clone(),
             oauth_client_id: oauth_client_id.clone(),
             session: Mutex::new(None),
@@ -113,7 +120,12 @@ impl Wire {
         self.expired.load(Ordering::Acquire)
     }
 
-    fn request(&self, method: Method, version: Option<&str>) -> reqwest::RequestBuilder {
+    fn request(
+        &self,
+        method: Method,
+        version: Option<&str>,
+        sent: Option<&HeaderValue>,
+    ) -> reqwest::RequestBuilder {
         let url = self
             .endpoint
             .lock()
@@ -128,7 +140,7 @@ impl Wire {
         let mut req = self.client.request(method, url).header("Accept", accept);
         if let Some(bearer) = &self.bearer {
             req = req.header("Authorization", bearer);
-        } else if let Some(token) = self.tokens.access.lock().unwrap().as_ref() {
+        } else if let Some(token) = sent {
             req = req.header("Authorization", token);
         }
         if !self.sse
@@ -151,7 +163,7 @@ impl Wire {
         let res = loop {
             let sent_token = self.tokens.access.lock().unwrap().clone();
             let result = self
-                .request(Method::POST, version)
+                .request(Method::POST, version, sent_token.as_ref())
                 .header("Content-Type", "application/json")
                 .body(body.clone())
                 .send()
@@ -165,10 +177,7 @@ impl Wire {
                         "MCP HTTP connection failed"
                     }
                 })?;
-            if result.status() != StatusCode::UNAUTHORIZED
-                || retried
-                || self.oauth_refresh_env.is_none()
-            {
+            if result.status() != StatusCode::UNAUTHORIZED || retried || self.store.is_none() {
                 break result;
             }
             self.refresh_token(sent_token.as_ref()).await?;
@@ -206,14 +215,11 @@ impl Wire {
         let response = loop {
             let sent = self.tokens.access.lock().unwrap().clone();
             let res = self
-                .request(Method::GET, None)
+                .request(Method::GET, None, sent.as_ref())
                 .send()
                 .await
                 .map_err(|_| "MCP SSE connection failed")?;
-            if res.status() != StatusCode::UNAUTHORIZED
-                || retried
-                || self.oauth_refresh_env.is_none()
-            {
+            if res.status() != StatusCode::UNAUTHORIZED || retried || self.store.is_none() {
                 break res;
             }
             self.refresh_token(sent.as_ref()).await?;
@@ -281,23 +287,26 @@ impl Wire {
     }
 
     async fn refresh_token(&self, sent_token: Option<&HeaderValue>) -> Result<()> {
-        let mut rotated = self.tokens.refresh.lock().await;
-        // Another request may have refreshed while this one waited.
-
+        let _local = self.tokens.refresh.lock().await;
         if self.tokens.access.lock().unwrap().as_ref() != sent_token {
             return Ok(());
         }
-        let refresh_env = self
-            .oauth_refresh_env
-            .as_deref()
+        let store = self
+            .store
+            .as_ref()
             .ok_or("MCP HTTP authorization required")?;
-        let refresh = match rotated.as_ref() {
-            Some(value) => value.clone(),
-            None => std::env::var(refresh_env).map_err(|_| "missing MCP OAuth refresh token")?,
-        };
-        if refresh.is_empty() {
-            return Err("empty MCP OAuth refresh token");
+        // The request deadline bounds both lock contention and HTTP. Dropping
+        // the request releases the descriptor, including on cancellation.
+        let _lease = store.lease().await?;
+        let before = store.read()?;
+        if let Some(grant) = &before {
+            let current = grant.header()?;
+            if Some(&current) != sent_token {
+                *self.tokens.access.lock().unwrap() = Some(current);
+                return Ok(());
+            }
         }
+        let refresh = store.refresh(before.as_ref());
         let endpoint = self
             .oauth_token_url
             .as_deref()
@@ -311,7 +320,7 @@ impl Wire {
             .post(endpoint)
             .form(&[
                 ("grant_type", "refresh_token"),
-                ("refresh_token", refresh.as_str()),
+                ("refresh_token", refresh),
                 ("client_id", client_id),
             ])
             .send()
@@ -336,18 +345,16 @@ impl Wire {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or("MCP OAuth response has no access token")?;
-        let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| "invalid MCP OAuth access token")?;
-        header.set_sensitive(true);
-        if let Some(value) = body.get("refresh_token") {
-            *rotated = Some(
-                value
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("invalid MCP OAuth refresh token")?
-                    .to_owned(),
-            );
-        }
+        let refresh_token = match body.get("refresh_token") {
+            Some(value) => value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid MCP OAuth refresh token")?,
+            None => refresh,
+        };
+        let next = store.next(token, refresh_token);
+        let header = next.header()?;
+        store.save(before.as_ref(), &next)?;
         *self.tokens.access.lock().unwrap() = Some(header);
         Ok(())
     }
@@ -362,8 +369,9 @@ impl Wire {
 
     pub async fn close(&self, version: &str) {
         if !self.sse && !self.closed() && self.session.lock().unwrap().is_some() {
+            let token = self.tokens.access.lock().unwrap().clone();
             let _ = self
-                .request(Method::DELETE, Some(version))
+                .request(Method::DELETE, Some(version), token.as_ref())
                 .timeout(Duration::from_secs(1))
                 .send()
                 .await;
