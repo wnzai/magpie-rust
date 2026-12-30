@@ -22,6 +22,25 @@ SITE_ANDROID_VC = "54"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
+def version_parts(tag: str) -> tuple[int, ...]:
+    return tuple(map(int, tag.removeprefix("v").split(".")))
+
+
+# Failed builds can leave both tags and release notes.
+skipped_tags = set(re.findall(
+    r"(v\d+\.\d+\.\d+) was never published",
+    (ROOT / f"docs/releases/{SITE_RELEASE_TAG}.md").read_text(),
+))
+PREVIOUS_TAG = max(
+    (path.stem for path in (ROOT / "docs/releases").glob("v*.md")
+     if re.fullmatch(r"v\d+\.\d+\.\d+", path.stem)
+     and path.stem not in skipped_tags
+     and version_parts(path.stem) < version_parts(SITE_RELEASE_TAG)),
+    key=version_parts,
+)
+
+
+
 def _load_module(name: str, path: pathlib.Path):
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
@@ -218,8 +237,9 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
             for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
                 self.assertIn(term, strings["chg0130Body"], lang)
-            self.assertIn("v0.14.2", strings["chg0127Title"])
-            for term in ("OpenCode", "JSONC", "mcp relink", "Bun", "SHA256SUMS.txt"):
+            self.assertIn(PREVIOUS_TAG, strings["chg0127Title"])
+            self.assertIn(PREVIOUS_TAG, strings["linkReleaseNotesPrev"])
+            for term in ("MCP", "30"):
                 self.assertIn(term, strings["chg0127Body"], lang)
             for term in ("v0.14.6", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
                 self.assertIn(term, strings["verifiedDetail"], lang)
@@ -273,8 +293,8 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertNotIn(stale, self.html + "\n" + self.js, f"stale version {stale} still present in site/")
         for url in (
             f"https://github.com/wnzai/magpie-rust/releases/tag/{tag}",
-            "https://github.com/wnzai/magpie-rust/releases/tag/v0.14.2",
-            "https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.14.2.md",
+            f"https://github.com/wnzai/magpie-rust/releases/tag/{PREVIOUS_TAG}",
+            f"https://github.com/wnzai/magpie-rust/blob/main/docs/releases/{PREVIOUS_TAG}.md",
             "https://github.com/wnzai/magpie-rust/blob/main/CHANGELOG.md",
             "https://github.com/wnzai/magpie-rust/issues",
             "https://github.com/wnzai/magpie-rust/issues/new?template=bug_report.yml",
@@ -345,8 +365,8 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(friend, self.html, f"missing friend link: {friend}")
 
         reqs = pages_gate.extract_requirements(SITE_DIR)
-        self.assertEqual(set(reqs.keys()), {SITE_RELEASE_TAG, "v0.14.2"})
-        self.assertEqual(reqs["v0.14.2"], {"SHA256SUMS.txt"})
+        self.assertEqual(set(reqs.keys()), {SITE_RELEASE_TAG, PREVIOUS_TAG})
+        self.assertEqual(reqs[PREVIOUS_TAG], {"SHA256SUMS.txt"})
         expected_site_assets = (
             SITE_ANDROID_APK,
             SITE_ANDROID_APK + ".sha256",
