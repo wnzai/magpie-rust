@@ -989,11 +989,9 @@ impl RegistryStore {
             // checks in the recursive resolver.
             if group.targets.iter().any(|t| t.provider == "group") {
                 let mut targets: Vec<&GroupTarget> = group.targets.iter().collect();
-                let mut rule_preferred = false;
                 if group.classifier.is_some() {
                     for rule in &group.rules {
                         if rule.matches(context) {
-                            rule_preferred = true;
                             let mut preferred = Vec::new();
                             preferred.push(rule.target.as_str());
                             preferred.extend(rule.more.iter().map(String::as_str));
@@ -1028,9 +1026,6 @@ impl RegistryStore {
                             model: target.model.clone(),
                             group: Some(group_name.to_owned()),
                         });
-                        if rule_preferred {
-                            break;
-                        }
                     }
                 }
                 if !nested.is_empty() {

@@ -3704,9 +3704,18 @@ fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
 async fn classify_group_intent(
     reg: &registry::Registry,
     group_name: &str,
-    body: &Value,
+    text: &str,
 ) -> Option<String> {
     let group = reg.groups.get(group_name)?;
+    let labels: Vec<&str> = group
+        .rules
+        .iter()
+        .filter_map(|r| r.intent.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
     let classifier = group.classifier.as_deref()?;
     let (provider_name, model) = classifier.split_once('/')?;
     if provider_name == "group" || provider_name == group_name {
@@ -3716,39 +3725,104 @@ async fn classify_group_intent(
     if !provider.enabled {
         return None;
     }
-    let text = serde_json::to_string(body).ok()?;
-    let url = upstream_url(&provider.base_url)
-        .ok()?
-        .join("v1/messages")
-        .ok()?;
-    let payload = json!({"model": model, "max_tokens": 32, "messages": [{"role": "user", "content": format!("Classify this synthetic request into one intent name only:\n{text}")} ]});
+    let path = match provider.protocol {
+        registry::Protocol::Anthropic => "v1/messages",
+        registry::Protocol::Openai => "v1/chat/completions",
+        registry::Protocol::OpenaiResponses => "v1/responses",
+    };
+    let url = upstream_url(&provider.base_url).ok()?.join(path).ok()?;
+    let prompt = format!(
+        "Choose exactly one label from [{}]. Reply with that label only.\n{}",
+        labels.join(", "),
+        text
+    );
+    let payload = match provider.protocol {
+        registry::Protocol::Anthropic | registry::Protocol::Openai => {
+            json!({"model":model,"max_tokens":32,"messages":[{"role":"user","content":prompt}]})
+        }
+        registry::Protocol::OpenaiResponses => {
+            json!({"model":model,"max_output_tokens":32,"input":prompt})
+        }
+    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
-        .no_proxy()
         .build()
         .ok()?;
-    let mut request = client.post(url).json(&payload);
+    let mut req = client
+        .post(url)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload).ok()?);
     if let Some(key) = provider.resolve_api_key() {
-        request = request.header("x-api-key", key);
+        req = if provider.protocol == registry::Protocol::Anthropic {
+            req.header("x-api-key", key)
+        } else {
+            req.bearer_auth(key)
+        };
     }
-    let response = request.send().await.ok()?.error_for_status().ok()?;
-    let value: Value = response.json().await.ok()?;
+    let bytes = req
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
+    if bytes.len() > 32 * 1024 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
     let raw = value["content"][0]["text"]
         .as_str()
         .or_else(|| value["output_text"].as_str())
         .or_else(|| value["text"].as_str())?
         .trim();
-    group
-        .rules
-        .iter()
-        .filter_map(|rule| rule.intent.as_deref())
-        .find(|intent| {
-            raw.eq_ignore_ascii_case(intent)
-                || raw
-                    .to_ascii_lowercase()
-                    .contains(&intent.to_ascii_lowercase())
-        })
+    labels
+        .into_iter()
+        .find(|label| raw == *label)
         .map(str::to_owned)
+}
+
+fn latest_user_text(value: &Value) -> Option<String> {
+    let mut out = Vec::new();
+    if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+        for message in messages.iter().rev() {
+            if message.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            match message.get("content") {
+                Some(Value::String(s)) => out.push(s.clone()),
+                Some(Value::Array(blocks)) => {
+                    for block in blocks {
+                        if block.get("type").and_then(Value::as_str) == Some("text") {
+                            if let Some(s) = block.get("text").and_then(Value::as_str) {
+                                out.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+    } else if let Some(input) = value.get("input") {
+        match input {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(items) => {
+                for item in items.iter().rev() {
+                    if item.get("role").and_then(Value::as_str).unwrap_or("user") == "user" {
+                        if let Some(s) = item.get("content").and_then(Value::as_str) {
+                            out.push(s.to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let text = out.into_iter().next()?.trim().to_owned();
+    (!text.is_empty()).then(|| text.chars().take(4096).collect())
 }
 
 async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response {
@@ -4461,20 +4535,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
 
         if let Some(spec) = target_spec {
             let automatic_intent = if requested_intent.is_none() {
-                spec.strip_prefix("group/")
-                    .and_then(|name| {
-                        reg_snap
-                            .groups
-                            .get(name)
-                            .and_then(|g| g.classifier.as_ref())
-                            .map(|_| name.to_owned())
-                    })
-                    .and_then(|name| parsed_json_body.as_ref().map(|body| (name, body.clone())))
+                spec.strip_prefix("group/").and_then(|name| {
+                    let group = reg_snap.groups.get(name)?;
+                    if group.classifier.is_none() || !group.rules.iter().any(|r| r.intent.is_some())
+                    {
+                        return None;
+                    }
+                    let text = latest_user_text(parsed_json_body.as_ref()?)?;
+                    Some((name.to_owned(), text))
+                })
             } else {
                 None
             };
             let automatic_intent = match automatic_intent {
-                Some((name, body)) => classify_group_intent(&reg_snap, &name, &body).await,
+                Some((name, text)) => classify_group_intent(&reg_snap, &name, &text).await,
                 None => None,
             };
             let effort_hint = headers

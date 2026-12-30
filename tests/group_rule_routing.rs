@@ -166,10 +166,7 @@ async fn messages_and_responses_route_rule_hits_and_fallbacks() {
     }
     let ac = a.load(Ordering::SeqCst);
     let bc = b.load(Ordering::SeqCst);
-    assert_eq!(
-        ac, 4,
-        "two explicit classifier calls plus two fallback requests"
-    );
+    assert_eq!(ac, 2, "two fallback requests with no intent rule");
     assert_eq!(
         bc, 2,
         "one image-rule request per protocol, with no retries"
@@ -227,7 +224,7 @@ async fn nested_group_keeps_child_round_robin_and_parent_rule_priority() {
         assert!(response.status().is_success());
     }
     let seq = log.lock().unwrap().clone();
-    assert_eq!(seq, ["a", "b", "a", "c", "b", "a"]);
+    assert_eq!(seq, ["a", "b", "a", "c", "a", "b"]);
     let _ = child.kill();
     let _ = child.wait();
 }
