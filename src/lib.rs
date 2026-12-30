@@ -24,8 +24,8 @@ mod privacy;
 mod registry;
 mod resume;
 mod routes;
-mod sessions;
 mod service;
+mod sessions;
 mod setup;
 mod share;
 mod slow;
@@ -905,7 +905,9 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         }
         Command::Down => {
             if service::installed() {
-                eprintln!("A user service is installed and may restart the gateway. Run `magpie-rust service uninstall` to disable it.");
+                eprintln!(
+                    "A user service is installed and may restart the gateway. Run `magpie-rust service uninstall` to disable it."
+                );
             }
             done(background::run(Command::Down, cli.home, false).map_err(|e| e.to_string()))
         }
