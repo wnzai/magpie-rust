@@ -1428,3 +1428,95 @@ fn skills_publish_never_claims_unowned_or_symlinked_files() {
         );
     }
 }
+
+#[test]
+fn skills_revoke_cleans_removed_snapshot_skills_without_snapshot_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    fs::create_dir_all(source.join("a")).unwrap();
+    fs::create_dir_all(source.join("b")).unwrap();
+    fs::write(source.join("a/SKILL.md"), "---\nname: a\n---\nA\n").unwrap();
+    fs::write(source.join("b/SKILL.md"), "---\nname: b\n---\nB\n").unwrap();
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    cli(
+        home,
+        &[
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ],
+        true,
+    );
+    fs::remove_dir_all(source.join("a")).unwrap();
+    cli(home, &["skills", "sync", "--name", "reader"], true);
+    let revoke = cli(home, &["skills", "revoke", "--name", "reader"], true);
+    assert_eq!(revoke["cleanup_pending"], false);
+    assert!(!home.join(".claude/skills/a/SKILL.md").exists());
+    assert!(!home.join(".claude/skills/b/SKILL.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_revoke_reports_pending_cleanup_for_symlinked_managed_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    fs::create_dir_all(source.join("a")).unwrap();
+    fs::write(source.join("a/SKILL.md"), "---\nname: a\n---\nA\n").unwrap();
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    cli(
+        home,
+        &[
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ],
+        true,
+    );
+    let target = home.join(".claude/skills/a/SKILL.md");
+    let backup = home.join("outside.txt");
+    fs::write(&backup, "user file\n").unwrap();
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&backup, &target).unwrap();
+    let revoke = cli(home, &["skills", "revoke", "--name", "reader"], true);
+    assert_eq!(revoke["cleanup_pending"], true);
+    assert!(target.is_symlink());
+    assert_eq!(fs::read(&backup).unwrap(), b"user file\n");
+    assert_eq!(
+        cli(home, &["skills", "show", "--name", "reader"], true)["granted"],
+        false
+    );
+}

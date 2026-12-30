@@ -491,6 +491,67 @@ fn publish_snapshot(
     Ok(written)
 }
 
+fn cleanup_published(state_path: &Path, plugin: &str) -> (usize, bool) {
+    let mut removed = 0;
+    let mut pending = false;
+    for client in ["claude", "codex"] {
+        let Ok(root) = agent_skill_root(state_path, client) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for item in entries.flatten() {
+            let dir = item.path();
+            let Ok(meta) = dir.symlink_metadata() else {
+                pending = true;
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let marker = dir.join(".magpie-rust-owner.json");
+            let Ok(raw) = fs::read_to_string(&marker) else {
+                continue;
+            };
+            let Ok(owner) = serde_json::from_str::<Value>(&raw) else {
+                pending = true;
+                continue;
+            };
+            if owner["plugin"] != plugin || owner["client"] != client {
+                continue;
+            }
+            let target = dir.join("SKILL.md");
+            let Ok(target_meta) = target.symlink_metadata() else {
+                pending = true;
+                continue;
+            };
+            if target_meta.file_type().is_symlink() {
+                pending = true;
+                continue;
+            }
+            let Ok(existing) = fs::read(&target) else {
+                pending = true;
+                continue;
+            };
+            if owner["sha256"] != format!("{:x}", Sha256::digest(&existing)) {
+                continue;
+            }
+            if fs::remove_file(&target).is_err() {
+                pending = true;
+                continue;
+            }
+            if fs::remove_file(&marker).is_err() {
+                pending = true;
+                continue;
+            }
+            let _ = fs::remove_dir(&dir);
+            removed += 1;
+        }
+    }
+    (removed, pending)
+}
+
 pub(super) fn show(state_path: &Path, entries: &Registry, plugin: &Named) -> Result<Value> {
     if !valid_name(&plugin.name) {
         return Err("invalid local plugin name");
@@ -594,40 +655,15 @@ pub(super) fn edit(state_path: &Path, entries: &mut Registry, command: Command) 
             let entry = entries
                 .get_mut(&plugin.name)
                 .ok_or("unknown local plugin")?;
-            if let Some(grant) = entry.skills.as_ref() {
-                if let Ok(skills) = load_verified_snapshot(state_path, grant) {
-                    for client in ["claude", "codex"] {
-                        if let Ok(root) = agent_skill_root(state_path, client) {
-                            for skill in &skills {
-                                let dir = root.join(&skill.name);
-                                let target = dir.join("SKILL.md");
-                                let marker = dir.join(".magpie-rust-owner.json");
-                                if let (Ok(existing), Ok(marked)) =
-                                    (fs::read(&target), fs::read_to_string(&marker))
-                                    && serde_json::from_str::<Value>(&marked).ok().is_some_and(
-                                        |meta| {
-                                            meta["plugin"] == plugin.name
-                                                && meta["client"] == client
-                                                && meta["sha256"]
-                                                    == format!("{:x}", Sha256::digest(&existing))
-                                        },
-                                    )
-                                {
-                                    let _ = fs::remove_file(target);
-                                    let _ = fs::remove_file(marker);
-                                    let _ = fs::remove_dir(dir);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let (removed, pending) = cleanup_published(state_path, &plugin.name);
             entry.skills = None;
             entry.generation = super::generation()?;
             Ok(json!({
                 "name": plugin.name,
                 "action": "skills_revoked",
                 "permission": PERMISSION,
+                "removed": removed,
+                "cleanup_pending": pending,
             }))
         }
         Command::Sync(plugin) => {
