@@ -1616,6 +1616,7 @@ fn digest(fields: &[&[u8]]) -> [u8; 32] {
 
 const GATEWAY_UA: &str = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
 
+#[derive(Debug)]
 enum RequestBodyError {
     Limit,
     Read,
@@ -1640,9 +1641,34 @@ async fn read_request_body(body: Body, limit: usize) -> Result<Bytes, RequestBod
         if chunk.len() > limit.saturating_sub(out.len()) {
             return Err(RequestBodyError::Limit);
         }
+        // A length hint alone cannot rule out a late error or another frame.
+        if out.is_empty() && http_body::Body::is_end_stream(&stream) {
+            return Ok(chunk);
+        }
         out.extend_from_slice(&chunk);
     }
     Ok(out.freeze())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn single_frame_reuses_storage_and_checks_trailing_frames() {
+    let frame = Bytes::from(vec![42; 4096]);
+    let received = read_request_body(Body::from(frame.clone()), frame.len())
+        .await
+        .unwrap();
+    assert_eq!(received.as_ptr(), frame.as_ptr());
+    assert_eq!(received, frame);
+
+    let frames = [
+        Ok(frame.clone()),
+        Err(std::io::Error::other("late read error")),
+    ];
+    let body = Body::from_stream(futures_util::stream::iter(frames));
+    assert!(matches!(
+        read_request_body(body, frame.len()).await,
+        Err(RequestBodyError::Read)
+    ));
 }
 
 fn caller_user_agent(headers: &HeaderMap) -> Option<HeaderValue> {
