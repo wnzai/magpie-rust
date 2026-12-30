@@ -202,6 +202,13 @@ pub fn flags_for_rejection(reason: Option<&str>) -> Vec<String> {
 }
 
 impl Recent {
+    /// Number of requests that have started but have not published a terminal
+    /// trace yet. This includes streaming responses and remains accurate when
+    /// the client disconnects because the response report completes on drop.
+    pub fn in_flight(&self) -> usize {
+        self.log.lock().expect("request log poisoned").pending.len()
+    }
+
     /// Track a request until its response report is dropped, or publish a trace
     /// immediately when there is no response report (for example a rejection).
     pub fn push_trace(&self, start: TraceStart, broadcast_now: bool) -> u64 {
@@ -740,6 +747,7 @@ pub async fn handler(
     let config = &state.config;
     let now = crate::share::now_unix_ms();
     let (requests, latency) = state.requests.json();
+    let in_flight = state.requests.in_flight();
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
     let (mut usage_ledger, usage_windows, burn_rate) =
@@ -795,6 +803,7 @@ pub async fn handler(
         "latency": latency,
         "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes),
         "recent_requests": requests,
+        "in_flight": in_flight,
         "renew_idle":state.config.renew_idle,
         "providers": status_providers_live(&registry, Some(&state.oauth)),
         "groups": registry.groups_public_json(),
@@ -872,6 +881,7 @@ pub async fn quota_handler(
     };
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
+    let in_flight = state.requests.in_flight();
     let burn_rate = state
         .usage_ledger
         .burn_rate(&registry, &upstream_quotas, now);
@@ -908,6 +918,7 @@ pub async fn quota_handler(
         "upstream_quotas": upstream_quotas,
         "rate_limits": rate_limits,
         "cooldowns": cooldowns,
+        "in_flight": in_flight,
         "slow_members": state.slow.snapshot(),
         "budgets": budgets,
         "oauth_providers": oauth_providers,
@@ -1457,6 +1468,19 @@ mod tests {
             },
             false,
         )
+    }
+
+    #[test]
+    fn in_flight_counts_pending_traces_and_returns_to_zero_on_completion() {
+        let recent = Recent::default();
+        assert_eq!(recent.in_flight(), 0);
+        let first = pending_trace(&recent);
+        let second = pending_trace(&recent);
+        assert_eq!(recent.in_flight(), 2);
+        finish(&recent, first);
+        assert_eq!(recent.in_flight(), 1);
+        finish(&recent, second);
+        assert_eq!(recent.in_flight(), 0);
     }
 
     fn finish(recent: &Recent, seq: u64) {
