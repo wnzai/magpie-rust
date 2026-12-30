@@ -29,6 +29,16 @@ pub(in crate::plugin) enum Command {
         /// Directory containing `<skill>/SKILL.md` folders (may be empty).
         path: PathBuf,
     },
+    /// Re-scan the source directory from the last import and atomically refresh the snapshot.
+    Sync(Named),
+    /// Materialize an imported snapshot into Claude Code and Codex skill folders.
+    Publish {
+        #[command(flatten)]
+        plugin: Named,
+        /// Target agents. Defaults to both isolated local skill directories.
+        #[arg(long, value_delimiter = ',', default_value = "claude,codex")]
+        clients: Vec<String>,
+    },
     /// Revoke skills:read permission and delete the imported snapshot.
     Revoke(Named),
     /// Show the current skills:read grant and imported skill summaries without raw bodies or paths.
@@ -41,6 +51,9 @@ pub(super) struct Grant {
     pub(super) permission: String,
     pub(super) sha256: String,
     pub(super) count: usize,
+    /// Source directory used by `skills sync`. Older grants omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<PathBuf>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -398,6 +411,163 @@ fn summary_rows(skills: &[ImportedSkill]) -> Vec<Value> {
         .collect()
 }
 
+fn agent_skill_root(state_path: &Path, client: &str) -> Result<PathBuf> {
+    let home = state_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or("cannot locate isolated HOME")?;
+    match client {
+        "claude" => Ok(home.join(".claude/skills")),
+        "codex" => Ok(home.join(".codex/skills")),
+        _ => Err("unknown agent; choose claude or codex"),
+    }
+}
+
+fn publish_snapshot(
+    state_path: &Path,
+    plugin: &str,
+    skills: &[ImportedSkill],
+    clients: &[String],
+) -> Result<usize> {
+    struct Plan {
+        target: PathBuf,
+        marker: PathBuf,
+        bytes: Vec<u8>,
+        owner: String,
+    }
+    let mut plans = Vec::new();
+    for client in clients {
+        let root = agent_skill_root(state_path, client)?;
+        for skill in skills {
+            let dir = root.join(&skill.name);
+            let target = dir.join("SKILL.md");
+            let marker = dir.join(".magpie-rust-owner.json");
+            if target.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                || marker.symlink_metadata().is_ok_and(|m| m.is_symlink())
+            {
+                return Err("agent skill path is a symlink");
+            }
+            let bytes = skill.text.as_bytes().to_vec();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let owner = json!({"plugin":plugin,"client":client,"sha256":digest}).to_string();
+            if let Ok(existing) = fs::read(&target) {
+                let owned = fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .is_some_and(|meta| {
+                        meta["plugin"] == plugin
+                            && meta["client"] == client.as_str()
+                            && meta["sha256"] == format!("{:x}", Sha256::digest(&existing))
+                    });
+                if existing != bytes && !owned {
+                    return Err("agent skill conflicts with a local modification");
+                }
+                if existing == bytes && !owned {
+                    return Err("agent skill already exists without Magpie-Rust ownership");
+                }
+            }
+            plans.push(Plan {
+                target,
+                marker,
+                bytes,
+                owner,
+            });
+        }
+    }
+    let mut written = 0;
+    for plan in plans {
+        let dir = plan
+            .target
+            .parent()
+            .ok_or("cannot locate agent skill directory")?;
+        fs::create_dir_all(dir).map_err(|_| "cannot create agent skill directory")?;
+        paths::write_atomic(&plan.target, &plan.bytes, false, Some(0o600))
+            .map_err(|_| "cannot write agent skill")?;
+        paths::write_atomic(&plan.marker, plan.owner.as_bytes(), false, Some(0o600))
+            .map_err(|_| "cannot write agent skill marker")?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+fn cleanup_published(state_path: &Path, plugin: &str) -> (usize, bool) {
+    let mut removed = 0;
+    let mut pending = false;
+    for client in ["claude", "codex"] {
+        let Ok(root) = agent_skill_root(state_path, client) else {
+            continue;
+        };
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                pending = true;
+                continue;
+            }
+        };
+        for item in entries.flatten() {
+            let dir = item.path();
+            let Ok(meta) = dir.symlink_metadata() else {
+                pending = true;
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let marker = dir.join(".magpie-rust-owner.json");
+            let Ok(raw) = fs::read_to_string(&marker) else {
+                continue;
+            };
+            let Ok(owner) = serde_json::from_str::<Value>(&raw) else {
+                pending = true;
+                continue;
+            };
+            if owner["plugin"] != plugin || owner["client"] != client {
+                continue;
+            }
+            let target = dir.join("SKILL.md");
+            let target_meta = match target.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if fs::remove_file(&marker).is_err() {
+                        pending = true;
+                    } else {
+                        removed += 1;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    pending = true;
+                    continue;
+                }
+            };
+            if target_meta.file_type().is_symlink() {
+                pending = true;
+                continue;
+            }
+            let Ok(existing) = fs::read(&target) else {
+                pending = true;
+                continue;
+            };
+            if owner["sha256"] != format!("{:x}", Sha256::digest(&existing)) {
+                continue;
+            }
+            if fs::remove_file(&target).is_err() {
+                pending = true;
+                continue;
+            }
+            if fs::remove_file(&marker).is_err() {
+                pending = true;
+                continue;
+            }
+            let _ = fs::remove_dir(&dir);
+            removed += 1;
+        }
+    }
+    (removed, pending)
+}
+
 pub(super) fn show(state_path: &Path, entries: &Registry, plugin: &Named) -> Result<Value> {
     if !valid_name(&plugin.name) {
         return Err("invalid local plugin name");
@@ -479,6 +649,10 @@ pub(super) fn edit(state_path: &Path, entries: &mut Registry, command: Command) 
                 permission: PERMISSION.to_owned(),
                 sha256: sha256.clone(),
                 count,
+                source: Some(
+                    path.canonicalize()
+                        .map_err(|_| "cannot read skills directory")?,
+                ),
             });
             entry.generation = super::generation()?;
             Ok(json!({
@@ -497,13 +671,85 @@ pub(super) fn edit(state_path: &Path, entries: &mut Registry, command: Command) 
             let entry = entries
                 .get_mut(&plugin.name)
                 .ok_or("unknown local plugin")?;
+            let (removed, pending) = cleanup_published(state_path, &plugin.name);
             entry.skills = None;
             entry.generation = super::generation()?;
             Ok(json!({
                 "name": plugin.name,
                 "action": "skills_revoked",
                 "permission": PERMISSION,
+                "removed": removed,
+                "cleanup_pending": pending,
             }))
+        }
+        Command::Sync(plugin) => {
+            if !valid_name(&plugin.name) {
+                return Err("invalid local plugin name");
+            }
+            let entry = entries
+                .get_mut(&plugin.name)
+                .ok_or("unknown local plugin")?;
+            entry.approval.check(None)?;
+            let grant = entry
+                .skills
+                .as_ref()
+                .ok_or("plugin has no Library snapshot")?;
+            let source = grant
+                .source
+                .clone()
+                .ok_or("Library snapshot has no source; re-import it")?;
+            let skills = scan_directory(&source)?;
+            let snapshot = SnapshotFile {
+                version: SNAPSHOT_VERSION,
+                permission: PERMISSION.to_owned(),
+                skills,
+            };
+            let bytes =
+                serde_json::to_vec(&snapshot).map_err(|_| "cannot encode skills snapshot")?;
+            if bytes.len() > MAX_TOTAL_BYTES {
+                return Err("skills snapshot exceeds size limit");
+            }
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let dir = ensure_snapshot_dir(state_path)?;
+            let target = dir.join(format!("{sha256}.json"));
+            if target.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+                return Err(SNAPSHOT_UNAVAILABLE);
+            }
+            if !target
+                .metadata()
+                .is_ok_and(|meta| meta.len() == bytes.len() as u64)
+                || !fs::read(&target).is_ok_and(|existing| existing == bytes)
+            {
+                paths::write_atomic(&target, &bytes, false, Some(0o600))
+                    .map_err(|_| "cannot save skills snapshot")?;
+            }
+            let count = snapshot.skills.len();
+            entry.skills = Some(Grant {
+                permission: PERMISSION.to_owned(),
+                sha256: sha256.clone(),
+                count,
+                source: Some(source),
+            });
+            entry.generation = super::generation()?;
+            Ok(
+                json!({"name": plugin.name, "action": "skills_synced", "permission": PERMISSION, "sha256": sha256, "count": count, "skills": summary_rows(&snapshot.skills)}),
+            )
+        }
+        Command::Publish { plugin, clients } => {
+            if !valid_name(&plugin.name) {
+                return Err("invalid local plugin name");
+            }
+            let entry = entries.get(&plugin.name).ok_or("unknown local plugin")?;
+            entry.approval.check(None)?;
+            let grant = entry
+                .skills
+                .as_ref()
+                .ok_or("plugin has no Library snapshot")?;
+            let skills = load_verified_snapshot(state_path, grant)?;
+            let written = publish_snapshot(state_path, &plugin.name, &skills, &clients)?;
+            Ok(
+                json!({"name": plugin.name, "action": "skills_published", "clients": clients, "count": skills.len(), "written": written}),
+            )
         }
         Command::Show(_) => unreachable!(),
     }

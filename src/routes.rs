@@ -140,6 +140,19 @@ pub async fn classify_for_failover(
     subscription: bool,
     idle_timeout: std::time::Duration,
 ) -> (Response, Option<&'static str>) {
+    let (response, reason, _) =
+        classify_for_failover_with_model(response, subscription, idle_timeout, None).await;
+    (response, reason)
+}
+
+/// Classifies a pre-output response and, for a quota refusal, reports whether
+/// the bounded error body names only the requested model's quota pool.
+pub async fn classify_for_failover_with_model(
+    response: Response,
+    subscription: bool,
+    idle_timeout: std::time::Duration,
+    model: Option<&str>,
+) -> (Response, Option<&'static str>, bool) {
     let status = response.status().as_u16();
     let reason = match status {
         401 if subscription => Some("http_401"),
@@ -155,21 +168,23 @@ pub async fn classify_for_failover(
         // a 404 there means this member can't serve the request at all.
         404 if subscription => Some("http_404"),
         400 | 409 if subscription => None,
-        _ => return (response, None),
+        _ => return (response, None, false),
     };
-    if reason.is_some()
-        || response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.trim()
-                    .to_ascii_lowercase()
-                    .starts_with("text/event-stream")
-            })
-    {
+    let is_event_stream = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        });
+    // A few upstreams encode pre-output budget refusals as a 422 SSE frame.
+    // Inspect that bounded body like a JSON 422, while preserving normal SSE
+    // responses and ordinary validation errors byte-for-byte.
+    if (reason.is_some() || is_event_stream) && !(status == 422 && is_event_stream) {
         let reason = reason.or((status == 403 && subscription).then_some("http_403"));
-        return (response, reason);
+        return (response, reason, false);
     }
     let (response, peeked) = peek_error_body(response, idle_timeout).await;
     let text = peeked.as_deref().map(error_text);
@@ -196,7 +211,10 @@ pub async fn classify_for_failover(
     } else {
         None
     };
-    (response, result)
+    let model_scoped = result == Some("quota_exhausted")
+        && model
+            .is_some_and(|name| model_scoped_limit(peeked.as_deref().unwrap_or_default(), name));
+    (response, result, model_scoped)
 }
 
 /// The vendor turned the subscription account itself off: ChatGPT's
@@ -385,6 +403,10 @@ mod tests {
         assert!(model_scoped_limit(
             br#"{"error":{"message":"You have exhausted your capacity on this model."}}"#,
             "gemini-4-neon"
+        ));
+        assert!(model_scoped_limit(
+            br#"data: {"error":{"message":"Budget exceeded for gpt-4o"}}\n\n"#,
+            "gpt-4o"
         ));
         assert!(model_scoped_limit(
             br#"{"error":{"message":"Rate limit reached for gpt-4o. Try again later."}}"#,

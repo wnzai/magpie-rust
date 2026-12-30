@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 pub(super) struct Backend {
     pub server: Server,
     hub: bool,
+    tokens: Arc<http::Tokens>,
     session: Mutex<Option<Arc<Session>>>,
     lifetime: mpsc::Sender<()>,
 }
@@ -146,6 +147,7 @@ impl Backend {
         Self {
             server,
             hub: false,
+            tokens: Arc::default(),
             session: Mutex::new(None),
             lifetime,
         }
@@ -180,8 +182,8 @@ impl Backend {
             Target::Stdio { argv } => {
                 Wire::Stdio(stdio::Wire::spawn(argv, self.lifetime.clone(), self.hub)?)
             }
-            Target::Http { url, bearer_env } => {
-                Wire::Http(Arc::new(http::Wire::new(url, bearer_env.as_deref())?))
+            target @ Target::Http { .. } => {
+                Wire::Http(Arc::new(http::Wire::new(target, self.tokens.clone())?))
             }
         };
         let mut session = Session {

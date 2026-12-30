@@ -62,6 +62,16 @@ pub(super) enum Target {
     Http {
         url: String,
         bearer_env: Option<String>,
+        #[serde(default)]
+        oauth_token_env: Option<String>,
+        #[serde(default)]
+        oauth_refresh_env: Option<String>,
+        #[serde(default)]
+        oauth_token_url: Option<String>,
+        #[serde(default)]
+        oauth_client_id: Option<String>,
+        #[serde(default)]
+        sse: bool,
     },
 }
 
@@ -134,7 +144,15 @@ impl Server {
                     return Err("use an executable for MCP stdio");
                 }
             }
-            Target::Http { url, bearer_env } => {
+            Target::Http {
+                url,
+                bearer_env,
+                oauth_token_env,
+                oauth_refresh_env,
+                oauth_token_url,
+                oauth_client_id,
+                sse: _,
+            } => {
                 let url = Url::parse(url).map_err(|_| "invalid MCP URL")?;
                 let local = match url.host() {
                     Some(url_host) => url_host
@@ -160,6 +178,51 @@ impl Server {
                         || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                 {
                     return Err("invalid MCP bearer environment name");
+                }
+                if bearer_env.is_some() && oauth_token_env.is_some() {
+                    return Err("MCP bearer and OAuth credentials are mutually exclusive");
+                }
+                for key in [oauth_token_env.as_ref(), oauth_refresh_env.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if key.is_empty()
+                        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err("invalid MCP OAuth environment name");
+                    }
+                }
+                if oauth_refresh_env.is_some()
+                    && (oauth_token_env.is_none()
+                        || oauth_token_url.is_none()
+                        || oauth_client_id.is_none())
+                {
+                    return Err(
+                        "OAuth refresh requires token environment, token URL and client ID",
+                    );
+                }
+                if oauth_token_url.is_some() != oauth_refresh_env.is_some()
+                    || oauth_client_id.is_some() != oauth_refresh_env.is_some()
+                {
+                    return Err("incomplete MCP OAuth configuration");
+                }
+                if let Some(token_url) = oauth_token_url {
+                    let parsed =
+                        Url::parse(token_url).map_err(|_| "invalid MCP OAuth token URL")?;
+                    let token_local = parsed
+                        .host()
+                        .and_then(|h| h.to_string().parse::<std::net::IpAddr>().ok())
+                        .is_some_and(|ip| ip.is_loopback());
+                    if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && token_local))
+                        || parsed.username() != ""
+                        || parsed.password().is_some()
+                        || parsed.query().is_some()
+                        || parsed.fragment().is_some()
+                    {
+                        return Err(
+                            "use an HTTPS or loopback HTTP OAuth token URL without credentials, query or fragment",
+                        );
+                    }
                 }
             }
         }
@@ -349,6 +412,11 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                 mut client,
                 timeout,
                 bearer_env,
+                oauth_token_env,
+                oauth_refresh_env,
+                oauth_token_url,
+                oauth_client_id,
+                sse,
                 share_stateless,
             } => {
                 if let Some(existing) = servers.get(&name) {
@@ -365,7 +433,15 @@ pub(super) fn edit(path: &Path, command: Command) -> Result<()> {
                 let mut seen = BTreeSet::new();
                 client.retain(|name| seen.insert(name.clone()));
                 let target = match (url, plugin) {
-                    (Some(url), None) => Target::Http { url, bearer_env },
+                    (Some(url), None) => Target::Http {
+                        url,
+                        bearer_env,
+                        oauth_token_env,
+                        oauth_refresh_env,
+                        oauth_token_url,
+                        oauth_client_id,
+                        sse,
+                    },
                     (None, Some(plugin)) => {
                         for client in &client {
                             check_client(client)?;
