@@ -1,6 +1,7 @@
 mod backend;
 mod config;
 mod demand;
+mod grant;
 mod http;
 mod hub;
 mod pin;
@@ -42,6 +43,22 @@ enum Command {
         /// Read a bearer token from this environment variable at connection time.
         #[arg(long, requires = "url")]
         bearer_env: Option<String>,
+        /// Read an OAuth access token from this environment variable. The token is refreshed
+        /// with `--oauth-refresh-env` when the server returns 401.
+        #[arg(long, requires = "url")]
+        oauth_token_env: Option<String>,
+        /// Read an OAuth refresh token from this environment variable.
+        #[arg(long, requires = "oauth_token_env")]
+        oauth_refresh_env: Option<String>,
+        /// OAuth token endpoint used for refresh-token grants.
+        #[arg(long, requires = "oauth_refresh_env")]
+        oauth_token_url: Option<String>,
+        /// OAuth client identifier used for refresh-token grants.
+        #[arg(long, requires = "oauth_refresh_env")]
+        oauth_client_id: Option<String>,
+        /// Use the legacy MCP HTTP+SSE transport (GET endpoint discovery).
+        #[arg(long, requires = "url")]
+        sse: bool,
         /// Trust this stateless stdio server to share one process across hub clients.
         #[arg(long, requires_all = ["argv", "client"])]
         share_stateless: bool,
