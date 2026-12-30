@@ -1,5 +1,5 @@
 pub(crate) mod agent;
-mod bun;
+pub(super) mod bun;
 mod bun_setup;
 mod events;
 pub(crate) mod gateway;
@@ -401,7 +401,7 @@ const UNKNOWN_PLUGIN: &str = "unknown local plugin, inspect and trust it first";
 const DISABLED_PLUGIN: &str = "local plugin disabled, use plugin host enable";
 
 /// Recheck local prerequisites after a host failure. Never forward child output.
-pub(super) fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)> {
+pub(super) async fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)> {
     match registration(name) {
         Err(UNKNOWN_PLUGIN) => Some((
             "plugin_unregistered",
@@ -419,7 +419,9 @@ pub(super) fn mcp_start_issue(name: &str) -> Option<(&'static str, &'static str)
             "plugin_changed",
             "Check the source with plugin host inspect, review the new digest, then trust and enable it.",
         )),
-        Ok(_) => worker::bun_issue().map(|hint| ("bun_unavailable", hint)),
+        Ok(_) => worker::bun_issue()
+            .await
+            .map(|hint| ("bun_unavailable", hint)),
         _ => None,
     }
 }

@@ -32,7 +32,7 @@ pub(crate) struct PluginArgs {
 
 /// Parse only standard host arguments. A different configuration root cannot be
 /// diagnosed against the router's local registry.
-pub(crate) fn mcp_start_issue(argv: &[String]) -> Option<(&'static str, &'static str)> {
+pub(crate) async fn mcp_start_issue(argv: &[String]) -> Option<(&'static str, &'static str)> {
     let matches = PluginArgs::augment_args(clap::Command::new("plugin"))
         .try_get_matches_from(&argv[1..])
         .ok()?;
@@ -40,7 +40,7 @@ pub(crate) fn mcp_start_issue(argv: &[String]) -> Option<(&'static str, &'static
     let PluginCmd::Host(plugin_host::Command::Mcp { plugin, .. }) = args.command else {
         return None;
     };
-    plugin_host::mcp_start_issue(&plugin.name)
+    plugin_host::mcp_start_issue(&plugin.name).await
 }
 
 #[derive(Subcommand)]
@@ -603,8 +603,13 @@ pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| "cannot start plugin command")
-        .and_then(|runtime| runtime.block_on(execute(args.command, home.as_deref())));
+        .map_err(|_| "cannot start plugin command".to_owned())
+        .and_then(|runtime| {
+            runtime.block_on(plugin_host::bun::command(execute(
+                args.command,
+                home.as_deref(),
+            )))
+        });
     let value = match result {
         Ok(value) => value,
         Err(error) => {

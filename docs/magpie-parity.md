@@ -13,6 +13,22 @@ Scope: [original provider plugins](https://github.com/magpie-community/plugins/t
 | — | Isolated desktop profiles 独立桌面目录 · `plugin_oauth_login_refresh_status_and_logout` checks profile continuity and removal | — |
 | — | — | Interactive account prompts 交互账号选择 · `plugin host login --help` offers only a method index |
 
+## Reproduce the original OAuth flow · 原包登录回归
+
+Run `scripts/e2e-original-oauth.sh` from a checkout with Git, Cargo, Python 3 and Bun ≥1.5.0 on macOS or Linux. The script fetches the pinned community commit above, shares `CARGO_TARGET_DIR` and removes its temporary tree on exit. Use `MAGPIE_PLUGIN_CHECKOUT` for a local Git mirror and `MAGPIE_TEST_BUN` to select a specific executable. All plugin requests use synthetic desktop fixtures or in-process HTTP responses via a Bun preload. No vendor credentials are needed.
+
+在 macOS 或 Linux 上运行 `scripts/e2e-original-oauth.sh`。脚本从固定提交导出原包，复用 Cargo 构建目录，退出时清理独立 HOME。Bun 预加载脚本通过原包测试工厂模拟桌面接口，并在本地回答授权和上游请求。测试不会修改原包文件。下表是同一脚本在 main 的 `68fe333`（`MAGPIE_BASELINE=1`，假 Key）与本分支的对照。502 和 504 的触发条件限于这些模拟场景。
+
+| Package 原包 | main | OAuth branch 授权分支 |
+| --- | --- | --- |
+| Doubao Work 0.1.37 | 504 · simulated app waits for a signed-in window / 模拟桌面在等待登录窗口 | 4 models, Chat + SSE 200 · 原回调使模拟窗口就绪 |
+| Kimi Work 0.1.24 | 502 · loader requires a desktop source and matching UID / API Key 缺少桌面来源和配对账号 | 1 model, Chat + SSE 200 · 原回调配对模拟账号 |
+| WorkBuddy 0.2.98 | 200 · API key control / 密钥对照 | 19 models, Chat + SSE 200 · 原浏览器授权回调、模拟上游、过期续期并落盘，拒绝续期时 401 提示重新登录 |
+
+All three passed login, status, model discovery, chat, streaming, logout and local deletion. Only WorkBuddy has a rotating token in this simulation. The desktop fixtures report zero expiry. Live accounts, desktop applications and vendor billing remain untested.
+
+三包均完成登录、状态、模型列表、普通及流式聊天、登出和本地清理。本次只验证 WorkBuddy 的续期，两个桌面模拟会话均声明零过期时间。未验证真实账号、桌面程序、计费或线上推理。
+
 ## OAuth retest · OAuth 复测
 
 Bun 1.5.0, same package versions as below. Each run used a separate HOME, the host CLI and a synthetic account. A local test adapter injected desktop doubles through the original factories and replaced two browser authorization flows with simulated callbacks. Plugin sources stayed intact. The mock HTTP transport returned synthetic catalogs, Chat JSON or Trae SSE. No vendor account, browser approval, real desktop, billing or live inference was verified.

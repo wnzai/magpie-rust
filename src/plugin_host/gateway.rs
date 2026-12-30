@@ -73,7 +73,7 @@ impl Binding {
             return Err("middleware digest differs from the enabled approval");
         }
         approval.check(None)?;
-        worker::bun()?;
+        worker::bun().await?;
         let model = settings
             .middleware_model
             .as_ref()

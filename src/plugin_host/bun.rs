@@ -1,7 +1,13 @@
 //! Read-only Bun runtime diagnostics shared by all local plugin entry points.
 
 use serde_json::{Value, json};
-use std::{io, process::Stdio, time::Duration};
+use std::{
+    ffi::OsStr,
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 const MIN_VERSION: (u64, u64, u64) = (1, 5, 0);
@@ -81,31 +87,156 @@ fn compatible(version: Option<&str>) -> bool {
         .is_some_and(|v| v >= MIN_VERSION)
 }
 
+struct Runtime {
+    path: PathBuf,
+    source: &'static str,
+    version: String,
+}
+
+// Check the actual executable even for PATH entries. A trusted PATH may
+// contain symlinks (npm, Homebrew) and absolute temporary test directories.
+fn executable(path: &Path) -> Result<(), &'static str> {
+    let meta = std::fs::metadata(path).map_err(|_| "cannot read executable permissions")?;
+    if !meta.is_file() || !super::worker::is_executable_file(path) {
+        return Err("not an executable file, check permissions");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid only reads the effective process owner.
+        if meta.uid() != 0 && meta.uid() != unsafe { libc::geteuid() } {
+            return Err("owner must be the current user or root");
+        }
+        if meta.mode() & 0o6002 != 0 {
+            return Err("unsafe executable permissions (world-writable or set-ID)");
+        }
+    }
+    Ok(())
+}
+
+type Candidate = Result<PathBuf, String>;
+
+pub(super) fn path_candidates(path: &OsStr) -> impl Iterator<Item = Candidate> + '_ {
+    let name = if cfg!(windows) { "bun.exe" } else { "bun" };
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter_map(move |dir| {
+            if !dir.is_absolute() {
+                return Some(Err(format!(
+                    "{}: not an allowed absolute PATH directory",
+                    dir.display()
+                )));
+            }
+            let file = dir.join(name);
+            match file.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                _ => Some(Ok(file)),
+            }
+        })
+}
+
+async fn select(
+    path: &OsStr,
+    managed: impl FnOnce() -> Candidate,
+    fallback: impl FnOnce() -> Vec<Candidate>,
+) -> Result<Runtime, String> {
+    let mut reasons = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let paths = path_candidates(path);
+    for (source, candidate) in paths
+        .map(|p| ("path", p))
+        .chain(std::iter::once_with(|| ("managed", managed())))
+        .chain(
+            std::iter::once_with(fallback)
+                .flatten()
+                .map(|p| ("standard", p)),
+        )
+    {
+        let path = match candidate {
+            Ok(path) => path,
+            Err(reason) => {
+                reasons.push(reason);
+                continue;
+            }
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Err(reason) = executable(&path) {
+            reasons.push(format!("{}: {reason}", path.display()));
+            continue;
+        }
+        let Some(reported) = version(&path).await else {
+            reasons.push(format!(
+                "{}: --version failed (check permissions or invalid version)",
+                path.display()
+            ));
+            continue;
+        };
+        if compatible(Some(&reported)) {
+            return Ok(Runtime {
+                path,
+                source,
+                version: reported,
+            });
+        }
+        reasons.push(format!(
+            "{}: Bun {reported} is too old (requires >=1.5.0)",
+            path.display()
+        ));
+    }
+
+    Err(format!(
+        "Bun unavailable: {}. Run magpie-rust plugin host setup-bun or put a trusted Bun >=1.5.0 on PATH.",
+        reasons.join("; ")
+    ))
+}
+
+async fn resolve() -> Result<Runtime, String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    select(&path, super::bun_setup::managed, || {
+        super::worker::standard_candidates(&path)
+    })
+    .await
+}
+
+pub(super) async fn runtime() -> super::Result<PathBuf> {
+    let found = resolve().await;
+    found.map(|runtime| runtime.path).map_err(|reason| {
+        let _ = FAILURE.try_with(|slot| slot.replace(Some(reason)));
+        super::worker::NO_BUN
+    })
+}
+
+// The plugin interface uses static errors. Keep local filesystem diagnostics
+// scoped to the invoking CLI, never in MCP responses or remote gateway logs.
+tokio::task_local! { static FAILURE: std::cell::RefCell<Option<String>>; }
+
+pub(in crate::plugin) async fn command<T>(
+    future: impl Future<Output = super::Result<T>>,
+) -> Result<T, String> {
+    FAILURE
+        .scope(Default::default(), async {
+            future.await.map_err(|error| {
+                if error == super::worker::NO_BUN
+                    && let Some(reason) = FAILURE.with(|slot| slot.take())
+                {
+                    return reason;
+                }
+                error.to_owned()
+            })
+        })
+        .await
+}
+
 pub(super) async fn report() -> Value {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    let Ok(path) = super::worker::bun() else {
-        return json!({
-            "available": false, "version": Value::Null, "platform": platform,
-            "source": Value::Null, "compatible": false,
-            "hint": "Run magpie-rust plugin host setup-bun or install Bun 1.5.0 or newer and put it on PATH, then retry the probe."
-        });
-    };
-    let version = version(&path).await;
-    let is_compatible = compatible(version.as_deref());
-    let source = if std::env::var_os("PATH").is_some_and(|p| {
-        std::env::split_paths(&p).any(|d| d.is_absolute() && path.parent() == Some(d.as_path()))
-    }) {
-        "path"
-    } else if super::bun_setup::managed().as_ref() == Some(&path) {
-        "managed"
-    } else {
-        "standard"
-    };
-    json!({
-        "available": true, "version": version, "platform": platform,
-        "source": source, "compatible": is_compatible,
-        "hint": if is_compatible { Value::Null } else { json!("Bun was found but is older than the supported 1.5.0 runtime, or did not report a valid version.") }
-    })
+    match resolve().await {
+        Ok(runtime) => json!({"available":true,"version":runtime.version,"platform":platform,
+            "source":runtime.source,"compatible":true,"hint":Value::Null}),
+        Err(hint) => json!({"available":false,"version":Value::Null,"platform":platform,
+            "source":Value::Null,"compatible":false,"hint":hint}),
+    }
 }
 
 #[cfg(test)]
@@ -131,11 +262,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_never_contains_a_private_runtime_path() {
+    async fn report_agrees_on_availability_and_compatibility() {
         let report = report().await;
-        assert!(!report.to_string().contains("/Users/"));
+        assert_eq!(report["available"], report["compatible"]);
         if !report["available"].as_bool().unwrap() {
             assert!(report["hint"].as_str().unwrap().contains("PATH"));
+        }
+    }
+
+    #[cfg(unix)]
+    fn fixture(dir: &Path, name: &str, reported: &str) -> PathBuf {
+        let file = dir.join(name);
+        std::fs::write(&file, format!("#!/bin/sh\necho {reported}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn compatible_path_precedes_private_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "bun", "1.5.1");
+        let chosen = select(
+            dir.path().as_os_str(),
+            || panic!("unnecessary private probe"),
+            || panic!("unexpected fallback"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.path, path);
+        assert_eq!(chosen.source, "path");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn old_path_uses_verified_private_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path(), "bun", "1.4.5");
+        let private = fixture(dir.path(), "bun-1.5.0", "1.5.0");
+        let chosen = select(
+            dir.path().as_os_str(),
+            || Ok(private.clone()),
+            || panic!("unexpected fallback"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.path, private);
+        assert_eq!(chosen.source, "managed");
+        assert_eq!(chosen.version, "1.5.0");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejected_runtime_explains_selection_and_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), "bun", "1.4.5");
+        let private = fixture(dir.path(), "bun-1.5.0", "1.5.0");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let entries = std::env::join_paths([Path::new("relative"), dir.path()]).unwrap();
+        let Err(reason) = select(&entries, || Ok(private.clone()), Vec::new).await else {
+            panic!("unexpected approval")
+        };
+        for detail in [
+            path.to_str().unwrap(),
+            private.to_str().unwrap(),
+            "1.4.5",
+            "permissions",
+            "relative",
+            "setup-bun",
+        ] {
+            assert!(reason.contains(detail), "{reason}");
         }
     }
 

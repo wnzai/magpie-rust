@@ -14,13 +14,13 @@
 
 ## Bun 可执行文件查找与恢复
 
-先运行 `magpie-rust plugin host bun --json` 检查版本。找不到时运行 `magpie-rust plugin host setup-bun`，然后再检查。只有安装命令会从 GitHub 下载 Bun 1.5.0。压缩包和可执行文件分别通过固定的 SHA-256 校验后，才会替换当前用户 `~/.magpie-rust-bun` 下的副本。这个副本在 PATH 和下方 macOS 路径都找不到可用文件时生效，不会修改 PATH。若 PATH 中已有旧版，请先更新旧版或调整顺序。诊断会执行选中的 Bun 获取版本，请确保路径可信。
+先运行 `magpie-rust plugin host bun --json` 检查版本。找不到时运行 `magpie-rust plugin host setup-bun`，然后再检查。只有安装命令会从 GitHub 下载 Bun 1.5.0。压缩包和可执行文件分别通过固定的 SHA-256 校验后，才会替换当前用户 `~/.magpie-rust-bun` 下的副本。探测和启动按同一顺序选择 Bun 1.5.0 及以上版本：依次检查 PATH 的绝对路径、经校验的私有副本、macOS 标准安装位置。旧版本会被跳过。没有可用版本时，本地命令列出被拒路径和原因。诊断会执行选中的 Bun 获取版本，请确保路径可信。
 
 插件退出或取消时，宿主会清理 Unix 进程组或关闭 Windows 作业。脱离该范围的进程可能继续运行。插件仍能以当前用户权限访问文件和网络，请先审阅代码。
 
 插件宿主始终优先查找 `PATH` 中的绝对路径目录，不会全局修改 `PATH`，也不会向插件工作进程或普通 stdio MCP 子进程披露 `HOME`。
 
-在 macOS 上，从图形界面（LaunchServices）启动的进程通常只有精简系统 `PATH`（例如 `/usr/bin:/bin:/usr/sbin:/sbin`），不包含 Bun。当 `PATH` 包含 `/usr/bin` 和 `/bin` 且未找到 `bun` 时，宿主仅按顺序回退检查三个标准安装点：
+在 macOS 上，从图形界面（LaunchServices）启动的进程通常只有精简系统 `PATH`（例如 `/usr/bin:/bin:/usr/sbin:/sbin`），不包含 Bun。当 `PATH` 包含 `/usr/bin` 和 `/bin` 且 PATH 和私有目录都未找到兼容版本时，宿主仅按顺序回退检查三个标准安装点：
 
 1. 当前系统用户的 `~/.bun/bin/bun`（通过操作系统用户数据库获取账号主目录，不依赖环境变量 `$HOME`，因此经 `mcp serve` 清空子进程 `HOME` 后探测与实际调用均可一致生效）
 2. `/opt/homebrew/bin/bun`
