@@ -2343,3 +2343,185 @@ async fn same_protocol_invalid_json_and_empty_body_rejected_locally_without_upst
     assert!(stream_text.contains("message_stop"), "{stream_text}");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+// yetone/magpie#11935 (Rust analogue): a 429 whose body says only one model's
+// quota pool is spent must cool down that provider+model, not the whole
+// provider. Other models on the same account keep serving; an account-wide
+// 429 still cools down every model.
+#[tokio::test]
+async fn model_scoped_429_cools_only_that_model_and_account_wide_429_cools_all() {
+    let home = tempfile::tempdir().unwrap();
+    let pool_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let account_wide = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits_c = Arc::clone(&pool_hits);
+    let wide_c = Arc::clone(&account_wide);
+    let pool_app = Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let hits = Arc::clone(&hits_c);
+            let wide = Arc::clone(&wide_c);
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_owned();
+                hits.lock().unwrap().push(model.clone());
+                let mut h = HeaderMap::new();
+                h.insert("retry-after", HeaderValue::from_static("60"));
+                if wide.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        h,
+                        Json(json!({"type":"error","error":{"type":"rate_limit_error","message":"account rate limited"}})),
+                    )
+                        .into_response();
+                }
+                if model == "claude-pool-x" {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        h,
+                        Json(json!({"error":{"code":"insufficient_quota","message":"agy-tui: Antigravity quota reached: You've reached your Google AI Pro quota limit. Resets Jan 5 at 1:42 AM. (individual quota reached)","resets_at":1799084520}})),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "id": "msg_pool", "type": "message", "role": "assistant", "model": model,
+                    "content": [{"type": "text", "text": "pool ok"}],
+                    "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2}
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let pool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool_addr = pool_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(pool_listener, pool_app).await.unwrap() });
+
+    let backup_app = Router::new().route(
+        "/v1/messages",
+        post(|Json(body): Json<Value>| async move {
+            Json(json!({
+                "id": "msg_backup", "type": "message", "role": "assistant", "model": body["model"],
+                "content": [{"type": "text", "text": "backup ok"}],
+                "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 2}
+            }))
+        }),
+    );
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(backup_listener, backup_app).await.unwrap() });
+
+    for (name, addr) in [("pool", pool_addr), ("backup", backup_addr)] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                &format!("http://{addr}"),
+                "--api-key",
+                "sk-ant-model-scope",
+                "--models",
+                "claude-pool-x,gemini-pool-y",
+            ],
+            &[],
+        );
+    }
+    for (group, model) in [("g-claude", "claude-pool-x"), ("g-gemini", "gemini-pool-y")] {
+        run_ok(
+            home.path(),
+            &[
+                "group",
+                "add",
+                group,
+                "--models",
+                &format!("pool/{model},backup/{model}"),
+                "--routing",
+                "failover",
+            ],
+            &[],
+        );
+    }
+
+    let gw = RunningGateway::start(home.path(), &[], &[]).await;
+    let client = reqwest::Client::new();
+    let ask = |group: &'static str| {
+        let client = client.clone();
+        let url = gw.url("/v1/messages");
+        async move {
+            let r = client
+                .post(url)
+                .header("anthropic-version", "2023-06-01")
+                .json(&json!({
+                    "model": format!("group/{group}"),
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{group}");
+            let provider = r.headers()["x-magpie-provider"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let skipped = r
+                .headers()
+                .get("x-magpie-skipped-targets")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            r.bytes().await.unwrap();
+            (provider, skipped)
+        }
+    };
+
+    // 1) The Claude pool quota is spent: fail over to the backup.
+    assert_eq!(ask("g-claude").await.0, "backup");
+    // 2) Claude on `pool` is cooling down, so the next Claude turn skips it.
+    let (provider, skipped) = ask("g-claude").await;
+    assert_eq!(provider, "backup");
+    assert!(
+        skipped.contains("pool/claude-pool-x:cooldown_"),
+        "{skipped}"
+    );
+    // 3) Gemini on the same account still has quota and must be served by `pool`.
+    let (provider, skipped) = ask("g-gemini").await;
+    assert_eq!(
+        provider, "pool",
+        "model-scoped 429 must not cool other models; skipped={skipped}"
+    );
+    assert_eq!(
+        *pool_hits.lock().unwrap(),
+        ["claude-pool-x", "gemini-pool-y"],
+        "cooling claude must not be asked again"
+    );
+
+    let status: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cds = status["cooldowns"].as_array().unwrap();
+    assert!(
+        cds.iter()
+            .any(|c| c["key"] == "pool/claude-pool-x" && c["model"] == "claude-pool-x"),
+        "{cds:?}"
+    );
+    assert!(!cds.iter().any(|c| c["key"] == "pool"), "{cds:?}");
+
+    // 4) An account-wide 429 (no model or pool wording) still cools every model.
+    account_wide.store(true, Ordering::SeqCst);
+    assert_eq!(ask("g-gemini").await.0, "backup");
+    let (provider, skipped) = ask("g-gemini").await;
+    assert_eq!(provider, "backup");
+    assert!(skipped.contains("pool:cooldown_"), "{skipped}");
+    assert_eq!(
+        pool_hits.lock().unwrap().len(),
+        3,
+        "account-wide cooldown must skip pool"
+    );
+}

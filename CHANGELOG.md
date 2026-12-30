@@ -5,6 +5,10 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Model-scoped HTTP 429 cooldown** — A 429 with `Retry-After` whose body refuses only one model's quota pool (Antigravity's `individual quota reached` / `third-party quota reached`, `exhausted your capacity on this model`, or an error that names the requested model) now cools down only that provider and model. The account's other models keep serving instead of being skipped until the reset. Account-wide 429s still cool down the whole provider. `/api/status` cooldown entries carry `model` for model-scoped cooldowns.
+
 ## [0.14.7] - 2026-12-30
 
 ### Fixed

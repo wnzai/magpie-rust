@@ -131,7 +131,7 @@ pub async fn classify(
 }
 
 pub async fn classify_for_failover(
-    mut response: Response,
+    response: Response,
     allow_auth_failover: bool,
     idle_timeout: std::time::Duration,
 ) -> (Response, Option<&'static str>) {
@@ -160,6 +160,59 @@ pub async fn classify_for_failover(
     {
         return (response, reason);
     }
+    let (response, peeked) = peek_error_body(response, idle_timeout).await;
+    let result = peeked
+        .as_deref()
+        .map(error_text)
+        .filter(|text| {
+            (text.contains("budget") || text.contains("quota"))
+                && [
+                    "exhaust",
+                    "exceed",
+                    "insufficient",
+                    "depleted",
+                    "reached",
+                    "used up",
+                    "no remaining",
+                ]
+                .iter()
+                .any(|w| text.contains(w))
+        })
+        .map(|_| "quota_exhausted");
+    (response, result)
+}
+
+/// Lowercased error words of a small JSON (or plain-text) error body.
+pub fn error_text(buf: &[u8]) -> String {
+    serde_json::from_slice::<Value>(buf)
+        .ok()
+        .as_ref()
+        .map(|v| {
+            [
+                &v["error"]["code"],
+                &v["error"]["message"],
+                &v["error"]["type"],
+                &v["error"],
+                &v["message"],
+                &v["detail"],
+                &v["code"],
+            ]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(buf).into_owned())
+        .to_lowercase()
+}
+
+/// Reads up to 64 KiB of a bounded, non-streaming error body and returns a
+/// response that replays the same bytes. The body is `Some` only when it
+/// ended within the limit and the probe deadline.
+pub async fn peek_error_body(
+    mut response: Response,
+    idle_timeout: std::time::Duration,
+) -> (Response, Option<Vec<u8>>) {
     // Inspect decoded quota errors, then replay the same bytes if the caller
     // needs to forward the response. A failed decoder must reach the normal
     // upstream error path instead of becoming a successful, truncated body.
@@ -195,44 +248,7 @@ pub async fn classify_for_failover(
             Err(_) => break,
         }
     }
-    let mut result = None;
-    if complete {
-        let json = serde_json::from_slice::<Value>(&buf).ok();
-        let text = json
-            .as_ref()
-            .map(|v| {
-                [
-                    &v["error"]["code"],
-                    &v["error"]["message"],
-                    &v["error"]["type"],
-                    &v["error"],
-                    &v["message"],
-                    &v["detail"],
-                    &v["code"],
-                ]
-                .into_iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" ")
-            })
-            .unwrap_or_else(|| String::from_utf8_lossy(&buf).into_owned())
-            .to_lowercase();
-        if (text.contains("budget") || text.contains("quota"))
-            && [
-                "exhaust",
-                "exceed",
-                "insufficient",
-                "depleted",
-                "reached",
-                "used up",
-                "no remaining",
-            ]
-            .iter()
-            .any(|w| text.contains(w))
-        {
-            result = Some("quota_exhausted");
-        }
-    }
+    let peeked = complete.then(|| buf.clone());
     let chunks = futures_util::stream::iter([Ok(axum::body::Bytes::from(buf))])
         .chain(futures_util::stream::iter(error.map(Err)))
         .chain(stream);
@@ -241,6 +257,100 @@ pub async fn classify_for_failover(
             .body(reqwest::Body::wrap_stream(chunks))
             .unwrap()
             .into(),
-        result,
+        peeked,
     )
+}
+
+/// Says a 429 refusal is about one model's quota pool rather than the whole
+/// provider account, so only that provider+model should cool down.
+///
+/// Two kinds of wording count: Antigravity's per-pool quota notices (Google
+/// counts Claude/GPT and Gemini quotas separately, so "individual quota
+/// reached" leaves the account's other pools usable, yetone/magpie#11935),
+/// and a refusal that names the requested model as a whole id. Anything else
+/// (plain "rate limited", "insufficient balance") keeps the account-wide
+/// cooldown.
+pub fn model_scoped_limit(body: &[u8], model: &str) -> bool {
+    static POOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:individual|third-party) quota reached\b",
+            r"|\bexhausted your capacity on this model\b",
+            r"|\bantigravity quota (?:or rate limit )?reached\b",
+            r"|\bantigravity rate limited\b",
+        ))
+        .expect("static regex")
+    });
+    let text = error_text(body);
+    if POOL.is_match(&text) {
+        return true;
+    }
+    let model = model.trim().to_lowercase();
+    if model.is_empty() {
+        return false;
+    }
+    names_model(&text, &model)
+        || model
+            .rsplit_once('/')
+            .is_some_and(|(_, bare)| !bare.is_empty() && names_model(&text, bare))
+}
+
+/// `name` appears in `text` as a whole model id: not as the prefix of a longer
+/// id (`gpt-4o` in `gpt-4o-mini`) and not as a suffix. A sentence-ending `.`
+/// or `:` still ends the id.
+fn names_model(text: &str, name: &str) -> bool {
+    let id_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(off) = text[from..].find(name) {
+        let start = from + off;
+        let end = start + name.len();
+        from = start + 1;
+        if start > 0 && (id_byte(bytes[start - 1]) || bytes[start - 1] == b'/') {
+            continue;
+        }
+        if let Some(&b) = bytes.get(end)
+            && id_byte(b)
+            && !(b == b'.' && bytes.get(end + 1).is_none_or(|n| !id_byte(*n)))
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_scoped_limit_reads_pool_and_model_wording_only() {
+        let agy = br#"{"error":{"code":"insufficient_quota","message":"agy-tui: Antigravity quota reached: You've reached your Google AI Pro quota limit. Resets Jan 5 at 1:42 AM. (individual quota reached)","resets_at":1799084520}}"#;
+        assert!(model_scoped_limit(agy, "claude-opus-5-5"));
+        assert!(model_scoped_limit(
+            br#"{"error":{"message":"You have exhausted your capacity on this model."}}"#,
+            "gemini-4-neon"
+        ));
+        assert!(model_scoped_limit(
+            br#"{"error":{"message":"Rate limit reached for gpt-4o. Try again later."}}"#,
+            "openai/gpt-4o"
+        ));
+        assert!(model_scoped_limit(
+            br#"{"error":{"message":"rate limit for model gpt-4o: retry in 20s"}}"#,
+            "gpt-4o"
+        ));
+        // Not a whole id: gpt-4o inside gpt-4o-mini.
+        assert!(!model_scoped_limit(
+            br#"{"error":{"message":"Rate limit reached for gpt-4o-mini"}}"#,
+            "gpt-4o"
+        ));
+        // Account-wide refusals stay account-wide.
+        for body in [
+            &br#"{"error":{"type":"rate_limit_error","message":"account rate limited"}}"#[..],
+            br#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check your plan and billing details."}}"#,
+            b"Too Many Requests",
+        ] {
+            assert!(!model_scoped_limit(body, "gpt-4o"), "{}", String::from_utf8_lossy(body));
+        }
+    }
 }
