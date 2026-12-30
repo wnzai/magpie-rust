@@ -1,102 +1,214 @@
-"""Loopback regression for remote MCP OAuth refresh, SSE, resources and isolation."""
-import http.server, json, os, subprocess, sys, tempfile, threading, time
-from urllib.parse import parse_qs, quote, urlparse
+"""Exercise a persistent HTTP+SSE connection using synthetic, service-specific grants."""
+import contextlib
+import http.server
+import json
+import os
+import queue
+import secrets
+import subprocess
+import sys
+import tempfile
+import threading
+from urllib.parse import parse_qs, urlencode, urlsplit
 
-BIN = os.path.abspath(sys.argv[1])
-root = tempfile.mkdtemp(prefix="mcp-remote-home-")
-refreshes = {"a": 0, "b": 0}
-requests = {"a": 0, "b": 0}
-lock = threading.Lock()
+channels = {}
+counts = dict.fromkeys("ab", 0)
+connections = counts.copy()
+violations = []
+started = threading.Event()
+cancelled = threading.Event()
+barrier = threading.Barrier(2, timeout=5)
+tokens = {(n, k): secrets.token_hex(16) for n in "ab" for k in ("old", "new", "ref", "first")}
+origin = ""
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    def log_message(self, *_): pass
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body=b"", location=None):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        if location:
+            self.send_header("Location", location)
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        name = urlparse(self.path).path.rsplit("/", 1)[-1]
-        if name not in refreshes:
-            self.send_error(404); return
-        # Keep the GET open like a real MCP SSE transport after endpoint discovery.
+        name = self.path.split("/")[-1]
+        if name == "redirect":
+            return self.answer(307, location=trap)
+        if name == "bad":
+            endpoint = trap
+        else:
+            if self.headers.get("Authorization") != "Bearer " + tokens[name, "new" if counts[name] else "old"]:
+                violations.append("get")
+                return self.answer(403)
+            connections[name] += 1
+            endpoint = f"/messages/{name}?session={connections[name]}"
+        events = queue.Queue()
+        channels[endpoint] = events
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
         self.end_headers()
-        self.wfile.write(f"event: endpoint\ndata: /messages/{name}\n\n".encode()); self.wfile.flush()
-        while True:
-            try:
-                self.wfile.write(b": keepalive\n\n"); self.wfile.flush(); time.sleep(1)
-            except (BrokenPipeError, ConnectionResetError): return
+        self.wfile.write(f": ready\r\n\r\nevent: endpoint\r\ndata: {endpoint}\r\n\r\n".encode())
+        try:
+            while True:
+                try:
+                    data = events.get(timeout=0.2)
+                    if data is None:
+                        self.close_connection = True
+                        return
+                    self.wfile.write(f"event: message\ndata: {json.dumps(data)}\n\n".encode())
+                except queue.Empty:
+                    self.wfile.write(b": alive\n\n")
+                self.wfile.flush()
+        except OSError:
+            pass
+
     def do_POST(self):
-        path = urlparse(self.path).path
-        if path.startswith("/token/"):
-            name = path.rsplit("/", 1)[-1]
-            with lock: refreshes[name] += 1
-            self.send_response(200); self.send_header("Content-Type", "application/json")
-            body = json.dumps({"access_token": f"fresh-{name}"}).encode()
-            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
-        name = path.rsplit("/", 1)[-1]
-        if name not in requests: self.send_error(404); return
-        token = self.headers.get("Authorization", "")
-        # Each service has an independent token namespace. Stale tokens force refresh.
-        if token != f"Bearer fresh-{name}":
-            self.send_response(401); self.send_header("Content-Length", "0"); self.end_headers(); return
-        with lock:
-            requests[name] += 1
-            n = requests[name]
-        size = int(self.headers.get("Content-Length", "0")); raw = self.rfile.read(size)
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        name = urlsplit(self.path).path.split("/")[-1]
+        if self.path.startswith("/token/"):
+            form = parse_qs(raw.decode())
+            if self.headers.get("Authorization") or form != {
+                "client_id": [name], "grant_type": ["refresh_token"],
+                "refresh_token": [tokens[name, "ref"]]
+            }:
+                violations.append("grant")
+                return self.answer(403)
+            counts[name] += 1
+            return self.answer(200, json.dumps({"access_token": tokens[name, "new"]}).encode())
         msg = json.loads(raw)
-        if msg.get("method") == "notifications/initialized":
-            self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers(); return
-        # Force one session to expire and verify the next operation reconnects cleanly.
-        if name == "a" and n == 5 and msg.get("method") == "resources/list":
-            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
-        method = msg.get("method")
+        method = msg["method"]
+        auth = self.headers.get("Authorization")
+        if auth == "Bearer " + tokens[name, "old"]:
+            if method == "resources/read" and name == "a":
+                barrier.wait()
+                return self.answer(401)
+        elif auth != "Bearer " + tokens[name, "new"]:
+            violations.append("post")
+            return self.answer(403)
+        events = channels[self.path]
         if method == "initialize":
-            result = {"protocolVersion":"2025-06-18", "capabilities":{"resources":{}}, "serverInfo":{"name":name,"version":"test"}}
+            result = {"protocolVersion": "2025-06-18", "capabilities": {"resources": {}},
+                      "serverInfo": {"name": name, "version": "1"}}
         elif method == "resources/list":
-            result = {"resources":[{"uri":f"test://{name}/item","name":f"{name}-item"}]}
+            result = {"resources": [{"uri": f"test://{name}/item", "name": name}]}
         elif method == "resources/read":
-            result = {"contents":[{"uri":f"test://{name}/item","text":f"resource-{name}"}]}
+            uri = msg["params"]["uri"]
+            assert uri == f"test://{name}/item"
+            if msg["params"].get("_meta", {}).get("hold"):
+                started.set()
+                return self.answer(202)
+            result = {"contents": [{"uri": uri, "text": name}]}
+        elif method == "notifications/cancelled":
+            cancelled.set()
+            events.put(None)
+            return self.answer(202)
         else:
-            result = {}
-        body = json.dumps({"jsonrpc":"2.0", "id":msg.get("id"), "result":result}).encode()
-        self.send_response(200); self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+            assert method == "notifications/initialized"
+            return self.answer(202)
+        events.put({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+        self.answer(202)
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-port = server.server_address[1]
-env = {"PATH": os.environ.get("PATH", ""), "HOME":root, "MAGPIE_RUST_UPSTREAM_PROXY":"off", "MCP_A":"stale-a", "MCP_B":"stale-b", "REF_A":"refresh-a", "REF_B":"refresh-b", "NO_PROXY":"127.0.0.1,localhost"}
-base = [BIN, "--home", root, "mcp"]
-def run(args):
-    p = subprocess.run(base + args, env=env, text=True, capture_output=True)
-    assert p.returncode == 0, (p.stdout, p.stderr)
-    assert "stale-a" not in p.stdout + p.stderr and "refresh-a" not in p.stdout + p.stderr
-    assert "stale-b" not in p.stdout + p.stderr and "refresh-b" not in p.stdout + p.stderr
-    return p
-for name, token, ref in (("a", "MCP_A", "REF_A"), ("b", "MCP_B", "REF_B")):
-    run(["add", "--url", f"http://127.0.0.1:{port}/sse/{name}", "--sse",
-         "--oauth-token-env", token, "--oauth-refresh-env", ref,
-         "--oauth-token-url", f"http://127.0.0.1:{port}/token/{name}", "--oauth-client-id", name, name])
 
-p = subprocess.Popen(base + ["serve", "--client", "codex"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-def call(i, method, params={}):
-    p.stdin.write(json.dumps({"jsonrpc":"2.0","id":i,"method":method,"params":params}) + "\n"); p.stdin.flush()
-    while True:
-        row = json.loads(p.stdout.readline())
-        if row.get("id") == i: return row
-assert call(1, "initialize", {"protocolVersion":"2025-06-18","capabilities":{}})["result"]["protocolVersion"] == "2025-06-18"
-p.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}) + "\n"); p.stdin.flush()
-items = call(2, "resources/list")["result"]["resources"]
-assert {x["uri"] for x in items} == {"magpie://resource?server=a&uri=test%3A%2F%2Fa%2Fitem", "magpie://resource?server=b&uri=test%3A%2F%2Fb%2Fitem"}
-assert call(3, "resources/read", {"uri":items[0]["uri"]})["result"]["contents"][0]["text"] in ("resource-a", "resource-b")
-# A forced 404 expires the session. The next list reconnects and succeeds.
-first = call(4, "resources/list")
-assert "error" in first
-assert call(5, "resources/list")["result"]["resources"]
-# Repeated unauthorized requests on both isolated services must share one refresh each.
-for i in range(6, 10): call(i, "resources/list")
-with lock:
-    assert refreshes == {"a": 1, "b": 1}, refreshes
-p.stdin.close(); p.terminate(); p.wait(timeout=5); server.shutdown()
-print("remote OAuth/SSE resources, isolation, refresh singleflight and reconnect passed")
+class Sink(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        violations.append("cross-origin")
+        self.send_error(403)
+
+    do_POST = do_GET
+
+
+def listener(cls):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), cls)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.server_close)
+    stack.callback(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+with contextlib.ExitStack() as stack:
+    home = stack.enter_context(tempfile.TemporaryDirectory(prefix="orca-magpie-parity-"))
+    origin = listener(Handler)
+    trap = listener(Sink)
+    env = {"HOME": home, "MAGPIE_RUST_UPSTREAM_PROXY": "off"}
+    base = [sys.argv[1], "--home", home, "mcp"]
+
+    def check(output):
+        assert all(token not in output for token in tokens.values())
+
+    def run(*args):
+        child = subprocess.run(base + list(args), env=env, capture_output=True, text=True, timeout=10)
+        check(child.stdout + child.stderr)
+        assert child.returncode == 0
+        return child.stdout
+
+    for name in "ab":
+        env["ACCESS_" + name] = tokens[name, "old"]
+        env["REF_" + name] = tokens[name, "ref"]
+        run("add", name, "--url", origin + "/sse/" + name, "--sse",
+            "--oauth-token-env", "ACCESS_" + name, "--oauth-refresh-env", "REF_" + name,
+            "--oauth-token-url", origin + "/token/" + name, "--oauth-client-id", name)
+    for name in ("bad", "redirect"):
+        run("add", name, "--url", origin + "/" + name, "--sse", "--bearer-env", "ACCESS_a")
+        assert json.loads(run("doctor", "--probe", name, "--json"))[0]["state"] == "error"
+        run("remove", name)
+    p = stack.enter_context(subprocess.Popen(base + ["serve", "--client", "codex"], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    stack.callback(p.kill)
+    rows = queue.Queue()
+    threading.Thread(target=lambda: [rows.put(x) for x in p.stdout], daemon=True).start()
+
+    def send(i, method, **params):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if i is not None:
+            msg["id"] = i
+        p.stdin.write(json.dumps(msg) + "\n")
+        p.stdin.flush()
+
+    def receive():
+        line = rows.get(timeout=10)
+        check(line)
+        return json.loads(line)
+
+    send(1, "initialize", protocolVersion="2025-06-18", capabilities={})
+    assert receive()["result"]["protocolVersion"] == "2025-06-18"
+    send(None, "notifications/initialized")
+    send(2, "resources/list")
+    items = receive()["result"]["resources"]
+    uris = {x["name"]: x["uri"] for x in items}
+    assert uris == {n: "magpie://resource?" + urlencode({"server": n, "uri": f"test://{n}/item"}) for n in "ab"}
+    for i, n in enumerate("aab", 3):
+        send(i, "resources/read", uri=uris[n])
+    for _ in range(3):
+        reply = receive()
+        n = "aab"[reply["id"] - 3]
+        content = reply["result"]["contents"][0]
+        assert content["text"] == n and content["uri"] == uris[n]
+    assert counts == {"a": 1, "b": 0}
+    send(6, "resources/read", uri=uris["a"], _meta={"hold": True})
+    assert started.wait(5)
+    send(None, "notifications/cancelled", requestId=6)
+    assert cancelled.wait(5)
+    for i in range(7, 12):
+        send(i, "resources/list")
+        row = receive()
+        if row["id"] == 6:
+            row = receive()
+        if len(row["result"]["resources"]) == 2 and connections["a"] == 2:
+            break
+    assert connections == {"a": 2, "b": 1}
+    assert len(row["result"]["resources"]) == 2
+    assert counts == {"a": 1, "b": 0}
+    assert not violations
+    p.stdin.close()
+    assert p.wait(timeout=5) == 0
+    check(p.stderr.read())
+    print("services=2 concurrent_401=2 refresh=1 cancellation=1 reconnect=1 cross_origin=0")

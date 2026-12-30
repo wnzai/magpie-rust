@@ -186,14 +186,20 @@ impl Server {
                     .into_iter()
                     .flatten()
                 {
-                    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    if key.is_empty()
+                        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
                         return Err("invalid MCP OAuth environment name");
                     }
                 }
                 if oauth_refresh_env.is_some()
-                    && (oauth_token_env.is_none() || oauth_token_url.is_none() || oauth_client_id.is_none())
+                    && (oauth_token_env.is_none()
+                        || oauth_token_url.is_none()
+                        || oauth_client_id.is_none())
                 {
-                    return Err("OAuth refresh requires token environment, token URL and client ID");
+                    return Err(
+                        "OAuth refresh requires token environment, token URL and client ID",
+                    );
                 }
                 if oauth_token_url.is_some() != oauth_refresh_env.is_some()
                     || oauth_client_id.is_some() != oauth_refresh_env.is_some()
@@ -201,12 +207,21 @@ impl Server {
                     return Err("incomplete MCP OAuth configuration");
                 }
                 if let Some(token_url) = oauth_token_url {
-                    let parsed = Url::parse(token_url).map_err(|_| "invalid MCP OAuth token URL")?;
-                    let token_local = parsed.host().and_then(|h| h.to_string().parse::<std::net::IpAddr>().ok()).is_some_and(|ip| ip.is_loopback());
+                    let parsed =
+                        Url::parse(token_url).map_err(|_| "invalid MCP OAuth token URL")?;
+                    let token_local = parsed
+                        .host()
+                        .and_then(|h| h.to_string().parse::<std::net::IpAddr>().ok())
+                        .is_some_and(|ip| ip.is_loopback());
                     if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && token_local))
-                        || parsed.username() != "" || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some()
+                        || parsed.username() != ""
+                        || parsed.password().is_some()
+                        || parsed.query().is_some()
+                        || parsed.fragment().is_some()
                     {
-                        return Err("use an HTTPS or loopback HTTP OAuth token URL without credentials, query or fragment");
+                        return Err(
+                            "use an HTTPS or loopback HTTP OAuth token URL without credentials, query or fragment",
+                        );
                     }
                 }
             }

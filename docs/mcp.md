@@ -202,7 +202,7 @@ The router negotiates MCP 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 inde
 
 Stdio children and Streamable HTTP sessions are reused within one process. HTTP uses POST with JSON or SSE responses, negotiated version and session headers. A dead subprocess or HTTP 404 on an existing session triggers reconnection on the next request. Failed calls are never replayed. Cancellation and timeouts send a best-effort cancellation notification. On EOF or termination, the router closes child stdin, waits up to 500 ms before killing a lingering direct child, and attempts HTTP session DELETE.
 
-Each `mcp serve` process serves one stdio client. The optional [loopback MCP Hub](mcp-hub.md) supports authenticated HTTP sessions and explicit sharing of stateless stdio backends. [On-demand discovery](mcp-on-demand.md) supports a GET stream for tool list changes. Event replay, progress forwarding, resource subscriptions, resource templates and OAuth are outside this implementation.
+Each `mcp serve` process serves one stdio client. The optional [loopback MCP Hub](mcp-hub.md) supports authenticated HTTP sessions and explicit sharing of stateless stdio backends. [On-demand discovery](mcp-on-demand.md) supports a GET stream for tool list changes. Event replay, progress forwarding, resource subscriptions, resource templates and interactive OAuth sign-in are outside this implementation.
 
 ## Verification
 
@@ -222,3 +222,18 @@ References
 - [MCP lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 - [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 - [Original Magpie router](https://github.com/yetone/magpie/blob/main/docs/subsystems/mcp-router.md)
+
+
+### Remote MCP OAuth and HTTP+SSE
+
+Use `--sse` for a legacy server with a persistent GET event stream and an advertised POST endpoint. The endpoint may include a session query and must share the configured origin. Redirects are disabled. Leave this flag off for Streamable HTTP, including POST responses with SSE.
+
+```sh
+magpie-rust mcp add files --url https://files.example.org/sse --sse \
+  --oauth-token-env FILES_ACCESS --oauth-refresh-env FILES_REFRESH \
+  --oauth-token-url https://auth.example.org/token --oauth-client-id files-public
+```
+
+Supply existing grants through separate environment variables per service. The explicitly configured token URL receives the refresh grant. A 401 triggers one retry after renewal. Rotated tokens live in memory for that backend, including reconnects. Supply current credentials again when restarting. Browser authorization and client registration are separate steps. Use `resources/list` and pass the returned URI unchanged to `resources/read`. A dropped stream fails pending requests and the next operation initializes a new connection.
+
+远端服务使用旧版 GET 长连接收取回复、POST 发送请求时加 `--sse`。每个服务单独指定环境变量，401 时续期并重试一次，轮换凭据仅保存在当前后端内存中。断线后下一次请求重新初始化。读取资源时原样传入 `resources/list` 返回的 URI。浏览器授权和客户端注册需另行完成。
