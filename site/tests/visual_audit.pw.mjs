@@ -48,6 +48,14 @@ const VIEWPORTS = [
 const THEMES = ["light", "dark"];
 const SITE_LANGS = ["en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr"];
 const DASH_LANGS = ["en", "zh-CN"];
+const HEADER_VIEWPORTS = [
+  { name: "320x568", width: 320, height: 568 },
+  { name: "390x844", width: 390, height: 844 },
+  { name: "600x900", width: 600, height: 900 },
+  { name: "768x900", width: 768, height: 900 },
+  { name: "1024x768", width: 1024, height: 768 },
+  { name: "1440x900", width: 1440, height: 900 },
+];
 // Warm beige / cream and coffee brown-black tokens that the visual rules forbid.
 const FORBIDDEN_HEX = ["#F4EFE6", "#14110E", "#F7F3EA", "#1A1612", "#FEF7E8", "#8A5300", "#FBF7F0", "#F5F0E8", "#1C1814", "#2A241D"];
 const XSS_A = "<img src=x onerror=window.__xss=1>";
@@ -393,6 +401,40 @@ async function auditSite(browser, siteUrl) {
   }
 }
 
+async function auditHeaderGeometry(browser, siteUrl) {
+  for (const vp of HEADER_VIEWPORTS) {
+    for (const theme of THEMES) {
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme, reducedMotion: "reduce" });
+      await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, route => route.abort());
+      for (const lang of SITE_LANGS) {
+        const page = await context.newPage();
+        await page.goto(`${siteUrl}/index.html?lang=${encodeURIComponent(lang)}`, { waitUntil: "load" });
+        await page.waitForTimeout(80);
+        const result = await page.evaluate(() => {
+          const header = document.querySelector("header.top");
+          const inner = header?.querySelector(".top-inner");
+          const actions = header?.querySelector(".top-actions");
+          const nav = [...(header?.querySelectorAll("nav a") || [])];
+          const brand = header?.querySelector(".brand");
+          const rect = node => { const r = node?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, height: r.height } : null; };
+          const tops = [...(inner?.children || [])].map(node => node.getBoundingClientRect().top);
+          return { header: rect(header), inner: rect(inner), innerScroll: inner ? inner.scrollWidth <= inner.clientWidth + 1 : false, actions: rect(actions), nav: nav.map(rect), brand: rect(brand), rows: tops.length ? Math.max(...tops) - Math.min(...tops) > 20 : false, viewport: innerWidth };
+        });
+        const extra = [];
+        if (!result.innerScroll) extra.push("top-inner horizontal overflow");
+        if (result.actions && (result.actions.left < -1 || result.actions.right > vp.width + 1)) extra.push("top-actions outside viewport");
+        if (result.nav.some(r => !r || r.left < -1 || r.right > vp.width + 1)) extra.push("navigation link outside viewport");
+        if (!result.brand || result.brand.height > 34) extra.push("brand wraps vertically");
+        if (vp.width <= 600 && result.header && result.header.height > 240) extra.push(`mobile header too tall ${Math.round(result.header.height)}px`);
+        if (vp.width >= 1024 && result.rows) extra.push("desktop header wrapped");
+        if (extra.length) throw new Error(`${vp.name} ${theme} ${lang}: ${extra.join(", ")}`);
+        await page.close();
+      }
+      await context.close();
+    }
+  }
+}
+
 async function readGateText(page) {
   return page.evaluate(() => {
     const card = document.getElementById("safety-kpis");
@@ -590,6 +632,7 @@ async function main() {
   const siteUrl = await startSiteServer();
   const gw = await startGateway();
   await auditSite(browser, siteUrl);
+  await auditHeaderGeometry(browser, siteUrl);
   await auditDashboard(browser, gw);
   await auditMalformed(browser, gw);
   const sum = target => {

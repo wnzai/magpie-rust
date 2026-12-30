@@ -651,6 +651,11 @@ footer a:hover { color: var(--text); }
 }
 @media (max-width: 52rem) {
   html { scroll-padding-top: 1.5rem; }
+  .top-inner { flex-wrap: wrap; }
+  .brand { flex: 0 0 auto; white-space: nowrap; }
+  .top-inner nav, .top-actions { flex: 0 0 100%; }
+  .top-inner nav { justify-content: flex-start; }
+  .top-actions { width: 100%; }
   section[id], .stage[id] { scroll-margin-top: 1.5rem; }
   .stage { grid-template-columns: minmax(0, 1fr); padding: .82rem; }
   .steps-grid { grid-template-columns: minmax(0, 1fr); }
