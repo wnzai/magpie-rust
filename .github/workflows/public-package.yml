@@ -14,7 +14,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, macos-15, ubuntu-22.04]
+        include:
+          - os: windows-2022
+            package: magpie-rust-windows-x86_64.zip
+          - os: macos-15
+            package: magpie-rust-macos-arm64.tar.gz
+          - os: ubuntu-22.04
+            package: magpie-rust-linux-x86_64.tar.gz
+          - os: ubuntu-24.04-arm
+            package: magpie-rust-linux-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -28,11 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           tag=$(gh release view --json tagName --jq .tagName)
-          case "$RUNNER_OS" in
-            Windows) file="magpie-rust-windows-x86_64.zip" ;;
-            macOS) file="magpie-rust-macos-arm64.tar.gz" ;;
-            Linux) file="magpie-rust-linux-x86_64.tar.gz" ;;
-          esac
+          file="${{ matrix.package }}"
           mkdir package
           echo "$tag" > package/tag.txt
           gh release download "$tag" -p "$file" -p SHA256SUMS.txt -D package
