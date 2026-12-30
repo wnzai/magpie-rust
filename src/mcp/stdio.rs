@@ -25,7 +25,7 @@ pub(super) struct Wire {
     stop: Mutex<Option<oneshot::Sender<()>>>,
 }
 
-struct Completion {
+pub(super) struct Completion {
     done: AtomicBool,
     notify: Notify,
 }
@@ -144,20 +144,18 @@ impl Wire {
         })
     }
 
+    pub fn completion(&self) -> Arc<Completion> {
+        self.completion.clone()
+    }
+
     pub async fn stop_and_wait(&self) -> bool {
         if self.completion.done.load(Ordering::Acquire) {
             return true;
         }
-        let notified = self.completion.notify.notified();
         if let Some(stop) = self.stop.lock().unwrap().take() {
             let _ = stop.send(());
         }
-        if self.completion.done.load(Ordering::Acquire) {
-            return true;
-        }
-        tokio::time::timeout(Duration::from_secs(2), notified)
-            .await
-            .is_ok()
+        wait_for_completion(self.completion.clone()).await
     }
 
     pub fn closed(&self) -> bool {
@@ -182,6 +180,27 @@ impl Wire {
             let _ = self.send(msg);
         }
     }
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.lock().unwrap().take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+pub(super) async fn wait_for_completion(completion: Arc<Completion>) -> bool {
+    if completion.done.load(Ordering::Acquire) {
+        return true;
+    }
+    let notified = completion.notify.notified();
+    if completion.done.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .is_ok()
 }
 
 async fn write(mut stdin: ChildStdin, mut rx: mpsc::Receiver<Value>) -> Result<()> {
