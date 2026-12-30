@@ -8,7 +8,9 @@ use tokio::{
 
 fn cli(home: &TempDir, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    // env_clear alone still lets home_dir() find a real setup-bun install.
     cmd.env_clear()
+        .env("MAGPIE_RUST_BUN_HOME", home.path())
         .arg("--home")
         .arg(home.path())
         .arg("mcp")
