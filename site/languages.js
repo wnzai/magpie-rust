@@ -61,6 +61,7 @@ const translations = {
     "cmpColStatus": "Status",
     "cmpColWorkflow": "Workflow",
     "cmpRefLink": "Upstream reference (v0.1.7847)",
+    "cmpTableLabel": "Comparison table",
     "cmpScrollHint": "Swipe horizontally to compare columns",
     "cmpTestLink": "Migration test suite",
     "companion": "Optional LAN HTTPS companion for monitoring status and toggling the local pause gate from your phone. Offline mode keeps the interface only.",
@@ -393,6 +394,7 @@ const translations = {
     "cmpColStatus": "迁移状态",
     "cmpColWorkflow": "功能项",
     "cmpRefLink": "原版参考（v0.1.7847）",
+    "cmpTableLabel": "对比表",
     "cmpScrollHint": "左右滑动以查看对比列",
     "cmpTestLink": "迁移测试套件",
     "companion": "可选的局域网 HTTPS 手机伴侣端，用于查看状态与切换本地暂停门控。离线模式仅保留界面。",
@@ -725,6 +727,7 @@ const translations = {
     "cmpColStatus": "遷移狀態",
     "cmpColWorkflow": "功能項目",
     "cmpRefLink": "原版參考（v0.1.7847）",
+    "cmpTableLabel": "比較表",
     "cmpScrollHint": "左右滑動以查看比較欄",
     "cmpTestLink": "遷移測試套件",
     "companion": "選用的區網 HTTPS 手機伴侶端，用於檢視狀態並切換本機暫停門控。離線模式僅保留介面。",
@@ -1057,6 +1060,7 @@ const translations = {
     "cmpColStatus": "対応状況",
     "cmpColWorkflow": "機能",
     "cmpRefLink": "本家リファレンス（v0.1.7847）",
+    "cmpTableLabel": "比較表",
     "cmpScrollHint": "左右にスワイプして列を比較",
     "cmpTestLink": "移行テストコード",
     "companion": "スマホから状態確認とローカル一時停止ゲートを操作するための任意の LAN HTTPS コンパニオンです。オフラインモードは UI のみ保持します。",
@@ -1389,6 +1393,7 @@ const translations = {
     "cmpColStatus": "지원 범위",
     "cmpColWorkflow": "기능",
     "cmpRefLink": "원본 참고 문서 (v0.1.7847)",
+    "cmpTableLabel": "비교표",
     "cmpScrollHint": "가로로 밀어 열 비교",
     "cmpTestLink": "이전 테스트 코드",
     "companion": "휴대폰에서 상태를 보고 로컬 일시정지 게이트를 전환하는 선택형 LAN HTTPS 컴패니언입니다. 오프라인 모드에서는 화면만 유지합니다.",
@@ -1721,6 +1726,7 @@ const translations = {
     "cmpColStatus": "Estado",
     "cmpColWorkflow": "Función",
     "cmpRefLink": "Referencia original (v0.1.7847)",
+    "cmpTableLabel": "Tabla comparativa",
     "cmpScrollHint": "Desliza horizontalmente para comparar columnas",
     "cmpTestLink": "Pruebas de migración",
     "companion": "Complemento opcional HTTPS en LAN para consultar el estado y activar la pausa local desde el móvil. El modo sin conexión solo muestra la interfaz.",
@@ -2053,6 +2059,7 @@ const translations = {
     "cmpColStatus": "Umfang",
     "cmpColWorkflow": "Funktion",
     "cmpRefLink": "Upstream-Referenz (v0.1.7847)",
+    "cmpTableLabel": "Vergleichstabelle",
     "cmpScrollHint": "Horizontal wischen, um Spalten zu vergleichen",
     "cmpTestLink": "Migrations-Tests",
     "companion": "Optionaler LAN-HTTPS-Companion zur Statusanzeige und Steuerung des lokalen Pause-Gates vom Smartphone. Der Offline-Modus behält nur die Oberfläche.",
@@ -2385,6 +2392,7 @@ const translations = {
     "cmpColStatus": "Statut",
     "cmpColWorkflow": "Fonction",
     "cmpRefLink": "Référence d’origine (v0.1.7847)",
+    "cmpTableLabel": "Tableau comparatif",
     "cmpScrollHint": "Faites glisser horizontalement pour comparer les colonnes",
     "cmpTestLink": "Suite de tests de migration",
     "companion": "Compagnon HTTPS LAN optionnel pour consulter l’état et basculer la pause locale depuis votre téléphone. Le mode hors ligne conserve uniquement l’interface.",
@@ -2916,7 +2924,8 @@ function displayLanguage(lang) {
   if (desc && strings.intro) desc.content = strings.intro;
   picker.setAttribute("aria-label", strings.language);
   document.getElementById("theme")?.setAttribute("aria-label", strings.themeToggle);
-  document.getElementById("cmp-scroll")?.setAttribute("aria-label", strings.cmpScrollHint || "Comparison table");
+  document.getElementById("cmp-scroll")?.setAttribute("aria-label", strings.cmpTableLabel || "Comparison table");
+  window.__updateCmpFades?.();
   for (const node of document.querySelectorAll("[data-i18n]")) {
     if (Object.hasOwn(strings, node.dataset.i18n)) {
       node.textContent = strings[node.dataset.i18n];
@@ -3595,7 +3604,9 @@ document.getElementById("copy-agent")?.addEventListener("click", async (event) =
   if (!wrap || !scroller) return;
   const update = () => {
     const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+    const isScrollable = scroller.scrollWidth > scroller.clientWidth + 1;
     const left = scroller.scrollLeft;
+    wrap.classList.toggle("is-scrollable", isScrollable);
     wrap.classList.toggle("can-scroll-left", maxScroll > 2 && left > 2);
     wrap.classList.toggle("can-scroll-right", maxScroll > 2 && left < maxScroll - 2);
     const firstTh = scroller.querySelector("th:first-child");

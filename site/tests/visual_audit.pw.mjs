@@ -371,11 +371,16 @@ async function auditSite(browser, siteUrl) {
         const cmpA11y = await page.evaluate(() => {
           const region = document.getElementById("cmp-scroll");
           const hint = document.getElementById("cmp-scroll-hint");
-          return { role: region?.getAttribute("role"), describedBy: region?.getAttribute("aria-describedby"), hint: hint?.textContent.trim(), hintVisible: !!hint && getComputedStyle(hint).display !== "none" };
+          return { role: region?.getAttribute("role"), label: region?.getAttribute("aria-label"), describedBy: region?.getAttribute("aria-describedby"), hint: hint?.textContent.trim(), hintVisible: !!hint && getComputedStyle(hint).display !== "none", scrollable: !!region && region.scrollWidth > region.clientWidth + 1 };
         });
         if (cmpA11y.role !== "region" || cmpA11y.describedBy !== "cmp-scroll-hint") extra.push("comparison scroller missing region semantics");
-        if (vp.width <= 600 && !cmpA11y.hintVisible) extra.push("comparison scroll hint hidden on mobile");
+        if (!cmpA11y.label || cmpA11y.label === cmpA11y.hint) extra.push("comparison aria-label duplicates scroll hint");
+        if (cmpA11y.hintVisible !== cmpA11y.scrollable) extra.push(`comparison hint state mismatch (${cmpA11y.scrollable ? "needed" : "hidden"})`);
         if (!cmpA11y.hint) extra.push("comparison scroll hint empty");
+        const hiddenReveal = await page.evaluate(() => [...document.querySelectorAll(".reveal")].filter(node => { const cs = getComputedStyle(node); return cs.opacity === "0" || cs.transform !== "none"; }).length);
+        if (hiddenReveal) extra.push(`reduced-motion reveal hidden ${hiddenReveal}`);
+        const headerRows = await page.evaluate(() => { const header = document.querySelector("header.top"); if (!header) return 0; const tops = [...header.querySelectorAll(".top-inner > *")].map(node => node.getBoundingClientRect().top); return tops.length && Math.max(...tops) - Math.min(...tops) > 20 ? 2 : 1; });
+        if (vp.width >= 700 && headerRows > 1) extra.push("header wrapped into multiple rows");
         if (vp.width <= 600) {
           await page.locator("#cmp-scroll").focus();
           if (!(await page.evaluate(() => document.activeElement?.id === "cmp-scroll"))) extra.push("comparison scroller not keyboard focusable");

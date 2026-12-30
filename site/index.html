@@ -151,6 +151,9 @@ section[id], .stage[id] { scroll-margin-top: 5.5rem; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
   .reveal { opacity: 1 !important; transform: none !important; }
 }
+@media print {
+  .reveal { opacity: 1 !important; transform: none !important; }
+}
 body {
   margin: 0; background: var(--bg); color: var(--text);
   font: 100%/1.58 var(--sans); -webkit-font-smoothing: antialiased;
@@ -470,7 +473,7 @@ h3 { font-size: 1.02rem; margin: 0 0 .38rem; letter-spacing: -.016em; font-weigh
 .cmp-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; scrollbar-width: thin; }
 .cmp-scroll-hint { display: none; margin: .6rem .85rem .75rem; color: var(--muted); font-size: .76rem; line-height: 1.4; }
 .cmp-scroll-hint::before { content: "↔"; display: inline-block; margin-right: .35rem; color: var(--text2); font-weight: 700; }
-@media (max-width: 36rem) { .cmp-scroll-hint { display: block; } }
+.cmp-wrap.is-scrollable .cmp-scroll-hint { display: block; }
 .cmp-table { border-collapse: separate; border-spacing: 0; width: 100%; min-width: 42rem; font-size: .89rem; overflow-wrap: normal; word-break: normal; }
 .cmp-table th, .cmp-table td { text-align: left; padding: .78rem .95rem; border-bottom: 1px solid var(--line); vertical-align: top; line-height: 1.52; }
 .cmp-table tr:last-child td { border-bottom: 0; }
@@ -633,6 +636,11 @@ footer a:hover { color: var(--text); }
 /* RESPONSIVE */
 @media (max-width: 72rem) {
   html { scroll-padding-top: 7.5rem; }
+  .top-inner { flex-wrap: nowrap; gap: .3rem .65rem; }
+  .top-inner nav { flex: 1 1 auto; justify-content: center; gap: .12rem .58rem; }
+  .top-inner nav a { font-size: .8rem; }
+  .top-actions { margin-left: 0; flex: none; gap: .25rem; }
+  .top-actions select { padding-inline: .45rem; }
   section[id], .stage[id] { scroll-margin-top: 7.5rem; }
   .hero { grid-template-columns: minmax(0, 1fr); }
   .hero-copy { max-width: 46rem; }
@@ -962,7 +970,7 @@ footer a:hover { color: var(--text); }
 
     <div class="cmp-wrap" id="cmp-wrap">
       <p class="cmp-scroll-hint" id="cmp-scroll-hint" data-i18n="cmpScrollHint">Swipe horizontally to compare columns</p>
-      <div class="cmp-scroll scroll" id="cmp-scroll" tabindex="0" role="region" aria-describedby="cmp-scroll-hint" aria-label="Comparison table">
+      <div class="cmp-scroll scroll" id="cmp-scroll" tabindex="0" role="region" aria-describedby="cmp-scroll-hint" aria-label="Comparison table" data-i18n-aria="cmpTableLabel">
         <table class="cmp-table">
         <thead>
           <tr>
