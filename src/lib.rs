@@ -1932,6 +1932,11 @@ struct CrossPlan<'a> {
 }
 
 struct PreparedCandidate {
+    /// Leaf of the request's [`registry::RouteCursor`] this candidate came
+    /// from; `None` outside group/provider routing.
+    route_leaf: Option<usize>,
+    /// Moved behind healthy members by slow-member protection.
+    demoted: bool,
     provider_name: String,
     group_name: Option<String>,
     model: String,
@@ -2512,6 +2517,8 @@ fn prepare_candidates_for_target(
     for (idx, key) in keys_iter {
         let headers = build_api_key_headers(route, cand, client_headers, idem, &key)?;
         out.push(PreparedCandidate {
+            route_leaf: None,
+            demoted: false,
             provider_name: cand.provider.name.clone(),
             group_name: cand.group.clone(),
             model: cand.model.clone(),
@@ -2627,6 +2634,8 @@ fn prepare_candidate_with_key(
                 }
                 .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
                 Ok(PreparedCandidate {
+                    route_leaf: None,
+                    demoted: false,
                     provider_name: cand.provider.name.clone(),
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
@@ -2671,6 +2680,8 @@ fn prepare_candidate_with_key(
                 }
                 .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
                 Ok(PreparedCandidate {
+                    route_leaf: None,
+                    demoted: false,
                     provider_name: cand.provider.name.clone(),
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
@@ -2726,6 +2737,8 @@ fn prepare_candidate_with_key(
                 h.insert("anthropic-version", "2023-06-01".parse().unwrap());
             }
             Ok(PreparedCandidate {
+                route_leaf: None,
+                demoted: false,
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
@@ -2780,6 +2793,8 @@ fn prepare_candidate_with_key(
                 }
             }
             Ok(PreparedCandidate {
+                route_leaf: None,
+                demoted: false,
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
@@ -2809,6 +2824,8 @@ fn prepare_candidate_with_key(
                     oauth::adapt_codex_responses_body(&rewritten).ok_or(PrepError::Translate)?;
                 let h = clean_oauth_headers(idem);
                 return Ok(PreparedCandidate {
+                    route_leaf: None,
+                    demoted: false,
                     provider_name: cand.provider.name.clone(),
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
@@ -2845,6 +2862,8 @@ fn prepare_candidate_with_key(
                 }
             }
             Ok(PreparedCandidate {
+                route_leaf: None,
+                demoted: false,
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
@@ -2884,6 +2903,8 @@ fn prepare_candidate_with_key(
             let (translated, streaming) =
                 bridge::request_from_value(val).map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             Ok(PreparedCandidate {
+                route_leaf: None,
+                demoted: false,
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
@@ -2919,6 +2940,8 @@ fn prepare_candidate_with_key(
                     oauth::adapt_codex_responses_body(&translated).ok_or(PrepError::Translate)?;
                 let h = clean_oauth_headers(idem);
                 return Ok(PreparedCandidate {
+                    route_leaf: None,
+                    demoted: false,
                     provider_name: cand.provider.name.clone(),
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
@@ -2944,6 +2967,8 @@ fn prepare_candidate_with_key(
                 return Err(missing_credential(cand));
             };
             Ok(PreparedCandidate {
+                route_leaf: None,
+                demoted: false,
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
@@ -2980,6 +3005,8 @@ fn prepare_candidate_with_key(
             let (translated, streaming, include_usage) = bridge::chat_request_from_value(&val)
                 .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             Ok(PreparedCandidate {
+                route_leaf: None,
+                demoted: false,
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
@@ -3017,6 +3044,8 @@ fn prepare_candidate_with_key(
                 bridge::responses_request_with_sessions_from_value(&val, Some(sessions))
                     .map_err(|(r, d)| PrepError::ResponsesReject(r, d))?;
             Ok(PreparedCandidate {
+                route_leaf: None,
+                demoted: false,
                 provider_name: cand.provider.name.clone(),
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
@@ -3673,6 +3702,213 @@ fn record_upstream_body_failure(
     resp
 }
 
+fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
+    fn text_tokens(text: &str) -> u64 {
+        let mut total = 0u64;
+        let mut ascii_run = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii_run += 1;
+            } else {
+                total += ((ascii_run + 3) / 4) as u64;
+                ascii_run = 0;
+                total += 1;
+            }
+        }
+        total + ((ascii_run + 3) / 4) as u64
+    }
+    fn walk(v: &Value) -> u64 {
+        match v {
+            Value::String(s) => text_tokens(s),
+            Value::Array(a) => a.iter().map(walk).sum(),
+            Value::Object(o) => o.values().map(walk).sum(),
+            _ => 0,
+        }
+    }
+    value
+        .map(walk)
+        .unwrap_or_else(|| text_tokens(&String::from_utf8_lossy(raw)))
+}
+
+async fn classify_group_intent(
+    client: &reqwest::Client,
+    reg: &registry::Registry,
+    group_name: &str,
+    text: &str,
+) -> Option<String> {
+    let group = reg.groups.get(group_name)?;
+    let labels: Vec<&str> = group
+        .rules
+        .iter()
+        .filter_map(|r| r.intent.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
+    let classifier = group.classifier.as_deref()?;
+    let (provider_name, model) = classifier.split_once('/')?;
+    if provider_name == "group" || provider_name == group_name {
+        return None;
+    }
+    let provider = reg.providers.get(provider_name)?.clone();
+    if !provider.enabled {
+        return None;
+    }
+    let path = match provider.protocol {
+        registry::Protocol::Anthropic => "v1/messages",
+        registry::Protocol::Openai => "v1/chat/completions",
+        registry::Protocol::OpenaiResponses => "v1/responses",
+    };
+    let url = upstream_url(&provider.base_url).ok()?.join(path).ok()?;
+    let prompt = format!(
+        "Choose exactly one label from [{}]. Reply with that label only.\n{}",
+        labels.join(", "),
+        text
+    );
+    let payload = match provider.protocol {
+        registry::Protocol::Anthropic | registry::Protocol::Openai => {
+            json!({"model":model,"max_tokens":32,"messages":[{"role":"user","content":prompt}]})
+        }
+        registry::Protocol::OpenaiResponses => {
+            json!({"model":model,"max_output_tokens":32,"input":prompt})
+        }
+    };
+    // The gateway client applies the configured upstream proxy and never
+    // follows redirects; the classifier gets its own short deadline.
+    let mut req = client
+        .post(url)
+        .timeout(CLASSIFIER_TIMEOUT)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload).ok()?);
+    if provider.protocol == registry::Protocol::Anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+    if let Some(key) = provider.resolve_api_key() {
+        req = if provider.protocol == registry::Protocol::Anthropic {
+            req.header("x-api-key", key)
+        } else {
+            req.bearer_auth(key)
+        };
+    }
+    let bytes = req
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .bytes()
+        .await
+        .ok()?;
+    if bytes.len() > 32 * 1024 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let raw = value["content"][0]["text"]
+        .as_str()
+        .or_else(|| value["output_text"].as_str())
+        .or_else(|| value["text"].as_str())?
+        .trim();
+    labels
+        .into_iter()
+        .find(|label| raw == *label)
+        .map(str::to_owned)
+}
+
+const CLASSIFIER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Text of the current user turn, for the intent classifier only.
+///
+/// Messages: the last `user` message (a trailing assistant prefill is
+/// skipped), as a string or its top-level `text` blocks. Responses: `input`
+/// as a string, or the last item when it is a user message. When the current
+/// turn carries only tool results (`tool_result` blocks, or a trailing
+/// `function_call_output`), there is no user text and nothing is sent:
+/// earlier history and tool content never reach the classifier.
+fn latest_user_text(value: &Value) -> Option<String> {
+    fn join_text(blocks: &[Value], kinds: &[&str]) -> String {
+        blocks
+            .iter()
+            .filter(|b| {
+                b.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| kinds.contains(&t))
+            })
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    let text = if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+        let message = messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) != Some("assistant"))?;
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            return None;
+        }
+        match message.get("content")? {
+            Value::String(s) => s.clone(),
+            Value::Array(blocks) => join_text(blocks, &["text"]),
+            _ => return None,
+        }
+    } else {
+        match value.get("input")? {
+            Value::String(s) => s.clone(),
+            Value::Array(items) => {
+                let item = items.last()?;
+                let is_message = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == "message");
+                if !is_message || item.get("role").and_then(Value::as_str) != Some("user") {
+                    return None;
+                }
+                match item.get("content")? {
+                    Value::String(s) => s.clone(),
+                    Value::Array(blocks) => join_text(blocks, &["input_text", "text"]),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(4096).collect())
+}
+
+/// Prepared candidates, whether they came from a group, skipped-target
+/// diagnostics, and the cursor that enters route groups lazily.
+type PoolDispatch = (
+    Vec<PreparedCandidate>,
+    bool,
+    Vec<String>,
+    Option<registry::RouteCursor>,
+);
+
+/// Enters the route groups of the candidate about to be attempted at
+/// `idx`. A round-robin group allocates its turn here, once per request;
+/// the untried tail `prepared[idx..]` is then reordered to the allocated
+/// order, which can put a sibling at `idx`, so repeat until no new turn is
+/// allocated. Already-tried candidates never move, slow-demoted members stay
+/// behind healthy ones, and the stable sort keeps each target's key order.
+fn enter_route_groups(
+    cursor: &mut registry::RouteCursor,
+    store: &registry::RegistryStore,
+    prepared: &mut [PreparedCandidate],
+    idx: usize,
+) {
+    while let Some(leaf) = prepared[idx].route_leaf
+        && cursor.enter_leaf(leaf, store)
+    {
+        let order = cursor.order(store);
+        let mut rank = vec![usize::MAX; cursor.leaves().len()];
+        for (pos, leaf) in order.into_iter().enumerate() {
+            rank[leaf] = pos;
+        }
+        prepared[idx..].sort_by_key(|c| (c.demoted, c.route_leaf.map_or(usize::MAX, |l| rank[l])));
+    }
+}
+
 async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response {
     let req_started = Instant::now();
     let (parts, body) = request.into_parts();
@@ -4141,10 +4377,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         headers.remove("x-api-key");
     }
     let caller_ua = caller_user_agent(&headers);
+    let requested_intent = headers
+        .get("x-magpie-intent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     headers.remove(header::USER_AGENT);
     headers.remove(task::HEADER);
     headers.remove(legacy::LEGACY_TASK_HEADER);
     headers.remove("x-magpie-agent");
+    // Intent is a local routing hint and must never reach an upstream.
+    headers.remove("x-magpie-intent");
     headers.remove(legacy::LEGACY_AGENT_HEADER);
     headers.remove("x-magpie-key");
     if let Some(src) = strip_key_source {
@@ -4232,7 +4474,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
 
     // Check multi-provider / routing-group / agent-route dispatch first.
     // Match on path only so query parameters such as Claude Code's `?beta=true` are preserved.
-    let mut pool_dispatch: Option<(Vec<PreparedCandidate>, bool, Vec<String>)> = None;
+    let mut pool_dispatch: Option<PoolDispatch> = None;
     let bound_agent_route = explicit_agent
         .as_deref()
         .and_then(|agent| reg_snap.agent_routes.get(agent))
@@ -4299,7 +4541,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             log(route, REJECTED, estimate, 0, Some("plugin_route_rejected"));
             return failure(REJECTED, "plugin_route_rejected", 0, 0, "routes");
         };
-        pool_dispatch = Some((vec![candidate], false, Vec::new()));
+        pool_dispatch = Some((vec![candidate], false, Vec::new(), None));
     } else if explicit_mode.is_none()
         && parts.method == Method::POST
         && (matches!(
@@ -4376,19 +4618,69 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
 
         if let Some(spec) = target_spec {
-            match state
-                .registry
-                .resolve_in_registry(&reg_snap, &spec, Some(&state.usage_ledger))
-            {
+            let automatic_intent = if requested_intent.is_none() {
+                spec.strip_prefix("group/").and_then(|name| {
+                    let group = reg_snap.groups.get(name)?;
+                    if group.classifier.is_none() || !group.rules.iter().any(|r| r.intent.is_some())
+                    {
+                        return None;
+                    }
+                    // `/v1/messages` keeps only a raw index unless privacy is
+                    // on, so parse a throwaway DOM here. With privacy on the
+                    // DOM is already redacted and is used as is.
+                    let text = match parsed_json_body.as_ref() {
+                        Some(value) => latest_user_text(value),
+                        None => serde_json::from_slice::<Value>(&body)
+                            .ok()
+                            .and_then(|value| latest_user_text(&value)),
+                    }?;
+                    Some((name.to_owned(), text))
+                })
+            } else {
+                None
+            };
+            let automatic_intent = match automatic_intent {
+                Some((name, text)) => {
+                    classify_group_intent(&state.client, &reg_snap, &name, &text).await
+                }
+                None => None,
+            };
+            let effort_hint = headers
+                .get("x-magpie-effort")
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| {
+                    parsed_json_body
+                        .as_ref()
+                        .and_then(|v| v.get("reasoning_effort").and_then(|v| v.as_str()))
+                });
+            let rule_context = registry::RuleContext {
+                intent: requested_intent.as_deref().or(automatic_intent.as_deref()),
+                tokens: routing_token_estimate(parsed_json_body.as_ref(), &body),
+                images: body.windows(5).any(|w| w.eq_ignore_ascii_case(b"image")),
+                effort: effort_hint,
+                agent: Some(resolved_agent.as_str()),
+            };
+            match state.registry.resolve_plan(
+                &reg_snap,
+                &spec,
+                Some(&state.usage_ledger),
+                &rule_context,
+            ) {
                 Err(reason) => {
                     log(route, REJECTED, estimate, 0, Some(reason));
                     return failure(REJECTED, reason, 0, 0, "routes");
                 }
-                Ok(Some((candidates, is_group))) => {
+                Ok(Some(plan)) => {
+                    let is_group = plan.is_group;
+                    // Resolving doesn't touch round-robin turns: candidates are
+                    // prepared in preview order and a group allocates its turn
+                    // only when the attempt loop actually enters it.
+                    let cursor = registry::RouteCursor::new(plan);
                     let mut prepared = Vec::new();
                     let mut skipped_targets = Vec::new();
                     let mut first_err: Option<PrepError> = None;
-                    for cand in &candidates {
+                    for leaf in cursor.order(&state.registry) {
+                        let cand = &cursor.leaves()[leaf];
                         let result = prepare_candidates_for_target(
                             route,
                             path,
@@ -4404,6 +4696,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         .and_then(|mut list| {
                             let ua = provider_user_agent(&cand.provider, caller_ua.as_ref())?;
                             for candidate in &mut list {
+                                candidate.route_leaf = Some(leaf);
                                 candidate.headers.remove(header::USER_AGENT);
                                 if let Some(value) = &ua {
                                     candidate.headers.insert(header::USER_AGENT, value.clone());
@@ -4482,7 +4775,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         }
                         return resp;
                     }
-                    pool_dispatch = Some((prepared, is_group, skipped_targets));
+                    pool_dispatch = Some((prepared, is_group, skipped_targets, Some(cursor)));
                 }
                 Ok(None) => {}
             }
@@ -4520,7 +4813,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         active_codex_collect_sse,
         mut ledger_ctx,
         routed_meta,
-    ) = if let Some((mut prepared, is_group, mut skipped_targets)) = pool_dispatch {
+    ) = if let Some((mut prepared, is_group, mut skipped_targets, mut route_cursor)) = pool_dispatch
+    {
         // Release request JSON DOM, raw index, and raw body buffer before awaiting upstream I/O
         // so large concurrent request bodies do not stay resident across network waits.
         drop(parsed_json_body);
@@ -4645,12 +4939,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             );
                         }
                         skipped_targets.push(format!("{key}:slow_output"));
+                        let mut cand = cand;
+                        cand.demoted = true;
                         slow_back.push(cand);
                     }
                 }
             }
             if fast.is_empty() {
                 skipped_targets.retain(|t| !t.ends_with(":slow_output"));
+                // Every member is slow: keep plain group order.
+                for cand in &mut slow_back {
+                    cand.demoted = false;
+                }
             }
             fast.extend(slow_back);
             prepared = fast;
@@ -4663,6 +4963,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         let total_targets = prepared.len();
         let mut tried_members = std::collections::HashSet::new();
         let chosen_response = loop {
+            if let Some(cursor) = route_cursor.as_mut() {
+                enter_route_groups(cursor, &state.registry, &mut prepared, idx);
+            }
             let cand_provider_name = prepared[idx].provider_name.clone();
             let cand_group_name = prepared[idx].group_name.clone();
             let cand_model = prepared[idx].model.clone();

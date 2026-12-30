@@ -723,6 +723,8 @@ pub(crate) fn prepare(
     }
     let key = bearer(saved.key_env.as_deref()).ok()?;
     Some(PreparedCandidate {
+        route_leaf: None,
+        demoted: false,
         provider_name: "plugin".into(),
         group_name: None,
         model: model.to_owned(),

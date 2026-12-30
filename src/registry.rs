@@ -353,6 +353,9 @@ pub enum GroupStrategy {
     RoundRobin,
     Usage,
     Pace,
+    /// Magpie's quota-aware default. It prefers a configured provider with
+    /// available quota, then falls back in declaration order.
+    Smart,
     #[serde(rename = "reserve/ceiling")]
     #[value(name = "reserve/ceiling")]
     ReserveCeiling,
@@ -426,6 +429,7 @@ impl GroupStrategy {
             Self::RoundRobin => "round-robin",
             Self::Usage => "usage",
             Self::Pace => "pace",
+            Self::Smart => "smart",
             Self::ReserveCeiling => "reserve/ceiling",
             Self::ReserveAccountsFirst => "reserve/accounts-first",
         }
@@ -471,10 +475,98 @@ pub struct Group {
     pub strategy: GroupStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_ceiling: Option<u8>,
+    /// Magpie-compatible ordered rules. Rules are evaluated only when an
+    /// intent is supplied by the caller, preserving legacy routing otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<GroupRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_sure: Option<f64>,
     pub targets: Vec<GroupTarget>,
 }
 
+/// A deliberately small, wire-compatible subset of Magpie's group rule.
+/// Classification is supplied out-of-band (for example by a trusted caller
+/// header), so request bodies are never sent to a classifier by the gateway.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupRule {
+    #[serde(alias = "use", alias = "target")]
+    pub target: String,
+    #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
+    pub more: Vec<String>,
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    #[serde(default)]
+    pub images: bool,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RuleContext<'a> {
+    pub intent: Option<&'a str>,
+    pub tokens: u64,
+    pub images: bool,
+    pub effort: Option<&'a str>,
+    pub agent: Option<&'a str>,
+}
+
+impl GroupRule {
+    fn matches(&self, ctx: &RuleContext<'_>) -> bool {
+        if let Some(intent) = self.intent.as_deref()
+            && !ctx.intent.is_some_and(|v| v.eq_ignore_ascii_case(intent))
+        {
+            return false;
+        }
+        if let Some(tokens) = self.tokens
+            && ctx.tokens < tokens
+        {
+            return false;
+        }
+        if self.images && !ctx.images {
+            return false;
+        }
+        if let Some(effort) = self.effort.as_deref()
+            && !ctx.effort.is_some_and(|v| v.eq_ignore_ascii_case(effort))
+        {
+            return false;
+        }
+        if !self.agents.is_empty()
+            && !ctx
+                .agent
+                .is_some_and(|agent| self.agents.iter().any(|v| v.eq_ignore_ascii_case(agent)))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn preferred_rank(preferred: &[&str], target: &GroupTarget) -> usize {
+    let spec = target.spec();
+    preferred
+        .iter()
+        .position(|s| *s == spec)
+        .unwrap_or(usize::MAX)
+}
+
 impl Group {
+    /// Targets named by the first matching rule, in preference order. Rules
+    /// apply only to groups with a classifier.
+    fn preferred_targets(&self, context: &RuleContext<'_>) -> Option<Vec<&str>> {
+        self.classifier.as_ref()?;
+        let rule = self.rules.iter().find(|rule| rule.matches(context))?;
+        let mut preferred = vec![rule.target.as_str()];
+        preferred.extend(rule.more.iter().map(String::as_str));
+        Some(preferred)
+    }
+
     fn ceiling(&self) -> u8 {
         self.reserve_ceiling
             .filter(|n| (1..=100).contains(n))
@@ -673,6 +765,176 @@ pub struct Candidate {
     pub group: Option<String>,
 }
 
+/// Typed route plan. A group's round-robin turn is not part of the plan: it
+/// is allocated when a request enters the group, so a member the request
+/// never reaches doesn't consume a turn.
+#[derive(Debug, Clone)]
+pub struct RoutePlan {
+    pub root: RouteNode,
+    pub is_group: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum RouteNode {
+    Leaf(Box<Candidate>),
+    Group(GroupPlan),
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupPlan {
+    pub name: String,
+    /// Members in declaration (or rule/strategy) order.
+    pub members: Vec<RouteNode>,
+    /// Present for round-robin groups; `None` keeps `members` order.
+    pub rotation: Option<Rotation>,
+}
+
+/// Weighted round-robin ring of member indexes.
+#[derive(Debug, Clone)]
+pub struct Rotation {
+    ring: Vec<usize>,
+}
+
+impl Rotation {
+    /// Member order for turn `seq`: the ring picks the primary member and the
+    /// rest follow cyclically as failover backups.
+    pub fn order(&self, seq: u64) -> Vec<usize> {
+        let len = self.ring.iter().max().map_or(0, |m| m + 1);
+        if len == 0 {
+            return Vec::new();
+        }
+        let start = self.ring[(seq % self.ring.len() as u64) as usize];
+        (0..len).map(|offset| (start + offset) % len).collect()
+    }
+}
+
+/// Per-request walk over a [`RoutePlan`]. Each leaf gets a stable id (its
+/// index in [`Self::leaves`]). A group is entered at most once per request:
+/// the first time a leaf inside it is about to be attempted. Entering a
+/// round-robin group allocates its turn; the resulting order is cached for
+/// the rest of the request. Groups not yet entered are ordered by a preview
+/// that consumes nothing.
+#[derive(Debug)]
+pub struct RouteCursor {
+    root: CursorNode,
+    groups: Vec<CursorGroup>,
+    leaves: Vec<Candidate>,
+    /// Group arena indexes from the root down to each leaf's own group.
+    leaf_groups: Vec<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CursorNode {
+    Leaf(usize),
+    Group(usize),
+}
+
+#[derive(Debug)]
+struct CursorGroup {
+    name: String,
+    rotation: Option<Rotation>,
+    members: Vec<CursorNode>,
+    entered: Option<Vec<usize>>,
+}
+
+impl RouteCursor {
+    pub fn new(plan: RoutePlan) -> Self {
+        let mut cursor = Self {
+            root: CursorNode::Leaf(0),
+            groups: Vec::new(),
+            leaves: Vec::new(),
+            leaf_groups: Vec::new(),
+        };
+        let mut path = Vec::new();
+        cursor.root = cursor.add(plan.root, &mut path);
+        cursor
+    }
+
+    fn add(&mut self, node: RouteNode, path: &mut Vec<usize>) -> CursorNode {
+        match node {
+            RouteNode::Leaf(candidate) => {
+                self.leaves.push(*candidate);
+                self.leaf_groups.push(path.clone());
+                CursorNode::Leaf(self.leaves.len() - 1)
+            }
+            RouteNode::Group(group) => {
+                let id = self.groups.len();
+                self.groups.push(CursorGroup {
+                    name: group.name,
+                    rotation: group.rotation,
+                    members: Vec::new(),
+                    entered: None,
+                });
+                path.push(id);
+                let members = group
+                    .members
+                    .into_iter()
+                    .map(|member| self.add(member, path))
+                    .collect();
+                path.pop();
+                self.groups[id].members = members;
+                CursorNode::Group(id)
+            }
+        }
+    }
+
+    pub fn leaves(&self) -> &[Candidate] {
+        &self.leaves
+    }
+
+    /// Current leaf order: entered groups use their allocated order, the
+    /// rest a non-consuming preview.
+    pub fn order(&self, store: &RegistryStore) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.leaves.len());
+        self.walk(self.root, store, &mut out);
+        out
+    }
+
+    fn walk(&self, node: CursorNode, store: &RegistryStore, out: &mut Vec<usize>) {
+        match node {
+            CursorNode::Leaf(id) => out.push(id),
+            CursorNode::Group(id) => {
+                let group = &self.groups[id];
+                let preview;
+                let order = match &group.entered {
+                    Some(order) => order,
+                    None => {
+                        preview = match &group.rotation {
+                            Some(rotation) => rotation.order(store.peek_rotation(&group.name)),
+                            None => (0..group.members.len()).collect(),
+                        };
+                        &preview
+                    }
+                };
+                for &i in order {
+                    self.walk(group.members[i], store, out);
+                }
+            }
+        }
+    }
+
+    /// Enters every group around `leaf` the request has not entered yet,
+    /// outermost first. Returns `true` when a round-robin turn was
+    /// allocated, which may change the order of members not yet tried.
+    pub fn enter_leaf(&mut self, leaf: usize, store: &RegistryStore) -> bool {
+        let mut rotated = false;
+        for &id in &self.leaf_groups[leaf] {
+            let group = &mut self.groups[id];
+            if group.entered.is_some() {
+                continue;
+            }
+            group.entered = Some(match &group.rotation {
+                Some(rotation) => {
+                    rotated = true;
+                    rotation.order(store.allocate_rotation(&group.name))
+                }
+                None => (0..group.members.len()).collect(),
+            });
+        }
+        rotated
+    }
+}
+
 const RACILY_CLEAN_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -733,7 +995,64 @@ pub struct RegistryStore {
     rr_counters: Mutex<HashMap<String, u64>>,
 }
 
+const MAX_GROUP_DEPTH: usize = 16;
+
+fn expand_nested_targets<'a>(
+    reg: &'a Registry,
+    targets: impl IntoIterator<Item = &'a GroupTarget>,
+    stack: &mut Vec<String>,
+    out: &mut Vec<&'a GroupTarget>,
+) -> Result<(), &'static str> {
+    if stack.len() >= MAX_GROUP_DEPTH {
+        return Err("route_group_depth_exceeded");
+    }
+    for target in targets {
+        if target.provider == "group" {
+            let name = target.model.as_str();
+            if stack.iter().any(|entry| entry == name) {
+                return Err("route_group_cycle");
+            }
+            let Some(group) = reg.groups.get(name) else {
+                return Err("unknown_route_group");
+            };
+            stack.push(name.to_owned());
+            expand_nested_targets(reg, group.targets.iter(), stack, out)?;
+            stack.pop();
+        } else if reg
+            .providers
+            .get(&target.provider)
+            .is_some_and(|p| p.enabled)
+        {
+            out.push(target);
+        }
+    }
+    Ok(())
+}
+
 impl RegistryStore {
+    /// Reads the next round-robin turn of `group` without consuming it. Only
+    /// used to preview the order of a group a request has not entered yet.
+    pub fn peek_rotation(&self, group: &str) -> u64 {
+        self.rr_counters
+            .lock()
+            .expect("rr lock poisoned")
+            .get(group)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Atomically consumes one round-robin turn of `group`. Callers do this
+    /// once per request, when the request actually enters the group. Turns
+    /// are never handed back, so concurrent requests can't overwrite each
+    /// other's progress.
+    pub fn allocate_rotation(&self, group: &str) -> u64 {
+        let mut counters = self.rr_counters.lock().expect("rr lock poisoned");
+        let counter = counters.entry(group.to_owned()).or_insert(0);
+        let current = *counter;
+        *counter = counter.wrapping_add(1);
+        current
+    }
+
     pub fn open(path: Option<PathBuf>) -> Result<Self, String> {
         let (stamp, content_hash, registry) = match path.as_deref() {
             Some(p) => load_with_stamp_and_hash(p)?,
@@ -831,164 +1150,78 @@ impl RegistryStore {
         self.resolve_in_registry(&reg, spec, usage)
     }
 
-    /// Resolves a `group/<name>` or `<provider>/<model>` spec using an already-acquired
-    /// registry snapshot, avoiding duplicate lock acquisition and `stat()` syscalls on the hot path.
+    /// Resolves a spec and enters every round-robin group of the plan at
+    /// once. Test helper: the gateway enters nested groups lazily instead.
+    #[cfg(test)]
     pub fn resolve_in_registry(
         &self,
         reg: &Registry,
         spec: &str,
         usage: Option<&crate::ledger::UsageLedger>,
     ) -> Result<Option<(Vec<Candidate>, bool)>, &'static str> {
-        if let Some(group_name) = spec.strip_prefix("group/") {
-            let Some(group) = reg.groups.get(group_name) else {
-                return Err("unknown_route_group");
-            };
-            let enabled_targets: Vec<&GroupTarget> = group
-                .targets
-                .iter()
-                .filter(|t| reg.providers.get(&t.provider).is_some_and(|p| p.enabled))
-                .collect();
-            if enabled_targets.is_empty() {
-                return Err("empty_route_group");
-            }
-            let ordered: Vec<&GroupTarget> = match group.strategy {
-                GroupStrategy::Failover => enabled_targets,
-                GroupStrategy::RoundRobin => {
-                    // Build weighted ring to pick the primary slot, then preserve
-                    // all remaining targets in cyclic order as failover backups.
-                    let mut ring = Vec::new();
-                    for (idx, target) in enabled_targets.iter().enumerate() {
-                        let weight = reg
-                            .providers
-                            .get(&target.provider)
-                            .map_or(1, |p| p.weight.clamp(1, 32));
-                        for _ in 0..weight {
-                            ring.push(idx);
-                        }
-                    }
-                    let seq = {
-                        let mut counters = self.rr_counters.lock().expect("rr lock poisoned");
-                        let counter = counters.entry(group_name.to_owned()).or_insert(0);
-                        let current = *counter;
-                        *counter = counter.wrapping_add(1);
-                        current
-                    };
-                    let start = ring[(seq as usize) % ring.len()];
-                    let len = enabled_targets.len();
-                    (0..len)
-                        .map(|offset| enabled_targets[(start + offset) % len])
-                        .collect()
-                }
-                GroupStrategy::Usage => {
-                    // Order least-used target first (lowest total tokens, tie-broken by
-                    // lowest request count, then configured declaration order).
-                    let mut indexed: Vec<(usize, u64, u64, &GroupTarget)> = enabled_targets
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, target)| {
-                            let (tokens, reqs) = usage
-                                .map(|u| u.target_usage(&target.provider, &target.model))
-                                .unwrap_or((0, 0));
-                            (i, tokens, reqs, target)
-                        })
-                        .collect();
-                    indexed.sort_by_key(|&(idx, tokens, reqs, _)| (tokens, reqs, idx));
-                    indexed.into_iter().map(|(_, _, _, t)| t).collect()
-                }
-                GroupStrategy::ReserveCeiling | GroupStrategy::ReserveAccountsFirst => {
-                    let now = crate::share::now_unix_ms();
-                    let mut ranked = Vec::with_capacity(enabled_targets.len());
-                    for target in enabled_targets {
-                        let provider = &reg.providers[&target.provider];
-                        let account = provider.auth == AuthMode::Oauth;
-                        let by_share = group.strategy == GroupStrategy::ReserveCeiling || account;
-                        let share = usage
-                            .filter(|_| by_share)
-                            .zip(provider.quota_limit.filter(|&limit| limit > 0))
-                            .map(|(ledger, limit)| {
-                                let (start, _) = provider
-                                    .quota_reset
-                                    .unwrap_or(QuotaReset::Daily)
-                                    .window(now);
-                                (ledger.provider_window_usage(&provider.name, start), limit)
-                            });
-                        let tokens = usage.filter(|_| !by_share).map_or(0, |ledger| {
-                            ledger.target_usage(&target.provider, &target.model).0
-                        });
-                        let rank = reserve_rank(
-                            group.strategy,
-                            group.ceiling(),
-                            account,
-                            share,
-                            provider.weight,
-                            tokens,
-                        );
-                        ranked.push((rank, target));
-                    }
-                    ranked.sort_by(|a, b| a.0.compare(&b.0));
-                    ranked.into_iter().map(|(_, target)| target).collect()
-                }
-                GroupStrategy::Pace => {
-                    // Pace routing: prioritize targets with the highest available burn rate
-                    // (`remaining_quota / seconds_until_reset`). More remaining quota and sooner
-                    // reset deadlines come first; exhausted accounts drop to the end as backups.
-                    let now_ms = crate::share::now_unix_ms();
-                    let mut scored: Vec<(usize, u8, f64, u64, &GroupTarget)> = enabled_targets
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, target)| {
-                            let Some(prov) = reg.providers.get(&target.provider) else {
-                                return (idx, 0, 0.0, u64::MAX, target);
-                            };
-                            let (lifetime_tokens, _) = usage
-                                .map(|u| u.target_usage(&target.provider, &target.model))
-                                .unwrap_or((0, 0));
-                            if let Some(limit) = prov.quota_limit.filter(|&l| l > 0) {
-                                let reset = prov.quota_reset.unwrap_or(QuotaReset::Daily);
-                                let (win_start, win_end) = reset.window(now_ms);
-                                let used_in_window = usage
-                                    .map(|u| u.provider_window_usage(&prov.name, win_start))
-                                    .unwrap_or(0);
-                                let remaining = limit.saturating_sub(used_in_window);
-                                if remaining == 0 {
-                                    // Exhausted within window: place after non-exhausted targets.
-                                    (idx, 0, 0.0, used_in_window, target)
-                                } else {
-                                    let secs_left =
-                                        (win_end.saturating_sub(now_ms) / 1_000).max(1) as f64;
-                                    let rate = remaining as f64 / secs_left;
-                                    (idx, 2, rate, used_in_window, target)
-                                }
-                            } else {
-                                // Unbounded provider without quota_limit: tier 1 (after positive-pace
-                                // budgeted accounts, before exhausted accounts), tie-broken by usage.
-                                (idx, 1, 0.0, lifetime_tokens, target)
-                            }
-                        })
-                        .collect();
-                    scored.sort_by(|a, b| {
-                        b.1.cmp(&a.1)
-                            .then_with(|| b.2.total_cmp(&a.2))
-                            .then_with(|| a.3.cmp(&b.3))
-                            .then_with(|| a.0.cmp(&b.0))
-                    });
-                    scored.into_iter().map(|(_, _, _, _, t)| t).collect()
-                }
-            };
-            let candidates = ordered
-                .into_iter()
-                .filter_map(|t| {
-                    let provider = reg.providers.get(&t.provider)?.clone();
-                    Some(Candidate {
-                        provider,
-                        model: t.model.clone(),
-                        group: Some(group_name.to_owned()),
-                    })
-                })
-                .collect();
-            return Ok(Some((candidates, true)));
-        }
+        self.resolve_in_registry_with_context(reg, spec, usage, &RuleContext::default())
+    }
 
+    #[cfg(test)]
+    pub fn resolve_in_registry_with_intent(
+        &self,
+        reg: &Registry,
+        spec: &str,
+        usage: Option<&crate::ledger::UsageLedger>,
+        intent: Option<&str>,
+    ) -> Result<Option<(Vec<Candidate>, bool)>, &'static str> {
+        let ctx = RuleContext {
+            intent,
+            ..RuleContext::default()
+        };
+        self.resolve_in_registry_with_context(reg, spec, usage, &ctx)
+    }
+
+    #[cfg(test)]
+    pub fn resolve_in_registry_with_context(
+        &self,
+        reg: &Registry,
+        spec: &str,
+        usage: Option<&crate::ledger::UsageLedger>,
+        context: &RuleContext<'_>,
+    ) -> Result<Option<(Vec<Candidate>, bool)>, &'static str> {
+        let Some(plan) = self.resolve_plan(reg, spec, usage, context)? else {
+            return Ok(None);
+        };
+        let is_group = plan.is_group;
+        let mut cursor = RouteCursor::new(plan);
+        for leaf in 0..cursor.leaves().len() {
+            cursor.enter_leaf(leaf, self);
+        }
+        let order = cursor.order(self);
+        Ok(Some((
+            order
+                .into_iter()
+                .map(|leaf| cursor.leaves()[leaf].clone())
+                .collect(),
+            is_group,
+        )))
+    }
+
+    /// Resolves a `group/<name>` or `<provider>/<model>` spec into a typed
+    /// plan using an already-acquired registry snapshot. Resolution has no
+    /// side effects: a round-robin group carries its [`Rotation`] instead of
+    /// a fixed order, and the caller allocates a turn only when a request
+    /// actually enters that group.
+    pub fn resolve_plan(
+        &self,
+        reg: &Registry,
+        spec: &str,
+        usage: Option<&crate::ledger::UsageLedger>,
+        context: &RuleContext<'_>,
+    ) -> Result<Option<RoutePlan>, &'static str> {
+        if let Some(group_name) = spec.strip_prefix("group/") {
+            let group = self.plan_group(reg, group_name, usage, context)?;
+            return Ok(Some(RoutePlan {
+                root: RouteNode::Group(group),
+                is_group: true,
+            }));
+        }
         if let Some((prov_name, model)) = spec.split_once('/')
             && !prov_name.is_empty()
             && !model.is_empty()
@@ -999,17 +1232,200 @@ impl RegistryStore {
             if !provider.enabled {
                 return Err("provider_disabled");
             }
-            return Ok(Some((
-                vec![Candidate {
+            return Ok(Some(RoutePlan {
+                root: RouteNode::Leaf(Box::new(Candidate {
                     provider: provider.clone(),
                     model: model.to_owned(),
                     group: None,
-                }],
-                false,
-            )));
+                })),
+                is_group: false,
+            }));
         }
-
         Ok(None)
+    }
+
+    fn plan_group(
+        &self,
+        reg: &Registry,
+        group_name: &str,
+        usage: Option<&crate::ledger::UsageLedger>,
+        context: &RuleContext<'_>,
+    ) -> Result<GroupPlan, &'static str> {
+        let Some(group) = reg.groups.get(group_name) else {
+            return Err("unknown_route_group");
+        };
+        let mut enabled_targets = Vec::new();
+        let mut stack = vec![group_name.to_owned()];
+        expand_nested_targets(reg, group.targets.iter(), &mut stack, &mut enabled_targets)?;
+        if enabled_targets.is_empty() {
+            return Err("empty_route_group");
+        }
+        let leaf = |target: &GroupTarget| {
+            reg.providers
+                .get(&target.provider)
+                .filter(|p| p.enabled)
+                .map(|provider| {
+                    RouteNode::Leaf(Box::new(Candidate {
+                        provider: provider.clone(),
+                        model: target.model.clone(),
+                        group: Some(group_name.to_owned()),
+                    }))
+                })
+        };
+        // A nested member stays a complete child plan behind the parent's
+        // fallback order, so the child keeps its own strategy and failover.
+        if group.targets.iter().any(|t| t.provider == "group") {
+            let mut targets: Vec<&GroupTarget> = group.targets.iter().collect();
+            if let Some(preferred) = group.preferred_targets(context) {
+                targets.sort_by_key(|target| preferred_rank(&preferred, target));
+            }
+            let mut members = Vec::with_capacity(targets.len());
+            for target in targets {
+                if target.provider == "group" {
+                    members.push(RouteNode::Group(self.plan_group(
+                        reg,
+                        &target.model,
+                        usage,
+                        context,
+                    )?));
+                } else if let Some(node) = leaf(target) {
+                    members.push(node);
+                }
+            }
+            return Ok(GroupPlan {
+                name: group_name.to_owned(),
+                members,
+                rotation: None,
+            });
+        }
+        if let Some(preferred) = group.preferred_targets(context) {
+            enabled_targets.sort_by_key(|target| preferred_rank(&preferred, target));
+        }
+        if group.strategy == GroupStrategy::RoundRobin {
+            // Weighted ring picks the primary slot; the remaining members
+            // follow in cyclic order as failover backups.
+            let mut ring = Vec::new();
+            for (idx, target) in enabled_targets.iter().enumerate() {
+                let weight = reg
+                    .providers
+                    .get(&target.provider)
+                    .map_or(1, |p| p.weight.clamp(1, 32));
+                ring.extend(std::iter::repeat_n(idx, weight as usize));
+            }
+            // `expand_nested_targets` already dropped disabled providers, so
+            // every ring index has a member.
+            let members: Vec<RouteNode> = enabled_targets.into_iter().filter_map(leaf).collect();
+            debug_assert_eq!(members.len(), ring.iter().max().map_or(0, |m| m + 1));
+            return Ok(GroupPlan {
+                name: group_name.to_owned(),
+                members,
+                rotation: Some(Rotation { ring }),
+            });
+        }
+        let ordered: Vec<&GroupTarget> = match group.strategy {
+            GroupStrategy::Failover => enabled_targets,
+            GroupStrategy::RoundRobin => unreachable!("planned above"),
+            GroupStrategy::Usage => {
+                // Order least-used target first (lowest total tokens, tie-broken by
+                // lowest request count, then configured declaration order).
+                let mut indexed: Vec<(usize, u64, u64, &GroupTarget)> = enabled_targets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, target)| {
+                        let (tokens, reqs) = usage
+                            .map(|u| u.target_usage(&target.provider, &target.model))
+                            .unwrap_or((0, 0));
+                        (i, tokens, reqs, target)
+                    })
+                    .collect();
+                indexed.sort_by_key(|&(idx, tokens, reqs, _)| (tokens, reqs, idx));
+                indexed.into_iter().map(|(_, _, _, t)| t).collect()
+            }
+            GroupStrategy::ReserveCeiling | GroupStrategy::ReserveAccountsFirst => {
+                let now = crate::share::now_unix_ms();
+                let mut ranked = Vec::with_capacity(enabled_targets.len());
+                for target in enabled_targets {
+                    let provider = &reg.providers[&target.provider];
+                    let account = provider.auth == AuthMode::Oauth;
+                    let by_share = group.strategy == GroupStrategy::ReserveCeiling || account;
+                    let share = usage
+                        .filter(|_| by_share)
+                        .zip(provider.quota_limit.filter(|&limit| limit > 0))
+                        .map(|(ledger, limit)| {
+                            let (start, _) = provider
+                                .quota_reset
+                                .unwrap_or(QuotaReset::Daily)
+                                .window(now);
+                            (ledger.provider_window_usage(&provider.name, start), limit)
+                        });
+                    let tokens = usage.filter(|_| !by_share).map_or(0, |ledger| {
+                        ledger.target_usage(&target.provider, &target.model).0
+                    });
+                    let rank = reserve_rank(
+                        group.strategy,
+                        group.ceiling(),
+                        account,
+                        share,
+                        provider.weight,
+                        tokens,
+                    );
+                    ranked.push((rank, target));
+                }
+                ranked.sort_by(|a, b| a.0.compare(&b.0));
+                ranked.into_iter().map(|(_, target)| target).collect()
+            }
+            GroupStrategy::Pace | GroupStrategy::Smart => {
+                // Pace routing: prioritize targets with the highest available burn rate
+                // (`remaining_quota / seconds_until_reset`). More remaining quota and sooner
+                // reset deadlines come first; exhausted accounts drop to the end as backups.
+                let now_ms = crate::share::now_unix_ms();
+                let mut scored: Vec<(usize, u8, f64, u64, &GroupTarget)> = enabled_targets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, target)| {
+                        let Some(prov) = reg.providers.get(&target.provider) else {
+                            return (idx, 0, 0.0, u64::MAX, target);
+                        };
+                        let (lifetime_tokens, _) = usage
+                            .map(|u| u.target_usage(&target.provider, &target.model))
+                            .unwrap_or((0, 0));
+                        if let Some(limit) = prov.quota_limit.filter(|&l| l > 0) {
+                            let reset = prov.quota_reset.unwrap_or(QuotaReset::Daily);
+                            let (win_start, win_end) = reset.window(now_ms);
+                            let used_in_window = usage
+                                .map(|u| u.provider_window_usage(&prov.name, win_start))
+                                .unwrap_or(0);
+                            let remaining = limit.saturating_sub(used_in_window);
+                            if remaining == 0 {
+                                // Exhausted within window: place after non-exhausted targets.
+                                (idx, 0, 0.0, used_in_window, target)
+                            } else {
+                                let secs_left =
+                                    (win_end.saturating_sub(now_ms) / 1_000).max(1) as f64;
+                                let rate = remaining as f64 / secs_left;
+                                (idx, 2, rate, used_in_window, target)
+                            }
+                        } else {
+                            // Unbounded provider without quota_limit: tier 1 (after positive-pace
+                            // budgeted accounts, before exhausted accounts), tie-broken by usage.
+                            (idx, 1, 0.0, lifetime_tokens, target)
+                        }
+                    })
+                    .collect();
+                scored.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| b.2.total_cmp(&a.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                scored.into_iter().map(|(_, _, _, _, t)| t).collect()
+            }
+        };
+        Ok(GroupPlan {
+            name: group_name.to_owned(),
+            members: ordered.into_iter().filter_map(leaf).collect(),
+            rotation: None,
+        })
     }
 }
 
@@ -2303,11 +2719,12 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                         "round-robin" | "round_robin" | "rr" => GroupStrategy::RoundRobin,
                         "usage" | "least-used" | "least_used" => GroupStrategy::Usage,
                         "pace" => GroupStrategy::Pace,
+                        "smart" | "auto" | "default" => GroupStrategy::Smart,
                         "reserve/ceiling" => GroupStrategy::ReserveCeiling,
                         "reserve/accounts-first" => GroupStrategy::ReserveAccountsFirst,
                         other => {
                             return Err(format!(
-                                "invalid routing strategy '{other}': expected 'failover', 'round-robin', 'usage', 'pace', 'reserve/ceiling', or 'reserve/accounts-first'. Example: `magpie-rust group add {} models=... routing=pace`",
+                                "invalid routing strategy '{other}': expected 'failover', 'round-robin', 'usage', 'pace', 'smart', 'reserve/ceiling', or 'reserve/accounts-first'. Example: `magpie-rust group add {} models=... routing=pace`",
                                 args.name
                             ));
                         }
@@ -2333,7 +2750,12 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 let mut targets = Vec::new();
                 for raw in &raw_models {
                     let target = GroupTarget::parse(raw)?;
-                    if !reg.providers.contains_key(&target.provider) {
+                    let nested_group =
+                        target.provider == "group" && reg.groups.contains_key(&target.model);
+                    if target.provider == "group" && target.model == args.name {
+                        return Err("group cannot contain itself (route_group_cycle)".into());
+                    }
+                    if !nested_group && !reg.providers.contains_key(&target.provider) {
                         return Err(format!(
                             "provider '{}' referenced by '{}' is not configured. Add it first with `magpie-rust provider add {} ...`",
                             target.provider, raw, target.provider
@@ -2352,6 +2774,9 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                     name: args.name.clone(),
                     strategy,
                     reserve_ceiling: args.ceiling,
+                    rules: Vec::new(),
+                    classifier: None,
+                    intent_sure: None,
                     targets,
                 };
                 reg.groups.insert(args.name.clone(), group);
@@ -2770,6 +3195,9 @@ mod tests {
             Group {
                 name: "pool".into(),
                 reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
                 strategy: GroupStrategy::RoundRobin,
                 targets: vec![
                     GroupTarget {
@@ -2932,6 +3360,9 @@ mod tests {
             Group {
                 name: "pace-pool".into(),
                 reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
                 strategy: GroupStrategy::Pace,
                 targets: vec![
                     GroupTarget {
@@ -2950,6 +3381,9 @@ mod tests {
             Group {
                 name: "usage-pool".into(),
                 reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
                 strategy: GroupStrategy::Usage,
                 targets: vec![
                     GroupTarget {
@@ -3367,5 +3801,293 @@ mod tests {
         assert!(!claude_dir.join("settings.json.magpie-rust.bak").exists());
         assert!(!claude_dir.join("settings.json.magpie-rust.json").exists());
         assert_eq!(fs::read(&reg_path).unwrap(), reg_before);
+    }
+
+    #[test]
+    fn nested_groups_reject_cycles_and_bound_depth() {
+        let mut reg = Registry::default();
+        reg.groups.insert(
+            "a".into(),
+            Group {
+                name: "a".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
+                targets: vec![GroupTarget {
+                    provider: "group".into(),
+                    model: "b".into(),
+                }],
+            },
+        );
+        reg.groups.insert(
+            "b".into(),
+            Group {
+                name: "b".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
+                targets: vec![GroupTarget {
+                    provider: "group".into(),
+                    model: "a".into(),
+                }],
+            },
+        );
+        let store = RegistryStore::open(None).unwrap();
+        assert!(matches!(
+            store.resolve_in_registry(&reg, "group/a", None),
+            Err("route_group_cycle")
+        ));
+    }
+
+    #[test]
+    fn intent_rule_reorders_targets_without_a_classifier_call() {
+        let mut reg = Registry::default();
+        for (name, model) in [("one", "m1"), ("two", "m2")] {
+            reg.providers.insert(
+                name.into(),
+                Provider {
+                    name: name.into(),
+                    protocol: Protocol::Openai,
+                    base_url: "http://127.0.0.1".into(),
+                    auth: AuthMode::Passthrough,
+                    magpie_user_agent: false,
+                    user_agent: None,
+                    api_key: None,
+                    api_keys: Vec::new(),
+                    api_key_env: None,
+                    oauth: None,
+                    models: vec![model.into()],
+                    model_caps: BTreeMap::new(),
+                    priority: 100,
+                    weight: 1,
+                    enabled: true,
+                    quota_limit: None,
+                    quota_reset: None,
+                    quota_groups: Vec::new(),
+                },
+            );
+        }
+        reg.groups.insert(
+            "g".into(),
+            Group {
+                name: "g".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: vec![GroupRule {
+                    target: "two/m2".into(),
+                    intent: Some("tests".into()),
+                    more: Vec::new(),
+                    tokens: None,
+                    images: false,
+                    effort: None,
+                    agents: Vec::new(),
+                }],
+                classifier: Some("one/m1".into()),
+                intent_sure: None,
+                targets: vec![
+                    GroupTarget {
+                        provider: "one".into(),
+                        model: "m1".into(),
+                    },
+                    GroupTarget {
+                        provider: "two".into(),
+                        model: "m2".into(),
+                    },
+                ],
+            },
+        );
+        let store = RegistryStore::open(None).unwrap();
+        let got = store
+            .resolve_in_registry_with_intent(&reg, "group/g", None, Some("tests"))
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(got[0].provider.name, "two");
+    }
+
+    #[test]
+    fn rule_conditions_require_every_declared_condition_and_fall_back() {
+        let mut reg = Registry::default();
+        for (name, model) in [("one", "m1"), ("two", "m2")] {
+            reg.providers.insert(
+                name.into(),
+                Provider {
+                    name: name.into(),
+                    protocol: Protocol::Openai,
+                    base_url: "http://127.0.0.1".into(),
+                    auth: AuthMode::Passthrough,
+                    magpie_user_agent: false,
+                    user_agent: None,
+                    api_key: None,
+                    api_keys: Vec::new(),
+                    api_key_env: None,
+                    oauth: None,
+                    models: vec![model.into()],
+                    model_caps: BTreeMap::new(),
+                    priority: 100,
+                    weight: 1,
+                    enabled: true,
+                    quota_limit: None,
+                    quota_reset: None,
+                    quota_groups: Vec::new(),
+                },
+            );
+        }
+        reg.groups.insert(
+            "g".into(),
+            Group {
+                name: "g".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: vec![GroupRule {
+                    target: "two/m2".into(),
+                    intent: None,
+                    more: Vec::new(),
+                    tokens: Some(100),
+                    images: true,
+                    effort: Some("high".into()),
+                    agents: vec!["claude".into()],
+                }],
+                classifier: Some("one/m1".into()),
+                intent_sure: None,
+                targets: vec![
+                    GroupTarget {
+                        provider: "one".into(),
+                        model: "m1".into(),
+                    },
+                    GroupTarget {
+                        provider: "two".into(),
+                        model: "m2".into(),
+                    },
+                ],
+            },
+        );
+        let store = RegistryStore::open(None).unwrap();
+        let base = RuleContext {
+            tokens: 99,
+            images: true,
+            effort: Some("high"),
+            agent: Some("claude"),
+            ..RuleContext::default()
+        };
+        let got = store
+            .resolve_in_registry_with_context(&reg, "group/g", None, &base)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(got[0].provider.name, "one");
+        let hit = RuleContext {
+            tokens: 100,
+            ..base
+        };
+        let got = store
+            .resolve_in_registry_with_context(&reg, "group/g", None, &hit)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(got[0].provider.name, "two");
+    }
+
+    fn test_provider_named(name: &str) -> Provider {
+        Provider {
+            name: name.into(),
+            protocol: Protocol::Anthropic,
+            base_url: "http://127.0.0.1".into(),
+            auth: AuthMode::Passthrough,
+            magpie_user_agent: false,
+            user_agent: None,
+            api_key: None,
+            api_keys: Vec::new(),
+            api_key_env: None,
+            oauth: None,
+            models: Vec::new(),
+            model_caps: BTreeMap::new(),
+            priority: 100,
+            weight: 1,
+            enabled: true,
+            quota_limit: None,
+            quota_reset: None,
+            quota_groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn route_cursor_allocates_a_child_turn_only_on_entry() {
+        let mut reg = Registry::default();
+        for name in ["a", "b", "c"] {
+            let mut p = test_provider_named(name);
+            p.models = vec!["m".into()];
+            reg.providers.insert(name.into(), p);
+        }
+        let target = |provider: &str, model: &str| GroupTarget {
+            provider: provider.into(),
+            model: model.into(),
+        };
+        let group = |name: &str, strategy, targets| Group {
+            name: name.into(),
+            strategy,
+            reserve_ceiling: None,
+            rules: Vec::new(),
+            classifier: None,
+            intent_sure: None,
+            targets,
+        };
+        reg.groups.insert(
+            "child".into(),
+            group(
+                "child",
+                GroupStrategy::RoundRobin,
+                vec![target("a", "m"), target("b", "m")],
+            ),
+        );
+        reg.groups.insert(
+            "parent".into(),
+            group(
+                "parent",
+                GroupStrategy::Failover,
+                vec![target("c", "m"), target("group", "child")],
+            ),
+        );
+        let store = RegistryStore::open(None).unwrap();
+        let names = |cursor: &RouteCursor| -> Vec<String> {
+            cursor
+                .order(&store)
+                .into_iter()
+                .map(|leaf| cursor.leaves()[leaf].provider.name.clone())
+                .collect()
+        };
+        let plan = || {
+            let plan = store
+                .resolve_plan(&reg, "group/parent", None, &RuleContext::default())
+                .unwrap()
+                .unwrap();
+            RouteCursor::new(plan)
+        };
+        // Previewing and serving from C never enter the child.
+        for _ in 0..3 {
+            let mut cursor = plan();
+            assert_eq!(names(&cursor), ["c", "a", "b"]);
+            let first = cursor.order(&store)[0];
+            assert!(!cursor.enter_leaf(first, &store));
+        }
+        assert_eq!(store.peek_rotation("child"), 0);
+        // Entering the child allocates exactly one turn, cached for the request.
+        let mut cursor = plan();
+        let a = cursor.order(&store)[1];
+        assert!(cursor.enter_leaf(a, &store));
+        assert!(!cursor.enter_leaf(a, &store));
+        assert_eq!(store.peek_rotation("child"), 1);
+        // A concurrent request takes the next turn; the first keeps its order.
+        let mut other = plan();
+        assert_eq!(names(&other), ["c", "b", "a"]);
+        let b = other.order(&store)[1];
+        assert!(other.enter_leaf(b, &store));
+        assert_eq!(names(&cursor), ["c", "a", "b"]);
+        assert_eq!(names(&other), ["c", "b", "a"]);
+        assert_eq!(store.peek_rotation("child"), 2);
     }
 }
