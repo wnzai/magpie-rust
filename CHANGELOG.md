@@ -5,6 +5,13 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.7] - 2026-12-30
+
+### Fixed
+
+- API-key providers now stop with a clear missing-provider-credential error when their configured environment variable is unavailable. The gateway no longer silently forwards a client's credential to a same-protocol provider.
+- Only explicit passthrough providers forward client authentication headers. Loopback API-key routes remove client authentication headers.
+
 ## [0.14.6] - 2026-12-30
 
 Patch release with no source changes after v0.14.5.
