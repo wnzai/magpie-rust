@@ -2022,6 +2022,48 @@ fn is_safe_unprocessed_failover(reason: &str) -> bool {
     matches!(reason, "http_429" | "quota_exhausted")
 }
 
+/// How long a subscription member sits out after the gateway failed over
+/// from it, by why it failed (after yetone/magpie's rests: a revoked sign-in
+/// or a disabled account is not mended by a short wait, a used-up plan stays
+/// out for a while, a passing outage only briefly).
+fn subscription_cooldown_ms(reason: &str) -> u64 {
+    match reason {
+        "http_401" | "http_403" | "oauth_refresh_failed" | "account_disabled" => 30 * 60_000,
+        "quota_exhausted" => 15 * 60_000,
+        _ => 60_000,
+    }
+}
+
+/// Cools a subscription member down after failing over from it, so the
+/// next requests in its group go straight to the members after it.
+fn cool_subscription_member(
+    state: &Gateway,
+    provider: &str,
+    key_slot: Option<(usize, usize)>,
+    account: Option<&str>,
+    group: Option<&str>,
+    reason: &str,
+) {
+    let key = observability::cooldown_key(provider, key_slot);
+    let cd = state.cooldowns.record_failure(
+        &key,
+        provider,
+        account,
+        group,
+        reason,
+        subscription_cooldown_ms(reason),
+    );
+    paths::write_stderr_line(json!({
+        "event": "account_cooldown",
+        "key": cd.key,
+        "provider": cd.provider,
+        "account": cd.account,
+        "group": cd.group,
+        "reason": cd.reason,
+        "retry_after_seconds": cd.retry_after_seconds,
+    }));
+}
+
 enum RawJsonError {
     NotObject,
     Invalid(serde_json::Error),
@@ -4668,6 +4710,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         }));
                         skipped_targets.push(format!("{cand_provider_name}:oauth_refresh_failed"));
                         if let Some((ref next_provider, _, ref next_target)) = next_meta {
+                            if is_group {
+                                cool_subscription_member(
+                                    &state,
+                                    &cand_provider_name,
+                                    cand_key_slot,
+                                    cand_ctx.account.as_deref(),
+                                    cand_group_name.as_deref(),
+                                    "oauth_refresh_failed",
+                                );
+                            }
                             did_failover = true;
                             last_failover_from = Some(cand_provider_name.clone());
                             last_failover_reason = Some("oauth_refresh_failed".to_owned());
@@ -4717,6 +4769,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
             }
             let cand_oauth = prepared[idx].oauth_cfg.clone();
+            // A group's subscription member fails over on anything that went
+            // wrong before output: replaying it can only spend the
+            // subscription's own allowance, never bill an API key twice.
+            let subscription_failover = is_group && cand_oauth.is_some() && next_meta.is_some();
             let cand_headers = prepared[idx].headers.clone();
             let cand_body = prepared[idx].body.clone();
             attempts += 1;
@@ -4738,9 +4794,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let sent = match tokio::time::timeout(Duration::from_secs(timeout_secs), req).await {
                 Ok(result) => result,
                 Err(_) => {
-                    if let Some((next_provider, _, next_target)) =
-                        next_meta.as_ref().filter(|_| allow_5xx_replay)
+                    if let Some((next_provider, _, next_target)) = next_meta
+                        .as_ref()
+                        .filter(|_| allow_5xx_replay || subscription_failover)
                     {
+                        if subscription_failover {
+                            cool_subscription_member(
+                                &state,
+                                &cand_provider_name,
+                                cand_key_slot,
+                                cand_ctx.account.as_deref(),
+                                cand_group_name.as_deref(),
+                                "header_timeout",
+                            );
+                        }
                         did_failover = true;
                         last_failover_from = Some(cand_provider_name.clone());
                         last_failover_reason = Some("header_timeout".to_owned());
@@ -4914,6 +4981,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 skipped_targets
                                     .push(format!("{cand_provider_name}:oauth_refresh_failed"));
                                 if let Some((ref next_provider, _, ref next_target)) = next_meta {
+                                    if is_group {
+                                        cool_subscription_member(
+                                            &state,
+                                            &cand_provider_name,
+                                            cand_key_slot,
+                                            cand_ctx.account.as_deref(),
+                                            cand_group_name.as_deref(),
+                                            "oauth_refresh_failed",
+                                        );
+                                    }
                                     did_failover = true;
                                     last_failover_from = Some(cand_provider_name.clone());
                                     last_failover_reason = Some("oauth_refresh_failed".to_owned());
@@ -5027,15 +5104,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         next_meta.as_ref().is_some_and(|(np, nks, _)| {
                             *np == cand_provider_name && *nks != cand_key_slot
                         });
-                    let oauth_group_auth_failover =
-                        is_group && cand_oauth.is_some() && next_meta.is_some();
                     let (response, reason) =
                         if (is_group || allow_5xx_replay || next_is_same_provider_key)
                             && next_meta.is_some()
                         {
                             routes::classify_for_failover(
                                 response,
-                                next_is_same_provider_key || oauth_group_auth_failover,
+                                next_is_same_provider_key || subscription_failover,
                                 Duration::from_secs(timeout_secs),
                             )
                             .await
@@ -5045,14 +5120,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if let (Some((next_provider, next_key_slot, next_target)), Some(reason)) =
                         (&next_meta, reason)
                     {
-                        let can_failover = if (next_is_same_provider_key
-                            && matches!(
-                                reason,
-                                "http_429" | "quota_exhausted" | "http_401" | "http_403"
-                            ))
-                            || (oauth_group_auth_failover
-                                && matches!(reason, "http_401" | "http_403"))
-                        {
+                        let can_failover = if subscription_failover
+                            || (next_is_same_provider_key
+                                && matches!(
+                                    reason,
+                                    "http_429"
+                                        | "quota_exhausted"
+                                        | "http_401"
+                                        | "http_403"
+                                        | "account_disabled"
+                                )) {
                             true
                         } else if is_group {
                             is_safe_unprocessed_failover(reason) || allow_5xx_replay
@@ -5060,6 +5137,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             allow_5xx_replay
                         };
                         if can_failover {
+                            if subscription_failover {
+                                cool_subscription_member(
+                                    &state,
+                                    &cand_provider_name,
+                                    cand_key_slot,
+                                    cand_ctx.account.as_deref(),
+                                    cand_group_name.as_deref(),
+                                    reason,
+                                );
+                            }
                             did_failover = true;
                             state.usage_ledger.record_failover(&cand_ctx, status_code);
                             let from_label = match cand_key_slot {
@@ -5501,7 +5588,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             .map(|off| idx + 1 + off)
                     };
                     if let Some(next_i) = next_distinct_idx
-                        && (err.is_connect() || (allow_5xx_replay && err.is_timeout()))
+                        && (err.is_connect()
+                            || ((allow_5xx_replay || subscription_failover) && err.is_timeout()))
                     {
                         let next_cand = &prepared[next_i];
                         let reason = if proxy_unreachable.is_some() {
@@ -5511,6 +5599,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         } else {
                             "connect_failed"
                         };
+                        // A dead proxy is the way out, not the account.
+                        if subscription_failover && proxy_unreachable.is_none() {
+                            cool_subscription_member(
+                                &state,
+                                &cand_provider_name,
+                                cand_key_slot,
+                                cand_ctx.account.as_deref(),
+                                cand_group_name.as_deref(),
+                                reason,
+                            );
+                        }
                         state.usage_ledger.record_failover(&cand_ctx, 502);
                         did_failover = true;
                         last_failover_from = Some(cand_provider_name.clone());

@@ -1,0 +1,1174 @@
+//! Subscription-first, API-key-fallback failover matrix.
+//!
+//! A failover group puts an OAuth subscription member (Codex, Claude or
+//! Gemini) in front of an API-key member. When the subscription member fails
+//! before any response byte reaches the client, and the failure belongs to
+//! the account, its credentials or its quota (or the upstream could not be
+//! reached at all), the gateway must move to the next member and cool the
+//! failed member down. A client's own malformed request (400) must not move.
+//!
+//! Every case runs against loopback mock upstreams in a temporary home.
+
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    path::Path,
+    process::{Command as StdCommand, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::Request,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::TcpListener,
+    process::{Child, Command},
+    time::timeout,
+};
+
+fn magpie_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_magpie-rust")
+}
+
+fn run_ok(home: &Path, args: &[&str]) {
+    let mut cmd = StdCommand::new(magpie_bin());
+    for (k, _) in std::env::vars() {
+        if k.starts_with("MAGPIE_RUST_") {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd.arg("--home").arg(home).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "magpie-rust {args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct Gateway {
+    address: SocketAddr,
+    stderr: Arc<Mutex<Vec<String>>>,
+    _drain: tokio::task::JoinHandle<()>,
+    _child: Child,
+}
+
+impl Gateway {
+    async fn start(home: &Path, extra: &[&str]) -> Self {
+        let mut cmd = Command::new(magpie_bin());
+        for (k, _) in std::env::vars() {
+            if k.starts_with("MAGPIE_RUST_") {
+                cmd.env_remove(k);
+            }
+        }
+        let mut child = cmd
+            .arg("--home")
+            .arg(home)
+            .arg("serve")
+            .args(["--listen", "127.0.0.1:0", "--duplicate-window-ms", "0"])
+            .args(extra)
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let first = timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ready: Value = serde_json::from_str(&first).unwrap_or_else(|e| panic!("{e}: {first}"));
+        assert_eq!(ready["event"], "listening");
+        let stderr = Arc::new(Mutex::new(vec![first]));
+        let sink = Arc::clone(&stderr);
+        let drain = tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                sink.lock().unwrap().push(line);
+            }
+        });
+        Self {
+            address: ready["address"].as_str().unwrap().parse().unwrap(),
+            stderr,
+            _drain: drain,
+            _child: child,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr.lock().unwrap().join("\n")
+    }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap()
+}
+
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn b64url(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let chars = chunk.len() + 1;
+        for i in 0..chars {
+            out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn codex_jwt(exp: u64) -> String {
+    let payload = json!({
+        "exp": exp,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-matrix", "chatgpt_plan_type": "plus"}
+    });
+    format!(
+        "{}.{}.sig",
+        b64url(br#"{"alg":"RS256","typ":"JWT"}"#),
+        b64url(payload.to_string().as_bytes())
+    )
+}
+
+/// What the mock subscription upstream does with the next request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    Ok,
+    Unauthorized,
+    Forbidden,
+    Deactivated,
+    UsageLimit,
+    ServerError,
+    BadGateway,
+    Overloaded,
+    SlowHeaders,
+    NotFound,
+    BadRequest,
+}
+
+impl Fault {
+    fn label(self) -> &'static str {
+        match self {
+            Fault::Ok => "ok",
+            Fault::Unauthorized => "401",
+            Fault::Forbidden => "403",
+            Fault::Deactivated => "deactivated",
+            Fault::UsageLimit => "usage_limit",
+            Fault::ServerError => "500",
+            Fault::BadGateway => "502",
+            Fault::Overloaded => "503",
+            Fault::SlowHeaders => "slow_headers",
+            Fault::NotFound => "404",
+            Fault::BadRequest => "400",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Codex,
+    Claude,
+    Gemini,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Codex => "codex-oauth",
+            Kind::Claude => "claude-oauth",
+            Kind::Gemini => "gemini-oauth",
+        }
+    }
+}
+
+/// Error body each subscription vendor sends for a fault, in its own shape.
+fn fault_response(kind: Kind, fault: Fault) -> Response {
+    let (status, body) = match (fault, kind) {
+        (Fault::Unauthorized, Kind::Codex) => (
+            401,
+            json!({"error": {"message": "Your authentication token has been invalidated. Please try signing in again.", "type": "invalid_request_error", "code": "token_invalidated"}}),
+        ),
+        (Fault::Unauthorized, Kind::Claude) => (
+            401,
+            json!({"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has expired. Please obtain a new token or refresh your existing token."}}),
+        ),
+        (Fault::Unauthorized, Kind::Gemini) => (
+            401,
+            json!({"error": {"code": 401, "message": "Request had invalid authentication credentials.", "status": "UNAUTHENTICATED"}}),
+        ),
+        (Fault::Forbidden, Kind::Claude) => (
+            403,
+            json!({"type": "error", "error": {"type": "permission_error", "message": "OAuth authentication is currently not allowed for this organization."}}),
+        ),
+        (Fault::Forbidden, _) => (
+            403,
+            json!({"error": {"code": 403, "message": "The caller does not have permission", "status": "PERMISSION_DENIED"}}),
+        ),
+        (Fault::Deactivated, Kind::Codex) => {
+            (402, json!({"detail": {"code": "deactivated_workspace"}}))
+        }
+        (Fault::Deactivated, Kind::Claude) => (
+            400,
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "This organization has been disabled."}}),
+        ),
+        (Fault::Deactivated, Kind::Gemini) => (
+            403,
+            json!({"error": {"code": 403, "message": "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.", "status": "PERMISSION_DENIED"}}),
+        ),
+        (Fault::UsageLimit, Kind::Codex) => (
+            429,
+            json!({"error": {"type": "usage_limit_reached", "message": "The usage limit has been reached", "plan_type": "plus", "resets_in_seconds": 3600}}),
+        ),
+        (Fault::UsageLimit, Kind::Claude) => (
+            429,
+            json!({"type": "error", "error": {"type": "rate_limit_error", "message": "This request would exceed your account's rate limit. Please try again later."}}),
+        ),
+        (Fault::UsageLimit, Kind::Gemini) => (
+            429,
+            json!({"error": {"code": 429, "message": "You have exhausted your capacity on this model. Your quota will reset after 1h.", "status": "RESOURCE_EXHAUSTED"}}),
+        ),
+        (Fault::ServerError, _) => (500, json!({"error": {"message": "internal error"}})),
+        (Fault::BadGateway, _) => (502, json!({"error": {"message": "bad gateway"}})),
+        (Fault::Overloaded, _) => (
+            503,
+            json!({"error": {"message": "The server is overloaded", "code": "server_is_overloaded"}}),
+        ),
+        (Fault::NotFound, _) => (404, json!({"detail": "Not Found"})),
+        (Fault::BadRequest, _) => (
+            400,
+            json!({"error": {"message": "Unsupported parameter: 'frobnicate'.", "type": "invalid_request_error", "param": "frobnicate", "code": "unsupported_parameter"}}),
+        ),
+        (Fault::Ok | Fault::SlowHeaders, _) => unreachable!(),
+    };
+    (
+        StatusCode::from_u16(status).unwrap(),
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn responses_json(text: &str, model: &str) -> Value {
+    json!({
+        "id": "resp_m", "object": "response", "status": "completed", "model": model,
+        "output": [{"type": "message", "id": "msg_m", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}]}],
+        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}
+    })
+}
+
+fn responses_sse(text: &str, model: &str) -> String {
+    let done = responses_json(text, model);
+    let mut s = String::new();
+    s.push_str(&format!(
+        "event: response.created\ndata: {}\n\n",
+        json!({"type": "response.created", "response": {"id": "resp_m", "object": "response", "status": "in_progress", "model": model, "output": []}})
+    ));
+    s.push_str(&format!(
+        "event: response.output_item.added\ndata: {}\n\n",
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_m", "role": "assistant", "status": "in_progress", "content": []}})
+    ));
+    s.push_str(&format!(
+        "event: response.content_part.added\ndata: {}\n\n",
+        json!({"type": "response.content_part.added", "output_index": 0, "item_id": "msg_m", "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}})
+    ));
+    s.push_str(&format!(
+        "event: response.output_text.delta\ndata: {}\n\n",
+        json!({"type": "response.output_text.delta", "output_index": 0, "item_id": "msg_m", "content_index": 0, "delta": text})
+    ));
+    s.push_str(&format!(
+        "event: response.output_text.done\ndata: {}\n\n",
+        json!({"type": "response.output_text.done", "output_index": 0, "item_id": "msg_m", "content_index": 0, "text": text})
+    ));
+    s.push_str(&format!(
+        "event: response.content_part.done\ndata: {}\n\n",
+        json!({"type": "response.content_part.done", "output_index": 0, "item_id": "msg_m", "content_index": 0, "part": {"type": "output_text", "text": text, "annotations": []}})
+    ));
+    s.push_str(&format!(
+        "event: response.output_item.done\ndata: {}\n\n",
+        json!({"type": "response.output_item.done", "output_index": 0, "item": done["output"][0]})
+    ));
+    s.push_str(&format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({"type": "response.completed", "response": done})
+    ));
+    s
+}
+
+fn chat_json(text: &str, model: &str) -> Value {
+    json!({
+        "id": "chatcmpl_m", "object": "chat.completion", "created": 1, "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+    })
+}
+
+fn chat_sse(text: &str, model: &str) -> String {
+    let c1 = json!({"id": "chatcmpl_m", "object": "chat.completion.chunk", "created": 1, "model": model,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}]});
+    let c2 = json!({"id": "chatcmpl_m", "object": "chat.completion.chunk", "created": 1, "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}});
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+}
+
+fn messages_json(text: &str, model: &str) -> Value {
+    json!({
+        "id": "msg_m", "type": "message", "role": "assistant", "model": model,
+        "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": null,
+        "usage": {"input_tokens": 3, "output_tokens": 1}
+    })
+}
+
+fn messages_sse(text: &str, model: &str) -> String {
+    let events = [
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"id": "msg_m", "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 3, "output_tokens": 0}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ];
+    events
+        .iter()
+        .map(|(e, d)| format!("event: {e}\ndata: {d}\n\n"))
+        .collect()
+}
+
+/// Answers a successful request in the shape of the upstream path it was sent to.
+fn success(path: &str, body: &Value, text: &str, force_sse: bool) -> Response {
+    let model = body["model"].as_str().unwrap_or("m").to_owned();
+    let stream = force_sse || body["stream"].as_bool().unwrap_or(false);
+    let sse =
+        |s: String| ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(s)).into_response();
+    if path.ends_with("/responses") {
+        if stream {
+            sse(responses_sse(text, &model))
+        } else {
+            Json(responses_json(text, &model)).into_response()
+        }
+    } else if path.ends_with("/chat/completions") {
+        if stream {
+            sse(chat_sse(text, &model))
+        } else {
+            Json(chat_json(text, &model)).into_response()
+        }
+    } else if path.ends_with("/messages") {
+        if stream {
+            sse(messages_sse(text, &model))
+        } else {
+            Json(messages_json(text, &model)).into_response()
+        }
+    } else {
+        (StatusCode::NOT_FOUND, "no such path").into_response()
+    }
+}
+
+#[derive(Clone)]
+struct MockUpstream {
+    addr: SocketAddr,
+    fault: Arc<Mutex<Fault>>,
+    hits: Arc<AtomicUsize>,
+}
+
+async fn spawn_subscription(kind: Kind) -> MockUpstream {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fault = Arc::new(Mutex::new(Fault::Ok));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (f, h) = (Arc::clone(&fault), Arc::clone(&hits));
+    let app = Router::new().fallback(move |req: Request| {
+        let (f, h) = (Arc::clone(&f), Arc::clone(&h));
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            let path = req.uri().path().to_owned();
+            let raw = axum::body::to_bytes(req.into_body(), 1 << 22)
+                .await
+                .unwrap_or_default();
+            let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            let fault = *f.lock().unwrap();
+            match fault {
+                Fault::Ok => success(&path, &body, "sub-ok", kind == Kind::Codex),
+                Fault::SlowHeaders => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    success(&path, &body, "sub-late", kind == Kind::Codex)
+                }
+                other => fault_response(kind, other),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    MockUpstream { addr, fault, hits }
+}
+
+async fn spawn_backup() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = Arc::clone(&hits);
+    let app = Router::new().fallback(move |req: Request| {
+        let h = Arc::clone(&h);
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            let path = req.uri().path().to_owned();
+            let raw: Bytes = axum::body::to_bytes(req.into_body(), 1 << 22)
+                .await
+                .unwrap_or_default();
+            let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            success(&path, &body, "backup-ok", false)
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, hits)
+}
+
+/// Token endpoint that refuses every refresh as a revoked grant.
+async fn spawn_refusing_token_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = Arc::clone(&hits);
+    let app = Router::new().fallback(move || {
+        let h = Arc::clone(&h);
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({"error": "invalid_grant", "error_description": "refresh token revoked"}),
+                ),
+            )
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (addr, hits)
+}
+
+/// A port with nothing listening on it.
+async fn dead_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    port
+}
+
+const SUB_MODEL: &str = "sub-model";
+
+fn import_oauth(home: &Path, kind: Kind, name: &str, base_url: &str, token_url: &str, exp: u64) {
+    let file = home.join(format!("{name}.json"));
+    let (source, creds) = match kind {
+        Kind::Codex => (
+            "codex",
+            json!({"tokens": {"access_token": codex_jwt(exp), "refresh_token": "rt-codex", "account_id": "acct-matrix"}}),
+        ),
+        Kind::Claude => (
+            "claude",
+            json!({"claudeAiOauth": {"accessToken": "sk-ant-oat-matrix", "refreshToken": "rt-claude", "expiresAt": exp * 1000, "subscriptionType": "max"}}),
+        ),
+        Kind::Gemini => (
+            "gemini",
+            json!({"access_token": "ya29.matrix", "refresh_token": "1//rt-gemini", "client_id": "cid", "client_secret": "GOCSPX-x", "expiry_date": exp * 1000}),
+        ),
+    };
+    fs::write(&file, creds.to_string()).unwrap();
+    run_ok(
+        home,
+        &[
+            "auth",
+            "import",
+            source,
+            "--name",
+            name,
+            "--from",
+            file.to_str().unwrap(),
+            "--base-url",
+            base_url,
+            "--token-url",
+            token_url,
+        ],
+    );
+    // Make the subscription member serve the test model.
+    let cfg_path = home.join(".config/magpie-rust/magpie.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg["providers"][name]["models"] = json!([SUB_MODEL]);
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+}
+
+fn base_url_for(kind: Kind, addr: SocketAddr) -> String {
+    match kind {
+        Kind::Codex => format!("http://{addr}/backend-api/codex"),
+        Kind::Claude => format!("http://{addr}"),
+        Kind::Gemini => format!("http://{addr}/v1beta/openai"),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Chat,
+    Responses,
+    Messages,
+}
+
+impl Route {
+    fn path(self) -> &'static str {
+        match self {
+            Route::Chat => "/v1/chat/completions",
+            Route::Responses => "/v1/responses",
+            Route::Messages => "/v1/messages",
+        }
+    }
+
+    fn body(self, model: &str, stream: bool) -> Value {
+        match self {
+            Route::Chat => json!({"model": model, "stream": stream,
+                "messages": [{"role": "user", "content": "ping"}]}),
+            Route::Responses => json!({"model": model, "stream": stream, "input": "ping"}),
+            Route::Messages => json!({"model": model, "stream": stream, "max_tokens": 16,
+                "messages": [{"role": "user", "content": "ping"}]}),
+        }
+    }
+}
+
+struct Outcome {
+    status: u16,
+    provider: String,
+    reason: String,
+    skipped: String,
+    body: String,
+}
+
+async fn send(gw: &Gateway, route: Route, model: &str, stream: bool) -> Outcome {
+    let mut req = client()
+        .post(gw.url(route.path()))
+        .header("content-type", "application/json");
+    if matches!(route, Route::Messages) {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+    let r = req
+        .body(route.body(model, stream).to_string())
+        .send()
+        .await
+        .unwrap();
+    let h = |n: &str| {
+        r.headers()
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let (status, provider, reason, skipped) = (
+        r.status().as_u16(),
+        h("x-magpie-provider"),
+        h("x-magpie-failover-reason"),
+        h("x-magpie-skipped-targets"),
+    );
+    let body = r.text().await.unwrap_or_default();
+    Outcome {
+        status,
+        provider,
+        reason,
+        skipped,
+        body,
+    }
+}
+
+async fn cooldown_keys(gw: &Gateway) -> Vec<(String, String)> {
+    let st: Value = client()
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    st["cooldowns"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            (
+                c["key"].as_str().unwrap_or("").to_owned(),
+                c["reason"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// One home with a subscription member per case (cloned from one imported
+/// login per OAuth kind, all sharing that kind's mock upstream) and
+/// route-native API-key backups, so a cooldown set by one case never
+/// changes the next.
+struct Matrix {
+    backup: fn(Route) -> &'static str,
+    _home: tempfile::TempDir,
+    gw: Gateway,
+    subs: HashMap<&'static str, MockUpstream>,
+    backup_hits: Arc<AtomicUsize>,
+}
+
+type Case = (Kind, Route, bool, Fault);
+
+fn kinds() -> [Kind; 3] {
+    [Kind::Codex, Kind::Claude, Kind::Gemini]
+}
+
+/// The backup that speaks the client's own protocol for this route.
+fn backup_for(route: Route) -> &'static str {
+    match route {
+        Route::Chat => "api-chat",
+        Route::Responses => "api-responses",
+        Route::Messages => "api-anthropic",
+    }
+}
+
+fn case_name(case: &Case) -> String {
+    let (kind, route, stream, fault) = case;
+    format!(
+        "{}-{:?}-{}-{}",
+        kind.name(),
+        route,
+        if *stream { "s" } else { "n" },
+        fault.label()
+    )
+    .to_lowercase()
+}
+
+async fn build_matrix(cases: &[Case], token_url: Option<String>) -> Matrix {
+    build_matrix_with(cases, token_url, backup_for).await
+}
+
+/// A backup that speaks another protocol than the client, so the request
+/// is translated on its way to the API-key member.
+fn cross_backup_for(route: Route) -> &'static str {
+    match route {
+        Route::Messages => "api-responses",
+        Route::Chat | Route::Responses => "api-anthropic",
+    }
+}
+
+async fn build_matrix_with(
+    cases: &[Case],
+    token_url: Option<String>,
+    backup: fn(Route) -> &'static str,
+) -> Matrix {
+    let home = tempfile::tempdir().unwrap();
+    let mut subs = HashMap::new();
+    let token_url = match token_url {
+        Some(u) => u,
+        None => format!("http://{}/token", spawn_refusing_token_server().await.0),
+    };
+    for kind in kinds() {
+        let up = spawn_subscription(kind).await;
+        import_oauth(
+            home.path(),
+            kind,
+            kind.name(),
+            &base_url_for(kind, up.addr),
+            &token_url,
+            now_s() + 7_200,
+        );
+        subs.insert(kind.name(), up);
+    }
+    let (bak, backup_hits) = spawn_backup().await;
+    for (name, proto) in [
+        ("api-chat", "openai"),
+        ("api-responses", "openai-responses"),
+        ("api-anthropic", "anthropic"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                proto,
+                "--base-url",
+                &format!("http://{bak}"),
+                "--api-key",
+                "sk-matrix",
+                "--models",
+                "backup-model",
+            ],
+        );
+    }
+    let cfg_path = home.path().join(".config/magpie-rust/magpie.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    for case in cases {
+        let name = case_name(case);
+        let mut p = cfg["providers"][case.0.name()].clone();
+        p["name"] = json!(name);
+        cfg["providers"][&name] = p;
+        cfg["groups"][&name] = json!({
+            "name": name,
+            "strategy": "failover",
+            "targets": [
+                {"provider": name, "model": SUB_MODEL},
+                {"provider": backup(case.1), "model": "backup-model"}
+            ]
+        });
+    }
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let gw = Gateway::start(home.path(), &["--upstream-timeout-secs", "2"]).await;
+    Matrix {
+        backup,
+        _home: home,
+        gw,
+        subs,
+        backup_hits,
+    }
+}
+
+/// Codex OAuth serves only Responses (and Messages through the bridge); on
+/// Chat Completions the gateway skips it before sending anything, so the
+/// API-key member answers without the subscription being asked at all.
+fn codex_chat(kind: Kind, route: Route) -> bool {
+    kind == Kind::Codex && matches!(route, Route::Chat)
+}
+
+async fn check_codex_chat_skip(
+    m: &Matrix,
+    name: &str,
+    route: Route,
+    stream: bool,
+) -> Option<String> {
+    let up = &m.subs[Kind::Codex.name()];
+    let before = up.hits.load(Ordering::SeqCst);
+    let out = send(&m.gw, route, &format!("group/{name}"), stream).await;
+    let asked = up.hits.load(Ordering::SeqCst) - before;
+    (out.status != 200
+        || out.provider != (m.backup)(route)
+        || asked != 0
+        || !out.skipped.contains("codex_oauth_requires_responses"))
+    .then(|| {
+        format!(
+            "{name}: codex chat not skipped pre-flight: status={} provider={:?} skipped={:?} hits +{asked}",
+            out.status, out.provider, out.skipped
+        )
+    })
+}
+
+/// Runs each case: the subscription member fails with the case's fault, the
+/// request must be served by the API-key member, the failed member must be
+/// cooled down (the next request skips it without asking it), and the
+/// cooldown must say why.
+async fn run_cases(m: &Matrix, cases: &[Case]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for case in cases {
+        let &(kind, route, stream, fault) = case;
+        let name = case_name(case);
+        let up = &m.subs[kind.name()];
+        if codex_chat(kind, route) {
+            *up.fault.lock().unwrap() = fault;
+            failures.extend(check_codex_chat_skip(m, &name, route, stream).await);
+            *up.fault.lock().unwrap() = Fault::Ok;
+            continue;
+        }
+        *up.fault.lock().unwrap() = fault;
+        let out = send(&m.gw, route, &format!("group/{name}"), stream).await;
+        let backup = (m.backup)(route);
+        let served = out.status == 200 && out.provider == backup && out.body.contains("backup-ok");
+        if !served {
+            failures.push(format!(
+                "{name}: no failover: status={} provider={:?} reason={:?} body={}",
+                out.status,
+                out.provider,
+                out.reason,
+                out.body.chars().take(200).collect::<String>()
+            ));
+            *up.fault.lock().unwrap() = Fault::Ok;
+            continue;
+        }
+        *up.fault.lock().unwrap() = Fault::Ok;
+        let cooled = cooldown_keys(&m.gw).await;
+        let entry = cooled.iter().find(|(k, _)| *k == name);
+        let before = up.hits.load(Ordering::SeqCst);
+        let again = send(&m.gw, route, &format!("group/{name}"), stream).await;
+        let asked = up.hits.load(Ordering::SeqCst) - before;
+        match entry {
+            None => failures.push(format!(
+                "{name}: served by backup (reason {:?}) but member not cooled down",
+                out.reason
+            )),
+            Some((_, why)) if why.is_empty() => {
+                failures.push(format!("{name}: cooldown has no reason"))
+            }
+            _ => {}
+        }
+        if entry.is_some() && (again.provider != backup || asked != 0) {
+            failures.push(format!(
+                "{name}: cooled member asked again (provider={:?}, hits +{asked})",
+                again.provider
+            ));
+        }
+    }
+    failures
+}
+
+fn report(m: &Matrix, total: usize, failures: &[String]) {
+    assert!(
+        failures.is_empty(),
+        "{} of {total} cases failed:\n{}\n--- gateway stderr tail ---\n{}",
+        failures.len(),
+        failures.join("\n"),
+        m.gw.stderr_text()
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+fn all_cases(faults: &[Fault]) -> Vec<Case> {
+    let mut cases = Vec::new();
+    for kind in kinds() {
+        for route in [Route::Chat, Route::Responses, Route::Messages] {
+            for stream in [false, true] {
+                for &fault in faults {
+                    cases.push((kind, route, stream, fault));
+                }
+            }
+        }
+    }
+    cases
+}
+
+/// Account, credential and quota failures before any output move to the
+/// API-key member on all three routes, streaming and not, for all three
+/// OAuth kinds. 401 first tries one refresh, which the token server refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_credential_and_quota_failures_move_to_the_api_key_member() {
+    let cases = all_cases(&[
+        Fault::Unauthorized,
+        Fault::Forbidden,
+        Fault::Deactivated,
+        Fault::UsageLimit,
+    ]);
+    let m = build_matrix(&cases, None).await;
+    let failures = run_cases(&m, &cases).await;
+    report(&m, cases.len(), &failures);
+}
+
+/// A subscription upstream's 5xx, a wrong endpoint (404) or a missed header
+/// deadline moves to the API-key member too: a replay can only spend the
+/// subscription's own allowance, never bill an API key twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subscription_5xx_and_header_timeouts_move_to_the_api_key_member() {
+    let cases = all_cases(&[
+        Fault::ServerError,
+        Fault::BadGateway,
+        Fault::Overloaded,
+        Fault::SlowHeaders,
+        Fault::NotFound,
+    ]);
+    let m = build_matrix(&cases, None).await;
+    let failures = run_cases(&m, &cases).await;
+    report(&m, cases.len(), &failures);
+}
+
+/// The client's own bad request (400 unsupported parameter) stays with the
+/// subscription member: another member would refuse it the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_bad_request_does_not_move() {
+    let cases = all_cases(&[Fault::BadRequest]);
+    let m = build_matrix(&cases, None).await;
+    let mut failures = Vec::new();
+    for case in &cases {
+        let &(kind, route, stream, fault) = case;
+        let name = case_name(case);
+        *m.subs[kind.name()].fault.lock().unwrap() = fault;
+        if codex_chat(kind, route) {
+            failures.extend(check_codex_chat_skip(&m, &name, route, stream).await);
+            continue;
+        }
+        let before = m.backup_hits.load(Ordering::SeqCst);
+        let out = send(&m.gw, route, &format!("group/{name}"), stream).await;
+        if out.status != 400 || m.backup_hits.load(Ordering::SeqCst) != before {
+            failures.push(format!(
+                "{name}: status={} provider={:?} reason={:?}",
+                out.status, out.provider, out.reason
+            ));
+        }
+        if cooldown_keys(&m.gw).await.iter().any(|(k, _)| *k == name) {
+            failures.push(format!("{name}: a client error cooled the member down"));
+        }
+    }
+    report(&m, cases.len(), &failures);
+}
+
+/// OAuth refresh failure (expired token, token server refuses) and a
+/// subscription upstream that refuses connections both move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_failure_and_connect_failure_move_to_the_api_key_member() {
+    let home = tempfile::tempdir().unwrap();
+    let (tok, tok_hits) = spawn_refusing_token_server().await;
+    let dead = dead_port().await;
+    let (bak, _) = spawn_backup().await;
+    for (name, proto) in [
+        ("api-chat", "openai"),
+        ("api-responses", "openai-responses"),
+        ("api-anthropic", "anthropic"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                proto,
+                "--base-url",
+                &format!("http://{bak}"),
+                "--api-key",
+                "sk-matrix",
+                "--models",
+                "backup-model",
+            ],
+        );
+    }
+    let mut groups = Vec::new();
+    for kind in kinds() {
+        // Expired access token whose refresh is refused.
+        let live = spawn_subscription(kind).await;
+        let expired = format!("{}-expired", kind.name());
+        import_oauth(
+            home.path(),
+            kind,
+            &expired,
+            &base_url_for(kind, live.addr),
+            &format!("http://{tok}/token"),
+            now_s().saturating_sub(600),
+        );
+        // Valid token, nothing listening at the upstream.
+        let down = format!("{}-down", kind.name());
+        import_oauth(
+            home.path(),
+            kind,
+            &down,
+            &base_url_for(kind, format!("127.0.0.1:{dead}").parse().unwrap()),
+            &format!("http://{tok}/token"),
+            now_s() + 7_200,
+        );
+        groups.push((expired, "oauth_refresh_failed"));
+        groups.push((down, "connect_failed"));
+    }
+    let cfg_path = home.path().join(".config/magpie-rust/magpie.json");
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let mut cases = Vec::new();
+    for (member, reason) in &groups {
+        for route in [Route::Chat, Route::Responses, Route::Messages] {
+            for stream in [false, true] {
+                let name =
+                    format!("{member}-{route:?}-{}", if stream { "s" } else { "n" }).to_lowercase();
+                let mut p = cfg["providers"][member.as_str()].clone();
+                p["name"] = json!(name);
+                cfg["providers"][&name] = p;
+                cfg["groups"][&name] = json!({
+                    "name": name, "strategy": "failover",
+                    "targets": [
+                        {"provider": name, "model": SUB_MODEL},
+                        {"provider": backup_for(route), "model": "backup-model"}
+                    ]
+                });
+                cases.push((name, route, stream, *reason));
+            }
+        }
+    }
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    let gw = Gateway::start(home.path(), &["--upstream-timeout-secs", "2"]).await;
+    let mut failures = Vec::new();
+    for (name, route, stream, reason) in &cases {
+        if name.starts_with("codex-") && matches!(route, Route::Chat) {
+            let out = send(&gw, *route, &format!("group/{name}"), *stream).await;
+            if out.status != 200
+                || out.provider != backup_for(*route)
+                || !out.skipped.contains("codex_oauth_requires_responses")
+            {
+                failures.push(format!(
+                    "{name}: codex chat not skipped pre-flight: status={} provider={:?} skipped={:?}",
+                    out.status, out.provider, out.skipped
+                ));
+            }
+            continue;
+        }
+        let out = send(&gw, *route, &format!("group/{name}"), *stream).await;
+        if out.status != 200 || out.provider != backup_for(*route) || out.reason != *reason {
+            failures.push(format!(
+                "{name}: status={} provider={:?} reason={:?} (want {reason})",
+                out.status, out.provider, out.reason
+            ));
+            continue;
+        }
+        if !cooldown_keys(&gw).await.iter().any(|(k, _)| k == name) {
+            failures.push(format!("{name}: served by backup but not cooled down"));
+        }
+    }
+    assert!(
+        tok_hits.load(Ordering::SeqCst) > 0,
+        "refresh was never attempted"
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases failed:\n{}\n--- stderr tail ---\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n"),
+        gw.stderr_text()
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// The Claude group's second member speaks another protocol: an Anthropic
+/// Messages request whose subscription member fails is translated and
+/// answered by an OpenAI Responses API-key member, streaming and not, and
+/// Chat/Responses requests are answered by an Anthropic API-key member.
+/// The answer must be in the client's own protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failover_to_a_cross_protocol_api_key_member_is_translated() {
+    let mut cases = Vec::new();
+    for kind in kinds() {
+        for route in [Route::Chat, Route::Responses, Route::Messages] {
+            for stream in [false, true] {
+                for fault in [Fault::Unauthorized, Fault::UsageLimit, Fault::Overloaded] {
+                    cases.push((kind, route, stream, fault));
+                }
+            }
+        }
+    }
+    let m = build_matrix_with(&cases, None, cross_backup_for).await;
+    let mut failures = run_cases(&m, &cases).await;
+    // The translated answer is in the client's protocol, with the backup's text.
+    for stream in [false, true] {
+        let name = case_name(&(Kind::Claude, Route::Messages, stream, Fault::Unauthorized));
+        *m.subs[Kind::Claude.name()].fault.lock().unwrap() = Fault::Unauthorized;
+        // Its own member is cooling down now, so the backup answers directly.
+        let out = send(&m.gw, Route::Messages, &format!("group/{name}"), stream).await;
+        let shaped = if stream {
+            out.body.contains("event: message_start")
+                && out.body.contains("backup-ok")
+                && out.body.contains("event: message_stop")
+        } else {
+            serde_json::from_str::<Value>(&out.body)
+                .is_ok_and(|v| v["type"] == "message" && v["content"][0]["text"] == "backup-ok")
+        };
+        if out.status != 200 || out.provider != "api-responses" || !shaped {
+            failures.push(format!(
+                "{name}: answer not translated to Messages: status={} provider={:?} body={}",
+                out.status,
+                out.provider,
+                out.body.chars().take(300).collect::<String>()
+            ));
+        }
+    }
+    *m.subs[Kind::Claude.name()].fault.lock().unwrap() = Fault::Ok;
+    report(&m, cases.len(), &failures);
+}
+
+/// The owner's Claude group: an Anthropic API-key member first, an OpenAI
+/// Responses API-key member second. A 429 usage refusal before output
+/// moves to the second member, which answers through the bridge, streaming
+/// and not. (API-key members keep the stricter 5xx rule, since a replay
+/// could bill twice.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anthropic_api_key_group_falls_back_across_protocols_on_quota() {
+    let home = tempfile::tempdir().unwrap();
+    let prim = spawn_subscription(Kind::Claude).await;
+    *prim.fault.lock().unwrap() = Fault::UsageLimit;
+    let (bak, _) = spawn_backup().await;
+    for (name, proto, addr) in [
+        ("claude-key", "anthropic", prim.addr),
+        ("responses-key", "openai-responses", bak),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                proto,
+                "--base-url",
+                &format!("http://{addr}"),
+                "--api-key",
+                "sk-x",
+                "--models",
+                "m",
+            ],
+        );
+    }
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "claude-group",
+            "models=claude-key/m,responses-key/m",
+            "routing=failover",
+        ],
+    );
+    let gw = Gateway::start(home.path(), &[]).await;
+    for stream in [false, true] {
+        let out = send(&gw, Route::Messages, "group/claude-group", stream).await;
+        assert_eq!(out.status, 200, "stream={stream}: {}", out.body);
+        assert_eq!(out.provider, "responses-key");
+        assert_eq!(out.reason, "http_429");
+        if stream {
+            assert!(out.body.contains("event: message_start"), "{}", out.body);
+            assert!(out.body.contains("backup-ok"), "{}", out.body);
+        } else {
+            let v: Value = serde_json::from_str(&out.body).unwrap();
+            assert_eq!(v["type"], "message");
+            assert_eq!(v["content"][0]["text"], "backup-ok");
+        }
+    }
+}

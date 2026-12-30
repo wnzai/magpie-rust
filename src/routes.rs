@@ -130,14 +130,20 @@ pub async fn classify(
     classify_for_failover(response, false, idle_timeout).await
 }
 
+/// Classifies an upstream response that arrived before any byte reached the
+/// client. `subscription` is set for an OAuth subscription member of a group
+/// with a next member: then 401/403/404 and an account turned off or out of its
+/// plan (at whatever 4xx the vendor uses) are failover reasons too, as they
+/// say nothing about the request itself. A plain 400 stays the client's.
 pub async fn classify_for_failover(
     response: Response,
-    allow_auth_failover: bool,
+    subscription: bool,
     idle_timeout: std::time::Duration,
 ) -> (Response, Option<&'static str>) {
-    let reason = match response.status().as_u16() {
-        401 if allow_auth_failover => Some("http_401"),
-        403 if allow_auth_failover => Some("http_403"),
+    let status = response.status().as_u16();
+    let reason = match status {
+        401 if subscription => Some("http_401"),
+        403 if subscription => None,
         429 => Some("http_429"),
         500 => Some("http_500"),
         502 => Some("http_502"),
@@ -145,6 +151,10 @@ pub async fn classify_for_failover(
         504 => Some("http_504"),
         501 | 505..=599 => Some("http_5xx"),
         422 | 402 => None,
+        // The subscription's endpoint is the gateway's, not the client's:
+        // a 404 there means this member can't serve the request at all.
+        404 if subscription => Some("http_404"),
+        400 | 409 if subscription => None,
         _ => return (response, None),
     };
     if reason.is_some()
@@ -158,28 +168,70 @@ pub async fn classify_for_failover(
                     .starts_with("text/event-stream")
             })
     {
+        let reason = reason.or((status == 403 && subscription).then_some("http_403"));
         return (response, reason);
     }
     let (response, peeked) = peek_error_body(response, idle_timeout).await;
-    let result = peeked
-        .as_deref()
-        .map(error_text)
-        .filter(|text| {
-            (text.contains("budget") || text.contains("quota"))
-                && [
-                    "exhaust",
-                    "exceed",
-                    "insufficient",
-                    "depleted",
-                    "reached",
-                    "used up",
-                    "no remaining",
-                ]
-                .iter()
-                .any(|w| text.contains(w))
-        })
-        .map(|_| "quota_exhausted");
+    let text = peeked.as_deref().map(error_text);
+    let quota = text.as_deref().is_some_and(|text| {
+        (text.contains("budget") || text.contains("quota"))
+            && [
+                "exhaust",
+                "exceed",
+                "insufficient",
+                "depleted",
+                "reached",
+                "used up",
+                "no remaining",
+            ]
+            .iter()
+            .any(|w| text.contains(w))
+    });
+    let result = if subscription && text.as_deref().is_some_and(account_disabled) {
+        Some("account_disabled")
+    } else if quota || subscription && text.as_deref().is_some_and(plan_exhausted) {
+        Some("quota_exhausted")
+    } else if subscription && status == 403 {
+        Some("http_403")
+    } else {
+        None
+    };
     (response, result)
+}
+
+/// The vendor turned the subscription account itself off: ChatGPT's
+/// deactivated workspace, Claude's disabled organization or account on hold,
+/// Google's Terms-of-Service suspension, or a plain inactive account. The
+/// wording follows yetone/magpie's `claudeOffWords`, `googleToS` and
+/// `accountInactive`; none of it says anything about the request.
+pub fn account_disabled(text: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "deactivated_workspace",
+        "account_deactivated",
+        "account has been deactivated",
+        "this organization has been disabled",
+        "organization has disabled claude subscription access",
+        "oauth authentication is currently not allowed for this organization",
+        "account is on hold",
+        "disabled in this account for violation of terms of service",
+        "account_inactive",
+        "account is not active",
+    ];
+    WORDS.iter().any(|w| text.contains(w))
+}
+
+/// A subscription refusing for its plan's allowance rather than the request:
+/// Codex's `usage_limit_reached` / `usage_not_included`, or a usage limit
+/// said in words.
+pub fn plan_exhausted(text: &str) -> bool {
+    const WORDS: [&str; 5] = [
+        "usage_limit_reached",
+        "usage_not_included",
+        "usage limit has been reached",
+        "reached your usage limit",
+        "hit your usage limit",
+    ];
+    WORDS.iter().any(|w| text.contains(w))
 }
 
 /// Lowercased error words of a small JSON (or plain-text) error body.
@@ -194,7 +246,10 @@ pub fn error_text(buf: &[u8]) -> String {
                 &v["error"]["type"],
                 &v["error"],
                 &v["message"],
+                &v["error"]["status"],
                 &v["detail"],
+                &v["detail"]["code"],
+                &v["detail"]["message"],
                 &v["code"],
             ]
             .into_iter()

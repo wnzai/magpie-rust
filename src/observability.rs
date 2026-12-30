@@ -349,6 +349,55 @@ impl CooldownStore {
         Some(entry)
     }
 
+    /// Cools `key` down for `dur_ms` (capped at [`MAX_COOLDOWN_SECS`]) after a
+    /// failure the gateway failed over from. An entry already standing longer
+    /// is kept, so a vendor's own longer `Retry-After` is never shortened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_failure(
+        &self,
+        key: &str,
+        provider: &str,
+        account: Option<&str>,
+        group: Option<&str>,
+        reason: &str,
+        dur_ms: u64,
+    ) -> CooldownStatus {
+        let now_ms = now_unix_ms();
+        let dur_ms = dur_ms.clamp(1_000, MAX_COOLDOWN_MS);
+        let until_unix_ms = now_ms.saturating_add(u128::from(dur_ms));
+        let mut map = self.entries.lock().expect("cooldown store poisoned");
+        map.retain(|_, v| v.until_unix_ms > now_ms);
+        if let Some(existing) = map.get(key)
+            && existing.until_unix_ms >= until_unix_ms
+        {
+            return existing.clone();
+        }
+        if map.len() >= MAX_COOLDOWN_ENTRIES
+            && !map.contains_key(key)
+            && let Some(soonest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.until_unix_ms)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&soonest);
+        }
+        let secs = dur_ms.div_ceil(1_000).max(1);
+        let entry = CooldownStatus {
+            key: key.to_owned(),
+            provider: provider.to_owned(),
+            account: account.map(str::to_owned),
+            group: group.map(str::to_owned),
+            model: None,
+            reason: reason.to_owned(),
+            retry_after_seconds: secs,
+            remaining_seconds: secs,
+            until_unix_ms,
+            started_unix_ms: now_ms,
+        };
+        map.insert(key.to_owned(), entry.clone());
+        entry
+    }
+
     pub fn remaining_ms(&self, key: &str) -> Option<u64> {
         self.remaining_ms_at(key, now_unix_ms())
     }
