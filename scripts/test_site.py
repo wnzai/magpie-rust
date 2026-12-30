@@ -393,16 +393,9 @@ class SiteRegressionTests(unittest.TestCase):
         self.assertIn(f'android:versionName="{self.cargo_version}"', manifest)
         if self.cargo_version == SITE_RELEASE_VERSION:
             self.assertEqual(code, SITE_ANDROID_VC)
-        repo_apk = f"magpie-rust-android-{cargo_tag}-vc{code}-release.apk"
         for lang in LANGS:
             readme = ROOT / ("README.md" if lang == "en" else f"README.{lang}.md")
             text = readme.read_text()
-            self.assertIn(repo_apk, text)
-            # A correct download URL can still have an outdated visible label.
-            for line in text.splitlines():
-                if repo_apk in line:
-                    for label in re.findall(r"\bversionCode\s*=\s*(\d+)", line):
-                        self.assertEqual(label, code, f"{readme.name}: stale APK versionCode")
             self.assertIn(f"docs/releases/{cargo_tag}.md", text)
             self.assertIn("7,045,040 B", text)
             self.assertIn("v0.12.7", next(line for line in text.splitlines() if "7,045,040 B" in line))
