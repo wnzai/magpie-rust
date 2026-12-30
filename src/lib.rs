@@ -3670,7 +3670,9 @@ fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
             _ => 0,
         }
     }
-    value.map(walk).unwrap_or_else(|| text_tokens(&String::from_utf8_lossy(raw)))
+    value
+        .map(walk)
+        .unwrap_or_else(|| text_tokens(&String::from_utf8_lossy(raw)))
 }
 
 async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response {
@@ -4385,7 +4387,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let effort_hint = headers
                 .get("x-magpie-effort")
                 .and_then(|v| v.to_str().ok())
-                .or_else(|| parsed_json_body.as_ref().and_then(|v| v.get("reasoning_effort").and_then(|v| v.as_str())));
+                .or_else(|| {
+                    parsed_json_body
+                        .as_ref()
+                        .and_then(|v| v.get("reasoning_effort").and_then(|v| v.as_str()))
+                });
             let rule_context = registry::RuleContext {
                 intent: requested_intent.as_deref(),
                 tokens: routing_token_estimate(parsed_json_body.as_ref(), &body),
@@ -4393,15 +4399,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 effort: effort_hint,
                 agent: Some(resolved_agent.as_str()),
             };
-            match state
-                .registry
-                .resolve_in_registry_with_context(
-                    &reg_snap,
-                    &spec,
-                    Some(&state.usage_ledger),
-                    &rule_context,
-                )
-            {
+            match state.registry.resolve_in_registry_with_context(
+                &reg_snap,
+                &spec,
+                Some(&state.usage_ledger),
+                &rule_context,
+            ) {
                 Err(reason) => {
                     log(route, REJECTED, estimate, 0, Some(reason));
                     return failure(REJECTED, reason, 0, 0, "routes");

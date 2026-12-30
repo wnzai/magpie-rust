@@ -524,7 +524,9 @@ impl GroupRule {
         {
             return false;
         }
-        if let Some(tokens) = self.tokens && ctx.tokens < tokens {
+        if let Some(tokens) = self.tokens
+            && ctx.tokens < tokens
+        {
             return false;
         }
         if self.images && !ctx.images {
@@ -536,7 +538,9 @@ impl GroupRule {
             return false;
         }
         if !self.agents.is_empty()
-            && !ctx.agent.is_some_and(|agent| self.agents.iter().any(|v| v.eq_ignore_ascii_case(agent)))
+            && !ctx
+                .agent
+                .is_some_and(|agent| self.agents.iter().any(|v| v.eq_ignore_ascii_case(agent)))
         {
             return false;
         }
@@ -826,7 +830,11 @@ fn expand_nested_targets<'a>(
             stack.push(name.to_owned());
             expand_nested_targets(reg, group.targets.iter(), stack, out)?;
             stack.pop();
-        } else if reg.providers.get(&target.provider).is_some_and(|p| p.enabled) {
+        } else if reg
+            .providers
+            .get(&target.provider)
+            .is_some_and(|p| p.enabled)
+        {
             out.push(target);
         }
     }
@@ -951,7 +959,10 @@ impl RegistryStore {
         usage: Option<&crate::ledger::UsageLedger>,
         intent: Option<&str>,
     ) -> Result<Option<(Vec<Candidate>, bool)>, &'static str> {
-        let ctx = RuleContext { intent, ..RuleContext::default() };
+        let ctx = RuleContext {
+            intent,
+            ..RuleContext::default()
+        };
         self.resolve_in_registry_with_context(reg, spec, usage, &ctx)
     }
 
@@ -2473,8 +2484,8 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                 let mut targets = Vec::new();
                 for raw in &raw_models {
                     let target = GroupTarget::parse(raw)?;
-                    let nested_group = target.provider == "group"
-                        && reg.groups.contains_key(&target.model);
+                    let nested_group =
+                        target.provider == "group" && reg.groups.contains_key(&target.model);
                     if target.provider == "group" && target.model == args.name {
                         return Err("group cannot contain itself (route_group_cycle)".into());
                     }
@@ -3529,40 +3540,106 @@ mod tests {
     #[test]
     fn nested_groups_reject_cycles_and_bound_depth() {
         let mut reg = Registry::default();
-        reg.groups.insert("a".into(), Group {
-            name: "a".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
-            rules: Vec::new(), classifier: None, intent_sure: None,
-            targets: vec![GroupTarget { provider: "group".into(), model: "b".into() }],
-        });
-        reg.groups.insert("b".into(), Group {
-            name: "b".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
-            rules: Vec::new(), classifier: None, intent_sure: None,
-            targets: vec![GroupTarget { provider: "group".into(), model: "a".into() }],
-        });
+        reg.groups.insert(
+            "a".into(),
+            Group {
+                name: "a".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
+                targets: vec![GroupTarget {
+                    provider: "group".into(),
+                    model: "b".into(),
+                }],
+            },
+        );
+        reg.groups.insert(
+            "b".into(),
+            Group {
+                name: "b".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: Vec::new(),
+                classifier: None,
+                intent_sure: None,
+                targets: vec![GroupTarget {
+                    provider: "group".into(),
+                    model: "a".into(),
+                }],
+            },
+        );
         let store = RegistryStore::open(None).unwrap();
-        assert!(matches!(store.resolve_in_registry(&reg, "group/a", None), Err("route_group_cycle")));
+        assert!(matches!(
+            store.resolve_in_registry(&reg, "group/a", None),
+            Err("route_group_cycle")
+        ));
     }
 
     #[test]
     fn intent_rule_reorders_targets_without_a_classifier_call() {
         let mut reg = Registry::default();
         for (name, model) in [("one", "m1"), ("two", "m2")] {
-            reg.providers.insert(name.into(), Provider {
-                name: name.into(), protocol: Protocol::Openai, base_url: "http://127.0.0.1".into(),
-                auth: AuthMode::Passthrough, magpie_user_agent: false, user_agent: None,
-                api_key: None, api_keys: Vec::new(), api_key_env: None, oauth: None,
-                models: vec![model.into()], model_caps: BTreeMap::new(), priority: 100,
-                weight: 1, enabled: true, quota_limit: None, quota_reset: None, quota_groups: Vec::new(),
-            });
+            reg.providers.insert(
+                name.into(),
+                Provider {
+                    name: name.into(),
+                    protocol: Protocol::Openai,
+                    base_url: "http://127.0.0.1".into(),
+                    auth: AuthMode::Passthrough,
+                    magpie_user_agent: false,
+                    user_agent: None,
+                    api_key: None,
+                    api_keys: Vec::new(),
+                    api_key_env: None,
+                    oauth: None,
+                    models: vec![model.into()],
+                    model_caps: BTreeMap::new(),
+                    priority: 100,
+                    weight: 1,
+                    enabled: true,
+                    quota_limit: None,
+                    quota_reset: None,
+                    quota_groups: Vec::new(),
+                },
+            );
         }
-        reg.groups.insert("g".into(), Group {
-            name: "g".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
-            rules: vec![GroupRule { target: "two/m2".into(), intent: Some("tests".into()), more: Vec::new(), tokens: None, images: false, effort: None, agents: Vec::new() }],
-            classifier: Some("one/m1".into()), intent_sure: None,
-            targets: vec![GroupTarget { provider: "one".into(), model: "m1".into() }, GroupTarget { provider: "two".into(), model: "m2".into() }],
-        });
+        reg.groups.insert(
+            "g".into(),
+            Group {
+                name: "g".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: vec![GroupRule {
+                    target: "two/m2".into(),
+                    intent: Some("tests".into()),
+                    more: Vec::new(),
+                    tokens: None,
+                    images: false,
+                    effort: None,
+                    agents: Vec::new(),
+                }],
+                classifier: Some("one/m1".into()),
+                intent_sure: None,
+                targets: vec![
+                    GroupTarget {
+                        provider: "one".into(),
+                        model: "m1".into(),
+                    },
+                    GroupTarget {
+                        provider: "two".into(),
+                        model: "m2".into(),
+                    },
+                ],
+            },
+        );
         let store = RegistryStore::open(None).unwrap();
-        let got = store.resolve_in_registry_with_intent(&reg, "group/g", None, Some("tests")).unwrap().unwrap().0;
+        let got = store
+            .resolve_in_registry_with_intent(&reg, "group/g", None, Some("tests"))
+            .unwrap()
+            .unwrap()
+            .0;
         assert_eq!(got[0].provider.name, "two");
     }
 
@@ -3570,26 +3647,82 @@ mod tests {
     fn rule_conditions_require_every_declared_condition_and_fall_back() {
         let mut reg = Registry::default();
         for (name, model) in [("one", "m1"), ("two", "m2")] {
-            reg.providers.insert(name.into(), Provider {
-                name: name.into(), protocol: Protocol::Openai, base_url: "http://127.0.0.1".into(),
-                auth: AuthMode::Passthrough, magpie_user_agent: false, user_agent: None,
-                api_key: None, api_keys: Vec::new(), api_key_env: None, oauth: None,
-                models: vec![model.into()], model_caps: BTreeMap::new(), priority: 100,
-                weight: 1, enabled: true, quota_limit: None, quota_reset: None, quota_groups: Vec::new(),
-            });
+            reg.providers.insert(
+                name.into(),
+                Provider {
+                    name: name.into(),
+                    protocol: Protocol::Openai,
+                    base_url: "http://127.0.0.1".into(),
+                    auth: AuthMode::Passthrough,
+                    magpie_user_agent: false,
+                    user_agent: None,
+                    api_key: None,
+                    api_keys: Vec::new(),
+                    api_key_env: None,
+                    oauth: None,
+                    models: vec![model.into()],
+                    model_caps: BTreeMap::new(),
+                    priority: 100,
+                    weight: 1,
+                    enabled: true,
+                    quota_limit: None,
+                    quota_reset: None,
+                    quota_groups: Vec::new(),
+                },
+            );
         }
-        reg.groups.insert("g".into(), Group {
-            name: "g".into(), strategy: GroupStrategy::Failover, reserve_ceiling: None,
-            rules: vec![GroupRule { target: "two/m2".into(), intent: None, more: Vec::new(), tokens: Some(100), images: true, effort: Some("high".into()), agents: vec!["claude".into()] }],
-            classifier: Some("one/m1".into()), intent_sure: None,
-            targets: vec![GroupTarget { provider: "one".into(), model: "m1".into() }, GroupTarget { provider: "two".into(), model: "m2".into() }],
-        });
+        reg.groups.insert(
+            "g".into(),
+            Group {
+                name: "g".into(),
+                strategy: GroupStrategy::Failover,
+                reserve_ceiling: None,
+                rules: vec![GroupRule {
+                    target: "two/m2".into(),
+                    intent: None,
+                    more: Vec::new(),
+                    tokens: Some(100),
+                    images: true,
+                    effort: Some("high".into()),
+                    agents: vec!["claude".into()],
+                }],
+                classifier: Some("one/m1".into()),
+                intent_sure: None,
+                targets: vec![
+                    GroupTarget {
+                        provider: "one".into(),
+                        model: "m1".into(),
+                    },
+                    GroupTarget {
+                        provider: "two".into(),
+                        model: "m2".into(),
+                    },
+                ],
+            },
+        );
         let store = RegistryStore::open(None).unwrap();
-        let base = RuleContext { tokens: 99, images: true, effort: Some("high"), agent: Some("claude"), ..RuleContext::default() };
-        let got = store.resolve_in_registry_with_context(&reg, "group/g", None, &base).unwrap().unwrap().0;
+        let base = RuleContext {
+            tokens: 99,
+            images: true,
+            effort: Some("high"),
+            agent: Some("claude"),
+            ..RuleContext::default()
+        };
+        let got = store
+            .resolve_in_registry_with_context(&reg, "group/g", None, &base)
+            .unwrap()
+            .unwrap()
+            .0;
         assert_eq!(got[0].provider.name, "one");
-        let hit = RuleContext { tokens: 100, ..base };
-        let got = store.resolve_in_registry_with_context(&reg, "group/g", None, &hit).unwrap().unwrap().0;
+        let hit = RuleContext {
+            tokens: 100,
+            ..base
+        };
+        let got = store
+            .resolve_in_registry_with_context(&reg, "group/g", None, &hit)
+            .unwrap()
+            .unwrap()
+            .0;
         assert_eq!(got[0].provider.name, "two");
     }
 }
