@@ -410,6 +410,7 @@ async function auditHeaderGeometry(browser, siteUrl) {
         const page = await context.newPage();
         await page.goto(`${siteUrl}/index.html?lang=${encodeURIComponent(lang)}`, { waitUntil: "load" });
         await page.waitForTimeout(80);
+        await page.evaluate(() => { const count = document.querySelector(".star-count"); if (count) { count.hidden = false; count.textContent = "1.2k"; } });
         const result = await page.evaluate(() => {
           const header = document.querySelector("header.top");
           const inner = header?.querySelector(".top-inner");
@@ -417,12 +418,13 @@ async function auditHeaderGeometry(browser, siteUrl) {
           const nav = [...(header?.querySelectorAll("nav a") || [])];
           const brand = header?.querySelector(".brand");
           const badge = header?.querySelector(".brand-ver");
+          const star = header?.querySelector(".star-btn");
           const rect = node => { const r = node?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, height: r.height } : null; };
           const tops = [...(inner?.children || [])].map(node => node.getBoundingClientRect().top);
           const navRects = nav.map(rect);
           const navTops = navRects.filter(Boolean).map(r => r.top);
           const overlaps = (a, b) => a && b && a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.top + b.height - 1 && a.top + a.height > b.top + 1;
-          return { header: rect(header), inner: rect(inner), innerScroll: inner ? inner.scrollWidth <= inner.clientWidth + 1 : false, actions: rect(actions), nav: navRects, navTopSpread: navTops.length ? Math.max(...navTops) - Math.min(...navTops) : 0, brand: rect(brand), badge: rect(badge), brandBadgeOverlap: overlaps(rect(brand), rect(badge)), rows: tops.length ? Math.max(...tops) - Math.min(...tops) > 20 : false, viewport: innerWidth };
+          return { header: rect(header), inner: rect(inner), innerScroll: inner ? inner.scrollWidth <= inner.clientWidth + 1 : false, actions: rect(actions), nav: navRects, navTopSpread: navTops.length ? Math.max(...navTops) - Math.min(...navTops) : 0, brand: rect(brand), badge: rect(badge), star: rect(star), brandBadgeOverlap: overlaps(rect(brand), rect(badge)), brandActionsOverlap: overlaps(rect(brand), rect(actions)), rows: tops.length ? Math.max(...tops) - Math.min(...tops) > 20 : false, viewport: innerWidth };
         });
         const extra = [];
         if (!result.innerScroll) extra.push("top-inner horizontal overflow");
@@ -430,7 +432,13 @@ async function auditHeaderGeometry(browser, siteUrl) {
         if (result.nav.some(r => !r || r.left < -1 || r.right > vp.width + 1)) extra.push("navigation link outside viewport");
         if (!result.brand || result.brand.height > 34) extra.push("brand wraps vertically");
         if (!result.badge || result.badge.height > 24 || result.brandBadgeOverlap) extra.push("brand version badge wraps or overlaps");
+        if (result.brandActionsOverlap) extra.push("brand and actions overlap");
         if (vp.width >= 1024 && result.navTopSpread > 8) extra.push(`navigation links split across rows (${Math.round(result.navTopSpread)}px)`);
+        if (vp.width >= 1152 && result.rows) extra.push("wide header wrapped");
+        if (vp.width >= 768 && vp.width <= 1024) {
+          if (result.header && result.header.height > 125) extra.push(`mid header too tall ${Math.round(result.header.height)}px`);
+          if (result.navTopSpread > 8) extra.push(`mid navigation split ${Math.round(result.navTopSpread)}px`);
+        }
         if (vp.width <= 600 && result.header && result.header.height > 240) extra.push(`mobile header too tall ${Math.round(result.header.height)}px`);
         if (vp.width >= 1024 && result.rows) extra.push("desktop header wrapped");
         if (extra.length) throw new Error(`${vp.name} ${theme} ${lang}: ${extra.join(", ")}`);
