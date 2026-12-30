@@ -178,9 +178,9 @@ pre { background: var(--soft); border: 1px solid var(--line); border-radius: 12p
 /* header */
 header.top { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--line); background: var(--bar); backdrop-filter: saturate(160%) blur(18px); -webkit-backdrop-filter: saturate(160%) blur(18px); }
 .top-inner { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.25rem; padding-block: .58rem; }
-.brand { display: inline-flex; align-items: center; gap: .5rem; font-weight: 700; font-size: .98rem; letter-spacing: -.025em; color: var(--text); text-decoration: none; }
+.brand { display: inline-flex; align-items: center; gap: .5rem; flex: 0 0 auto; white-space: nowrap; font-weight: 700; font-size: .98rem; letter-spacing: -.025em; color: var(--text); text-decoration: none; }
 .brand img { display: block; width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--line); }
-.brand-ver { font: 600 .68rem var(--mono); color: var(--text2); background: var(--soft2); border: 1px solid var(--line); border-radius: 999px; padding: .09rem .46rem; }
+.brand-ver { flex: none; white-space: nowrap; font: 600 .68rem var(--mono); color: var(--text2); background: var(--soft2); border: 1px solid var(--line); border-radius: 999px; padding: .09rem .46rem; }
 header nav { display: flex; flex-wrap: wrap; gap: .2rem 1.05rem; }
 header nav a { color: var(--muted); text-decoration: none; font-size: .85rem; font-weight: 500; padding: .24rem 0; transition: color .15s; }
 header nav a:hover { color: var(--text); }
@@ -649,10 +649,13 @@ footer a:hover { color: var(--text); }
   .agent-card { grid-template-columns: minmax(0, 1fr); }
   .dl-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+@media (max-width: 63.99rem) {
+  .top-inner { flex-wrap: wrap; }
+  .top-inner nav { order: 3; flex: 0 0 100%; width: 100%; justify-content: flex-start; }
+  .top-actions { margin-left: auto; flex: 0 0 auto; width: auto; }
+}
 @media (max-width: 52rem) {
   html { scroll-padding-top: 1.5rem; }
-  .top-inner { flex-wrap: wrap; }
-  .brand { flex: 0 0 auto; white-space: nowrap; }
   .top-inner nav, .top-actions { flex: 0 0 100%; }
   .top-inner nav { justify-content: flex-start; }
   .top-actions { width: 100%; }
