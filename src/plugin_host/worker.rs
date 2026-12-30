@@ -541,7 +541,7 @@ pub(super) fn spawn_script(
     stream: bool,
 ) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
     let bun = bun()?;
-    spawn_script_with_bun(bun, approval, program, input, stream)
+    spawn_script_with_bun(bun, approval, program, input, stream, None)
 }
 
 fn spawn_script_with_bun(
@@ -550,6 +550,7 @@ fn spawn_script_with_bun(
     program: &str,
     input: Option<&str>,
     stream: bool,
+    profile: Option<&std::path::Path>,
 ) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
     let temp = tempfile::tempdir().map_err(|_| IO)?;
     let root = temp.path().canonicalize().map_err(|_| IO)?;
@@ -572,13 +573,14 @@ fn spawn_script_with_bun(
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
+    let home = profile.unwrap_or(&root);
     command
-        .env("HOME", &root)
-        .env("USERPROFILE", &root)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("TMPDIR", &root)
         .env("TEMP", &root)
         .env("TMP", &root)
-        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CONFIG_HOME", home)
         .current_dir(&root)
         .args(["run", "--no-install", "--no-env-file"])
         .arg(script)
@@ -652,7 +654,15 @@ pub(super) async fn start(
     request: Value,
     deadline: Instant,
 ) -> Result<Worker> {
-    let (mut worker, mut stdin) = spawn(approval)?;
+    let profile = super::oauth::profile(&request)?;
+    let (mut worker, mut stdin, _) = spawn_script_with_bun(
+        bun()?,
+        approval,
+        include_str!("worker.mjs"),
+        None,
+        false,
+        profile.as_deref(),
+    )?;
     send(&mut worker, &mut stdin, request, deadline).await?;
     Ok(worker)
 }
@@ -1121,9 +1131,15 @@ mod tests {
         let approval = super::super::source::inspect(&plugin_file, None).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (mut worker, mut stdin, _) =
-            spawn_script_with_bun(resolved, &approval, include_str!("worker.mjs"), None, false)
-                .unwrap();
+        let (mut worker, mut stdin, _) = spawn_script_with_bun(
+            resolved,
+            &approval,
+            include_str!("worker.mjs"),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
         let request = json!({
             "name": "local",
             "timeout": 10,
@@ -1155,6 +1171,7 @@ mod tests {
             include_str!("worker.mjs"),
             None,
             false,
+            None,
         )
         .unwrap();
         let request = json!({

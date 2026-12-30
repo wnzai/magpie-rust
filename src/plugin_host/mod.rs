@@ -7,6 +7,7 @@ pub(super) mod install;
 pub(super) mod mail_watch;
 mod mcp;
 mod middleware;
+mod oauth;
 mod options;
 mod page;
 mod page_usage;
@@ -159,6 +160,12 @@ pub(super) enum Command {
     Skills(skills::Command),
     /// List sign-in method types from an enabled plugin without starting login.
     AuthMethods(Named),
+    /// Start an OAuth sign-in with a trusted plugin.
+    Login(oauth::Login),
+    /// Show only local sign-in presence and expiry.
+    Status(oauth::Account),
+    /// Remove a local plugin sign-in.
+    Logout(oauth::Account),
     /// Serve a trusted provider plugin on loopback Chat and Responses endpoints.
     Serve(provider::Options),
     /// Serve one trusted plugin as MCP over stdio.
@@ -512,6 +519,9 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             mcp::serve(&plugin.name, timeout, reuse_idle_ms).await?;
             Ok(Value::Null)
         }
+        Command::Login(options) => oauth::login(options).await,
+        Command::Status(account) => oauth::status(account, false),
+        Command::Logout(account) => oauth::status(account, true),
         Command::AuthMethods(plugin) => provider::auth_methods(plugin).await,
         Command::Serve(options) => provider::serve(options).await,
         command => edit(&state_path()?, command),

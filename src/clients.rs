@@ -1066,6 +1066,18 @@ pub fn run_doctor(
     json_output: bool,
     preview: bool,
 ) -> Result<bool, String> {
+    // Windows debug builds can exhaust the main thread's stack while
+    // probing upstreams. Keep the full report on a sized stack and leave
+    // output and exit handling on the calling thread.
+    #[cfg(windows)]
+    let data = std::thread::Builder::new()
+        .name("doctor".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || report(home, None, clients_only, preview))
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|_| "doctor report failed".to_owned())??;
+    #[cfg(not(windows))]
     let data = report(home, None, clients_only, preview)?;
     if json_output {
         println!("{data}");

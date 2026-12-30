@@ -85,7 +85,7 @@ function parse(args, input, spec) {
   return input
 }
 
-async function load(entry, directory, options) {
+async function load(entry, directory, options, client) {
   const mod = await import(pathToFileURL(entry).href)
   const d = mod.default
   const exports = record(d) && ("server" in d || "id" in d || "tui" in d) ? [d] : Object.values(mod)
@@ -93,7 +93,7 @@ async function load(entry, directory, options) {
   const hooks = []
   for (const init of factories) {
     if (typeof init === "function") {
-      const input = { directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
+      const input = { ...(client ? { client } : {}), directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
       hooks.push(await (options === undefined ? init(input) : init(input, structuredClone(options))))
     }
   }
@@ -194,6 +194,25 @@ function authMethods(hooks) {
   return { providers }
 }
 
+async function login(hooks, request) {
+  const method = hooks.findLast(h => h?.auth?.provider === request.provider)?.auth.methods[request.login]
+  if (method?.type !== "oauth") throw Error("expected OAuth")
+  const signal = AbortSignal.timeout(300000)
+  const flow = await method.authorize(method.prompts?.length ? {} : undefined, { signal })
+  if (!["auto", "code"].includes(flow.method) || typeof flow.callback !== "function") throw Error("unsupported login")
+  const socket = createConnection({ host: "127.0.0.1", port: request.port })
+  await once(socket, "connect")
+  const lines = createInterface({ input: socket, crlfDelay: Infinity })
+  socket.write(request.token + " " + JSON.stringify({ method: flow.method, url: flow.url ?? "" }) + "\n")
+  const line = await lines[Symbol.asyncIterator]().next()
+  socket.destroy()
+  const code = JSON.parse(line.value)
+  const result = await flow.callback(flow.method === "code" ? code : undefined, { signal })
+  if (result?.type !== "success" || typeof result.access !== "string" ||
+      (result.refresh != null && typeof result.refresh !== "string")) throw Error("login failed")
+  return { auth: { ...result, type: "oauth", refresh: result.refresh ?? "" } }
+}
+
 const [entry, outputPath] = process.argv.slice(2)
 async function reuse(hooks, request, directory) {
   const socket = createConnection({ host: "127.0.0.1", port: request.reuse.port })
@@ -213,10 +232,24 @@ async function reuse(hooks, request, directory) {
 try {
   const request = JSON.parse(readFileSync(0, "utf8"))
   const directory = process.cwd()
-  const hooks = await load(entry, directory, request.toolOptions)
+  const client = request.session ? { auth: { async set({ path, body }) {
+    if (path?.id !== request.provider || body?.type !== "oauth" || typeof body.access !== "string") {
+      throw Error("invalid auth update")
+    }
+    request.session.auth = structuredClone(body)
+    request.updatedAuth = request.session.auth
+  } } } : undefined
+  const hooks = await load(entry, directory, request.toolOptions, client)
   const output = request.reuse ? await reuse(hooks, request, directory)
+    : request.login !== undefined ? await login(hooks, request)
     : request.authMethods ? authMethods(hooks)
     : request.provider ? await provider(hooks, request) : await tools(hooks, request, directory)
+  if (output?.loginRequired && request.port) {
+    const socket = createConnection({ host: "127.0.0.1", port: request.port })
+    await once(socket, "connect")
+    socket.end(request.token + "\n" + JSON.stringify({ status: 401 }) + "\n")
+    await once(socket, "finish")
+  }
   if (output) writeFileSync(outputPath, JSON.stringify(output))
   process.exit(0)
 } catch {

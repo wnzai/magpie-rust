@@ -33,6 +33,9 @@ pub(in crate::plugin) struct Options {
     /// Explicit upstream API key variable. Requires a separate gateway key.
     #[arg(long, requires = "gateway_key_env")]
     api_key_env: Option<String>,
+    /// Use this approved plugin's saved OAuth account.
+    #[arg(long, conflicts_with = "api_key_env", requires = "gateway_key_env")]
+    oauth: bool,
     /// Total seconds per request, including streaming.
     #[arg(long, default_value_t=60, value_parser=clap::value_parser!(u64).range(1..=600))]
     timeout: u64,
@@ -84,18 +87,30 @@ impl Host {
         if registration(&self.options.plugin.name)? != self.registration {
             return Err("plugin approval changed, restart the provider host");
         }
-        Ok(
-            json!({"provider":self.options.provider,"timeout":self.options.timeout,"key":self.api_key}),
-        )
+        let mut request = json!({"provider":self.options.provider,"timeout":self.options.timeout,"key":self.api_key});
+        if self.options.oauth {
+            request["alias"] = json!(self.options.plugin.name);
+            request["session"] = super::oauth::credentials(
+                &self.options.plugin.name,
+                &self.options.provider,
+                &self.registration.approval.sha256,
+            )?;
+        }
+        Ok(request)
     }
 
     async fn catalog(&self) -> Result<Value> {
+        let request = self.request()?;
         let data = worker::invoke(
             &self.registration.approval,
-            self.request()?,
+            request.clone(),
             self.options.timeout,
         )
         .await?;
+        if data["loginRequired"] == true {
+            return Err(super::oauth::LOGIN);
+        }
+        super::oauth::update(&request, &data["updatedAuth"])?;
         let models = data["models"].as_array().ok_or("invalid provider models")?;
         let unsupported = data["unsupported"]
             .as_u64()
@@ -135,6 +150,14 @@ impl Host {
     }
 }
 
+fn login_required() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"error":{"message":super::oauth::LOGIN}})),
+    )
+        .into_response()
+}
+
 async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
     if !host.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -145,6 +168,7 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
     };
     match host.catalog().await {
         Ok(data) => Json(data).into_response(),
+        Err(super::oauth::LOGIN) => login_required(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
@@ -209,8 +233,10 @@ async fn generate(
         Err(status) => return busy(status),
     };
     let stream = body["stream"] == true;
-    let Ok(mut request) = host.request() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let mut request = match host.request() {
+        Ok(request) => request,
+        Err(super::oauth::LOGIN) => return login_required(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     request[match protocol {
         Protocol::Chat => "chat",
@@ -229,6 +255,7 @@ async fn generate(
     .await
     {
         Ok(response) => response,
+        Err(super::oauth::LOGIN) => login_required(),
         Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
@@ -252,10 +279,10 @@ async fn forward(
     let token = crate::share::generate_caller_key().map_err(|_| FAILED)?;
     request["port"] = json!(listener.local_addr().map_err(|_| FAILED)?.port());
     request["token"] = json!(token);
-    let mut worker = worker::start(approval, request, deadline).await?;
+    let mut worker = worker::start(approval, request.clone(), deadline).await?;
     let result = timeout_at(
         deadline,
-        read_response(&mut worker, listener, &token, stream, protocol),
+        read_response(&mut worker, listener, &token, stream, protocol, &request),
     )
     .await;
     match result {
@@ -287,6 +314,7 @@ async fn read_response(
     token: &str,
     stream: bool,
     protocol: Protocol,
+    request: &Value,
 ) -> Result<Reply> {
     let socket = tokio::select! {
         biased;
@@ -310,12 +338,20 @@ async fn read_response(
     }
     let mut line = Vec::new();
     (&mut reader)
-        .take(1024)
+        .take(if request["session"].is_object() {
+            1024 * 1024
+        } else {
+            1024
+        })
         .read_until(b'\n', &mut line)
         .await
         .map_err(|_| FAILED)?;
     let head: Value = serde_json::from_slice(&line).map_err(|_| FAILED)?;
+    super::oauth::update(request, &head["updatedAuth"])?;
     let status = head["status"].as_u64().ok_or(FAILED)?;
+    if status == 401 && request["session"].is_object() {
+        return Err(super::oauth::LOGIN);
+    }
     if (400..=599).contains(&status) {
         return Ok(Reply::Complete(
             StatusCode::from_u16(status as u16)

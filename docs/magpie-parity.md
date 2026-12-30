@@ -9,10 +9,25 @@ Scope: [original provider plugins](https://github.com/magpie-community/plugins/t
 | Load unmodified OpenCode entries 原包入口加载 · `plugin host inspect PATH --json` + `plugin host auth-methods --name NAME` | — | — |
 | API key loader and per-model URLs 密钥加载与按模型选址 · `provider_host_through_existing_plugin_routes` | — | — |
 | — | Sign-in method discovery 登录方式识别 · `anonymous_provider_uses_only_the_declared_loopback_api` | — |
-| — | — | Interactive OAuth and renewal 交互登录与续期 · compare Trae’s browser methods with `plugin host serve --help` and [host limits](plugin-provider-host.md) |
-| — | — | Local desktop session pairing 桌面会话配对 · Kimi Work’s three OAuth methods in `plugin host auth-methods --name kimi-work` have no pairing command in `plugin host --help` |
+| — | OAuth auto/code, plugin renewal, local logout 自动回调、授权码、插件续期和本地登出 · `plugin_oauth_login_refresh_status_and_logout` | — |
+| — | Isolated desktop profiles 独立桌面目录 · `plugin_oauth_login_refresh_status_and_logout` checks profile continuity and removal | — |
+| — | — | Interactive account prompts 交互账号选择 · `plugin host login --help` offers only a method index |
 
-## Offline checks · 离线实测
+## OAuth retest · OAuth 复测
+
+Bun 1.5.0, same package versions as below. Each run used a separate HOME, the host CLI and a synthetic account. A local test adapter injected desktop doubles through the original factories and replaced two browser authorization flows with simulated callbacks. Plugin sources stayed intact. The mock HTTP transport returned synthetic catalogs, Chat JSON or Trae SSE. No vendor account, browser approval, real desktop, billing or live inference was verified.
+
+以下五个原包分别在临时 HOME 中验证，全部经宿主发出聊天请求并收到模拟回复。测试适配器在运行时替换桌面或浏览器授权和上游网络。未验证真实桌面、浏览器授权、计费或真实推理。下方旧表保留为仅传假 Key 的对照。
+
+| Package 原包 | Simulation 模拟范围 | Result 结果 |
+| --- | --- | --- |
+| Doubao Work | Original auto callback with simulated app selection, sign-in and ask / 原回调 + 模拟应用、登录和提问 | 4 models, 200 · 原请求等待桌面窗口超过 7 秒，模拟窗口就绪后成功 |
+| Kimi Work | Original callback with synthetic readSession and model listing / 原回调 + 模拟本地会话和模型 | 1 model, 200 · 原请求缺少 Work 配对和当前账号，模拟配对后成功 |
+| WorkBuddy | Simulated browser callback, original loader / 模拟浏览器回调，原加载器 | 19 models, 200 |
+| Trae CN | Simulated browser callback, original loader and mock v3 SSE / 模拟浏览器回调和事件流 | 6 models, 200 |
+| Qwen Token Plan Cookie | API key control / 密钥对照组 · `plugin host auth-methods --name qwen-token-plan-cookie` | 16 models, 200 · API only / 仅 API |
+
+## Earlier API-key checks · 离线实测
 
 Each run used a fresh HOME, the original package directory, a synthetic key and a Bun preload replacing fetch with a local Chat completion (GET returned 503 for catalog fallback). No real sign-in or billing was tested. Counts are snapshots. OAuth-only plugins received a dummy key to exercise the request path.
 
