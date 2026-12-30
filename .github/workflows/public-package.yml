@@ -80,3 +80,17 @@ jobs:
             $remove = Start-Process msiexec.exe -ArgumentList "/x `"$path`" /qn /norestart" -Wait -PassThru
             if ($remove.ExitCode -ne 0) { throw "Uninstall failed $($remove.ExitCode)" }
           }
+
+  homebrew:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Install the published Homebrew formula in a clean runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew tap wnzai/tap https://github.com/wnzai/homebrew-tap.git
+          brew install --formula wnzai/tap/magpie-rust
+          test "$(magpie-rust --version)" = "magpie-rust 0.14.9"
+          brew test wnzai/tap/magpie-rust
