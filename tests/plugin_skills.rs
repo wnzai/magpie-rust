@@ -1258,3 +1258,305 @@ fn skills_content_addressed_atomicity_shared_snapshots_and_failure_recovery() {
     cli(home, &["skills", "revoke", "--name", "reader-b"], true);
     assert!(!snap_dir.join(format!("{sha_v2}.json")).exists());
 }
+
+#[test]
+fn skills_sync_refreshes_library_source_and_preserves_failed_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    write_synthetic_skills(&source);
+
+    let first = cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    let sha1 = first["sha256"].as_str().unwrap().to_owned();
+    let snapshot = home.join(format!(".config/magpie-rust/plugin-skills/{sha1}.json"));
+    let before = fs::read(&snapshot).unwrap();
+    let duplicate = cli(home, &["skills", "sync", "--name", "reader"], true);
+    assert_eq!(duplicate["sha256"], sha1);
+    assert_eq!(fs::read(&snapshot).unwrap(), before);
+
+    fs::write(
+        source.join("pdf/SKILL.md"),
+        "---\nname: pdf\ndescription: changed\n---\n# Changed\n",
+    )
+    .unwrap();
+    let updated = cli(home, &["skills", "sync", "--name", "reader"], true);
+    let sha2 = updated["sha256"].as_str().unwrap();
+    assert_ne!(sha2, sha1);
+    assert_eq!(
+        cli(home, &["skills", "show", "--name", "reader"], true)["sha256"],
+        sha2
+    );
+
+    fs::remove_dir_all(&source).unwrap();
+    assert!(
+        !command(home)
+            .args(["skills", "sync", "--name", "reader"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        cli(home, &["skills", "show", "--name", "reader"], true)["sha256"],
+        sha2
+    );
+}
+
+#[test]
+fn skills_publish_updates_managed_files_and_preserves_user_edits_on_revoke() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    write_synthetic_skills(&source);
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    cli(
+        home,
+        &[
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude,codex",
+        ],
+        true,
+    );
+    let target = home.join(".claude/skills/pdf/SKILL.md");
+    assert!(target.is_file());
+    fs::write(&target, "user-owned\n").unwrap();
+    let failed = command(home)
+        .args([
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(fs::read(&target).unwrap(), b"user-owned\n");
+    cli(home, &["skills", "revoke", "--name", "reader"], true);
+    assert_eq!(fs::read(&target).unwrap(), b"user-owned\n");
+    assert!(!home.join(".codex/skills/pdf/SKILL.md").exists());
+}
+
+#[test]
+fn skills_publish_never_claims_unowned_or_symlinked_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    write_synthetic_skills(&source);
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    let target = home.join(".claude/skills/pdf/SKILL.md");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, fs::read(source.join("pdf/SKILL.md")).unwrap()).unwrap();
+    let out = command(home)
+        .args([
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "same-content unowned file must not be claimed"
+    );
+    fs::remove_file(&target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source.join("pdf/SKILL.md"), &target).unwrap();
+    #[cfg(unix)]
+    {
+        let out = command(home)
+            .args([
+                "skills",
+                "publish",
+                "--name",
+                "reader",
+                "--clients",
+                "claude",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "symlinked skill path must be refused"
+        );
+    }
+}
+
+#[test]
+fn skills_revoke_cleans_removed_snapshot_skills_without_snapshot_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    fs::create_dir_all(source.join("a")).unwrap();
+    fs::create_dir_all(source.join("b")).unwrap();
+    fs::write(source.join("a/SKILL.md"), "---\nname: a\n---\nA\n").unwrap();
+    fs::write(source.join("b/SKILL.md"), "---\nname: b\n---\nB\n").unwrap();
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    cli(
+        home,
+        &[
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ],
+        true,
+    );
+    fs::remove_dir_all(source.join("a")).unwrap();
+    cli(home, &["skills", "sync", "--name", "reader"], true);
+    let revoke = cli(home, &["skills", "revoke", "--name", "reader"], true);
+    assert_eq!(revoke["cleanup_pending"], false);
+    assert!(!home.join(".claude/skills/a/SKILL.md").exists());
+    assert!(!home.join(".claude/skills/b/SKILL.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_revoke_reports_pending_cleanup_for_symlinked_managed_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    fs::create_dir_all(source.join("a")).unwrap();
+    fs::write(source.join("a/SKILL.md"), "---\nname: a\n---\nA\n").unwrap();
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    cli(
+        home,
+        &[
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ],
+        true,
+    );
+    let target = home.join(".claude/skills/a/SKILL.md");
+    let backup = home.join("outside.txt");
+    fs::write(&backup, "user file\n").unwrap();
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&backup, &target).unwrap();
+    let revoke = cli(home, &["skills", "revoke", "--name", "reader"], true);
+    assert_eq!(revoke["cleanup_pending"], true);
+    assert!(target.is_symlink());
+    assert_eq!(fs::read(&backup).unwrap(), b"user file\n");
+    assert_eq!(
+        cli(home, &["skills", "show", "--name", "reader"], true)["granted"],
+        false
+    );
+}
+
+#[test]
+fn skills_revoke_retries_orphaned_marker_after_partial_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    fs::create_dir_all(source.join("a")).unwrap();
+    fs::write(source.join("a/SKILL.md"), "---\nname: a\n---\nA\n").unwrap();
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    cli(
+        home,
+        &[
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ],
+        true,
+    );
+    let dir = home.join(".claude/skills/a");
+    fs::remove_file(dir.join("SKILL.md")).unwrap();
+    let revoke = cli(home, &["skills", "revoke", "--name", "reader"], true);
+    assert_eq!(revoke["cleanup_pending"], false);
+    assert!(!dir.join(".magpie-rust-owner.json").exists());
+}

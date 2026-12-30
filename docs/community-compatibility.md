@@ -26,13 +26,15 @@ Use a dedicated registration of an audited package declaring `skills:read`, such
 
 ~~~sh
 magpie-rust plugin host skills import --name library ./library
+magpie-rust plugin host skills sync --name library
+magpie-rust plugin host skills publish --name library --clients claude,codex
 magpie-rust plugin host skills show --name library
 magpie-rust plugin host enable --name library
 magpie-rust mcp add handbook --plugin library --client claude
 magpie-rust mcp doctor --probe handbook --strict
 ~~~
 
-Connect the [chosen client](mcp-client.md). Ask it to search with `source=library` and read the returned `library:<name>`. The upstream tool's default search also queries online sources. A snapshot belongs to the registration, so **every client with access to that registration** can use it. Create separate registrations for different audiences. Re-import to refresh the copy, then reconnect. Limits are 256 skills, 1 MiB per file and 4 MiB overall including snapshot overhead.
+Connect the [chosen client](mcp-client.md). Ask it to search with `source=library` and read the returned `library:<name>`. The upstream tool's default search also queries online sources. A snapshot belongs to the registration, so **every client with access to that registration** can use it. The import records its source directory, and `skills sync` refreshes it after local edits while preserving the previous snapshot if the source cannot be read. `skills publish` writes the snapshot into isolated `~/.claude/skills` and `~/.codex/skills` folders. It updates files previously marked by Magpie-Rust and refuses an unmarked local edit. Limits are 256 skills, 1 MiB per file and 4 MiB overall including snapshot overhead.
 
 ~~~sh
 magpie-rust plugin host skills revoke --name library
