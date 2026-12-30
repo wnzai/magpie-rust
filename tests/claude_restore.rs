@@ -324,10 +324,7 @@ fn status_and_doctor_show_the_change_and_rebinding_still_refuses() {
     assert_eq!(status["clients"]["claude"], false);
     assert_eq!(status["client_conflicts"]["claude"]["state"], "modified");
     let doctor_output = run(&h.path, &["doctor"]);
-    eprintln!(
-        "doctor stderr: {}",
-        String::from_utf8_lossy(&doctor_output.stderr)
-    );
+    eprintln!("doctor stderr: {}", String::from_utf8_lossy(&doctor_output.stderr));
     let doctor = String::from_utf8(doctor_output.stdout).unwrap();
     assert!(
         doctor.contains("claude    modified since connect"),
