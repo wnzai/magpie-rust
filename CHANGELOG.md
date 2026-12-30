@@ -5,6 +5,15 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.10] - 2026-12-31
+
+### Added
+
+- Route by conditions and nested groups (#211). Automatic intent classification is opt-in. Configure both a group `classifier` (`provider/model`) and an intent rule. A supplied `x-magpie-intent` takes precedence. Without that header, the configured provider may receive the intent labels and up to 4,096 characters of the current user turn, excluding prior turns and tool results. This extra inference can incur charges. Omit the classifier to keep classification off.
+- Publish Library skills to Claude and Codex and revoke managed copies. Review locally edited files after revocation (#212).
+- Renew remote MCP OAuth grants across processes and keep HTTP+SSE resource sessions open (#213). Compatibility depends on the service and transport.
+- Download the native Linux ARM64 CLI (`magpie-rust-linux-arm64.tar.gz`) from Releases (#215). Linux desktop packages remain x86_64. Check each client, provider and plugin against your workflow before migration.
+
 ## [0.14.9] - 2026-12-31
 
 ### Fixed
