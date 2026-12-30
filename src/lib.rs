@@ -3647,6 +3647,32 @@ fn record_upstream_body_failure(
     resp
 }
 
+fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
+    fn text_tokens(text: &str) -> u64 {
+        let mut total = 0u64;
+        let mut ascii_run = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii_run += 1;
+            } else {
+                total += ((ascii_run + 3) / 4) as u64;
+                ascii_run = 0;
+                total += 1;
+            }
+        }
+        total + ((ascii_run + 3) / 4) as u64
+    }
+    fn walk(v: &Value) -> u64 {
+        match v {
+            Value::String(s) => text_tokens(s),
+            Value::Array(a) => a.iter().map(walk).sum(),
+            Value::Object(o) => o.values().map(walk).sum(),
+            _ => 0,
+        }
+    }
+    value.map(walk).unwrap_or_else(|| text_tokens(&String::from_utf8_lossy(raw)))
+}
+
 async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response {
     let req_started = Instant::now();
     let (parts, body) = request.into_parts();
@@ -4362,7 +4388,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 .or_else(|| parsed_json_body.as_ref().and_then(|v| v.get("reasoning_effort").and_then(|v| v.as_str())));
             let rule_context = registry::RuleContext {
                 intent: requested_intent.as_deref(),
-                tokens: estimate / 4,
+                tokens: routing_token_estimate(parsed_json_body.as_ref(), &body),
                 images: body.windows(5).any(|w| w.eq_ignore_ascii_case(b"image")),
                 effort: effort_hint,
                 agent: Some(resolved_agent.as_str()),
