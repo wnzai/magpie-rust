@@ -184,17 +184,28 @@ fn destination(dir: &Path) -> PathBuf {
     dir.join(format!("bun-{VERSION}{}", std::env::consts::EXE_SUFFIX))
 }
 
-pub(super) fn managed() -> Option<PathBuf> {
-    let dir = directory(
-        std::env::var_os("MAGPIE_RUST_BUN_HOME")
-            .map(PathBuf::from)
-            .or_else(std::env::home_dir),
-    )
-    .ok()?;
-    private(&dir, true).ok()?;
+pub(super) fn managed() -> std::result::Result<PathBuf, String> {
+    let home = std::env::var_os("MAGPIE_RUST_BUN_HOME")
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir);
+    let dir = directory(home.clone()).map_err(|_| format!(
+        "{}: private Bun home must be absolute, owned by the current user and not group/world writable",
+        home.unwrap_or_default().display()
+    ))?;
     let path = destination(&dir);
-    verified(&path, &build().ok()?).ok()?;
-    Some(path)
+    private(&dir, true).map_err(|_| {
+        format!(
+            "{}: missing private directory or invalid permissions/owner",
+            dir.display()
+        )
+    })?;
+    verified(&path, &build().map_err(str::to_owned)?).map_err(|_| {
+        format!(
+            "{}: missing executable, unsafe permissions/owner, symlink or failed checksum",
+            path.display()
+        )
+    })?;
+    Ok(path)
 }
 
 async fn download(build: &Build, file: &mut File) -> Result<()> {

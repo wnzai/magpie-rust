@@ -749,3 +749,142 @@ export const fixture = async () => ({{
     assert_eq!(upstream_calls.load(Ordering::SeqCst), 3);
     upstream.abort();
 }
+
+#[tokio::test]
+async fn plugin_oauth_login_refresh_status_and_logout() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let source = home.join("oauth.mjs");
+    fs::write(&source,r#"
+      import {existsSync,writeFileSync} from "node:fs"
+      import {homedir} from "node:os"
+      const profile=homedir()+"/mock-profile"
+      export default ({client}) => ({
+        config(c) { c.provider.demo = { api:"http://127.0.0.1:1/v1", models:{ echo:{} } } },
+        auth: {provider:"demo",methods:["auto","code"].map(method=>({
+          type:"oauth", authorize:async()=>({
+            url:"", method, callback:async code=>{
+              if (method==="code" && code!=="test-code") throw Error("test-code")
+              writeFileSync(profile,"ok")
+              return {type:"success",access:"test-access",refresh:"test-refresh",expires:1}
+            }
+          })
+        })),async refresh(auth,id){
+          if(id!=="demo" || auth.refresh!=="test-refresh" || !existsSync(profile))throw Error("test-refresh")
+          return {access:"rotated",refresh:"second",expires:4102444700000}
+        },async loader(getAuth){
+          const auth=await getAuth()
+          if(auth.access==="rotated") await client.auth.set({path:{id:"demo"},body:{...auth,access:"renewed",expires:4102444800000}})
+          return {async fetch(){
+            if((await getAuth()).access!=="renewed")throw Error("failed renewal")
+            return Response.json({id:"ok",model:"echo",choices:[{index:0,message:{role:"assistant",content:"pong"},finish_reason:"stop"}]})
+          }}
+        }}
+      })
+    "#).unwrap();
+    let path = source.to_str().unwrap();
+    let inspect = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "fixture",
+            path,
+            "--sha256",
+            inspect["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "fixture"]).await;
+    let account = ["--name", "fixture", "--provider", "demo"];
+    let run = |action| {
+        let mut cmd = command(home);
+        cmd.args(["plugin", "--json", "host", action]).args(account);
+        cmd
+    };
+    for method in ["0", "1"] {
+        use tokio::io::AsyncWriteExt;
+        let mut login = run("login")
+            .args(["--method", method])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        login
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"test-code\n")
+            .await
+            .unwrap();
+        let result = login.wait_with_output().await.unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+            json!({"logged_in":true,"expires":1})
+        );
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("test-"));
+    }
+    let config = home
+        .join(".config")
+        .join("magpie-rust")
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .find(|f| {
+            f.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("plugin-auth-")
+                && f.extension().is_some_and(|s| s == "json")
+        })
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let mut host = run("serve");
+    host.args([
+        "--oauth",
+        "--gateway-key-env",
+        "MAGPIE_PLUGIN_LOCAL_KEY",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let (_child, origin) = start(host, "gateway").await;
+    let post = || {
+        reqwest::Client::new()
+            .post(format!("{origin}/v1/chat/completions"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":"demo/echo","messages":[]}))
+            .send()
+    };
+    assert_eq!(post().await.unwrap().status(), StatusCode::OK);
+    let status = run("status").output().await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.stdout).unwrap(),
+        json!({"logged_in":true,"expires":4102444800000_u64})
+    );
+    let mut entry: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let profile = config.with_file_name(entry["profile"].as_str().unwrap());
+    entry["auth"]["expires"] = json!(1);
+    fs::write(&config, entry.to_string()).unwrap();
+    let denied = post().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let body = denied.text().await.unwrap();
+    assert!(body.contains("login") && !body.contains("test-refresh"));
+    assert!(run("logout").output().await.unwrap().status.success());
+    assert!(!config.exists() && !profile.exists());
+    assert_eq!(post().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+}

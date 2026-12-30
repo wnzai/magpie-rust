@@ -47,7 +47,7 @@ Each request rechecks approval and runs a new Bun process. Check `protocols` in 
 
 The host terminates and waits for the direct Bun worker on timeout. A disconnected HTTP client releases the response body and signals the worker supervisor to terminate and reap the process. MCP waits for cleanup before reporting timeout. The supervisor sweeps the Unix process group or closes a Windows job on worker exit or cancellation. Processes outside that group or job can survive. This does not restrict filesystem or network access.
 
-The supported subset excludes OAuth, prompts, callbacks, token refresh, account selection, provider migration, usage, check-ins, model catalog downloads, SDK protocol conversion and chat.headers. Gateway middleware and magpie.hooks require their own request and response lifecycle. Plugins that depend on those APIs or an authenticated desktop application need another integration.
+The supported subset excludes interactive plugin prompts, multi-account selection, provider migration, usage, check-ins, model catalog downloads, SDK protocol conversion and chat.headers. Gateway middleware and magpie.hooks require their own request and response lifecycle. Plugins that depend on those APIs or an authenticated desktop application need another integration.
 
 ## Verification
 
@@ -77,3 +77,26 @@ magpie-rust reset claude
 This changes the client's model and local gateway address. Requests with a bare model name use the bound model. Explicit provider and group names keep their routing rules. Reset restores the previous client settings and route. It leaves the registered plugin available. Remove the registration only after clearing any binding and saved profile references.
 
 Choose a matching protocol for each client. The bridge does not translate across plugin protocols. A registered name alone does not guarantee that the backend accepts a particular endpoint. Gemini generateContent is unsupported here.
+
+## Local OAuth · 本地登录
+
+After reviewing and enabling a plugin, choose a zero-based OAuth index from its methods. Use an interactive terminal for the private sign-in link. Only open a link you recognize. For code callbacks, pipe a single line from a private input source into login. The host accepts auto and code callbacks for five minutes. The plugin handles the browser or its own desktop window.
+
+审查并启用插件后，从零开始选择 OAuth 方法编号。授权链接只显示在交互终端，请确认地址后再打开。授权码模式需从受保护的标准输入传入一行，避免回显。自动回调及授权码的等待时间为五分钟。
+
+~~~sh
+magpie-rust plugin host auth-methods --name trae --json
+magpie-rust plugin host login --name trae --provider trae-cn --method 0
+magpie-rust plugin host status --name trae --provider trae-cn
+magpie-rust plugin host serve --name trae --provider trae-cn --oauth --gateway-key-env MAGPIE_PLUGIN_LOCAL_KEY --listen 127.0.0.1:3430
+# After stopping the host / 停止宿主后
+magpie-rust plugin host logout --name trae --provider trae-cn
+~~~
+
+Use a separate gateway key as above. The local record is bound to the approved digest, plugin name and provider. It stores plaintext plugin fields next to the host registry (Unix 0600, profile 0700, Windows inherits the user directory ACL). Keep that directory private. Each login gets a new HOME. Plugins execute with your user privileges and may write other files. Logout removes the host record and its profile. Vendor revocation is separate.
+
+请使用独立网关密钥。登录记录按插件名、供应商和审核摘要绑定，明文存放在注册表旁。Unix 文件权限为 0600，目录为 0700，Windows 继承用户目录权限。每次登录使用新 HOME。插件有当前用户的执行权限，可另写文件。登出删除本地记录和对应目录，远程撤销需在供应商处操作。
+
+Status reports local presence and expiry only. On discovery or a request the host checks expiry, invokes the plugin's refresh hook when due and accepts loader updates through client.auth.set. A rejected renewal requires login again. Stop the host before logout. In-flight calls can finish. Real desktop integrations may need a supported app installation or an independent window. The temporary HOME cannot see a normal desktop profile by default.
+
+状态只显示本地记录及过期时间。模型发现和请求时按需调用插件续期钩子，也接受加载器提交的更新。续期被拒时请重新登录。登出前先停止服务，已发出的请求可能继续完成。桌面插件可能需要安装指定应用或独立窗口，隔离目录默认看不到日常桌面配置。

@@ -40,7 +40,8 @@ impl Worker {
             include_str!("events.mjs"),
             Some(&options.to_string()),
             true,
-        )?;
+        )
+        .await?;
         let mut worker = Self {
             stdin,
             stdout: BufReader::new(stdout.ok_or(FAILED)?),

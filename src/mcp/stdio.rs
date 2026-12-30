@@ -73,7 +73,10 @@ impl Wire {
         {
             command.env("MAGPIE_RUST_CONFIG", path);
             // Only our own verified host needs the managed runtime location.
-            if let Some(home) = std::env::home_dir() {
+            if let Some(home) = std::env::var_os("MAGPIE_RUST_BUN_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(std::env::home_dir)
+            {
                 command.env("MAGPIE_RUST_BUN_HOME", home);
             }
         }

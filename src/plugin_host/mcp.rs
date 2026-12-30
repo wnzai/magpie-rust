@@ -75,7 +75,7 @@ async fn run(session: &mut Session<'_>) -> Result<()> {
 }
 
 pub(super) async fn serve(name: &str, timeout: u64, idle: Option<u64>) -> Result<()> {
-    let mut session = Session::new(name, timeout, idle)?;
+    let mut session = Session::new(name, timeout, idle).await?;
     let result = run(&mut session).await;
     session.stop().await;
     result

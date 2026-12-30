@@ -14,11 +14,11 @@ The optional host exposes a single local OpenCode plugin over MCP stdio. It need
 
 ### Bun executable lookup and recovery
 
-Check with `magpie-rust plugin host bun --json`. If missing, run `magpie-rust plugin host setup-bun`, then check again. Only setup downloads Bun 1.5.0 from GitHub. It verifies both the archive and executable against pinned SHA-256 values before replacing the managed copy under `~/.magpie-rust-bun`. This per-user fallback comes after PATH and the macOS locations below. It does not change PATH or override an older Bun already on PATH. The diagnostic runs the selected executable with `--version`, so use trusted PATH entries.
+Check with `magpie-rust plugin host bun --json`. If missing, run `magpie-rust plugin host setup-bun`, then check again. Only setup downloads Bun 1.5.0 from GitHub. It verifies both the archive and executable against pinned SHA-256 values before replacing the managed copy under `~/.magpie-rust-bun`. Both the probe and launch select the first compatible executable (≥ 1.5.0) on absolute PATH entries, then the verified private copy, then standard macOS locations. An old PATH entry is skipped. On failure the local CLI lists rejected paths and reasons. The diagnostic runs the selected executable with `--version`, so use trusted PATH entries.
 
-The host always searches absolute entries on `PATH` first and never modifies `PATH` globally or exposes `HOME` to plugin workers or ordinary stdio MCP backends.
+The host keeps the original PATH and user HOME out of plugin workers.
 
-On macOS, GUI apps launched through LaunchServices inherit a minimal system `PATH` (such as `/usr/bin:/bin:/usr/sbin:/sbin`) that omits Bun. When `PATH` contains `/usr/bin` and `/bin` and has no `bun`, the host checks three standard locations in order:
+On macOS, GUI apps launched through LaunchServices inherit a minimal system `PATH` (such as `/usr/bin:/bin:/usr/sbin:/sbin`) that omits Bun. When `PATH` contains `/usr/bin` and `/bin` and has no compatible Bun on PATH or in private storage, the host checks three standard locations in order:
 
 1. `~/.bun/bin/bun` under the current OS user's system account home directory (queried from the OS user database rather than `$HOME`, so probes and `mcp serve` work even though the MCP router clears `HOME` in child processes)
 2. `/opt/homebrew/bin/bun`

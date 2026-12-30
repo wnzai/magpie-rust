@@ -10,7 +10,26 @@ export async function provider(hooks, request) {
   const declaration = config.provider[id]
   const modelHooks = hooks.filter(h => h?.provider?.id === id)
   if (!declaration && !modelHooks.length) throw Error("unknown provider")
-  const auth = request.key ? { type: "api", key: request.key } : undefined
+  const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
+  if (request.session && !loader) throw Error("missing provider auth")
+  const saved = request.session?.auth
+  const lead = Number.isFinite(loader?.refreshLead) ? Math.max(0, Math.min(loader.refreshLead, 86400000)) : 60000
+  if (saved?.expires > 0 && saved.expires <= Date.now() + lead && typeof loader.refresh === "function") {
+    try {
+      const fields = await loader.refresh(structuredClone(saved), id)
+      if (!fields && saved.expires <= Date.now()) return { loginRequired: true }
+      if (fields) {
+        if (typeof fields.access !== "string" || (fields.expires > 0 && fields.expires <= Date.now())) {
+          return { loginRequired: true }
+        }
+        request.session.auth = { ...saved, ...fields, type: "oauth" }
+        request.updatedAuth = request.session.auth
+      }
+    } catch {
+      return { loginRequired: true }
+    }
+  }
+  const auth = request.session?.auth ?? (request.key ? { type: "api", key: request.key } : undefined)
   const signal = AbortSignal.timeout(request.timeout * 1000)
   const info = { name: id, options: {}, models: {}, ...declaration, id, source: "config" }
   for (const hook of modelHooks) {
@@ -50,16 +69,15 @@ export async function provider(hooks, request) {
         reasoning_levels: m.reasoning_levels ?? m.efforts ?? m.supported_reasoning_levels
           ?? Object.values(m.variants ?? {}).map(v => v?.reasoningEffort).filter(v => typeof v === "string"),
       }
-    }), unsupported: ids.length - models.length }
+    }), updatedAuth: request.updatedAuth, unsupported: ids.length - models.length }
   }
   const kind = ["chat", "responses", "messages"].find(protocol => request[protocol])
   const body = request[kind]
   if (!Object.hasOwn(info.models, body.model)) throw Error("model unavailable")
   const model = info.models[body.model]
   if (!supported(model) || protocolOf(model) !== kind) throw Error("unsupported API")
-  const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
   const loaded = auth && typeof loader?.loader === "function"
-    ? await loader.loader(async () => ({ ...auth }), info)
+    ? await loader.loader(async () => structuredClone(request.session?.auth ?? auth), info)
     : {}
   const options = { ...info.options, ...loaded }
   // OpenCode loaders can explicitly defer to each model's endpoint.
@@ -95,7 +113,7 @@ export async function provider(hooks, request) {
   const write = data => new Promise((resolve, reject) => {
     socket.write(data, error => error ? reject(error) : resolve())
   })
-  await write(request.token + "\n" + JSON.stringify({ status: response.status, type }) + "\n")
+  await write(request.token + "\n" + JSON.stringify({ status: response.status, type, updatedAuth: request.updatedAuth }) + "\n")
   if (response.ok && response.body) {
     for await (const chunk of response.body) await write(chunk)
   }

@@ -91,7 +91,7 @@ async fn check(name: &str, server: &Server) -> Value {
             if let Target::Stdio { argv } = &server.target
                 && matches!(why, "exited" | "protocol")
                 && stdio::local_host(argv)
-                && let Some((detail, hint)) = crate::plugin::mcp_start_issue(argv)
+                && let Some((detail, hint)) = crate::plugin::mcp_start_issue(argv).await
             {
                 row["detail"] = json!(detail);
                 row["hint"] = json!(hint);

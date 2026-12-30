@@ -27,10 +27,10 @@ pub(super) struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub fn new(name: &'a str, timeout: u64, idle: Option<u64>) -> Result<Self> {
+    pub async fn new(name: &'a str, timeout: u64, idle: Option<u64>) -> Result<Self> {
         let entry = registration(name)?;
         entry.approval.check(None)?;
-        worker::bun()?;
+        worker::bun().await?;
         Ok(Self {
             name,
             approval: entry.approval,
@@ -169,7 +169,7 @@ impl<'a> Session<'a> {
     }
 
     async fn start(&mut self, request: Value, deadline: Instant) -> Result<&mut worker::Worker> {
-        let (worker, mut stdin) = worker::spawn(&self.approval)?;
+        let (worker, mut stdin) = worker::spawn(&self.approval).await?;
         let worker = self.worker.insert(worker);
         worker::send(worker, &mut stdin, request, deadline).await?;
         Ok(worker)

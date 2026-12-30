@@ -105,9 +105,9 @@ impl Drop for ProcessTree {
 }
 
 #[cfg(target_os = "macos")]
-const NO_BUN: &str = "Bun unavailable; install Bun and put its directory on PATH, or install a user- or root-owned, non-world-writable copy at ~/.bun/bin/bun, /opt/homebrew/bin/bun, or /usr/local/bin/bun";
+pub(super) const NO_BUN: &str = "Bun unavailable; install Bun and put its directory on PATH, or install a user- or root-owned, non-world-writable copy at ~/.bun/bin/bun, /opt/homebrew/bin/bun, or /usr/local/bin/bun";
 #[cfg(not(target_os = "macos"))]
-const NO_BUN: &str = "Bun unavailable, install Bun separately and put it on PATH";
+pub(super) const NO_BUN: &str = "Bun unavailable, install Bun separately and put it on PATH";
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 const UNSAFE_BUN: &str = "Bun unavailable; skipped an unverified macOS fallback Bun binary (must be a non-world-writable executable inside ~/.bun, /opt/homebrew, or /usr/local owned by your user or root). Fix its permissions/ownership or put a trusted Bun directory on PATH";
@@ -139,14 +139,6 @@ pub(super) fn is_executable_file(path: &std::path::Path) -> bool {
     {
         true
     }
-}
-
-fn find_on_path(path: &OsStr) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "bun.exe" } else { "bun" };
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|file| is_executable_file(file))
 }
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -373,40 +365,6 @@ fn verify_fallback_candidate(
     Candidate::Unsafe
 }
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
-fn resolve_runtime<'a>(
-    path_env: Option<&OsStr>,
-    fallback: impl FnOnce() -> Option<&'a FallbackConfig>,
-) -> Result<PathBuf> {
-    let path = path_env.ok_or(NO_BUN)?;
-    if let Some(found) = find_on_path(path) {
-        return Ok(found);
-    }
-    if !has_macos_system_path(path) {
-        return Err(NO_BUN);
-    }
-    let Some(cfg) = fallback() else {
-        return Err(NO_BUN);
-    };
-    let mut saw_unsafe = false;
-    if let Some(home) = cfg.user_home.as_deref() {
-        let prefix = home.join(".bun");
-        match verify_fallback_candidate(&prefix, Some(home), cfg.euid, &cfg.root_stop) {
-            Candidate::Safe(found) => return Ok(found),
-            Candidate::Unsafe => saw_unsafe = true,
-            Candidate::Missing => (),
-        }
-    }
-    for prefix in &cfg.homebrew_prefixes {
-        match verify_fallback_candidate(prefix, None, cfg.euid, &cfg.root_stop) {
-            Candidate::Safe(found) => return Ok(found),
-            Candidate::Unsafe => saw_unsafe = true,
-            Candidate::Missing => (),
-        }
-    }
-    Err(if saw_unsafe { UNSAFE_BUN } else { NO_BUN })
-}
-
 #[cfg(target_os = "macos")]
 fn system_user_home(euid: libc::uid_t) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
@@ -477,16 +435,47 @@ fn macos_fallback_config() -> Option<FallbackConfig> {
     })
 }
 
-pub(super) fn bun() -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    let existing = {
-        let fallback = std::cell::LazyCell::new(macos_fallback_config);
-        resolve_runtime(Some(&path), || fallback.as_ref())
-    };
+pub(super) fn standard_candidates(path: &OsStr) -> Vec<std::result::Result<PathBuf, String>> {
     #[cfg(not(target_os = "macos"))]
-    let existing = find_on_path(&path).ok_or(NO_BUN);
-    existing.or_else(|issue| super::bun_setup::managed().ok_or(issue))
+    {
+        let _ = path;
+        Vec::new()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !has_macos_system_path(path) {
+            return Vec::new();
+        }
+        let Some(cfg) = macos_fallback_config() else {
+            return Vec::new();
+        };
+        verified_locations(&cfg)
+    }
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn verified_locations(cfg: &FallbackConfig) -> Vec<std::result::Result<PathBuf, String>> {
+    let user = cfg
+        .user_home
+        .as_deref()
+        .map(|home| (home.join(".bun"), Some(home)));
+    user.into_iter()
+        .chain(cfg.homebrew_prefixes.iter().map(|dir| (dir.clone(), None)))
+        .filter_map(|(prefix, home)| {
+            match verify_fallback_candidate(&prefix, home, cfg.euid, &cfg.root_stop) {
+                Candidate::Safe(file) => Some(Ok(file)),
+                Candidate::Missing => None,
+                Candidate::Unsafe => Some(Err(format!(
+                    "{}: rejected ownership, permissions or link outside the allowed directory",
+                    prefix.join("bin/bun").display()
+                ))),
+            }
+        })
+        .collect()
+}
+
+pub(super) async fn bun() -> Result<PathBuf> {
+    super::bun::runtime().await
 }
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
@@ -498,14 +487,14 @@ fn bun_issue_for(result: Result<PathBuf>) -> Option<&'static str> {
     }
 }
 
-pub(super) fn bun_issue() -> Option<&'static str> {
+pub(super) async fn bun_issue() -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     {
-        bun_issue_for(bun())
+        bun_issue_for(bun().await)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        bun().err().map(|_| NO_BUN_HINT)
+        bun().await.err().map(|_| NO_BUN_HINT)
     }
 }
 
@@ -529,19 +518,20 @@ impl Worker {
     }
 }
 
-pub(super) fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
-    let (worker, stdin, _) = spawn_script(approval, include_str!("worker.mjs"), None, false)?;
+pub(super) async fn spawn(approval: &Approval) -> Result<(Worker, ChildStdin)> {
+    let (worker, stdin, _) =
+        spawn_script(approval, include_str!("worker.mjs"), None, false).await?;
     Ok((worker, stdin))
 }
 
-pub(super) fn spawn_script(
+pub(super) async fn spawn_script(
     approval: &Approval,
     program: &str,
     input: Option<&str>,
     stream: bool,
 ) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
-    let bun = bun()?;
-    spawn_script_with_bun(bun, approval, program, input, stream)
+    let bun = bun().await?;
+    spawn_script_with_bun(bun, approval, program, input, stream, None)
 }
 
 fn spawn_script_with_bun(
@@ -550,6 +540,7 @@ fn spawn_script_with_bun(
     program: &str,
     input: Option<&str>,
     stream: bool,
+    profile: Option<&std::path::Path>,
 ) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
     let temp = tempfile::tempdir().map_err(|_| IO)?;
     let root = temp.path().canonicalize().map_err(|_| IO)?;
@@ -572,13 +563,14 @@ fn spawn_script_with_bun(
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
+    let home = profile.unwrap_or(&root);
     command
-        .env("HOME", &root)
-        .env("USERPROFILE", &root)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("TMPDIR", &root)
         .env("TEMP", &root)
         .env("TMP", &root)
-        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_CONFIG_HOME", home)
         .current_dir(&root)
         .args(["run", "--no-install", "--no-env-file"])
         .arg(script)
@@ -643,7 +635,7 @@ pub(super) async fn invoke_script(
     timeout: u64,
 ) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(timeout);
-    let (mut worker, _, _) = spawn_script(approval, program, Some(input), false)?;
+    let (mut worker, _, _) = spawn_script(approval, program, Some(input), false).await?;
     finish(&mut worker, deadline).await
 }
 
@@ -652,7 +644,15 @@ pub(super) async fn start(
     request: Value,
     deadline: Instant,
 ) -> Result<Worker> {
-    let (mut worker, mut stdin) = spawn(approval)?;
+    let profile = super::oauth::profile(&request)?;
+    let (mut worker, mut stdin, _) = spawn_script_with_bun(
+        bun().await?,
+        approval,
+        include_str!("worker.mjs"),
+        None,
+        false,
+        profile.as_deref(),
+    )?;
     send(&mut worker, &mut stdin, request, deadline).await?;
     Ok(worker)
 }
@@ -707,7 +707,24 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn resolve_bun_with(path: Option<&OsStr>, cfg: Option<&FallbackConfig>) -> Result<PathBuf> {
-        resolve_runtime(path, || cfg)
+        let path = path.ok_or(NO_BUN)?;
+        if let Some(found) = super::super::bun::path_candidates(path)
+            .flatten()
+            .find(|f| is_executable_file(f))
+        {
+            return Ok(found);
+        }
+        if !has_macos_system_path(path) {
+            return Err(NO_BUN);
+        }
+        let mut issue = NO_BUN;
+        for result in verified_locations(cfg.ok_or(NO_BUN)?) {
+            match result {
+                Ok(path) => return Ok(path),
+                Err(_) => issue = UNSAFE_BUN,
+            }
+        }
+        Err(issue)
     }
 
     fn write_exec(path: &Path, mode: u32) {
@@ -784,9 +801,7 @@ mod tests {
             std::env::join_paths([path_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
                 .unwrap();
         assert_eq!(
-            resolve_runtime(Some(path_first.as_os_str()), || panic!(
-                "unexpected fallback"
-            )),
+            resolve_bun_with(Some(path_first.as_os_str()), None),
             Ok(path_bun.clone())
         );
 
@@ -1121,9 +1136,15 @@ mod tests {
         let approval = super::super::source::inspect(&plugin_file, None).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (mut worker, mut stdin, _) =
-            spawn_script_with_bun(resolved, &approval, include_str!("worker.mjs"), None, false)
-                .unwrap();
+        let (mut worker, mut stdin, _) = spawn_script_with_bun(
+            resolved,
+            &approval,
+            include_str!("worker.mjs"),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
         let request = json!({
             "name": "local",
             "timeout": 10,
@@ -1155,6 +1176,7 @@ mod tests {
             include_str!("worker.mjs"),
             None,
             false,
+            None,
         )
         .unwrap();
         let request = json!({
