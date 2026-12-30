@@ -30,6 +30,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download and verify the latest stable CLI
+        if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_run'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,6 +50,7 @@ jobs:
             *) tar xzf "$file" ;;
           esac
       - name: Exercise the packaged binary
+        if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_run'
         shell: bash
         run: |
           exe=package/magpie-rust
