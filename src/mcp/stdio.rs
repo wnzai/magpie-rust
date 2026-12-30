@@ -3,13 +3,16 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
-    sync::{mpsc, oneshot, Notify},
+    sync::{Notify, mpsc, oneshot},
 };
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
@@ -17,9 +20,14 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 pub(super) struct Wire {
     output: mpsc::Sender<Value>,
     pending: Pending,
-    closed: Arc<Notify>,
+    completion: Arc<Completion>,
     // Closing this channel interrupts a writer blocked on a full subprocess pipe.
-    _stop: oneshot::Sender<()>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+struct Completion {
+    done: AtomicBool,
+    notify: Notify,
 }
 
 // Stdio children do not inherit HOME or XDG_CONFIG_HOME. Resolve the registry
@@ -90,8 +98,11 @@ impl Wire {
         let stdout = child.stdout.take().ok_or("missing MCP stdout")?;
         let (output, rx) = mpsc::channel(64);
         let (stop, stopped) = oneshot::channel();
-        let closed = Arc::new(Notify::new());
-        let finished = closed.clone();
+        let completion = Arc::new(Completion {
+            done: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        let finished = completion.clone();
         let pending = Pending::default();
         let replies = pending.clone();
         let replies_to_server = output.downgrade();
@@ -122,25 +133,35 @@ impl Wire {
                 let _ = child.kill().await;
             }
             drop(lifetime);
-            finished.notify_waiters();
+            finished.done.store(true, Ordering::Release);
+            finished.notify.notify_waiters();
         });
         Ok(Self {
             output,
             pending,
-            closed,
-            _stop: stop,
+            completion,
+            stop: Mutex::new(Some(stop)),
         })
     }
 
-    pub async fn wait_closed(&self) {
-        if self.output.is_closed() {
-            return;
+    pub async fn stop_and_wait(&self) -> bool {
+        if self.completion.done.load(Ordering::Acquire) {
+            return true;
         }
-        self.closed.notified().await;
+        let notified = self.completion.notify.notified();
+        if let Some(stop) = self.stop.lock().unwrap().take() {
+            let _ = stop.send(());
+        }
+        if self.completion.done.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .is_ok()
     }
 
     pub fn closed(&self) -> bool {
-        self.output.is_closed()
+        self.completion.done.load(Ordering::Acquire)
     }
 
     pub fn send(&self, msg: Value) -> Result<()> {

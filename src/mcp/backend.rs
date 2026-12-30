@@ -200,7 +200,9 @@ impl Backend {
                 // A timed-out initialize drops the wire and asks its child
                 // task to terminate. Wait for that task before another
                 // connection can be attempted, preventing duplicate starts.
-                wire.wait_closed().await;
+                if !wire.stop_and_wait().await {
+                    return Err("MCP cleanup timed out");
+                }
             }
             return Err(error);
         }
