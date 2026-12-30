@@ -106,10 +106,35 @@ fn plist(_path: &Path, log: &Path, exe: &Path) -> String {
 }
 fn unit(exe: &Path) -> String {
     format!(
-        "[Unit]\nDescription=Magpie-Rust gateway\n\n[Service]\nType=simple\nExecStart={} serve --home {}\nRestart=always\nRestartSec=2\nEnvironment=PATH=/home/%u/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Magpie-Rust gateway\n\n[Service]\nType=simple\nExecStart={} serve --home {}\nRestart=always\nRestartSec=2\nEnvironment=HOME={}\nEnvironment=MAGPIE_RUST_HOME={}\nEnvironment=PATH=/home/%u/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\n\n[Install]\nWantedBy=default.target\n",
         exe.display(),
+        home_dir().display(),
+        home_dir().display(),
         home_dir().display()
     )
+}
+fn upstream_available() -> Result<bool, String> {
+    if env::var_os("MAGPIE_RUST_UPSTREAM").is_some_and(|v| !v.is_empty()) {
+        return Ok(true);
+    }
+    if let Some((_, settings)) = crate::setup::load()? {
+        if settings
+            .iter()
+            .any(|(key, value)| key == "MAGPIE_RUST_UPSTREAM" && !value.is_empty())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(crate::registry::load_default_upstream()
+        .map_err(|e| e.to_string())?
+        .is_some())
+}
+fn installed_executable(path: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(path).ok()?;
+    let marker = "<key>ProgramArguments</key><array><string>";
+    let start = text.find(marker)? + marker.len();
+    let end = text[start..].find("</string>")? + start;
+    Some(PathBuf::from(&text[start..end]))
 }
 fn run_os(args: &[&str]) {
     let _ = Process::new(args[0]).args(&args[1..]).status();
@@ -127,11 +152,7 @@ pub fn run(cmd: ServiceCmd) -> Result<(), String> {
     let (file, log, logs) = paths();
     match cmd {
         ServiceCmd::Install => {
-            if crate::setup::load().is_err()
-                && crate::registry::load_default_upstream()
-                    .map_err(|e| e.to_string())?
-                    .is_none()
-            {
+            if !upstream_available()? {
                 return Err("no upstream configured. Run `magpie-rust setup` before installing the service.".into());
             }
             let exe = executable().map_err(|e| e.to_string())?;
@@ -194,6 +215,20 @@ pub fn run(cmd: ServiceCmd) -> Result<(), String> {
         ServiceCmd::Status => {
             let _ = rotate_log(&log);
             let registered = file.exists();
+            let configured_exe = installed_executable(&file);
+            if let Some(exe) = &configured_exe {
+                if !exe.exists() {
+                    println!(
+                        "warning: service binary {} is missing; run `magpie-rust service install` again",
+                        exe.display()
+                    );
+                } else if executable().ok().is_some_and(|current| current != *exe) {
+                    println!(
+                        "warning: service uses {}; run `magpie-rust service install` to update it",
+                        exe.display()
+                    );
+                }
+            }
             let mut running = false;
             let mut port = None;
             let lease = home_dir().join(".config/magpie-rust/magpie-rust.pid");
@@ -259,6 +294,25 @@ mod tests {
     use super::*;
     #[test]
     fn generated_unit_has_restart() {
-        assert!(unit(Path::new("/bin/magpie-rust")).contains("Restart=on-failure"));
+        let generated = unit(Path::new("/bin/magpie-rust"));
+        assert!(generated.contains("Type=simple"));
+        assert!(generated.contains("Restart=always"));
+        assert!(generated.contains("Environment=HOME="));
+        assert!(generated.contains("Environment=MAGPIE_RUST_HOME="));
+    }
+
+    #[test]
+    fn plist_binary_is_parsed_for_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist_path = dir.path().join("service.plist");
+        fs::write(
+            &plist_path,
+            plist(&plist_path, &dir.path().join("log"), Path::new("/bin/x")),
+        )
+        .unwrap();
+        assert_eq!(
+            installed_executable(&plist_path),
+            Some(PathBuf::from("/bin/x"))
+        );
     }
 }
