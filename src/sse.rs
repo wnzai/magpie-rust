@@ -100,6 +100,40 @@ struct ResponsesState {
     seen_indices: HashSet<u64>,
 }
 
+/// Object key that borrows from the input when it has no escapes.
+///
+/// serde's `Cow<'de, str>` impl always calls `visit_str` and copies, so using it
+/// as a map key allocated one `String` per key in every scanned SSE event.
+pub(crate) struct Key<'de>(pub(crate) Cow<'de, str>);
+
+impl<'de> de::Deserialize<'de> for Key<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Key<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string key")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(Key(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Key(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Key(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+impl AsRef<str> for Key<'_> {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 struct JsonObjectCheck(bool);
 
 impl<'de> de::Deserialize<'de> for JsonObjectCheck {
@@ -851,7 +885,7 @@ impl<'de> de::Deserialize<'de> for LenientUsageDetails {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut cached_tokens = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     if key.as_ref() == "cached_tokens" {
                         cached_tokens = map.next_value::<LenientU64>()?.0;
                     } else {
@@ -902,7 +936,7 @@ impl<'de> de::Deserialize<'de> for LenientRawUsage {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut u = RawUsage::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "input_tokens" => u.input_tokens = map.next_value::<LenientU64>()?.0,
                         "prompt_tokens" => u.prompt_tokens = map.next_value::<LenientU64>()?.0,
@@ -972,7 +1006,7 @@ impl<'de> de::Deserialize<'de> for LenientNestedUsage {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut usage = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     if key.as_ref() == "usage" {
                         usage = map.next_value::<LenientRawUsage>()?.0;
                     } else {
@@ -1023,7 +1057,7 @@ impl<'de> de::Deserialize<'de> for LenientGeminiUsage {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut g = RawGeminiUsage::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "promptTokenCount" => {
                             g.prompt_token_count = map.next_value::<LenientU64>()?.0;
@@ -1146,7 +1180,7 @@ impl<'de> de::Deserialize<'de> for MessagesChunkScan {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = MessagesChunkScan::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "type" => {
                             if map.next_value::<MessagesStopOrError>()?.0 {
@@ -1268,7 +1302,7 @@ impl<'de> de::Deserialize<'de> for ToolFunctionHasData {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut seen = false;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "name" | "arguments" => {
                             if map.next_value::<NonEmptyStrFlag>()?.0 {
@@ -1324,7 +1358,7 @@ impl<'de> de::Deserialize<'de> for ToolCallHasData {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut seen = false;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "id" => {
                             if map.next_value::<NonEmptyStrFlag>()?.0 {
@@ -1432,7 +1466,7 @@ impl<'de> de::Deserialize<'de> for DeltaHasTools {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut seen = false;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     if key.as_ref() == "tool_calls" {
                         if map.next_value::<ToolCallsHasData>()?.0 {
                             seen = true;
@@ -1490,7 +1524,7 @@ impl<'de> de::Deserialize<'de> for ChoiceSummary {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut c = ChoiceSummary::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "index" => c.index = map.next_value::<LenientU64>()?.0.unwrap_or(0),
                         "delta" => c.saw_tool |= map.next_value::<DeltaHasTools>()?.0,
@@ -1632,7 +1666,7 @@ impl<'de> de::Deserialize<'de> for ChatChunkScan {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = ChatChunkScan::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "error" => {
                             if map.next_value::<NonNullFlag>()?.0 {
@@ -1848,7 +1882,7 @@ impl<'de> de::Deserialize<'de> for LenientResponsesItem<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut item = ResponsesItemScan::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "type" => item.item_type = map.next_value::<LenientCowStr<'de>>()?.0,
                         "id" => item.id = map.next_value::<LenientCowStr<'de>>()?.0,
@@ -1910,7 +1944,7 @@ impl<'de> de::Deserialize<'de> for LenientResponseHeader {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut hdr = LenientResponseHeader::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "id" => hdr.id_nonempty = map.next_value::<NonEmptyStrFlag>()?.0,
                         "usage" => hdr.usage = map.next_value::<LenientRawUsage>()?.0,
@@ -1985,7 +2019,7 @@ impl<'de> de::Deserialize<'de> for ResponsesEventScan<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = ResponsesEventScan::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "type" => out.kind = map.next_value::<LenientCowStr<'de>>()?.0,
                         "output_index" => out.output_index = map.next_value::<LenientU64>()?.0,
