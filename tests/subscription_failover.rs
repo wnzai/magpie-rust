@@ -582,17 +582,17 @@ struct Outcome {
 }
 
 async fn send(gw: &Gateway, route: Route, model: &str, stream: bool) -> Outcome {
+    send_body(gw, route, route.body(model, stream)).await
+}
+
+async fn send_body(gw: &Gateway, route: Route, body: Value) -> Outcome {
     let mut req = client()
         .post(gw.url(route.path()))
         .header("content-type", "application/json");
     if matches!(route, Route::Messages) {
         req = req.header("anthropic-version", "2023-06-01");
     }
-    let r = req
-        .body(route.body(model, stream).to_string())
-        .send()
-        .await
-        .unwrap();
+    let r = req.body(body.to_string()).send().await.unwrap();
     let h = |n: &str| {
         r.headers()
             .get(n)
@@ -1175,5 +1175,89 @@ async fn anthropic_api_key_group_falls_back_across_protocols_on_quota() {
             assert_eq!(v["type"], "message");
             assert_eq!(v["content"][0]["text"], "backup-ok");
         }
+    }
+}
+
+#[tokio::test]
+async fn claude_code_history_survives_primary_quota_without_duplicate_output() {
+    for stream in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let primary = spawn_subscription(Kind::Claude).await;
+        let (backup, hits) = spawn_backup().await;
+        let compatible = spawn_subscription(Kind::Claude).await;
+        for (name, protocol, addr) in [
+            ("native", "anthropic", primary.addr),
+            ("backup", "openai-responses", backup),
+            ("compatible", "anthropic", compatible.addr),
+        ] {
+            run_ok(
+                home.path(),
+                &[
+                    "provider",
+                    "add",
+                    name,
+                    "--protocol",
+                    protocol,
+                    "--base-url",
+                    &format!("http://{addr}"),
+                    "--api-key",
+                    "sk-synthetic",
+                    "--models",
+                    "m",
+                ],
+            );
+        }
+        run_ok(
+            home.path(),
+            &[
+                "group",
+                "add",
+                "code",
+                "models=native/m,backup/m,compatible/m",
+                "routing=failover",
+            ],
+        );
+        let gw = Gateway::start(home.path(), &[]).await;
+        let mut body = json!({"model":"group/code","stream":stream,"max_tokens":32,
+        "output_config":{"effort":"medium"},
+        "messages":[
+            {"role":"user","content":"x".repeat(1_310_652)},
+            {"role":"system","content":"synthetic","output_config":{"effort":"medium"}},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_one","name":"Read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_one","content":"one"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_two","name":"Read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_two","content":"two"}]}
+        ]});
+        let normal = send_body(&gw, Route::Messages, body.clone()).await;
+        assert_eq!((normal.status, normal.provider.as_str()), (200, "native"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        *primary.fault.lock().unwrap() = Fault::UsageLimit;
+        body["messages"][0]["content"] = json!("y".repeat(1_310_652));
+        let out = send_body(&gw, Route::Messages, body.clone()).await;
+        assert_eq!((out.status, out.provider.as_str()), (200, "backup"));
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(out.body.matches("backup-ok").count(), 1);
+        assert!(!out.body.contains("sub-ok"));
+        if stream {
+            assert_eq!(out.body.matches("event: message_stop").count(), 1);
+        }
+
+        // A conflicting turn-local setting cannot safely be promoted to
+        // request scope. Skip the bridge and keep the native history intact.
+        assert_eq!(compatible.hits.load(Ordering::SeqCst), 0);
+        body["messages"][1]["output_config"]["effort"] = json!("low");
+        let fallback = send_body(&gw, Route::Messages, body).await;
+        assert_eq!(
+            (fallback.status, fallback.provider.as_str()),
+            (200, "compatible")
+        );
+        assert!(
+            fallback
+                .skipped
+                .contains("backup:unsupported_messages_field")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(compatible.hits.load(Ordering::SeqCst), 1);
     }
 }
