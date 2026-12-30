@@ -117,13 +117,12 @@ fn upstream_available() -> Result<bool, String> {
     if env::var_os("MAGPIE_RUST_UPSTREAM").is_some_and(|v| !v.is_empty()) {
         return Ok(true);
     }
-    if let Some((_, settings)) = crate::setup::load()? {
-        if settings
+    if let Some((_, settings)) = crate::setup::load()?
+        && settings
             .iter()
             .any(|(key, value)| key == "MAGPIE_RUST_UPSTREAM" && !value.is_empty())
-        {
-            return Ok(true);
-        }
+    {
+        return Ok(true);
     }
     Ok(crate::registry::load_default_upstream()
         .map_err(|e| e.to_string())?
@@ -264,8 +263,9 @@ pub fn run(cmd: ServiceCmd) -> Result<(), String> {
                     }
                 }
             }
-            if cfg!(target_os = "linux") && registered {
-                if let Ok(output) = Process::new("systemctl")
+            if cfg!(target_os = "linux")
+                && registered
+                && let Ok(output) = Process::new("systemctl")
                     .args([
                         "--user",
                         "show",
@@ -273,10 +273,8 @@ pub fn run(cmd: ServiceCmd) -> Result<(), String> {
                         "--property=ActiveState",
                     ])
                     .output()
-                {
-                    running =
-                        String::from_utf8_lossy(&output.stdout).contains("ActiveState=active");
-                }
+            {
+                running = String::from_utf8_lossy(&output.stdout).contains("ActiveState=active");
             }
             println!(
                 "registered: {}\nrunning: {}\nlistening: {}",

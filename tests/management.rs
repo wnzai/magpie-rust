@@ -144,7 +144,25 @@ fn doctor_disconnect_connect_and_status_human_vs_json() {
 
     // 1. Default doctor output is human-readable checklist with setup/provider guidance (no deprecated connect).
     // Fresh unconfigured HOME prints `✗ No upstream or provider configured` and exits non-zero.
-    let doctor_human = run(&home, &["doctor"], false);
+    // Keep doctor, connect and status on the same unused address. Another
+    // gateway on the default port changes both fix priority and status.
+    let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let listen = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let run = |args: &[&str], ok: bool| {
+        let out = Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
+            .arg("--home")
+            .arg(home.path())
+            .env("MAGPIE_RUST_LISTEN", listen.to_string())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(i32::from(!ok)), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let doctor_human = run(&["doctor"], false);
     assert!(
         doctor_human.contains("Magpie-Rust Doctor"),
         "{doctor_human}"
@@ -162,7 +180,7 @@ fn doctor_disconnect_connect_and_status_human_vs_json() {
 
     // --json preserves machine JSON format with magpie-rust fixes (and exits non-zero on ✗ errors).
     let doctor_json: serde_json::Value =
-        serde_json::from_str(&run(&home, &["doctor", "--json"], false)).unwrap();
+        serde_json::from_str(&run(&["doctor", "--json"], false)).unwrap();
     assert_eq!(doctor_json["clients"]["claude"], false);
     assert_eq!(
         doctor_json["fixes"]
@@ -184,7 +202,7 @@ fn doctor_disconnect_connect_and_status_human_vs_json() {
     let original_claude = "{\n  \"theme\": \"dark\"\n}\n";
     fs::write(&claude_path, original_claude).unwrap();
 
-    let connect_human = run(&home, &["connect", "claude"], true);
+    let connect_human = run(&["connect", "claude"], true);
     assert!(connect_human.contains("✓ claude"), "{connect_human}");
     assert!(
         home.path()
@@ -198,7 +216,7 @@ fn doctor_disconnect_connect_and_status_human_vs_json() {
     );
 
     // 3. Human status shows readable Upstreams & Clients (not raw JSON objects).
-    let status_human = run(&home, &["status"], true);
+    let status_human = run(&["status"], true);
     assert!(status_human.contains("✗ Stopped"), "{status_human}");
     assert!(
         status_human.contains("Upstreams:\n  (none)"),
@@ -208,7 +226,7 @@ fn doctor_disconnect_connect_and_status_human_vs_json() {
     assert!(!status_human.contains("{\"claude\""), "{status_human}");
 
     // 4. Default disconnect outputs human checklist; --json outputs raw JSON.
-    let disconnect_human = run(&home, &["disconnect", "claude"], true);
+    let disconnect_human = run(&["disconnect", "claude"], true);
     assert!(
         disconnect_human.contains("Magpie-Rust Disconnect"),
         "{disconnect_human}"
@@ -229,7 +247,7 @@ fn doctor_disconnect_connect_and_status_human_vs_json() {
     );
 
     let disconnect_json: serde_json::Value =
-        serde_json::from_str(&run(&home, &["disconnect", "claude", "--json"], true)).unwrap();
+        serde_json::from_str(&run(&["disconnect", "claude", "--json"], true)).unwrap();
     assert_eq!(disconnect_json["clients"]["claude"], false);
     assert_eq!(disconnect_json["restored"]["claude"], false);
 }
@@ -734,9 +752,8 @@ fn doctor_reports_external_port_conflict_and_other_home_gateway() {
     let run_in_fail = |home: &std::path::Path, listen: &str, args: &[&str]| {
         let out = run_in_raw(home, listen, args);
         assert!(
-            !out.status.success(),
-            "{args:?} expected non-zero exit due to ✗ error: {}",
-            String::from_utf8_lossy(&out.stdout)
+            out.status.code() == Some(1) && !out.stdout.is_empty(),
+            "{args:?} expected a diagnostic and exit 1, got {out:?}"
         );
         String::from_utf8(out.stdout).unwrap()
     };
@@ -747,19 +764,20 @@ fn doctor_reports_external_port_conflict_and_other_home_gateway() {
     let home_a = tempfile::tempdir().unwrap();
     let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
     let blocked_addr = blocker.local_addr().unwrap().to_string();
-    let out_ext = run_in_fail(home_a.path(), &blocked_addr, &["doctor"]);
+    // Exercise both report formats against the same occupied socket. A
+    // crashed CLI must not count as an expected diagnostic exit.
+    let (out_ext, raw_json) = std::thread::scope(|scope| {
+        let human = scope.spawn(|| run_in_fail(home_a.path(), &blocked_addr, &["doctor"]));
+        let json = run_in_fail(home_a.path(), &blocked_addr, &["doctor", "--json"]);
+        (human.join().unwrap(), json)
+    });
     assert!(
         out_ext.contains(&format!("✗ Port {blocked_addr} is already in use")),
         "{out_ext}"
     );
     assert!(!out_ext.contains("✓ Gateway running"), "{out_ext}");
     assert!(out_ext.contains("magpie-rust down"), "{out_ext}");
-    let json_ext: serde_json::Value = serde_json::from_str(&run_in_fail(
-        home_a.path(),
-        &blocked_addr,
-        &["doctor", "--json"],
-    ))
-    .unwrap();
+    let json_ext: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
     assert_eq!(json_ext["port_available"], false);
     assert_eq!(json_ext["gateway_running"], false);
     assert!(json_ext["gateway_pid"].is_null());

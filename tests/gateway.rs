@@ -349,18 +349,21 @@ async fn blocks_repeated_requests() {
 async fn default_limit_forwards_large_messages_and_reports_oversize() {
     let gateway = Gateway::start(&[]).await;
     let client = client();
-    let payload =
-        json!({"model":"m","messages":[{"role":"user","content":"x".repeat(2 * 1024 * 1024)}]})
-            .to_string();
     let send = || {
         client
             .post(gateway.url("/v1/chat/completions?mock=yes"))
             .bearer_auth("mock")
             .header("content-type", "application/json")
     };
-    let response = send().body(payload.clone()).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    assert_eq!(response.bytes().await.unwrap(), payload);
+    let upload = async |token: &str| {
+        let payload =
+        json!({"model":"m","messages":[{"role":"user","content":token.repeat(2 * 1024 * 1024)}]})
+            .to_string();
+        let response = send().body(payload.clone()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.bytes().await.unwrap(), payload);
+    };
+    tokio::join!(upload("a"), upload("b"), upload("c"), upload("d"));
 
     // Hold the upload open so early rejection cannot race a large socket write.
     let stream = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
