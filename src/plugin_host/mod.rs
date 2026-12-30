@@ -500,7 +500,10 @@ pub(super) async fn run(command: Command) -> Result<Value> {
                         Ok(_) if row.enabled => "enabled",
                         Ok(_) => "disabled",
                     };
-                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":row.skills,"configured":row.tool_options.is_some()}));
+                let skills = row.skills.as_ref().map(|grant| {
+                    json!({"permission": grant.permission, "sha256": grant.sha256, "count": grant.count})
+                });
+                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":skills,"configured":row.tool_options.is_some()}));
             }
             Ok(json!({"plugins":rows}))
         }
