@@ -1313,6 +1313,24 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
 }
 
 /// Builds a rejection that Anthropic and OpenAI SDK clients both display.
+fn credential_failure(detail: &str, estimate: u64) -> Response {
+    let reason = "missing_provider_credential";
+    (
+        StatusCode::UNAUTHORIZED,
+        [("x-should-retry", "false")],
+        Json(json!({"type": "error", "error": {
+            "type": "authentication_error",
+            "code": reason,
+            "message": format!("Magpie-Rust: {detail}"),
+            "reason": reason,
+            "estimate": estimate,
+            "limit": 0,
+            "unit": "credentials",
+        }})),
+    )
+        .into_response()
+}
+
 fn failure(status: StatusCode, reason: &str, estimate: u64, limit: u64, unit: &str) -> Response {
     let error_type = if status.is_server_error() {
         "api_error"
@@ -1861,22 +1879,27 @@ struct PreparedCandidate {
 #[derive(Debug)]
 enum PrepError {
     Auth(&'static str),
+    MissingCredential(Option<String>),
     ResponsesReject(&'static str, &'static str),
     BridgeReject(&'static str, &'static str),
     Translate,
 }
 
 impl PrepError {
-    fn describe(&self) -> (&'static str, &'static str) {
+    fn describe(&self) -> (&'static str, String) {
         match self {
-            Self::Auth(r) => (
-                r,
-                "provider API key is missing for cross-protocol translation",
+            Self::Auth(r) => (r, "provider authentication configuration is invalid".to_owned()),
+            Self::MissingCredential(env) => (
+                "missing_provider_credential",
+                match env {
+                    Some(name) => format!("provider API key environment variable {name} is not set. Set it and restart the gateway."),
+                    None => "provider API key is missing. Configure the provider key and restart the gateway.".to_owned(),
+                },
             ),
-            Self::ResponsesReject(r, d) | Self::BridgeReject(r, d) => (r, d),
+            Self::ResponsesReject(r, d) | Self::BridgeReject(r, d) => (r, (*d).to_owned()),
             Self::Translate => (
                 "bridge_translation_failed",
-                "request could not be translated for target provider protocol",
+                "request could not be translated for target provider protocol".to_owned(),
             ),
         }
     }
@@ -2227,6 +2250,17 @@ fn prepare_value_with_model(
     Some(v)
 }
 
+fn missing_credential(cand: &registry::Candidate) -> PrepError {
+    PrepError::MissingCredential(
+        cand.provider
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_candidates_for_target(
     route: &str,
@@ -2246,7 +2280,7 @@ fn prepare_candidates_for_target(
             .oauth
             .as_ref()
             .filter(|o| o.has_credentials())
-            .ok_or(PrepError::Auth("missing_provider_credential"))?;
+            .ok_or(missing_credential(cand))?;
         let current_oauth = oauth_mgr.current_entry(&cand.provider.name, raw_oauth);
         let single = prepare_candidate_with_key(
             route,
@@ -2414,7 +2448,7 @@ fn prepare_candidate_with_key(
                 let h = if oauth_cfg.is_some() {
                     clean_oauth_headers(idem)
                 } else {
-                    let key = provider_key.ok_or(PrepError::Auth("missing_provider_credential"))?;
+                    let key = provider_key.ok_or(missing_credential(cand))?;
                     anthropic_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
                 };
                 let translated = match parsed_json.as_deref() {
@@ -2459,7 +2493,7 @@ fn prepare_candidate_with_key(
                 } else if cand.provider.is_loopback() {
                     openai_noauth_headers(idem)
                 } else {
-                    return Err(PrepError::Auth("missing_provider_credential"));
+                    return Err(missing_credential(cand));
                 };
                 let translated = match parsed_json.as_deref() {
                     Some(v) => {
@@ -2514,6 +2548,13 @@ fn prepare_candidate_with_key(
                 let val: HeaderValue = key.parse().map_err(|_| PrepError::Translate)?;
                 h.insert("x-api-key", val);
                 h.remove(header::AUTHORIZATION);
+            } else if cand.provider.auth == registry::AuthMode::ApiKey {
+                if cand.provider.is_loopback() {
+                    h.remove("x-api-key");
+                    h.remove(header::AUTHORIZATION);
+                } else {
+                    return Err(missing_credential(cand));
+                }
             }
             if !h.contains_key("anthropic-version") {
                 h.insert("anthropic-version", "2023-06-01".parse().unwrap());
@@ -2564,6 +2605,13 @@ fn prepare_candidate_with_key(
                     .map_err(|_| PrepError::Translate)?;
                 h.insert(header::AUTHORIZATION, val);
                 h.remove("x-api-key");
+            } else if cand.provider.auth == registry::AuthMode::ApiKey {
+                if cand.provider.is_loopback() {
+                    h.remove("x-api-key");
+                    h.remove(header::AUTHORIZATION);
+                } else {
+                    return Err(missing_credential(cand));
+                }
             }
             Ok(PreparedCandidate {
                 provider_name: cand.provider.name.clone(),
@@ -2622,6 +2670,13 @@ fn prepare_candidate_with_key(
                     .map_err(|_| PrepError::Translate)?;
                 h.insert(header::AUTHORIZATION, val);
                 h.remove("x-api-key");
+            } else if cand.provider.auth == registry::AuthMode::ApiKey {
+                if cand.provider.is_loopback() {
+                    h.remove("x-api-key");
+                    h.remove(header::AUTHORIZATION);
+                } else {
+                    return Err(missing_credential(cand));
+                }
             }
             Ok(PreparedCandidate {
                 provider_name: cand.provider.name.clone(),
@@ -2651,7 +2706,7 @@ fn prepare_candidate_with_key(
             } else if cand.provider.is_loopback() {
                 openai_noauth_headers(idem)
             } else {
-                return Err(PrepError::Auth("missing_provider_credential"));
+                return Err(missing_credential(cand));
             };
             let val = prepare_value_with_model(
                 original_body,
@@ -2720,7 +2775,7 @@ fn prepare_candidate_with_key(
             } else if cand.provider.is_loopback() {
                 openai_noauth_headers(idem)
             } else {
-                return Err(PrepError::Auth("missing_provider_credential"));
+                return Err(missing_credential(cand));
             };
             Ok(PreparedCandidate {
                 provider_name: cand.provider.name.clone(),
@@ -2746,7 +2801,7 @@ fn prepare_candidate_with_key(
             let h = if oauth_cfg.is_some() {
                 clean_oauth_headers(idem)
             } else {
-                let key = provider_key.ok_or(PrepError::Auth("missing_provider_credential"))?;
+                let key = provider_key.ok_or(missing_credential(cand))?;
                 anthropic_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
             };
             let val = prepare_value_with_model(
@@ -2782,7 +2837,7 @@ fn prepare_candidate_with_key(
             let h = if oauth_cfg.is_some() {
                 clean_oauth_headers(idem)
             } else {
-                let key = provider_key.ok_or(PrepError::Auth("missing_provider_credential"))?;
+                let key = provider_key.ok_or(missing_credential(cand))?;
                 anthropic_bridge_headers(&key, idem).ok_or(PrepError::Translate)?
             };
             let val = prepare_value_with_model(
@@ -4187,6 +4242,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     })),
                                 )
                                     .into_response()
+                            }
+                            Some(PrepError::MissingCredential(env)) => {
+                                let detail = match env {
+                                    Some(name) => format!("provider API key environment variable {name} is not set. Set it and restart the gateway."),
+                                    None => "provider API key is missing. Configure the provider key and restart the gateway.".to_owned(),
+                                };
+                                log(
+                                    route,
+                                    StatusCode::UNAUTHORIZED,
+                                    estimate,
+                                    0,
+                                    Some("missing_provider_credential"),
+                                );
+                                credential_failure(&detail, estimate)
                             }
                             Some(PrepError::Auth(reason)) => {
                                 log(route, StatusCode::UNAUTHORIZED, estimate, 0, Some(reason));
@@ -7049,5 +7118,199 @@ mod bool_flag_tests {
             rewrite_model_from(&clean, None, Some(&clean_idx), "gpt-4o", true).unwrap();
         assert_eq!(passthrough, clean);
         assert_eq!(passthrough.as_ptr(), clean.as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod credential_regression_tests {
+    use super::*;
+    use crate::registry::{AuthMode, Candidate, Protocol, Provider};
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn candidate(protocol: Protocol, auth: AuthMode, base_url: &str) -> Candidate {
+        Candidate {
+            provider: Provider {
+                name: "test-provider".into(),
+                protocol,
+                base_url: base_url.into(),
+                auth,
+                magpie_user_agent: false,
+                user_agent: None,
+                api_key: None,
+                api_keys: Vec::new(),
+                api_key_env: Some("MAGPIE_TEST_MISSING_KEY".into()),
+                oauth: None,
+                models: vec!["test-model".into()],
+                model_caps: Default::default(),
+                priority: 100,
+                weight: 1,
+                enabled: true,
+                quota_limit: None,
+                quota_reset: None,
+                quota_groups: Vec::new(),
+            },
+            model: "test-model".into(),
+            group: None,
+        }
+    }
+
+    fn route(protocol: Protocol) -> &'static str {
+        match protocol {
+            Protocol::Anthropic => "/v1/messages",
+            Protocol::Openai => "/v1/chat/completions",
+            Protocol::OpenaiResponses => "/v1/responses",
+        }
+    }
+
+    #[test]
+    fn api_key_missing_is_rejected_before_same_protocol_headers_are_copied() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var("MAGPIE_TEST_MISSING_KEY") };
+        let sessions = sessions::SessionStore::open(Default::default());
+        let oauth = oauth::OAuthManager::new(None);
+        for protocol in [
+            Protocol::Anthropic,
+            Protocol::Openai,
+            Protocol::OpenaiResponses,
+        ] {
+            for auth_name in ["x-api-key", "authorization"] {
+                let mut headers = HeaderMap::new();
+                headers.insert(auth_name, HeaderValue::from_static("client-secret"));
+                let cand = candidate(protocol, AuthMode::ApiKey, "https://upstream.invalid");
+                let result = prepare_candidates_for_target(
+                    route(protocol),
+                    route(protocol),
+                    &Bytes::from_static(br#"{"model":"test-model","messages":[]}"#),
+                    None,
+                    None,
+                    &headers,
+                    None,
+                    &cand,
+                    &sessions,
+                    &oauth,
+                );
+                let err = match result {
+                    Ok(_) => panic!("missing provider credential was accepted"),
+                    Err(err) => err,
+                };
+                let (code, detail) = err.describe();
+                assert_eq!(code, "missing_provider_credential");
+                assert!(detail.contains("MAGPIE_TEST_MISSING_KEY"));
+                assert!(detail.contains("restart the gateway"));
+            }
+        }
+    }
+
+    #[test]
+    fn configured_key_overrides_both_client_auth_headers_for_json_and_sse_bodies() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::set_var("MAGPIE_TEST_MISSING_KEY", "provider-secret") };
+        let sessions = sessions::SessionStore::open(Default::default());
+        let oauth = oauth::OAuthManager::new(None);
+        for protocol in [
+            Protocol::Anthropic,
+            Protocol::Openai,
+            Protocol::OpenaiResponses,
+        ] {
+            for stream in [false, true] {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-api-key", HeaderValue::from_static("client-x"));
+                headers.insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Bearer client-a"),
+                );
+                let body = if stream {
+                    Bytes::from_static(br#"{"model":"test-model","messages":[],"stream":true}"#)
+                } else {
+                    Bytes::from_static(br#"{"model":"test-model","messages":[]}"#)
+                };
+                let cand = candidate(protocol, AuthMode::ApiKey, "https://upstream.invalid");
+                let out = prepare_candidates_for_target(
+                    route(protocol),
+                    route(protocol),
+                    &body,
+                    None,
+                    None,
+                    &headers,
+                    None,
+                    &cand,
+                    &sessions,
+                    &oauth,
+                )
+                .unwrap();
+                let h = &out[0].headers;
+                match protocol {
+                    Protocol::Anthropic => {
+                        assert_eq!(h.get("x-api-key").unwrap(), "provider-secret");
+                        assert!(!h.contains_key(header::AUTHORIZATION));
+                    }
+                    Protocol::Openai | Protocol::OpenaiResponses => {
+                        assert_eq!(
+                            h.get(header::AUTHORIZATION).unwrap(),
+                            "Bearer provider-secret"
+                        );
+                        assert!(!h.contains_key("x-api-key"));
+                    }
+                }
+            }
+        }
+        unsafe { std::env::remove_var("MAGPIE_TEST_MISSING_KEY") };
+    }
+
+    #[test]
+    fn passthrough_is_the_only_mode_that_forwards_client_auth_and_loopback_strips_it() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe { std::env::remove_var("MAGPIE_TEST_MISSING_KEY") };
+        let sessions = sessions::SessionStore::open(Default::default());
+        let oauth = oauth::OAuthManager::new(None);
+        for protocol in [
+            Protocol::Anthropic,
+            Protocol::Openai,
+            Protocol::OpenaiResponses,
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-api-key", HeaderValue::from_static("client-x"));
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer client-a"),
+            );
+            let pass = candidate(protocol, AuthMode::Passthrough, "https://upstream.invalid");
+            let out = prepare_candidates_for_target(
+                route(protocol),
+                route(protocol),
+                &Bytes::from_static(br#"{"model":"test-model","messages":[]}"#),
+                None,
+                None,
+                &headers,
+                None,
+                &pass,
+                &sessions,
+                &oauth,
+            )
+            .unwrap();
+            assert_eq!(out[0].headers.get("x-api-key"), headers.get("x-api-key"));
+            assert_eq!(
+                out[0].headers.get(header::AUTHORIZATION),
+                headers.get(header::AUTHORIZATION)
+            );
+
+            let local = candidate(protocol, AuthMode::ApiKey, "http://127.0.0.1:9");
+            let out = prepare_candidates_for_target(
+                route(protocol),
+                route(protocol),
+                &Bytes::from_static(br#"{"model":"test-model","messages":[]}"#),
+                None,
+                None,
+                &headers,
+                None,
+                &local,
+                &sessions,
+                &oauth,
+            )
+            .unwrap();
+            assert!(!out[0].headers.contains_key("x-api-key"));
+            assert!(!out[0].headers.contains_key(header::AUTHORIZATION));
+        }
     }
 }
