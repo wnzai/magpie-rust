@@ -5,6 +5,16 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.9] - 2026-12-31
+
+### Fixed
+
+- Explain bridge failures and record each upstream attempt without exposing credentials (#206).
+- Raise the default request-body limit to 32 MiB (#207).
+- Isolate doctor port tests and avoid copying complete request frames (#208).
+- Cool down exhausted HTTP 422 quota members without affecting other models (#209).
+- Preserve Claude Code inline system turns during Messages-to-OpenAI failover, including explicitly empty max-token truncations (#210).
+
 ## [0.14.8] - 2026-12-30
 
 ### Added
