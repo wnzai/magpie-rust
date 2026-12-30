@@ -1641,7 +1641,7 @@ async fn reverse_bridge_maps_parallel_tools_tool_result_usage_stop_stream_and_er
         }
     }
     let body_str = String::from_utf8_lossy(&streamed);
-    assert!(stream_err || body_str.contains("upstream_stream_error"));
+    assert!(stream_err || body_str.contains("upstream_stream_malformed"));
     assert!(!body_str.contains("[DONE]"));
     let mut saw_incomplete = false;
     for _ in 0..10 {
@@ -2352,7 +2352,7 @@ async fn responses_bridge_maps_stateless_multi_tools_stream_and_rejects_stateful
         }
     }
     let body_str = String::from_utf8_lossy(&streamed);
-    assert!(stream_err || body_str.contains("upstream_stream_error"));
+    assert!(stream_err || body_str.contains("upstream_stream_malformed"));
     assert!(!body_str.contains("response.completed"));
     let mut saw_incomplete = false;
     for _ in 0..10 {
@@ -2800,4 +2800,88 @@ fn init_commands_are_copyable_in_a_fresh_home_with_spaces() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn bridge_failure_diagnostics() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|axum::Json(req): axum::Json<Value>| async move {
+        match req["model"].as_str().unwrap() {
+            "denied" => (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":{"message":"Access denied sk-xxx","key":"sk-hidden"}})),
+            )
+                .into_response(),
+            "events" => (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                "data: {}\n\n",
+            )
+                .into_response(),
+            _ => axum::Json(json!({"type":"message","role":"assistant","id":"msg_a","content":[]}))
+                .into_response(),
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gateway = Gateway::start_with(
+        &base,
+        &[
+            "--anthropic-upstream",
+            &base,
+            "--anthropic-api-key",
+            "test",
+            "--openai-api-key",
+            "test",
+        ],
+    )
+    .await;
+    for (model, stream, status, code, detail) in [
+        ("missing", false, 502, "upstream_body_invalid", "model"),
+        (
+            "json",
+            true,
+            502,
+            "upstream_content_type_mismatch",
+            "text/event-stream",
+        ),
+        (
+            "events",
+            false,
+            502,
+            "upstream_content_type_mismatch",
+            "JSON",
+        ),
+        ("denied", false, 403, "upstream_status", "403 Forbidden"),
+    ] {
+        for path in ["chat/completions", "messages", "responses"] {
+            let mut request = json!({"model":model,"stream":stream});
+            if path == "responses" {
+                request["input"] = json!("test");
+                request["max_output_tokens"] = json!(16);
+            } else {
+                request["messages"] = json!([{"role":"user","content":"test"}]);
+                request["max_tokens"] = json!(16);
+            }
+            let r = client()
+                .post(gateway.url(&format!("/bridge/v1/{path}")))
+                .header("x-api-key", "test")
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), status);
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["error"]["code"], code, "{body}");
+            let msg = body["error"]["message"].as_str().unwrap();
+            assert!(
+                msg.starts_with("Magpie-Rust:") && msg.contains(detail),
+                "{msg}"
+            );
+            assert!(!body.to_string().contains("sk-"));
+            if model == "denied" {
+                assert!(msg.contains("access denied"));
+            }
+        }
+    }
+    task.abort();
 }

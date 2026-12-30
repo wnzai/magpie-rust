@@ -720,7 +720,9 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
         let (t1, e1) = drain_stream(r1).await;
         assert!(e1, "m2c/{case} must abort");
         assert!(
-            t1.contains("event: error"),
+            t1.contains("event: error")
+                && t1.contains("upstream_stream_malformed")
+                && t1.contains("Magpie-Rust: upstream event stream"),
             "m2c/{case} missing error frame: {t1}"
         );
         assert!(
@@ -744,7 +746,9 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
         let (t2, e2) = drain_stream(r2).await;
         assert!(e2, "m2r/{case} must abort");
         assert!(
-            t2.contains("event: error"),
+            t2.contains("event: error")
+                && t2.contains("upstream_stream_malformed")
+                && t2.contains("Magpie-Rust: upstream event stream"),
             "m2r/{case} missing error frame: {t2}"
         );
         assert!(
@@ -767,7 +771,8 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
         let (t3, e3) = drain_stream(r3).await;
         assert!(e3, "c2m/{case} must abort");
         assert!(
-            t3.contains("upstream_stream_error"),
+            t3.contains("upstream_stream_malformed")
+                && t3.contains("Magpie-Rust: upstream event stream"),
             "c2m/{case} missing error frame: {t3}"
         );
         assert!(
@@ -790,7 +795,9 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
         let (t4, e4) = drain_stream(r4).await;
         assert!(e4, "r2m/{case} must abort");
         assert!(
-            t4.contains("event: error"),
+            t4.contains("event: error")
+                && t4.contains("upstream_stream_malformed")
+                && t4.contains("Magpie-Rust: upstream event stream"),
             "r2m/{case} missing error frame: {t4}"
         );
         assert!(

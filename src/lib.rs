@@ -3410,6 +3410,27 @@ fn caller_quota_exceeded(
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BRIDGE_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+fn log_attempt(member: &str, attempt: u32, result: Result<&reqwest::Response, &str>) {
+    let (status, media, failure) = match result {
+        Ok(r) => {
+            let media = response_media_type(r.headers());
+            let kind = match media.as_str() {
+                "text/event-stream" | "text/plain" | "text/html" | "application/octet-stream" => {
+                    media.as_str()
+                }
+                "" => "missing",
+                m if is_json_media_type(m) => "application/json",
+                _ => "other",
+            };
+            (Some(r.status().as_u16()), kind.to_owned(), None)
+        }
+        Err(reason) => (None, "none".to_owned(), Some(reason)),
+    };
+    paths::write_stderr_line(
+        json!({"event":"upstream_attempt","member":member,"attempt":attempt,"status":status,"content_type":media,"failure":failure}),
+    );
+}
+
 fn response_media_type(headers: &HeaderMap) -> String {
     headers
         .get(header::CONTENT_TYPE)
@@ -3508,6 +3529,8 @@ fn record_upstream_body_failure(
     ticket: Option<task::Ticket>,
     mut ledger_ctx: ledger::RecordContext,
     active_mode: Option<bridge::Mode>,
+    group_members: usize,
+    invalid_field: Option<&str>,
     reason: &'static str,
     did_failover: bool,
     failover_from: Option<String>,
@@ -3571,7 +3594,29 @@ fn record_upstream_body_failure(
         Some(reason),
     );
     let mut resp = if let Some(mode) = active_mode {
-        bridge::mode_error(mode, StatusCode::BAD_GATEWAY)
+        if reason == "invalid_upstream_content_type" {
+            bridge::mismatch(mode, true, group_members)
+        } else {
+            let (code, detail) = match reason {
+                "invalid_responses_sse" => (
+                    "upstream_stream_malformed",
+                    "upstream event stream ended early or contained invalid events. Check the provider and retry.".to_owned(),
+                ),
+                "invalid_bridge_json" => (
+                    "upstream_body_invalid",
+                    format!("upstream JSON has a missing or invalid field: {}. Check the model and provider protocol.", invalid_field.unwrap_or("output")),
+                ),
+                "invalid_upstream_json" => (
+                    "upstream_body_invalid",
+                    "upstream returned invalid JSON. Check the provider endpoint and retry.".to_owned(),
+                ),
+                _ => (
+                    "upstream_body_invalid",
+                    format!("could not read the upstream response ({reason}). Check the provider settings and retry."),
+                ),
+            };
+            bridge::diagnostic(mode, StatusCode::BAD_GATEWAY, code, &detail, group_members)
+        }
     } else {
         failure(
             StatusCode::BAD_GATEWAY,
@@ -4157,6 +4202,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 .is_some_and(|v| !v.trim().is_empty());
     let attempt_limit = state.config.max_attempts.min(state.config.retries + 1);
     let mut attempts = 0;
+    let mut group_members = 0;
 
     // Check multi-provider / routing-group / agent-route dispatch first.
     // Match on path only so query parameters such as Claude Code's `?beta=true` are preserved.
@@ -4589,6 +4635,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         let mut oauth_refreshed_for_idx = false;
         let mut unreachable_proxies: Vec<String> = Vec::new();
         let total_targets = prepared.len();
+        let mut tried_members = std::collections::HashSet::new();
         let chosen_response = loop {
             let cand_provider_name = prepared[idx].provider_name.clone();
             let cand_group_name = prepared[idx].group_name.clone();
@@ -4791,6 +4838,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let cand_body = prepared[idx].body.clone();
             attempts += 1;
             local_attempts += 1;
+            if is_group {
+                tried_members.insert((cand_provider_name.clone(), cand_model.clone()));
+                group_members = tried_members.len();
+            }
             let req = state
                 .client
                 .request(
@@ -4806,8 +4857,22 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 .send();
             let timeout_secs = state.config.upstream_timeout_secs;
             let sent = match tokio::time::timeout(Duration::from_secs(timeout_secs), req).await {
-                Ok(result) => result,
+                Ok(result) => {
+                    log_attempt(
+                        &cand_provider_name,
+                        attempts,
+                        result.as_ref().map_err(|e| {
+                            if e.is_connect() {
+                                "connection_failed"
+                            } else {
+                                "request_failed"
+                            }
+                        }),
+                    );
+                    result
+                }
                 Err(_) => {
+                    log_attempt(&cand_provider_name, attempts, Err("header_timeout"));
                     if let Some((next_provider, _, next_target)) = next_meta
                         .as_ref()
                         .filter(|_| allow_5xx_replay || subscription_failover)
@@ -4884,7 +4949,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         Some("header_timeout"),
                     );
                     let mut resp = if let Some(mode) = cand_mode {
-                        bridge::mode_error(mode, StatusCode::GATEWAY_TIMEOUT)
+                        bridge::request_failure(mode, StatusCode::GATEWAY_TIMEOUT, group_members)
                     } else {
                         failure(
                             StatusCode::GATEWAY_TIMEOUT,
@@ -4941,6 +5006,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 ticket,
                                 cand_ctx,
                                 cand_mode,
+                                group_members,
+                                None,
                                 "plugin_redirect",
                                 did_failover,
                                 last_failover_from,
@@ -5317,6 +5384,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ticket,
                             cand_ctx,
                             cand_mode,
+                            group_members,
+                            None,
                             reason,
                             did_failover,
                             last_failover_from,
@@ -5353,6 +5422,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Ok((raw_bytes, parsed_val)) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = cand_mode {
+                                    let invalid_field =
+                                        Some(bridge::invalid_field(mode, &parsed_val));
                                     if let Some(translated) =
                                         bridge::translate_json_value(mode, parsed_val)
                                     {
@@ -5449,7 +5520,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         ticket,
                                         cand_ctx,
                                         cand_mode,
-                                        reason,
+                                        group_members,
+                                        invalid_field,
+                                        if prepared[idx].streaming {
+                                            "invalid_upstream_content_type"
+                                        } else {
+                                            reason
+                                        },
                                         did_failover,
                                         last_failover_from,
                                         last_failover_reason,
@@ -5544,6 +5621,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     ticket,
                                     cand_ctx,
                                     cand_mode,
+                                    group_members,
+                                    None,
                                     reason,
                                     did_failover,
                                     last_failover_from,
@@ -5676,7 +5755,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         );
                     }
                     if let Some(mode) = cand_mode {
-                        return bridge::mode_error(mode, StatusCode::BAD_GATEWAY);
+                        return bridge::diagnostic(
+                            mode,
+                            StatusCode::BAD_GATEWAY,
+                            "upstream_connection_failed",
+                            "could not reach the upstream. Check the provider address and network, then retry.",
+                            group_members,
+                        );
                     }
                     return failure(
                         StatusCode::BAD_GATEWAY,
@@ -6058,8 +6143,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let timeout_secs = state.config.upstream_timeout_secs;
             let sent = match tokio::time::timeout(Duration::from_secs(timeout_secs), request).await
             {
-                Ok(result) => result,
+                Ok(result) => {
+                    log_attempt(
+                        &target.origin().ascii_serialization(),
+                        attempts,
+                        result.as_ref().map_err(|e| {
+                            if e.is_connect() {
+                                "connection_failed"
+                            } else {
+                                "request_failed"
+                            }
+                        }),
+                    );
+                    result
+                }
                 Err(_) => {
+                    log_attempt(
+                        &target.origin().ascii_serialization(),
+                        attempts,
+                        Err("header_timeout"),
+                    );
                     if let Some(next) = next.filter(|_| replay) {
                         did_failover = true;
                         let origin = target.origin().ascii_serialization();
@@ -6120,7 +6223,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         Some("header_timeout"),
                     );
                     let mut resp = if let Some(mode) = active_mode {
-                        bridge::mode_error(mode, StatusCode::GATEWAY_TIMEOUT)
+                        bridge::request_failure(mode, StatusCode::GATEWAY_TIMEOUT, group_members)
                     } else {
                         failure(
                             StatusCode::GATEWAY_TIMEOUT,
@@ -6270,6 +6373,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ticket,
                             legacy_ctx,
                             active_mode,
+                            group_members,
+                            None,
                             reason,
                             did_failover,
                             last_failover_from,
@@ -6324,6 +6429,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Ok((raw_bytes, parsed_val)) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = active_mode {
+                                    let invalid_field =
+                                        Some(bridge::invalid_field(mode, &parsed_val));
                                     if let Some(translated) =
                                         bridge::translate_json_value(mode, parsed_val)
                                     {
@@ -6392,7 +6499,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         ticket,
                                         legacy_ctx(),
                                         active_mode,
-                                        reason,
+                                        group_members,
+                                        invalid_field,
+                                        if active_streaming {
+                                            "invalid_upstream_content_type"
+                                        } else {
+                                            reason
+                                        },
                                         did_failover,
                                         last_failover_from,
                                         last_failover_reason,
@@ -6458,6 +6571,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     ticket,
                                     legacy_ctx(),
                                     active_mode,
+                                    group_members,
+                                    None,
                                     reason,
                                     did_failover,
                                     last_failover_from,
@@ -6612,7 +6727,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         );
                     }
                     if let Some(mode) = active_mode {
-                        return bridge::mode_error(mode, StatusCode::BAD_GATEWAY);
+                        return bridge::diagnostic(
+                            mode,
+                            StatusCode::BAD_GATEWAY,
+                            "upstream_connection_failed",
+                            "could not reach the upstream. Check the provider address and network, then retry.",
+                            group_members,
+                        );
                     }
                     return failure(
                         StatusCode::BAD_GATEWAY,
@@ -6688,6 +6809,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         ticket,
                         ledger_ctx,
                         active_mode,
+                        group_members,
+                        None,
                         "invalid_upstream_content_type",
                         did_failover,
                         last_failover_from,
@@ -6696,8 +6819,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         did_oauth_refresh,
                         &failover_diag_headers,
                     );
-                    let mut diagnostic = if active_mode == Some(bridge::Mode::MessagesToResponses) {
-                        bridge::messages_stream_content_type_error(&media_type)
+                    let mut diagnostic = if let Some(mode) = active_mode {
+                        bridge::mismatch(mode, true, group_members)
                     } else {
                         bridge::responses_stream_content_type_error(&media_type)
                     };
@@ -6839,6 +6962,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     ticket,
                     ledger_ctx,
                     active_mode,
+                    group_members,
+                    None,
                     "invalid_upstream_content_type",
                     did_failover,
                     last_failover_from,
@@ -6847,8 +6972,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     did_oauth_refresh,
                     &failover_diag_headers,
                 );
-                let mut diagnostic = if active_mode == Some(bridge::Mode::MessagesToResponses) {
-                    bridge::messages_stream_content_type_error(&media_type)
+                let mut diagnostic = if let Some(mode) = active_mode {
+                    bridge::mismatch(mode, true, group_members)
                 } else {
                     bridge::responses_stream_content_type_error(&media_type)
                 };
@@ -6868,6 +6993,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     ticket,
                     ledger_ctx,
                     active_mode,
+                    group_members,
+                    None,
                     "middleware_failed",
                     did_failover,
                     last_failover_from,
@@ -6901,13 +7028,39 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     attempts,
                     Some("bridge_upstream_error"),
                 );
-                let mut err_resp = bridge::mode_error(mode, code);
+                let retry_after = upstream.headers().get(header::RETRY_AFTER).cloned();
+                let mut err_resp = if status == StatusCode::OK {
+                    bridge::mismatch(mode, active_streaming, group_members)
+                } else {
+                    let summary = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        decoding.read(upstream, 16384, Duration::from_secs(2)),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|b| bridge::safe_summary(&b))
+                    .unwrap_or_default();
+                    let advice = match status.as_u16() {
+                        401 | 403 => "Check your provider key and model access.",
+                        429 => "Check your quota and retry later.",
+                        400..=499 => "Check the model and request parameters.",
+                        _ => "Check the provider status and retry later.",
+                    };
+                    let summary = if summary.is_empty() {
+                        "No safe error details were available.".to_owned()
+                    } else {
+                        format!("{summary}.")
+                    };
+                    let detail = format!("upstream returned {status}. {summary} {advice}");
+                    bridge::diagnostic(mode, code, "upstream_status", &detail, group_members)
+                };
                 if code == StatusCode::TOO_MANY_REQUESTS {
                     if let Some(secs) = retry_after_override
                         && let Ok(val) = secs.to_string().parse()
                     {
                         err_resp.headers_mut().insert(header::RETRY_AFTER, val);
-                    } else if let Some(ra) = upstream.headers().get(header::RETRY_AFTER) {
+                    } else if let Some(ra) = retry_after {
                         err_resp
                             .headers_mut()
                             .insert(header::RETRY_AFTER, ra.clone());
@@ -6938,6 +7091,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         ticket,
                         ledger_ctx,
                         active_mode,
+                        group_members,
+                        None,
                         collected.unwrap_err(),
                         did_failover,
                         last_failover_from,
@@ -6966,6 +7121,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ticket,
                             ledger_ctx,
                             active_mode,
+                            group_members,
+                            None,
                             "invalid_bridge_json",
                             did_failover,
                             last_failover_from,

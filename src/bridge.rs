@@ -518,64 +518,140 @@ pub enum Mode {
     GeminiToChat,
 }
 
-pub fn error(status: StatusCode) -> Response {
-    let kind = match status.as_u16() {
+/// Only echo known diagnostic phrases. Free-form provider text can contain
+/// credentials, user prompts, or account identifiers, even inside error.message.
+pub fn safe_summary(bytes: &[u8]) -> String {
+    let Ok(body) = serde_json::from_slice::<V>(bytes) else {
+        return String::new();
+    };
+    let Some(message) = body
+        .pointer("/error/message")
+        .or_else(|| body.get("message"))
+        .and_then(V::as_str)
+    else {
+        return String::new();
+    };
+    let lower = message.to_ascii_lowercase();
+    let phrases = [
+        "access denied",
+        "invalid api key",
+        "invalid x-api-key",
+        "authentication failed",
+        "rate limit exceeded",
+        "too many requests",
+        "insufficient quota",
+        "insufficient credits",
+        "model not found",
+        "model is not supported",
+        "invalid model",
+        "context length exceeded",
+        "prompt is too long",
+        "invalid request",
+        "overloaded",
+        "service unavailable",
+        "internal server error",
+        "permission denied",
+    ];
+    phrases
+        .into_iter()
+        .filter(|p| lower.contains(p))
+        .collect::<Vec<_>>()
+        .join(", ")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+pub fn invalid_field(mode: Mode, v: &V) -> &'static str {
+    let fields: &[&str] = match mode {
+        Mode::MessagesToChat | Mode::GeminiToChat => &["id", "model", "choices"],
+        Mode::MessagesToResponses => &["id", "model", "output"],
+        _ => &["id", "model", "type", "role", "content", "stop_reason"],
+    };
+    for &field in fields {
+        let valid = match field {
+            "output" => v[field].is_array(),
+            "choices" | "content" => v[field].as_array().is_some_and(|a| !a.is_empty()),
+            _ => v[field].as_str().is_some_and(|s| !s.is_empty()),
+        };
+        if !valid {
+            return field;
+        }
+    }
+    match mode {
+        Mode::MessagesToChat | Mode::GeminiToChat => "choices[0].message, finish_reason or usage",
+        Mode::MessagesToResponses => "output or usage",
+        _ => "content, stop_reason or usage",
+    }
+}
+
+pub fn diagnostic(
+    mode: Mode,
+    status: StatusCode,
+    code: &str,
+    detail: &str,
+    members: usize,
+) -> Response {
+    if matches!(mode, Mode::GeminiToChat | Mode::GeminiToMessages) {
+        return crate::gemini::error_response(status);
+    }
+    let group = if members > 0 {
+        format!("All {members} attempted group members failed. Last failure: ")
+    } else {
+        String::new()
+    };
+    let mut error = json!({"message":format!("Magpie-Rust: {group}{detail}"),"code":code});
+    let body = if matches!(mode, Mode::MessagesToChat | Mode::MessagesToResponses) {
+        error["type"] = json!(messages_kind(status));
+        json!({"type":"error","error":error})
+    } else {
+        error["type"] = json!(openai_kind(status));
+        json!({"error":error})
+    };
+    (status, Json(body)).into_response()
+}
+
+pub fn mismatch(mode: Mode, stream: bool, members: usize) -> Response {
+    let detail = if stream {
+        "Expected an event stream (text/event-stream), but the upstream returned a non-streaming response. Check the provider's streaming support or set stream=false."
+    } else {
+        "Expected JSON, but the upstream returned an event stream (text/event-stream). Check the provider settings or set stream=true."
+    };
+    diagnostic(
+        mode,
+        StatusCode::BAD_GATEWAY,
+        "upstream_content_type_mismatch",
+        detail,
+        members,
+    )
+}
+
+fn messages_kind(status: StatusCode) -> &'static str {
+    match status.as_u16() {
         401 => "authentication_error",
         403 => "permission_error",
         429 => "rate_limit_error",
         400..=499 => "invalid_request_error",
         _ => "api_error",
-    };
-    let msg = if status == StatusCode::GATEWAY_TIMEOUT {
-        "Magpie-Rust: upstream did not send response headers before the gateway timeout (504 Gateway Timeout). Request was not replayed to avoid duplicate billing; retry or raise --upstream-timeout-secs.".to_owned()
-    } else {
-        format!("Messages bridge rejected request or upstream response ({status})")
-    };
-    (
-        status,
-        Json(json!({"type":"error","error":{"type":kind,"message":msg}})),
-    )
-        .into_response()
+    }
 }
-
+fn openai_kind(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        401 => "authentication_error",
+        403 => "permission_error",
+        429 => "rate_limit_error",
+        400..=499 => "invalid_request_error",
+        _ => "server_error",
+    }
+}
+pub fn error(status: StatusCode) -> Response {
+    mode_error(Mode::MessagesToChat, status)
+}
 pub fn chat_error(status: StatusCode) -> Response {
-    let kind = match status.as_u16() {
-        401 => "authentication_error",
-        403 => "permission_error",
-        429 => "rate_limit_error",
-        400..=499 => "invalid_request_error",
-        _ => "server_error",
-    };
-    let msg = if status == StatusCode::GATEWAY_TIMEOUT {
-        "Magpie-Rust: upstream did not send response headers before the gateway timeout (504 Gateway Timeout). Request was not replayed to avoid duplicate billing; retry or raise --upstream-timeout-secs.".to_owned()
-    } else {
-        format!("Chat bridge rejected request or upstream response ({status})")
-    };
-    (
-        status,
-        Json(json!({"error":{"message":msg,"type":kind,"code":kind}})),
-    )
-        .into_response()
+    mode_error(Mode::ChatToMessages, status)
 }
-
 pub fn responses_error(status: StatusCode) -> Response {
-    let kind = match status.as_u16() {
-        401 => "authentication_error",
-        403 => "permission_error",
-        429 => "rate_limit_error",
-        400..=499 => "invalid_request_error",
-        _ => "server_error",
-    };
-    let msg = if status == StatusCode::GATEWAY_TIMEOUT {
-        "Magpie-Rust: upstream did not send response headers before the gateway timeout (504 Gateway Timeout). Request was not replayed to avoid duplicate billing; retry or raise --upstream-timeout-secs.".to_owned()
-    } else {
-        format!("Responses bridge rejected request or upstream response ({status})")
-    };
-    (
-        status,
-        Json(json!({"error":{"message":msg,"type":kind,"code":kind}})),
-    )
-        .into_response()
+    mode_error(Mode::ResponsesToMessages, status)
 }
 
 /// Returns a bounded, control-character-free diagnostic for a successful
@@ -594,19 +670,6 @@ pub fn responses_stream_content_type_error(content_type: &str) -> Response {
         ), "type": "server_error", "code": "invalid_upstream_content_type"}})),
     )
         .into_response()
-}
-
-pub fn messages_stream_content_type_error(content_type: &str) -> Response {
-    let shown = match sanitize_content_type(content_type).trim() {
-        "" => "(missing)".to_owned(),
-        value => value.to_owned(),
-    };
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({"type":"error","error":{"type":"api_error","message":format!(
-            "Magpie-Rust: upstream returned {shown} instead of text/event-stream for a streaming Messages request"
-        )}})),
-    ).into_response()
 }
 
 fn sanitize_content_type(content_type: &str) -> String {
@@ -635,12 +698,29 @@ pub fn responses_reject(reason: &'static str, detail: &'static str) -> Response 
 }
 
 pub fn mode_error(mode: Mode, status: StatusCode) -> Response {
-    match mode {
-        Mode::MessagesToChat | Mode::MessagesToResponses => error(status),
-        Mode::ChatToMessages => chat_error(status),
-        Mode::ResponsesToMessages => responses_error(status),
-        Mode::GeminiToMessages | Mode::GeminiToChat => crate::gemini::error_response(status),
-    }
+    request_failure(mode, status, 0)
+}
+
+pub fn request_failure(mode: Mode, status: StatusCode, members: usize) -> Response {
+    let (code, detail) = match status {
+        StatusCode::GATEWAY_TIMEOUT => (
+            "upstream_timeout",
+            "upstream did not send response headers before the gateway timeout (504 Gateway Timeout). Request was not replayed to avoid duplicate billing; retry or raise --upstream-timeout-secs.",
+        ),
+        StatusCode::UNAUTHORIZED => (
+            "authentication_error",
+            "authentication failed. Check the provider API key.",
+        ),
+        StatusCode::BAD_GATEWAY => (
+            "upstream_connection_failed",
+            "could not connect to the upstream. Check the provider address and network, then retry.",
+        ),
+        _ => (
+            "invalid_request_error",
+            "could not translate the request. Check the model, messages and supported parameters.",
+        ),
+    };
+    diagnostic(mode, status, code, detail, members)
 }
 pub type BridgeReject = (&'static str, &'static str);
 
@@ -1972,7 +2052,7 @@ pub fn stream(
             yield Ok(chunk);
             if state.done { return }
         }
-        yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Invalid or interrupted upstream stream\"}}\n\n")));
+        yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"code\":\"upstream_stream_malformed\",\"message\":\"Magpie-Rust: upstream event stream ended early or contained invalid SSE. Check the provider and retry.\"}}\n\n")));
         yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete chat stream")));
     }
 }
@@ -2926,7 +3006,7 @@ pub fn messages_from_responses_stream(
             yield Ok(chunk);
             if state.done { return }
         }
-        yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Invalid or interrupted upstream stream\"}}\n\n")));
+        yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"code\":\"upstream_stream_malformed\",\"message\":\"Magpie-Rust: upstream event stream ended early or contained invalid SSE. Check the provider and retry.\"}}\n\n")));
         yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete responses stream")));
     }
 }
@@ -4038,7 +4118,7 @@ pub fn chat_stream(
             yield Ok(chunk);
             if state.done { return }
         }
-        yield Ok(Chunk::from(Bytes::from_static(b"data: {\"error\":{\"message\":\"Invalid or interrupted upstream stream\",\"type\":\"server_error\",\"code\":\"upstream_stream_error\"}}\n\n")));
+        yield Ok(Chunk::from(Bytes::from_static(b"data: {\"error\":{\"message\":\"Magpie-Rust: upstream event stream ended early or contained invalid SSE. Check the provider and retry.\",\"type\":\"server_error\",\"code\":\"upstream_stream_malformed\"}}\n\n")));
         yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete messages stream")));
     }
 }
@@ -5861,7 +5941,7 @@ pub fn responses_stream(
             yield Ok(chunk);
             if state.done { return }
         }
-        yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_stream_error\",\"message\":\"Invalid or interrupted upstream stream\",\"param\":null}\n\n")));
+        yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_stream_malformed\",\"message\":\"Magpie-Rust: upstream event stream ended early or contained invalid SSE. Check the provider and retry.\",\"param\":null}\n\n")));
         yield Err(upstream_err.unwrap_or_else(|| io::Error::other("incomplete messages stream")));
     }
 }
@@ -6169,7 +6249,10 @@ mod tests {
                 .flatten()
                 .map(|c| std::str::from_utf8(&c.bytes).unwrap())
                 .collect();
-            assert!(body.contains("upstream_stream_error"));
+            assert!(
+                body.contains("upstream_stream_malformed")
+                    && body.contains("Magpie-Rust: upstream event stream")
+            );
             assert!(!body.contains("[DONE]") && !body.contains("private"));
         }
     }
@@ -6756,7 +6839,10 @@ mod tests {
                 .flatten()
                 .map(|c| std::str::from_utf8(&c.bytes).unwrap())
                 .collect();
-            assert!(body.contains("upstream_stream_error"));
+            assert!(
+                body.contains("upstream_stream_malformed")
+                    && body.contains("Magpie-Rust: upstream event stream")
+            );
             assert!(
                 !body.contains("response.completed")
                     && !body.contains("response.incomplete")
@@ -6838,4 +6924,11 @@ mod tests {
         assert_eq!(blocks[0]["thinking"], "go go now");
         assert_eq!(blocks[1]["text"], "48");
     }
+}
+
+#[test]
+fn summary_never_echoes_provider_secrets() {
+    let body = json!({"error":{"message":"access denied sk-xxx Bearer token123 secret@example.com","api_key":"sk-xxx"}});
+    assert_eq!(safe_summary(body.to_string().as_bytes()), "access denied");
+    assert!(safe_summary(b"sk-xxx").is_empty());
 }
