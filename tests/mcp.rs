@@ -8,9 +8,7 @@ use tokio::{
 
 fn cli(home: &TempDir, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
-    // env_clear alone still lets home_dir() find a real setup-bun install.
     cmd.env_clear()
-        .env("MAGPIE_RUST_BUN_HOME", home.path())
         .arg("--home")
         .arg(home.path())
         .arg("mcp")
@@ -167,6 +165,8 @@ fn plugin_shortcut_checks_approval_and_keeps_existing_policy() {
     let probe = |expected: &str| {
         for strict in [false, true] {
             let mut command = cli(&home, &["doctor", "--probe", "math", "--json"]);
+            // env_clear alone still lets home_dir() find a real setup-bun install.
+            command.env("MAGPIE_RUST_BUN_HOME", home.path());
             if strict {
                 command.arg("--strict");
             }
@@ -1432,6 +1432,7 @@ fn relink_updates_host_path_preserves_state_and_rejects_conflicts() {
 
     // After relink, probing math with no Bun reports local bun_unavailable diagnostic.
     let post_probe = cli(&home, &["doctor", "--probe", "math", "--json", "--strict"])
+        .env("MAGPIE_RUST_BUN_HOME", home.path())
         .output()
         .unwrap();
     assert!(!post_probe.status.success());
