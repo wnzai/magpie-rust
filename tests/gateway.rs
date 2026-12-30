@@ -352,19 +352,24 @@ async fn default_limit_forwards_large_messages_and_reports_oversize() {
     let payload =
         json!({"model":"m","messages":[{"role":"user","content":"x".repeat(2 * 1024 * 1024)}]})
             .to_string();
-    let send = |body| {
+    let send = || {
         client
             .post(gateway.url("/v1/chat/completions?mock=yes"))
             .bearer_auth("mock")
             .header("content-type", "application/json")
-            .body(body)
-            .send()
     };
-    let response = send(payload.clone()).await.unwrap();
+    let response = send().body(payload.clone()).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response.bytes().await.unwrap(), payload);
 
-    let over = send("x".repeat(33_554_433)).await.unwrap();
+    // Hold the upload open so early rejection cannot race a large socket write.
+    let stream = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+    let over = send()
+        .header(header::CONTENT_LENGTH, "33554433")
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(over.status(), StatusCode::BAD_REQUEST);
     let body = assert_rejection(
         over,
