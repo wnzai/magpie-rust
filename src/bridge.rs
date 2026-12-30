@@ -733,6 +733,55 @@ fn fields(v: &V, allowed: &str) -> Option<()> {
         .then_some(())
 }
 
+// Claude Code can interleave a system turn with tool history and repeat
+// the request's effort on that turn. Both OpenAI APIs take effort once per
+// request. Only a redundant hint can be represented without changing it.
+fn messages_role<'a>(message: &'a V, output_config: Option<&V>) -> Result<&'a str, BridgeReject> {
+    if fields(message, "role content cache_control output_config").is_none() {
+        return Err((
+            "unsupported_messages_field",
+            "message contains unsupported fields",
+        ));
+    }
+    let role = message["role"]
+        .as_str()
+        .ok_or(("invalid_messages_request", "message requires a role"))?;
+    if let Some(local) = message.get("output_config")
+        && (role != "system"
+            || fields(local, "effort").is_none()
+            || !matches!(
+                local["effort"].as_str(),
+                Some("low" | "medium" | "high" | "max")
+            )
+            || output_config.and_then(|root| root.get("effort")) != Some(&local["effort"]))
+    {
+        return Err((
+            "unsupported_messages_field",
+            "per-message output_config must mirror the request effort on a system message",
+        ));
+    }
+    if role == "system"
+        && !message["content"].is_string()
+        && !message["content"].as_array().is_some_and(|blocks| {
+            !blocks.is_empty()
+                && blocks.iter().all(|block| {
+                    block["type"] == "text"
+                        && fields(block, "type text cache_control").is_some()
+                        && block["text"].is_string()
+                })
+        })
+    {
+        return Err((
+            "unsupported_messages_content",
+            "inline system messages require a string or text blocks",
+        ));
+    }
+    if !matches!(role, "assistant" | "user" | "system") {
+        return Err(("invalid_messages_request", "unsupported message role"));
+    }
+    Ok(role)
+}
+
 // Anthropic's per-tool streaming hint affects argument chunk boundaries,
 // not the schema. OpenAI controls its own chunking. Never forward the hint.
 fn supported_messages_tool_fields(tool: &V) -> bool {
@@ -1509,16 +1558,7 @@ pub fn request_from_value(mut v: V) -> Result<(Bytes, bool), BridgeReject> {
         return Err(invalid());
     }
     for m in input_arr {
-        if fields(m, "role content cache_control").is_none() {
-            return Err((
-                "unsupported_messages_field",
-                "message contains unsupported fields",
-            ));
-        }
-        let role = m["role"].as_str().ok_or_else(invalid)?;
-        if !matches!(role, "assistant" | "user") {
-            return Err(invalid());
-        }
+        let role = messages_role(m, output_config.as_ref())?;
         if let Some(s) = m["content"].as_str() {
             messages.push(json!({"role": role, "content": s}));
             continue;
@@ -2251,16 +2291,7 @@ pub fn messages_to_responses_request_from_value(v: &V) -> Result<(Bytes, bool), 
         .ok_or_else(invalid)?;
     let mut items = Vec::new();
     for m in input_msgs {
-        if fields(m, "role content cache_control").is_none() {
-            return Err((
-                "unsupported_messages_field",
-                "message contains unsupported fields",
-            ));
-        }
-        let role = m["role"].as_str().ok_or_else(invalid)?;
-        if !matches!(role, "assistant" | "user") {
-            return Err(invalid());
-        }
+        let role = messages_role(m, obj.get("output_config"))?;
         if let Some(s) = m["content"].as_str() {
             let part_type = if role == "assistant" {
                 "output_text"
@@ -2425,17 +2456,14 @@ pub fn messages_to_responses_request_from_value(v: &V) -> Result<(Bytes, bool), 
                 }
             }
         }
+        // Results precede the next prompt. Assistant calls follow its text.
         if role == "user" {
-            items.extend(extra_items);
-            if !msg_parts.is_empty() {
-                items.push(json!({"type": "message", "role": "user", "content": msg_parts}));
-            }
-        } else {
-            if !msg_parts.is_empty() {
-                items.push(json!({"type": "message", "role": "assistant", "content": msg_parts}));
-            }
-            items.extend(extra_items);
+            items.append(&mut extra_items);
         }
+        if !msg_parts.is_empty() {
+            items.push(json!({"type": "message", "role": role, "content": msg_parts}));
+        }
+        items.extend(extra_items);
     }
     if items.is_empty() {
         return Err(invalid());
@@ -2461,6 +2489,16 @@ fn responses_usage_to_anthropic(u: &V) -> Option<V> {
         "input_tokens": u["input_tokens"].as_u64()?,
         "output_tokens": u["output_tokens"].as_u64()?,
     }))
+}
+
+// The generation budget can run out before the first visible token. Require
+// an explicit empty output: missing items or an untranslatable response must
+// never be mistaken for a successful, empty turn.
+fn empty_output_at_token_limit(resp: &V) -> bool {
+    resp["status"] == "incomplete"
+        && resp["incomplete_details"]["reason"] == "max_output_tokens"
+        && resp["output"].as_array().is_some_and(Vec::is_empty)
+        && resp["error"].is_null()
 }
 
 fn messages_from_responses_answer(v: V) -> Option<V> {
@@ -2524,7 +2562,7 @@ fn messages_from_responses_answer(v: V) -> Option<V> {
             _ => return None,
         }
     }
-    if blocks.is_empty() {
+    if blocks.is_empty() && !empty_output_at_token_limit(&v) {
         return None;
     }
     let mut msg = json!({
@@ -2960,10 +2998,16 @@ impl MessagesFromResponsesEvents {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                if !self.started || !self.open.is_empty() || !self.has_output {
+                let resp = &v["response"];
+                let empty_limit =
+                    kind == "response.incomplete" && empty_output_at_token_limit(resp);
+                if !self.started
+                    || !self.open.is_empty()
+                    || !resp["error"].is_null()
+                    || !(self.has_output || empty_limit)
+                {
                     return None;
                 }
-                let resp = &v["response"];
                 let stop_reason = responses_to_anthropic_stop(resp, self.has_tools)?;
                 let mut delta = json!({
                     "type": "message_delta",
@@ -5965,6 +6009,140 @@ mod tests {
                     .unwrap();
             assert_eq!(delta["usage"]["output_tokens"], count.unwrap_or(0));
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_without_a_terminal_event_is_still_an_error() {
+        let start = Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_x\",\"model\":\"m\"}}\n\n",
+        );
+        let input = futures_util::stream::iter([Ok(Chunk::from(start))]);
+        let chunks = messages_from_responses_stream(input)
+            .collect::<Vec<_>>()
+            .await;
+        assert!(chunks.last().unwrap().is_err());
+        let events: String = chunks
+            .iter()
+            .flatten()
+            .map(|c| std::str::from_utf8(&c.bytes).unwrap())
+            .collect();
+        assert!(events.contains("upstream_stream_malformed"));
+        assert!(!events.contains("message_stop"));
+    }
+
+    #[test]
+    fn empty_responses_require_an_explicit_token_limit_terminal() {
+        let valid = json!({"id":"resp_cap","model":"m","output":[],"status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"}});
+        let start = || {
+            let mut state = MessagesFromResponsesEvents::default();
+            state
+                .push_value(
+                    json!({"type":"response.created","response":{"id":"resp_cap","model":"m"}}),
+                )
+                .unwrap();
+            state
+        };
+        for (key, value) in [
+            ("status", json!("completed")),
+            ("status", json!("failed")),
+            ("error", json!({"type":"invalid_request_error"})),
+            ("incomplete_details", json!(null)),
+            ("incomplete_details", json!({"reason":"content_filter"})),
+            ("output", json!(null)),
+            ("output", json!([{"type":"message","content":[]}])),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(messages_from_responses_answer(invalid.clone()).is_none());
+            assert!(
+                start()
+                    .push_value(json!({"type":"response.incomplete","response":invalid}))
+                    .is_none()
+            );
+        }
+        for kind in [
+            "response.completed",
+            "response.failed",
+            "response.cancelled",
+            "error",
+        ] {
+            assert!(
+                start()
+                    .push_value(json!({"type":kind,"response":valid}))
+                    .is_none()
+            );
+        }
+        let mut partial = start();
+        partial.push_value(json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_x","type":"message","role":"assistant"}})).unwrap();
+        assert!(
+            partial
+                .push_value(json!({"type":"response.incomplete","response":valid}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn inline_system_turns_keep_their_position_and_only_mirror_request_effort() {
+        let mut request = json!({
+            "model":"m", "max_tokens":64, "system":"global",
+            "output_config":{"effort":"medium"},
+            "messages":[
+                {"role":"user","content":"start"},
+                {"role":"system","content":[{"type":"text","text":"rule","cache_control":{"type":"ephemeral"}}],
+                 "output_config":{"effort":"medium"}},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_one","name":"read","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_one","content":"result"}]},
+                {"role":"system","content":"next"},
+                {"role":"user","content":"continue"}
+            ]
+        });
+        for stream in [true, false] {
+            request["stream"] = json!(stream);
+            let (chat, streamed) = request_from_value(request.clone()).unwrap();
+            assert_eq!(streamed, stream);
+            let chat: V = serde_json::from_slice(&chat).unwrap();
+            assert_eq!(chat["reasoning_effort"], "medium");
+            assert_eq!(
+                chat["messages"][2],
+                json!({"role":"system","content":"rule"})
+            );
+            assert_eq!(chat["messages"][3]["tool_calls"][0]["id"], "call_one");
+            assert_eq!(chat["messages"][4]["tool_call_id"], "call_one");
+            assert_eq!(chat["messages"][5]["content"], "next");
+            let (raw, streamed) = messages_to_responses_request_from_value(&request).unwrap();
+            assert_eq!(streamed, stream);
+            let resp: V = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(resp["reasoning"]["effort"], "medium");
+            assert_eq!(resp["instructions"], "global");
+            assert_eq!(resp["input"][1]["role"], "system");
+            assert_eq!(resp["input"][1]["content"][0]["text"], "rule");
+            assert_eq!(resp["input"][2]["call_id"], "call_one");
+            assert_eq!(resp["input"][3]["call_id"], "call_one");
+            assert_eq!(resp["input"][3]["output"], "result");
+            assert_eq!(resp["input"][4]["role"], "system");
+            assert_eq!(resp["input"][4]["content"][0]["text"], "next");
+            assert_eq!(resp["input"].as_array().unwrap().len(), 6);
+        }
+        for local in [
+            json!({"effort":"low"}),
+            json!({"effort":"medium","format":{}}),
+            json!(null),
+        ] {
+            request["messages"][1]["output_config"] = local;
+            for err in [
+                request_from_value(request.clone()).unwrap_err(),
+                messages_to_responses_request_from_value(&request).unwrap_err(),
+            ] {
+                assert_eq!(err.0, "unsupported_messages_field");
+                assert!(err.1.contains("output_config"));
+            }
+        }
+        request["messages"][1]["output_config"] = json!({"effort":"medium"});
+        request["messages"][1]["content"] =
+            json!([{"type":"tool_result","tool_use_id":"unsafe","content":"no"}]);
+        assert!(request_from_value(request.clone()).is_err());
+        assert!(messages_to_responses_request_from_value(&request).is_err());
     }
 
     #[test]
