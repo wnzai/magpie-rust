@@ -22,14 +22,20 @@ fn home_dir() -> PathBuf {
 }
 fn label() -> String {
     let home = home_dir();
-    let h = home.to_string_lossy();
-    let mut s = String::from("com.wnzai.magpie-rust");
-    for b in h.bytes() {
-        if b.is_ascii_alphanumeric() {
-            s.push('-');
-            s.push(b as char);
-        }
+    let default = env::var_os("HOME")
+        .map(PathBuf::from)
+        .is_some_and(|p| p == home);
+    if default {
+        return "com.wnzai.magpie-rust".into();
     }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(home.to_string_lossy().as_bytes());
+    let suffix = digest[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut s = String::from("com.wnzai.magpie-rust-");
+    s.push_str(&suffix);
     s
 }
 fn executable() -> io::Result<PathBuf> {
@@ -60,6 +66,25 @@ fn paths() -> (PathBuf, PathBuf, PathBuf) {
 }
 pub(crate) fn installed() -> bool {
     paths().0.exists()
+}
+fn rotate_log(path: &Path) -> io::Result<()> {
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    if fs::metadata(path).is_ok_and(|m| m.len() > LIMIT) {
+        let data = fs::read(path)?;
+        let keep = &data[data.len().saturating_sub((LIMIT / 2) as usize)..];
+        fs::write(path, keep)?;
+    }
+    Ok(())
+}
+fn configured_listen() -> Option<String> {
+    if let Ok(value) = env::var("MAGPIE_RUST_LISTEN") {
+        return Some(value);
+    }
+    let path = home_dir().join(".config/magpie-rust/magpie-rust.env");
+    fs::read_to_string(path).ok().and_then(|text| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("MAGPIE_RUST_LISTEN=").map(str::to_owned))
+    })
 }
 fn plist(_path: &Path, log: &Path, exe: &Path) -> String {
     let home = home_dir();
@@ -102,9 +127,17 @@ pub fn run(cmd: ServiceCmd) -> Result<(), String> {
     let (file, log, logs) = paths();
     match cmd {
         ServiceCmd::Install => {
+            if crate::setup::load().is_err()
+                && crate::registry::load_default_upstream()
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+            {
+                return Err("no upstream configured. Run `magpie-rust setup` before installing the service.".into());
+            }
             let exe = executable().map_err(|e| e.to_string())?;
             fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
             fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+            rotate_log(&log).map_err(|e| e.to_string())?;
             let body = if cfg!(target_os = "macos") {
                 plist(&file, &log, &exe)
             } else if cfg!(target_os = "linux") {
@@ -159,6 +192,7 @@ pub fn run(cmd: ServiceCmd) -> Result<(), String> {
             println!("Uninstalled user service");
         }
         ServiceCmd::Status => {
+            let _ = rotate_log(&log);
             let registered = file.exists();
             let mut running = false;
             let mut port = None;
@@ -176,6 +210,38 @@ pub fn run(cmd: ServiceCmd) -> Result<(), String> {
             let listen = lease.with_extension("listen");
             if let Ok(v) = fs::read_to_string(listen) {
                 port = Some(v.trim().to_owned());
+            }
+            if port.is_none() {
+                port = configured_listen().or_else(|| Some("127.0.0.1:8787".into()));
+            }
+            if cfg!(target_os = "macos") && registered {
+                let domain = format!("gui/{}/{}", uid(), label());
+                if let Ok(output) = Process::new("launchctl").args(["print", &domain]).output() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    if let Some(pid) = text
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("pid = "))
+                    {
+                        running = Process::new("kill")
+                            .args(["-0", pid.trim()])
+                            .status()
+                            .is_ok_and(|s| s.success());
+                    }
+                }
+            }
+            if cfg!(target_os = "linux") && registered {
+                if let Ok(output) = Process::new("systemctl")
+                    .args([
+                        "--user",
+                        "show",
+                        "magpie-rust.service",
+                        "--property=ActiveState",
+                    ])
+                    .output()
+                {
+                    running =
+                        String::from_utf8_lossy(&output.stdout).contains("ActiveState=active");
+                }
             }
             println!(
                 "registered: {}\nrunning: {}\nlistening: {}",
