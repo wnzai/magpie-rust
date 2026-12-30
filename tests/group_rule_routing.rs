@@ -214,6 +214,13 @@ async fn nested_group_keeps_child_round_robin_and_parent_rule_priority() {
         .await
         .unwrap();
     assert!(response.status().is_success());
+    let response = client
+        .post(format!("http://{addr}/v1/messages"))
+        .json(&image)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
     for _ in 0..2 {
         let response = client
             .post(format!("http://{addr}/v1/messages"))
@@ -224,7 +231,7 @@ async fn nested_group_keeps_child_round_robin_and_parent_rule_priority() {
         assert!(response.status().is_success());
     }
     let seq = log.lock().unwrap().clone();
-    assert_eq!(seq, ["a", "b", "a", "c", "a", "b"]);
+    assert_eq!(seq, ["a", "b", "a", "c", "c", "b", "a"]);
     let _ = child.kill();
     let _ = child.wait();
 }

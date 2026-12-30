@@ -842,6 +842,21 @@ fn expand_nested_targets<'a>(
 }
 
 impl RegistryStore {
+    fn rr_value(&self, group: &str) -> u64 {
+        self.rr_counters
+            .lock()
+            .expect("rr lock poisoned")
+            .get(group)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn set_rr_value(&self, group: &str, value: u64) {
+        self.rr_counters
+            .lock()
+            .expect("rr lock poisoned")
+            .insert(group.to_owned(), value);
+    }
     pub fn open(path: Option<PathBuf>) -> Result<Self, String> {
         let (stamp, content_hash, registry) = match path.as_deref() {
             Some(p) => load_with_stamp_and_hash(p)?,
@@ -989,9 +1004,11 @@ impl RegistryStore {
             // checks in the recursive resolver.
             if group.targets.iter().any(|t| t.provider == "group") {
                 let mut targets: Vec<&GroupTarget> = group.targets.iter().collect();
+                let mut preferred_rule = false;
                 if group.classifier.is_some() {
                     for rule in &group.rules {
                         if rule.matches(context) {
+                            preferred_rule = true;
                             let mut preferred = Vec::new();
                             preferred.push(rule.target.as_str());
                             preferred.extend(rule.more.iter().map(String::as_str));
@@ -1006,8 +1023,10 @@ impl RegistryStore {
                     }
                 }
                 let mut nested = Vec::new();
+                let mut child_rr_before = Vec::new();
                 for target in targets {
                     if target.provider == "group" {
+                        let before = self.rr_value(&target.model);
                         let Some((mut child, _)) = self.resolve_in_registry_with_context(
                             reg,
                             &format!("group/{}", target.model),
@@ -1018,6 +1037,7 @@ impl RegistryStore {
                             continue;
                         };
                         nested.append(&mut child);
+                        child_rr_before.push((target.model.clone(), before));
                     } else if let Some(provider) =
                         reg.providers.get(&target.provider).filter(|p| p.enabled)
                     {
@@ -1026,6 +1046,11 @@ impl RegistryStore {
                             model: target.model.clone(),
                             group: Some(group_name.to_owned()),
                         });
+                    }
+                }
+                if preferred_rule {
+                    for (name, before) in child_rr_before {
+                        self.set_rr_value(&name, before);
                     }
                 }
                 if !nested.is_empty() {
