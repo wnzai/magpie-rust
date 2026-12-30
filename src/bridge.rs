@@ -250,7 +250,7 @@ impl<'de> de::Deserialize<'de> for ChatDeltaFast<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut d = ChatDeltaFast::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
                         "content" => d.content = map.next_value::<OptCowStr<'de>>()?.0,
                         "reasoning_content" => {
@@ -286,7 +286,7 @@ impl<'de> de::Deserialize<'de> for ChatChoiceFast<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut c = ChatChoiceFast::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
                         "delta" => c.delta = map.next_value::<ChatDeltaFast<'de>>()?,
                         "finish_reason" => {
@@ -356,7 +356,7 @@ impl<'de> de::Deserialize<'de> for ChatFastEvent<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = ChatFastEvent::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
                         "error" => {
                             let _ = map.next_value::<StrictIgnored>()?;
@@ -393,7 +393,7 @@ impl<'de> de::Deserialize<'de> for ResponsesFastEvent<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = ResponsesFastEvent::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
                         "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
                         "output_index" => out.output_index = map.next_value::<Option<u64>>()?,
@@ -432,7 +432,7 @@ impl<'de> de::Deserialize<'de> for AnthropicInnerDeltaFast<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = AnthropicInnerDeltaFast::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
                         "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
                         "text" => out.text = map.next_value::<OptCowStr<'de>>()?.0,
@@ -468,7 +468,7 @@ impl<'de> de::Deserialize<'de> for AnthropicFastEvent<'de> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut out = AnthropicFastEvent::default();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<crate::sse::Key<'de>>()? {
                     match key.as_ref() {
                         "type" => out.kind = map.next_value::<OptCowStr<'de>>()?.0,
                         "index" => out.index = map.next_value::<Option<u64>>()?,

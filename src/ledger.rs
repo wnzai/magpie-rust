@@ -845,7 +845,56 @@ struct LedgerState {
     epoch_stamp: Option<EpochStamp>,
 }
 
-type UsageBatch = Arc<Vec<Arc<UsageEvent>>>;
+type UsageBatch = Arc<WindowBatch>;
+
+/// Events in one batch, plus aggregates computed the first time a reader needs
+/// them. Only full batches get a summary, and a full batch never changes.
+#[derive(Clone, Default)]
+struct WindowBatch {
+    events: Vec<Arc<UsageEvent>>,
+    summary: std::sync::OnceLock<BatchSummary>,
+}
+
+#[derive(Clone)]
+struct BatchSummary {
+    min_ms: u128,
+    max_ms: u128,
+    window: WindowBucketsOwned,
+    /// Burn-rate parts with both cutoffs at zero, so every event counts.
+    burn: BurnRateWindow,
+}
+
+impl WindowBatch {
+    fn summary(&self) -> Option<&BatchSummary> {
+        if self.events.len() < WINDOW_BATCH_SIZE {
+            return None;
+        }
+        Some(self.summary.get_or_init(|| {
+            let mut window = WindowBucketsOwned::default();
+            let mut burn = BurnRateWindow::new(0);
+            burn.since = 0;
+            burn.day_start = 0;
+            let (mut min_ms, mut max_ms) = (u128::MAX, 0);
+            for ev in &self.events {
+                min_ms = min_ms.min(ev.time_unix_ms);
+                max_ms = max_ms.max(ev.time_unix_ms);
+                window.apply(ev);
+                burn.record(ev);
+            }
+            BatchSummary {
+                min_ms,
+                max_ms,
+                window,
+                burn,
+            }
+        }))
+    }
+}
+
+enum WindowPart<'a> {
+    Batch(&'a BatchSummary),
+    Event(&'a UsageEvent),
+}
 
 /// Keep every event needed by the rolling windows. Sharing complete batches
 /// lets readers snapshot the history without cloning each event under the lock.
@@ -855,6 +904,36 @@ struct WindowHistory {
 }
 
 impl WindowHistory {
+    fn batches_since(&self, since: u128) -> impl Iterator<Item = &WindowBatch> {
+        self.days
+            .range((since / DAY_MS)..)
+            .flat_map(|(_, batches)| batches.iter().map(Arc::as_ref))
+    }
+
+    /// Visits every event at or after `since`. A full batch that lies entirely
+    /// after `since` and that `accept` approves is passed as one summary.
+    fn fold_since(
+        &self,
+        since: u128,
+        accept: impl Fn(&BatchSummary) -> bool,
+        mut visit: impl FnMut(WindowPart<'_>),
+    ) {
+        for batch in self.batches_since(since) {
+            if let Some(summary) = batch.summary()
+                && summary.min_ms >= since
+                && accept(summary)
+            {
+                visit(WindowPart::Batch(summary));
+                continue;
+            }
+            for ev in &batch.events {
+                if ev.time_unix_ms >= since {
+                    visit(WindowPart::Event(ev));
+                }
+            }
+        }
+    }
+
     fn push(&mut self, event: Arc<UsageEvent>, now: u128) {
         let oldest = (now / DAY_MS).saturating_sub(35);
         while let Some(day) = self.days.first_entry() {
@@ -869,21 +948,22 @@ impl WindowHistory {
         }
         let batches = self.days.entry(day).or_default();
         if let Some(tail) = batches.last_mut()
-            && tail.len() < WINDOW_BATCH_SIZE
+            && tail.events.len() < WINDOW_BATCH_SIZE
         {
-            Arc::make_mut(tail).push(event);
+            Arc::make_mut(tail).events.push(event);
         } else {
-            let mut batch = Vec::with_capacity(WINDOW_BATCH_SIZE);
-            batch.push(event);
-            batches.push(Arc::new(batch));
+            let mut events = Vec::with_capacity(WINDOW_BATCH_SIZE);
+            events.push(event);
+            batches.push(Arc::new(WindowBatch {
+                events,
+                summary: std::sync::OnceLock::new(),
+            }));
         }
     }
 
     fn since(&self, since: u128) -> impl Iterator<Item = &UsageEvent> {
-        self.days
-            .range((since / DAY_MS)..)
-            .flat_map(|(_, batches)| batches)
-            .flat_map(|batch| batch.iter().map(Arc::as_ref))
+        self.batches_since(since)
+            .flat_map(|batch| batch.events.iter().map(Arc::as_ref))
             .filter(move |event| event.time_unix_ms >= since)
     }
 }
@@ -2095,15 +2175,25 @@ impl UsageLedger {
         let mut d7_only = WindowBucketsOwned::default();
         let mut d30_only = WindowBucketsOwned::default();
 
-        for ev in events.since(d30_since) {
-            if ev.time_unix_ms >= today_since {
-                today.apply(ev);
-            } else if ev.time_unix_ms >= d7_since {
-                d7_only.apply(ev);
+        // 0 = today, 1 = 7d only, 2 = 30d only.
+        let slot = |ms: u128| {
+            if ms >= today_since {
+                0
+            } else if ms >= d7_since {
+                1
             } else {
-                d30_only.apply(ev);
+                2
             }
-        }
+        };
+        let mut parts = [&mut today, &mut d7_only, &mut d30_only];
+        events.fold_since(
+            d30_since,
+            |s| slot(s.min_ms) == slot(s.max_ms),
+            |part| match part {
+                WindowPart::Batch(s) => parts[slot(s.min_ms)].merge_from(&s.window),
+                WindowPart::Event(ev) => parts[slot(ev.time_unix_ms)].apply(ev),
+            },
+        );
         (today, d7_only, d30_only)
     }
 
@@ -2225,12 +2315,7 @@ impl UsageLedger {
             )
         };
         let (today, d7_only, d30_only) = Self::collect_window_buckets(&events, now_ms);
-        let burn_rate = compute_burn_rate(
-            events.since(burn_rate_cutoff(now_ms)),
-            reg,
-            upstream_quotas,
-            now_ms,
-        );
+        let burn_rate = burn_rate_from_history(&events, reg, upstream_quotas, now_ms);
         let mut usage_ledger = self.build_status_json_from_snapshot(&snap, seen_epoch);
         if let Some(obj) = usage_ledger.as_object_mut() {
             let by_auth = by_auth_breakdown(reg, &snap);
@@ -2247,12 +2332,7 @@ impl UsageLedger {
         now_ms: u128,
     ) -> BurnRate {
         let events = self.lock_synced(true).window_events.clone();
-        compute_burn_rate(
-            events.since(burn_rate_cutoff(now_ms)),
-            reg,
-            upstream_quotas,
-            now_ms,
-        )
+        burn_rate_from_history(&events, reg, upstream_quotas, now_ms)
     }
 
     // Verify the committed archive and scan only the unsealed tail off the
@@ -2341,7 +2421,7 @@ pub(crate) fn buckets_with_metrics(map: &BTreeMap<String, Bucket>) -> Value {
     Value::Object(obj)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WindowBucketsOwned {
     totals: Bucket,
     by_provider: BTreeMap<String, Bucket>,
@@ -2411,7 +2491,7 @@ fn burn_rate_cutoff(now: u128) -> u128 {
 
 /// Shared live and disk accounting. Keep totals and per-dimension counters so
 /// disk replay can account for every relevant event without retaining the rows.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct BurnRateWindow {
     now_ms: u128,
     since: u128,
@@ -2460,6 +2540,24 @@ impl BurnRateWindow {
             if let Some(caller) = ev.caller.as_deref() {
                 Self::add_tokens(&mut self.caller_today_tokens, caller, toks);
             }
+        }
+    }
+
+    /// Adds a batch summary recorded with zero cutoffs. The caller must ensure
+    /// every event in the batch is inside this window's recent span and day.
+    fn merge_all(&mut self, other: &Self) {
+        self.samples += other.samples;
+        self.unpriced_requests += other.unpriced_requests;
+        self.recent_usd += other.recent_usd;
+        self.recent_tokens = self.recent_tokens.saturating_add(other.recent_tokens);
+        if let Some(first) = other.earliest_recent_ms {
+            self.earliest_recent_ms = Some(self.earliest_recent_ms.map_or(first, |p| p.min(first)));
+        }
+        for (key, tokens) in &other.provider_today_tokens {
+            Self::add_tokens(&mut self.provider_today_tokens, key, *tokens);
+        }
+        for (key, tokens) in &other.caller_today_tokens {
+            Self::add_tokens(&mut self.caller_today_tokens, key, *tokens);
         }
     }
 
@@ -2585,6 +2683,28 @@ impl BurnRateWindow {
     }
 }
 
+fn burn_rate_from_history(
+    events: &WindowHistory,
+    reg: &crate::registry::Registry,
+    upstream_quotas: &[UpstreamQuotaResult],
+    now_ms: u128,
+) -> BurnRate {
+    let mut window = BurnRateWindow::new(now_ms);
+    let (recent, day) = (window.since, window.day_start);
+    // A batch summary counts every event as recent and as today, so use it only
+    // when the whole batch is past both cutoffs.
+    events.fold_since(
+        burn_rate_cutoff(now_ms),
+        |s| s.min_ms >= recent && s.min_ms >= day,
+        |part| match part {
+            WindowPart::Batch(s) => window.merge_all(&s.burn),
+            WindowPart::Event(ev) => window.record(ev),
+        },
+    );
+    window.report(reg, upstream_quotas)
+}
+
+#[cfg(test)]
 pub fn compute_burn_rate<'a>(
     events: impl Iterator<Item = &'a UsageEvent>,
     reg: &crate::registry::Registry,
@@ -4604,6 +4724,128 @@ mod tests {
             input_bytes: 120,
             price,
             ttfb_ms: Some(12.5),
+        }
+    }
+
+    /// Cached batch summaries must give exactly the same windows and burn rate
+    /// as a plain scan, including batches that straddle the today, 7d, 30d,
+    /// and one-hour cutoffs.
+    #[test]
+    fn batch_summaries_match_full_scan_across_window_cutoffs() {
+        let now: u128 = 1_798_600_000_000 + 7 * 3_600_000;
+        let day_start = crate::share::utc_day_window(now).0;
+        let mut history = WindowHistory::default();
+        let providers = ["alpha", "beta", ""];
+        let callers = [Some("ann"), None, Some("bob")];
+        // Dense runs around each cutoff force straddling batches; the sparse
+        // runs between them fill whole batches that can use their summary.
+        let mut stamps = Vec::new();
+        for (center, spread) in [
+            (now - 31 * DAY_MS, DAY_MS),
+            (now - 30 * DAY_MS, 600_000),
+            (now - 7 * DAY_MS, 600_000),
+            (now - 3 * DAY_MS, DAY_MS),
+            (day_start, 600_000),
+            (now - BURN_RATE_WINDOW_MS, 300_000),
+            (now - 60_000, 60_000),
+        ] {
+            for i in 0..300u128 {
+                stamps.push(center - spread + 2 * spread * i / 300);
+            }
+        }
+        stamps.sort_unstable();
+        for (i, ms) in stamps.into_iter().enumerate() {
+            let ev: UsageEvent = serde_json::from_value(json!({
+                "time_unix_ms": ms,
+                "provider": providers[i % 3],
+                "agent": "claude",
+                "client": if i % 4 == 0 { "" } else { "Codex" },
+                "caller": callers[i % 3],
+                "model": if i % 5 == 0 { None } else { Some(format!("m{}", i % 3)) },
+                "route": "/v1/messages",
+                "status": ([200, 429, 503, 200])[i % 4],
+                "failed": i % 7 == 0,
+                "failover": i % 6 == 0,
+                "input_bytes": 100,
+                "output_bytes": 70,
+                "input_tokens": 10 + i as u64 % 13,
+                "output_tokens": 3 + i as u64 % 5,
+                "cache_read_tokens": i as u64 % 3,
+                "estimated_input_tokens": 0,
+                "estimated_output_tokens": u64::from(i % 9 == 0),
+                "cost_usd": (i % 11) as f64 * 0.000_125,
+                "priced": i % 8 != 0,
+            }))
+            .unwrap();
+            history.push(Arc::new(ev), now);
+        }
+        assert!(
+            history
+                .batches_since(0)
+                .filter(|b| b.summary().is_some())
+                .count()
+                > 10,
+            "fixture must contain full batches"
+        );
+
+        let slow_windows = {
+            let since = |w: TimeWindow| w.since_ms(now).unwrap();
+            let mut parts: [WindowBucketsOwned; 3] = Default::default();
+            for ev in history.since(since(TimeWindow::Days30)) {
+                let slot = if ev.time_unix_ms >= since(TimeWindow::Today) {
+                    0
+                } else if ev.time_unix_ms >= since(TimeWindow::Days7) {
+                    1
+                } else {
+                    2
+                };
+                parts[slot].apply(ev);
+            }
+            let [a, b, c] = parts;
+            UsageLedger::windows_summary_from_parts(a, b, c, &LedgerSnapshot::default())
+        };
+        let (a, b, c) = UsageLedger::collect_window_buckets(&history, now);
+        let fast_windows =
+            UsageLedger::windows_summary_from_parts(a, b, c, &LedgerSnapshot::default());
+        // USD sums may differ in the last bit because addition order changes.
+        assert_json_close(&fast_windows, &slow_windows, "");
+
+        let reg = crate::registry::Registry::default();
+        let slow = compute_burn_rate(history.since(burn_rate_cutoff(now)), &reg, &[], now);
+        let fast = burn_rate_from_history(&history, &reg, &[], now);
+        assert_eq!(fast.samples, slow.samples);
+        assert_eq!(fast.unpriced_requests, slow.unpriced_requests);
+        assert_eq!(fast.observed_seconds, slow.observed_seconds);
+        assert_eq!(fast.tokens_per_minute, slow.tokens_per_minute);
+        assert!((fast.usd_per_hour - slow.usd_per_hour).abs() < 1e-9);
+        assert!(slow.samples > 0);
+
+        // Repeated reads reuse the cached summaries and stay identical.
+        let (a, b, c) = UsageLedger::collect_window_buckets(&history, now);
+        let again = UsageLedger::windows_summary_from_parts(a, b, c, &LedgerSnapshot::default());
+        assert_eq!(again, fast_windows);
+    }
+
+    fn assert_json_close(a: &Value, b: &Value, path: &str) {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                assert_eq!(
+                    x.keys().collect::<Vec<_>>(),
+                    y.keys().collect::<Vec<_>>(),
+                    "{path}"
+                );
+                for (k, v) in x {
+                    assert_json_close(v, &y[k], &format!("{path}.{k}"));
+                }
+            }
+            (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
+                let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+                assert!(
+                    (x - y).abs() <= 1e-12 * x.abs().max(1.0),
+                    "{path}: {x} vs {y}"
+                );
+            }
+            _ => assert_eq!(a, b, "{path}"),
         }
     }
 
