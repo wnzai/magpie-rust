@@ -3731,6 +3731,7 @@ fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
 }
 
 async fn classify_group_intent(
+    client: &reqwest::Client,
     reg: &registry::Registry,
     group_name: &str,
     text: &str,
@@ -3773,14 +3774,16 @@ async fn classify_group_intent(
             json!({"model":model,"max_output_tokens":32,"input":prompt})
         }
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
+    // The gateway client applies the configured upstream proxy and never
+    // follows redirects; the classifier gets its own short deadline.
     let mut req = client
         .post(url)
+        .timeout(CLASSIFIER_TIMEOUT)
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&payload).ok()?);
+    if provider.protocol == registry::Protocol::Anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
     if let Some(key) = provider.resolve_api_key() {
         req = if provider.protocol == registry::Protocol::Anthropic {
             req.header("x-api-key", key)
@@ -3812,45 +3815,64 @@ async fn classify_group_intent(
         .map(str::to_owned)
 }
 
+const CLASSIFIER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Text of the current user turn, for the intent classifier only.
+///
+/// Messages: the last `user` message (a trailing assistant prefill is
+/// skipped), as a string or its top-level `text` blocks. Responses: `input`
+/// as a string, or the last item when it is a user message. When the current
+/// turn carries only tool results (`tool_result` blocks, or a trailing
+/// `function_call_output`), there is no user text and nothing is sent:
+/// earlier history and tool content never reach the classifier.
 fn latest_user_text(value: &Value) -> Option<String> {
-    let mut out = Vec::new();
-    if let Some(messages) = value.get("messages").and_then(Value::as_array) {
-        for message in messages.iter().rev() {
-            if message.get("role").and_then(Value::as_str) != Some("user") {
-                continue;
-            }
-            match message.get("content") {
-                Some(Value::String(s)) => out.push(s.clone()),
-                Some(Value::Array(blocks)) => {
-                    for block in blocks {
-                        if block.get("type").and_then(Value::as_str) == Some("text") {
-                            if let Some(s) = block.get("text").and_then(Value::as_str) {
-                                out.push(s.to_owned());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            break;
-        }
-    } else if let Some(input) = value.get("input") {
-        match input {
-            Value::String(s) => out.push(s.clone()),
-            Value::Array(items) => {
-                for item in items.iter().rev() {
-                    if item.get("role").and_then(Value::as_str).unwrap_or("user") == "user" {
-                        if let Some(s) = item.get("content").and_then(Value::as_str) {
-                            out.push(s.to_owned());
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+    fn join_text(blocks: &[Value], kinds: &[&str]) -> String {
+        blocks
+            .iter()
+            .filter(|b| {
+                b.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| kinds.contains(&t))
+            })
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    let text = out.into_iter().next()?.trim().to_owned();
+    let text = if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+        let message = messages
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) != Some("assistant"))?;
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            return None;
+        }
+        match message.get("content")? {
+            Value::String(s) => s.clone(),
+            Value::Array(blocks) => join_text(blocks, &["text"]),
+            _ => return None,
+        }
+    } else {
+        match value.get("input")? {
+            Value::String(s) => s.clone(),
+            Value::Array(items) => {
+                let item = items.last()?;
+                let is_message = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t == "message");
+                if !is_message || item.get("role").and_then(Value::as_str) != Some("user") {
+                    return None;
+                }
+                match item.get("content")? {
+                    Value::String(s) => s.clone(),
+                    Value::Array(blocks) => join_text(blocks, &["input_text", "text"]),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    };
+    let text = text.trim();
     (!text.is_empty()).then(|| text.chars().take(4096).collect())
 }
 
@@ -4603,14 +4625,24 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     {
                         return None;
                     }
-                    let text = latest_user_text(parsed_json_body.as_ref()?)?;
+                    // `/v1/messages` keeps only a raw index unless privacy is
+                    // on, so parse a throwaway DOM here. With privacy on the
+                    // DOM is already redacted and is used as is.
+                    let text = match parsed_json_body.as_ref() {
+                        Some(value) => latest_user_text(value),
+                        None => serde_json::from_slice::<Value>(&body)
+                            .ok()
+                            .and_then(|value| latest_user_text(&value)),
+                    }?;
                     Some((name.to_owned(), text))
                 })
             } else {
                 None
             };
             let automatic_intent = match automatic_intent {
-                Some((name, text)) => classify_group_intent(&reg_snap, &name, &text).await,
+                Some((name, text)) => {
+                    classify_group_intent(&state.client, &reg_snap, &name, &text).await
+                }
                 None => None,
             };
             let effort_hint = headers

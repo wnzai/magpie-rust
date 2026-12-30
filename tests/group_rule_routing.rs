@@ -524,3 +524,278 @@ async fn nested_round_robin_consumes_turns_only_on_entry_for_messages() {
 async fn nested_round_robin_consumes_turns_only_on_entry_for_responses() {
     rotation_matrix("openai-responses", "/v1/responses").await;
 }
+
+/// One recorded classifier call: lowercased header block and body.
+type ClassifierCall = (String, String);
+
+/// Loopback classifier. It answers in both Messages (`content[0].text`) and
+/// Responses (`output_text`) shapes with a switchable label and delay.
+struct Classifier {
+    addr: SocketAddr,
+    reply: Arc<Mutex<String>>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    calls: Arc<Mutex<Vec<ClassifierCall>>>,
+}
+
+async fn classifier_upstream() -> Classifier {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let reply = Arc::new(Mutex::new("followup".to_owned()));
+    let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (r, d, c) = (
+        Arc::clone(&reply),
+        Arc::clone(&delay_ms),
+        Arc::clone(&calls),
+    );
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (r, d, c) = (Arc::clone(&r), Arc::clone(&d), Arc::clone(&c));
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let start = loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..start]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while raw.len() < start + len {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = String::from_utf8_lossy(&raw[start..]).into_owned();
+                c.lock().unwrap().push((head, body));
+                let delay = d.load(Ordering::SeqCst);
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                let label = r.lock().unwrap().clone();
+                let payload = serde_json::to_vec(&serde_json::json!({
+                    "content":[{"type":"text","text":label}],"output_text":label
+                }))
+                .unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+            });
+        }
+    });
+    Classifier {
+        addr,
+        reply,
+        delay_ms,
+        calls,
+    }
+}
+
+/// A valid request whose current user turn is `text`.
+fn classify_body(route: &str, group: &str, text: &str, blocks: bool) -> serde_json::Value {
+    if route == "/v1/messages" {
+        let content = if blocks {
+            serde_json::json!([{"type":"text","text":text}])
+        } else {
+            serde_json::json!(text)
+        };
+        serde_json::json!({"model":format!("group/{group}"),"max_tokens":16,"messages":[{"role":"user","content":content}]})
+    } else if blocks {
+        serde_json::json!({"model":format!("group/{group}"),"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}]})
+    } else {
+        serde_json::json!({"model":format!("group/{group}"),"input":text})
+    }
+}
+
+/// A valid request whose last turn carries only tool output, after history
+/// that holds secret markers.
+fn tool_only_body(route: &str) -> serde_json::Value {
+    if route == "/v1/messages" {
+        serde_json::json!({"model":"group/g","max_tokens":16,"messages":[
+            {"role":"user","content":"HISTORY-SECRET user question"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"TOOL-INPUT-SECRET"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"TOOL-RESULT-SECRET"}]}
+        ]})
+    } else {
+        serde_json::json!({"model":"group/g","input":[
+            {"type":"message","role":"user","content":"HISTORY-SECRET user question"},
+            {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"TOOL-INPUT-SECRET\"}"},
+            {"type":"function_call_output","call_id":"call_1","output":"TOOL-RESULT-SECRET"}
+        ]})
+    }
+}
+
+async fn classifier_matrix(protocol: &str, route: &'static str) {
+    let home = TempDir::new().unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let a = recording_upstream("a", Arc::clone(&log)).await;
+    let b = recording_upstream("b", Arc::clone(&log)).await;
+    let clf = classifier_upstream().await;
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let provider = |name: &str, url: SocketAddr| serde_json::json!({"name":name,"protocol":protocol,"base_url":format!("http://{url}"),"api_key":format!("synthetic-{name}"),"models":["m"]});
+    let rules = serde_json::json!([{"use":"b/m","intent":"followup"}]);
+    let targets = serde_json::json!([{"provider":"a","model":"m"},{"provider":"b","model":"m"}]);
+    let config = serde_json::json!({"schema_version":1,
+        "providers":{"a":provider("a",a.addr),"b":provider("b",b.addr),"clf":provider("clf",clf.addr)},
+        "groups":{
+            "g":{"name":"g","strategy":"failover","classifier":"clf/m","rules":rules,"targets":targets},
+            "plain":{"name":"plain","strategy":"failover","rules":rules,"targets":targets}
+        },"agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let (mut gw, addr) = gateway(home.path());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let label = |case: &str| format!("{protocol} {route} {case}");
+    let send = |body: serde_json::Value| {
+        let req = client.post(format!("http://{addr}{route}")).json(&body);
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    let calls = || clf.calls.lock().unwrap().len();
+    let last_hit = || log.lock().unwrap().last().map(|(_, n)| n.clone());
+    let hit_count = || log.lock().unwrap().len();
+
+    // A valid label routes to the rule target; a string and a text-block
+    // array both classify, one call per request.
+    for (i, blocks) in [false, true].into_iter().enumerate() {
+        let text = format!("valid rid:v{i}");
+        assert_eq!(
+            send(classify_body(route, "g", &text, blocks)).await,
+            200,
+            "{}",
+            label("valid")
+        );
+        assert_eq!(calls(), i + 1, "{}", label("valid calls"));
+        assert_eq!(
+            last_hit().as_deref(),
+            Some("b"),
+            "{}",
+            label("valid target")
+        );
+        let (head, body) = clf.calls.lock().unwrap()[i].clone();
+        assert!(body.contains(&text), "{} {body}", label("valid prompt"));
+        assert!(body.contains("followup"), "{}", label("labels offered"));
+        assert!(
+            !head.contains("x-magpie-intent"),
+            "{}",
+            label("intent header")
+        );
+        assert!(
+            head.contains("synthetic-clf"),
+            "{}",
+            label("classifier credential")
+        );
+        if protocol == "anthropic" {
+            assert!(
+                head.contains("anthropic-version"),
+                "{}",
+                label("anthropic-version")
+            );
+        }
+    }
+
+    // Unknown label and a classifier slower than its deadline both fall back
+    // to declaration order.
+    *clf.reply.lock().unwrap() = "mystery".into();
+    assert_eq!(
+        send(classify_body(route, "g", "unknown rid:u1", false)).await,
+        200
+    );
+    assert_eq!(calls(), 3, "{}", label("unknown calls"));
+    assert_eq!(
+        last_hit().as_deref(),
+        Some("a"),
+        "{}",
+        label("unknown target")
+    );
+    *clf.reply.lock().unwrap() = "followup".into();
+    clf.delay_ms.store(3_000, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        send(classify_body(route, "g", "timeout rid:t1", false)).await,
+        200
+    );
+    clf.delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(calls(), 4, "{}", label("timeout calls"));
+    assert_eq!(
+        last_hit().as_deref(),
+        Some("a"),
+        "{}",
+        label("timeout target")
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(2_900),
+        "{}",
+        label("timeout bound")
+    );
+
+    // A last turn with only tool output sends nothing to the classifier.
+    let before = hit_count();
+    assert_eq!(
+        send(tool_only_body(route)).await,
+        200,
+        "{}",
+        label("tool-only")
+    );
+    assert_eq!(calls(), 4, "{}", label("tool-only calls"));
+    assert_eq!(hit_count(), before + 1);
+    assert_eq!(
+        last_hit().as_deref(),
+        Some("a"),
+        "{}",
+        label("tool-only target")
+    );
+
+    // A valid group with intent rules but no classifier makes no call.
+    assert_eq!(
+        send(classify_body(route, "plain", "plain rid:p1", false)).await,
+        200
+    );
+    assert_eq!(calls(), 4, "{}", label("no classifier calls"));
+    assert_eq!(
+        last_hit().as_deref(),
+        Some("a"),
+        "{}",
+        label("no classifier target")
+    );
+
+    for (_, body) in clf.calls.lock().unwrap().iter() {
+        for secret in ["HISTORY-SECRET", "TOOL-INPUT-SECRET", "TOOL-RESULT-SECRET"] {
+            assert!(
+                !body.contains(secret),
+                "{} leaked {secret}",
+                label("privacy")
+            );
+        }
+    }
+    let _ = gw.kill();
+    let _ = gw.wait();
+}
+
+#[tokio::test]
+async fn messages_classifier_routes_valid_labels_and_falls_back_safely() {
+    classifier_matrix("anthropic", "/v1/messages").await;
+}
+
+#[tokio::test]
+async fn responses_classifier_routes_valid_labels_and_falls_back_safely() {
+    classifier_matrix("openai-responses", "/v1/responses").await;
+}
