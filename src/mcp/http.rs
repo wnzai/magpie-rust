@@ -187,6 +187,17 @@ impl Wire {
                 let endpoint = reqwest::Url::parse(&self.url).ok()
                     .and_then(|base| base.join(&data).ok())
                     .ok_or("invalid MCP SSE message endpoint")?;
+                let base = reqwest::Url::parse(&self.url).map_err(|_| "invalid MCP SSE URL")?;
+                if endpoint.scheme() != base.scheme()
+                    || endpoint.host_str() != base.host_str()
+                    || endpoint.port_or_known_default() != base.port_or_known_default()
+                    || endpoint.username() != base.username()
+                    || endpoint.password() != base.password()
+                    || endpoint.query().is_some()
+                    || endpoint.fragment().is_some()
+                {
+                    return Err("MCP SSE endpoint origin mismatch");
+                }
                 *self.endpoint.lock().unwrap() = Some(endpoint.to_string());
                 return Ok(());
             }
