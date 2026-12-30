@@ -33,6 +33,14 @@ fn label() -> String {
     s
 }
 fn executable() -> io::Result<PathBuf> {
+    // Preserve a package-manager entry point such as /opt/homebrew/bin/magpie-rust.
+    // current_exe() resolves the Cellar target and becomes invalid after cleanup.
+    if let Some(arg0) = env::args_os().next() {
+        let p = PathBuf::from(arg0);
+        if p.is_absolute() && fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(p);
+        }
+    }
     env::current_exe()
 }
 fn paths() -> (PathBuf, PathBuf, PathBuf) {
@@ -59,12 +67,13 @@ fn plist(_path: &Path, log: &Path, exe: &Path) -> String {
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>Label</key><string>{}</string><key>ProgramArguments</key><array><string>{}</string><string>up</string><string>--home</string><string>{}</string></array>
-<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string>
+<key>Label</key><string>{}</string><key>ProgramArguments</key><array><string>{}</string><string>serve</string><string>--home</string><string>{}</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer><key>EnvironmentVariables</key><dict><key>MAGPIE_RUST_HOME</key><string>{}</string><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict><key>StandardOutPath</key><string>{}</string><key>StandardErrorPath</key><string>{}</string>
 </dict></plist>
 "#,
         label(),
         exe.display(),
+        home.display(),
         home.display(),
         log.display(),
         log.display()
@@ -72,7 +81,7 @@ fn plist(_path: &Path, log: &Path, exe: &Path) -> String {
 }
 fn unit(exe: &Path) -> String {
     format!(
-        "[Unit]\nDescription=Magpie-Rust gateway\n\n[Service]\nExecStart={} up --home {}\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Magpie-Rust gateway\n\n[Service]\nType=simple\nExecStart={} serve --home {}\nRestart=always\nRestartSec=2\nEnvironment=PATH=/home/%u/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin\n\n[Install]\nWantedBy=default.target\n",
         exe.display(),
         home_dir().display()
     )
