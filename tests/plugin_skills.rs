@@ -1520,3 +1520,43 @@ fn skills_revoke_reports_pending_cleanup_for_symlinked_managed_target() {
         false
     );
 }
+
+#[test]
+fn skills_revoke_retries_orphaned_marker_after_partial_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    fs::create_dir_all(source.join("a")).unwrap();
+    fs::write(source.join("a/SKILL.md"), "---\nname: a\n---\nA\n").unwrap();
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    cli(
+        home,
+        &[
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ],
+        true,
+    );
+    let dir = home.join(".claude/skills/a");
+    fs::remove_file(dir.join("SKILL.md")).unwrap();
+    let revoke = cli(home, &["skills", "revoke", "--name", "reader"], true);
+    assert_eq!(revoke["cleanup_pending"], false);
+    assert!(!dir.join(".magpie-rust-owner.json").exists());
+}

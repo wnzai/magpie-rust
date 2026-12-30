@@ -498,8 +498,13 @@ fn cleanup_published(state_path: &Path, plugin: &str) -> (usize, bool) {
         let Ok(root) = agent_skill_root(state_path, client) else {
             continue;
         };
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                pending = true;
+                continue;
+            }
         };
         for item in entries.flatten() {
             let dir = item.path();
@@ -522,9 +527,20 @@ fn cleanup_published(state_path: &Path, plugin: &str) -> (usize, bool) {
                 continue;
             }
             let target = dir.join("SKILL.md");
-            let Ok(target_meta) = target.symlink_metadata() else {
-                pending = true;
-                continue;
+            let target_meta = match target.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if fs::remove_file(&marker).is_err() {
+                        pending = true;
+                    } else {
+                        removed += 1;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    pending = true;
+                    continue;
+                }
             };
             if target_meta.file_type().is_symlink() {
                 pending = true;
