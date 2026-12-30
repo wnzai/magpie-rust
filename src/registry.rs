@@ -983,6 +983,55 @@ impl RegistryStore {
             if enabled_targets.is_empty() {
                 return Err("empty_route_group");
             }
+            // Resolve nested members as complete child plans before applying
+            // the parent fallback order. This preserves each child's strategy
+            // (round-robin, usage, and its own failover) and keeps cycle/depth
+            // checks in the recursive resolver.
+            if group.targets.iter().any(|t| t.provider == "group") {
+                let mut targets: Vec<&GroupTarget> = group.targets.iter().collect();
+                if group.classifier.is_some() {
+                    for rule in &group.rules {
+                        if rule.matches(context) {
+                            let mut preferred = Vec::new();
+                            preferred.push(rule.target.as_str());
+                            preferred.extend(rule.more.iter().map(String::as_str));
+                            targets.sort_by_key(|target| {
+                                preferred
+                                    .iter()
+                                    .position(|s| *s == target.spec())
+                                    .unwrap_or(usize::MAX)
+                            });
+                            break;
+                        }
+                    }
+                }
+                let mut nested = Vec::new();
+                for target in targets {
+                    if target.provider == "group" {
+                        let Some((mut child, _)) = self.resolve_in_registry_with_context(
+                            reg,
+                            &format!("group/{}", target.model),
+                            usage,
+                            context,
+                        )?
+                        else {
+                            continue;
+                        };
+                        nested.append(&mut child);
+                    } else if let Some(provider) =
+                        reg.providers.get(&target.provider).filter(|p| p.enabled)
+                    {
+                        nested.push(Candidate {
+                            provider: provider.clone(),
+                            model: target.model.clone(),
+                            group: Some(group_name.to_owned()),
+                        });
+                    }
+                }
+                if !nested.is_empty() {
+                    return Ok(Some((nested, true)));
+                }
+            }
             if group.classifier.is_some() {
                 let mut preferred = Vec::new();
                 for rule in &group.rules {
