@@ -75,6 +75,7 @@ screen. To build installers headless, run `npx tauri build --ci` from `app/`.
    `mobile/android/AndroidManifest.xml`, match `android:versionName` and
    increment `android:versionCode` by one. Add `docs/releases/vX.Y.Z.md`,
    update `CHANGELOG.md`, and refresh `Cargo.lock` files.
+   Keep README download headings, installer commands and binary links pinned to the last verified release.
 2. Merge the release PR after CI passes, then tag `main`:
    `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. Wait for the Release workflow to create the GitHub Release, then run
@@ -82,6 +83,8 @@ screen. To build installers headless, run `npx tauri build --ci` from `app/`.
    [SIGNING.md](mobile/android/SIGNING.md)).
 4. Confirm the `android-apk` verification job, the Homebrew tap update
    (`wnzai/homebrew-tap`), and the Pages deployment.
+
+5. Run `python3 -B scripts/readme_release.py --promote` on main and submit the README changes as a follow-up PR. If assets are pending, retry after upload. CI checks public assets independently.
 
 PRs are welcome, including reports with a minimal plugin reproduction. In release notes, describe what changed for users, link the relevant PRs and call out any remaining limitations.
 
