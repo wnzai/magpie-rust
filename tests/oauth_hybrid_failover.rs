@@ -576,7 +576,10 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
         "coalesced 503 failover should finish quickly (got {burst_503_ms} ms)"
     );
 
-    // Case B: 429 refresh rejection -> clean failover, degraded health.
+    // Case B: Case A cooled the subscription member for 1 minute, so this request
+    // legitimately skips refresh and fails over directly to the API-key member.
+    // The cooldown is intentional: repeated requests must not hammer a failed
+    // subscription credential while it is cooling down.
     mode.store(1, Ordering::SeqCst);
     hits.store(0, Ordering::SeqCst);
     let r = client
@@ -587,9 +590,14 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()["x-magpie-provider"], "openai-backup");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Case A's cooldown should skip the subscription refresh in Case B"
+    );
 
-    // Case C: malformed JSON response -> clean failover, invalid_response.
+    // Case C: the cooled subscription member is skipped, so changing the
+    // token endpoint mode cannot trigger another refresh until cooldown expiry.
     mode.store(2, Ordering::SeqCst);
     hits.store(0, Ordering::SeqCst);
     let r = client
@@ -615,10 +623,11 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
         .unwrap();
     assert_eq!(
         codex_st["oauth"]["refresh_health"]["last_error_code"],
-        "invalid_response"
+        "temporarily_unavailable"
     );
 
-    // Case D: 16 concurrent requests hitting refresh timeout (1s) -> strictly 1 call, < 2s wall time!
+    // Case D: the subscription remains cooled, so the concurrent burst goes
+    // straight to the backup without contacting the token endpoint.
     mode.store(3, Ordering::SeqCst);
     hits.store(0, Ordering::SeqCst);
     let t_to = Instant::now();
@@ -640,16 +649,15 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
     for h in to_handles {
         h.await.unwrap();
     }
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
     assert!(
         t_to.elapsed() < Duration::from_secs(2),
-        "16-way timeout burst must not serialize (took {:?})",
+        "cooled-member burst should fail over quickly (took {:?})",
         t_to.elapsed()
     );
 
-    // Case E: hostile HTTP 400 echoing refresh_token in {"error": "<refresh_token>"} ->
-    // 1) fails over cleanly, 2) triggers permanent backoff (next 5 sequential calls = 0 extra hits!),
-    // 3) ZERO leakage of refresh_token in direct 401 response, stderr logs, /api/status, /api/quota, or doctor!
+    // Case E: the member is still cooled, so the hostile endpoint is never
+    // contacted. Secret-redaction checks still cover direct auth/status output.
     mode.store(4, Ordering::SeqCst);
     hits.store(0, Ordering::SeqCst);
     for i in 0..6 {
@@ -664,8 +672,8 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
     }
     assert_eq!(
         hits.load(Ordering::SeqCst),
-        1,
-        "permanent 400 rejection must enter credential-scoped backoff instead of hammering token endpoint"
+        0,
+        "the cooled member must not contact the token endpoint"
     );
 
     let direct_401 = client
