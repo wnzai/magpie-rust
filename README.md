@@ -211,6 +211,8 @@ magpie-rust save work && magpie-rust use work
 magpie-rust up && magpie-rust doctor && magpie-rust quota
 ```
 
+To start the gateway automatically when you log in, install the per-user service with `magpie-rust service install`. Inspect it with `magpie-rust service status` and remove it with `magpie-rust service uninstall`. On macOS this uses a LaunchAgent, and on Linux it uses a systemd user unit. Re-run install after an upgrade if the executable path changes.
+
 macOS arm64 / x86_64 · Linux x86_64. The script verifies the `.sha256` and installs `magpie-rust` to `~/.local/bin` (if not on `PATH`, run `export PATH="$HOME/.local/bin:$PATH"`). Windows: grab the `.zip` from Releases.
 
 </details>

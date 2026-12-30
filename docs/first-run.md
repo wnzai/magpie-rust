@@ -14,6 +14,8 @@ Windows builds lack Authenticode signatures. Gatekeeper, Smart App Control or ad
 
 Close your clients first. Run `magpie-rust setup` with your provider, then `magpie-rust doctor` and `magpie-rust quota`. For a local test with no keys, use the script below. It checks routing to a loopback server and byte-for-byte restoration of a temporary Codex config. To undo real client wiring, close clients, run `magpie-rust disconnect all`. Run `magpie-rust down` only if you started the gateway for this setup and no other clients use it. Keep backups if you edited files since connecting.
 
+For automatic startup, run `magpie-rust service install`; use `service status` to inspect registration and the listening port, and `service uninstall` to remove it. macOS uses a user LaunchAgent and Linux uses a systemd user unit. Run install again after an upgrade if the binary path changes.
+
 ## 中文
 
 [免安装体验](https://wnzai.github.io/magpie-rust/#live-demo) · [正式版下载](https://github.com/wnzai/magpie-rust/releases/latest)

@@ -25,6 +25,7 @@ mod registry;
 mod resume;
 mod routes;
 mod sessions;
+mod service;
 mod setup;
 mod share;
 mod slow;
@@ -112,6 +113,7 @@ Observe:
   quota       Show tokens, USD cost, cache savings, burn rate, quotas, and --watch monitor
   tail        Stream live sanitized request traces (-n, -f/--follow, --json, --errors-only)
   update      Check for stable updates and show upgrade instructions (alias: `upgrade`)
+  service     Install, uninstall, or inspect the per-user gateway service
 
 Options:
 {options}
@@ -169,6 +171,11 @@ enum Command {
     },
     /// Stop only the managed gateway.
     Down,
+    /// Install, uninstall, or inspect the per-user gateway service.
+    Service {
+        #[command(subcommand)]
+        command: service::ServiceCmd,
+    },
     /// Show gateway, client and recent traffic information.
     Status {
         #[arg(long)]
@@ -744,6 +751,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 | "disconnect"
                 | "reset"
                 | "down"
+                | "service"
                 | "update"
                 | "upgrade"
                 | "import-magpie"
@@ -896,8 +904,12 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             code
         }
         Command::Down => {
+            if service::installed() {
+                eprintln!("A user service is installed and may restart the gateway. Run `magpie-rust service uninstall` to disable it.");
+            }
             done(background::run(Command::Down, cli.home, false).map_err(|e| e.to_string()))
         }
+        Command::Service { command } => done(service::run(command)),
         Command::Status { json, offline } => {
             let code = done(
                 background::run(Command::Status { json, offline }, cli.home, false)
