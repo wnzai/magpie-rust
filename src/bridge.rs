@@ -6764,4 +6764,78 @@ mod tests {
             );
         }
     }
+
+    // yetone/magpie#11939: some Responses providers (Fireworks) stream the same
+    // reasoning twice, once as `reasoning_text` and once as `reasoning_summary_text`.
+    // The Messages bridge must emit one thinking stream, not interleaved pairs.
+    #[tokio::test]
+    async fn responses_reasoning_text_and_summary_channels_do_not_duplicate_thinking() {
+        let events = [
+            json!({"type":"response.created","response":{"id":"resp_dup","model":"fw","status":"in_progress"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+            json!({"type":"response.reasoning_summary_part.added","output_index":0,"item_id":"rs_1","summary_index":0,"part":{"type":"summary_text","text":""}}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","content_index":0,"delta":"go "}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs_1","summary_index":0,"delta":"go "}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","content_index":0,"delta":"go "}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs_1","summary_index":0,"delta":"go "}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_1","content_index":0,"delta":"now"}),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":"rs_1","summary_index":0,"delta":"now"}),
+            json!({"type":"response.reasoning_text.done","output_index":0,"item_id":"rs_1","content_index":0,"text":"go go now"}),
+            json!({"type":"response.reasoning_summary_text.done","output_index":0,"item_id":"rs_1","summary_index":0,"text":"go go now"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1",
+                "summary":[{"type":"summary_text","text":"go go now"}],
+                "content":[{"type":"reasoning_text","text":"go go now"}]}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","output_index":1,"item_id":"msg_1","content_index":0,"delta":"48"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"48"}]}}),
+            json!({"type":"response.completed","response":{"id":"resp_dup","model":"fw","status":"completed",
+                "usage":{"input_tokens":5,"output_tokens":7}}}),
+        ];
+        let sse: String = events
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect();
+        let validated: Vec<_> = sse::validated(
+            futures_util::stream::iter([Ok(Bytes::from(sse))]),
+            sse::Mode::Responses,
+            |reason| panic!("unexpected SSE validation error: {reason}"),
+        )
+        .collect()
+        .await;
+        assert!(validated.iter().all(Result::is_ok));
+        let out: String = messages_from_responses_stream(futures_util::stream::iter(validated))
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .map(|c| String::from_utf8(c.unwrap().bytes.to_vec()).unwrap())
+            .collect();
+        let thinking: String = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<V>(d).ok())
+            .filter(|v| v["delta"]["type"] == "thinking_delta")
+            .map(|v| v["delta"]["thinking"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(thinking, "go go now", "{out}");
+        assert!(out.contains("\"text\":\"48\""), "{out}");
+        assert!(out.contains("event: message_stop"), "{out}");
+
+        // Non-streaming: a reasoning item carrying both `summary` and `content`
+        // becomes exactly one thinking block.
+        let ant = messages_from_responses_answer(json!({
+            "id": "resp_dup", "model": "fw", "status": "completed",
+            "output": [
+                {"type":"reasoning","id":"rs_1",
+                 "summary":[{"type":"summary_text","text":"go go now"}],
+                 "content":[{"type":"reasoning_text","text":"go go now"}]},
+                {"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"48"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 7}
+        }))
+        .unwrap();
+        let blocks = ant["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "{ant}");
+        assert_eq!(blocks[0]["thinking"], "go go now");
+        assert_eq!(blocks[1]["text"], "48");
+    }
 }

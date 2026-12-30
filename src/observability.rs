@@ -128,6 +128,9 @@ pub struct CooldownStatus {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Set when only this model is cooling down (a model-scoped 429), not the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub reason: String,
     pub retry_after_seconds: u64,
     pub remaining_seconds: u64,
@@ -153,6 +156,12 @@ pub fn cooldown_key(provider: &str, key_slot: Option<(usize, usize)>) -> String 
         Some((slot, total)) => format!("{provider}#key{slot}/{total}"),
         None => provider.to_owned(),
     }
+}
+
+/// Cooldown key for one model on a provider or multi-key slot, used when a
+/// 429 refuses only that model's quota pool.
+pub fn model_cooldown_key(provider: &str, model: &str, key_slot: Option<(usize, usize)>) -> String {
+    cooldown_key(&format!("{provider}/{model}"), key_slot)
 }
 
 fn parse_http_month(mon: &str) -> Option<u32> {
@@ -292,17 +301,20 @@ impl CooldownStore {
         provider: &str,
         account: Option<&str>,
         group: Option<&str>,
+        model: Option<&str>,
         headers: &HeaderMap,
     ) -> Option<CooldownStatus> {
-        self.record_429_at(key, provider, account, group, headers, now_unix_ms())
+        self.record_429_at(key, provider, account, group, model, headers, now_unix_ms())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_429_at(
         &self,
         key: &str,
         provider: &str,
         account: Option<&str>,
         group: Option<&str>,
+        model: Option<&str>,
         headers: &HeaderMap,
         now_ms: u128,
     ) -> Option<CooldownStatus> {
@@ -315,6 +327,7 @@ impl CooldownStore {
             provider: provider.to_owned(),
             account: account.map(str::to_owned),
             group: group.map(str::to_owned),
+            model: model.map(str::to_owned),
             reason: "http_429".to_owned(),
             retry_after_seconds,
             remaining_seconds: retry_after_seconds,
@@ -1268,7 +1281,7 @@ mod tests {
         h.insert("retry-after", HeaderValue::from_static("60"));
 
         let rec = store
-            .record_429_at("acct-a", "acct-a", None, Some("pool"), &h, now)
+            .record_429_at("acct-a", "acct-a", None, Some("pool"), None, &h, now)
             .expect("cooldown recorded");
         assert_eq!(rec.retry_after_seconds, 60);
         assert_eq!(store.remaining_ms_at("acct-a", now + 15_000), Some(45_000));

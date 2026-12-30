@@ -4362,15 +4362,34 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         drop(parsed_json_body);
         drop(raw_json_index);
         drop(body);
-        let original_cooldown_keys: Vec<String> = prepared
+        // Each candidate cools down either as a whole account or, after a
+        // model-scoped 429, only for its model; both keys are checked.
+        let original_cooldown_keys: Vec<(String, String)> = prepared
             .iter()
             .map(|c| {
                 let is_plugin = c.provider_name == "plugin" && !reg_snap.plugin_routes.is_empty();
                 let obs_provider =
                     observability_provider_key(&c.provider_name, &c.model, &c.target, is_plugin);
-                observability::cooldown_key(&obs_provider, c.key_slot)
+                (
+                    observability::cooldown_key(&obs_provider, c.key_slot),
+                    observability::model_cooldown_key(&obs_provider, &c.model, c.key_slot),
+                )
             })
             .collect();
+        let cooldown_remaining_ms = |keys: &(String, String)| -> Option<(String, u64)> {
+            let account = state
+                .cooldowns
+                .remaining_ms(&keys.0)
+                .map(|ms| (keys.0.clone(), ms));
+            let model = state
+                .cooldowns
+                .remaining_ms(&keys.1)
+                .map(|ms| (keys.1.clone(), ms));
+            match (account, model) {
+                (Some(a), Some(m)) => Some(if a.1 >= m.1 { a } else { m }),
+                (a, m) => a.or(m),
+            }
+        };
         if is_group || prepared.len() > 1 {
             let mut ready = Vec::with_capacity(prepared.len());
             let mut cooling: Vec<(String, u64)> = Vec::new();
@@ -4384,9 +4403,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     .key_slot
                     .map(|(slot, total)| format!("key{slot}/{total}"))
             };
-            for cand in prepared {
-                let ck = observability::cooldown_key(&cand.provider_name, cand.key_slot);
-                if let Some(rem_ms) = state.cooldowns.remaining_ms(&ck) {
+            for (cand, keys) in prepared.into_iter().zip(&original_cooldown_keys) {
+                if let Some((ck, rem_ms)) = cooldown_remaining_ms(keys) {
                     let rem_secs = rem_ms.div_ceil(1_000).max(1);
                     skipped_targets.push(format!("{ck}:cooldown_{rem_secs}s"));
                     cooling.push((ck, rem_ms));
@@ -4885,12 +4903,39 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         .rate_limits
                         .observe_headers(&obs_provider, response.headers());
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                        let ck = observability::cooldown_key(&obs_provider, cand_key_slot);
+                        // A 429 that refuses only this model's quota pool cools
+                        // down provider+model, so the account's other models keep
+                        // serving (yetone/magpie#11935). The body is replayed.
+                        let mut model_scoped = false;
+                        if response.headers().contains_key("retry-after")
+                            && !cand_model.is_empty()
+                            && !response_media_type(response.headers())
+                                .starts_with("text/event-stream")
+                        {
+                            let (replayed, peeked) = routes::peek_error_body(
+                                response,
+                                Duration::from_secs(timeout_secs),
+                            )
+                            .await;
+                            response = replayed;
+                            model_scoped =
+                                peeked.is_some_and(|b| routes::model_scoped_limit(&b, &cand_model));
+                        }
+                        let ck = if model_scoped {
+                            observability::model_cooldown_key(
+                                &obs_provider,
+                                &cand_model,
+                                cand_key_slot,
+                            )
+                        } else {
+                            observability::cooldown_key(&obs_provider, cand_key_slot)
+                        };
                         if let Some(cd) = state.cooldowns.record_429(
                             &ck,
                             &obs_provider,
                             cand_ctx.account.as_deref(),
                             cand_group_name.as_deref(),
+                            model_scoped.then_some(cand_model.as_str()),
                             response.headers(),
                         ) {
                             paths::write_stderr_line(json!({
@@ -4899,6 +4944,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 "provider": cd.provider,
                                 "account": cd.account,
                                 "group": cd.group,
+                                "model": cd.model,
                                 "retry_after_seconds": cd.retry_after_seconds,
                             }));
                         }
@@ -5007,7 +5053,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     {
                         let all_rem: Option<Vec<u64>> = original_cooldown_keys
                             .iter()
-                            .map(|k| state.cooldowns.remaining_ms(k))
+                            .map(|k| cooldown_remaining_ms(k).map(|(_, ms)| ms))
                             .collect();
                         if let Some(rems) = all_rem
                             && let Some(min_ms) = rems.into_iter().min()
