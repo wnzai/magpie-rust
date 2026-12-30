@@ -1212,10 +1212,7 @@ fn luhn_valid(digits: &[u8]) -> bool {
         sum += v;
         double = !double;
     }
-    #[allow(clippy::manual_is_multiple_of)]
-    {
-        sum % 10 == 0
-    }
+    sum % 10 == 0
 }
 
 // ---------- SSE streaming restoration ----------

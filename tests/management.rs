@@ -6241,8 +6241,7 @@ fn kill9_cleans_stale_live_gateways_and_leases_while_preserving_live_and_concurr
         assert_eq!(
             list_names(&live_dir),
             vec!["keep.txt".to_owned()],
-            "cmd {:?} must remove stale live-gateway files and keep unrelated files",
-            cmd_args
+            "cmd {cmd_args:?} must remove stale live-gateway files and keep unrelated files"
         );
         assert!(!cfg_dir.join("magpie-rust.pid").exists());
         assert!(!cfg_dir.join("magpie-rust.listen").exists());

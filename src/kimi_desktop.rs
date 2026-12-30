@@ -44,7 +44,7 @@ pub fn validate(options: &Value, caps: &Value) -> Result<Options> {
         Value::Null => None,
         v => {
             let n = integer(v).filter(|n| *n > 0).ok_or(INVALID)?;
-            if !integer(&caps["contextWindow"]).is_some_and(|max| n <= max) {
+            if integer(&caps["contextWindow"]).is_none_or(|max| n > max) {
                 return Err("unsupported_context_length");
             }
             Some(n)

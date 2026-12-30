@@ -2277,11 +2277,10 @@ pub fn run(
                     }
                 } else if unverified_listener {
                     println!(
-                        "? Unknown  http://{}  (unverified service responded on port; ownership by this home could not be confirmed)",
-                        addr
+                        "? Unknown  http://{addr}  (unverified service responded on port; ownership by this home could not be confirmed)"
                     );
                 } else {
-                    println!("✗ Stopped  http://{}", addr);
+                    println!("✗ Stopped  http://{addr}");
                 }
                 if let Some(notice) = data["stale_cleanup_notice"].as_str() {
                     println!("  · {notice}");
