@@ -91,6 +91,8 @@ jobs:
         run: |
           set -euo pipefail
           brew tap wnzai/tap https://github.com/wnzai/homebrew-tap.git
+          formula_version=$(brew info --json=v2 --formula wnzai/tap/magpie-rust | python3 -c 'import json, re, sys; version = json.load(sys.stdin)["formulae"][0]["versions"]["stable"]; assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version); print(version)')
+          test -n "$formula_version"
           brew install --formula wnzai/tap/magpie-rust
-          test "$(magpie-rust --version)" = "magpie-rust 0.14.9"
+          test "$(magpie-rust --version)" = "magpie-rust $formula_version"
           brew test wnzai/tap/magpie-rust
