@@ -1879,7 +1879,7 @@ struct PreparedCandidate {
 #[derive(Debug)]
 enum PrepError {
     Auth(&'static str),
-    MissingCredential(Option<String>),
+    MissingCredential(String),
     ResponsesReject(&'static str, &'static str),
     BridgeReject(&'static str, &'static str),
     Translate,
@@ -1888,14 +1888,11 @@ enum PrepError {
 impl PrepError {
     fn describe(&self) -> (&'static str, String) {
         match self {
-            Self::Auth(r) => (r, "provider authentication configuration is invalid".to_owned()),
-            Self::MissingCredential(env) => (
-                "missing_provider_credential",
-                match env {
-                    Some(name) => format!("provider API key environment variable {name} is not set. Set it and restart the gateway."),
-                    None => "provider API key is missing. Configure the provider key and restart the gateway.".to_owned(),
-                },
+            Self::Auth(r) => (
+                r,
+                "provider authentication configuration is invalid".to_owned(),
             ),
+            Self::MissingCredential(detail) => ("missing_provider_credential", detail.clone()),
             Self::ResponsesReject(r, d) | Self::BridgeReject(r, d) => (r, (*d).to_owned()),
             Self::Translate => (
                 "bridge_translation_failed",
@@ -2274,14 +2271,47 @@ fn allows_keyless_loopback(cand: &registry::Candidate) -> bool {
 }
 
 fn missing_credential(cand: &registry::Candidate) -> PrepError {
-    PrepError::MissingCredential(
-        cand.provider
-            .api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned),
-    )
+    let mut names = Vec::new();
+    let mut blank_api_key_env = false;
+    fn push_env(raw: &str, names: &mut Vec<String>, blank: &mut bool) {
+        let trimmed = raw.trim();
+        let name = trimmed
+            .strip_prefix("env:")
+            .or_else(|| trimmed.strip_prefix('$'))
+            .map(str::trim);
+        if let Some(name) = name {
+            if name.is_empty() {
+                *blank = true;
+            } else if !names.iter().any(|existing| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    if let Some(raw) = cand.provider.api_key_env.as_deref() {
+        if raw.trim().is_empty() {
+            blank_api_key_env = true;
+        } else if !names.iter().any(|existing| existing == raw.trim()) {
+            names.push(raw.trim().to_owned());
+        }
+    }
+    if let Some(raw) = cand.provider.api_key.as_deref() {
+        push_env(raw, &mut names, &mut blank_api_key_env);
+    }
+    for raw in &cand.provider.api_keys {
+        push_env(raw, &mut names, &mut blank_api_key_env);
+    }
+    let detail = if !names.is_empty() {
+        format!(
+            "provider API key environment variable(s) {} are not set. Set them and restart the gateway.",
+            names.join(", ")
+        )
+    } else if blank_api_key_env {
+        "provider api_key_env is blank. Configure a non-empty environment variable name and restart the gateway.".to_owned()
+    } else {
+        "provider API key is missing. Configure the provider key and restart the gateway."
+            .to_owned()
+    };
+    PrepError::MissingCredential(detail)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4266,11 +4296,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 )
                                     .into_response()
                             }
-                            Some(PrepError::MissingCredential(env)) => {
-                                let detail = match env {
-                                    Some(name) => format!("provider API key environment variable {name} is not set. Set it and restart the gateway."),
-                                    None => "provider API key is missing. Configure the provider key and restart the gateway.".to_owned(),
-                                };
+                            Some(PrepError::MissingCredential(detail)) => {
                                 log(
                                     route,
                                     StatusCode::UNAUTHORIZED,
@@ -7268,7 +7294,8 @@ mod credential_regression_tests {
         let oauth = oauth::OAuthManager::new(None);
         let mut cand = candidate(Protocol::Openai, AuthMode::ApiKey, "http://127.0.0.1:1");
         cand.provider.api_key_env = None;
-        cand.provider.api_keys = vec!["env:MAGPIE_TEST_MISSING_KEY".into()];
+        cand.provider.api_key = Some("env:MISSING_A".into());
+        cand.provider.api_keys = vec!["env:MISSING_A".into(), "$MISSING_B".into()];
         let result = prepare_candidates_for_target(
             "/v1/chat/completions",
             "/v1/chat/completions",
@@ -7281,7 +7308,28 @@ mod credential_regression_tests {
             &sessions,
             &oauth,
         );
-        assert!(matches!(result, Err(PrepError::MissingCredential(_))));
+        let err = match result {
+            Ok(_) => panic!("loopback env key pool was accepted"),
+            Err(err) => err,
+        };
+        let (code, detail) = err.describe();
+        assert_eq!(code, "missing_provider_credential");
+        assert!(detail.contains("MISSING_A") && detail.contains("MISSING_B"));
+        assert!(!detail.contains("env:MISSING_A"));
+    }
+
+    #[test]
+    fn blank_api_key_env_has_actionable_diagnostic() {
+        let mut cand = candidate(
+            Protocol::Openai,
+            AuthMode::ApiKey,
+            "https://upstream.invalid",
+        );
+        cand.provider.api_key_env = Some("   ".into());
+        let err = missing_credential(&cand);
+        let (code, detail) = err.describe();
+        assert_eq!(code, "missing_provider_credential");
+        assert!(detail.contains("api_key_env") && detail.contains("blank"));
     }
 
     #[test]
