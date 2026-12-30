@@ -1367,3 +1367,64 @@ fn skills_publish_updates_managed_files_and_preserves_user_edits_on_revoke() {
     assert_eq!(fs::read(&target).unwrap(), b"user-owned\n");
     assert!(!home.join(".codex/skills/pdf/SKILL.md").exists());
 }
+
+#[test]
+fn skills_publish_never_claims_unowned_or_symlinked_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let plugin = home.join("reader");
+    write_reader_plugin(&plugin, true);
+    trust_and_enable(home, "reader", &plugin, true);
+    let source = home.join("library");
+    write_synthetic_skills(&source);
+    cli(
+        home,
+        &[
+            "skills",
+            "import",
+            "--name",
+            "reader",
+            source.to_str().unwrap(),
+        ],
+        true,
+    );
+    let target = home.join(".claude/skills/pdf/SKILL.md");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, fs::read(source.join("pdf/SKILL.md")).unwrap()).unwrap();
+    let out = command(home)
+        .args([
+            "skills",
+            "publish",
+            "--name",
+            "reader",
+            "--clients",
+            "claude",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "same-content unowned file must not be claimed"
+    );
+    fs::remove_file(&target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source.join("pdf/SKILL.md"), &target).unwrap();
+    #[cfg(unix)]
+    {
+        let out = command(home)
+            .args([
+                "skills",
+                "publish",
+                "--name",
+                "reader",
+                "--clients",
+                "claude",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "symlinked skill path must be refused"
+        );
+    }
+}

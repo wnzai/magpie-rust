@@ -426,38 +426,67 @@ fn agent_skill_root(state_path: &Path, client: &str) -> Result<PathBuf> {
 
 fn publish_snapshot(
     state_path: &Path,
+    plugin: &str,
     skills: &[ImportedSkill],
     clients: &[String],
 ) -> Result<usize> {
-    let mut written = 0;
+    struct Plan {
+        target: PathBuf,
+        marker: PathBuf,
+        bytes: Vec<u8>,
+        owner: String,
+    }
+    let mut plans = Vec::new();
     for client in clients {
         let root = agent_skill_root(state_path, client)?;
-        fs::create_dir_all(&root).map_err(|_| "cannot create agent skills directory")?;
         for skill in skills {
             let dir = root.join(&skill.name);
-            fs::create_dir_all(&dir).map_err(|_| "cannot create agent skill directory")?;
             let target = dir.join("SKILL.md");
-            let marker = dir.join(".magpie-rust-sha256");
-            let bytes = skill.text.as_bytes();
-            if let Ok(existing) = fs::read(&target) {
-                if existing != bytes {
-                    let old = fs::read_to_string(&marker).ok();
-                    let actual = format!("{:x}", Sha256::digest(&existing));
-                    if old.as_deref() != Some(actual.as_str()) {
-                        return Err("agent skill conflicts with a local modification");
-                    }
-                    paths::write_atomic(&target, bytes, false, Some(0o600))
-                        .map_err(|_| "cannot update agent skill")?;
-                }
-            } else {
-                paths::write_atomic(&target, bytes, true, Some(0o600))
-                    .map_err(|_| "cannot write agent skill")?;
+            let marker = dir.join(".magpie-rust-owner.json");
+            if target.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                || marker.symlink_metadata().is_ok_and(|m| m.is_symlink())
+            {
+                return Err("agent skill path is a symlink");
             }
-            let digest = format!("{:x}", Sha256::digest(bytes));
-            paths::write_atomic(&marker, digest.as_bytes(), false, Some(0o600))
-                .map_err(|_| "cannot write agent skill marker")?;
-            written += 1;
+            let bytes = skill.text.as_bytes().to_vec();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            let owner = json!({"plugin":plugin,"client":client,"sha256":digest}).to_string();
+            if let Ok(existing) = fs::read(&target) {
+                let owned = fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .is_some_and(|meta| {
+                        meta["plugin"] == plugin
+                            && meta["client"] == client.as_str()
+                            && meta["sha256"] == format!("{:x}", Sha256::digest(&existing))
+                    });
+                if existing != bytes && !owned {
+                    return Err("agent skill conflicts with a local modification");
+                }
+                if existing == bytes && !owned {
+                    return Err("agent skill already exists without Magpie-Rust ownership");
+                }
+            }
+            plans.push(Plan {
+                target,
+                marker,
+                bytes,
+                owner,
+            });
         }
+    }
+    let mut written = 0;
+    for plan in plans {
+        let dir = plan
+            .target
+            .parent()
+            .ok_or("cannot locate agent skill directory")?;
+        fs::create_dir_all(dir).map_err(|_| "cannot create agent skill directory")?;
+        paths::write_atomic(&plan.target, &plan.bytes, false, Some(0o600))
+            .map_err(|_| "cannot write agent skill")?;
+        paths::write_atomic(&plan.marker, plan.owner.as_bytes(), false, Some(0o600))
+            .map_err(|_| "cannot write agent skill marker")?;
+        written += 1;
     }
     Ok(written)
 }
@@ -572,10 +601,17 @@ pub(super) fn edit(state_path: &Path, entries: &mut Registry, command: Command) 
                             for skill in &skills {
                                 let dir = root.join(&skill.name);
                                 let target = dir.join("SKILL.md");
-                                let marker = dir.join(".magpie-rust-sha256");
+                                let marker = dir.join(".magpie-rust-owner.json");
                                 if let (Ok(existing), Ok(marked)) =
                                     (fs::read(&target), fs::read_to_string(&marker))
-                                    && marked == format!("{:x}", Sha256::digest(&existing))
+                                    && serde_json::from_str::<Value>(&marked).ok().is_some_and(
+                                        |meta| {
+                                            meta["plugin"] == plugin.name
+                                                && meta["client"] == client
+                                                && meta["sha256"]
+                                                    == format!("{:x}", Sha256::digest(&existing))
+                                        },
+                                    )
                                 {
                                     let _ = fs::remove_file(target);
                                     let _ = fs::remove_file(marker);
@@ -658,7 +694,7 @@ pub(super) fn edit(state_path: &Path, entries: &mut Registry, command: Command) 
                 .as_ref()
                 .ok_or("plugin has no Library snapshot")?;
             let skills = load_verified_snapshot(state_path, grant)?;
-            let written = publish_snapshot(state_path, &skills, &clients)?;
+            let written = publish_snapshot(state_path, &plugin.name, &skills, &clients)?;
             Ok(
                 json!({"name": plugin.name, "action": "skills_published", "clients": clients, "count": skills.len(), "written": written}),
             )
