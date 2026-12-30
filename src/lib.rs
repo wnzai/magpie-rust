@@ -22,10 +22,12 @@ mod plugin;
 mod pricing;
 mod privacy;
 mod registry;
+mod resume;
 mod routes;
 mod sessions;
 mod setup;
 mod share;
+mod slow;
 mod sse;
 mod status;
 mod task;
@@ -373,6 +375,27 @@ struct Config {
         hide_env_values = true
     )]
     upstream_proxy: Option<upstream_proxy::UpstreamProxy>,
+    /// Resume a passthrough SSE reply cut off after it started: ask the same provider
+    /// once, then the next same-protocol group member, with the partial answer sent back.
+    #[arg(long, env = "MAGPIE_RUST_STREAM_RESUME", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
+    stream_resume: bool,
+    /// Move a group member to the back when its output speed stays below this many
+    /// tokens per second. 0 (default) turns slow-member protection off.
+    #[arg(long, env = "MAGPIE_RUST_SLOW_MEMBER_TPS", default_value_t = 0.0, value_parser = parse_tps)]
+    slow_member_tps: f64,
+    /// Seconds a member must stay below `--slow-member-tps` before it is moved back.
+    #[arg(long, env = "MAGPIE_RUST_SLOW_MEMBER_SECS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(0..=86_400))]
+    slow_member_secs: u64,
+    /// Seconds a slow member stays at the back before a probe request measures it again.
+    #[arg(long, env = "MAGPIE_RUST_SLOW_MEMBER_COOLDOWN_SECS", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    slow_member_cooldown_secs: u64,
+}
+
+fn parse_tps(raw: &str) -> Result<f64, String> {
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && (0.0..=100_000.0).contains(&v) => Ok(v),
+        _ => Err("expected tokens per second between 0 and 100000".to_owned()),
+    }
 }
 
 fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
@@ -606,6 +629,7 @@ struct Gateway {
     requests: Arc<status::Recent>,
     rate_limits: Arc<observability::RateLimitStore>,
     cooldowns: Arc<observability::CooldownStore>,
+    slow: Arc<slow::Store>,
     health: Vec<Arc<status::Health>>,
     history: Mutex<routes::History>,
     registry: Arc<registry::RegistryStore>,
@@ -632,7 +656,9 @@ impl Gateway {
 
 pub fn run_cli(bin_name: &'static str) -> ExitCode {
     // Migrate legacy environment variables before reading any settings.
-    // SAFETY: runs on the main thread before any runtime or threads exist.
+    // SAFETY: runs before any runtime or worker threads exist. `main` may run
+    // this on a larger-stack thread while the original thread only waits in
+    // `join`, so nothing else reads or writes the environment concurrently.
     unsafe { legacy::migrate_env_vars() };
     // Resolve the isolation root before reading any settings.
     let mut args = std::env::args_os().skip(1);
@@ -1108,6 +1134,11 @@ async fn serve(
         privacy: Arc::new(privacy::PrivacyVault::with_literals(std::mem::take(
             &mut config.privacy_literals,
         ))),
+        slow: Arc::new(slow::Store::new(slow::Settings {
+            tps: config.slow_member_tps,
+            sustain: Duration::from_secs(config.slow_member_secs),
+            cooldown: Duration::from_secs(config.slow_member_cooldown_secs),
+        })),
         config,
         listen: address,
         started: Instant::now(),
@@ -4347,6 +4378,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // Filled by the provider/group path: where a cut passthrough reply may be
+    // resumed (chosen member first, then the next same-protocol members), and
+    // the member key a streaming reply's speed is sampled under.
+    let mut resume_targets: Vec<resume::Target> = Vec::new();
+    let mut slow_key: Option<String> = None;
     let (
         upstream_outcome,
         active_mode,
@@ -4454,6 +4490,42 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 );
             }
             prepared = ready;
+        }
+        // Slow-member protection (opt-in): members whose output speed stayed
+        // below the threshold go to the back of the group. When every member
+        // is slow the order is unchanged. A member whose cooldown ended is
+        // probed in the background and stays at the back until it passes.
+        if is_group && state.slow.enabled() && prepared.len() > 1 {
+            let mut fast = Vec::with_capacity(prepared.len());
+            let mut slow_back = Vec::new();
+            for cand in prepared {
+                let key = format!("{}/{}", cand.provider_name, cand.model);
+                match state.slow.standing(&key) {
+                    slow::Standing::Ready => fast.push(cand),
+                    standing => {
+                        if matches!(standing, slow::Standing::NeedsProbe) {
+                            state.slow.spawn_probe(
+                                state.client.clone(),
+                                slow::Probe {
+                                    key: key.clone(),
+                                    url: cand.target.clone(),
+                                    path: cand.path.clone(),
+                                    headers: cand.headers.clone(),
+                                    model: cand.model.clone(),
+                                },
+                                Duration::from_secs(state.config.upstream_timeout_secs),
+                            );
+                        }
+                        skipped_targets.push(format!("{key}:slow_output"));
+                        slow_back.push(cand);
+                    }
+                }
+            }
+            if fast.is_empty() {
+                skipped_targets.retain(|t| !t.ends_with(":slow_output"));
+            }
+            fast.extend(slow_back);
+            prepared = fast;
         }
         let mut idx = 0usize;
         let mut local_attempts = 0u32;
@@ -5505,6 +5577,41 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         };
         let (resp, chosen_idx, ctx) = chosen_response;
         let chosen = &prepared[chosen_idx];
+        if is_group && state.slow.enabled() {
+            slow_key = Some(format!("{}/{}", chosen.provider_name, chosen.model));
+        }
+        if state.config.stream_resume && chosen.mode.is_none() && !chosen.codex_collect_sse {
+            let resume_target = |c: &PreparedCandidate| {
+                let mut headers = c.headers.clone();
+                headers.remove(header::CONTENT_LENGTH);
+                Url::parse(&format!(
+                    "{}{}",
+                    c.target.as_str().trim_end_matches('/'),
+                    c.path
+                ))
+                .ok()
+                .map(|url| resume::Target {
+                    label: c.provider_name.clone(),
+                    url,
+                    headers,
+                    body: c.body.clone(),
+                })
+            };
+            resume_targets.extend(resume_target(chosen));
+            if let Some(next) = prepared[chosen_idx + 1..].iter().find(|c| {
+                c.mode.is_none()
+                    && c.path == chosen.path
+                    && c.oauth_cfg.is_none()
+                    && !c.codex_collect_sse
+                    && !is_target_using_unreachable_proxy(
+                        &state.upstream_proxy,
+                        &c.target,
+                        &unreachable_proxies,
+                    )
+            }) {
+                resume_targets.extend(resume_target(next));
+            }
+        }
         let is_codex_oauth = chosen
             .oauth_cfg
             .as_ref()
@@ -6251,6 +6358,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     }
                     state.history.lock().unwrap().current =
                         Some(target.origin().ascii_serialization());
+                    // Same-protocol passthrough: a cut reply may be resumed on
+                    // this upstream with the same headers and body.
+                    if state.config.stream_resume
+                        && active_mode.is_none()
+                        && parts.method == Method::POST
+                        && let Ok(url) = Url::parse(&format!(
+                            "{}{}",
+                            target.as_str().trim_end_matches('/'),
+                            req_path
+                        ))
+                    {
+                        let mut headers = req_headers.clone();
+                        headers.remove(header::CONTENT_LENGTH);
+                        resume_targets.push(resume::Target {
+                            label: target.origin().ascii_serialization(),
+                            url,
+                            headers,
+                            body: req_body.clone(),
+                        });
+                    }
                     break (
                         UpstreamOutcome::Streaming(response, decoding),
                         target.origin().ascii_serialization(),
@@ -6942,6 +7069,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         sse_mode,
                         report_error.clone(),
                     );
+                    let events = match slow_key.filter(|_| status.is_success()) {
+                        Some(key) => futures_util::future::Either::Left(slow::measure_stream(
+                            events,
+                            Arc::clone(&state.slow),
+                            key,
+                        )),
+                        None => futures_util::future::Either::Right(events),
+                    };
                     let vault = privacy_on.then(|| Arc::clone(&state.privacy));
                     if vault.is_some() {
                         for name in [
@@ -7001,7 +7136,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Some(bridge::Mode::GeminiToChat) => {
                                 finish_sse!(gemini::from_openai_chat_stream(events))
                             }
-                            None => finish_sse!(events),
+                            None => match resume::Proto::from_sse(sse_mode)
+                                .filter(|_| status.is_success())
+                            {
+                                Some(proto) => {
+                                    let plan = (!resume_targets.is_empty()).then(|| resume::Plan {
+                                        client: state.client.clone(),
+                                        targets: std::mem::take(&mut resume_targets),
+                                        header_timeout: idle_timeout,
+                                        idle_timeout,
+                                    });
+                                    finish_sse!(resume::stream(events, proto, plan))
+                                }
+                                None => finish_sse!(events),
+                            },
                         }
                     }
                 } else {

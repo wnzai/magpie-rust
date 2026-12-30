@@ -8,11 +8,15 @@ use tokio::{
 
 fn cli(home: &TempDir, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
-    cmd.env_clear()
-        .arg("--home")
-        .arg(home.path())
-        .arg("mcp")
-        .args(args);
+    // With HOME cleared, `std::env::home_dir()` falls back to the passwd
+    // entry, so the probe would find the real user's managed Bun
+    // (~/.magpie-rust-bun) and actually start the plugin. Pin HOME to the
+    // temporary directory so "no Bun" stays true on machines that ran
+    // `plugin host setup-bun`.
+    cmd.env_clear();
+    #[cfg(unix)]
+    cmd.env("HOME", home.path());
+    cmd.arg("--home").arg(home.path()).arg("mcp").args(args);
     // Windows expands %SystemRoot% in registered DLL paths when opening sockets.
     #[cfg(windows)]
     cmd.env(
