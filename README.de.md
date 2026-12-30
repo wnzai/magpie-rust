@@ -464,7 +464,7 @@ Bei 429 vermuten Clients eine Ratenbegrenzung, wiederholen Anfragen oder verberg
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | Port belegt. Beende den anderen Prozess oder ändere Port und Client-URL. `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | Entferne das abschließende `/v1`. `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | Starte den Zielserver oder korrigiere die URL. Für weitere Versuche `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 1048576 ...` | Kürze den Verlauf oder erhöhe das Limit (erste Claude-Code-Anfrage ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
+| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Kürze den Verlauf oder erhöhe das Limit (erste Claude-Code-Anfrage ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | Budget verbraucht. Verwende eine neue ID oder erhöhe die Limits. `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | Vier identische Anfragen in 2 s. Prüfe die Wiederholungsschleife, erhöhe das Limit oder deaktiviere die Prüfung. `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | Prüfe Wert und Anzahl der Header. `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -497,7 +497,7 @@ Priorität in absteigender Reihenfolge — CLI → `MAGPIE_RUST_*` → `$MAGPIE_
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | erforderlich |
 | `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off` (Standard: direkt; `env` für `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` oder `http://`/`https://`-URL, kein SOCKS, Loopback immer direkt, per `up` persistent) |
-| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
+| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 33,554,432 (32 MiB) |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |
 | `--duplicate-window-ms` | `MAGPIE_RUST_DUPLICATE_WINDOW_MS` | 2,000 (0 deaktiviert) |

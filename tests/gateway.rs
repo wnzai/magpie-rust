@@ -134,7 +134,7 @@ async fn mock(request: Request) -> Response {
     match request.uri().path() {
         "/prefix/v1/chat/completions" => {
             let (parts, body) = request.into_parts();
-            let body = to_bytes(body, 65536).await.unwrap();
+            let body = to_bytes(body, 3 * 1024 * 1024).await.unwrap();
             let _: Value = serde_json::from_slice(&body).unwrap();
             (
                 StatusCode::CREATED,
@@ -342,6 +342,39 @@ async fn blocks_repeated_requests() {
             .unwrap()
             .status(),
         StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn default_limit_forwards_large_messages_and_reports_oversize() {
+    let gateway = Gateway::start(&[]).await;
+    let client = client();
+    let payload =
+        json!({"model":"m","messages":[{"role":"user","content":"x".repeat(2 * 1024 * 1024)}]})
+            .to_string();
+    let send = |body| {
+        client
+            .post(gateway.url("/v1/chat/completions?mock=yes"))
+            .bearer_auth("mock")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let response = send(payload.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.bytes().await.unwrap(), payload);
+
+    let over = send("x".repeat(33_554_433)).await.unwrap();
+    assert_eq!(over.status(), StatusCode::BAD_REQUEST);
+    let body = assert_rejection(
+        over,
+        json!({"reason":"request_bytes_exceeded","estimate":33554433,"limit":33554432}),
+    )
+    .await;
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("33554433 bytes") && message.contains("limit of 33554432"),
+        "{message}"
     );
 }
 

@@ -464,7 +464,7 @@ cd app && npm ci && npx tauri build
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | 포트가 사용 중입니다. 기존 프로세스를 중지하거나 포트와 클라이언트 URL을 변경하세요. `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | 끝의 `/v1`을 제거하세요. `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | 업스트림을 시작하거나 URL을 수정하세요. 재시도 예시 `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 1048576 ...` | 대화를 요약하거나 한도를 늘리세요(Claude Code 첫 요청만 약 90 KB). `--max-request-bytes` ≤ 64 MiB |
+| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | 대화를 요약하거나 한도를 늘리세요(Claude Code 첫 요청만 약 90 KB). `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | 작업 한도를 소진했습니다. 새 ID를 쓰거나 한도를 늘리세요. `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | 2초 안에 같은 본문이 4번 전송됐습니다. 재시도 루프를 점검하고 한도를 높이거나 검사를 끄세요. `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | 헤더 값과 중복 여부를 확인하세요. `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -497,7 +497,7 @@ cargo run --release --locked --example overhead -- target/release/magpie-rust
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | 필수 |
 | `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off` (기본은 직접 연결; `env`로 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY` 사용 또는 `http://`/`https://` URL 지정, SOCKS 미지원, 루프백은 항상 우회, `up`에서 영속화) |
-| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 1,048,576 |
+| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 33,554,432 (32 MiB) |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 |
 | `--duplicate-window-ms` | `MAGPIE_RUST_DUPLICATE_WINDOW_MS` | 2,000 (0이면 해제) |
