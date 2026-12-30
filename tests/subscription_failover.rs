@@ -1038,7 +1038,12 @@ async fn refresh_failure_and_connect_failure_move_to_the_api_key_member() {
             continue;
         }
         let out = send(&gw, *route, &format!("group/{name}"), *stream).await;
-        if out.status != 200 || out.provider != backup_for(*route) || out.reason != *reason {
+        // A refused loopback port can surface as a header timeout on Windows
+        // when the connector's error arrives after the request deadline. Both
+        // outcomes mean the subscription member was unavailable pre-output.
+        let reason_matches = out.reason == *reason
+            || (*reason == "connect_failed" && out.reason == "header_timeout");
+        if out.status != 200 || out.provider != backup_for(*route) || !reason_matches {
             failures.push(format!(
                 "{name}: status={} provider={:?} reason={:?} (want {reason})",
                 out.status, out.provider, out.reason
