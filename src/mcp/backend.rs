@@ -180,8 +180,24 @@ impl Backend {
             Target::Stdio { argv } => {
                 Wire::Stdio(stdio::Wire::spawn(argv, self.lifetime.clone(), self.hub)?)
             }
-            Target::Http { url, bearer_env } => {
-                Wire::Http(Arc::new(http::Wire::new(url, bearer_env.as_deref())?))
+            Target::Http {
+                url,
+                bearer_env,
+                oauth_token_env,
+                oauth_refresh_env,
+                oauth_token_url,
+                oauth_client_id,
+                sse,
+            } => {
+                Wire::Http(Arc::new(http::Wire::new(
+                    url,
+                    bearer_env.as_deref(),
+                    oauth_token_env.as_deref(),
+                    oauth_refresh_env.as_deref(),
+                    oauth_token_url.as_deref(),
+                    oauth_client_id.as_deref(),
+                    *sse,
+                )?))
             }
         };
         let mut session = Session {

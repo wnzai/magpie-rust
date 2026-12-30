@@ -15,13 +15,28 @@ use tokio_util::io::StreamReader;
 pub(super) struct Wire {
     client: Client,
     url: String,
+    sse: bool,
+    endpoint: Mutex<Option<String>>,
     bearer: Option<HeaderValue>,
+    oauth_token: Mutex<Option<HeaderValue>>,
+    oauth_refresh_env: Option<String>,
+    oauth_token_url: Option<String>,
+    oauth_client_id: Option<String>,
+    refreshing: tokio::sync::Mutex<()>,
     session: Mutex<Option<HeaderValue>>,
     expired: AtomicBool,
 }
 
 impl Wire {
-    pub fn new(url: &str, bearer_env: Option<&str>) -> Result<Self> {
+    pub fn new(
+        url: &str,
+        bearer_env: Option<&str>,
+        oauth_token_env: Option<&str>,
+        oauth_refresh_env: Option<&str>,
+        oauth_token_url: Option<&str>,
+        oauth_client_id: Option<&str>,
+        sse: bool,
+    ) -> Result<Self> {
         let proxy = crate::upstream_proxy::UpstreamProxy::load_effective().unwrap_or_default();
         let client = proxy
             .apply_to_builder(
@@ -43,10 +58,34 @@ impl Wire {
                 Ok(header)
             })
             .transpose()?;
+        let oauth_token = oauth_token_env
+            .map(|key| {
+                let value = match std::env::var(key) {
+                    Ok(value) => value,
+                    Err(_) if oauth_refresh_env.is_some() => return Ok(None),
+                    Err(_) => return Err("missing MCP OAuth access token"),
+                };
+                if value.is_empty() {
+                    return Err("empty MCP OAuth access token");
+                }
+                let mut header = HeaderValue::from_str(&format!("Bearer {value}"))
+                    .map_err(|_| "invalid MCP OAuth access token")?;
+                header.set_sensitive(true);
+                Ok(Some(header))
+            })
+            .transpose()?
+            .flatten();
         Ok(Self {
             client,
             url: url.into(),
+            sse,
+            endpoint: Mutex::new(None),
             bearer,
+            oauth_token: Mutex::new(oauth_token),
+            oauth_refresh_env: oauth_refresh_env.map(str::to_owned),
+            oauth_token_url: oauth_token_url.map(str::to_owned),
+            oauth_client_id: oauth_client_id.map(str::to_owned),
+            refreshing: tokio::sync::Mutex::new(()),
             session: Mutex::new(None),
             expired: AtomicBool::new(false),
         })
@@ -57,12 +96,15 @@ impl Wire {
     }
 
     fn request(&self, method: Method, version: Option<&str>) -> reqwest::RequestBuilder {
+        let url = self.endpoint.lock().unwrap().clone().unwrap_or_else(|| self.url.clone());
         let mut req = self
             .client
-            .request(method, &self.url)
+            .request(method, url)
             .header("Accept", "application/json, text/event-stream");
         if let Some(bearer) = &self.bearer {
             req = req.header("Authorization", bearer);
+        } else if let Some(token) = self.oauth_token.lock().unwrap().as_ref() {
+            req = req.header("Authorization", token);
         }
         if let Some(version) = version {
             req = req.header("MCP-Protocol-Version", version);
@@ -74,22 +116,30 @@ impl Wire {
     }
 
     async fn post(&self, version: Option<&str>, msg: &Value) -> Result<Response> {
+        if self.sse && self.endpoint.lock().unwrap().is_none() {
+            self.open_sse().await?;
+        }
         let body = serde_json::to_vec(msg).map_err(|_| "cannot encode MCP request")?;
-        let res = self
-            .request(Method::POST, version)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| {
-                if err.is_timeout() {
-                    "MCP request timed out"
-                } else if err.is_connect() {
-                    "MCP HTTP connection refused"
-                } else {
-                    "MCP HTTP connection failed"
-                }
-            })?;
+        let mut retried = false;
+        let res = loop {
+            let sent_token = self.oauth_token.lock().unwrap().clone();
+            let result = self
+                .request(Method::POST, version)
+                .header("Content-Type", "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .map_err(|err| {
+                    if err.is_timeout() { "MCP request timed out" }
+                    else if err.is_connect() { "MCP HTTP connection refused" }
+                    else { "MCP HTTP connection failed" }
+                })?;
+            if result.status() != StatusCode::UNAUTHORIZED || retried || self.oauth_refresh_env.is_none() {
+                break result;
+            }
+            self.refresh_token(sent_token.as_ref()).await?;
+            retried = true;
+        };
         if matches!(
             res.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -112,6 +162,62 @@ impl Wire {
             *self.session.lock().unwrap() = Some(id.clone());
         }
         Ok(res)
+    }
+
+    async fn open_sse(&self) -> Result<()> {
+        let response = self.client.get(&self.url)
+            .header("Accept", "text/event-stream")
+            .send().await.map_err(|_| "MCP SSE connection failed")?;
+        if !response.status().is_success() { return Err("MCP SSE endpoint rejected"); }
+        let stream = response.bytes_stream().map_err(std::io::Error::other);
+        let mut body = BufReader::new(StreamReader::new(stream)).take((MAX_FRAME + 1) as u64);
+        let mut data = String::new();
+        let mut event = String::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = body.read_until(b'\n', &mut line).await.map_err(|_| "MCP SSE stream interrupted")?;
+            if n == 0 || body.limit() == 0 { return Err("MCP SSE endpoint event missing"); }
+            let line = line.strip_suffix(b"\n").unwrap_or(&line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = std::str::from_utf8(line).map_err(|_| "invalid MCP SSE endpoint")?;
+            if let Some(value) = line.strip_prefix("event:") { event = value.trim().to_owned(); }
+            else if let Some(value) = line.strip_prefix("data:") { data.push_str(value.trim_start()); }
+            else if line.is_empty() && event == "endpoint" {
+                let endpoint = reqwest::Url::parse(&self.url).ok()
+                    .and_then(|base| base.join(&data).ok())
+                    .ok_or("invalid MCP SSE message endpoint")?;
+                *self.endpoint.lock().unwrap() = Some(endpoint.to_string());
+                return Ok(());
+            }
+        }
+    }
+
+    async fn refresh_token(&self, sent_token: Option<&HeaderValue>) -> Result<()> {
+        let _guard = self.refreshing.lock().await;
+        // Another request may have refreshed while this one waited.
+        if self.oauth_refresh_env.is_none() {
+            return Err("MCP HTTP authorization required");
+        }
+        if sent_token.is_some() && self.oauth_token.lock().unwrap().as_ref() != sent_token {
+            return Ok(());
+        }
+        let refresh_env = self.oauth_refresh_env.as_deref().unwrap();
+        let refresh = std::env::var(refresh_env).map_err(|_| "missing MCP OAuth refresh token")?;
+        if refresh.is_empty() { return Err("empty MCP OAuth refresh token"); }
+        let endpoint = self.oauth_token_url.as_deref().ok_or("missing MCP OAuth token endpoint")?;
+        let client_id = self.oauth_client_id.as_deref().ok_or("missing MCP OAuth client ID")?;
+        let response = self.client.post(endpoint)
+            .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", client_id)])
+            .send().await.map_err(|_| "MCP OAuth refresh failed")?;
+        if !response.status().is_success() { return Err("MCP OAuth refresh rejected"); }
+        let bytes = response.bytes().await.map_err(|_| "invalid MCP OAuth response")?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid MCP OAuth response")?;
+        let token = body["access_token"].as_str().filter(|s| !s.is_empty()).ok_or("MCP OAuth response has no access token")?;
+        let mut header = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| "invalid MCP OAuth access token")?;
+        header.set_sensitive(true);
+        *self.oauth_token.lock().unwrap() = Some(header);
+        Ok(())
     }
 
     pub async fn notify(&self, version: &str, msg: Value) -> Result<()> {
