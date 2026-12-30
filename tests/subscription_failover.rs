@@ -167,6 +167,8 @@ enum Fault {
     Forbidden,
     Deactivated,
     UsageLimit,
+    Budget422,
+    Bad422,
     ServerError,
     BadGateway,
     Overloaded,
@@ -183,6 +185,8 @@ impl Fault {
             Fault::Forbidden => "403",
             Fault::Deactivated => "deactivated",
             Fault::UsageLimit => "usage_limit",
+            Fault::Budget422 => "budget_422",
+            Fault::Bad422 => "bad_422",
             Fault::ServerError => "500",
             Fault::BadGateway => "502",
             Fault::Overloaded => "503",
@@ -255,6 +259,14 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
         (Fault::UsageLimit, Kind::Gemini) => (
             429,
             json!({"error": {"code": 429, "message": "You have exhausted your capacity on this model. Your quota will reset after 1h.", "status": "RESOURCE_EXHAUSTED"}}),
+        ),
+        (Fault::Budget422, _) => (
+            422,
+            json!({"error": {"code": "budget_exceeded", "message": "Budget has been exceeded"}}),
+        ),
+        (Fault::Bad422, _) => (
+            422,
+            json!({"error": {"code": "invalid_parameter", "message": "invalid input"}}),
         ),
         (Fault::ServerError, _) => (500, json!({"error": {"message": "internal error"}})),
         (Fault::BadGateway, _) => (502, json!({"error": {"message": "bad gateway"}})),
@@ -893,6 +905,84 @@ async fn account_credential_and_quota_failures_move_to_the_api_key_member() {
     let m = build_matrix(&cases, None).await;
     let failures = run_cases(&m, &cases).await;
     report(&m, cases.len(), &failures);
+}
+
+/// A subscription that reports an exhausted budget as HTTP 422 is cooled down
+/// after the first failover, so a concurrent follow-up goes directly to the
+/// API-key member. A regular validation 422 is forwarded and never cools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn budget_422_cools_member_but_validation_422_does_not() {
+    for (fault, expect_backup, expect_reason) in [
+        (Fault::Budget422, true, "quota_exhausted"),
+        (Fault::Bad422, false, ""),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let primary = spawn_subscription(Kind::Claude).await;
+        *primary.fault.lock().unwrap() = fault;
+        let (backup, backup_hits) = spawn_backup().await;
+        for (name, protocol, addr, model) in [
+            ("primary-key", "anthropic", primary.addr, "m"),
+            ("backup-key", "openai", backup, "m"),
+        ] {
+            run_ok(
+                home.path(),
+                &[
+                    "provider",
+                    "add",
+                    name,
+                    "--protocol",
+                    protocol,
+                    "--base-url",
+                    &format!("http://{addr}"),
+                    "--api-key",
+                    "sk-test",
+                    "--models",
+                    model,
+                ],
+            );
+        }
+        run_ok(
+            home.path(),
+            &[
+                "group",
+                "add",
+                "quota-422",
+                "models=primary-key/m,backup-key/m",
+                "routing=failover",
+            ],
+        );
+        let gw = Gateway::start(home.path(), &[]).await;
+        let before = backup_hits.load(Ordering::SeqCst);
+        let first = send(&gw, Route::Chat, "group/quota-422", false).await;
+        assert_eq!(first.status, if expect_backup { 200 } else { 422 });
+        if expect_backup {
+            assert_eq!(first.provider, "backup-key");
+        }
+        assert_eq!(first.reason, expect_reason);
+        assert_eq!(
+            backup_hits.load(Ordering::SeqCst) > before,
+            expect_backup,
+            "fault={fault:?} unexpectedly changed backup traffic"
+        );
+        let cooled = cooldown_keys(&gw).await;
+        assert_eq!(
+            cooled
+                .iter()
+                .any(|(key, reason)| key == "primary-key" && reason == "quota_exhausted"),
+            expect_backup,
+            "fault={fault:?} cooldown state mismatch"
+        );
+
+        if expect_backup {
+            *primary.fault.lock().unwrap() = Fault::Ok;
+            let before = backup_hits.load(Ordering::SeqCst);
+            let second = send(&gw, Route::Chat, "group/quota-422", false).await;
+            assert_eq!(second.status, 200);
+            assert_eq!(second.provider, "backup-key");
+            assert!(backup_hits.load(Ordering::SeqCst) > before);
+            assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 /// A subscription upstream's 5xx, a wrong endpoint (404) or a missed header

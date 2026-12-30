@@ -5185,10 +5185,29 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         next_meta.as_ref().is_some_and(|(np, nks, _)| {
                             *np == cand_provider_name && *nks != cand_key_slot
                         });
+                    let mut model_scoped_422 = false;
                     let (response, reason) =
                         if (is_group || allow_5xx_replay || next_is_same_provider_key)
                             && next_meta.is_some()
                         {
+                            // A few providers use 422 for a model's exhausted quota pool.
+                            // Keep the body replayable while checking that wording so the
+                            // cooldown does not unnecessarily sideline the account's other
+                            // models.
+                            if status_code == 422
+                                && !response_media_type(response.headers())
+                                    .starts_with("text/event-stream")
+                            {
+                                let (replayed, peeked) = routes::peek_error_body(
+                                    response,
+                                    Duration::from_secs(timeout_secs),
+                                )
+                                .await;
+                                response = replayed;
+                                model_scoped_422 = peeked.as_deref().is_some_and(|body| {
+                                    routes::model_scoped_limit(body, &cand_model)
+                                });
+                            }
                             routes::classify_for_failover(
                                 response,
                                 next_is_same_provider_key || subscription_failover,
@@ -5198,6 +5217,40 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         } else {
                             (response, None)
                         };
+                    // Some subscription APIs report an exhausted allowance as HTTP 422
+                    // instead of 429.  The classifier only marks that response when its
+                    // bounded body contains quota wording, so ordinary parameter 422s
+                    // remain untouched.  Persist the same account cooldown used by the
+                    // subscription failover path before trying the next member.
+                    if status_code == 422 && reason == Some("quota_exhausted") {
+                        let key = if model_scoped_422 {
+                            observability::model_cooldown_key(
+                                &cand_provider_name,
+                                &cand_model,
+                                cand_key_slot,
+                            )
+                        } else {
+                            observability::cooldown_key(&cand_provider_name, cand_key_slot)
+                        };
+                        let cd = state.cooldowns.record_failure(
+                            &key,
+                            &cand_provider_name,
+                            cand_ctx.account.as_deref(),
+                            cand_group_name.as_deref(),
+                            "quota_exhausted",
+                            subscription_cooldown_ms("quota_exhausted"),
+                        );
+                        paths::write_stderr_line(json!({
+                            "event": "account_cooldown",
+                            "key": cd.key,
+                            "provider": cd.provider,
+                            "account": cd.account,
+                            "group": cd.group,
+                            "model": model_scoped_422.then_some(cand_model.clone()),
+                            "reason": cd.reason,
+                            "retry_after_seconds": cd.retry_after_seconds,
+                        }));
+                    }
                     if let (Some((next_provider, next_key_slot, next_target)), Some(reason)) =
                         (&next_meta, reason)
                     {
