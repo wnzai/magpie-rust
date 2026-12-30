@@ -9,7 +9,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Notify},
 };
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
@@ -17,6 +17,7 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 pub(super) struct Wire {
     output: mpsc::Sender<Value>,
     pending: Pending,
+    closed: Arc<Notify>,
     // Closing this channel interrupts a writer blocked on a full subprocess pipe.
     _stop: oneshot::Sender<()>,
 }
@@ -89,6 +90,8 @@ impl Wire {
         let stdout = child.stdout.take().ok_or("missing MCP stdout")?;
         let (output, rx) = mpsc::channel(64);
         let (stop, stopped) = oneshot::channel();
+        let closed = Arc::new(Notify::new());
+        let finished = closed.clone();
         let pending = Pending::default();
         let replies = pending.clone();
         let replies_to_server = output.downgrade();
@@ -119,12 +122,21 @@ impl Wire {
                 let _ = child.kill().await;
             }
             drop(lifetime);
+            finished.notify_waiters();
         });
         Ok(Self {
             output,
             pending,
+            closed,
             _stop: stop,
         })
+    }
+
+    pub async fn wait_closed(&self) {
+        if self.output.is_closed() {
+            return;
+        }
+        self.closed.notified().await;
     }
 
     pub fn closed(&self) -> bool {

@@ -195,7 +195,15 @@ impl Backend {
             tools: std::sync::Mutex::new(None),
             lifetime: self.lifetime.clone(),
         };
-        session.initialize().await?;
+        if let Err(error) = session.initialize().await {
+            if let Wire::Stdio(wire) = &session.wire {
+                // A timed-out initialize drops the wire and asks its child
+                // task to terminate. Wait for that task before another
+                // connection can be attempted, preventing duplicate starts.
+                wire.wait_closed().await;
+            }
+            return Err(error);
+        }
         let session = Arc::new(session);
         *slot = Some(session.clone());
         Ok(session)
