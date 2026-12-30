@@ -5,6 +5,15 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Mid-reply stream resume (`--stream-resume`, off by default)** — When a same-protocol Chat Completions, Anthropic Messages or Responses stream is cut after the client received part of the reply, the gateway asks the same provider once more with the partial answer sent back, then the next same-protocol routing-group member, and forwards only the new text.
+- **Slow-member protection (`--slow-member-tps`, off by default)** — A group member whose output speed stays below the threshold for `--slow-member-secs` (default 300) moves to the back of the group for `--slow-member-cooldown-secs` (default 600). A small probe request must reach the threshold before it returns. Benched members appear under `slow_members` in `/api/status`.
+
+### Changed
+
+- A same-protocol stream cut after the reply started now ends with an explicit `upstream_stream_cut` error event before the connection closes, instead of a bare disconnect.
+
 ### Fixed
 
 - **Model-scoped HTTP 429 cooldown** — A 429 with `Retry-After` whose body refuses only one model's quota pool (Antigravity's `individual quota reached` / `third-party quota reached`, `exhausted your capacity on this model`, or an error that names the requested model) now cools down only that provider and model. The account's other models keep serving instead of being skipped until the reset. Account-wide 429s still cool down the whole provider. `/api/status` cooldown entries carry `model` for model-scoped cooldowns.
