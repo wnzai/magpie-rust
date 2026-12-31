@@ -743,28 +743,63 @@ pub(crate) fn prepare(
         return None;
     }
     let key = bearer(saved.key_env.as_deref()).ok()?;
-    // Only translate for a model whose catalog explicitly declared Chat.
-    // Older routes without protocol metadata retain their native endpoint.
-    let (path, mode, body, streaming) = if route == "/v1/messages"
-        && saved.protocol.as_deref() == Some("chat")
-    {
-        let value = crate::prepare_value_with_model(body, parsed_json.as_deref(), model, false)?;
-        let (translated, stream) =
-            crate::bridge::request_from_value_with_caps(value, reg.plugin_model_caps.get(model))
-                .ok()?;
-        (
-            "/v1/chat/completions",
-            Some(crate::bridge::Mode::MessagesToChat),
-            translated,
-            stream,
-        )
-    } else {
-        (
+    use crate::bridge::{self, Mode};
+    // A bare catalog ID is not evidence of a particular wire protocol.
+    // Only translate explicit pairs and keep the host's dedicated Bearer key.
+    let value = || crate::prepare_value_with_model(body, parsed_json.as_deref(), model, false);
+    let caps = reg.plugin_model_caps.get(model);
+    let (path, mode, body, streaming, include_usage) = match (route, saved.protocol.as_deref()) {
+        ("/v1/messages", Some("chat")) => {
+            let (translated, stream) = bridge::request_from_value_with_caps(value()?, caps).ok()?;
+            (
+                "/v1/chat/completions",
+                Some(Mode::MessagesToChat),
+                translated,
+                stream,
+                false,
+            )
+        }
+        ("/v1/messages", Some("responses")) => {
+            let (translated, stream) =
+                bridge::messages_to_responses_request_from_value(&value()?, caps).ok()?;
+            (
+                "/v1/responses",
+                Some(Mode::MessagesToResponses),
+                translated,
+                stream,
+                false,
+            )
+        }
+        ("/v1/chat/completions", Some("messages")) => {
+            let (translated, stream, usage) = bridge::chat_request_from_value(&value()?).ok()?;
+            (
+                "/v1/messages",
+                Some(Mode::ChatToMessages),
+                translated,
+                stream,
+                usage,
+            )
+        }
+        ("/v1/responses", Some("messages")) => {
+            // The local session store has no caller namespace.
+            let sessions = caller.is_none().then_some(state.sessions.as_ref());
+            let (translated, stream) =
+                bridge::responses_request_with_sessions_from_value(&value()?, sessions).ok()?;
+            (
+                "/v1/messages",
+                Some(Mode::ResponsesToMessages),
+                translated,
+                stream,
+                false,
+            )
+        }
+        _ => (
             route,
             None,
             crate::rewrite_model_from(body, parsed_json, raw_idx, model, true)?,
             false,
-        )
+            false,
+        ),
     };
     Some(PreparedCandidate {
         route_leaf: None,
@@ -781,6 +816,6 @@ pub(crate) fn prepare(
         body,
         headers: crate::openai_bridge_headers(&key, None)?,
         streaming,
-        include_usage: false,
+        include_usage,
     })
 }

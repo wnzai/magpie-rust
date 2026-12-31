@@ -1880,3 +1880,152 @@ async fn messages_to_declared_chat_plugin_uses_native_chat_and_restores_reply() 
     gw.kill().await.unwrap();
     upstream.abort();
 }
+
+#[tokio::test]
+async fn declared_plugin_protocols_translate_at_the_gateway() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let models: Vec<_> = ["messages", "responses"]
+        .into_iter()
+        .map(|protocol| {
+            json!({
+                "object":"model","id":format!("lab/{protocol}"),"magpie_protocol":protocol,
+                "magpie_label":protocol,"owned_by":"lab"
+            })
+        })
+        .collect();
+    let catalog = json!({"object":"list","has_more":false,"data":models});
+    fn events(frames: &[Value]) -> axum::response::Response {
+        let mut out = String::new();
+        for frame in frames {
+            let kind = frame["type"].as_str().unwrap();
+            out.push_str(&format!("event: {kind}\ndata: {frame}\n\n"));
+        }
+        ([("content-type", "text/event-stream")], out).into_response()
+    }
+    let messages = |headers: HeaderMap, Json(body): Json<Value>| async move {
+        assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+        assert!(!headers.contains_key("x-api-key"));
+        assert_eq!(body["model"], "lab/messages");
+        assert!(body["messages"].to_string().contains("ask"));
+        if body["stream"] == true {
+            return events(&[
+                json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"lab/messages","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"answer"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
+                json!({"type":"message_stop"}),
+            ]);
+        }
+        Json(
+            json!({"id":"msg_1","type":"message","role":"assistant","model":"lab/messages",
+            "content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn",
+            "usage":{"input_tokens":9,"output_tokens":4}}),
+        )
+        .into_response()
+    };
+    let responses = |headers: HeaderMap, Json(body): Json<Value>| async move {
+        assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+        assert!(!headers.contains_key("x-api-key"));
+        assert_eq!(body["model"], "lab/responses");
+        assert!(body["input"].to_string().contains("ask"));
+        let reply = json!({"id":"resp_1","object":"response","status":"completed","model":"lab/responses",
+            "output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"answer"}]}],
+            "usage":{"input_tokens":9,"output_tokens":4,"total_tokens":13}});
+        if body["stream"] == true {
+            return events(&[
+                json!({"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","model":"lab/responses","output":[]}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","id":"msg_1","content":[]}}),
+                json!({"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}),
+                json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"answer"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":reply["output"][0]}),
+                json!({"type":"response.completed","response":reply}),
+            ]);
+        }
+        Json(reply).into_response()
+    };
+    let app = Router::new()
+        .route("/v1/models", get(move || async move { Json(catalog) }))
+        .route("/v1/messages", post(messages))
+        .route("/v1/responses", post(responses));
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for model in ["lab/messages", "lab/responses"] {
+        plugin(
+            root,
+            &[
+                "add",
+                "--gateway",
+                &origin,
+                "--key-env",
+                "MAGPIE_PLUGIN_TEST_KEY",
+                "--model",
+                model,
+            ],
+            true,
+        )
+        .await;
+    }
+    let (mut gw, _logs, base) = start_gateway(root, &[]).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let turns = json!([{"role":"user","content":"ask"}]);
+    for (path, request, reply, usage) in [
+        (
+            "chat/completions",
+            json!({"model":"plugin/lab/messages","messages":turns,"max_tokens":32}),
+            "/choices/0/message/content",
+            "prompt_tokens",
+        ),
+        (
+            "responses",
+            json!({"model":"plugin/lab/messages","input":"ask","max_output_tokens":32,"store":false}),
+            "/output/0/content/0/text",
+            "input_tokens",
+        ),
+        (
+            "messages",
+            json!({"model":"plugin/lab/responses","messages":turns,"max_tokens":32}),
+            "/content/0/text",
+            "input_tokens",
+        ),
+    ] {
+        let response = client
+            .post(format!("{base}/v1/{path}"))
+            .header("x-api-key", "synthetic-client")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let result = response.json::<Value>().await.unwrap();
+        assert_eq!(result.pointer(reply), Some(&json!("answer")), "{path}");
+        assert_eq!(result["usage"][usage], 9, "{path}");
+        let mut stream = request;
+        stream["stream"] = json!(true);
+        let terminal = match path {
+            "messages" => "message_stop",
+            "responses" => "response.completed",
+            _ => "[DONE]",
+        };
+        let response = client
+            .post(format!("{base}/v1/{path}"))
+            .json(&stream)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let text = response.text().await.unwrap();
+        assert!(
+            text.contains("answer") && text.contains(terminal),
+            "{path}: {text}"
+        );
+    }
+    gw.kill().await.unwrap();
+    upstream.abort();
+}
