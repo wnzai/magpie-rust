@@ -23,19 +23,26 @@ fn unpack_distinguishes_main_entries_offline_pages_and_unsupported_services() {
             .output()
             .unwrap()
     };
-    for (name, main, service, missing_asset, status) in [
-        ("main", true, false, false, "bun_entry"),
-        ("service", true, true, false, "bun_entry"),
-        ("offline", false, false, false, "offline_page"),
-        ("missing", false, false, true, "unsupported_page"),
+    for (name, entry, service, missing_asset, status) in [
+        ("main", Some("main"), false, false, "bun_entry"),
+        ("service", Some("main"), true, false, "bun_entry"),
+        ("service-index", Some("index"), true, false, "bun_entry"),
+        ("service-only", None, true, false, "error"),
+        ("offline", None, false, false, "offline_page"),
+        ("missing", None, false, true, "unsupported_page"),
     ] {
         let mut manifest =
             json!({"name":name,"version":"1.0.0","magpie":{"page":{"file":"page.html"}}});
-        if main {
+        if entry == Some("main") {
             manifest["main"] = json!("entry.js");
         }
+        let entry_file = if entry == Some("index") {
+            "index.js"
+        } else {
+            "entry.js"
+        };
         if service {
-            manifest["magpie"]["page"]["service"] = json!("entry.js");
+            manifest["magpie"]["page"]["service"] = json!(entry_file);
         }
         let page = if missing_asset {
             "<script src='missing.js'></script>"
@@ -44,11 +51,12 @@ fn unpack_distinguishes_main_entries_offline_pages_and_unsupported_services() {
         };
         let package = manifest.to_string();
         let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let module_path = format!("package/{entry_file}");
         for (path, contents) in [
             ("package/package.json", package.as_str()),
             ("package/page.html", page),
             (
-                "package/entry.js",
+                module_path.as_str(),
                 "throw new Error('fixture must stay static');",
             ),
         ] {
@@ -71,6 +79,18 @@ fn unpack_distinguishes_main_entries_offline_pages_and_unsupported_services() {
             "--dir",
             name,
         ]);
+        if status == "error" {
+            assert!(!out.status.success());
+            let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert!(
+                error["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("page service is unsupported")
+            );
+            assert!(!home.join(name).exists());
+            continue;
+        }
         assert!(out.status.success());
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(result["action"], "unpacked_for_review");
@@ -78,10 +98,14 @@ fn unpack_distinguishes_main_entries_offline_pages_and_unsupported_services() {
         assert_eq!(result["compatibility"]["status"], status);
         assert_eq!(
             result["source"]["manifest"]["executable"]["entry_source"],
-            if main { json!("main") } else { Value::Null }
+            json!(entry)
         );
         let next = result["next"].as_str().unwrap();
-        assert_eq!(next.contains("plugin host page"), status == "offline_page");
+        assert_eq!(
+            next.contains("plugin add offline@1.0.0"),
+            status == "offline_page"
+        );
+        assert!(!next.contains("plugin host page"));
         assert_eq!(next.contains("page service is unsupported"), service);
         if missing_asset {
             assert_eq!(next, result["source"]["page_preview_error"]);
@@ -90,13 +114,38 @@ fn unpack_distinguishes_main_entries_offline_pages_and_unsupported_services() {
         let checked: Value = serde_json::from_slice(&checked.stdout).unwrap();
         assert_eq!(checked["items"][0]["status"], status);
         assert_eq!(checked["executed"], false);
+        assert_eq!(
+            checked["items"][0]["next"]
+                .as_str()
+                .unwrap()
+                .contains("page service is unsupported"),
+            service
+        );
 
         let sha = result["source"]["sha256"].as_str().unwrap();
         let store = home.join(".config/magpie-rust/plugin-packages");
+        let output = format!("{name}.html");
+        let local = cli(&["add", &format!("./{name}")]);
+        assert!(local.status.success());
+        let local: Value = serde_json::from_slice(&local.stdout).unwrap();
+        assert_eq!(local["action"], "local_review");
+        assert_eq!(local["executed"], false);
+        assert_eq!(local["compatibility"]["status"], status);
+        let local_next = local["next"].as_str().unwrap();
+        assert_eq!(local_next.contains("page service is unsupported"), service);
+        if status == "offline_page" {
+            assert!(local_next.contains("plugin add offline@1.0.0"));
+            assert!(!local_next.contains("plugin host page"));
+        }
+        let export = ["host", "page", "--sha256", sha, "--output", &output];
+        assert!(!cli(&export).status.success());
+        assert!(!home.join(&output).exists());
+        for installed in fs::read_dir(&store).into_iter().flatten() {
+            assert_ne!(installed.unwrap().file_name(), sha);
+        }
         fs::create_dir_all(&store).unwrap();
         fs::rename(home.join(name), store.join(sha)).unwrap();
-        let output = format!("{name}.html");
-        let exported = cli(&["host", "page", "--sha256", sha, "--output", &output]);
+        let exported = cli(&export);
         assert_eq!(exported.status.success(), status == "offline_page");
         assert_eq!(home.join(output).exists(), status == "offline_page");
     }

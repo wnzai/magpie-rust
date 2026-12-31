@@ -10,7 +10,16 @@ const INVALID: &str = "expected an npm package name with optional exact version 
 const BAD_INDEX: &str = "invalid plugin catalog entry";
 const TRANSPORT: &str = "cannot download plugin metadata or archive";
 
-pub(super) const PAGE_SERVICE_UNSUPPORTED: &str = "The bundled page service is unsupported.";
+const PAGE_SERVICE_UNSUPPORTED: &str =
+    "The bundled page service is unsupported. Approval applies only to the selected module entry.";
+
+#[derive(Clone, Copy)]
+pub(super) enum Stage {
+    Unpacked,
+    LocalReview,
+    Preview,
+    Installed,
+}
 
 // This is the review-only source digest produced from the exact 0.1.0 archive.
 // Keep the native routing hint gated by both package identity and this digest.
@@ -146,11 +155,7 @@ fn resolve(index: &Index, name: &str, v: &str) -> Result<(String, String, String
     {
         return Err(BAD_INDEX);
     }
-    Ok((
-        version,
-        format!("{DIST}/{}", release.file),
-        release.integrity.clone(),
-    ))
+    Ok((version, release.file.clone(), release.integrity.clone()))
 }
 fn npm(bytes: &[u8], name: &str, v: &str) -> Result<(String, String, String)> {
     let meta: Npm = serde_json::from_slice(bytes).map_err(|_| BAD_INDEX)?;
@@ -199,20 +204,9 @@ async fn acquire(
             );
         }
         let report = source::inspect_report(path, false)?;
-        let (status, hint) = assessment(&report);
-        let next = if let Some(reason) = report["page_preview_error"].as_str() {
-            reason
-        } else if super::agent::install_hint(&report).is_some() {
-            "This matches a reviewed agent adapter. Install the exact community package by name before using agent preview."
-        } else if report["page_only"] == true {
-            source::PAGE_NEXT
-        } else if report["review_only"] == true {
-            hint.as_str()
-        } else {
-            "Review this path, then use plugin host trust and enable."
-        };
+        let (compatibility, next) = guidance(&report, Stage::LocalReview);
         return Ok(
-            json!({"action":"local_review","source":report,"next":next,"compatibility":{"status":status,"hint":hint}}),
+            json!({"action":"local_review","executed":false,"source":report,"next":next,"compatibility":compatibility}),
         );
     }
     let (name, version) = spec(input)?;
@@ -223,19 +217,36 @@ async fn acquire(
         .build()
         .map_err(|_| TRANSPORT)?;
     let is_community = name.starts_with("@magpie-community/");
+    #[cfg(test)]
+    let test_dist = std::env::var("MAGPIE_TEST_PAGE_DIST").ok();
+    #[cfg(test)]
+    let dist = match test_dist.as_deref() {
+        Some(base) if is_community => {
+            let port = base.strip_prefix("http://127.0.0.1:").ok_or(BAD_INDEX)?;
+            if port.parse::<u16>().is_err() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BAD_INDEX);
+            }
+            base
+        }
+        Some(_) => return Err(BAD_INDEX),
+        None => DIST,
+    };
+    #[cfg(not(test))]
+    let dist = DIST;
     let (version, url, integrity) = if is_community {
         if index.is_none() {
             *index = Some(
-                fetch(&client, &format!("{DIST}/index.json"), INDEX_LIMIT)
+                fetch(&client, &format!("{dist}/index.json"), INDEX_LIMIT)
                     .await
                     .and_then(|raw| serde_json::from_slice(&raw).map_err(|_| BAD_INDEX)),
             );
         }
-        resolve(
+        let (version, file, integrity) = resolve(
             index.as_ref().ok_or(BAD_INDEX)?.as_ref().map_err(|e| *e)?,
             name,
             version,
-        )?
+        )?;
+        (version, format!("{dist}/{file}"), integrity)
     } else {
         npm(
             &fetch(
@@ -310,43 +321,103 @@ fn install_bytes(
     } else {
         "npm"
     });
-    let (status, hint) = assessment(&result["source"]);
-    result["compatibility"] = json!({"status":status,"hint":hint});
-    result["next"] = if status == "unsupported_page" {
-        json!(hint)
-    } else if dry {
-        json!("Preview only. Run without --dry-run to install.")
-    } else if result["source"]["page_only"] == true || status == "skill_snapshot" {
-        json!(hint)
-    } else if let Some(command) = super::agent::install_hint(&result["source"]) {
-        json!(command)
-    } else if result["source"]["review_only"] == true {
-        json!(hint)
-    } else {
-        json!(
-            "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed."
-        )
-    };
+    let (compatibility, next) = guidance(
+        &result["source"],
+        if dry {
+            Stage::Preview
+        } else {
+            Stage::Installed
+        },
+    );
+    result["compatibility"] = compatibility;
+    result["next"] = json!(next);
     Ok(result)
 }
 
+fn snapshot_next(report: &Value, status: &str, stage: Stage) -> String {
+    let digest = report["sha256"].as_str().unwrap_or("REVIEWED_DIGEST");
+    if !matches!(stage, Stage::Installed) {
+        let state = match stage {
+            Stage::Unpacked => "Unpacking only prepares files for review.",
+            Stage::LocalReview => "Reviewing a local path leaves it uninstalled.",
+            _ => "A dry run leaves the package uninstalled.",
+        };
+        return match (report["package"].as_str(), report["version"].as_str()) {
+            (Some(name), Some(version))
+                if spec(name) == Ok((name, "latest")) && version_ok(version) =>
+            {
+                format!(
+                    "{state} Export requires a registry installation. After reviewing the source, run magpie-rust plugin add {name}@{version} --json and verify that source.sha256 matches {digest} before exporting."
+                )
+            }
+            _ => format!(
+                "{state} Export requires a matching package installed by exact registry name and version. This source does not supply a usable registry identity."
+            ),
+        };
+    }
+    if status == "skill_snapshot" {
+        return "Review the installed digest, then pipe one session to magpie-rust plugin host skill-usage --agent codex --output skills.html < session.jsonl (or use --agent claude). The offline HTML includes skill names and daily counts.".into();
+    }
+    if report["sha256"] == super::page::OFFICE
+        || report["manifest"]["permissions"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == "usage:day"))
+    {
+        return format!(
+            "Review the installed digest. Only if you explicitly agree to share local daily usage totals with this offline snapshot, run magpie-rust plugin host page --sha256 {digest} --output FILE.html --allow-usage-day."
+        );
+    }
+    format!(
+        "Review the installed digest and assets, then run magpie-rust plugin host page --sha256 {digest} --output FILE.html."
+    )
+}
+
+pub(super) fn guidance(report: &Value, stage: Stage) -> (Value, String) {
+    let adapter = super::agent::install_hint(report);
+    let (status, mut hint) = assessment(report, stage, adapter.as_deref());
+    let mut next = match status {
+        "offline_page" | "skill_snapshot" | "unsupported_page" => hint.clone(),
+        _ => match stage {
+            Stage::Preview => "Preview only. Run without --dry-run to install.".into(),
+            Stage::LocalReview if adapter.is_some() =>
+                "This matches a reviewed agent adapter. Install the exact community package by name before using agent preview.".into(),
+            Stage::Installed if adapter.is_some() => adapter.unwrap_or_default(),
+            _ if report["review_only"] == true => hint.clone(),
+            Stage::Unpacked => "Review every file, import and dependency. Run plugin host inspect on source.path and compare the digest. To approve or update, use plugin host trust --name NAME PATH --sha256 REVIEWED_DIGEST, then enable explicitly.".into(),
+            Stage::LocalReview => "Review this path, then use plugin host trust and enable.".into(),
+            Stage::Installed => "Review source.path and all imports. Use plugin host trust --name NAME --sha256 DIGEST, then plugin host enable --name NAME. No scripts or dependencies were installed.".into(),
+        },
+    };
+    if report["manifest"]["declared"]
+        .as_array()
+        .is_some_and(|entries| entries.iter().any(|entry| entry == "page_service"))
+    {
+        next = format!("{PAGE_SERVICE_UNSUPPORTED} {next}");
+        hint = format!("{PAGE_SERVICE_UNSUPPORTED} {hint}");
+    }
+    (json!({"status":status,"hint":hint}), next)
+}
+
 // Static inspection only. A module entry is not evidence of a working hook.
-pub(super) fn assessment(report: &Value) -> (&'static str, String) {
-    if let Some(hint) = super::agent::install_hint(report) {
+fn assessment(report: &Value, stage: Stage, adapter: Option<&str>) -> (&'static str, String) {
+    if let Some(hint) = adapter {
         return if super::agent::supported_here(report) {
             (
                 "adapter",
                 format!("Install this exact community version first. {hint}"),
             )
         } else {
-            ("platform_mismatch", hint)
+            ("platform_mismatch", hint.into())
         };
     }
     if report["sha256"] == super::page::usage::DIGEST
         && report["package"] == "@magpie-community/page-skill-usage"
         && report["version"] == "0.3.1"
     {
-        return ("skill_snapshot","After installation, use magpie-rust plugin host skill-usage --agent codex --output skills.html < session.jsonl (or --agent claude). Offline only. The file includes skill names and daily counts.".into());
+        return (
+            "skill_snapshot",
+            snapshot_next(report, "skill_snapshot", stage),
+        );
     }
     if let Some(hint) = reserve_native_hint(report) {
         return ("native_strategies", hint.into());
@@ -363,16 +434,7 @@ pub(super) fn assessment(report: &Value) -> (&'static str, String) {
         if let Some(reason) = report["page_preview_error"].as_str() {
             return ("unsupported_page", reason.into());
         }
-        if report["sha256"] == super::page::OFFICE {
-            return ("offline_page","Agent Office offline token totals only. After review, use plugin host page --sha256 DIGEST --output FILE.html --allow-usage-day. No live sessions.".into());
-        }
-        if report["manifest"]["permissions"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|v| v == "usage:day"))
-        {
-            return ("offline_page","After review and installation, use plugin host page --sha256 DIGEST --output FILE.html --allow-usage-day to share daily totals with this page.".into());
-        }
-        return ("offline_page", source::PAGE_NEXT.into());
+        return ("offline_page", snapshot_next(report, "offline_page", stage));
     }
     if report["manifest"]["executable"]["entry_source"] == "magpie.middleware" {
         return ("middleware_entry","After review and approval use plugin host check-middleware. This entry does not expose MCP tools.".into());
@@ -388,7 +450,10 @@ pub(in crate::plugin) async fn check(inputs: &[String]) -> Result<Value> {
         match acquire(input, None, true, &mut index).await {
             Ok(result) => {
                 let r = &result["source"];
-                let (status, next) = assessment(r);
+                let status = result["compatibility"]["status"]
+                    .as_str()
+                    .ok_or(BAD_INDEX)?;
+                let next = &result["compatibility"]["hint"];
                 if matches!(
                     status,
                     "review_only" | "unsupported_page" | "platform_mismatch"
@@ -426,12 +491,6 @@ pub(in crate::plugin) fn display(value: &Value) {
         if let Some(sha) = row["sha256"].as_str() {
             println!("  SHA-256 {sha}");
         }
-        if row["manifest"]["declared"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v == "page_service"))
-        {
-            println!("  {PAGE_SERVICE_UNSUPPORTED}");
-        }
     }
 }
 
@@ -443,9 +502,77 @@ mod tests {
     use sha2::{Digest, Sha512};
 
     #[test]
+    #[ignore = "invoked by the loopback registry acceptance script"]
+    fn page_registry_cli() {
+        use clap::Parser;
+
+        let Ok(raw) = std::env::var("MAGPIE_TEST_PAGE_ARGS") else {
+            return;
+        };
+        assert!(std::env::var_os("MAGPIE_TEST_PAGE_DIST").is_some());
+        let args: Vec<String> = serde_json::from_str(&raw).unwrap();
+        let cli = crate::Cli::try_parse_from(args).unwrap();
+        let crate::Command::Plugin(plugin) = cli.command else {
+            panic!("expected a plugin command");
+        };
+        assert_eq!(
+            crate::plugin::run(plugin, cli.home),
+            std::process::ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn page_guidance_uses_the_reviewed_digest_and_the_installed_exporter() {
+        let office = json!({
+            "package":"@magpie-community/page-agent-office","version":"0.3.23",
+            "sha256":super::super::page::OFFICE,"page_only":true
+        });
+        let skill = json!({
+            "package":"@magpie-community/page-skill-usage","version":"0.3.1",
+            "sha256":super::super::page::usage::DIGEST,"manifest":{"declared":["page_service"]}
+        });
+        for (report, spec, command) in [
+            (
+                &office,
+                "@magpie-community/page-agent-office@0.3.23",
+                "--allow-usage-day",
+            ),
+            (
+                &skill,
+                "@magpie-community/page-skill-usage@0.3.1",
+                "plugin host skill-usage",
+            ),
+        ] {
+            for stage in [Stage::Unpacked, Stage::LocalReview, Stage::Preview] {
+                let next = guidance(report, stage).1;
+                assert!(next.contains(&format!("plugin add {spec} --json")));
+                assert!(next.contains(report["sha256"].as_str().unwrap()));
+                assert!(!next.contains(command));
+            }
+            let next = guidance(report, Stage::Installed).1;
+            assert!(next.contains(command));
+            assert!(!next.contains("plugin host trust"));
+            assert!(!next.contains("plugin host enable"));
+        }
+        let office_next = guidance(&office, Stage::Installed).1;
+        assert!(
+            office_next.find("explicitly agree").unwrap()
+                < office_next.find("--allow-usage-day").unwrap()
+        );
+        let mut unnamed = office;
+        unnamed["package"] = Value::Null;
+        let next = guidance(&unnamed, Stage::LocalReview).1;
+        assert!(next.contains("does not supply a usable registry identity"));
+        assert!(!next.contains("plugin add"));
+    }
+
+    #[test]
     fn reserve_guidance_requires_reviewed_identity() {
         let report = json!({"package":RESERVE_PACKAGE,"version":RESERVE_VERSION,"sha256":RESERVE_REVIEW_DIGEST,"review_only":true});
-        assert_eq!(assessment(&report).0, "native_strategies");
+        assert_eq!(
+            guidance(&report, Stage::LocalReview).0["status"],
+            "native_strategies"
+        );
         for (key, value) in [
             ("package", json!("other")),
             ("version", json!("0.1.1")),

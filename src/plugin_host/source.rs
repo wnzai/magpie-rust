@@ -201,6 +201,14 @@ fn entry(
             return Ok((candidate, source));
         }
     }
+    if pkg["magpie"]["page"]
+        .get("service")
+        .is_some_and(non_empty_field)
+    {
+        return Err(
+            "the bundled page service is unsupported and no supported module entry was found",
+        );
+    }
     Err(INVALID)
 }
 
@@ -346,8 +354,6 @@ pub(super) fn select(path: &Path, copy: Option<&Path>, middleware_entry: bool) -
 pub(super) fn inspect_report(path: &Path, middleware_entry: bool) -> Result<Value> {
     review(path, middleware_entry).map(|(report, _)| report)
 }
-
-pub(super) const PAGE_NEXT: &str = "Review the HTML and assets. After installation use plugin host page --sha256 DIGEST --output FILE.html. Page-only packages cannot run as Bun plugins.";
 
 pub(super) const GATEWAY_SELECTED: &str = "Selected entry comes from magpie.gateway; plugin host check-middleware can run its strategies.json cases offline. magpie-rust routing groups never call plugin strategies. Bun runs it with your OS privileges in a private copy with a cleared environment, not an OS sandbox.";
 

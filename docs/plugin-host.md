@@ -46,6 +46,8 @@ The report lists files, total bytes and manifest fields to review. Its `source` 
 
 The unpack report records `executed: false`. A `bun_entry` with `source.manifest.executable.entry_source: "main"` means a static check found the entry. An `offline_page` passed the snapshot preflight, and a `skill_snapshot` matched the exact reviewed Skill Usage package. Only a separate export verifies HTML generation. A declared `page_service` remains unsupported even when the module entry passes inspection. `unsupported_page` reports the reason snapshot preflight failed.
 
+Unpacking and `plugin add ./package` are review steps. Snapshots require a registry installation in the same configuration root. Use the exact `plugin add NAME@VERSION --json` command when shown, then compare the installed `source.sha256` with the reviewed tree digest before following the installed export instructions. If the exact release is unavailable or the digest differs, stop before exporting.
+
 ## Register and serve
 
 Choose a dedicated, self-contained directory or a single JS/TS file. Include all local dependencies in the directory. A single file supports built-ins and bundled code. The host refuses links, special files, bunfig.toml and packages over 64 MiB, 8192 entries or 32 levels. Use a directory containing just the plugin and reviewed dependencies, outside the configuration directory.
@@ -303,7 +305,7 @@ Supply chronological scans with now_ms in milliseconds. Each scan processes new 
 Install the reviewed dashboard and pipe **one** Codex or Claude Code JSONL session to it. Use a new file in a private folder. The HTML includes skill names, the client and daily counts, so check it before sharing.
 
 ```sh
-magpie-rust plugin add @magpie-community/page-skill-usage@0.3.1
+magpie-rust plugin add @magpie-community/page-skill-usage@0.3.1 --json
 magpie-rust plugin host skill-usage --agent codex --output skills.html --lang en < session.jsonl
 ```
 

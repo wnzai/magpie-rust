@@ -32,7 +32,7 @@ def event(agent, timestamp, tokens):
                 estimated=False, cost_usd=0.25, cache_saved_usd=0.0, priced=True)
 
 
-def check(exe, home, archive):
+def check(exe, home, archive, install=None):
     def run(*args):
         return subprocess.run([exe, "--home", home, *args], cwd=home, timeout=90,
                               env=dict(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), TMPDIR=str(home), PATH="/usr/bin:/bin"),
@@ -64,7 +64,10 @@ def check(exe, home, archive):
     result = run(*args, "--output", absent, "--allow-usage-day")
     if result.returncode <= 0 or absent.exists():
         raise RuntimeError("Uninstalled Agent Office package was accepted")
-    package.rename(store / sha)
+    if install is None:
+        package.rename(store / sha)
+    else:
+        install(home, package, report)
 
     def classification():
         result = run("plugin", "check", str(store / sha), "--json")
@@ -107,12 +110,13 @@ def check(exe, home, archive):
             if not all(v in page for v in (str(today), "Codex", "Claude Code", "105 <small>Tokens", "<td>50</td><td>10</td><td><b>60", "<td>40</td><td>5</td><td><b>45")):
                 failures.append("unexpected token totals")
         # Removing the installed tree revokes future exports with the same digest.
-        (store / sha).rename(package)
+        removed = home / "removed-package"
+        (store / sha).rename(removed)
         revoked = home / "revoked.html"
         result = run(*args, "--output", revoked, "--allow-usage-day")
         if result.returncode <= 0 or revoked.exists():
             failures.append("removed package was accepted")
-        package.rename(store / sha)
+        removed.rename(store / sha)
     finally:
         if before != (ledger.read_bytes(), ledger.stat().st_mtime_ns):
             raise RuntimeError("ledger modified")

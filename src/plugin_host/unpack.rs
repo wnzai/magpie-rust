@@ -294,27 +294,11 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
     .into_iter()
     .filter(|field| manifest.get(field).is_some())
     .collect();
-    let (status, hint) = install::assessment(&source_report);
-    let module_next = "Review every file, import and dependency. Run plugin host inspect on source.path and compare the digest. To approve or update, use plugin host trust --name NAME PATH --sha256 REVIEWED_DIGEST, then enable explicitly.";
-    let next = if source_report["page_only"] == true || status == "skill_snapshot" {
-        hint.clone()
-    } else if source_report["review_only"] == true {
-        source::review_next(&source_report).into()
-    } else if source_report["manifest"]["declared"]
-        .as_array()
-        .is_some_and(|entries| entries.iter().any(|entry| entry == "page_service"))
-    {
-        format!(
-            "{} The selected module entry was only checked statically. {module_next}",
-            install::PAGE_SERVICE_UNSUPPORTED,
-        )
-    } else {
-        module_next.into()
-    };
+    let (compatibility, next) = install::guidance(&source_report, install::Stage::Unpacked);
     let mut result = json!({
         "action": "unpacked_for_review",
         "executed": false,
-        "compatibility": {"status": status, "hint": hint},
+        "compatibility": compatibility,
         "integrity": integrity,
         "source": source_report,
         "files": files,

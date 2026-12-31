@@ -34,7 +34,7 @@ def documents(data):
             start = end
 
 
-def check(executable: Path, archive: Path) -> None:
+def check(executable: Path, archive: Path, install=None) -> None:
     with tempfile.TemporaryDirectory() as temporary:
         home = Path(temporary).resolve()
         config = home / ".config"
@@ -92,7 +92,10 @@ def check(executable: Path, archive: Path) -> None:
             raise RuntimeError("Unexpected Skill Usage package digest")
         if report["executed"] is not False or report["compatibility"]["status"] != "skill_snapshot":
             raise RuntimeError("Unexpected Skill Usage unpack classification")
-        package.rename(store / DIGEST)
+        if install is None:
+            package.rename(store / DIGEST)
+        else:
+            install(home, package, report)
 
         bad = run("plugin", "host", "skill-usage", "--agent", "claude", "--output", str(output), "--lang", "en", input_text="{bad json}\n")
         if bad.returncode == 0 or output.exists():
@@ -131,12 +134,13 @@ def check(executable: Path, archive: Path) -> None:
         if overwritten.returncode == 0 or output.read_bytes() != original:
             raise RuntimeError("existing output was overwritten")
 
-        (store / DIGEST).rename(package)
+        removed_tree = home / "removed-package"
+        (store / DIGEST).rename(removed_tree)
         revoked = home / "revoked.html"
         removed = run("plugin", "host", "skill-usage", "--agent", "claude", "--output", str(revoked), "--lang", "en", input_text=session)
         if removed.returncode <= 0 or revoked.exists():
             raise RuntimeError("removed package was accepted")
-        package.rename(store / DIGEST)
+        removed_tree.rename(store / DIGEST)
 
         # A reviewed tree is immutable. Changing even an unused asset invalidates it.
         changed = store / DIGEST / "page" / "dashboard.js"
