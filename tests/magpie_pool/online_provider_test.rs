@@ -5,13 +5,17 @@ use tokio::sync::{Notify, mpsc};
 const PATH: &str = "/api/provider/test";
 
 fn probe(home: &Path, model: &str, slot: &str) -> Output {
+    probe_route(home, "pool", model, slot)
+}
+
+fn probe_route(home: &Path, provider: &str, model: &str, slot: &str) -> Output {
     let output = run_bin(
         magpie_bin(),
         home,
         &[
             "provider",
             "test",
-            "pool",
+            provider,
             "--online",
             "--model",
             model,
@@ -469,19 +473,40 @@ async fn online_provider_test_respects_imported_account_catalog() {
         &[],
     );
     assert!(!imported.contains("fixture-private"));
+    run_ok(
+        home.path(),
+        &["provider", "alias", "add", "work", "pool"],
+        &[],
+    );
     let path = home.path().join(".config/magpie-rust/magpie.json");
     let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     // Before scoped imports the catalog is the only restriction. With scopes,
     // simulate an editable catalog widened beyond the original account grant.
-    if registry["imported_scopes"]["pool"].is_object() {
+    let scoped = registry["imported_scopes"]["pool"].is_object();
+    if scoped {
         registry["providers"]["pool"]["models"] = json!(["fixture-model", "excluded"]);
-        fs::write(path, registry.to_string()).unwrap();
+        fs::write(&path, registry.to_string()).unwrap();
     }
     let gateway = RunningGateway::start(home.path(), &[], &[]).await;
     for slot in ["1", "2"] {
-        let rejected = probe(home.path(), "excluded", slot);
-        assert!(!rejected.status.success());
-        assert!(rejected.stdout.is_empty());
+        for (provider, model) in [
+            ("pool", "excluded"),
+            ("work", "excluded"),
+            ("work", "fixture-model"),
+        ] {
+            let rejected = probe_route(home.path(), provider, model, slot);
+            assert!(!rejected.status.success());
+            assert!(rejected.stdout.is_empty());
+        }
+    }
+    if scoped {
+        let mut changed = registry.clone();
+        changed["providers"]["pool"]["api_key"] = json!("fixture-private-replaced");
+        fs::write(&path, changed.to_string()).unwrap();
+        for slot in ["1", "2"] {
+            assert!(!probe(home.path(), "fixture-model", slot).status.success());
+        }
+        fs::write(&path, registry.to_string()).unwrap();
     }
     assert_eq!(hits.load(Ordering::Relaxed), 0);
     let quota: Value =
