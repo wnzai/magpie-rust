@@ -1,7 +1,15 @@
 use super::*;
 
 fn bind(home: &Path, action: Action, rows: &[Value]) -> Result<Value, String> {
-    apply_rows(Adapter::Lorca, action, home, rows)
+    let kind = Adapter::Lorca;
+    apply_at(
+        kind,
+        action,
+        home,
+        &kind.config_in(home, None)?,
+        rows,
+        || None,
+    )
 }
 fn target() -> Target {
     target_at("127.0.0.1:4328")
@@ -142,13 +150,26 @@ fn refresh_keeps_created_at_and_rewrites_only_managed_members() {
     let h = tmp.path();
     fs::create_dir_all(cfg(h).parent().unwrap()).unwrap();
     fs::write(cfg(h), USER).unwrap();
-    bind(h, Action::Connect(target()), &[row("demo/a")]).unwrap();
+    let initial = [row("demo/a")];
+    bind(h, Action::Connect(target()), &initial).unwrap();
     let created = provider(h)["created_at"].clone();
     let with_user = fs::read_to_string(cfg(h))
         .unwrap()
         .replace("\"theme\": \"dark\"", "\"theme\": \"light\"");
     fs::write(cfg(h), &with_user).unwrap();
-    // catalog and port change: status says stale, connect refreshes in place
+    // An address change alone requires a refresh, even with the same catalog.
+    let path = cfg(h);
+    let status_at =
+        |addr| apply_at(Adapter::Lorca, Action::Status, h, &path, &initial, || addr).unwrap();
+    let current = status_at(target().listen);
+    assert_eq!(current["state"], "configured");
+    assert_eq!(current["refresh_required"], false);
+    let moved = status_at(target_at("127.0.0.1:4999").listen);
+    assert_eq!(moved["state"], "stale");
+    assert_eq!(moved["refresh_required"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), with_user);
+
+    // A catalog change also requires a refresh.
     let rows = [row("demo/a"), row("demo/b")];
     let status = bind(h, Action::Status, &rows).unwrap();
     assert_eq!(status["state"], "stale");

@@ -19,7 +19,7 @@ fn cfg(kind: Adapter, h: &Path) -> PathBuf {
     kind.config_in(h, None).unwrap()
 }
 fn bind(kind: Adapter, h: &Path, action: Action, rows: &[Value]) -> Result<Value, String> {
-    apply_at(kind, action, h, &cfg(kind, h), rows)
+    apply_at(kind, action, h, &cfg(kind, h), rows, || None)
 }
 /// Nothing but the lock file: no settings folder and no recovery record.
 fn no_design_files(h: &Path) -> bool {
@@ -272,7 +272,7 @@ fn a_changed_appdata_is_refused_without_writing() {
         Action::Disconnect,
         Action::Connect(target()),
     ] {
-        let err = apply_at(kind, action, h, &other, &rows(1)).unwrap_err();
+        let err = apply_at(kind, action, h, &other, &rows(1), || None).unwrap_err();
         assert!(err.contains("APPDATA"), "{err}");
     }
     assert!(!other.exists());
