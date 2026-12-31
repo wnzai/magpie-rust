@@ -17,6 +17,7 @@ use std::{
 use clap::Args;
 use reqwest::Url;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     registry::{self, AuthMode, Protocol, Provider, QuotaGroup},
@@ -186,8 +187,8 @@ fn extract_keys(obj: &serde_json::Map<String, Value>) -> Vec<String> {
             match item {
                 Value::String(s) => push_unique(s),
                 Value::Object(map) => {
-                    let explicitly_disabled = map.get("enabled").and_then(Value::as_bool)
-                        == Some(false)
+                    let explicitly_disabled = map.get("off") == Some(&Value::Bool(true))
+                        || map.get("enabled").and_then(Value::as_bool) == Some(false)
                         || map.get("disabled").and_then(Value::as_bool) == Some(true);
                     if !explicitly_disabled
                         && let Some(k) = non_empty_str(map, &["key", "apiKey", "api_key"])
@@ -283,13 +284,171 @@ fn extract_quota_groups(obj: &serde_json::Map<String, Value>) -> Vec<QuotaGroup>
     groups
 }
 
+/// Magpie keys are addressed by the first five bytes of SHA-256, never by
+/// their array index or display label (internal/provider/keys.go, keyID).
+fn constrain(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[String],
+    models: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    if ["off", "enabled", "disabled", "noModels"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_boolean()))
+    {
+        return Err("malformed provider state");
+    }
+    if obj
+        .get("noModels")
+        .is_some_and(|v| !v.is_null() && v != false)
+    {
+        return Err("noModels: explicit empty scope");
+    }
+    if obj
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter().any(|m| {
+                ["off", "disabled", "enabled", "accountModels", "noModels"]
+                    .iter()
+                    .any(|k| m.get(*k).is_some())
+            })
+        })
+    {
+        return Err("unresolved per-model state");
+    }
+    if models.is_empty() {
+        return Err("dynamic catalog without a static model source");
+    }
+    if [
+        "agentAccounts",
+        "agentModels",
+        "accountCaps",
+        "accountCapsPermille",
+        "accountWindowCapsPermille",
+        "accountConcurrency",
+        "keySpendCaps",
+        "keyAccessKeys",
+        "accessKeyID",
+        "quotaLimit",
+        "accountWindowCaps",
+        "accountWindowAmounts",
+        "accountProxies",
+        "keyProtocol",
+        "offUntil",
+        "modelIDs",
+        "disabledModels",
+        "fallback",
+        "routing",
+        "maxAccounts",
+        "keepLogin",
+        "switchOnly",
+        "modelsURL",
+        "freeOnly",
+        "hiddenApiModels",
+    ]
+    .iter()
+    .any(|k| {
+        obj.get(*k).is_some_and(|v| {
+            !v.is_null() && v != false && v != "" && v != &json!({}) && v != &json!([])
+        })
+    }) {
+        return Err("unsupported account, dynamic or routing constraints");
+    }
+    if obj
+        .get("keys")
+        .is_some_and(|v| !v.is_null() && !v.is_array())
+    {
+        return Err("malformed key pool");
+    }
+    if obj.get("keys").and_then(Value::as_array).is_some_and(|a| {
+        a.iter().any(|k| {
+            k.get("protocol").is_some_and(|p| p != "")
+                || k.get("noModels").is_some_and(|v| v != false)
+                || k.get("models").is_some_and(|v| !v.is_null())
+                || k.get("accountModels").is_some_and(|v| !v.is_null())
+                || k.get("offUntil").is_some_and(|v| v != "")
+                || ["disabled", "enabled"]
+                    .iter()
+                    .any(|field| k.get(*field).is_some_and(|v| !v.is_boolean()))
+                || k.get("off").is_some_and(|v| !v.is_boolean())
+        })
+    }) {
+        return Err("unsupported key protocol or malformed key state");
+    }
+    if keys
+        .iter()
+        .any(|k| k.starts_with('$') || k.starts_with("env:"))
+    {
+        return Err("indirect key identity");
+    }
+    if keys.is_empty() {
+        return Err("no active key");
+    }
+    if obj
+        .get("keys")
+        .and_then(Value::as_array)
+        .is_some_and(|pool| {
+            pool.iter().any(|entry| {
+                entry.get("off") == Some(&Value::Bool(true))
+                    && entry
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .is_some_and(|secret| keys.iter().any(|k| k == secret.trim()))
+            })
+        })
+    {
+        return Err("conflicting enabled states for one key");
+    }
+    let Some(raw) = obj.get("accountModels").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let map = raw.as_object().ok_or("malformed accountModels")?;
+    if map.is_empty() {
+        return Ok(());
+    }
+
+    let mut common = None;
+    let mut ids = std::collections::BTreeSet::new();
+    for key in keys {
+        let id = format!("{:x}", Sha256::digest(key.as_bytes()));
+        if !ids.insert(id[..10].to_owned()) {
+            return Err("ambiguous key identifier");
+        }
+        let mut allowed = models.clone();
+        if let Some(list) = map.get(&id[..10]) {
+            let entries = list.as_array().ok_or("malformed accountModels list")?;
+            if entries.is_empty() || entries.iter().any(|m| !m.is_string()) {
+                return Err("empty or invalid account permission");
+            }
+            allowed.retain(|m| entries.iter().any(|v| v == m));
+        }
+        if allowed.is_empty() {
+            return Err("empty account intersection");
+        }
+        if common.as_ref().is_some_and(|prev| prev != &allowed) {
+            return Err("different account permissions in one failover pool");
+        }
+        common = Some(allowed);
+    }
+    if map.keys().any(|id| !ids.contains(id)) {
+        return Err("unresolved account reference");
+    }
+    *models = common.unwrap_or_default();
+    Ok(())
+}
+
 /// Parses an original Magpie `providers.json` document into Magpie-Rust `Provider`s.
 fn parse_magpie_providers(
     text: &str,
     names: &mut crate::visibility::Names,
 ) -> Result<(Vec<Provider>, Vec<String>), String> {
-    let root: Value =
-        serde_json::from_str(text).map_err(|e| format!("invalid providers.json: {e}"))?;
+    let root: Value = serde_json::from_str(text).map_err(|_| "invalid providers.json")?;
+    if root
+        .get("disabledModels")
+        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("Migration blocked: global disabledModels cannot be represented".into());
+    }
     let list = match &root {
         Value::Array(arr) => arr.as_slice(),
         Value::Object(map) => map
@@ -319,36 +478,41 @@ fn parse_magpie_providers(
             .ok_or_else(|| format!("entry #{}: missing provider id/name", idx + 1))?;
         let name = match sanitize_provider_name(raw_name) {
             Ok(n) => n,
-            Err(err) => {
-                warnings.push(format!("entry '{raw_name}' skipped: {err}"));
+            Err(_) => {
+                warnings.push(format!("entry #{} blocked: invalid identifier", idx + 1));
                 continue;
             }
         };
         if seen_names.iter().any(|existing| existing == &name) {
-            warnings.push(format!("duplicate provider '{name}' in source ignored"));
-            continue;
+            return Err("Migration blocked: duplicate normalized provider identifiers".into());
         }
+        seen_names.push(name.clone());
         let (protocol, base_url) = match parse_protocol_and_url(obj) {
             Ok(v) => v,
-            Err(err) => {
-                warnings.push(format!("provider '{name}' skipped: {err}"));
+            Err(_) => {
+                warnings.push(format!(
+                    "entry #{} blocked: invalid endpoint or protocol",
+                    idx + 1
+                ));
                 continue;
             }
         };
         let mut keys = extract_keys(obj);
-        let api_key = if keys.is_empty() {
-            None
-        } else {
-            Some(keys.remove(0))
-        };
-        let (models, model_caps) = extract_models(obj);
+        let (mut models, mut model_caps) = extract_models(obj);
+        if let Err(reason) = constrain(obj, &keys, &mut models) {
+            warnings.push(format!("entry #{} blocked: {reason}", idx + 1));
+            continue;
+        }
+        model_caps.retain(|m, _| models.contains(m));
+        let api_key = Some(keys.remove(0));
+
         let quota_groups = extract_quota_groups(obj);
         let enabled = !(obj.get("enabled").and_then(Value::as_bool) == Some(false)
             || obj.get("disabled").and_then(Value::as_bool) == Some(true)
             || obj.get("off").and_then(Value::as_bool) == Some(true));
 
         names.record(raw_name, &name, non_empty_str(obj, &["family"]));
-        seen_names.push(name.clone());
+
         providers.push(Provider {
             name,
             protocol,
@@ -403,26 +567,67 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     let mut names = crate::visibility::Names::default();
     let (mut parsed, mut warnings) = if source_path.is_file() {
         let text = fs::read_to_string(&source_path)
-            .map_err(|e| format!("cannot read {}: {e}", source_path.display()))?;
+            .map_err(|e| format!("cannot read providers.json: {:?}", e.kind()))?;
         parse_magpie_providers(&text, &mut names)?
     } else if !args.no_logins && has_oauth_logins {
         (Vec::new(), Vec::new())
     } else {
-        return Err(format!(
-            "cannot read {}: file not found",
-            source_path.display()
-        ));
+        return Err("cannot read providers.json: file not found".into());
     };
 
+    let blocked_logins = !warnings.is_empty();
     let mut oauth_logins_parsed = 0usize;
     if !args.no_logins
         && let Some(lp) = logins_path.as_deref().filter(|p| p.is_file())
     {
-        let logins_text =
-            fs::read_to_string(lp).map_err(|e| format!("cannot read {}: {e}", lp.display()))?;
-        let (login_providers, login_warnings) = crate::oauth::parse_magpie_logins(&logins_text)?;
-        warnings.extend(login_warnings);
-        for lp_prov in login_providers {
+        let logins_text = fs::read_to_string(lp)
+            .map_err(|e| format!("cannot read logins.json: {:?}", e.kind()))?;
+        let (login_providers, login_warnings) = crate::oauth::parse_magpie_logins(&logins_text)
+            .map_err(|_| "unreadable login document")?;
+        if !login_warnings.is_empty() {
+            warnings.push("Unrecognized subscription entries skipped".into());
+        }
+        let raw: Value = serde_json::from_str(&logins_text).map_err(|_| "invalid login data")?;
+        let entries = raw
+            .as_array()
+            .or_else(|| raw["logins"].as_array())
+            .ok_or("invalid login data")?;
+        let (login_models, login_caps) = entries
+            .first()
+            .and_then(Value::as_object)
+            .map(extract_models)
+            .unwrap_or_default();
+        let ambiguous = login_models.is_empty()
+            || entries.iter().any(|item| {
+                item.get("models")
+                    .and_then(Value::as_array)
+                    .is_none_or(|ms| ms.iter().any(|m| !m.is_string()))
+            })
+            || blocked_logins
+            || entries.len() != 1
+            || entries.iter().any(|v| {
+                v.get("on").is_some_and(|on| on != true)
+                    || [
+                        "off",
+                        "disabled",
+                        "offUntil",
+                        "noModels",
+                        "accountModels",
+                        "enabled",
+                        "providerID",
+                        "lapsed",
+                        "paused",
+                        "until",
+                    ]
+                    .iter()
+                    .any(|k| v.get(*k).is_some())
+            });
+        if ambiguous {
+            warnings.push("Subscription migration blocked: missing static models, ambiguous account ownership or unsupported login scope; import separately with verified permissions.".into());
+        }
+        for mut lp_prov in login_providers.into_iter().filter(|_| !ambiguous) {
+            lp_prov.models = login_models.clone();
+            lp_prov.model_caps = login_caps.clone();
             if parsed.iter().any(|existing| existing.name == lp_prov.name) {
                 warnings.push(format!(
                     "OAuth login '{}' collided with a provider name in providers.json and was skipped",
@@ -435,15 +640,16 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
         }
     }
 
-    let rules = if args.no_visibility || !source_path.is_file() {
+    let rules = if !source_path.is_file() && !has_oauth_logins {
         Default::default()
     } else {
         crate::visibility::read(
             &source_path.with_file_name("settings.json"),
             &names,
-            &mut warnings,
+            args.no_visibility,
         )?
     };
+
     let mut picker_changes = Vec::new();
     let mut imported = Vec::new();
     let mut overwritten = Vec::new();
@@ -451,108 +657,88 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     let mut oauth_imported = Vec::new();
     let mut summaries = Vec::new();
 
-    let saved_path = if args.dry_run {
-        let mut reg = registry::load()?;
+    // Preview and commit must make the same decisions. Commit under the registry lock.
+    let apply = |reg: &mut registry::Registry| -> Result<(bool, ()), String> {
         picker_changes =
             crate::visibility::merge(&mut reg.model_pickers, rules, args.overwrite, &mut warnings);
-        for provider in parsed {
+        let mut dirty = !picker_changes.is_empty();
+        for (index, provider) in parsed.into_iter().enumerate() {
             let name = provider.name.clone();
             let is_oauth = provider.auth == AuthMode::Oauth;
+            let label = if args.dry_run && !is_oauth {
+                format!("route-{}", index + 1)
+            } else {
+                name.clone()
+            };
             let existed = reg.providers.contains_key(&name);
-            let action = if existed && !args.overwrite {
-                skipped.push(name.clone());
+            let scope = registry::ImportScope::new(&provider);
+            let conflict = reg.provider_aliases.contains_key(&name)
+                || name == "group"
+                || reg.providers.get(&name).is_some_and(|prev| {
+                    !scope.matches(prev)
+                        || prev.models != provider.models
+                        || prev.enabled != provider.enabled
+                        || reg
+                            .imported_scopes
+                            .get(&name)
+                            .is_some_and(|old| old != &scope)
+                });
+            if conflict {
+                warnings.push("Existing route blocked: account, endpoint, enabled state or manual catalog differs; registry entry preserved.".into());
+            }
+            if provider.configured_key_count() > 1 && !existed {
+                warnings.push(format!("Route #{} uses equivalent-scope key failover. Use a verified single-key fixture for slot attribution.",index+1));
+            }
+            let action = if conflict || (existed && !args.overwrite) {
+                skipped.push(label.clone());
                 "skipped"
             } else if existed {
-                overwritten.push(name.clone());
+                overwritten.push(label.clone());
                 if is_oauth {
                     oauth_imported.push(name.clone());
                 }
                 "overwritten"
             } else {
-                imported.push(name.clone());
+                imported.push(label.clone());
                 if is_oauth {
                     oauth_imported.push(name.clone());
                 }
                 "imported"
             };
-            let pub_json = provider.public_json();
-            let mut entry = json!({
-                "name": name,
+
+            let entry = json!({
+                "name": label,
                 "action": action,
-                "protocol": pub_json["protocol"],
-                "auth": pub_json["auth"],
-                "base_url": pub_json["base_url"],
-                "api_key_count": pub_json["api_key_count"],
-                "models": pub_json["models"],
-                "quota_groups": pub_json["quota_groups"],
-                "enabled": pub_json["enabled"],
+                "protocol": provider.protocol.as_str(),
+                "auth": provider.auth.as_str(),
+                "base_url": "redacted",
+                "api_key_count": provider.configured_key_count(),
+                "models": provider.models,
+                "quota_groups": vec!["redacted";provider.quota_groups.len()],
+                "enabled": provider.enabled,
             });
-            if pub_json.get("oauth").is_some() {
-                entry["oauth"] = pub_json["oauth"].clone();
-            }
+
             summaries.push(entry);
+            if action != "skipped" {
+                reg.imported_scopes.insert(name.clone(), scope);
+                reg.providers.insert(provider.name.clone(), provider);
+                dirty = true;
+            }
         }
+        Ok((dirty, ()))
+    };
+    let saved_path = if args.dry_run {
+        apply(&mut registry::load()?)?;
         registry::registry_path()
     } else {
-        let (path, ()) = registry::update(|reg| {
-            picker_changes = crate::visibility::merge(
-                &mut reg.model_pickers,
-                rules,
-                args.overwrite,
-                &mut warnings,
-            );
-            let mut dirty = !picker_changes.is_empty();
-            for provider in parsed {
-                let name = provider.name.clone();
-                let is_oauth = provider.auth == AuthMode::Oauth;
-                let existed = reg.providers.contains_key(&name);
-                let action = if existed && !args.overwrite {
-                    skipped.push(name.clone());
-                    "skipped"
-                } else if existed {
-                    overwritten.push(name.clone());
-                    if is_oauth {
-                        oauth_imported.push(name.clone());
-                    }
-                    "overwritten"
-                } else {
-                    imported.push(name.clone());
-                    if is_oauth {
-                        oauth_imported.push(name.clone());
-                    }
-                    "imported"
-                };
-                let pub_json = provider.public_json();
-                let mut entry = json!({
-                    "name": name,
-                    "action": action,
-                    "protocol": pub_json["protocol"],
-                    "auth": pub_json["auth"],
-                    "base_url": pub_json["base_url"],
-                    "api_key_count": pub_json["api_key_count"],
-                    "models": pub_json["models"],
-                    "quota_groups": pub_json["quota_groups"],
-                    "enabled": pub_json["enabled"],
-                });
-                if pub_json.get("oauth").is_some() {
-                    entry["oauth"] = pub_json["oauth"].clone();
-                }
-                summaries.push(entry);
-                if action != "skipped" {
-                    reg.providers.insert(provider.name.clone(), provider);
-                    dirty = true;
-                }
-            }
-            Ok((dirty, ()))
-        })?;
-        Some(path)
+        Some(registry::update(apply)?.0)
     };
 
     if args.json {
         let out = json!({
-            "source": source_path.display().to_string(),
-            "logins_source": logins_path.as_ref().map(|p| p.display().to_string()),
-            "target": saved_path.as_ref().map(|p| p.display().to_string()),
+            "source": "providers.json",
+            "logins_source": logins_path.as_ref().map(|_| "logins.json"),
+            "target": saved_path.as_ref().map(|_| "magpie.json"),
             "dry_run": args.dry_run,
             "overwrite": args.overwrite,
             "no_logins": args.no_logins,
@@ -574,7 +760,7 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     }
 
     let mode = if args.dry_run { " (dry run)" } else { "" };
-    println!("Magpie-Rust import-magpie{mode}: {}", source_path.display());
+    println!("Magpie-Rust import-magpie{mode}: providers.json");
     if summaries.is_empty() {
         println!("  (no importable providers found)");
     } else {
@@ -586,13 +772,8 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
             let auth = item["auth"].as_str().unwrap_or("api-key");
             let model_count = item["models"].as_array().map_or(0, Vec::len);
             if auth == "oauth" {
-                let oauth_status = item["oauth"]["status"].as_str().unwrap_or("configured");
-                let has_rt = item["oauth"]["has_refresh_token"]
-                    .as_bool()
-                    .unwrap_or(false);
                 println!(
-                    "  [{action:<11}] {name:<16} {proto:<16} {url}  (oauth: {oauth_status}, refresh: {}, {model_count} model(s))",
-                    if has_rt { "yes" } else { "no" }
+                    "  [{action:<11}] {name:<16} {proto:<16} {url}  (oauth: configured, {model_count} model(s))"
                 );
             } else {
                 let key_count = item["api_key_count"].as_u64().unwrap_or(0);
@@ -620,25 +801,24 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
         println!("  warning: {warn}");
     }
     if !skipped.is_empty() {
-        println!("  Skipped existing provider(s) (pass --overwrite to replace them).");
-    }
-    if !args.dry_run
-        && (!imported.is_empty() || !overwritten.is_empty())
-        && let Some(path) = &saved_path
-    {
         println!(
-            "Saved {} provider(s) to {} (mode 0600, raw keys and OAuth tokens never echoed).",
-            imported.len() + overwritten.len(),
-            path.display()
+            "  Skipped existing routes. Review account and catalog conflicts before retrying."
+        );
+    }
+    if !args.dry_run && (!imported.is_empty() || !overwritten.is_empty()) && saved_path.is_some() {
+        println!(
+            "Saved {} provider(s) to magpie.json (mode 0600, raw keys and OAuth tokens never echoed).",
+            imported.len() + overwritten.len()
         );
     }
     if has_oauth_logins && args.no_logins {
         println!(
             "Note: logins.json was detected and skipped due to --no-logins (import anytime with `magpie-rust auth import magpie`)."
         );
-    } else if oauth_logins_parsed > 0 {
+    } else if !args.dry_run && !oauth_imported.is_empty() {
         println!(
-            "Imported {oauth_logins_parsed} official OAuth subscription account(s) from logins.json (pure-Rust auto-refresh enabled; check `magpie-rust auth status`)."
+            "Imported {} official OAuth subscription account(s) from logins.json (pure-Rust auto-refresh enabled; check `magpie-rust auth status`).",
+            oauth_imported.len()
         );
     }
     Ok(())
@@ -647,6 +827,31 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permissions_follow_actual_key_identity_and_never_join_different_scopes() {
+        let id = |key: &str| format!("{:x}", Sha256::digest(key.as_bytes()))[..10].to_string();
+        let mut src = json!({"keys":[{"key":"second"},{"key":"first"}],"models":["shared","extra"],
+            "accountModels":{(id("first")):["shared"],(id("second")):["shared"]}});
+        let check = |source: &Value| {
+            let object = source.as_object().unwrap();
+            let mut models = extract_models(object).0;
+            constrain(object, &extract_keys(object), &mut models)?;
+            Ok::<_, &str>(models)
+        };
+        assert_eq!(check(&src).unwrap(), ["shared"]);
+        src["keys"].as_array_mut().unwrap().reverse();
+        assert_eq!(check(&src).unwrap(), ["shared"]);
+        src["accountModels"][id("first")] = json!(["extra"]);
+        assert!(check(&src).unwrap_err().contains("pool"));
+        src["accountModels"][id("first")] = json!([]);
+        assert!(check(&src).is_err());
+        src["accountModels"] = json!({(id("second")):["shared"]});
+        src["keys"][0]["off"] = json!(true);
+        assert_eq!(check(&src).unwrap(), ["shared"]);
+        src["keys"][1]["off"] = json!(true);
+        assert!(check(&src).is_err());
+    }
 
     #[test]
     fn normalizes_trailing_v1_and_slashes() {

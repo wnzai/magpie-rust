@@ -320,6 +320,22 @@ fn update(path: &Path, name: &str, expected: Option<&str>, patch: Patch) -> Resu
         return Err(Error::Stale);
     }
     let changes = patch.apply(p)?;
+    if let Some(scope) = registry.imported_scopes.get(name)
+        && (changes.contains_key("api_key")
+            || changes.contains_key("api_key_env")
+            || changes.contains_key("base_url")
+            || changes.contains_key("protocol")
+            || changes
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(|models| {
+                    models
+                        .iter()
+                        .any(|m| m.as_str().is_none_or(|id| !scope.models.contains(id)))
+                }))
+    {
+        return Err(Error::Invalid);
+    }
     let mut fields: Object = serde_json::from_str(raw.get()).map_err(|_| Error::Read)?;
     // A primary environment key replaces the inline source. Leaving it in
     // the document would let the gateway fall back to it on a missing var or 401.

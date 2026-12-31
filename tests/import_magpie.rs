@@ -169,7 +169,7 @@ fn import_magpie_dry_run_overwrite_0600_and_redaction() {
     // Presence of logins.json should produce a non-sensitive note without leaking contents.
     fs::write(
         legacy_dir.join("logins.json"),
-        r#"[{"id":"user@example.invalid","auth":{"tokens":{"access_token":"tok-never-print"}}}]"#,
+        r#"[{"id":"user@example.invalid","models":["fixture-static"],"auth":{"tokens":{"access_token":"tok-never-print"}}}]"#,
     )
     .unwrap();
 
@@ -1201,6 +1201,7 @@ async fn upstream_quota_rejects_oversized_body_with_readable_error() {
         serde_json::to_string_pretty(&json!({
             "providers": [{
                 "id": "quota-cap-prov",
+                "models": ["quota-fixture"],
                 "key": "sk-quota-cap-secret",
                 "openai": format!("http://{addr}/v1"),
                 "baseAPI": "openai",
@@ -1476,8 +1477,8 @@ async fn picker_rules_are_scoped_and_reversible_without_widening_empty_lists() {
     fs::write(
         &providers,
         json!({"providers":[
-            {"id":"first","family":"local","anthropic":"http://127.0.0.1:1","models":["a","b","c","excluded"]},
-            {"id":"second","responses":"http://127.0.0.1:1","models":["d","e"]}
+            {"id":"first","key":"fixture-a","family":"local","anthropic":"http://127.0.0.1:1","models":["a","b","c","excluded"]},
+            {"id":"second","key":"fixture-b","responses":"http://127.0.0.1:1","models":["d","e"]}
         ]})
         .to_string(),
     )
@@ -1552,4 +1553,218 @@ async fn picker_rules_are_scoped_and_reversible_without_widening_empty_lists() {
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("TEST_PRIVATE"));
     run_ok(h, &[&args[..], &["--no-visibility"]].concat(), &[]);
     assert_eq!(fs::read(&registry).unwrap(), before);
+}
+
+#[tokio::test]
+async fn scoped_import_checks_each_account_and_fails_closed_before_dispatch() {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let source = h.join("providers.json");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let log = hits.clone();
+    let mock = tokio::spawn(async move {
+        let app=Router::new().fallback(move |req:Request| {
+            let log=log.clone();
+            async move {
+                let key=req.headers()["authorization"].to_str().unwrap().to_owned();
+                let body:Value=serde_json::from_slice(&to_bytes(req.into_body(), 65536).await.unwrap()).unwrap();
+                log.lock().unwrap().push((key,body["model"].clone()));
+                Json(json!({"id":"fixture","object":"chat.completion","model":body["model"],
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut rows = vec![];
+    let mut expected = vec![];
+    for (id, count) in [
+        ("office", 10),
+        ("office2", 10),
+        ("lab", 59),
+        ("personal", 9),
+    ] {
+        let key = format!("synthetic-{id}");
+        let account = format!("{:x}", Sha256::digest(key.as_bytes()))[..10].to_owned();
+        let models: Vec<_> = (0..count).map(|n| format!("demo-{n}")).collect();
+        let mut catalog = models.clone();
+        catalog.push("excluded".to_string());
+        rows.push(
+            json!({"id":id,"key":key,"keys":[{"key":"unused-fixture","off":true}],
+            "models":catalog,"accountModels":{(account):models},"openai":url}),
+        );
+        for m in models {
+            expected.push((format!("{id}/{m}"), format!("Bearer {key}"), m));
+        }
+    }
+    fs::write(&source, json!(rows).to_string()).unwrap();
+    let args = [
+        "import-magpie",
+        "--from",
+        source.to_str().unwrap(),
+        "--json",
+    ];
+    let dry = run_ok(h, &[&args[..], &["--dry-run"]].concat(), &[]);
+    assert!(!dry.contains("synthetic-"));
+    let file = h.join(".config/magpie-rust/magpie.json");
+    assert!(!file.exists());
+    run_ok(h, &args, &[]);
+    let before = fs::read(&file).unwrap();
+    rows.reverse();
+    fs::write(&source, json!(rows).to_string()).unwrap();
+    run_ok(h, &args, &[]);
+    assert_eq!(before, fs::read(&file).unwrap());
+    let gw = RunningGateway::start(h, &[], &[]).await;
+    let client = http_client();
+    let send = |m: String| {
+        client
+            .post(gw.url("/v1/chat/completions"))
+            .json(&json!({"model":m,"messages":[{"role":"user","content":"fixture"}]}))
+            .send()
+    };
+    assert_eq!(expected.len(), 88);
+    for (model, auth, id) in expected {
+        assert!(send(model).await.unwrap().status().is_success());
+        assert_eq!(hits.lock().unwrap().last(), Some(&(auth, json!(id))));
+    }
+    assert!(
+        !run_bin(
+            h,
+            &[
+                "provider",
+                "update",
+                "personal",
+                "--models",
+                "demo-0,excluded"
+            ],
+            &[]
+        )
+        .status
+        .success()
+    );
+    for bad in [
+        "demo-1",
+        "office/excluded",
+        "personal/demo-9",
+        "magpie-rust/personal/excluded",
+        "excluded",
+    ] {
+        assert!(
+            !send(bad.into()).await.unwrap().status().is_success(),
+            "{bad}"
+        );
+    }
+    assert_eq!(hits.lock().unwrap().len(), 88);
+    mock.abort();
+}
+
+#[test]
+fn incompatible_import_is_redacted_and_global_blocks_are_atomic() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let source = h.join("providers.json");
+    let args = [
+        "import-magpie",
+        "--from",
+        source.to_str().unwrap(),
+        "--json",
+    ];
+    let route = json!({"id":"p","openai":"http://127.0.0.1:1","key":"synthetic-private","models":["a","b"]});
+    fs::write(&source, json!([route]).to_string()).unwrap();
+    run_ok(h, &args, &[]);
+    let file = h.join(".config/magpie-rust/magpie.json");
+    let before = fs::read(&file).unwrap();
+    for patch in [
+        json!({"noModels":true}),
+        json!({"keys":[{"key":"other-fixture","models":["a"]}]}),
+        json!({"key":"env:NEVER_READ_THIS_FIXTURE"}),
+        json!({"modelsURL":"http://127.0.0.1:1/private"}),
+        json!({"keys":[{"key":"synthetic-private","off":true}]}),
+        json!({"models":[]}),
+        json!({"accountModels":{"private-user":["a"]}}),
+        json!({"key":"another-private"}),
+        json!({"models":["a","b","more"]}),
+        json!({"off":true}),
+        json!({"agentAccounts":{"x":"private-user"}}),
+    ] {
+        let mut copy = route.clone();
+        copy.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        fs::write(&source, json!([copy]).to_string()).unwrap();
+        for mode in [vec!["--overwrite", "--dry-run"], vec!["--overwrite"]] {
+            let out = run_ok(h, &[&args[..], &mode].concat(), &[]);
+            assert!(!out.contains("private"));
+            assert!(out.contains("blocked"));
+            assert_eq!(fs::read(&file).unwrap(), before);
+        }
+    }
+    // The editable catalog may narrow a scope. Re-import cannot restore
+    // a deliberately removed choice, including with --overwrite.
+    run_ok(h, &["provider", "update", "p", "--models", "a"], &[]);
+    let narrowed = fs::read(&file).unwrap();
+    fs::write(&source, json!([route]).to_string()).unwrap();
+    assert!(run_ok(h, &[&args[..], &["--overwrite"]].concat(), &[]).contains("blocked"));
+    assert_eq!(fs::read(&file).unwrap(), narrowed);
+    // Restore the entire synthetic snapshot, including account ceilings.
+    fs::write(&file, &before).unwrap();
+    run_ok(h, &args, &[]);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    fs::write(&source, json!([route, route]).to_string()).unwrap();
+    assert!(!run_bin(h, &args, &[]).status.success());
+    fs::write(&source, "[]").unwrap();
+    fs::write(
+        h.join("settings.json"),
+        r#"{"disabledModels":["*private*"]}"#,
+    )
+    .unwrap();
+    let out = run_bin(h, &[&args[..], &["--no-visibility"]].concat(), &[]);
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("private"));
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+#[test]
+fn login_order_never_assigns_a_different_owner_or_a_default_catalog() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let path = h.join("providers.json");
+    let logins = h.join("logins.json");
+    fs::write(&path, "[]").unwrap();
+    let cmd = [
+        "import-magpie",
+        "--from",
+        path.to_str().unwrap(),
+        "--json",
+        "--overwrite",
+    ];
+    let registry = h.join(".config/magpie-rust/magpie.json");
+    let fixture = |id: &str| {
+        json!({"agent":"codex","on":true,"models":["private-one","private-two"],
+        "auth":{"tokens":{"account_id":id,"access_token":format!("synthetic-{id}")}}})
+    };
+    let a = fixture("account-a");
+    let b = fixture("account-b");
+    let mut dynamic = a.clone();
+    dynamic.as_object_mut().unwrap().remove("models");
+    let mut off = a.clone();
+    off["on"] = json!(false);
+    for data in [json!([dynamic]), json!([off]), json!([a, b]), json!([b, a])] {
+        fs::write(&logins, data.to_string()).unwrap();
+        let out = run_ok(h, &cmd, &[]);
+        assert!(
+            out.contains("blocked") && !out.contains("account-a") && !out.contains("account-b")
+        );
+        assert!(!registry.exists());
+    }
+    fs::write(&logins, json!([a]).to_string()).unwrap();
+    run_ok(h, &cmd, &[]);
+    let bytes = fs::read(&registry).unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(doc["providers"]["codex-oauth"]["models"], a["models"]);
+    fs::write(&logins, json!([b]).to_string()).unwrap();
+    assert!(run_ok(h, &cmd, &[]).contains("blocked"));
+    assert_eq!(fs::read(&registry).unwrap(), bytes);
 }

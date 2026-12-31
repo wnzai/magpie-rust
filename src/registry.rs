@@ -628,12 +628,59 @@ impl Profile {
     }
 }
 
+/// A credential replacement must never inherit the previous account's catalog.
+/// This local binding is not emitted by provider list or migration previews.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportScope {
+    models: std::collections::BTreeSet<String>,
+    binding: [u8; 32],
+    enabled: bool,
+}
+
+impl ImportScope {
+    fn identity(p: &Provider) -> [u8; 32] {
+        // Refreshable credentials are bound by account id, never by login order.
+        let account = p.oauth.as_ref().and_then(|o| o.effective_account_id());
+        let token = p
+            .oauth
+            .as_ref()
+            .filter(|_| account.is_none())
+            .and_then(|o| o.access_token.as_deref());
+        hash_bytes(
+            &serde_json::to_vec(&(
+                &p.base_url,
+                p.protocol,
+                p.auth,
+                &p.api_key,
+                &p.api_keys,
+                &p.api_key_env,
+                account,
+                token,
+            ))
+            .expect("serializable account binding"),
+        )
+    }
+    pub(crate) fn new(p: &Provider) -> Self {
+        Self {
+            models: p.models.iter().cloned().collect(),
+            binding: Self::identity(p),
+            enabled: p.enabled,
+        }
+    }
+    pub(crate) fn matches(&self, p: &Provider) -> bool {
+        self.binding == Self::identity(p)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Registry {
     #[serde(default = "default_version")]
     pub schema_version: u32,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
+    /// Imported access ceilings are independent of the editable picker/catalog.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imported_scopes: BTreeMap<String, ImportScope>,
     /// Alternate request prefixes for existing providers. Aliases own no credentials.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_aliases: BTreeMap<String, String>,
@@ -669,6 +716,7 @@ impl Default for Registry {
         Self {
             schema_version: SCHEMA_VERSION,
             providers: BTreeMap::new(),
+            imported_scopes: BTreeMap::new(),
             provider_aliases: BTreeMap::new(),
             plugin_routes: BTreeMap::new(),
             model_pickers: Default::default(),
@@ -687,6 +735,34 @@ impl Default for Registry {
 }
 
 impl Registry {
+    pub(crate) fn permits_imported(&self, name: &str, model: &str) -> bool {
+        self.imported_scopes.get(name).is_none_or(|scope| {
+            scope.enabled
+                && scope.models.contains(model)
+                && self
+                    .providers
+                    .get(name)
+                    .is_some_and(|p| p.models.iter().any(|m| m == model) && scope.matches(p))
+        })
+    }
+
+    pub(crate) fn ambiguous_import(&self, model: &str) -> bool {
+        let mut found = false;
+        let mut scoped = false;
+        for p in self
+            .providers
+            .values()
+            .filter(|p| p.enabled && p.models.iter().any(|m| m == model))
+        {
+            scoped |= self.imported_scopes.contains_key(&p.name);
+            if found && scoped {
+                return true;
+            }
+            found = true;
+        }
+        false
+    }
+
     /// An exact provider entry always wins, including a disabled one.
     pub(crate) fn request_provider_name<'a>(&'a self, prefix: &'a str) -> Option<&'a str> {
         if self.providers.contains_key(prefix) {
@@ -1105,6 +1181,8 @@ fn expand_nested_targets<'a>(
             stack.push(name.to_owned());
             expand_nested_targets(reg, group.targets.iter(), stack, out)?;
             stack.pop();
+        } else if !reg.permits_imported(&target.provider, &target.model) {
+            return Err("imported_model_denied");
         } else if reg
             .providers
             .get(&target.provider)
@@ -1316,6 +1394,9 @@ impl RegistryStore {
             let Some(provider) = reg.providers.get(prov_name) else {
                 return Err("unknown_provider");
             };
+            if !reg.permits_imported(prov_name, model) {
+                return Err("imported_model_denied");
+            }
             if !provider.enabled {
                 return Err("provider_disabled");
             }
@@ -1353,6 +1434,7 @@ impl RegistryStore {
             .messages_primary(reg)
             .ok_or("invalid_agent_model_group")?;
         if !group.agent_models.iter().any(|allowed| allowed == model)
+            || !reg.permits_imported(&provider.name, model)
             || !provider.models.iter().any(|listed| listed == model)
         {
             return Err("agent_model_not_allowed");
@@ -1386,7 +1468,7 @@ impl RegistryStore {
         let leaf = |target: &GroupTarget| {
             reg.providers
                 .get(&target.provider)
-                .filter(|p| p.enabled)
+                .filter(|p| p.enabled && reg.permits_imported(&target.provider, &target.model))
                 .map(|provider| {
                     RouteNode::Leaf(Box::new(Candidate {
                         provider: provider.clone(),
@@ -2915,6 +2997,7 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
         }
         ProviderCmd::Remove { name } => {
             update(|reg| {
+                reg.imported_scopes.remove(&name);
                 if reg.providers.remove(&name).is_none() {
                     return Err(format!(
                         "provider '{name}' not found. Run `magpie-rust provider list` to see configured providers."
