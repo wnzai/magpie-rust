@@ -2553,6 +2553,8 @@ pub enum ProviderCmd {
     Add(Box<ProviderAddArgs>),
     /// Change only the specified fields of an existing provider.
     Update(Box<edit::UpdateArgs>),
+    /// List, preview, apply, or undo an official Codex subscription catalog update.
+    SyncCodexCatalog(Box<edit::codex_catalog::SyncArgs>),
     #[command(hide = true)]
     Editor,
     /// List configured providers (API keys are always redacted).
@@ -2813,6 +2815,7 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
     match cmd {
         ProviderCmd::Alias(cmd) => run_provider_alias(cmd),
         ProviderCmd::Update(args) => edit::run(*args),
+        ProviderCmd::SyncCodexCatalog(args) => edit::codex_catalog::run(*args),
         ProviderCmd::Editor => edit::editor(),
         ProviderCmd::Test(args) => crate::provider_test::run(args),
         ProviderCmd::Add(args) => {

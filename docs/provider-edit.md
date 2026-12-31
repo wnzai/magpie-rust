@@ -60,6 +60,23 @@ The file must be a regular file up to 4 MiB with unique IDs. Only matching model
 
 已有供应商可用上面的命令导入本地模型目录。请使用上游返回的模型 ID，网关会自行加上供应商前缀。目录只更新匹配的模型，不会添加其他模型或导入密钥。客户端重新读取模型列表后即可看到已声明的上下文、输出上限、输入类型和推理档位。
 
+### Sync a Codex subscription catalog
+
+`provider sync-codex-catalog` uses the saved access token for an existing official Codex OAuth provider. Use its canonical provider ID. List the account's available model IDs, then preview the ones you want to add.
+
+```sh
+magpie-rust provider sync-codex-catalog codex-oauth
+magpie-rust provider sync-codex-catalog codex-oauth --models MODEL_ID
+magpie-rust provider sync-codex-catalog codex-oauth --models MODEL_ID --apply PREVIEW_REVISION
+magpie-rust provider sync-codex-catalog codex-oauth --undo APPLIED_RECEIPT
+```
+
+The preview prints the additions, a `revision` and `bare_model_conflicts`. Review any listed slugs before applying. Another enabled provider advertises the same name, so an unqualified request could change destination. Use a provider prefix for a fixed destination. Supply the revision with `--apply`, then save the returned `undo` receipt. Apply fetches the account catalog again and checks the revision before saving. Undo is offline and rejects a receipt if the account, scope, model list, or capabilities have changed. A token refresh from another command for the same workspace and user can happen between these steps.
+
+Only explicitly listed rows with `"visibility": "list"` can be added. Existing models keep their order, existing model capabilities are preserved, and any saved import scope still limits the selection. For unqualified requests with no agent binding, adding a model to a provider can affect the gateway's existing automatic provider selection. A provider-qualified request or existing alias selects its configured provider.
+
+The listing is a read-only request to the official Codex `/models` endpoint. It requires an unexpired saved access token with both workspace and user claims. The command never refreshes credentials, follows redirects, or saves the raw response. The backend can vary results by Codex client version. Pass `--client-version` to query for another released version, using the same value for preview and apply. Existing models remain listed when absent from a response. Actual request support depends on the upstream and the requesting client.
+
 ### Reasoning effort when bridging Messages to Responses
 
 When a Messages request reaches an `openai-responses` or OpenAI Chat provider, the gateway uses the saved catalog for the exact provider and upstream model selected for that attempt. Use the target provider's documented model capabilities or its published model catalog as the source. A client picker or a model row from another provider cannot establish support. A declared level such as `xhigh` or `max` is copied verbatim from `output_config.effort` to `reasoning.effort` or `reasoning_effort`, with or without adaptive thinking. Both OpenAI protocols define these standard values, but providers define their own compute and token budgets for each value.
