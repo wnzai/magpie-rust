@@ -138,22 +138,24 @@ impl PrivacyVault {
         }
     }
 
-    /// Returns a stable placeholder for `(kind, raw)` within this session.
-    pub fn intern(&self, kind: SecretKind, raw: &str) -> String {
+    /// Appends a stable placeholder for `(kind, raw)` within this session.
+    fn append_placeholder(&self, out: &mut String, kind: SecretKind, raw: &str) {
         let kidx = kind.idx();
         {
             let inner = self.inner.read().expect("privacy vault poisoned");
             if let Some(existing) = inner.forward[kidx].get(raw) {
                 self.redacted_count.fetch_add(1, Ordering::Relaxed);
                 self.by_kind[kidx].fetch_add(1, Ordering::Relaxed);
-                return existing.clone();
+                out.push_str(existing);
+                return;
             }
         }
         let mut inner = self.inner.write().expect("privacy vault poisoned");
         if let Some(existing) = inner.forward[kidx].get(raw) {
             self.redacted_count.fetch_add(1, Ordering::Relaxed);
             self.by_kind[kidx].fetch_add(1, Ordering::Relaxed);
-            return existing.clone();
+            out.push_str(existing);
+            return;
         }
         let mut nonce = 0u32;
         let placeholder = loop {
@@ -184,10 +186,10 @@ impl PrivacyVault {
         self.has_entries.store(true, Ordering::Release);
         self.redacted_count.fetch_add(1, Ordering::Relaxed);
         self.by_kind[kidx].fetch_add(1, Ordering::Relaxed);
-        placeholder
+        out.push_str(&placeholder);
     }
 
-    pub fn lookup(&self, placeholder: &str) -> Option<String> {
+    fn lookup(&self, placeholder: &str) -> Option<String> {
         if !self.has_entries() {
             return None;
         }
@@ -251,8 +253,7 @@ impl PrivacyVault {
                 continue;
             }
             out.push_str(&input[cursor..start]);
-            let placeholder = self.intern(kind, &input[start..end]);
-            out.push_str(&placeholder);
+            self.append_placeholder(&mut out, kind, &input[start..end]);
             cursor = end;
             count += 1;
         }
@@ -331,37 +332,42 @@ impl PrivacyVault {
     /// text is escaped for safe splicing inside a JSON string literal (used for streamed
     /// tool-call `arguments` / `partial_json` fragments).
     pub fn restore_text(&self, input: &str, json_escape: bool) -> (String, bool) {
-        if !input.contains("{{") || !self.has_entries() {
-            return (input.to_owned(), false);
+        self.restore_text_if_changed(input, json_escape)
+            .map_or_else(|| (input.to_owned(), false), |out| (out, true))
+    }
+
+    fn restore_text_if_changed(&self, input: &str, json_escape: bool) -> Option<String> {
+        if !self.has_entries() {
+            return None;
         }
-        let mut out = String::with_capacity(input.len());
-        let mut cursor = 0usize;
-        let mut changed = false;
-        while let Some(rel) = input[cursor..].find("{{") {
-            let start = cursor + rel;
-            out.push_str(&input[cursor..start]);
-            if let Some(end_rel) = input[start + 2..].find("}}") {
-                let end = start + 2 + end_rel + 2;
+        let mut output = None;
+        let mut copied_through = 0;
+        let mut scan = 0;
+        while let Some(rel) = input[scan..].find("{{") {
+            let start = scan + rel;
+            scan = start + 2;
+            if let Some(end_rel) = input[scan..].find("}}") {
+                let end = scan + end_rel + 2;
                 let candidate = &input[start..end];
                 if candidate.len() <= MAX_PLACEHOLDER_LEN
                     && is_placeholder_syntax(candidate)
                     && let Some(orig) = self.lookup(candidate)
                 {
+                    let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                    out.push_str(&input[copied_through..start]);
                     if json_escape {
-                        push_json_escaped(&mut out, &orig);
+                        push_json_escaped(out, &orig);
                     } else {
                         out.push_str(&orig);
                     }
-                    cursor = end;
-                    changed = true;
-                    continue;
+                    copied_through = end;
+                    scan = end;
                 }
             }
-            out.push_str("{{");
-            cursor = start + 2;
         }
-        out.push_str(&input[cursor..]);
-        (out, changed)
+        let mut out = output?;
+        out.push_str(&input[copied_through..]);
+        Some(out)
     }
 
     /// Restores placeholders inside a JSON `Value` in-place.
@@ -384,11 +390,11 @@ impl PrivacyVault {
                     }
                     return false;
                 }
-                let (restored, changed) = self.restore_text(s, is_nested_json);
-                if changed {
+                if let Some(restored) = self.restore_text_if_changed(s, is_nested_json) {
                     *s = restored;
+                    return true;
                 }
-                changed
+                false
             }
             Value::Array(items) => {
                 let mut changed = false;
@@ -450,16 +456,40 @@ fn is_structural_key(k: &str) -> bool {
     )
 }
 
-fn push_json_escaped(out: &mut String, text: &str) {
-    if !text.bytes().any(|b| b < 0x20 || matches!(b, b'\\' | b'"')) {
+/// Appends the contents of a JSON string literal using serde_json's escapes.
+pub(crate) fn push_json_escaped(out: &mut String, text: &str) {
+    let Some(first_escape) = text
+        .bytes()
+        .position(|b| b < 0x20 || matches!(b, b'"' | b'\\'))
+    else {
         out.push_str(text);
-    } else if let Ok(quoted) = serde_json::to_string(text)
-        && quoted.len() >= 2
-    {
-        out.push_str(&quoted[1..quoted.len() - 1]);
-    } else {
-        out.push_str(text);
+        return;
+    };
+    let mut start = 0;
+    for (offset, byte) in text.as_bytes()[first_escape..].iter().copied().enumerate() {
+        let i = first_escape + offset;
+        let escape = match byte {
+            b'"' => r#"\""#,
+            b'\\' => r"\\",
+            b'\n' => r"\n",
+            b'\r' => r"\r",
+            b'\t' => r"\t",
+            0x08 => r"\b",
+            0x0c => r"\f",
+            0..=0x1f => {
+                use std::fmt::Write as _;
+                out.push_str(&text[start..i]);
+                let _ = write!(out, r"\u{byte:04x}");
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&text[start..i]);
+        out.push_str(escape);
+        start = i + 1;
     }
+    out.push_str(&text[start..]);
 }
 
 fn is_placeholder_syntax(s: &str) -> bool {
@@ -605,7 +635,9 @@ fn find_sensitive_spans(
     }
 
     // 3. API keys & tokens (JWT, Bearer), dispatched by first ASCII trigger byte
-    // so ordinary text skips prefix checks in a single branch.
+    // so ordinary text skips prefix checks in a single branch. An accepted
+    // match advances to its end, so peers in this pass cannot overlap.
+    let higher_priority = spans.len();
     let mut i = 0;
     while i < n {
         match bytes[i] {
@@ -614,7 +646,7 @@ fn find_sensitive_spans(
                 if bytes[i..].starts_with(b"eyJ")
                     && is_token_start_boundary(bytes, i)
                     && let Some(end) = match_jwt(bytes, i)
-                    && !overlaps(&spans, i, end)
+                    && !overlaps(&spans[..higher_priority], i, end)
                     && !in_placeholder(i, end)
                 {
                     spans.push((i, end, SecretKind::Token));
@@ -628,7 +660,7 @@ fn find_sensitive_spans(
                     let tok_start = i + 7;
                     let tok_end = scan_token_chars(bytes, tok_start, true);
                     if tok_end - tok_start >= 20
-                        && !overlaps(&spans, tok_start, tok_end)
+                        && !overlaps(&spans[..higher_priority], tok_start, tok_end)
                         && !in_placeholder(tok_start, tok_end)
                     {
                         let tok_str = &text[tok_start..tok_end];
@@ -648,7 +680,10 @@ fn find_sensitive_spans(
             b'r' => {
                 if bytes[i..].starts_with(b"rt_") && is_token_start_boundary(bytes, i) {
                     let end = scan_token_chars(bytes, i, false);
-                    if end - i >= 20 && !overlaps(&spans, i, end) && !in_placeholder(i, end) {
+                    if end - i >= 20
+                        && !overlaps(&spans[..higher_priority], i, end)
+                        && !in_placeholder(i, end)
+                    {
                         spans.push((i, end, SecretKind::Token));
                         i = end;
                         continue;
@@ -656,7 +691,7 @@ fn find_sensitive_spans(
                 }
                 if is_token_start_boundary(bytes, i)
                     && let Some(end) = match_api_key(bytes, i)
-                    && !overlaps(&spans, i, end)
+                    && !overlaps(&spans[..higher_priority], i, end)
                     && !in_placeholder(i, end)
                 {
                     spans.push((i, end, SecretKind::ApiKey));
@@ -667,7 +702,7 @@ fn find_sensitive_spans(
             b's' | b'p' | b'g' | b'x' | b'h' | b'n' | b'S' | b'A' => {
                 if is_token_start_boundary(bytes, i)
                     && let Some(end) = match_api_key(bytes, i)
-                    && !overlaps(&spans, i, end)
+                    && !overlaps(&spans[..higher_priority], i, end)
                     && !in_placeholder(i, end)
                 {
                     spans.push((i, end, SecretKind::ApiKey));
@@ -698,12 +733,13 @@ fn find_sensitive_spans(
     }
 
     // 5. Payment card numbers (Luhn + IIN prefix) and ID numbers (Chinese 18-digit GB 11643, US SSN).
+    let higher_priority = spans.len();
     let mut j = 0;
     while j < n {
         if bytes[j].is_ascii_digit() && is_num_boundary_before(bytes, j) {
             // Try US SSN: NNN-NN-NNNN
             if let Some(end) = match_us_ssn(bytes, j)
-                && !overlaps(&spans, j, end)
+                && !overlaps(&spans[..higher_priority], j, end)
                 && !in_placeholder(j, end)
             {
                 spans.push((j, end, SecretKind::IdNumber));
@@ -712,7 +748,7 @@ fn find_sensitive_spans(
             }
             // Try Chinese 18-digit ID (GB 11643-1999)
             if let Some(end) = match_cn_id(bytes, j)
-                && !overlaps(&spans, j, end)
+                && !overlaps(&spans[..higher_priority], j, end)
                 && !in_placeholder(j, end)
             {
                 spans.push((j, end, SecretKind::IdNumber));
@@ -721,7 +757,7 @@ fn find_sensitive_spans(
             }
             // Try Luhn-validated payment card (13..=19 digits, optional single space/hyphen separators)
             if let Some(end) = match_payment_card(bytes, j)
-                && !overlaps(&spans, j, end)
+                && !overlaps(&spans[..higher_priority], j, end)
                 && !in_placeholder(j, end)
             {
                 spans.push((j, end, SecretKind::Card));
@@ -911,7 +947,57 @@ const API_KEY_PREFIXES: &[(&[u8], usize, bool)] = &[
     (b"sk-", 20, false),
 ];
 
+// Generated from the same rules used for matching so ordinary word starts
+// avoid walking the prefix table without maintaining a parallel allowlist.
+const API_KEY_SECOND_BYTES: [u128; 128] = {
+    let mut table = [0; 128];
+    let mut i = 0;
+    while i < API_KEY_PREFIXES.len() {
+        let prefix = API_KEY_PREFIXES[i].0;
+        table[prefix[0] as usize] |= 1 << prefix[1];
+        i += 1;
+    }
+    table
+};
+
 fn match_api_key(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = &bytes[start..];
+    let [first, second, ..] = rest else {
+        return None;
+    };
+    if first.is_ascii()
+        && second.is_ascii()
+        && API_KEY_SECOND_BYTES[*first as usize] & (1 << second) != 0
+        && let Some(end) = match_prefixed_api_key(bytes, start)
+    {
+        return Some(end);
+    }
+    // AWS and Google keys share this first byte and have fixed lengths.
+    if *first != b'A' {
+        return None;
+    }
+    // AWS access key ID: AKIA or ASIA + 16 uppercase alphanumeric chars = 20 chars exact
+    if (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA")) && rest.len() >= 20 {
+        let candidate = &rest[..20];
+        if candidate
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && is_num_boundary_after(bytes, start + 20)
+        {
+            return Some(start + 20);
+        }
+    }
+    // Google API Key: AIza + 35 chars
+    if rest.starts_with(b"AIza") && rest.len() >= 39 {
+        let end = scan_token_chars(bytes, start, false);
+        if end - start == 39 {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn match_prefixed_api_key(bytes: &[u8], start: usize) -> Option<usize> {
     let rest = &bytes[start..];
     for &(prefix, min_len, allow_dots) in API_KEY_PREFIXES {
         if rest.starts_with(prefix) {
@@ -938,24 +1024,6 @@ fn match_api_key(bytes: &[u8], start: usize) -> Option<usize> {
                 }
                 return Some(end);
             }
-        }
-    }
-    // AWS access key ID: AKIA or ASIA + 16 uppercase alphanumeric chars = 20 chars exact
-    if (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA")) && rest.len() >= 20 {
-        let candidate = &rest[..20];
-        if candidate
-            .iter()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && is_num_boundary_after(bytes, start + 20)
-        {
-            return Some(start + 20);
-        }
-    }
-    // Google API Key: AIza + 35 chars
-    if rest.starts_with(b"AIza") && rest.len() >= 39 {
-        let end = scan_token_chars(bytes, start, false);
-        if end - start == 39 {
-            return Some(end);
         }
     }
     None
@@ -1571,19 +1639,11 @@ impl SseRestorer {
             .map_err(|_| io::Error::other(INVALID_SSE_DATA))?;
 
         // 1. Anthropic Messages SSE
-        if let Some(ev_type) = json_val
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-        {
-            match ev_type.as_str() {
+        if let Some(ev_type) = json_val.get("type").and_then(Value::as_str) {
+            match ev_type {
                 "content_block_delta" => {
                     let index = json_val["index"].as_u64().unwrap_or(0);
-                    let delta_type = json_val["delta"]["type"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let slot_info = match delta_type.as_str() {
+                    let slot_info = match json_val["delta"]["type"].as_str().unwrap_or_default() {
                         "text_delta" => json_val["delta"]["text"]
                             .as_str()
                             .map(|s| (SlotKey::AnthropicText(index), s, false)),
@@ -1603,8 +1663,9 @@ impl SseRestorer {
                         if emit.is_empty() && !incoming.is_empty() {
                             return Ok(());
                         }
-                        let emit = emit.into_owned();
-                        set_slot_delta(&mut json_val, &key, emit);
+                        if let Some(emit) = delta_replacement(emit, incoming.len()) {
+                            set_slot_delta(&mut json_val, &key, emit);
+                        }
                         self.renumber(&mut json_val);
                         emit_sse_event(output, event_name, &json_val);
                         return Ok(());
@@ -1651,8 +1712,9 @@ impl SseRestorer {
                         if emit.is_empty() && !incoming.is_empty() {
                             return Ok(());
                         }
-                        let emit = emit.into_owned();
-                        set_slot_delta(&mut json_val, &key, emit);
+                        if let Some(emit) = delta_replacement(emit, incoming.len()) {
+                            set_slot_delta(&mut json_val, &key, emit);
+                        }
                         self.renumber(&mut json_val);
                         emit_sse_event(output, event_name, &json_val);
                         return Ok(());
@@ -1669,8 +1731,9 @@ impl SseRestorer {
                         if emit.is_empty() && !incoming.is_empty() {
                             return Ok(());
                         }
-                        let emit = emit.into_owned();
-                        set_slot_delta(&mut json_val, &key, emit);
+                        if let Some(emit) = delta_replacement(emit, incoming.len()) {
+                            set_slot_delta(&mut json_val, &key, emit);
+                        }
                         self.renumber(&mut json_val);
                         emit_sse_event(output, event_name, &json_val);
                         return Ok(());
@@ -1735,7 +1798,9 @@ impl SseRestorer {
                     if !emit.is_empty() {
                         suppressed_all = false;
                     }
-                    json_val["choices"][ci]["delta"]["content"] = Value::String(emit.into_owned());
+                    if let Some(emit) = delta_replacement(emit, incoming.len()) {
+                        json_val["choices"][ci]["delta"]["content"] = Value::String(emit);
+                    }
                 }
                 let tc_len = json_val["choices"][ci]["delta"]["tool_calls"]
                     .as_array()
@@ -1778,8 +1843,10 @@ impl SseRestorer {
                         if !emit.is_empty() {
                             suppressed_all = false;
                         }
-                        json_val["choices"][ci]["delta"]["tool_calls"][ti]["function"]["arguments"] =
-                            Value::String(emit.into_owned());
+                        if let Some(emit) = delta_replacement(emit, incoming.len()) {
+                            json_val["choices"][ci]["delta"]["tool_calls"][ti]["function"]["arguments"] =
+                                Value::String(emit);
+                        }
                     }
                 }
                 if has_finish {
@@ -1860,8 +1927,10 @@ impl SseRestorer {
                         if !emit.is_empty() {
                             suppressed_all = false;
                         }
-                        json_val["candidates"][ci]["content"]["parts"][pi]["text"] =
-                            Value::String(emit.into_owned());
+                        if let Some(emit) = delta_replacement(emit, incoming.len()) {
+                            json_val["candidates"][ci]["content"]["parts"][pi]["text"] =
+                                Value::String(emit);
+                        }
                     } else if json_val["candidates"][ci]["content"]["parts"][pi]
                         .get("functionCall")
                         .is_some()
@@ -1926,6 +1995,14 @@ impl SseRestorer {
             json["sequence_number"] = json!(sequence);
         }
         sequence > current
+    }
+}
+
+// A delta window only borrows an unchanged prefix of the incoming text.
+fn delta_replacement(emit: Cow<'_, str>, incoming_len: usize) -> Option<String> {
+    match emit {
+        Cow::Borrowed(text) if text.len() == incoming_len => None,
+        emit => Some(emit.into_owned()),
     }
 }
 

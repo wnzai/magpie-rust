@@ -56,25 +56,12 @@ impl<'de> de::Deserialize<'de> for StrictIgnored {
     }
 }
 
-/// Writes a JSON string literal directly into `out`, skipping allocation and
-/// `serde_json` overhead for the 95%+ common case of strings needing no escapes.
+/// Writes a JSON string literal directly into the SSE buffer.
 #[inline(never)]
 fn push_json_str(out: &mut String, s: &str) {
-    if !s
-        .as_bytes()
-        .iter()
-        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
-    {
-        out.push('"');
-        out.push_str(s);
-        out.push('"');
-        return;
-    }
-    if let Ok(encoded) = serde_json::to_string(s) {
-        out.push_str(&encoded);
-    } else {
-        out.push_str("\"\"");
-    }
+    out.push('"');
+    crate::privacy::push_json_escaped(out, s);
+    out.push('"');
 }
 
 #[inline]
@@ -1882,7 +1869,12 @@ fn answer(v: V) -> Option<V> {
     }
     let c = &v["choices"][0];
     let m = &c["message"];
-    let mut blocks = vec![];
+    let calls = m["tool_calls"].as_array();
+    let mut blocks = Vec::with_capacity(
+        usize::from(m["content"].is_string())
+            + usize::from(extract_chat_reasoning(m).is_some())
+            + calls.map_or(0, Vec::len),
+    );
     if let Some(r) = extract_chat_reasoning(m) {
         blocks.push(json!({"type":"thinking","thinking":r}));
     }
@@ -1890,7 +1882,7 @@ fn answer(v: V) -> Option<V> {
         blocks.push(json!({"type":"text","text":s}));
     }
     let mut tools = false;
-    if let Some(calls) = m["tool_calls"].as_array() {
+    if let Some(calls) = calls {
         for t in calls {
             tools = true;
             blocks.push(json!({"type":"tool_use","id":t["id"].as_str()?,"name":t["function"]["name"].as_str()?,"input":arguments(t["function"]["arguments"].as_str()?)?}));
@@ -1899,7 +1891,8 @@ fn answer(v: V) -> Option<V> {
     if blocks.is_empty() {
         return None;
     }
-    let mut msg = json!({"id":v["id"].as_str()?,"model":v["model"].as_str()?,"role":"assistant","type":"message","content":blocks,"stop_reason":reason(&c["finish_reason"],tools)?,"stop_sequence":null});
+    let mut msg = json!({"id":v["id"].as_str()?,"model":v["model"].as_str()?,"role":"assistant","type":"message","stop_reason":reason(&c["finish_reason"],tools)?,"stop_sequence":null});
+    msg["content"] = V::Array(blocks);
     if !v["usage"].is_null() {
         msg["usage"] = usage(&v["usage"])?;
     }
@@ -2640,7 +2633,7 @@ fn messages_from_responses_answer(v: V) -> Option<V> {
     let id = v["id"].as_str().filter(|s| !s.is_empty())?;
     let model = v["model"].as_str().filter(|s| !s.is_empty())?;
     let output = v["output"].as_array()?;
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(output.len());
     let mut has_tools = false;
     for item in output {
         match item["type"].as_str()? {
@@ -2702,10 +2695,10 @@ fn messages_from_responses_answer(v: V) -> Option<V> {
         "model": model,
         "role": "assistant",
         "type": "message",
-        "content": blocks,
         "stop_reason": responses_to_anthropic_stop(&v, has_tools)?,
         "stop_sequence": null,
     });
+    msg["content"] = V::Array(blocks);
     if let Some(u) = v.get("usage").filter(|x| !x.is_null()) {
         msg["usage"] = responses_usage_to_anthropic(u)?;
     }
@@ -4977,8 +4970,8 @@ fn responses_object(
         "error": null,
         "incomplete_details": incomplete_reason.map(|r| json!({"reason": r})),
         "model": model,
-        "output": output,
     });
+    obj["output"] = V::Array(output);
     if let Some(u) = usage {
         obj["usage"] = u;
     }
