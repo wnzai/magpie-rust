@@ -53,20 +53,13 @@ async fn start(mut cmd: Command, key: &str) -> (Child, String) {
         .spawn()
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-    let ready = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let line = stderr.next_line().await.unwrap()?.to_owned();
-            if line.contains("fake-upstream-key") {
-                continue;
-            }
-            if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                break Some(value);
-            }
-        }
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let line = tokio::time::timeout(Duration::from_secs(10), stderr.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!line.contains("fake-upstream-key"));
+    let ready: Value = serde_json::from_str(&line).unwrap();
     let addr = ready[key].as_str().unwrap().to_owned();
     (child, addr)
 }
@@ -613,11 +606,18 @@ async fn workbuddy_queue_is_normalized_only_for_trusted_provider() {
     let address = listener.local_addr().unwrap();
     let app = axum::Router::new().route(
         "/v1/chat/completions",
-        axum::routing::post(|| async {
+        axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
+            let error = match req["messages"][0]["content"].as_str() {
+                Some("ordinary") => json!({"msg":"too many requests"}),
+                Some("extended") => json!({"msg":"queue.waiting.title extra"}),
+                Some("oversize") => json!({"msg":"queue.waiting.title","info":"a".repeat(9000)}),
+                Some("prefix") => json!({"error":{"message":"WorkBuddy AI: queue.waiting.title"}}),
+                _ => json!({"msg":"queue.waiting.title","private":"synthetic-private-marker"}),
+            };
             axum::response::Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header("content-type", "application/json")
-                .body(axum::body::Body::from(r#"{"msg":"queue.waiting.title"}"#))
+                .body(axum::body::Body::from(error.to_string()))
                 .unwrap()
         }),
     );
@@ -662,20 +662,58 @@ async fn workbuddy_queue_is_normalized_only_for_trusted_provider() {
         "workbuddy",
         "--listen",
         "127.0.0.1:0",
+        "--gateway-key-env",
+        "MAGPIE_PLUGIN_LOCAL_KEY",
     ]);
     let (_child, origin) = start(host, "gateway").await;
     let response = reqwest::Client::new()
         .post(format!("{origin}/v1/chat/completions"))
-        .bearer_auth("magpie")
+        .bearer_auth("sk-magpie-gateway-test")
         .json(&json!({"model":"workbuddy/echo","messages":[]}))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(response.headers()["x-magpie-workbuddy-queue"], "waiting");
+    assert!(!response.headers().contains_key("retry-after"));
     let body = response.text().await.unwrap();
     assert!(body.contains("workbuddy_queue_waiting"));
     assert!(!body.contains("queue.waiting.title"));
+    assert!(!body.contains("synthetic-private-marker"));
+    cli(
+        home,
+        &[
+            "add",
+            "--gateway",
+            &origin,
+            "--model",
+            "workbuddy/echo",
+            "--key-env",
+            "MAGPIE_PLUGIN_LOCAL_KEY",
+        ],
+    )
+    .await;
+    let mut gateway = command(home);
+    gateway.args(["serve", "--listen", "127.0.0.1:0"]);
+    let (_gateway, addr) = start(gateway, "address").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (text, queued) in [
+        ("prefix", true),
+        ("ordinary", false),
+        ("extended", false),
+        ("oversize", false),
+    ] {
+        let response=client.post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({"model":"plugin/workbuddy/echo","messages":[{"role":"user","content":text}]}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{text}");
+        let body = response.text().await.unwrap();
+        assert_eq!(body.contains("workbuddy_queue_waiting"), queued, "{text}");
+        assert!(!body.contains("queue.waiting.title"));
+    }
     let other = home.join("other.mjs");
     fs::write(
         &other,

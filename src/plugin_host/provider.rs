@@ -161,7 +161,6 @@ fn login_required() -> Response {
 fn workbuddy_queue_response() -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
-        [("x-magpie-workbuddy-queue", "waiting")],
         Json(json!({
             "error": {
                 "type": "rate_limit_error",
@@ -551,7 +550,11 @@ mod concurrency_tests {
     fn workbuddy_queue_response_is_stable_and_redacted() {
         let response = workbuddy_queue_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers()["x-magpie-workbuddy-queue"], "waiting");
+        assert!(!response.headers().contains_key("retry-after"));
+        assert!(trusted_workbuddy_provider(
+            &json!({"provider":"workbuddy-ai"})
+        ));
+        assert!(!trusted_workbuddy_provider(&json!({"provider":"other"})));
     }
 
     #[tokio::test]

@@ -668,11 +668,7 @@ pub(crate) fn filter_response(headers: &mut axum::http::HeaderMap) {
     headers.retain(|name, _| {
         matches!(
             name.as_str(),
-            "content-type"
-                | "content-length"
-                | "content-encoding"
-                | "retry-after"
-                | "x-magpie-workbuddy-queue"
+            "content-type" | "content-length" | "content-encoding" | "retry-after"
         )
     });
 }

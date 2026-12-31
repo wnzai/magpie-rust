@@ -7,6 +7,12 @@ const QUEUE_LIMIT = 8192
 async function workbuddyQueueSignal(response, provider) {
   if (response.status !== 429 || !WORKBUDDY_PROVIDERS.has(provider) || !response.body) return false
   const reader = response.body.getReader()
+  // A slow error body must not stall a request that already returned 429.
+  let expired = false
+  const timer = setTimeout(() => {
+    expired = true
+    void reader.cancel().catch(() => {})
+  }, 500)
   const chunks = []
   let size = 0
   try {
@@ -15,14 +21,17 @@ async function workbuddyQueueSignal(response, provider) {
       if (part.done) break
       size += part.value.byteLength
       if (size > QUEUE_LIMIT) {
-        await reader.cancel()
+        void reader.cancel().catch(() => {})
         return false
       }
       chunks.push(part.value)
     }
   } catch {
     return false
+  } finally {
+    clearTimeout(timer)
   }
+  if (expired) return false
   let value
   try {
     value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)))
@@ -30,7 +39,7 @@ async function workbuddyQueueSignal(response, provider) {
     return false
   }
   const text = typeof value?.msg === "string" ? value.msg
-    : typeof value?.error?.message === "string" ? value.error.message : ""
+    : typeof value?.error?.message === "string" ? value.error.message : typeof value?.message === "string" ? value.message : ""
   return /^(?:WorkBuddy[^:]{0,12}: )?queue\.waiting\.title$/.test(text.trim())
 }
 
