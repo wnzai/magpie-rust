@@ -104,6 +104,22 @@ fn extract_system_text(obj: &Map<String, V>) -> Option<String> {
     (!joined.is_empty()).then(|| joined.join("\n\n"))
 }
 
+fn upstream_role(content: &V, parts: &[V]) -> &'static str {
+    // agy can mark a tool result as "model". Both upstream protocols
+    // require the result on the caller side of the conversation.
+    if content.get("role").and_then(V::as_str) == Some("model")
+        && !parts.iter().any(|part| {
+            part.get("functionResponse")
+                .or_else(|| part.get("function_response"))
+                .is_some_and(V::is_object)
+        })
+    {
+        "assistant"
+    } else {
+        "user"
+    }
+}
+
 fn push_anthropic_blocks(messages: &mut Vec<V>, role: &str, blocks: Vec<V>) {
     if blocks.is_empty() {
         return;
@@ -247,13 +263,10 @@ pub fn to_anthropic_request_from_value(
         std::collections::HashMap::new();
 
     for content in contents {
-        let role = match content.get("role").and_then(V::as_str) {
-            Some("model") => "assistant",
-            _ => "user",
-        };
         let Some(parts) = content.get("parts").and_then(V::as_array) else {
             continue;
         };
+        let role = upstream_role(content, parts);
         let mut blocks = Vec::new();
         for part in parts {
             if part.get("thought").and_then(V::as_bool) == Some(true) {
@@ -433,13 +446,10 @@ pub fn to_openai_chat_request_from_value(
         std::collections::HashMap::new();
 
     for content in contents {
-        let role = match content.get("role").and_then(V::as_str) {
-            Some("model") => "assistant",
-            _ => "user",
-        };
         let Some(parts) = content.get("parts").and_then(V::as_array) else {
             continue;
         };
+        let role = upstream_role(content, parts);
         let mut texts = Vec::new();
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
@@ -1061,6 +1071,51 @@ pub fn from_openai_chat_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_model_role_function_response_reaches_both_upstreams() {
+        for key in ["functionResponse", "function_response"] {
+            let request = json!({"contents": [
+                {"role":"user","parts":[{"text":"read fixture"}]},
+                {"role":"model","parts":[{"functionCall":{
+                    "id":"call_test","name":"read_file","args":{}
+                }}]},
+                {"role":"model","parts":[{(key):{
+                    "id":"call_test","name":"read_file","response":{"output":"fixture_marker"}
+                }}]}
+            ]});
+            let chat: V = serde_json::from_slice(
+                &to_openai_chat_request_from_value(&request, "demo", true).unwrap(),
+            )
+            .unwrap();
+            let messages = chat["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[1]["tool_calls"][0]["id"], "call_test");
+            assert_eq!(messages[2]["role"], "tool");
+            assert_eq!(messages[2]["tool_call_id"], "call_test");
+            assert!(
+                messages[2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture_marker")
+            );
+
+            let anthropic: V = serde_json::from_slice(
+                &to_anthropic_request_from_value(&request, "demo", true).unwrap(),
+            )
+            .unwrap();
+            let result = &anthropic["messages"][2];
+            assert_eq!(result["role"], "user");
+            assert_eq!(result["content"][0]["type"], "tool_result");
+            assert_eq!(result["content"][0]["tool_use_id"], "call_test");
+            assert!(
+                result["content"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture_marker")
+            );
+        }
+    }
 
     #[test]
     fn extract_system_text_filters_thought_parts_for_both_targets() {
