@@ -14,7 +14,24 @@ async fn dashboard_tracks_live_requests() {
     let home = tempfile::tempdir().unwrap();
     let command = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
-        cmd.env_clear()
+        // Retain OS runtime variables (notably SystemRoot and TEMP on Windows).
+        for key in std::env::vars_os().map(|(name, _)| name) {
+            if key.to_string_lossy().starts_with("MAGPIE_") {
+                cmd.env_remove(key);
+            }
+        }
+        for key in [
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+            "OPENCODE_CONFIG",
+            "GEMINI_CLI_HOME",
+        ] {
+            cmd.env_remove(key);
+        }
+        cmd.env("USERPROFILE", home.path())
+            .env("APPDATA", home.path().join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.path().join("AppData/Local"))
             .env("HOME", home.path())
             .arg("--home")
             .arg(home.path());
@@ -64,13 +81,27 @@ async fn dashboard_tracks_live_requests() {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(gateway.stderr.take().unwrap()).lines();
-    let line = timeout(Duration::from_secs(15), lines.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let listening: Value = serde_json::from_str(&line).unwrap();
-    let base = format!("http://{}", listening["address"].as_str().unwrap());
+    // Startup diagnostics may precede the structured listening event.
+    let address = timeout(Duration::from_secs(15), async {
+        let mut last = String::new();
+        while let Some(line) = lines.next_line().await.expect("read gateway stderr") {
+            if let Ok(event) = serde_json::from_str::<Value>(&line)
+                && event["event"] == "listening"
+            {
+                return event["address"]
+                    .as_str()
+                    .expect("missing listening address")
+                    .parse::<std::net::SocketAddr>()
+                    .expect("invalid listening address");
+            }
+            last = line;
+        }
+        panic!("gateway exited before listening, last diagnostic: {last}");
+    })
+    .await
+    .expect("gateway did not listen within 15s");
+    assert!(address.ip().is_loopback() && address.port() != 0);
+    let base = format!("http://{address}");
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     let client = reqwest::Client::builder()
         .no_proxy()

@@ -55,17 +55,21 @@ try {
       .address;
   gw.stderr.resume();
   const results = [];
-  for (const [width, height] of [
+  const sizes = [
     [1440, 900],
     [1024, 768],
     [390, 844],
     [320, 660],
-  ])
+  ];
+  for (const [width, height, locale] of sizes.flatMap(([w, h]) => [
+    [w, h, "en-US"],
+    [w, h, "zh-CN"],
+  ]))
     for (const colorScheme of ["light", "dark"]) {
       const page = await browser.newPage({
         viewport: { width, height },
         colorScheme,
-        locale: "en-US",
+        locale,
       });
       const errors = [];
       page.on("console", (m) => {
@@ -77,11 +81,16 @@ try {
       await page.waitForFunction(
         () => document.querySelector("#gate-state")?.dataset.gate === "active",
       );
+      const prefix = locale === "en-US" ? "" : "zh-";
+      assert.equal(
+        await page.locator("html").getAttribute("lang"),
+        locale === "en-US" ? "en" : "zh-CN",
+      );
       await page.screenshot({
-        path: dir + "/" + width + "-" + colorScheme + ".png",
+        path: dir + "/" + prefix + width + "-" + colorScheme + ".png",
         fullPage: true,
       });
-      const stats = await page.evaluate(() => {
+      const stats = await page.evaluate((verify) => {
         function rgb(s) {
           return s.match(/[\d.]+/g).map(Number);
         }
@@ -128,29 +137,67 @@ try {
           )
             text = Math.min(text, ratio(rgb(s.color), back));
           if (e.matches("button,a,input")) {
-            if (innerWidth <= 390 && (width < 44 || height < 44)) small++;
-            control = Math.min(
-              control,
-              Math.max(
-                ratio(back, outside),
-                parseFloat(s.borderWidth)
-                  ? ratio(rgb(s.borderColor), outside)
-                  : 1,
-              ),
-            );
+            const target = e.closest("label") || e;
+            const hit = target.getBoundingClientRect();
+            if (
+              verify &&
+              e.id === "err-only" &&
+              (width > 22 || height > 22 || target === e)
+            )
+              throw Error("Errors checkbox should be compact and labelled");
+            if (
+              target.scrollWidth > target.clientWidth + 1 ||
+              target.scrollHeight > target.clientHeight + 1
+            )
+              throw Error("Clipped control: " + target.outerHTML);
+            // Segment labels identify choices within one shared perimeter.
+            if (verify && e.matches(".seg button:not(.on)")) {
+              const rail = getComputedStyle(e.parentElement);
+              if (
+                parseFloat(s.borderWidth) ||
+                rgb(s.backgroundColor)[3] !== 0 ||
+                !parseFloat(rail.borderWidth)
+              )
+                throw Error("Segment needs one shared border");
+              control = Math.min(
+                control,
+                ratio(rgb(rail.borderColor), bg(e.parentElement.parentElement)),
+                ratio(rgb(s.color), back),
+              );
+            } else
+              control = Math.min(
+                control,
+                Math.max(
+                  ratio(back, outside),
+                  parseFloat(s.borderWidth)
+                    ? ratio(rgb(s.borderColor), outside)
+                    : 1,
+                ),
+              );
+            if (innerWidth <= 390 && (hit.width < 44 || hit.height < 44))
+              small++;
           }
         }
+        const box = document.querySelector("#err-only");
+        const label = box.closest("label");
         return {
+          checkbox: [box.offsetWidth, box.offsetHeight],
+          hitArea: [label.offsetWidth, label.offsetHeight],
           overflow: document.documentElement.scrollWidth > innerWidth,
           text,
           control,
           small,
           warm,
         };
-      });
-      results.push({ width, colorScheme, ...stats, errors });
+      }, phase === "after");
+      results.push({ width, colorScheme, locale, ...stats, errors });
+      const checkbox = page.locator("#err-only");
+      await page.locator("label:has(#err-only) span").click();
+      assert(await checkbox.isChecked());
+      await checkbox.press("Space");
+      assert(!(await checkbox.isChecked()));
 
-      if (width === 320 && colorScheme === "dark") {
+      if (width === 320 && colorScheme === "dark" && locale === "en-US") {
         const request = fetch(url + "/v1/chat/completions", {
           method: "POST",
           headers: { "user-agent": "Codex" },
