@@ -235,7 +235,7 @@ class SiteRegressionTests(unittest.TestCase):
                 for term in terms:
                     self.assertIn(term, strings[key], f"{lang}.{key}")
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
-            for term in ("Claude", "Codex", "MCP", "Linux ARM64"):
+            for term in ("Codex", "0.14.13"):
                 self.assertIn(term, strings["chg0130Body"], lang)
             self.assertRegex(strings["chg0127Title"], r"v0\.14\.(?:9|11)")
             self.assertRegex(strings["linkReleaseNotesPrev"], r"v0\.14\.(?:9|11)")
@@ -459,6 +459,16 @@ class SiteRegressionTests(unittest.TestCase):
         self.assertNotIn("#1D4ED8", self.html)
         self.assertNotIn("sheenPass", self.html)
         self.assertNotIn("bandSweep", self.html)
+
+    def test_language_and_os_switches_refresh_release_card_and_badge(self) -> None:
+        self.assertIn("renderOsSelection();", self.js)
+        self.assertIn("renderMcpQuickStart();", self.js)
+        self.assertIn("badge.textContent = `${label} · v0.14.13`;", self.js)
+        bodies = [self.translations[lang]["chg0130Body"] for lang in LANGS]
+        for body in bodies:
+            self.assertIn("0.14.13", body)
+            self.assertNotIn("Nested routing and optional intent classification", body)
+        self.assertEqual(len(set(bodies)), len(bodies), "release card body must remain translated per language")
 
     def test_detect_os_handles_mobile_ipados_desktop_and_unknown(self) -> None:
         m = re.search(r"function detectOs\([^\)]*\)\s*\{[\s\S]*?\n\}", self.js)
