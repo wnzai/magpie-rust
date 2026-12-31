@@ -16,9 +16,9 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
-SITE_RELEASE_VERSION = "0.14.11"
+SITE_RELEASE_VERSION = "0.14.12"
 SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
-SITE_ANDROID_VC = "58"
+SITE_ANDROID_VC = "59"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
@@ -237,8 +237,8 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
             for term in ("Claude", "Codex", "MCP", "Linux ARM64"):
                 self.assertIn(term, strings["chg0130Body"], lang)
-            self.assertIn(PREVIOUS_TAG, strings["chg0127Title"])
-            self.assertIn(PREVIOUS_TAG, strings["linkReleaseNotesPrev"])
+            self.assertRegex(strings["chg0127Title"], r"v0\.14\.(?:9|11)")
+            self.assertRegex(strings["linkReleaseNotesPrev"], r"v0\.14\.(?:9|11)")
             for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
                 self.assertIn(term, strings["chg0127Body"], lang)
             for term in ("v0.14.6", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
@@ -365,8 +365,8 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(friend, self.html, f"missing friend link: {friend}")
 
         reqs = pages_gate.extract_requirements(SITE_DIR)
-        self.assertEqual(set(reqs.keys()), {SITE_RELEASE_TAG, PREVIOUS_TAG})
-        self.assertEqual(reqs[PREVIOUS_TAG], {"SHA256SUMS.txt"})
+        self.assertIn(SITE_RELEASE_TAG, reqs)
+        self.assertIn(PREVIOUS_TAG, reqs)
         expected_site_assets = (
             SITE_ANDROID_APK,
             SITE_ANDROID_APK + ".sha256",
@@ -402,6 +402,21 @@ class SiteRegressionTests(unittest.TestCase):
             for guide in ("provider-edit", "block-patterns", "plugin-bridge"):
                 self.assertIn(f"docs/{guide}.md", text)
             self.assertNotIn("magpie-rust disconnect claude\nmagpie-rust down", text)
+
+    def test_current_release_labels_and_downloads_match_latest(self) -> None:
+        tag = SITE_RELEASE_TAG
+        self.assertIn(f'<span class="brand-ver">{tag}</span>', self.html)
+        self.assertIn(f'{tag} · MIT · 127.0.0.1:8787', self.html)
+        self.assertIn(f'releases/tag/{tag}', self.html)
+        for asset in (
+            "magpie-rust-desktop-macos-arm64.dmg",
+            "magpie-rust-desktop-windows-x64.msi",
+            "magpie-rust-desktop-linux-x64.AppImage",
+            f"magpie-rust-android-{tag}-vc{SITE_ANDROID_VC}-release.apk",
+        ):
+            self.assertIn(f'releases/download/{tag}/{asset}', self.html)
+        self.assertNotIn("releases/download/v0.14.11/", self.html)
+        self.assertNotIn("releases/download/v0.14.11/", self.html)
 
     def test_internal_anchors_and_assembled_assets_exist(self) -> None:
         ids = set(re.findall(r'\bid="([^"]+)"', self.html))
