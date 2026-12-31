@@ -1,7 +1,7 @@
 {
   "local_build": {
-    "version": "0.14.12",
-    "source": "Baseline from local v0.14.2 fat-LTO build (carried forward for patch releases v0.14.3 through v0.14.12). Git src tree 26d8283102359d1e6d920c096c5e967e67a642d0, Cargo.lock blob e5cc244869095c919afc1b92ad32e4694028f02c. The checksum below applies only to that local binary.",
+    "version": "0.14.13",
+    "source": "Baseline from local v0.14.2 fat-LTO build (carried forward for patch releases v0.14.3 through v0.14.13). Git src tree 26d8283102359d1e6d920c096c5e967e67a642d0, Cargo.lock blob e5cc244869095c919afc1b92ad32e4694028f02c. The checksum below applies only to that local binary.",
     "environment": "macOS 26.5.1 (25F80), Apple M5, aarch64-apple-darwin, Rust 1.100.1",
     "cli_binary_bytes": 8154656,
     "cli_sha256": "d9de949cb3c53f381844302fc89c48a307886b4d2a9657fa811ea0cbf0e7892d",
