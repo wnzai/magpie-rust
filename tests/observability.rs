@@ -1594,49 +1594,70 @@ async fn privacy_redacts_secret_task_id_across_status_events_csv_and_dashboard_w
             .split("</script>")
             .next()
             .unwrap();
-        let harness = format!(
+        let check_dir = tempfile::tempdir().unwrap();
+        let dash_path = check_dir.path().join("dashboard.js");
+        let status_path = check_dir.path().join("status.json");
+        let expected_path = check_dir.path().join("expected.json");
+        let harness_path = check_dir.path().join("harness.js");
+        std::fs::write(&dash_path, script).unwrap();
+        std::fs::write(&status_path, &status_text).unwrap();
+        std::fs::write(
+            &expected_path,
+            serde_json::to_string(&json!({
+                "token_id": token_task_id,
+                "key_id": key_task_id,
+                "secret": secret,
+                "key_secret": key_secret,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &harness_path,
             r#"
+const fs = require("fs");
 const vm = require("vm");
+const script = fs.readFileSync(process.argv[2], "utf8");
+const statusDataInput = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const expected = JSON.parse(fs.readFileSync(process.argv[4], "utf8"));
 const els = new Map();
-const classList = () => {{ const s = new Set(); return {{ add: c => s.add(c), remove: c => s.delete(c), contains: c => s.has(c), toggle: (c, on) => {{ (on ?? !s.has(c)) ? s.add(c) : s.delete(c); }} }}; }};
-const el = id => {{
-  if (!els.has(id)) els.set(id, {{ id, innerHTML: "", textContent: "", className: "", checked: false, href: "", dataset: {{}}, style: {{}}, classList: classList(), onclick: null, addEventListener() {{}}, querySelectorAll: () => [], querySelector: () => null }});
+const classList = () => { const s = new Set(); return { add: c => s.add(c), remove: c => s.delete(c), contains: c => s.has(c), toggle: (c, on) => { (on ?? !s.has(c)) ? s.add(c) : s.delete(c); } }; };
+const el = id => {
+  if (!els.has(id)) els.set(id, { id, innerHTML: "", textContent: "", className: "", checked: false, href: "", dataset: {}, style: {}, classList: classList(), onclick: null, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null });
   return els.get(id);
-}};
-const ctx = {{
-  document: {{ getElementById: el, documentElement: {{ dataset: {{}}, lang: "en" }}, querySelectorAll: () => [], addEventListener: () => {{}}, createRange: () => ({{ selectNodeContents() {{}} }}) }},
-  matchMedia: () => ({{ matches: false, addEventListener() {{}} }}),
-  localStorage: {{ getItem: () => null, setItem() {{}} }},
-  navigator: {{ language: "en-US", clipboard: {{ writeText: async () => {{}} }} }},
-  fetch: async () => ({{ ok: false, json: async () => ({{}}) }}),
-  EventSource: function () {{ this.addEventListener = () => {{}}; }},
-  setInterval: () => 0, setTimeout: () => 0, clearTimeout() {{}}, getSelection: () => ({{ removeAllRanges() {{}}, addRange() {{}} }}),
+};
+const ctx = {
+  document: { getElementById: el, documentElement: { dataset: {}, lang: "en" }, querySelectorAll: () => [], addEventListener() {}, createRange: () => ({ selectNodeContents() {} }) },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  navigator: { language: "en-US", clipboard: { writeText: async () => {} } },
+  fetch: async () => ({ ok: false, json: async () => ({}) }),
+  EventSource: function () { this.addEventListener = () => {}; },
+  setInterval: () => 0, setTimeout: () => 0, clearTimeout() {}, getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
   Date, Math, Number, String, JSON, Object, Array, Map, Set, Promise, RegExp, encodeURIComponent, console,
-}};
+};
 ctx.window = ctx; ctx.globalThis = ctx;
 vm.createContext(ctx);
-vm.runInContext({script_json} + "\n;globalThis.__render = (st) => {{ statusData = st; renderStatusPanels(); }};", ctx);
-ctx.__render({status_json});
+vm.runInContext(script + "\n;globalThis.__render = (st) => { statusData = st; renderStatusPanels(); };", ctx);
+ctx.__render(statusDataInput);
 const tasksHtml = el("tasks").innerHTML;
-if (!tasksHtml.includes({token_id_json}) || !tasksHtml.includes({key_id_json})) {{
+if (!tasksHtml.includes(expected.token_id) || !tasksHtml.includes(expected.key_id)) {
   console.error("missing redacted placeholders in #tasks:", tasksHtml);
   process.exit(1);
-}}
-if (tasksHtml.includes({secret_json}) || tasksHtml.includes({key_secret_json})) {{
+}
+if (tasksHtml.includes(expected.secret) || tasksHtml.includes(expected.key_secret)) {
   console.error("raw secret leaked in #tasks:", tasksHtml);
   process.exit(1);
-}}
+}
 console.log("DASHBOARD_TASKS_REDACTED_OK");
 "#,
-            script_json = serde_json::to_string(script).unwrap(),
-            status_json = status_text,
-            token_id_json = serde_json::to_string(token_task_id).unwrap(),
-            key_id_json = serde_json::to_string(key_task_id).unwrap(),
-            secret_json = serde_json::to_string(secret).unwrap(),
-            key_secret_json = serde_json::to_string(key_secret).unwrap(),
-        );
+        )
+        .unwrap();
         let out = Command::new("node")
-            .args(["-e", &harness])
+            .arg(&harness_path)
+            .arg(&dash_path)
+            .arg(&status_path)
+            .arg(&expected_path)
             .output()
             .expect("run node dashboard check");
         assert!(
