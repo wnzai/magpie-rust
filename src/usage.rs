@@ -114,6 +114,43 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    // Only accept counters belonging to the outbound API. In particular,
+    // total_tokens alone cannot establish the input/output price split.
+    pub(crate) fn from_failed_json(path: &str, body: &[u8]) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct ErrorBody {
+            usage: RawUsage,
+        }
+        let usage = serde_json::from_slice::<ErrorBody>(body).ok()?.usage;
+        let mut reported = match path.split('?').next()? {
+            "/v1/messages" => RawUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_read_input_tokens: usage.cache_read_input_tokens,
+                cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                ..Default::default()
+            },
+            "/v1/chat/completions" => RawUsage {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                prompt_tokens_details: usage.prompt_tokens_details,
+                ..Default::default()
+            },
+            "/v1/responses" | "/responses" | "/v1/responses/compact" => RawUsage {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                input_tokens_details: usage.input_tokens_details,
+                ..Default::default()
+            },
+            _ => return None,
+        }
+        .into_tokens();
+        if !path.starts_with("/v1/messages") {
+            reported.total = usage.total_tokens;
+        }
+        Some(reported)
+    }
+
     pub fn from_json(body: &Value) -> Self {
         // OpenAI puts usage at the top level, the Responses API under
         // `response`, Anthropic's `message_start` event under `message`,

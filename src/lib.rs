@@ -3830,6 +3830,28 @@ fn is_json_media_type(media_type: &str) -> bool {
     media_type == "application/json" || media_type.ends_with("+json")
 }
 
+/// Called only after deciding to discard the response. Quota classification
+/// replays its bounded peek as a ready body. Never wait for another frame
+/// (including EOF) on a retry, even when Content-Length looks small.
+fn failed_attempt_usage(mut response: reqwest::Response, path: &str) -> Option<usage::Tokens> {
+    use futures_util::FutureExt;
+    if !is_json_media_type(&response_media_type(response.headers()))
+        || response
+            .content_length()
+            .is_some_and(|n| n > routes::MAX_ERROR_PEEK_BYTES as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().now_or_never()?.ok()? {
+        if chunk.is_empty() || chunk.len() > routes::MAX_ERROR_PEEK_BYTES - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    usage::Tokens::from_failed_json(path, &bytes)
+}
+
 async fn read_validated_json_body(
     response: reqwest::Response,
     decoding: decompress::Decoding,
@@ -6160,7 +6182,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 );
                             }
                             did_failover = true;
-                            state.usage_ledger.record_failover(&cand_ctx, status_code);
+                            state.usage_ledger.record_failover_usage(
+                                &cand_ctx,
+                                status_code,
+                                failed_attempt_usage(response, &cand_path).unwrap_or_default(),
+                            );
                             let from_label = match cand_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
                                     format!("{cand_provider_name}#key{slot}/{total}")
@@ -7218,7 +7244,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             price: None,
                             ttfb_ms: None,
                         };
-                        state.usage_ledger.record_failover(&ctx, status_code);
+                        state.usage_ledger.record_failover_usage(
+                            &ctx,
+                            status_code,
+                            failed_attempt_usage(response, req_path).unwrap_or_default(),
+                        );
                         routes::History::change(&state.history, target, next, reason);
                         match next_usable.unwrap().0 {
                             LegacyNext::Target(next_i) => {
@@ -8493,6 +8523,36 @@ where
         }
         report.eof();
     })
+}
+
+#[cfg(test)]
+mod failed_attempt_tests {
+    use super::*;
+    use futures_util::{StreamExt, stream};
+
+    fn error(body: reqwest::Body) -> reqwest::Response {
+        axum::http::Response::builder()
+            .status(429)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_usage_requires_complete_bounded_json_without_waiting() {
+        let json = br#"{"usage":{"input_tokens":4,"total_tokens":30}}"#;
+        let first = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(json))]);
+        let pending = reqwest::Body::wrap_stream(first.chain(stream::pending()));
+        assert!(failed_attempt_usage(error(pending), "/v1/messages").is_none());
+        let mut padded = json.to_vec();
+        padded.resize(routes::MAX_ERROR_PEEK_BYTES + 1, b' ');
+        assert!(failed_attempt_usage(error(padded.into()), "/v1/messages").is_none());
+        let tokens = failed_attempt_usage(error(json.to_vec().into()), "/v1/responses").unwrap();
+        assert_eq!(tokens.input(), Some(4));
+        assert_eq!(tokens.total(), Some(30));
+        assert_eq!(tokens.output(), None);
+    }
 }
 
 #[cfg(test)]

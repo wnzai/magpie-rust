@@ -339,6 +339,8 @@ pub fn error_text(buf: &[u8]) -> String {
         .to_lowercase()
 }
 
+pub(crate) const MAX_ERROR_PEEK_BYTES: usize = 64 * 1024;
+
 /// Reads up to 64 KiB of a bounded, non-streaming error body and returns a
 /// response that replays the same bytes. The body is `Some` only when it
 /// ended within the limit and the probe deadline.
@@ -367,7 +369,7 @@ pub async fn peek_error_body(
     let mut error = None;
     let probe_deadline =
         tokio::time::Instant::now() + idle_timeout.min(std::time::Duration::from_secs(5));
-    while buf.len() <= 65536 {
+    while buf.len() <= MAX_ERROR_PEEK_BYTES {
         match tokio::time::timeout_at(probe_deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
             Ok(None) => {
