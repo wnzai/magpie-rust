@@ -60,6 +60,14 @@ The file must be a regular file up to 4 MiB with unique IDs. Only matching model
 
 已有供应商可用上面的命令导入本地模型目录。请使用上游返回的模型 ID，网关会自行加上供应商前缀。目录只更新匹配的模型，不会添加其他模型或导入密钥。客户端重新读取模型列表后即可看到已声明的上下文、输出上限、输入类型和推理档位。
 
+### Reasoning effort when bridging Messages to Responses
+
+When a Messages request reaches an `openai-responses` provider, the gateway uses the saved catalog for the exact provider and upstream model selected for that attempt. Use the target provider's documented model capabilities or its published model catalog as the source. A client picker or a model row from another provider cannot establish support. A declared level such as `xhigh` or `max` is copied verbatim from `output_config.effort` to `reasoning.effort`, with or without adaptive thinking. This preserves the requested wire value. Providers define their own compute and token budgets for that value.
+
+With no saved reasoning levels, `low`, `medium`, and `high` retain their existing bridge behavior. Other explicit levels require an affirmative declaration and otherwise produce `unverified_messages_effort`. A declared list that omits the level, or an explicit `reasoning: false`, produces `unsupported_messages_effort`. The bridge also rejects an explicit effort paired with disabled thinking. With no effort, adaptive thinking still selects `medium` and legacy enabled thinking still maps its token budget to `low`, `medium`, or `high`. An explicitly incompatible target rejects those derived levels as well. Requests without thinking or effort omit the Responses reasoning field.
+
+A direct conversion rejection returns HTTP 400. In a group, each candidate is checked against its own model catalog. The gateway skips an incompatible or unverified candidate and reports the reason in `x-magpie-skipped-targets`. If an upstream returns 429 and no compatible backup can be tried, the gateway returns the upstream failure with `x-magpie-failover-skipped`. These checks apply only to Messages-to-Responses conversion.
+
 
 ## Alternate request prefixes
 

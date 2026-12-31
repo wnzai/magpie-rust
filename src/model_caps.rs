@@ -99,6 +99,16 @@ fn modalities(v: &Value) -> Option<Vec<String>> {
 }
 
 impl ModelCaps {
+    /// Whether this exact effort is advertised, if the catalog makes a claim.
+    pub(crate) fn supports_effort(&self, effort: &str) -> Option<bool> {
+        if self.reasoning == Some(false) {
+            return Some(false);
+        }
+        self.levels
+            .as_ref()
+            .map(|levels| levels.iter().any(|level| level == effort))
+    }
+
     /// A model-specific owner override wins. A provider-wide window can
     /// lower a known limit but must never silently raise it.
     pub fn imported(row: &Value, id: &str, contexts: Option<&Value>) -> Option<Self> {

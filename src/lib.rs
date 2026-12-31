@@ -3013,8 +3013,9 @@ fn prepare_candidate_with_key(
                 ensure_chat_stream_usage,
             )
             .ok_or(PrepError::Translate)?;
+            let target_caps = cand.provider.model_caps.get(&cand.model);
             let (translated, client_streaming) =
-                bridge::messages_to_responses_request_from_value(&val)
+                bridge::messages_to_responses_request_from_value(&val, target_caps)
                     .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             if is_codex_oauth {
                 let (adapted, _) =
