@@ -4507,3 +4507,439 @@ async fn provider_aliases_share_the_original_account_and_preserve_selected_model
     );
     upstream.abort();
 }
+
+#[tokio::test]
+async fn bound_messages_group_preserves_only_allowed_primary_models_and_keeps_its_backup() {
+    let home = tempfile::tempdir().unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_url = format!("http://{}", primary.local_addr().unwrap());
+    let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_url = format!("http://{}", backup.local_addr().unwrap());
+    let primary_models = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let primary_seen = primary_models.clone();
+    let primary_task = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            let primary_seen = primary_seen.clone();
+            async move {
+                assert_eq!(req.uri().path(), "/v1/messages");
+                assert_eq!(req.headers()["x-api-key"], "synthetic-lumina");
+                let value: Value =
+                    serde_json::from_slice(&to_bytes(req.into_body(), 1 << 20).await.unwrap())
+                        .unwrap();
+                let model = value["model"].as_str().unwrap();
+                let marker = value["messages"][0]["content"].as_str().unwrap();
+                primary_seen.lock().unwrap().push(model.to_owned());
+                match marker {
+                    "quota" => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"type":"error","error":{"type":"rate_limit_error","message":"synthetic quota"}})),
+                    )
+                        .into_response(),
+                    "validation" => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"synthetic validation"}})),
+                    )
+                        .into_response(),
+                    "cut-tool" => (
+                        [("content-type", "text/event-stream")],
+                        concat!(
+                            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\n",
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_synthetic\",\"name\":\"Read\",\"input\":{}}}\n\n",
+                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n",
+                        ),
+                    )
+                        .into_response(),
+                    _ => Json(json!({"type":"message","model":model,"role":"assistant",
+                        "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                        "usage":{"input_tokens":2,"output_tokens":1}}))
+                        .into_response(),
+                }
+            }
+        });
+        axum::serve(primary, app).await.unwrap();
+    });
+    let backup_models = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let backup_seen = backup_models.clone();
+    let backup_task = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            let backup_seen = backup_seen.clone();
+            async move {
+                assert_eq!(req.uri().path(), "/v1/responses");
+                assert_eq!(req.headers()["authorization"], "Bearer synthetic-sub2");
+                let value: Value =
+                    serde_json::from_slice(&to_bytes(req.into_body(), 1 << 20).await.unwrap())
+                        .unwrap();
+                let model = value["model"].as_str().unwrap();
+                backup_seen.lock().unwrap().push(model.to_owned());
+                Json(json!({
+                    "id":"resp_backup","object":"response","status":"completed","model":model,
+                    "output":[{"type":"message","id":"msg_backup","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"backup","annotations":[]}]}],
+                    "usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}
+                }))
+            }
+        });
+        axum::serve(backup, app).await.unwrap();
+    });
+    let models = ["claude-sonnet-4-6", "claude-opus-5-5", "claude-haiku-4-5"];
+    for (name, protocol, base_url, key, offered) in [
+        (
+            "tripo-claude",
+            "anthropic",
+            primary_url,
+            "synthetic-lumina",
+            models.join(","),
+        ),
+        (
+            "tripo-sub2",
+            "openai-responses",
+            backup_url,
+            "synthetic-sub2",
+            "gpt-6.2-sol".to_owned(),
+        ),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                protocol,
+                "--base-url",
+                &base_url,
+                "--api-key",
+                key,
+                "--models",
+                &offered,
+            ],
+            &[],
+        );
+    }
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "claude-failover",
+            "--models",
+            "tripo-claude/claude-opus-5-5,tripo-sub2/gpt-6.2-sol",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &["claude", "group/claude-failover", "--no-wire"],
+        &[],
+    );
+    let gw = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"], &[]).await;
+    let client = http_client();
+    let send = |model: &str, marker: &str, stream: bool| {
+        client
+            .post(gw.url("/agent/claude/v1/messages"))
+            .json(&json!({"model": model, "stream": stream, "max_tokens":32,
+                "tools":[{"name":"Read","input_schema":{"type":"object"}}],
+                "messages":[{"role":"user","content":marker}]}))
+            .send()
+    };
+    assert_eq!(
+        send(models[0], "before-opt-in", false)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["model"],
+        models[1]
+    );
+    let wrong = run_bin(
+        magpie_bin(),
+        home.path(),
+        &[
+            "group",
+            "agent-models",
+            "claude-failover",
+            "--models",
+            "unlisted-model",
+        ],
+        &[],
+    );
+    assert!(!wrong.status.success());
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "agent-models",
+            "claude-failover",
+            "--models",
+            &models.join(","),
+        ],
+        &[],
+    );
+
+    for model in models {
+        let direct = send(model, "ok", false).await.unwrap();
+        assert_eq!(direct.headers()["x-magpie-provider"], "tripo-claude");
+        assert_eq!(direct.json::<Value>().await.unwrap()["model"], model);
+        let fallback = send(model, "quota", false).await.unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        assert_eq!(fallback.headers()["x-magpie-provider"], "tripo-sub2");
+        assert_eq!(fallback.headers()["x-magpie-failover-reason"], "http_429");
+        assert_eq!(
+            fallback.json::<Value>().await.unwrap()["model"],
+            "gpt-6.2-sol"
+        );
+    }
+    let unknown = send("unlisted-model", "ok", false).await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        unknown
+            .text()
+            .await
+            .unwrap()
+            .contains("agent_model_not_allowed")
+    );
+    let bad = send(models[0], "validation", false).await.unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(bad.headers()["x-magpie-provider"], "tripo-claude");
+    let started = send(models[0], "cut-tool", true).await.unwrap();
+    assert_eq!(started.headers()["x-magpie-provider"], "tripo-claude");
+    let mut started = started;
+    let mut events = Vec::new();
+    while let Ok(Some(chunk)) = started.chunk().await {
+        events.extend_from_slice(&chunk);
+    }
+    assert!(String::from_utf8_lossy(&events).contains("tool_synthetic"));
+    assert!(!String::from_utf8_lossy(&events).contains("message_stop"));
+
+    let explicit = send("group/claude-failover", "ok", false).await.unwrap();
+    assert_eq!(explicit.json::<Value>().await.unwrap()["model"], models[1]);
+    let explicit = send("tripo-claude/claude-haiku-4-5", "ok", false)
+        .await
+        .unwrap();
+    assert_eq!(explicit.json::<Value>().await.unwrap()["model"], models[2]);
+    let st: Value = client
+        .get(gw.url("/api/status?flush=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ledger = &st["usage_ledger"]["by_target"];
+    for model in models {
+        let target = &ledger[format!("tripo-claude/{model}")];
+        assert!(target["requests"].as_u64().unwrap() >= 2);
+        assert!(target["input_tokens"].as_u64().unwrap() >= 2);
+    }
+    assert_eq!(ledger["tripo-sub2/gpt-6.2-sol"]["requests"], 3);
+    assert_eq!(ledger["tripo-sub2/gpt-6.2-sol"]["input_tokens"], 9);
+    assert_eq!(*backup_models.lock().unwrap(), vec!["gpt-6.2-sol"; 3]);
+
+    run_ok(
+        home.path(),
+        &["group", "agent-models", "claude-failover", "--clear"],
+        &[],
+    );
+    assert_eq!(
+        send(models[0], "after-rollback", false)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["model"],
+        models[1]
+    );
+    assert_eq!(
+        *primary_models.lock().unwrap(),
+        [
+            models[1], models[0], models[0], models[1], models[1], models[2], models[2], models[0],
+            models[0], models[1], models[2], models[1]
+        ]
+    );
+    primary_task.abort();
+    backup_task.abort();
+}
+
+#[tokio::test]
+async fn explicit_model_group_alias_does_not_change_plain_company_or_subscription_requests() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = hits.clone();
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            let requests = requests.clone();
+            async move {
+                let company = req.headers()["authorization"] == "Bearer synthetic-sub2";
+                let value: Value =
+                    serde_json::from_slice(&to_bytes(req.into_body(), 1 << 20).await.unwrap())
+                        .unwrap();
+                let model = value["model"].as_str().unwrap();
+                let input = value["input"].as_str().unwrap();
+                requests.lock().unwrap().push((company, model.to_owned()));
+                match (company, input) {
+                    (false, "quota") => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error":{"type":"rate_limit_error","message":"synthetic"}})),
+                    )
+                        .into_response(),
+                    (false, "cut") => {
+                        let data = concat!(
+                            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_cut\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_cut\",\"delta\":\"partial-synthetic\"}\n\n"
+                        );
+                        let chunks = async_stream::stream! {
+                            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(data.as_bytes()));
+                            tokio::time::sleep(Duration::from_millis(75)).await;
+                        };
+                        ([("content-type", "text/event-stream")], axum::body::Body::from_stream(chunks))
+                            .into_response()
+                    }
+                    _ => Json(json!({"id":"resp_ok","object":"response","status":"completed",
+                        "model":model,"output":[],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}))
+                        .into_response(),
+                }
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (name, key) in [
+        ("codex-oauth", "synthetic-personal"),
+        ("tripo-sub2", "synthetic-sub2"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                "openai-responses",
+                "--base-url",
+                &addr,
+                "--api-key",
+                key,
+            ],
+            &[],
+        );
+    }
+    run_ok(
+        home.path(),
+        &["provider", "alias", "add", "codex", "codex-oauth"],
+        &[],
+    );
+    for (name, members) in [
+        ("same", "codex-oauth/gpt-6.2-sol,tripo-sub2/gpt-6.2-sol"),
+        ("wrong", "codex-oauth/gpt-6.2-sol,tripo-sub2/gpt-6.3-astra"),
+    ] {
+        run_ok(
+            home.path(),
+            &["group", "add", name, "--models", members],
+            &[],
+        );
+    }
+    let wrong = run_bin(
+        magpie_bin(),
+        home.path(),
+        &["provider", "alias", "group", "codex/gpt-6.2-sol", "wrong"],
+        &[],
+    );
+    assert!(!wrong.status.success());
+
+    let gw = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"], &[]).await;
+    let client = http_client();
+    let send = |model: &str, input: &str, stream: bool| {
+        client.post(gw.url("/v1/responses"))
+            .json(&json!({"model":model,"input":input,"stream":stream,"reasoning":{"effort":"medium"}}))
+            .send()
+    };
+    assert_eq!(
+        send("codex/gpt-6.2-sol", "quota", false)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    run_ok(
+        home.path(),
+        &["provider", "alias", "group", "codex/gpt-6.2-sol", "same"],
+        &[],
+    );
+    let fallback = send("codex/gpt-6.2-sol", "quota", false).await.unwrap();
+    assert_eq!(fallback.status(), StatusCode::OK);
+    assert_eq!(fallback.headers()["x-magpie-provider"], "tripo-sub2");
+    assert_eq!(fallback.headers()["x-magpie-failover-reason"], "http_429");
+    assert_eq!(
+        fallback.json::<Value>().await.unwrap()["model"],
+        "gpt-6.2-sol"
+    );
+
+    let company = send("tripo-sub2/gpt-6.2-sol", "quota", false)
+        .await
+        .unwrap();
+    assert_eq!(company.headers()["x-magpie-provider"], "tripo-sub2");
+    assert_eq!(company.status(), StatusCode::OK);
+    let plain = send("codex/gpt-6.3-astra", "quota", false).await.unwrap();
+    assert_eq!(plain.status(), StatusCode::TOO_MANY_REQUESTS);
+    let mut started = send("codex/gpt-6.2-sol", "cut", true).await.unwrap();
+    assert_eq!(started.headers()["x-magpie-provider"], "codex-oauth");
+    let mut partial = Vec::new();
+    while let Ok(Some(chunk)) = started.chunk().await {
+        partial.extend_from_slice(&chunk);
+    }
+    assert!(String::from_utf8_lossy(&partial).contains("partial-synthetic"));
+    assert!(!String::from_utf8_lossy(&partial).contains("response.completed"));
+
+    let st: Value = client
+        .get(gw.url("/api/status?flush=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ledger = &st["usage_ledger"]["by_target"];
+    assert_eq!(ledger["tripo-sub2/gpt-6.2-sol"]["requests"], 2);
+    assert_eq!(ledger["tripo-sub2/gpt-6.2-sol"]["input_tokens"], 6);
+    assert_eq!(ledger["codex-oauth/gpt-6.2-sol"]["status_429"], 2);
+    assert_eq!(ledger["codex-oauth/gpt-6.3-astra"]["status_429"], 1);
+
+    run_ok(home.path(), &["group", "remove", "same"], &[]);
+    let stale = send("codex/gpt-6.2-sol", "quota", false).await.unwrap();
+    assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        stale
+            .text()
+            .await
+            .unwrap()
+            .contains("invalid_model_group_alias")
+    );
+    run_ok(
+        home.path(),
+        &["provider", "alias", "remove", "codex/gpt-6.2-sol"],
+        &[],
+    );
+    assert_eq!(
+        send("codex/gpt-6.2-sol", "quota", false)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        *hits.lock().unwrap(),
+        [
+            (false, "gpt-6.2-sol"),
+            (false, "gpt-6.2-sol"),
+            (true, "gpt-6.2-sol"),
+            (true, "gpt-6.2-sol"),
+            (false, "gpt-6.3-astra"),
+            (false, "gpt-6.2-sol"),
+            (false, "gpt-6.2-sol")
+        ]
+        .map(|(company, model)| (company, model.to_owned()))
+    );
+    upstream.abort();
+}
