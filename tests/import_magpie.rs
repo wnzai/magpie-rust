@@ -62,7 +62,7 @@ fn run_ok(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
 struct RunningGateway {
     address: SocketAddr,
     _events: Lines<BufReader<ChildStderr>>,
-    _process: Child,
+    process: Child,
 }
 
 impl RunningGateway {
@@ -95,8 +95,17 @@ impl RunningGateway {
         Self {
             address: ready["address"].as_str().unwrap().parse().unwrap(),
             _events: lines,
-            _process: child,
+            process: child,
         }
+    }
+
+    // kill_on_drop starts termination but does not wait for the profile lock
+    // to be released. A following offline probe requires exclusive access.
+    async fn stop(mut self) {
+        timeout(Duration::from_secs(5), self.process.kill())
+            .await
+            .expect("gateway did not exit")
+            .expect("cannot stop test gateway");
     }
 
     fn url(&self, path: &str) -> String {
@@ -1934,7 +1943,7 @@ async fn imported_probe_and_restarted_gateway_share_the_same_account_ceiling() {
         }
         assert_eq!(hits.lock().unwrap().len(), count);
         assert_eq!(usage(), before);
-        drop(gw);
+        gw.stop().await;
         let ok = probe("office", "demo-0", slot);
         assert!(
             ok.status.success(),
@@ -1964,7 +1973,12 @@ async fn imported_probe_and_restarted_gateway_share_the_same_account_ceiling() {
     assert!(response.status().is_success());
     response.bytes().await.unwrap();
     assert_eq!(hits.lock().unwrap().len(), 3);
-    drop(gw);
+    // Check both sides of the handoff with the same permitted key slot.
+    let busy = probe("office", "demo-0", "2");
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("exclusive profile access"));
+    assert_eq!(hits.lock().unwrap().len(), 3);
+    gw.stop().await;
     // Old saved providers have no import metadata. Their explicit list remains mandatory.
     reg.as_object_mut().unwrap().remove("imported_scopes");
     reg["providers"]["office"]["models"] = json!(["demo-0"]);
@@ -1972,7 +1986,12 @@ async fn imported_probe_and_restarted_gateway_share_the_same_account_ceiling() {
     let prior = usage();
     assert!(!probe("office", "excluded", "2").status.success());
     assert_eq!(usage(), prior);
-    assert!(probe("office", "demo-0", "2").status.success());
+    let allowed = probe("office", "demo-0", "2");
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
     assert_eq!(hits.lock().unwrap().len(), 4);
     assert_eq!(hits.lock().unwrap().last(), Some(&(2, json!("demo-0"))));
     server.abort();
