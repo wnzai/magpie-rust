@@ -1,5 +1,6 @@
 """Exercise release transitions offline across every translation."""
 import unittest
+import re
 from unittest.mock import patch
 
 import readme_release as pins
@@ -40,6 +41,12 @@ class DownloadTest(unittest.TestCase):
             for needle in ("/download/", "/scripts/install.sh", "-vc101-", "sh -s -- v1.2.3"):
                 with self.subTest(name=name, needle=needle), self.assertRaises(ValueError):
                     pins.check({**self.files, name: text.replace(needle, "broken", 1)}, self.target)
+
+    def test_release_notes_label_matches_linked_document(self):
+        pattern = re.compile(r"\[([^\]]*?v(\d+\.\d+\.\d+)[^\]]*?(?:release notes|Release Notes|发布说明|發行說明|リリースノート|릴리스 노트|Notas|Hinweise|Notes de version)[^\]]*)\]\(docs/releases/(v\d+\.\d+\.\d+)\.md\)", re.IGNORECASE)
+        for name, text in self.files.items():
+            for match in pattern.finditer(text):
+                self.assertEqual(match.group(2), match.group(3)[1:], f"{name}: release-notes label/link mismatch")
 
 
 if __name__ == "__main__":
