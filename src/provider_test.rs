@@ -52,17 +52,7 @@ async fn probe(args: Args) -> Result<(), &'static str> {
     if config.require_key_local || registry.share.require_key_local {
         return Err("connection test is unavailable when local caller keys are required");
     }
-    let provider = registry
-        .providers
-        .get(&args.provider)
-        .filter(|provider| provider.enabled)
-        .ok_or("connection test requires an enabled provider ID")?;
-    if args.model.trim().is_empty()
-        || args.model.contains('*')
-        || !provider.models.contains(&args.model)
-    {
-        return Err("connection test requires a model explicitly listed by the provider");
-    }
+    let provider = registry.authorize_probe(&args.provider, &args.model)?;
     // An unresolved or changed env reference can shift runtime slots. Limit this
     // command to providers whose entire slot order is defined by stored values.
     if provider.auth != AuthMode::ApiKey

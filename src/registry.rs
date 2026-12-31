@@ -746,6 +746,31 @@ impl Registry {
         })
     }
 
+    /// Both live and offline tests must authorize the same saved account before
+    /// resolving any key, constructing a client or opening a usage ledger.
+    /// A slot is meaningful only on a concrete provider, never on a group or alias.
+    pub(crate) fn authorize_probe(
+        &self,
+        name: &str,
+        model: &str,
+    ) -> Result<&Provider, &'static str> {
+        let provider = self
+            .providers
+            .get(name)
+            .filter(|p| p.enabled)
+            .ok_or("connection test requires an enabled provider ID")?;
+        if model.trim().is_empty()
+            || model.contains('*')
+            || !provider.models.iter().any(|listed| listed == model)
+            || !self.permits_imported(name, model)
+        {
+            return Err(
+                "connection test requires a model explicitly listed by the provider and permitted for this account",
+            );
+        }
+        Ok(provider)
+    }
+
     pub(crate) fn ambiguous_import(&self, model: &str) -> bool {
         let mut found = false;
         let mut scoped = false;

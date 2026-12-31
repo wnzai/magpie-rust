@@ -1768,3 +1768,154 @@ fn login_order_never_assigns_a_different_owner_or_a_default_catalog() {
     assert!(run_ok(h, &cmd, &[]).contains("blocked"));
     assert_eq!(fs::read(&registry).unwrap(), bytes);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_probe_and_restarted_gateway_share_the_same_account_ceiling() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let h = root.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = hits.clone();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            let recorded = recorded.clone();
+            async move {
+                let slot = match req.headers()["authorization"].to_str().unwrap() {
+                    "Bearer fixture-first" => 1,
+                    "Bearer fixture-second" => 2,
+                    _ => 0,
+                };
+                let bytes = to_bytes(req.into_body(), 65536).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                recorded.lock().unwrap().push((slot, body["model"].clone()));
+                Json(
+                    json!({"id":"fixture","status":"completed","model":body["model"],
+                    "output":[{"type":"message","role":"assistant","status":"completed",
+                      "content":[{"type":"output_text","text":"OK"}]}],
+                    "usage":{"input_tokens":2,"output_tokens":1}}),
+                )
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let key_id = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()))[..10].to_string();
+    let source = h.join("providers.json");
+    let fixture = json!([{
+        "id": "office", "responses": endpoint, "key": "fixture-first",
+        "keys": [{"key":"fixture-second"}], "models":["demo-0","excluded"],
+        "accountModels": {
+            (key_id("fixture-first")): ["demo-0"],
+            (key_id("fixture-second")): ["demo-0"]
+        }
+    }]);
+    fs::write(&source, fixture.to_string()).unwrap();
+    run_ok(
+        h,
+        &["import-magpie", "--from", source.to_str().unwrap()],
+        &[],
+    );
+    run_ok(h, &["provider", "alias", "add", "work", "office"], &[]);
+    let dir = h.join(".config/magpie-rust");
+    let path = dir.join("magpie.json");
+    let ledger = dir.join("usage.jsonl");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(reg["providers"]["office"]["models"], json!(["demo-0"]));
+    reg["providers"]["office"]["models"] = json!(["demo-0", "excluded"]);
+    fs::write(&path, reg.to_string()).unwrap();
+    let probe = |name, model, slot| {
+        run_bin(
+            h,
+            &[
+                "provider",
+                "test",
+                name,
+                "--model",
+                model,
+                "--key-slot",
+                slot,
+            ],
+            &[],
+        )
+    };
+    let usage = || fs::read(&ledger).unwrap_or_default();
+    // A scope rejection takes precedence over parsing an indirect credential.
+    // Swapping a slot invalidates even a previously authorized model.
+    let mut changed = reg.clone();
+    changed["providers"]["office"]["api_key"] = json!("env:UNSET_FIXTURE_SCOPE");
+    fs::write(&path, changed.to_string()).unwrap();
+    let denied = probe("office", "demo-0", "1");
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("permitted for this account"));
+    assert!(usage().is_empty() && hits.lock().unwrap().is_empty());
+    fs::write(&path, reg.to_string()).unwrap();
+    let client = http_client();
+    for slot in ["1", "2"] {
+        let before = usage();
+        let count = hits.lock().unwrap().len();
+        for (route, model) in [
+            ("office", "excluded"),
+            ("work", "excluded"),
+            ("work", "demo-0"),
+        ] {
+            let out = probe(route, model, slot);
+            assert!(!out.status.success());
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("fixture-"));
+        }
+        assert_eq!(usage(), before);
+        let gw = RunningGateway::start(h, &[], &[]).await;
+        for model in ["office/excluded", "work/excluded", "excluded"] {
+            let out = client
+                .post(gw.url("/v1/responses"))
+                .json(&json!({"model":model,"input":"fixture"}))
+                .send()
+                .await
+                .unwrap();
+            assert!(out.status().is_client_error(), "{model}");
+        }
+        assert_eq!(hits.lock().unwrap().len(), count);
+        assert_eq!(usage(), before);
+        drop(gw);
+        let ok = probe("office", "demo-0", slot);
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert_eq!(hits.lock().unwrap().len(), count + 1);
+        assert_eq!(
+            hits.lock().unwrap().last(),
+            Some(&(slot.parse::<usize>().unwrap(), json!("demo-0")))
+        );
+        assert_eq!(
+            usage()
+                .split(|c| *c == b'\n')
+                .filter(|line| !line.is_empty())
+                .count(),
+            count + 1
+        );
+    }
+    let gw = RunningGateway::start(h, &[], &[]).await;
+    let response = client
+        .post(gw.url("/v1/responses"))
+        .json(&json!({"model":"work/demo-0","input":"fixture"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    response.bytes().await.unwrap();
+    assert_eq!(hits.lock().unwrap().len(), 3);
+    drop(gw);
+    // Old saved providers have no import metadata. Their explicit list remains mandatory.
+    reg.as_object_mut().unwrap().remove("imported_scopes");
+    reg["providers"]["office"]["models"] = json!(["demo-0"]);
+    fs::write(&path, reg.to_string()).unwrap();
+    let prior = usage();
+    assert!(!probe("office", "excluded", "2").status.success());
+    assert_eq!(usage(), prior);
+    assert!(probe("office", "demo-0", "2").status.success());
+    assert_eq!(hits.lock().unwrap().len(), 4);
+    assert_eq!(hits.lock().unwrap().last(), Some(&(2, json!("demo-0"))));
+    server.abort();
+}
