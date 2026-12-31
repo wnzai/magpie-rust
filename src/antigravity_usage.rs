@@ -249,6 +249,12 @@ pub fn fetch() -> Report {
         let _ = child.wait();
         return Report::message(Status::Timeout, "agy usage timed out after 5 seconds");
     };
+    if bytes.len() as u64 > MAX_OUTPUT_BYTES {
+        return Report::message(
+            Status::UnsupportedSchema,
+            "agy usage output exceeds the supported size",
+        );
+    }
     if !status.success() {
         return Report::message(
             Status::Unavailable,
@@ -257,12 +263,6 @@ pub fn fetch() -> Report {
     }
     if read_result.is_err() {
         return Report::message(Status::Error, "could not read agy usage output");
-    }
-    if bytes.len() as u64 > MAX_OUTPUT_BYTES {
-        return Report::message(
-            Status::UnsupportedSchema,
-            "agy usage output exceeds the supported size",
-        );
     }
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return Report::message(
