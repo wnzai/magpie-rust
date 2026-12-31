@@ -2285,6 +2285,34 @@ pub fn run(
                 if let Some(notice) = data["stale_cleanup_notice"].as_str() {
                     println!("  · {notice}");
                 }
+                println!(
+                    "In-flight requests: {}",
+                    data["in_flight"].as_u64().unwrap_or(0)
+                );
+                if let Some(map) = data["in_flight_breakdown"]["by_provider"]
+                    .as_object()
+                    .filter(|m| !m.is_empty())
+                {
+                    println!(
+                        "  by provider: {}",
+                        map.iter()
+                            .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                if let Some(map) = data["in_flight_breakdown"]["by_client"]
+                    .as_object()
+                    .filter(|m| !m.is_empty())
+                {
+                    println!(
+                        "  by client: {}",
+                        map.iter()
+                            .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
                 println!("\nUpstreams:");
                 match data["upstreams"].as_array() {
                     Some(list) if !list.is_empty() => {

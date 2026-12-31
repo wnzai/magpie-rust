@@ -144,6 +144,70 @@ pub struct Recent {
     tx: broadcast::Sender<TraceEvent>,
 }
 
+#[derive(Default)]
+pub struct InFlightTracker {
+    active: Mutex<BTreeMap<u64, (String, String)>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+pub struct InFlightGuard {
+    tracker: Arc<InFlightTracker>,
+    id: u64,
+}
+
+impl InFlightGuard {
+    pub fn set_provider(&self, provider: &str) {
+        if let Some((current, _)) = self
+            .tracker
+            .active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .get_mut(&self.id)
+        {
+            *current = provider.to_owned();
+        }
+    }
+}
+
+impl InFlightTracker {
+    pub fn enter(self: &Arc<Self>, provider: &str, client: &str) -> InFlightGuard {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .insert(id, (provider.to_owned(), client.to_owned()));
+        InFlightGuard {
+            tracker: Arc::clone(self),
+            id,
+        }
+    }
+
+    pub fn snapshot(&self) -> (usize, Value) {
+        let active = self.active.lock().expect("in-flight tracker poisoned");
+        let mut providers = BTreeMap::<String, usize>::new();
+        let mut clients = BTreeMap::<String, usize>::new();
+        for (provider, client) in active.values() {
+            *providers.entry(provider.clone()).or_default() += 1;
+            *clients.entry(client.clone()).or_default() += 1;
+        }
+        let total = active.len();
+        (
+            total,
+            json!({"by_provider": providers, "by_client": clients}),
+        )
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .remove(&self.id);
+    }
+}
+
 struct TraceLog {
     // The response Report completes these on drop, including client disconnects.
     pending: BTreeMap<u64, TraceEntry>,
@@ -205,12 +269,14 @@ impl Recent {
     /// Number of requests that have started but have not published a terminal
     /// trace yet. This includes streaming responses and remains accurate when
     /// the client disconnects because the response report completes on drop.
+    #[allow(dead_code)]
     pub fn in_flight(&self) -> usize {
         self.log.lock().expect("request log poisoned").pending.len()
     }
 
     /// Counts pending requests by routed provider and normalized client. Keys
     /// are display-safe names already present in trace metadata.
+    #[allow(dead_code)]
     pub fn in_flight_breakdown(&self) -> Value {
         let log = self.log.lock().expect("request log poisoned");
         let mut providers = BTreeMap::<String, usize>::new();
@@ -762,8 +828,7 @@ pub async fn handler(
     let config = &state.config;
     let now = crate::share::now_unix_ms();
     let (requests, latency) = state.requests.json();
-    let in_flight = state.requests.in_flight();
-    let in_flight_breakdown = state.requests.in_flight_breakdown();
+    let (in_flight, in_flight_breakdown) = state.in_flight.snapshot();
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
     let (mut usage_ledger, usage_windows, burn_rate) =
@@ -898,8 +963,7 @@ pub async fn quota_handler(
     };
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
-    let in_flight = state.requests.in_flight();
-    let in_flight_breakdown = state.requests.in_flight_breakdown();
+    let (in_flight, in_flight_breakdown) = state.in_flight.snapshot();
     let burn_rate = state
         .usage_ledger
         .burn_rate(&registry, &upstream_quotas, now);

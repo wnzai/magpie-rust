@@ -4024,10 +4024,24 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             .and_then(|s| s.get("current_provider"))
             .cloned()
             .unwrap_or(Value::Null);
+        let in_flight = report
+            .live_status
+            .as_ref()
+            .and_then(|s| s.get("in_flight"))
+            .cloned()
+            .unwrap_or_else(|| json!(0));
+        let in_flight_breakdown = report
+            .live_status
+            .as_ref()
+            .and_then(|s| s.get("in_flight_breakdown"))
+            .cloned()
+            .unwrap_or_else(|| json!({"by_provider": {}, "by_client": {}}));
         let mut out = json!({
             "ledger_storage": report.storage.storage_json(),
             "window": report.window.as_str(),
             "current_provider": current_provider,
+            "in_flight": in_flight,
+            "in_flight_breakdown": in_flight_breakdown,
             "totals": bucket_with_cache_metrics(&report.snap.totals),
             "by_provider": buckets_with_metrics(&report.snap.by_provider),
             "by_group": buckets_with_metrics(&report.snap.by_group),
@@ -4076,6 +4090,45 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
 fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
     let snap = &report.snap;
     let tty = io::stdout().is_terminal();
+    let in_flight = report
+        .live_status
+        .as_ref()
+        .and_then(|s| s.get("in_flight"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    println!("In-flight requests: {in_flight}");
+    if let Some(dist) = report
+        .live_status
+        .as_ref()
+        .and_then(|s| s.get("in_flight_breakdown"))
+    {
+        if let Some(map) = dist
+            .get("by_provider")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+        {
+            println!(
+                "  by provider: {}",
+                map.iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if let Some(map) = dist
+            .get("by_client")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+        {
+            println!(
+                "  by client: {}",
+                map.iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
 
     match report.disk_health {
         DiskReadHealth::Unreadable => {
