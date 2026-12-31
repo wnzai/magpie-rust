@@ -26,7 +26,6 @@ def backend(marker):
     pid = os.getpid()
     with marker.open("a") as log:
         print(pid, file=log)
-    slow_probe = marker.with_suffix(".slow-probe").exists()
     waiting = {}
     cancelled = []
 
@@ -44,16 +43,9 @@ def backend(marker):
             marker.with_suffix(".cancel").write_text(str(len(cancelled)))
             continue
         if method == "initialize":
-            if slow_probe:
-                time.sleep(0.5)
             reply(msg["id"], {"protocolVersion": VERSION, "capabilities": {"tools": {}},
                               "serverInfo": {"name": "fake", "version": "1"}})
         elif method == "tools/list":
-            if slow_probe:
-                # Both delays fit individually, but their sum exceeds the
-                # probe's one-second total budget.
-                marker.with_suffix(".slow-list").touch()
-                time.sleep(0.75)
             if marker.with_suffix(".block").exists():
                 marker.with_suffix(".blocked").touch()
                 continue
@@ -66,15 +58,7 @@ def backend(marker):
             tools = [{"name": n, "inputSchema": {"type": "object"}} for n in names]
             if marker.with_suffix(".changed").exists():
                 tools[0]["description"] = "changed"
-            try:
-                reply(msg["id"], {"tools": tools})
-            except BrokenPipeError:
-                if not slow_probe:
-                    raise
-                # The deadline can close stdout while the fixture is sleeping.
-                with open(os.devnull, "w") as sink:
-                    os.dup2(sink.fileno(), sys.stdout.fileno())
-                return
+            reply(msg["id"], {"tools": tools})
         else:
             name = params["name"]
             args = params.get("arguments", {})
