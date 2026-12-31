@@ -71,7 +71,7 @@ magpie-rust provider sync-codex-catalog codex-oauth --models MODEL_ID --apply PR
 magpie-rust provider sync-codex-catalog codex-oauth --undo APPLIED_RECEIPT
 ```
 
-The preview prints the additions and a `revision`. Supply that value with `--apply`, then save the returned `undo` receipt. Apply fetches the account catalog again and checks the revision before saving. Undo is offline and rejects a receipt if the account, scope, model list, or capabilities have changed. A token refresh from another command for the same workspace and user can happen between these steps.
+The preview prints the additions, a `revision` and `bare_model_conflicts`. Review any listed slugs before applying. Another enabled provider advertises the same name, so an unqualified request could change destination. Use a provider prefix for a fixed destination. Supply the revision with `--apply`, then save the returned `undo` receipt. Apply fetches the account catalog again and checks the revision before saving. Undo is offline and rejects a receipt if the account, scope, model list, or capabilities have changed. A token refresh from another command for the same workspace and user can happen between these steps.
 
 Only explicitly listed rows with `"visibility": "list"` can be added. Existing models keep their order, existing model capabilities are preserved, and any saved import scope still limits the selection. For unqualified requests with no agent binding, adding a model to a provider can affect the gateway's existing automatic provider selection. A provider-qualified request or existing alias selects its configured provider.
 

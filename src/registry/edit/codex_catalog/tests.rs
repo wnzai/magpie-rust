@@ -277,3 +277,36 @@ fn invalid_catalog_cannot_authorize_models() {
         );
     }
 }
+
+#[test]
+fn list_and_preview_recheck_membership_after_fetch() {
+    for selection in [&[][..], &NEW[..1]] {
+        let (_dir, path, mut registry) = fixture();
+        registry["providers"]["personal"]["oauth"]["access_token"] =
+            json!(token(WORKSPACE, "different-member", now_unix_s() + 3600));
+        let result = run_at(args("personal", selection), &path, |provider, version| {
+            let listed = synthetic_catalog(provider, version)?;
+            write(&path, &registry);
+            Ok(listed)
+        });
+        assert_eq!(result.unwrap_err(), STALE);
+        assert_eq!(read_json(&path), registry);
+    }
+}
+
+#[test]
+fn preview_reports_bare_conflicts_and_detects_a_change_before_apply() {
+    let (_dir, path, mut registry) = fixture();
+    let mut selection = args("personal", &NEW);
+    let before = run_at(args("personal", &NEW), &path, synthetic_catalog).unwrap();
+    selection.apply = Some(before["revision"].as_str().unwrap().to_owned());
+    registry["providers"]["key-provider"]["models"] = json!([OLD, NEW[1]]);
+    write(&path, &registry);
+    assert_eq!(
+        run_at(selection, &path, synthetic_catalog).unwrap_err(),
+        STALE
+    );
+    let after = run_at(args("personal", &NEW), &path, synthetic_catalog).unwrap();
+    assert_eq!(after["bare_model_conflicts"], json!([NEW[1]]));
+    assert_eq!(read_json(&path), registry);
+}

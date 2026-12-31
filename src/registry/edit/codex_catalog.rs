@@ -305,23 +305,26 @@ fn run_at(
         return undo(path, &args.name, receipt);
     }
     let dir = path.parent().unwrap_or(Path::new("."));
-    let (registry, document) = {
-        let _shared = try_lock_shared_registry_dir(dir);
-        read(path).map_err(Error::message)?
+    // Release both the lock and the old registry before waiting on the network.
+    let (fetched_for, listed) = {
+        let registry = {
+            let _shared = try_lock_shared_registry_dir(dir);
+            read(path).map_err(Error::message)?.0
+        };
+        let saved = provider(&registry, &args.name)?;
+        let identity = principal(saved)?;
+        let listed = fetch(saved, &args.client_version)?;
+        (identity, listed)
     };
-    let saved = provider(&registry, &args.name)?;
-    let fetched_for = principal(saved)?;
-    let listed = fetch(saved, &args.client_version)?;
 
-    // Never hold magpie.lock across HTTP. Re-read under the write lock before
-    // applying, so a changed account or a concurrent edit cannot use this list.
-    let (_lock, registry, document) = if args.apply.is_some() {
-        let lock = lock_registry_dir(dir, path).map_err(|_| Error::Write.message())?;
-        let (registry, document) = read(path).map_err(Error::message)?;
-        (Some(lock), registry, document)
+    // A list or preview for a previous member is misleading even when a later
+    // apply would reject it. Check the current identity and scope on all paths.
+    let _lock = if args.apply.is_some() {
+        Some(lock_registry_dir(dir, path).map_err(|_| Error::Write.message())?)
     } else {
-        (None, registry, document)
+        try_lock_shared_registry_dir(dir)
     };
+    let (registry, document) = read(path).map_err(Error::message)?;
     let p = provider(&registry, &args.name)?;
     let principal = principal(p)?;
     if principal != fetched_for {
@@ -351,8 +354,27 @@ fn run_at(
         .into_iter()
         .filter(|id| !p.models.contains(id))
         .collect();
+    // Adding a slug may change unqualified requests even though no agent
+    // binding was edited. Tie the preview to these competing routes as well.
+    let competing: Vec<_> = registry
+        .providers
+        .values()
+        .filter(|other| other.enabled && other.name != p.name)
+        .flat_map(|other| {
+            added
+                .iter()
+                .filter(|id| other.models.contains(id))
+                .map(move |id| (id, &other.name, other.protocol, other.priority))
+        })
+        .collect();
+    let conflicts: Vec<_> = added
+        .iter()
+        .filter(|id| competing.iter().any(|(slug, ..)| slug == id))
+        .collect();
+    let routing = serde_json::to_string(&(&args.client_version, p.priority, &competing))
+        .map_err(|_| STALE)?;
     let revision = fingerprint(
-        &format!("apply/{}", args.client_version),
+        &format!("apply/{routing}"),
         p,
         &principal,
         scope,
@@ -370,7 +392,9 @@ fn run_at(
         return Ok(json!({"status": "unchanged", "added": []}));
     }
     if args.apply.is_none() {
-        return Ok(json!({"status": "preview", "added": added, "revision": revision}));
+        return Ok(
+            json!({"status": "preview", "added": added, "revision": revision, "bare_model_conflicts": conflicts}),
+        );
     }
     let mut models = p.models.clone();
     models.extend(added.iter().cloned());
