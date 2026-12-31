@@ -336,11 +336,13 @@ impl CooldownStore {
         headers: &HeaderMap,
         now_ms: u128,
     ) -> Option<CooldownStatus> {
-        let vendor_ms = match header_str(headers, &["retry-after"]) {
-            Some(raw) => Some(parse_retry_after_ms(raw, now_ms, MAX_COOLDOWN_MS)?),
-            None if model.is_some() && !headers.contains_key("retry-after") => None,
-            None => return None,
-        };
+        // A missing, zero or malformed wait cannot change the scope of
+        // a refusal. Only infer a duration for a known model limit.
+        let vendor_ms = header_str(headers, &["retry-after"])
+            .and_then(|raw| parse_retry_after_ms(raw, now_ms, MAX_COOLDOWN_MS));
+        if vendor_ms.is_none() && model.is_none() {
+            return None;
+        }
         Some(self.record_at(
             key, provider, account, group, model, "http_429", vendor_ms, now_ms,
         ))
@@ -1430,6 +1432,31 @@ mod tests {
             refuse(now + 60_001 + RATE_FORGET_MS).retry_after_seconds,
             60
         );
+    }
+
+    #[test]
+    fn invalid_retry_after_keeps_model_scope_and_backoff() {
+        let store = CooldownStore::default();
+        let mut now = 1_000_000;
+        for (raw, seconds) in [("0", 60), ("garbage", 120), ("-1", 240), ("3", 3)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("retry-after", HeaderValue::from_static(raw));
+            let rest = store
+                .record_429_at("p/a", "p", None, None, Some("a"), &headers, now)
+                .unwrap();
+            assert_eq!(rest.retry_after_seconds, seconds);
+            assert_eq!(rest.model.as_deref(), Some("a"));
+            if raw != "3" {
+                assert!(
+                    store
+                        .record_429_at("p", "p", None, None, None, &headers, now)
+                        .is_none()
+                );
+            }
+            assert_eq!(store.remaining_ms_at("p", now), None);
+            assert_eq!(store.remaining_ms_at("p/b", now), None);
+            now = rest.until_unix_ms;
+        }
     }
 
     #[test]
