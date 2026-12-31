@@ -2391,7 +2391,11 @@ pub fn save_to_path(path: &Path, reg: &Registry) -> Result<PathBuf, String> {
 fn write_document(path: &Path, document: &impl Serialize) -> Result<PathBuf, String> {
     let mut data = serde_json::to_vec_pretty(document).map_err(|e| e.to_string())?;
     data.push(b'\n');
-    let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
+    write_registry_bytes(path, &data)
+}
+
+fn write_registry_bytes(path: &Path, data: &[u8]) -> Result<PathBuf, String> {
+    let (tmp, target) = crate::paths::prepare_write(path, data, Some(0o600))
         .map_err(|e| crate::paths::display_io_error(&e, path))?;
     retry_persist_loop(
         tmp,

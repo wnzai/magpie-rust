@@ -713,3 +713,91 @@ fn incompatible_catalog_restrictions_never_write() {
         }
     }
 }
+
+#[test]
+fn go_lang_and_optional_login_owner_are_metadata_only() {
+    let (_dir, path, mut args) = fixture();
+    let file = args.logins.clone().unwrap();
+    let settings = file.with_file_name("settings.json");
+    for lang in ["system", "en", "zh"] {
+        fs::write(
+            &settings,
+            json!({"lang":lang,"accent":"blue","colorblind":true}).to_string(),
+        )
+        .unwrap();
+        let mut entry = login();
+        entry[0]["auth"]["tokens"]["login_owner_id"] = Value::Null;
+        fs::write(&file, entry.to_string()).unwrap();
+        assert_eq!(run(&args, &path, fetch).unwrap()["status"], "preview");
+        entry[0]["auth"]["tokens"]["login_owner_id"] = json!("fixture-owner");
+        fs::write(&file, entry.to_string()).unwrap();
+        let preview = run(&args, &path, fetch).unwrap();
+        args.apply = Some(preview["revision"].as_str().unwrap().to_owned());
+        assert!(!preview.to_string().contains("fixture-owner"));
+        entry[0]["auth"]["tokens"]["login_owner_id"] = json!("different-owner");
+        fs::write(&file, entry.to_string()).unwrap();
+        assert_eq!(run(&args, &path, fetch).unwrap_err(), STALE);
+        assert!(!path.exists());
+        args.apply = None;
+    }
+    for bad in [json!(true), json!(1), json!(" "), json!({"id":"owner"})] {
+        let mut entry = login();
+        entry[0]["auth"]["tokens"]["login_owner_id"] = bad;
+        fs::write(&file, entry.to_string()).unwrap();
+        assert_eq!(run(&args, &path, |_, _| panic!()).unwrap_err(), SOURCE);
+    }
+    fs::write(&file, login().to_string()).unwrap();
+    for bad in [
+        json!({"lang":["en"]}),
+        json!({"lang":"zh","hiddenModels":{"codex":["chosen"]}}),
+    ] {
+        fs::write(&settings, bad.to_string()).unwrap();
+        assert_eq!(run(&args, &path, |_, _| panic!()).unwrap_err(), SOURCE);
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn undo_restores_exact_registry_bytes_for_each_map_shape() {
+    let pretty =
+        format!("{}\n", serde_json::to_string_pretty(&json!({
+        "extension":{"keep":[1,2,3]}, "imported_scopes":{},
+        "providers":{"other":{"api_key":"synthetic-key","base_url":"https://example.invalid",
+        "future":123,"models":["unrelated"],"name":"other","protocol":"openai"}}
+    })).unwrap());
+    for original in [
+        pretty.as_str(),
+        "  {\r\n  }\r\n",
+        r#"{"providers": {  }, "note": "中文 { }"}"#,
+        r#"{ "imported_scopes" : { }, "n": 2.30e+5 }"#,
+        r#"{ "providers":{ }, "imported_scopes":{} }"#,
+        r#"{"extension":{"providers":{"nested": true}},"pro\u0076iders" : {"other":{"name":"other", "protocol":"openai","base_url":"https://example.invalid","api_key":"private-key","models":["other"]}}}"#,
+    ] {
+        let (_dir, path, mut args) = fixture();
+        fs::write(&path, original).unwrap();
+        let mut entry = login();
+        entry[0]["auth"]["tokens"]["login_owner_id"] = json!("fixture-owner");
+        fs::write(args.logins.as_ref().unwrap(), entry.to_string()).unwrap();
+        args.apply = Some(
+            run(&args, &path, fetch).unwrap()["revision"]
+                .as_str()
+                .unwrap()
+                .into(),
+        );
+        let applied = run(&args, &path, fetch).unwrap();
+        assert!(!applied.to_string().contains("fixture-owner"));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("fixture-owner"));
+        let receipt = applied["receipt"].as_str().unwrap();
+        args.undo = Some(format!(
+            "{}-{}",
+            receipt.as_bytes()[0] - b'0',
+            "0".repeat(64)
+        ));
+        assert!(run(&args, &path, |_, _| panic!()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        args.undo = Some(receipt.to_owned());
+        run(&args, &path, |_, _| panic!()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}

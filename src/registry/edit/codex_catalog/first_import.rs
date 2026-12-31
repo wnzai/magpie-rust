@@ -36,7 +36,7 @@ fn claims(token: &str) -> Option<Value> {
 fn harmless_settings(doc: &Value) -> bool {
     doc.as_object().is_some_and(|settings| {
         settings.iter().all(|(key, v)| match key.as_str() {
-            "theme" | "accent" | "language" => v.is_string(),
+            "theme" | "accent" | "lang" | "language" => v.is_string(),
             "colorblind" => v.is_boolean(),
             "visible" | "hiddenModels" | "pickedModels" => {
                 v.as_object().is_some_and(|m| m.is_empty())
@@ -145,8 +145,14 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
                 "client_id",
                 "expires_at",
                 "oauth_provenance",
+                "login_owner_id",
             ],
         )
+        // Codex records the login instance separately from account identity.
+        // Bind it through the source digest, but never store or use it as a grant.
+        || tokens.get("login_owner_id").is_some_and(|id| {
+            !id.is_null() && !id.as_str().is_some_and(|s| !s.trim().is_empty())
+        })
         || tokens
             .get("client_id")
             .is_some_and(|v| v != CODEX_DEFAULT_CLIENT_ID)
@@ -460,7 +466,7 @@ fn select(p: &mut Provider, models: &[String], body: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn snapshot(path: &Path) -> Option<(Registry, Object, [u8; 32])> {
+fn snapshot(path: &Path) -> Option<(Registry, String, [u8; 32])> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Ok(m) if m.is_file() => (),
@@ -470,11 +476,8 @@ fn snapshot(path: &Path) -> Option<(Registry, Object, [u8; 32])> {
         .ok()?
         .unwrap_or_else(|| "{}".into());
     unique(raw.as_bytes())?;
-    Some((
-        parse_registry(path, &raw).ok()?,
-        serde_json::from_str(&raw).ok()?,
-        hash_bytes(raw.as_bytes()),
-    ))
+    let hash = hash_bytes(raw.as_bytes());
+    Some((parse_registry(path, &raw).ok()?, raw, hash))
 }
 
 fn vacant(reg: &Registry) -> bool {
@@ -493,24 +496,57 @@ fn vacant(reg: &Registry) -> bool {
         })
 }
 
-// Preserve raw values outside the two inserted rows, including extensions.
-fn patch(doc: &mut Object, field: &str, value: Option<&impl Serialize>) -> Option<()> {
-    let mut map: Object = match doc.get(field) {
-        Some(raw) => serde_json::from_str(raw.get()).ok()?,
-        None => Object::new(),
+// Insert the new member immediately after the opening brace. No unrelated
+// key, whitespace, or value is reserialized. The receipt records only which
+// maps were created and a digest, never a copy of the old registry.
+fn insert_row(raw: &mut String, field: &str, value: &impl Serialize) -> Option<bool> {
+    let root = crate::inspect_json_object(raw.as_bytes()).ok()?;
+    let existing = root.entries.iter().find(|(key, _)| key == field);
+    let row = format!(r#""{NAME}":{}"#, serde_json::to_string(value).ok()?);
+    let (start, mut entry) = match existing {
+        Some((_, range)) => (range.start, row),
+        None => (raw.find('{')?, format!(r#""{field}":{{{row}}}"#)),
     };
-    if let Some(value) = value {
-        if map
-            .insert(NAME.into(), serde_json::value::to_raw_value(value).ok()?)
-            .is_some()
-        {
+    let rest = raw.get(start..)?.strip_prefix('{')?;
+    if !rest.trim_start().starts_with('}') {
+        entry.push(',');
+    }
+    raw.insert_str(start + 1, &entry);
+    Some(existing.is_none())
+}
+
+fn undo_row(raw: &mut String, field: &str, created: bool) -> Option<()> {
+    let (start, key) = if created {
+        (raw.find('{')?, field)
+    } else {
+        let root = crate::inspect_json_object(raw.as_bytes()).ok()?;
+        let (_, range) = root.entries.iter().find(|(key, _)| key == field)?;
+        (range.start, NAME)
+    };
+    let rest = raw
+        .get(start..)?
+        .strip_prefix('{')?
+        .strip_prefix(&format!(r#""{key}":"#))?;
+    let mut de =
+        serde_json::Deserializer::from_str(rest).into_iter::<&serde_json::value::RawValue>();
+    let value = de.next()?.ok()?;
+    if created {
+        let map = crate::inspect_json_object(value.get().as_bytes()).ok()?;
+        if map.entries.len() != 1 || map.entries[0].0 != NAME {
             return None;
         }
-    } else {
-        map.remove(NAME)?;
     }
-    doc.insert(field.into(), serde_json::value::to_raw_value(&map).ok()?);
+    let end = raw.len() - rest.len() + de.byte_offset();
+    let comma = usize::from(raw.as_bytes().get(end) == Some(&b','));
+    raw.replace_range(start + 1..end + comma, "");
     Some(())
+}
+
+fn undo_receipt(created: u8, before: [u8; 32], after: [u8; 32]) -> String {
+    format!(
+        "{created}-{}",
+        digest(("undo-first", created, before, after))
+    )
 }
 
 fn digest(value: impl Serialize) -> String {
@@ -531,15 +567,21 @@ fn run(
         let (reg, mut doc, state) = snapshot(path).ok_or(CONFLICT)?;
         let p = provider(&reg, NAME)?;
         let scope = reg.imported_scopes.get(NAME).ok_or(INVALID_UNDO)?;
-        if scope.checked_token.is_none()
-            || !scope.matches(p)
-            || digest(("undo-first", state)) != *receipt
-        {
+        if scope.checked_token.is_none() || !scope.matches(p) {
             return Err(INVALID_UNDO.into());
         }
-        patch(&mut doc, "providers", None::<&Provider>).ok_or(INVALID_UNDO)?;
-        patch(&mut doc, "imported_scopes", None::<&ImportScope>).ok_or(INVALID_UNDO)?;
-        write_document(path, &doc).map_err(|_| CONFLICT)?;
+        let created = receipt
+            .split_once('-')
+            .and_then(|(s, _)| s.parse::<u8>().ok())
+            .filter(|v| *v <= 3)
+            .ok_or(INVALID_UNDO)?;
+        // Reverse insertion order, including when both maps were absent.
+        undo_row(&mut doc, "imported_scopes", created & 2 != 0).ok_or(INVALID_UNDO)?;
+        undo_row(&mut doc, "providers", created & 1 != 0).ok_or(INVALID_UNDO)?;
+        if undo_receipt(created, hash_bytes(doc.as_bytes()), state) != *receipt {
+            return Err(INVALID_UNDO.into());
+        }
+        write_registry_bytes(path, doc.as_bytes()).map_err(|_| CONFLICT)?;
         return Ok(json!({"status":"undone"}));
     }
     let login = args.logins.as_deref().ok_or(SOURCE)?;
@@ -576,12 +618,11 @@ fn run(
             .ok_or(SOURCE)?
             .as_bytes(),
     ));
-    patch(&mut doc, "providers", Some(&p)).ok_or(CONFLICT)?;
-    patch(&mut doc, "imported_scopes", Some(&scope)).ok_or(CONFLICT)?;
-    let mut bytes = serde_json::to_vec_pretty(&doc).map_err(|_| CONFLICT)?;
-    bytes.push(b'\n');
-    let receipt = digest(("undo-first", hash_bytes(&bytes)));
-    write_document(path, &doc).map_err(|_| CONFLICT)?;
+    let created_provider = insert_row(&mut doc, "providers", &p).ok_or(CONFLICT)?;
+    let created_scope = insert_row(&mut doc, "imported_scopes", &scope).ok_or(CONFLICT)?;
+    let created = u8::from(created_provider) | (u8::from(created_scope) << 1);
+    let receipt = undo_receipt(created, before, hash_bytes(doc.as_bytes()));
+    write_registry_bytes(path, doc.as_bytes()).map_err(|_| CONFLICT)?;
     Ok(json!({"status":"applied","models":p.models,"receipt":receipt}))
 }
 
