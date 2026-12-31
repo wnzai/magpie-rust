@@ -5134,16 +5134,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         if is_group || prepared.len() > 1 {
             let mut ready = Vec::with_capacity(prepared.len());
             let mut cooling: Vec<(String, u64)> = Vec::new();
-            let first_provider = prepared[0].provider_name.clone();
             let first_group = prepared[0].group_name.clone();
-            let first_model = prepared[0].model.clone();
-            let first_account = if let Some(ref ocfg) = prepared[0].oauth_cfg {
-                Some(format!("oauth:{}", ocfg.config.provider.as_str()))
-            } else {
-                prepared[0]
-                    .key_slot
-                    .map(|(slot, total)| format!("key{slot}/{total}"))
-            };
             for (cand, keys) in prepared.into_iter().zip(&original_cooldown_keys) {
                 if let Some((ck, rem_ms)) = cooldown_remaining_ms(keys) {
                     let rem_secs = rem_ms.div_ceil(1_000).max(1);
@@ -5156,28 +5147,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if ready.is_empty() {
                 let min_rem_ms = cooling.iter().map(|(_, ms)| *ms).min().unwrap_or(1_000);
                 let retry_after_secs = min_rem_ms.div_ceil(1_000).max(1);
-                let cd_ctx = ledger::RecordContext {
-                    provider: first_provider,
-                    group: first_group.clone(),
-                    agent: resolved_agent.clone(),
-                    client: client_name.clone(),
-                    caller: authenticated_caller.as_ref().map(|c| c.name.clone()),
-                    model: Some(first_model),
-                    request_model: request_model.clone(),
-                    account: first_account,
-                    route: public_path(route).to_owned(),
-                    input_bytes: estimate,
-                    price: None,
-                    ttfb_ms: None,
-                };
-                state.usage_ledger.record_completion(
-                    &cd_ctx,
-                    StatusCode::TOO_MANY_REQUESTS.as_u16(),
-                    true,
-                    0,
-                    None,
-                    None,
-                );
+                // No upstream was contacted. Keep the local rejection in request
+                // history without attributing a completion or a 429 to a provider.
                 if let Some(t) = ticket {
                     state.tasks.record_output(t, 0, usage::Tokens::default());
                 }

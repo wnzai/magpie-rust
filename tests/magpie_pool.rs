@@ -6483,5 +6483,19 @@ async fn claude_direct_tool_history_reaches_backup_during_primary_cooldown() {
     assert!(!error.to_string().contains("private"));
     assert_eq!(primary.load(Ordering::SeqCst), 1);
     assert_eq!(backup.load(Ordering::SeqCst), 2);
+    let status: Value = http
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ledger = &status["usage_ledger"];
+    assert_eq!(ledger["totals"]["upstream_attempts"], 3);
+    assert_eq!(ledger["totals"]["client_requests"], 2);
+    assert_eq!(ledger["totals"]["status_429"], 1);
+    assert_eq!(ledger["by_provider"]["first"]["upstream_attempts"], 1);
+    assert_eq!(ledger["by_provider"]["second"]["upstream_attempts"], 2);
     task.abort();
 }
