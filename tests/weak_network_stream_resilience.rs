@@ -648,7 +648,7 @@ async fn mid_stream_rst_eof_utf8_and_tool_call_corruption_across_protocols() {
         let resp = client
             .post(gw.url("/v1/chat/completions"))
             .json(&json!({
-                "model": "failover-grp",
+                "model": "group/failover-grp",
                 "stream": true,
                 "messages": [{"role": "user", "content": case}]
             }))

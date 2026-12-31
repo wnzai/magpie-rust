@@ -271,7 +271,7 @@ async fn provider_update_env_never_retries_with_the_old_inline_key() {
 }
 
 #[tokio::test]
-async fn provider_update_reloads_named_routes_but_keeps_the_startup_default() {
+async fn provider_update_reloads_named_routes_but_keeps_the_startup_probe() {
     let home = tempfile::tempdir().unwrap();
     for (name, url, priority) in [
         ("first", "http://127.0.0.1:1", "1"),
@@ -326,6 +326,104 @@ async fn provider_update_reloads_named_routes_but_keeps_the_startup_default() {
             .iter()
             .find(|p| p["name"] == "second")
     );
+}
+
+#[tokio::test]
+async fn registry_only_gateway_rejects_unrouted_models_before_forwarding() {
+    let home = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_app = {
+        let hits = Arc::clone(&hits);
+        Router::new().fallback(move |req: Request| {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let headers = req.headers();
+                Json(json!({
+                    "id":"msg_mock", "type":"message", "role":"assistant",
+                    "model":"m1", "content":[{"type":"text","text":"ok"}],
+                    "stop_reason":"end_turn", "usage":{"input_tokens":1,"output_tokens":1},
+                    "path":req.uri().path(),
+                    "key":headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                    "authorization":headers.get("authorization").and_then(|v| v.to_str().ok())
+                }))
+            }
+        })
+    };
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(upstream, upstream_app).await.unwrap();
+    });
+    let key = [("RUN58_PROVIDER_KEY", "provider-test-key")];
+    for (name, protocol, model) in [("pa", "anthropic", "m1"), ("po", "openai", "m2")] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                protocol,
+                "--base-url",
+                &format!("{base}/{name}"),
+                "--api-key-env",
+                key[0].0,
+                "--models",
+                model,
+            ],
+            &key,
+        );
+    }
+    let client = http_client();
+    let send = |url: String, model: &str| {
+        client
+            .post(url)
+            .header("x-api-key", "client-test-key")
+            .bearer_auth("client-test-bearer")
+            .json(&json!({"model": model, "messages":[{"role":"user","content":"ok"}]}))
+            .send()
+    };
+    let gateway = RunningGateway::start(home.path(), &[], &key).await;
+    for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses"] {
+        let response = send(gateway.url(path), "no-such-model").await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "unroutable_model", "{path}");
+        let message = body["error"]["message"].as_str().unwrap();
+        for hint in ["provider list", "magpie-rust claude", "group add"] {
+            assert!(message.contains(hint), "{message}");
+        }
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    for model in ["m1", "pa/m1"] {
+        let response = send(gateway.url("/v1/messages"), model).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-magpie-provider"], "pa");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["path"], "/pa/v1/messages");
+        assert_eq!(body["key"], "provider-test-key");
+        assert!(body["authorization"].is_null());
+    }
+    drop(gateway);
+
+    for (args, env) in [
+        (vec!["--upstream", base.as_str()], vec![]),
+        (vec![], vec![("MAGPIE_RUST_UPSTREAM", base.as_str())]),
+    ] {
+        let explicit = RunningGateway::start(home.path(), &args, &env).await;
+        let response = send(explicit.url("/v1/messages"), "no-such-model")
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["path"], "/v1/messages");
+        assert_eq!(body["key"], "client-test-key");
+        assert_eq!(body["authorization"], "Bearer client-test-bearer");
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 4);
+    upstream_task.abort();
 }
 
 #[tokio::test]
@@ -477,7 +575,7 @@ async fn group_failover_429_and_503_cross_protocol_anthropic_to_openai_and_quota
         &[],
     );
 
-    // Start without --upstream: auto-derives default upstream from highest-priority provider!
+    // Start using the configured pool and group with no explicit passthrough upstream.
     // Enable --shared-idempotency so keyed 503 failover is allowed while unkeyed 503 stays protected.
     let gw = RunningGateway::start(
         home.path(),
@@ -3913,6 +4011,85 @@ async fn quota_reset_while_gateway_running_clears_memory_and_survives_concurrent
 }
 
 #[cfg(unix)]
+#[test]
+fn status_reads_without_creating_a_lock_in_a_read_only_config_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = probe.local_addr().unwrap().to_string();
+    let env = [("MAGPIE_RUST_LISTEN", listen.as_str())];
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "alpha",
+            "--base-url",
+            &base,
+            "--auth",
+            "passthrough",
+        ],
+        &env,
+    );
+    let dir = home.path().join(".config/magpie-rust");
+    let registry = dir.join("magpie.json");
+    let before = fs::read(&registry).unwrap();
+    let lock = dir.join("magpie-rust.lock");
+    assert!(!lock.exists());
+    let stale_version = dir.join("magpie-rust.version");
+    fs::write(&stale_version, "old").unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let run = |args: &[&str]| run_bin(magpie_bin(), home.path(), args, &env);
+    let human = run(&["status", "--offline"]);
+    let json = run(&["status", "--json", "--offline"]);
+    let down = run(&["down"]);
+    let add = run(&["provider", "add", "beta", "--base-url", &base]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for out in [&human, &json] {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(
+        String::from_utf8(human.stdout)
+            .unwrap()
+            .contains("without the background lock")
+    );
+    let data: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(data["providers"][0]["name"], "alpha");
+    assert_eq!(data["running"], false);
+    assert!(
+        data["status_lock_notice"]
+            .as_str()
+            .unwrap()
+            .contains("without the background lock")
+    );
+    assert!(!down.status.success());
+    assert!(!add.status.success());
+    assert!(!lock.exists());
+    assert_eq!(fs::read(&registry).unwrap(), before);
+    assert_eq!(fs::read_to_string(stale_version).unwrap(), "old");
+    run_ok(
+        home.path(),
+        &["provider", "add", "beta", "--base-url", &base],
+        &env,
+    );
+    let recovered: Value = serde_json::from_str(&run_ok(
+        home.path(),
+        &["status", "--json", "--offline"],
+        &env,
+    ))
+    .unwrap();
+    assert!(recovered.get("status_lock_notice").is_none());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn read_only_config_dir_forwards_logs_readable_error_and_recovers_after_chmod() {
     use std::os::unix::fs::PermissionsExt;
@@ -4371,7 +4548,12 @@ async fn user_agent_on_loopback() {
         );
     }
     let other = format!("{url}/other");
-    let gateway = RunningGateway::start(home.path(), &["--anthropic-upstream", &other], &[]).await;
+    let gateway = RunningGateway::start(
+        home.path(),
+        &["--upstream", &url, "--anthropic-upstream", &other],
+        &[],
+    )
+    .await;
     let client = http_client();
     let own = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
     for (name, route, ua, expected) in [

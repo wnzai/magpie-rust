@@ -422,7 +422,7 @@ pub fn run(mut args: UpdateArgs) -> std::result::Result<(), String> {
         args.name
     );
     if restart {
-        println!("Restart the gateway to refresh the registry-derived default upstream.");
+        println!("Restart the gateway to refresh the startup upstream health probe.");
     }
     Ok(())
 }

@@ -69,7 +69,7 @@ pub(crate) fn storage_full_message(
                 .map(|p| format!(" at {}", p.display()))
                 .unwrap_or_default();
             return Some(format!(
-                "disk full / no space left on device{location}. free disk space or point MAGPIE_HOME/config dir to another volume."
+                "disk full / no space left on device{location}. Free disk space or select a home on another volume with MAGPIE_RUST_HOME or --home."
             ));
         }
         current = source.source();
@@ -436,7 +436,7 @@ fn storage_full_message_detects_enospc_and_edquot() {
         let msg = storage_full_message(&err, Some(Path::new("/tmp/magpie.json"))).unwrap();
         assert!(msg.contains("disk full / no space left on device"));
         assert!(msg.contains("/tmp/magpie.json"));
-        assert!(msg.contains("free disk space"));
+        assert!(msg.contains("Free disk space"));
     }
 }
 
@@ -485,8 +485,9 @@ fn storage_full_message_walks_nested_io_error_chain() {
         let wrapped = Nested(inner);
         let msg = storage_full_message(&wrapped, Some(Path::new("/state/usage.json"))).unwrap();
         assert!(msg.contains("/state/usage.json"));
-        assert!(msg.contains("free disk space"));
-        assert!(msg.contains("MAGPIE_HOME"));
+        assert!(msg.contains("Free disk space"));
+        assert!(msg.contains("MAGPIE_RUST_HOME"));
+        assert!(msg.contains("--home"));
     }
 }
 
