@@ -6641,3 +6641,123 @@ async fn lost_headers_respect_group_replay_permission_and_count_actual_sends() {
     disconnect.abort();
     service.abort();
 }
+
+#[tokio::test]
+async fn group_prunes_cooled_keys_before_trying_the_next_model() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = trace.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let captured = captured.clone();
+        async move {
+            let key = req.headers()["x-api-key"].to_str().unwrap().to_owned();
+            let body: Value = serde_json::from_slice(&to_bytes(req.into_body(),4096).await.unwrap()).unwrap();
+            let model = body["model"].as_str().unwrap();
+            captured.lock().unwrap().push(format!("{key}/{model}"));
+            if model == "limited" && key == "first" {
+                let kind = body["messages"][0]["content"].as_str().unwrap();
+                if kind == "rate" {
+                    return (StatusCode::TOO_MANY_REQUESTS,[("retry-after","120")], Json(json!({"error":{"message":"quota reached"}}))).into_response();
+                }
+                let msg = match kind {
+                    "model" => "Budget exceeded for limited",
+                    "params" => "invalid max_tokens parameter",
+                    _ => "Budget has been exceeded for this account",
+                };
+                return (StatusCode::UNPROCESSABLE_ENTITY,Json(json!({"error":{"message":msg}}))).into_response();
+            }
+            Json(json!({"type":"message","role":"assistant","id":"msg","model":model,
+                "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}})).into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (kind, expected) in [
+        ("account", vec!["first/limited", "backup/final"]),
+        ("rate", vec!["first/limited", "backup/final"]),
+        ("model", vec!["first/limited", "first/other"]),
+        ("extra-key", vec!["first/limited", "second/limited"]),
+        ("params", vec!["first/limited"]),
+        ("no-backup", vec!["first/limited"]),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let mut args = vec![
+            "provider",
+            "add",
+            "one",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &url,
+            "--api-key",
+            "first",
+            "--models",
+            "limited,other",
+        ];
+        if kind == "extra-key" {
+            args.extend(["--api-keys", "second"]);
+        }
+        run_ok(home.path(), &args, &[]);
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                "two",
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                &url,
+                "--api-key",
+                "backup",
+                "--models",
+                "final",
+            ],
+            &[],
+        );
+        let members = if kind == "no-backup" {
+            "models=one/limited,one/other"
+        } else {
+            "models=one/limited,one/other,two/final"
+        };
+        run_ok(
+            home.path(),
+            &["group", "add", "team", members, "routing=failover"],
+            &[],
+        );
+        let gw = RunningGateway::start(home.path(), &[], &[]).await;
+        let http = http_client();
+        let response = http
+            .post(gw.url("/v1/messages"))
+            .json(&json!({
+                "model":"group/team","max_tokens":32,"messages":[{"role":"user","content":kind}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            if expected.len() == 1 { 422 } else { 200 },
+            "{kind}"
+        );
+        let _ = response.bytes().await.unwrap();
+        assert_eq!(
+            std::mem::take(&mut *trace.lock().unwrap()),
+            expected,
+            "{kind}"
+        );
+        let status = http
+            .get(gw.url("/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let totals = &status["usage_ledger"]["totals"];
+        assert_eq!(totals["client_requests"], 1);
+        assert_eq!(totals["upstream_attempts"], expected.len());
+        assert_eq!(totals["failovers"], expected.len() - 1);
+    }
+    server.abort();
+}

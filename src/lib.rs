@@ -5336,18 +5336,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         drop(body);
         // Each candidate cools down either as a whole account or, after a
         // model-scoped 429, only for its model; both keys are checked.
-        let original_cooldown_keys: Vec<(String, String)> = prepared
-            .iter()
-            .map(|c| {
-                let is_plugin = c.provider_name == "plugin" && !reg_snap.plugin_routes.is_empty();
-                let obs_provider =
-                    observability_provider_key(&c.provider_name, &c.model, &c.target, is_plugin);
-                (
-                    observability::cooldown_key(&obs_provider, c.key_slot),
-                    observability::model_cooldown_key(&obs_provider, &c.model, c.key_slot),
-                )
-            })
-            .collect();
+        let cooldown_keys = |c: &PreparedCandidate| {
+            let is_plugin = c.provider_name == "plugin" && !reg_snap.plugin_routes.is_empty();
+            let obs_provider =
+                observability_provider_key(&c.provider_name, &c.model, &c.target, is_plugin);
+            (
+                observability::cooldown_key(&obs_provider, c.key_slot),
+                observability::model_cooldown_key(&obs_provider, &c.model, c.key_slot),
+            )
+        };
+        let original_cooldown_keys: Vec<_> = prepared.iter().map(cooldown_keys).collect();
         let cooldown_remaining_ms = |keys: &(String, String)| -> Option<(String, u64)> {
             let account = state
                 .cooldowns
@@ -5464,20 +5462,24 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let cand_target = prepared[idx].target.clone();
             let cand_path = prepared[idx].path.clone();
             let cand_mode = prepared[idx].mode;
-            let next_usable_idx = prepared[(idx + 1)..]
-                .iter()
-                .position(|c| {
-                    !is_target_using_unreachable_proxy(
-                        &state.upstream_proxy,
-                        &c.target,
-                        &unreachable_proxies,
-                    )
-                })
-                .map(|off| idx + 1 + off);
-            let next_meta = next_usable_idx.map(|i| {
-                let n = &prepared[i];
-                (n.provider_name.clone(), n.key_slot, n.target.clone())
-            });
+            let next_ready = |prepared: &[PreparedCandidate]| {
+                let next_usable_idx = prepared[(idx + 1)..]
+                    .iter()
+                    .position(|c| {
+                        !is_target_using_unreachable_proxy(
+                            &state.upstream_proxy,
+                            &c.target,
+                            &unreachable_proxies,
+                        )
+                    })
+                    .map(|off| idx + 1 + off);
+                let next_meta = next_usable_idx.map(|i| {
+                    let n = &prepared[i];
+                    (n.provider_name.clone(), n.key_slot, n.target.clone())
+                });
+                (next_usable_idx, next_meta)
+            };
+            let (mut next_usable_idx, mut next_meta) = next_ready(&prepared);
             let ledger_model = ledger_model_for_attempt(&cand_model, &prepared[idx].body);
             let cand_ctx = ledger::RecordContext {
                 provider: cand_provider_name.clone(),
@@ -6057,6 +6059,37 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             "retry_after_seconds": cd.retry_after_seconds,
                         }));
                     }
+                    // A group can list multiple models backed by the same key. Its
+                    // initial plan predates the refusal we just received. Remove
+                    // cooled leaves from the remaining plan, including nonadjacent
+                    // ones, before the cursor can reorder the next nested group.
+                    if next_meta.is_some()
+                        && (status_code == 429
+                            || (status_code == 422 && reason == Some("quota_exhausted")))
+                    {
+                        let before = prepared.len();
+                        let mut pos = 0;
+                        prepared.retain(|candidate| {
+                            let pending = pos > idx;
+                            pos += 1;
+                            if pending
+                                && let Some((key, ms)) =
+                                    cooldown_remaining_ms(&cooldown_keys(candidate))
+                            {
+                                skipped_targets
+                                    .push(format!("{key}:cooldown_{}s", ms.div_ceil(1_000).max(1)));
+                                return false;
+                            }
+                            true
+                        });
+                        if prepared.len() != before {
+                            (next_usable_idx, next_meta) = next_ready(&prepared);
+                        }
+                    }
+                    let next_is_same_provider_key =
+                        next_meta.as_ref().is_some_and(|(np, nks, _)| {
+                            *np == cand_provider_name && *nks != cand_key_slot
+                        });
                     if let (Some((next_provider, next_key_slot, next_target)), Some(reason)) =
                         (&next_meta, reason)
                     {
