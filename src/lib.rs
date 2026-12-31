@@ -2026,6 +2026,24 @@ struct PreparedCandidate {
     include_usage: bool,
 }
 
+/// The routing key stays "*" for wildcard bindings. Attribute each attempt
+/// before dispatch, even if no response model (or no response) ever arrives.
+fn ledger_model_for_attempt(target: &str, body: &[u8]) -> String {
+    if target != "*" {
+        return target.to_owned();
+    }
+    // Skip messages and tool payloads without building a second JSON tree.
+    #[derive(serde::Deserialize)]
+    struct Outbound {
+        model: String,
+    }
+    serde_json::from_slice::<Outbound>(body)
+        .ok()
+        .map(|request| request.model)
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| target.to_owned())
+}
+
 #[derive(Debug)]
 enum PrepError {
     Auth(&'static str),
@@ -5196,13 +5214,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 let n = &prepared[i];
                 (n.provider_name.clone(), n.key_slot, n.target.clone())
             });
+            let ledger_model = ledger_model_for_attempt(&cand_model, &prepared[idx].body);
             let cand_ctx = ledger::RecordContext {
                 provider: cand_provider_name.clone(),
                 group: cand_group_name.clone(),
                 agent: resolved_agent.clone(),
                 client: client_name.clone(),
                 caller: authenticated_caller.as_ref().map(|c| c.name.clone()),
-                model: Some(cand_model.clone()),
                 request_model: request_model.clone(),
                 account: cand_account,
                 route: public_path(route).to_owned(),
@@ -5210,9 +5228,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 price: pricing::resolve_price_for_auth(
                     &reg_snap.pricing_overrides,
                     &cand_provider_name,
-                    Some(cand_model.as_str()),
+                    Some(&ledger_model),
                     prepared[idx].oauth_cfg.is_some(),
                 ),
+                model: Some(ledger_model),
                 ttfb_ms: None,
             };
             let refresh_timeout =
@@ -8261,6 +8280,16 @@ mod credential_regression_tests {
     use crate::registry::{AuthMode, Candidate, Protocol, Provider};
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn wildcard_usage_uses_only_the_outbound_model() {
+        let body = br#"{"messages":[{"model":"nested"}],"model":"actual"}"#;
+        assert_eq!(ledger_model_for_attempt("*", body), "actual");
+        assert_eq!(ledger_model_for_attempt("fixed", body), "fixed");
+        for input in [r#"{}"#, r#"{"model":null}"#, r#"{"model":" "}"#, "invalid"] {
+            assert_eq!(ledger_model_for_attempt("*", input.as_bytes()), "*");
+        }
+    }
 
     fn candidate(protocol: Protocol, auth: AuthMode, base_url: &str) -> Candidate {
         Candidate {

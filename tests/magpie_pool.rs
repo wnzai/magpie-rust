@@ -4679,6 +4679,105 @@ async fn bridge_group_reports_last_failure_and_attempt_count() {
 }
 
 #[tokio::test]
+async fn wildcard_usage_tracks_each_outbound_model_across_restarts() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|Json(request): Json<Value>| async move {
+        match request["model"].as_str().unwrap() {
+            "claude-sonnet-4-6" => Json(json!({
+                "model":"other-model","usage":{"input_tokens":12,"output_tokens":4}
+            })).into_response(),
+            "stream-model" => (
+                [("content-type", "text/event-stream")],
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ).into_response(),
+            "busy-model" => StatusCode::TOO_MANY_REQUESTS.into_response(),
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        }
+    });
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "fixture",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &addr,
+            "--api-key",
+            "synthetic",
+        ],
+        &[],
+    );
+    run_ok(home.path(), &["claude", "fixture/*", "--no-wire"], &[]);
+    run_ok(
+        home.path(),
+        &[
+            "price",
+            "set",
+            "fixture/claude-sonnet-4-6",
+            "--input",
+            "10",
+            "--output",
+            "20",
+        ],
+        &[],
+    );
+    let mut gw = RunningGateway::start(home.path(), &[], &[]).await;
+    let client = http_client();
+    for (model, code) in [
+        ("claude-sonnet-4-6", 200),
+        ("stream-model", 200),
+        ("busy-model", 429),
+    ] {
+        let response = client
+            .post(gw.url("/agent/claude/v1/messages"))
+            .json(&json!({
+                "model":model,"max_tokens":32,"stream":model=="stream-model",
+                "messages":[{"role":"user","content":"fixture"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), code);
+        response.bytes().await.unwrap();
+    }
+    for restart in [false, true] {
+        if restart {
+            gw._process.kill().await.unwrap();
+            gw = RunningGateway::start(home.path(), &[], &[]).await;
+        }
+        let status: Value = client
+            .get(gw.url("/api/status?flush=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let targets = &status["usage_ledger"]["by_target"];
+        assert_eq!(
+            targets["fixture/claude-sonnet-4-6"]["input_tokens"], 12,
+            "{targets}"
+        );
+        let cost = targets["fixture/claude-sonnet-4-6"]["cost_usd"]
+            .as_f64()
+            .unwrap();
+        assert!((cost - 0.0002).abs() < 1e-9);
+        assert_eq!(targets["fixture/stream-model"]["unpriced_requests"], 1);
+        assert_eq!(targets["fixture/busy-model"]["status_429"], 1);
+        assert_eq!(targets["fixture/stream-model"]["input_tokens"], 7);
+        assert_eq!(targets["fixture/stream-model"]["output_tokens"], 2);
+        assert_eq!(targets["fixture/busy-model"]["requests"], 1);
+        assert_eq!(targets.as_object().unwrap().len(), 3);
+    }
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn provider_aliases_share_the_original_account_and_preserve_selected_models() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
