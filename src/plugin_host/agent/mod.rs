@@ -4,7 +4,7 @@ mod aemeath;
 mod agy;
 mod aider_yaml;
 mod bub_yaml;
-mod catalog_agents;
+pub(crate) mod catalog_agents;
 mod catalog_rows;
 mod design_catalog;
 mod desktop;

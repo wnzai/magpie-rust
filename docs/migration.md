@@ -321,7 +321,7 @@ you need:
    ```
 
    `rewire` updates the built-in clients' verified managed settings together
-   (including both Gemini files and the separate Codex profile). It keeps the
+   (including both WorkBuddy model catalogs, both Gemini files and the separate Codex profile). It keeps the
    original backups, models, gateway routes and unrelated settings, and leaves
    bindings for other addresses or registries alone. A conflict stops the
    batch, including edits to the generated Codex profile itself. The preview
@@ -335,6 +335,7 @@ you need:
    registry route and the old binding must still be verifiable from its backup.
    Markers without route history must be rebound individually. Existing markers
    owned by another registry are skipped even with this flag.
+   WorkBuddy bindings are eligible only when their restore state belongs to the selected home and records the exact old listener. Custom model entries remain in place. An untracked catalog is left alone. A changed managed endpoint or a path outside the selected home stops the batch.
 
    Stop the background
    gateway with `magpie-rust down` only if you started it for this trial and no other clients are using it.

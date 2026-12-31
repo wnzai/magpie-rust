@@ -23,6 +23,12 @@ struct State {
     addr: SocketAddr,
     model: String,
     catalog: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_owner: Option<String>,
+}
+
+fn registry_owner() -> Option<String> {
+    crate::clients::registry_owner()
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {
@@ -367,6 +373,133 @@ fn rollback_workbuddy(f: &FileState, current: &Option<String>) -> Result<Option<
         .map_err(|_| IO.into())
 }
 
+pub(crate) struct WorkbuddyPlan {
+    pub id: &'static str,
+    pub path: PathBuf,
+    pub state_path: PathBuf,
+    pub before: String,
+    pub after: String,
+    pub state_before: String,
+    pub state_after: String,
+    _lock: Option<fs::File>,
+}
+
+// Preserve the original set of managed IDs separately from the live document.
+// Otherwise a model added by the user could be deleted on disconnect.
+pub(crate) fn rewire_workbuddy(
+    home: &Path,
+    ai: bool,
+    owner: &str,
+    args: &crate::clients::Rewire,
+) -> Result<Option<WorkbuddyPlan>, String> {
+    let kind = if ai {
+        Adapter::WorkbuddyAi
+    } else {
+        Adapter::Workbuddy
+    };
+    let id = kind.state_id();
+    let state_path = state_path(home, id);
+    if !state_path.try_exists().map_err(|_| IO)? {
+        return Ok(None);
+    }
+    let lock = (!args.dry_run).then(|| super::lock(home, id)).transpose()?;
+    let Some(state_before) = super::read(&state_path, LIMIT * 20, true)? else {
+        return Ok(None);
+    };
+    let mut state: State = serde_json::from_str(&state_before).map_err(|_| IO)?;
+    if state.addr != args.from
+        || state
+            .registry_owner
+            .as_deref()
+            .is_some_and(|old| old != owner)
+    {
+        return Ok(None);
+    }
+    if state.registry_owner.is_none() && !args.adopt_legacy {
+        return Err(
+            "WorkBuddy binding has no verified registry ownership; use --adopt-legacy after review"
+                .into(),
+        );
+    }
+    valid_state(kind, home, &state)?;
+    let [file] = state.files.as_mut_slice() else {
+        return Err(IO.into());
+    };
+    let path = file.path.clone();
+    let before = read(&path)?.ok_or(IO)?;
+    let node = crate::mcp_client::jsonc::parse_document(&before).map_err(|_| IO)?;
+    if super::lorca::has_duplicate_keys(&before) || !crate::clients::canonical_numbers(&node) {
+        return Err(IO.into());
+    }
+    let mut live: Value = serde_json::from_str(&before).map_err(|_| IO)?;
+    let mut applied: Value = serde_json::from_str(&file.applied).map_err(|_| IO)?;
+    let original: Value =
+        serde_json::from_str(file.before.as_deref().unwrap_or("[]")).map_err(|_| IO)?;
+    let original_ids: std::collections::HashSet<_> = original
+        .as_array()
+        .or_else(|| original.get("models")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    fn models(doc: &mut Value) -> Result<&mut Vec<Value>, String> {
+        if doc.is_array() {
+            doc.as_array_mut()
+        } else {
+            doc.get_mut("models").and_then(Value::as_array_mut)
+        }
+        .ok_or_else(|| IO.into())
+    }
+    let list = models(&mut live)?;
+    let endpoint = |addr: SocketAddr| format!("http://{addr}/agent/{id}/v1/chat/completions");
+    let old = endpoint(args.from);
+    let new = endpoint(args.to);
+    let mut managed = std::collections::HashSet::new();
+    for entry in models(&mut applied)? {
+        let Some(key) = entry["id"].as_str() else {
+            continue;
+        };
+        if original_ids.contains(key) {
+            continue;
+        }
+        let mut matching = list.iter_mut().filter(|row| row["id"] == key);
+        let row = matching.next().ok_or("Managed WorkBuddy model missing")?;
+        if !managed.insert(key.to_owned())
+            || matching.next().is_some()
+            || entry["vendor"] != "magpie"
+            || row["vendor"] != "magpie"
+            || entry["url"] != old
+            || row["url"] != old
+        {
+            return Err("WorkBuddy configuration changed since connect".into());
+        }
+        entry["url"] = json!(new);
+        row["url"] = json!(new);
+    }
+    if managed.is_empty() {
+        return Err(IO.into());
+    }
+    let after = serde_json::to_string_pretty(&live).map_err(|_| IO)? + "\n";
+    file.applied = serde_json::to_string_pretty(&applied).map_err(|_| IO)? + "\n";
+    state.addr = args.to;
+    state.registry_owner = Some(owner.to_owned());
+    valid_state(kind, home, &state)?;
+    let state_after = serde_json::to_string_pretty(&state).map_err(|_| IO)?;
+    if after.len() as u64 > LIMIT || state_after.len() as u64 > LIMIT * 20 {
+        return Err(IO.into());
+    }
+    Ok(Some(WorkbuddyPlan {
+        id,
+        path,
+        state_path,
+        before,
+        after,
+        state_before,
+        state_after,
+        _lock: lock,
+    }))
+}
+
 fn cow_edit(
     home: &Path,
     addr: SocketAddr,
@@ -615,6 +748,7 @@ fn restore(home: &Path, id: &str, state: &State) -> Result<(), String> {
         addr: state.addr,
         model: state.model.clone(),
         catalog: state.catalog.clone(),
+        registry_owner: state.registry_owner.clone(),
     };
     if updated.files != state.files {
         let raw = serde_json::to_vec(&updated).map_err(|_| IO)?;
@@ -710,6 +844,11 @@ pub(super) fn apply(
                 addr,
                 model,
                 catalog,
+                registry_owner: if kind.built_in_catalog() {
+                    registry_owner()
+                } else {
+                    None
+                },
             };
             valid_state(kind, home, &st)?;
             if !preview {

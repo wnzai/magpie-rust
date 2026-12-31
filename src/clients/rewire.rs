@@ -8,6 +8,30 @@ struct Plan {
     marker: Vec<u8>,
 }
 
+// WorkBuddy uses one private restore file rather than the standard client
+// sidecars. Record only completed writes and undo them in reverse order.
+#[derive(Default)]
+struct CatalogWrites<'a>(Vec<(&'a Path, &'a str, &'a str)>);
+impl<'a> CatalogWrites<'a> {
+    fn replace(&mut self, path: &'a Path, old: &'a str, new: &'a str) -> Result<(), String> {
+        if read(path).map_err(|e| e.to_string())?.as_deref() != Some(old.as_bytes()) {
+            return Err("WorkBuddy settings changed during migration".into());
+        }
+        write_with_mode(path, new.as_bytes(), false, Some(0o600)).map_err(|e| e.to_string())?;
+        self.0.push((path, old, new));
+        Ok(())
+    }
+}
+impl Drop for CatalogWrites<'_> {
+    fn drop(&mut self) {
+        for &(path, old, new) in self.0.iter().rev() {
+            if read(path).ok().flatten().as_deref() == Some(new.as_bytes()) {
+                let _ = write_with_mode(path, old.as_bytes(), false, Some(0o600));
+            }
+        }
+    }
+}
+
 pub(crate) fn run(home: Option<PathBuf>, args: Rewire) -> Result<(), String> {
     if [args.from, args.to]
         .iter()
@@ -117,7 +141,32 @@ fn migrate(
             return Err("client bindings share a configuration file; nothing was moved".into());
         }
     }
-    let names: Vec<_> = plans.iter().map(|p| p.file.name).collect();
+    let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
+    let mut catalogs = Vec::new();
+    for ai in [false, true] {
+        if let Some(plan) =
+            crate::plugin::agent::catalog_agents::rewire_workbuddy(&home, ai, owner, args)?
+        {
+            for path in [&plan.path, &plan.state_path] {
+                if !destinations.insert(normalize_for_lock(path)) {
+                    return Err("client bindings share a configuration file".into());
+                }
+                if !args.dry_run {
+                    crate::paths::ensure_writable(path)
+                        .and_then(|_| {
+                            crate::paths::preflight_dir_writable(path.parent().unwrap_or(&home))
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            catalogs.push(plan);
+        }
+    }
+    let names: Vec<_> = plans
+        .iter()
+        .map(|p| p.file.name)
+        .chain(catalogs.iter().map(|p| p.id))
+        .collect();
     if !args.dry_run {
         for plan in &plans {
             plan.file
@@ -163,6 +212,12 @@ fn migrate(
                 )
             })?;
         }
+        let mut writes = CatalogWrites::default();
+        for p in &catalogs {
+            writes.replace(&p.path, &p.before, &p.after)?;
+            writes.replace(&p.state_path, &p.state_before, &p.state_after)?;
+        }
+        writes.0.clear();
         tx.commit();
     }
     Ok(
