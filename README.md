@@ -307,6 +307,34 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 Routing groups (`group/<name>`) match on URL path only (preserving query strings such as Claude Code's `/v1/messages?beta=true` on same-protocol routes) and switch automatically by default **only** on the following conditions: TCP connection errors, HTTP `429`, and explicit `402`/`422` quota exhaustion. Ambiguous `500`/`502`/`503`/`504` responses and read timeouts on `POST` never replay by default (the gateway returns the upstream `5xx` with `x-magpie-failover-skipped` and logs `failover_blocked`); enable keyed replay with `--shared-idempotency` + `Idempotency-Key`, or explicitly opt in with `--failover-on-5xx`. Never fails over after streaming starts or on an empty HTTP 200. **Only configure trusted destinations. Explicit `auth=passthrough` same-protocol targets receive the original body and client Authorization or x-api-key. API-key targets require their configured provider key and strip client credentials; cross-protocol bridges and failover never forward one provider's credentials to another provider. No telemetry.**
 
+### Test a saved provider key locally
+
+```sh
+magpie-rust provider test my-provider --model my-model --key-slot 2
+```
+
+The provider and model must be explicitly configured, and the provider must be enabled.
+Slots are one-based in the order of the saved API key and its additional keys, with
+duplicate values counted once. Providers using environment-backed keys, OAuth, or
+passthrough are rejected before sending.
+
+The command sends one fixed, non-streaming request to the provider's configured
+native endpoint with a 16-token output cap. It uses the configured upstream proxy
+and respects the request guard, request size, timeout, and provider token budget.
+There are no retries, redirects, account switches, or cooldown updates. The JSON
+reports HTTP reachability, completion, returned model verification, and upstream
+usage separately. Verification requires a completed answer and a model identifier
+that matches the request or a recognized alias. A wrong or missing identifier
+causes a nonzero exit. Reported input and output tokens are recorded even if
+verification fails. A reported total is preserved separately when the upstream
+omits the split. Costs require a confirmed model and a token breakdown. The
+command never prints the response body, credentials, or unrecognized model
+identifiers.
+
+Run this command while the gateway for that profile is stopped. The exclusive
+profile lock keeps a standalone test from bypassing a running gateway's in-memory
+limits. The command does not stop the gateway or expose a management endpoint.
+
 ### Cross-protocol bridges & safe failover
 
 Same-protocol paths (`/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1/responses/*`) pass through unchanged (including query strings) to their matching upstream, preserving all provider-native parameters (such as `previous_response_id`, `store`, `reasoning`, and server-side tools).

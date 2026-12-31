@@ -100,6 +100,7 @@ mod tests {
             output_bytes: 1,
             input_tokens: 10,
             output_tokens: 5,
+            reported_total_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             estimated_input_tokens: 0,

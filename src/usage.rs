@@ -234,6 +234,10 @@ impl Tokens {
         self.output
     }
 
+    pub(crate) fn total(self) -> Option<u64> {
+        self.total
+    }
+
     pub fn cache_read(self) -> Option<u64> {
         self.cache_read
     }

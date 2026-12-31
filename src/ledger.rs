@@ -422,6 +422,8 @@ pub struct UsageEvent {
     pub output_bytes: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_total_tokens: Option<u64>,
     #[serde(default)]
     pub cache_read_tokens: u64,
     #[serde(default)]
@@ -446,8 +448,9 @@ impl UsageEvent {
     fn is_unpriced_usage(&self) -> bool {
         !self.priced
             && (200..300).contains(&self.status)
-            && !self.failed
-            && (self.input_tokens > 0 || self.output_tokens > 0)
+            && (self.input_tokens > 0
+                || self.output_tokens > 0
+                || self.reported_total_tokens.unwrap_or(0) > 0)
     }
 }
 
@@ -684,6 +687,49 @@ fn open_lock_file(path: &Path) -> io::Result<fs::File> {
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     Ok(file)
+}
+
+/// A connection test needs exclusive access to the profile so it cannot
+/// bypass the live gateway's cooldowns and in-memory accounting limits.
+pub(crate) fn lock_probe_profile(
+    dir: Option<&Path>,
+    exclusive: bool,
+) -> io::Result<Option<fs::File>> {
+    let Some(dir) = dir.filter(|dir| dir_usable(dir)) else {
+        return Ok(None);
+    };
+    // The directory itself is stable across registry replacement, and opening
+    // it read-only preserves gateway service with a read-only config directory.
+    #[cfg(unix)]
+    let file = fs::File::open(dir)?;
+    #[cfg(not(unix))]
+    let file = match open_lock_file(&dir.join("provider-test.lock")) {
+        Ok(file) => file,
+        Err(error) if !exclusive && error.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if exclusive {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        // Gateways older than the profile lock still register live endpoints.
+        match fs::read_dir(dir.join("live-gateways")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "lock") {
+                        let listener = fs::File::open(path)?;
+                        fs2::FileExt::try_lock_shared(&listener)?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    } else {
+        fs2::FileExt::try_lock_shared(&file)?;
+    }
+    Ok(Some(file))
 }
 
 fn read_reset_epoch(path: Option<&Path>) -> u64 {
@@ -1908,6 +1954,7 @@ impl UsageLedger {
             output_bytes: 0,
             input_tokens: 0,
             output_tokens: 0,
+            reported_total_tokens: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             estimated_input_tokens: 0,
@@ -1957,35 +2004,78 @@ impl UsageLedger {
         reported_cache_write: Option<u64>,
         duration_ms: Option<f64>,
     ) -> RecordedUsage {
+        self.record_completion_with_policy(
+            ctx,
+            status,
+            failed,
+            output_bytes,
+            reported_input,
+            reported_output,
+            reported_cache_read,
+            reported_cache_write,
+            duration_ms,
+            None,
+        )
+    }
+
+    /// A probe can be billed even if it fails to confirm the requested model
+    /// or receive a complete answer. Keep reported usage and avoid estimates.
+    pub(crate) fn record_probe_completion(
+        &self,
+        ctx: &RecordContext,
+        status: u16,
+        failed: bool,
+        output_bytes: u64,
+        tokens: crate::usage::Tokens,
+        duration_ms: f64,
+    ) -> RecordedUsage {
+        self.record_completion_with_policy(
+            ctx,
+            status,
+            failed,
+            output_bytes,
+            tokens.input(),
+            tokens.output(),
+            tokens.cache_read(),
+            tokens.cache_write(),
+            Some(duration_ms),
+            Some(tokens),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_completion_with_policy(
+        &self,
+        ctx: &RecordContext,
+        status: u16,
+        failed: bool,
+        output_bytes: u64,
+        reported_input: Option<u64>,
+        reported_output: Option<u64>,
+        reported_cache_read: Option<u64>,
+        reported_cache_write: Option<u64>,
+        duration_ms: Option<f64>,
+        probe_usage: Option<crate::usage::Tokens>,
+    ) -> RecordedUsage {
         let completed_ok = (200..300).contains(&status) && !failed;
-        let (input_tokens, estimated_input_tokens) = if completed_ok {
-            match reported_input {
-                Some(n) => (n, 0),
-                None => {
-                    let est = estimate_tokens(ctx.input_bytes);
-                    (est, est)
-                }
+        let estimate = completed_ok && probe_usage.is_none();
+        let keep_reported = completed_ok || probe_usage.is_some();
+        let count = |reported: Option<u64>, bytes| match (keep_reported, reported, estimate) {
+            (true, Some(n), _) => (n, 0),
+            (_, None, true) => {
+                let est = estimate_tokens(bytes);
+                (est, est)
             }
-        } else {
-            (0, 0)
+            _ => (0, 0),
         };
-        let (output_tokens, estimated_output_tokens) = if completed_ok {
-            match reported_output {
-                Some(n) => (n, 0),
-                None => {
-                    let est = estimate_tokens(output_bytes);
-                    (est, est)
-                }
-            }
-        } else {
-            (0, 0)
-        };
-        let cache_read_tokens = if completed_ok {
+        let (input_tokens, estimated_input_tokens) = count(reported_input, ctx.input_bytes);
+        let (output_tokens, estimated_output_tokens) = count(reported_output, output_bytes);
+        let cache_read_tokens = if keep_reported {
             reported_cache_read.unwrap_or(0).min(input_tokens)
         } else {
             0
         };
-        let cache_write_tokens = if completed_ok {
+        let cache_write_tokens = if keep_reported {
             reported_cache_write
                 .unwrap_or(0)
                 .min(input_tokens.saturating_sub(cache_read_tokens))
@@ -1993,7 +2083,7 @@ impl UsageLedger {
             0
         };
         let estimated = estimated_input_tokens > 0 || estimated_output_tokens > 0;
-        let (cost_usd, cache_saved_usd, priced) = if completed_ok
+        let (cost_usd, cache_saved_usd, priced) = if keep_reported
             && (input_tokens > 0 || output_tokens > 0)
         {
             match ctx.price {
@@ -2012,7 +2102,7 @@ impl UsageLedger {
                 None => (0.0, 0.0, false),
             }
         } else {
-            (0.0, 0.0, true)
+            (0.0, 0.0, probe_usage.is_none() || ctx.price.is_some())
         };
         let client = if ctx.client.is_empty() {
             observability::normalize_client(&ctx.agent, None).to_owned()
@@ -2037,6 +2127,7 @@ impl UsageLedger {
             output_bytes,
             input_tokens,
             output_tokens,
+            reported_total_tokens: probe_usage.and_then(crate::usage::Tokens::total),
             cache_read_tokens,
             cache_write_tokens,
             estimated_input_tokens,
