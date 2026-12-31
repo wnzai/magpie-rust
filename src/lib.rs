@@ -4031,6 +4031,22 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         strip_key_source = Some(src);
     }
 
+    // Codex probes Responses over WebSocket before falling back to HTTP SSE.
+    // Reject the unsupported upgrade before retries exhaust the duplicate budget.
+    if parts.method == Method::GET
+        && route == "/v1/responses"
+        && parts
+            .headers
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            [(header::UPGRADE, "HTTP/1.1")],
+        )
+            .into_response();
+    }
+
     let header_agent = parts
         .headers
         .get("x-magpie-agent")

@@ -289,6 +289,48 @@ async fn forwards_sse_bytes_in_order() {
 }
 
 #[tokio::test]
+async fn codex_websocket_probes_fall_back_before_duplicate_accounting() {
+    let gateway = Gateway::start(&[
+        "--max-identical-requests",
+        "1",
+        "--duplicate-window-ms",
+        "5000",
+    ])
+    .await;
+    let client = client();
+    for path in ["/v1/responses", "/agent/codex/v1/responses"] {
+        for _ in 0..3 {
+            let response = client
+                .get(gateway.url(path))
+                .header(header::UPGRADE, "WebSocket")
+                .header(header::CONNECTION, "Upgrade")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+            assert_eq!(response.headers()[header::UPGRADE], "HTTP/1.1");
+        }
+    }
+    for path in ["/v1/responses", "/other"] {
+        let mut req = client.get(gateway.url(path));
+        if path == "/other" {
+            req = req
+                .header(header::UPGRADE, "websocket")
+                .header(header::CONNECTION, "Upgrade");
+        }
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    }
+    let response = client
+        .post(gateway.url("/v1/responses"))
+        .bearer_auth("synthetic")
+        .json(&json!({"model":"qa","input":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn blocks_repeated_requests() {
     let mut gateway = Gateway::start(&[
         "--max-identical-requests",
