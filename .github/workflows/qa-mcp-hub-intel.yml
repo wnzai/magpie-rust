@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   mcp-hub-intel:
-    runs-on: macos-13
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -16,6 +16,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           target: x86_64-apple-darwin
+      - name: Record Intel runner identity
+        run: |
+          uname -m
+          rustc -vV | sed -n 's/^host: //p'
       - name: Build fixed commit
         run: cargo build --release --locked --target x86_64-apple-darwin
       - name: Run pin case and full MCP hub test
