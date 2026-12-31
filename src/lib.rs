@@ -4577,9 +4577,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             && let Some((prov, rest)) = m.split_once('/')
             && !prov.is_empty()
             && !rest.is_empty()
-            && reg.providers.contains_key(prov)
+            && let Some(provider) = reg.request_provider_name(prov)
         {
-            Some(m.to_owned())
+            Some(if provider == prov {
+                m.to_owned()
+            } else {
+                format!("{provider}/{rest}")
+            })
         } else if let Some(m) = normalized_model
             && let Some((prov, rest)) = m.split_once('/')
             && !prov.is_empty()

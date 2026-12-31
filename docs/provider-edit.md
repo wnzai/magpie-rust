@@ -59,3 +59,19 @@ The file must be a regular file up to 4 MiB with unique IDs. Only matching model
 `import-magpie` reads model objects and the original provider's `contexts` map. An exact model override takes precedence. A wildcard cannot raise a known limit. Both response formats carry available hints. The gateway limits the advertised output size to the known window and omits unknown limits. A fallback group does not inherit one member's capabilities. These values inform model pickers and do not change request budgets.
 
 已有供应商可用上面的命令导入本地模型目录。请使用上游返回的模型 ID，网关会自行加上供应商前缀。目录只更新匹配的模型，不会添加其他模型或导入密钥。客户端重新读取模型列表后即可看到已声明的上下文、输出上限、输入类型和推理档位。
+
+
+## Alternate request prefixes
+
+A provider alias accepts an existing client's qualified model ID without importing another copy of the account. For example, an Orca catalog that already sends `codex/gpt-6.2-sol` can route to the existing `codex-oauth` provider. Set the alias before changing the client's gateway endpoint.
+
+```sh
+magpie-rust provider alias add codex codex-oauth
+magpie-rust provider alias list
+# Roll back the alias
+magpie-rust provider alias remove codex
+```
+
+The gateway uses the original provider's credentials, protocol, quota state and provider name in diagnostics. The suffix remains the requested model, and explicit IDs such as `tripo-sub2/gpt-6.2-sol` still select their own providers. An actual provider named `codex` takes precedence, even if disabled. Alias targets must be existing providers. A missing target fails without routing to an agent default. Aliases apply to qualified request IDs, including existing Orca catalogs. Use canonical provider names when configuring groups and agent bindings.
+
+For Claude Code, the existing `magpie-rust claude 'tripo-claude/*' --no-wire` binding keeps bare model choices while explicit `group/claude-failover` requests still select the group. This changes the shared gateway binding without editing the client file. Review active sessions before changing it. To restore the previous fixed group, run `magpie-rust claude group/claude-failover --no-wire`. An alias does not add protocol or reasoning capabilities to the target.

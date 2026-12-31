@@ -4322,3 +4322,188 @@ async fn bridge_group_reports_last_failure_and_attempt_count() {
         task.abort()
     }
 }
+
+#[tokio::test]
+async fn provider_aliases_share_the_original_account_and_preserve_selected_models() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&hits);
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            let observed = Arc::clone(&observed);
+            async move {
+                let path = req.uri().path().to_owned();
+                let credential = req
+                    .headers()
+                    .get(if path == "/v1/messages" {
+                        "x-api-key"
+                    } else {
+                        "authorization"
+                    })
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let value: Value =
+                    serde_json::from_slice(&to_bytes(req.into_body(), 1 << 20).await.unwrap())
+                        .unwrap();
+                observed.lock().unwrap().push((
+                    credential,
+                    value["model"].as_str().unwrap().to_owned(),
+                    value["reasoning"]["effort"]
+                        .as_str()
+                        .or_else(|| value["output_config"]["effort"].as_str())
+                        .map(str::to_owned),
+                ));
+                Json(json!({"status":"completed","model":value["model"]}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for (name, protocol, key) in [
+        ("codex-oauth", "openai-responses", "synthetic-personal"),
+        ("tripo-sub2", "openai-responses", "synthetic-company"),
+        ("tripo-claude", "anthropic", "synthetic-messages"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                protocol,
+                "--base-url",
+                &addr,
+                "--api-key",
+                key,
+            ],
+            &[],
+        );
+    }
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "claude-failover",
+            "--models",
+            "tripo-claude/claude-opus-5-5",
+        ],
+        &[],
+    );
+    run_ok(home.path(), &["claude", "tripo-claude/*", "--no-wire"], &[]);
+    let config = home.path().join(".config/magpie-rust/magpie.json");
+    let before: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+
+    run_ok(
+        home.path(),
+        &["provider", "alias", "add", "codex", "codex-oauth"],
+        &[],
+    );
+    let mut after: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(
+        after.as_object_mut().unwrap().remove("provider_aliases"),
+        Some(json!({"codex":"codex-oauth"}))
+    );
+    assert_eq!(after, before);
+    let rejected = run_bin(
+        magpie_bin(),
+        home.path(),
+        &["provider", "alias", "add", "chain", "codex"],
+        &[],
+    );
+    assert!(!rejected.status.success());
+    assert_eq!(
+        serde_json::from_str::<Value>(&run_ok(
+            home.path(),
+            &["provider", "alias", "list", "--json"],
+            &[],
+        ))
+        .unwrap(),
+        json!({"codex":"codex-oauth"})
+    );
+
+    let gw = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"], &[]).await;
+    let client = http_client();
+    let response = |model: &'static str, effort: &'static str| {
+        client
+            .post(gw.url("/v1/responses"))
+            .json(&json!({"model":model,"input":"synthetic","reasoning":{"effort":effort}}))
+            .send()
+    };
+    let messages = |model: &'static str| {
+        client
+            .post(gw.url("/agent/claude/v1/messages"))
+            .json(&json!({
+                "model":model,"max_tokens":32,"output_config":{"effort":"medium"},
+                "messages":[{"role":"user","content":"synthetic"}]
+            }))
+            .send()
+    };
+
+    for (model, provider, effort) in [
+        ("codex/gpt-6.2-sol", "codex-oauth", "low"),
+        ("magpie-rust/codex/gpt-6.3-astra", "codex-oauth", "medium"),
+        ("tripo-sub2/gpt-6.2-sol", "tripo-sub2", "high"),
+    ] {
+        let res = response(model, effort).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-magpie-provider"], provider);
+    }
+    for model in ["claude-sonnet-4-6", "group/claude-failover"] {
+        let res = messages(model).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-magpie-provider"], "tripo-claude");
+    }
+
+    let add_shadow = [
+        "provider",
+        "add",
+        "codex",
+        "--protocol",
+        "openai-responses",
+        "--base-url",
+        &addr,
+        "--api-key",
+        "synthetic-explicit",
+    ];
+    run_ok(home.path(), &add_shadow, &[]);
+    let res = response("codex/gpt-6.2-sol", "low").await.unwrap();
+    assert_eq!(res.headers()["x-magpie-provider"], "codex");
+    let mut disabled = add_shadow.to_vec();
+    disabled.push("--disabled");
+    run_ok(home.path(), &disabled, &[]);
+    let res = response("codex/gpt-6.2-sol", "low").await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(res.text().await.unwrap().contains("provider_disabled"));
+    run_ok(home.path(), &["provider", "remove", "codex"], &[]);
+    run_ok(home.path(), &["provider", "remove", "codex-oauth"], &[]);
+    let res = messages("codex/gpt-6.2-sol").await.unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(res.text().await.unwrap().contains("unknown_provider"));
+    run_ok(home.path(), &["provider", "alias", "remove", "codex"], &[]);
+    let reg: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert!(reg.get("provider_aliases").is_none());
+    let hits = hits.lock().unwrap();
+    assert_eq!(
+        *hits,
+        [
+            ("Bearer synthetic-personal", "gpt-6.2-sol", "low"),
+            ("Bearer synthetic-personal", "gpt-6.3-astra", "medium"),
+            ("Bearer synthetic-company", "gpt-6.2-sol", "high"),
+            ("synthetic-messages", "claude-sonnet-4-6", "medium"),
+            ("synthetic-messages", "claude-opus-5-5", "medium"),
+            ("Bearer synthetic-explicit", "gpt-6.2-sol", "low"),
+        ]
+        .map(|(key, model, effort)| (
+            key.to_owned(),
+            model.to_owned(),
+            Some(effort.to_owned())
+        ))
+    );
+    upstream.abort();
+}

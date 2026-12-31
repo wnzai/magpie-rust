@@ -615,6 +615,9 @@ pub struct Registry {
     pub schema_version: u32,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
+    /// Alternate request prefixes for existing providers. Aliases own no credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_routes: BTreeMap<String, crate::plugin::Route>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -647,6 +650,7 @@ impl Default for Registry {
         Self {
             schema_version: SCHEMA_VERSION,
             providers: BTreeMap::new(),
+            provider_aliases: BTreeMap::new(),
             plugin_routes: BTreeMap::new(),
             model_pickers: Default::default(),
             plugin_model_caps: BTreeMap::new(),
@@ -664,6 +668,22 @@ impl Default for Registry {
 }
 
 impl Registry {
+    /// An exact provider entry always wins, including a disabled one.
+    pub(crate) fn request_provider_name<'a>(&'a self, prefix: &'a str) -> Option<&'a str> {
+        if self.providers.contains_key(prefix) {
+            Some(prefix)
+        } else {
+            self.provider_aliases.get(prefix).map(|target| {
+                if target != "group" && self.providers.contains_key(target) {
+                    target.as_str()
+                } else {
+                    // Recognize a stale alias so it fails closed even with a wildcard binding.
+                    prefix
+                }
+            })
+        }
+    }
+
     /// Highest-priority enabled provider (lowest `priority`, tie-broken by name).
     pub fn primary_provider(&self) -> Option<&Provider> {
         self.providers
@@ -2066,6 +2086,7 @@ pub(crate) fn update_plugin_routes(
                 key.as_str(),
                 "schema_version"
                     | "providers"
+                    | "provider_aliases"
                     | "plugin_routes"
                     | "model_pickers"
                     | "plugin_model_caps"
@@ -2320,6 +2341,84 @@ pub enum ProviderCmd {
     },
     /// Remove a named provider.
     Remove { name: String },
+    /// Route alternate request prefixes to an existing provider account.
+    #[command(subcommand)]
+    Alias(ProviderAliasCmd),
+}
+
+#[derive(Subcommand)]
+pub enum ProviderAliasCmd {
+    /// Add an alternate prefix without creating an account.
+    Add { alias: String, provider: String },
+    /// List configured aliases.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an alternate prefix without changing its provider.
+    Remove { alias: String },
+}
+
+fn run_provider_alias(cmd: ProviderAliasCmd) -> Result<(), String> {
+    if let ProviderAliasCmd::List { json } = cmd {
+        let aliases = load()?.provider_aliases;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&aliases).map_err(|e| e.to_string())?
+            );
+        } else {
+            for (alias, provider) in aliases {
+                println!("{alias} -> {provider}");
+            }
+        }
+        return Ok(());
+    }
+
+    let path = registry_path().ok_or("cannot find a config directory")?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _guard = lock_registry_dir(dir, &path)?;
+    let (reg, mut document) = read_registry_document(&path)?;
+    let mut aliases = reg.provider_aliases;
+    match cmd {
+        ProviderAliasCmd::Add { alias, provider } => {
+            validate_name("provider alias", &alias)?;
+            validate_name("provider", &provider)?;
+            if alias == "plugin" || alias == provider {
+                return Err(
+                    "provider alias must be a non-reserved name distinct from its provider".into(),
+                );
+            }
+            if !reg.providers.contains_key(&provider) {
+                return Err("alias target must be an existing provider, not another alias".into());
+            }
+            if let Some(existing) = aliases.get(&alias) {
+                return if existing == &provider {
+                    Ok(())
+                } else {
+                    Err("alias already points to a different provider; remove it before changing its target".into())
+                };
+            }
+            aliases.insert(alias, provider);
+        }
+        ProviderAliasCmd::Remove { alias } => {
+            if aliases.remove(&alias).is_none() {
+                return Ok(());
+            }
+        }
+        ProviderAliasCmd::List { .. } => unreachable!(),
+    }
+    // Preserve raw provider, OAuth, route and forward-compatible fields.
+    if aliases.is_empty() {
+        document.remove("provider_aliases");
+    } else {
+        document.insert(
+            "provider_aliases".into(),
+            serde_json::value::to_raw_value(&aliases).map_err(|e| e.to_string())?,
+        );
+    }
+    write_document(&path, &document)?;
+    Ok(())
 }
 
 #[derive(Args)]
@@ -2451,6 +2550,7 @@ pub struct SaveShortcutArgs {
 
 pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
     match cmd {
+        ProviderCmd::Alias(cmd) => run_provider_alias(cmd),
         ProviderCmd::Update(args) => edit::run(*args),
         ProviderCmd::Editor => edit::editor(),
         ProviderCmd::Add(args) => {
