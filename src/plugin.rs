@@ -780,6 +780,17 @@ pub(crate) fn prepare(
                 usage,
             )
         }
+        ("/v1/responses", Some("chat")) => {
+            let converted = bridge::responses_chat::responses_to_chat_request(&value()?).ok()?;
+            let stream = converted["stream"] == true;
+            (
+                "/v1/chat/completions",
+                Some(Mode::ResponsesToChat),
+                serde_json::to_vec(&converted).ok()?.into(),
+                stream,
+                false,
+            )
+        }
         ("/v1/responses", Some("messages")) => {
             // The local session store has no caller namespace.
             let sessions = caller.is_none().then_some(state.sessions.as_ref());
