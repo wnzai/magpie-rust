@@ -1228,6 +1228,8 @@ async fn serve(
     Ok(())
 }
 
+const RESPONSES_COMPACT: &str = "/v1/responses/compact";
+
 fn public_path(path: &str) -> &str {
     let stripped = strip_agent_prefix(path).1;
     match stripped {
@@ -1238,6 +1240,7 @@ fn public_path(path: &str) -> &str {
         | "/bridge/v1/responses"
         | "/v1/chat/completions"
         | "/v1/responses"
+        | RESPONSES_COMPACT
         | "/v1/models" => stripped,
         p if gemini::parse_route(p).is_some() => "/v1beta/models:generateContent",
         _ => "/other",
@@ -2578,7 +2581,7 @@ fn build_api_key_headers(
             Ok(h)
         }
         (
-            "/v1/chat/completions" | "/v1/responses",
+            "/v1/chat/completions" | "/v1/responses" | RESPONSES_COMPACT,
             registry::Protocol::Openai | registry::Protocol::OpenaiResponses,
         ) => {
             let mut h = client_headers.clone();
@@ -2819,7 +2822,14 @@ fn prepare_candidate_with_key(
                 include_usage: false,
             })
         }
-        ("/v1/responses", registry::Protocol::Openai | registry::Protocol::OpenaiResponses) => {
+        (
+            "/v1/responses" | RESPONSES_COMPACT,
+            registry::Protocol::Openai | registry::Protocol::OpenaiResponses,
+        ) => {
+            // Codex OAuth uses a streamed compaction trigger on /responses.
+            if route == RESPONSES_COMPACT && is_codex_oauth {
+                return Err(PrepError::Translate);
+            }
             let rewritten = rewrite_model_from(
                 original_body,
                 parsed_json,
@@ -3082,8 +3092,8 @@ fn find_provider_for_bare_model<'a>(
     let proto_rank = |p: registry::Protocol| -> u8 {
         match (route, p) {
             ("/v1/messages", registry::Protocol::Anthropic) => 0,
-            ("/v1/responses", registry::Protocol::OpenaiResponses) => 0,
-            ("/v1/responses", registry::Protocol::Openai) => 1,
+            ("/v1/responses" | RESPONSES_COMPACT, registry::Protocol::OpenaiResponses) => 0,
+            ("/v1/responses" | RESPONSES_COMPACT, registry::Protocol::Openai) => 1,
             ("/v1/chat/completions", registry::Protocol::Openai) => 0,
             ("/v1/chat/completions", registry::Protocol::OpenaiResponses) => 1,
             _ => 2,
@@ -4182,7 +4192,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     if parts.method == Method::POST
         && matches!(
             route,
-            "/v1/messages" | "/v1/chat/completions" | "/v1/responses"
+            "/v1/messages" | "/v1/chat/completions" | "/v1/responses" | RESPONSES_COMPACT
         )
     {
         if body.iter().all(u8::is_ascii_whitespace) {
@@ -4585,7 +4595,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         && parts.method == Method::POST
         && (matches!(
             route,
-            "/v1/messages" | "/v1/chat/completions" | "/v1/responses"
+            "/v1/messages" | "/v1/chat/completions" | "/v1/responses" | RESPONSES_COMPACT
         ) || gemini_route.is_some())
     {
         let reg = &reg_snap;
