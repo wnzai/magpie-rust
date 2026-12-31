@@ -107,6 +107,257 @@ fn http_client() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
+#[tokio::test]
+async fn messages_to_responses_effort_follows_each_targets_catalog() {
+    let home = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", upstream.local_addr().unwrap());
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = attempts.clone();
+    let upstream_task = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            let seen = seen.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(req.into_body(), 1 << 20).await.unwrap())
+                        .unwrap();
+                let effort = if path.ends_with("/messages") {
+                    body["output_config"]["effort"].as_str()
+                } else {
+                    body["reasoning"]["effort"].as_str()
+                };
+                let model = body["model"].as_str().unwrap();
+                let stream = body["stream"].as_bool().unwrap_or(false);
+                seen.lock().unwrap().push((
+                    path.clone(),
+                    model.to_owned(),
+                    effort.map(str::to_owned),
+                    stream,
+                ));
+                if path.starts_with("/primary/") || path.starts_with("/limited/") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error":{"type":"rate_limit_error","message":"synthetic quota"}})),
+                    )
+                        .into_response();
+                }
+                let response = json!({
+                    "id":"resp_synthetic","object":"response","status":"completed","model":model,
+                    "output":[{"type":"message","id":"msg_synthetic","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"OrcaQA","annotations":[]}]}],
+                    "usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}
+                });
+                if stream {
+                    let events = [
+                        json!({"type":"response.created","response":{"id":"resp_synthetic","model":model}}),
+                        json!({"type":"response.output_item.added","output_index":0,
+                            "item":{"type":"message","id":"msg_synthetic","role":"assistant","content":[]}}),
+                        json!({"type":"response.output_text.delta","output_index":0,"delta":"OrcaQA"}),
+                        json!({"type":"response.output_item.done","output_index":0,"item":response["output"][0]}),
+                        json!({"type":"response.completed","response":response}),
+                    ];
+                    let sse: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                } else {
+                    Json(response).into_response()
+                }
+            }
+        });
+        axum::serve(upstream, app).await.unwrap();
+    });
+    for (provider, protocol, models) in [
+        ("primary", "anthropic", "original"),
+        ("limited", "openai-responses", "shared"),
+        ("narrow", "openai-responses", "shared"),
+        ("unlisted", "openai-responses", "shared"),
+        ("last", "openai-responses", "shared,other"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                provider,
+                "--protocol",
+                protocol,
+                "--base-url",
+                &format!("{base}/{provider}"),
+                "--models",
+                models,
+            ],
+            &[],
+        );
+    }
+    for (provider, rows) in [
+        (
+            "limited",
+            json!([{"id":"shared","efforts":["low","medium","high","xhigh","max"]}]),
+        ),
+        (
+            "narrow",
+            json!([{"id":"shared","reasoning_levels":["low","medium","high"]}]),
+        ),
+        (
+            "last",
+            json!([
+                {"id":"shared","supported_reasoning_levels":[{"effort":"xhigh"},{"effort":"max"}]},
+                {"id":"other","reasoning":false}
+            ]),
+        ),
+    ] {
+        let catalog = home.path().join("catalog.json");
+        fs::write(&catalog, json!({"data":rows}).to_string()).unwrap();
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "update",
+                provider,
+                "--model-catalog",
+                catalog.to_str().unwrap(),
+            ],
+            &[],
+        );
+    }
+    for (group, members) in [
+        (
+            "chain",
+            "primary/original,limited/shared,narrow/shared,unlisted/shared,last/shared",
+        ),
+        ("blocked", "primary/original,narrow/shared"),
+    ] {
+        run_ok(
+            home.path(),
+            &["group", "add", group, "--models", members],
+            &[],
+        );
+    }
+
+    let gw = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"], &[]).await;
+    let client = http_client();
+    let send = |model: &str, effort: Option<&str>, adaptive: bool, stream: bool| {
+        let mut body = json!({
+            "model":model,"max_tokens":32768,"stream":stream,
+            "messages":[{"role":"user","content":"OrcaQA"}]
+        });
+        if let Some(effort) = effort {
+            body["output_config"] = json!({"effort":effort});
+        }
+        if adaptive {
+            body["thinking"] = json!({"type":"adaptive"});
+        }
+        client.post(gw.url("/v1/messages")).json(&body).send()
+    };
+    let take_attempts = || std::mem::take(&mut *attempts.lock().unwrap());
+    let hit = |path: &str, model: &str, effort: Option<&str>, stream| {
+        (
+            path.to_owned(),
+            model.to_owned(),
+            effort.map(str::to_owned),
+            stream,
+        )
+    };
+
+    let direct = send("last/shared", Some("max"), false, false)
+        .await
+        .unwrap();
+    assert_eq!(direct.status(), StatusCode::OK);
+    assert_eq!(direct.json::<Value>().await.unwrap()["type"], "message");
+    assert_eq!(
+        take_attempts(),
+        [hit("/last/v1/responses", "shared", Some("max"), false)]
+    );
+
+    let no_effort = send("last/other", None, false, false).await.unwrap();
+    assert_eq!(no_effort.status(), StatusCode::OK);
+    assert_eq!(
+        take_attempts(),
+        [hit("/last/v1/responses", "other", None, false)]
+    );
+
+    for (model, effort, code) in [
+        ("last/other", "max", "unsupported_messages_effort"),
+        ("last/shared", "unknown", "unsupported_messages_effort"),
+    ] {
+        let rejected = send(model, Some(effort), true, false).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            rejected.json::<Value>().await.unwrap()["error"]["code"],
+            code
+        );
+        assert!(take_attempts().is_empty());
+    }
+    for effort in ["xhigh", "max"] {
+        let accepted = send("unlisted/shared", Some(effort), true, false)
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(
+            take_attempts(),
+            [hit("/unlisted/v1/responses", "shared", Some(effort), false)]
+        );
+    }
+
+    for (effort, adaptive, stream) in [("xhigh", true, true), ("max", false, false)] {
+        let fallback = send("group/chain", Some(effort), adaptive, stream)
+            .await
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        assert_eq!(fallback.headers()["x-magpie-provider"], "unlisted");
+        assert_eq!(fallback.headers()["x-magpie-failover-reason"], "http_429");
+        assert_eq!(
+            fallback.headers()["x-magpie-skipped-targets"],
+            "narrow:unsupported_messages_effort"
+        );
+        if stream {
+            assert!(
+                fallback
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("event: message_stop")
+            );
+        } else {
+            assert_eq!(fallback.json::<Value>().await.unwrap()["type"], "message");
+        }
+        assert_eq!(
+            take_attempts(),
+            [
+                hit("/primary/v1/messages", "original", Some(effort), stream),
+                hit("/limited/v1/responses", "shared", Some(effort), stream),
+                hit("/unlisted/v1/responses", "shared", Some(effort), stream),
+            ]
+        );
+    }
+
+    let blocked = send("group/blocked", Some("max"), true, false)
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        blocked.headers()["x-magpie-failover-skipped"],
+        "backup_skipped:narrow:unsupported_messages_effort"
+    );
+    assert_eq!(
+        take_attempts(),
+        [hit("/primary/v1/messages", "original", Some("max"), false)]
+    );
+
+    let native = client
+        .post(gw.url("/v1/responses"))
+        .json(&json!({"model":"narrow/shared","input":"OrcaQA","reasoning":{"effort":"max"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(native.status(), StatusCode::OK);
+    assert_eq!(
+        take_attempts(),
+        [hit("/narrow/v1/responses", "shared", Some("max"), false)]
+    );
+    upstream_task.abort();
+}
+
 #[test]
 fn magpie_rust_binary_works_and_redacts_keys() {
     let home = tempfile::tempdir().unwrap();
@@ -1688,7 +1939,10 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
                 let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
                 let v: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(v["model"], "gpt-5.5");
-                assert_eq!(v["reasoning_effort"], "high");
+                assert!(matches!(
+                    v["reasoning_effort"].as_str(),
+                    Some("high" | "xhigh")
+                ), "{v}");
                 assert!(v.get("thinking").is_none());
                 assert!(v.get("metadata").is_none());
                 assert!(v.get("context_management").is_none());
@@ -1875,6 +2129,28 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
     }
     assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 2);
 
+    let mut high_fidelity = claude_first["body"].clone();
+    high_fidelity["model"] = json!("group/cc-cross");
+    high_fidelity["output_config"]["effort"] = json!("xhigh");
+    let response = client
+        .post(gw.url("/v1/messages?beta=true"))
+        .header("x-api-key", "sk-client-cc")
+        .header("anthropic-version", "2023-06-01")
+        .json(&high_fidelity)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-magpie-provider"], "oa-backup");
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("event: message_stop")
+    );
+    assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 3);
+
     // Test both codex_first.json and codex_tool_result.json on /v1/responses!
     for (idx, fixture) in [&codex_first, &codex_tool_result].into_iter().enumerate() {
         let mut body = fixture["body"].clone();
@@ -1930,7 +2206,7 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
             .unwrap()
             .contains("oa-backup:unsupported_messages_content")
     );
-    assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 3);
 
     ant_fail_task.abort();
     oa_backup_task.abort();

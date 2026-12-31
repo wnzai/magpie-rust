@@ -1,0 +1,15 @@
+index	scenario	agent	entry	requested	expected	actual_status	backup_provider	backup_model	outbound_effort	response	ledger_attempts
+85	forced-429	claude	claude-opus-5-5	xhigh	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""xhigh"",""summary"":""auto""}}"	success	2
+86	forced-429	claude	claude-opus-5-5	max	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""max"",""summary"":""auto""}}"	success	2
+90	forced-429	claude	claude-sonnet-4-6	max	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""max"",""summary"":""auto""}}"	success	2
+95	forced-429	claude	kimi-k3-anthropic	xhigh	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""xhigh"",""summary"":""auto""}}"	success	2
+96	forced-429	claude	kimi-k3-anthropic	max	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""max"",""summary"":""auto""}}"	success	2
+100	forced-429	claude	glm-5.3-anthropic	xhigh	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""xhigh"",""summary"":""auto""}}"	success	2
+101	forced-429	claude	glm-5.3-anthropic	max	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""max"",""summary"":""auto""}}"	success	2
+105	forced-429	claude	deepseek-v4.1-flash-1214-anthropic	xhigh	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""xhigh"",""summary"":""auto""}}"	success	2
+106	forced-429	claude	deepseek-v4.1-flash-1214-anthropic	max	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""max"",""summary"":""auto""}}"	success	2
+110	forced-429	claude	group/claude-failover	xhigh	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""xhigh"",""summary"":""auto""}}"	success	2
+111	forced-429	claude	group/claude-failover	max	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""max"",""summary"":""auto""}}"	success	2
+126	output-config-only-429	claude	group/claude-failover	xhigh	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""xhigh"",""summary"":""auto""}}"	success	2
+127	output-config-only-429	claude	group/claude-failover	max	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""max"",""summary"":""auto""}}"	success	2
+129	explicit-429	claude	group/claude-failover	xhigh	200 / original effort on compatible Responses backup	200	tripo-sub2	gpt-6.2-sol	"{""reasoning"":{""effort"":""xhigh"",""summary"":""auto""}}"	success	2
