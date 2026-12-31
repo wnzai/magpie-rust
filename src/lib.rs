@@ -653,6 +653,7 @@ struct Gateway {
     sessions: Arc<sessions::SessionStore>,
     privacy: Arc<privacy::PrivacyVault>,
     local_control_token_hash: [u8; 32],
+    provider_test_lock: tokio::sync::Mutex<()>,
 }
 
 impl Gateway {
@@ -1130,11 +1131,17 @@ async fn serve(
         .build()?;
     let address = listener.local_addr()?;
     background::claim_lease()?;
-    let local_control_token = share::generate_caller_key()
+    let random_token = share::generate_caller_key();
+    let online_provider_test = cfg!(unix) && address.ip().is_loopback() && random_token.is_ok();
+    let local_control_token = random_token
         .unwrap_or_else(|_| format!("lcl_{}_{}", std::process::id(), share::now_unix_ms()));
     let local_control_token_hash = share::hash_key(&local_control_token);
-    let live_endpoint =
-        ledger::LiveEndpointGuard::register(ledger::ledger_dir(), address, &local_control_token);
+    let live_endpoint = ledger::LiveEndpointGuard::register(
+        ledger::ledger_dir(),
+        address,
+        &local_control_token,
+        online_provider_test,
+    );
     let persist_path = config.session_store_path.clone().or_else(|| {
         config
             .persist_sessions
@@ -1183,6 +1190,7 @@ async fn serve(
         usage_ledger,
         sessions,
         local_control_token_hash,
+        provider_test_lock: tokio::sync::Mutex::new(()),
     });
     paths::write_stderr_line(json!({
         "event": "listening",
@@ -1218,8 +1226,16 @@ async fn serve(
         .route("/api/events", get(status::events_handler))
         .route("/dashboard", get(status::dashboard_handler))
         .route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }))
-        .fallback(logged_proxy)
-        .with_state(state);
+        .fallback(logged_proxy);
+    let app = if online_provider_test && live_endpoint.supports_online_test() {
+        app.route(
+            provider_test::PATH,
+            axum::routing::post(provider_test::handler),
+        )
+    } else {
+        app
+    };
+    let app = app.with_state(Arc::clone(&state));
     let result = http_server::serve(listener, app, async move {
         background::shutdown().await;
         shutdown.cancel();
@@ -1230,6 +1246,8 @@ async fn serve(
         // Do not drop a token rotation between exchange and persistence.
         let _ = task.await;
     }
+    // A disconnected local client may have left a billable probe in progress.
+    let _probe = state.provider_test_lock.lock().await;
     let shutdown_outcome = shutdown_ledger.shutdown();
     drop(live_endpoint);
     background::record_shutdown_result(_managed.as_mut(), &shutdown_outcome);
@@ -1538,6 +1556,14 @@ fn static_reason(reason: &str) -> &'static str {
 /// full trace entry with streaming completion; blocked/early responses are
 /// recorded here.
 async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response {
+    // Never forward a control request or its token through the ordinary proxy.
+    if request.uri().path() == provider_test::PATH
+        || request
+            .headers()
+            .contains_key(ledger::LOCAL_CONTROL_TOKEN_HEADER)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let started = Instant::now();
     let method = request.method().as_str().to_owned();
     let (path_agent, stripped_route) = strip_agent_prefix(request.uri().path());
