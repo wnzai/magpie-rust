@@ -4,6 +4,25 @@ Use two Chat Completions base URLs when a client or bridge can choose a role. Bo
 
 客户端或桥接程序能分角色指定 Chat Completions 地址时，可以让主副角色使用同一个模型，分别限制输入长度。网关在生成前执行检查。此功能不操作 Kimi 桌面、不修改登录设置，也不替客户端分配任务。
 
+## Desktop community package · 桌面社区包
+
+`@magpie-community/agent-kimi-desktop@0.1.8` also declares an agent, a settings page and a host module. The package is distinct from the gateway role endpoints and JSON filters described on this page. A package check on magpie-rust 0.14.14 reports `bun_entry` (`./index.mjs`), with `page_service` among its unsupported declarations. There is currently no native desktop connect/disconnect adapter or independently authorized settings service for this release.
+
+The package's README documents installing with `magpie plugin add @magpie-community/agent-kimi-desktop`, selecting Kimi and a model on the original Magpie's Agents page, and using that same page to disconnect. The original Magpie revisions [15e3dc5b](https://github.com/yetone/magpie/tree/15e3dc5b4d9dcdca46f73bcb8a3c8a7ba7d1f873) and [4b1d81b](https://github.com/yetone/magpie/tree/4b1d81bd85e183ebbebe097a52c92f1b849547af) both use the package-level enabled state for agent discovery and host loading. See `internal/agentplug/agentplug.go` (List), `internal/agent/plugged.go` (wiring and restoration), and `internal/plugin/{agent,host,store}.go` (entry selection, host options, installation and SetOff). The agent declaration supplies the enabled flag, gateway URL and gateway key, with the chosen model written by the original agent manager, to the connection document. The default host export starts KimiAdapter, then attempts to start its settings HTTP server. A settings-port error can leave the adapter running. The original host's headless page option substitutes a free port rather than disabling the module.
+
+The connection document alone is insufficient to connect Kimi Work. The adapter owns a loopback inference relay, Kimi's runner control calls, primary selection and model catalog synchronization, secondary runtime configuration and role-plugin registration, and coordinated restoration. The settings service reads and changes that same adapter state. A native implementation could give these capabilities independent permissions by:
+
+- Pinning the unchanged, verified package tree to a dedicated native adapter identity, including the declared agent and main entry. Keep current archive validation and Bun approvals independent of that identity.
+- Providing explicit preview, connect, status and disconnect commands for the adapter, backed by a native relay and owned-state journal. Connection must reconcile both files and runner acknowledgements. Disconnect must restore only owned values and retain pending recovery across restarts if the runner is busy or unavailable.
+- Offering a separate, opt-in loopback settings service with read and mutation authorization. Revoking the page permission closes that listener while leaving the relay running. Revoking the adapter permission disables reconnection, closes the relay only after safe restoration and prevents the page from reconnecting it.
+- Testing both permissions and their revocation order against synthetic Kimi JSON, runtime TOML, role registration and control RPC fixtures, with a loopback upstream. Test stale ownership, concurrent edits, failed reload acknowledgements, interrupted restoration and mutated package bytes.
+
+These are implementation requirements for a native adapter. A package digest or a successful gateway role test is not evidence that the desktop connection and restoration work.
+
+社区包 `@magpie-community/agent-kimi-desktop@0.1.8` 同时声明 Agent、设置页面和宿主模块。当前 Rust 检查结果为 `bun_entry`，入口是 `./index.mjs`，设置页面服务尚未支持。原版两个 revision 均用包级启停管理 Agent 发现和宿主加载。Agent 声明仅写连接意图，真正建立连接、同步模型和恢复配置依赖宿主中的 KimiAdapter。设置服务启动失败时适配器仍可运行，但关闭页面和撤销桌面接线目前没有独立的原生授权接口。
+
+后续原生实现需保持原包整树校验和现有 Bun 授权边界，先实现经显式授权的运行时桥接、逐项恢复及重试，再将设置页面作为独立可撤销的回环服务。当前本文描述的主副角色路径和工具过滤器可供外部桥接程序使用。
+
 ## Quick start · 使用示例
 
 Choose a visible provider/model from your registry. Replace both occurrences of demo/alpha. The example requires a model advertising a context window of at least 8192 and the low reasoning level. Inspect the role’s model list before adding optional settings.
