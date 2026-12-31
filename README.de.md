@@ -26,7 +26,7 @@ Das Abo zuerst, den API-Schlüssel als Reserve. Bei einem Limit kann Magpie-Rust
 
 **CLI** `7.78 MiB` · **Leerlauf**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
-<p><sub>Lokal gemessen · macOS arm64 · <a href="docs/benchmarks.json">v0.14.10 ↗</a></sub></p>
+<p><sub>Lokal gemessen · macOS arm64 · <a href="docs/benchmarks.json">v0.14.11 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
@@ -84,7 +84,7 @@ Bei HTTP 429 kann eine Gruppe einen Ersatzanbieter versuchen. Bei 503 sendet sie
   <img src="assets/showcase-light.svg" alt="Agenten → magpie-rust auf 127.0.0.1:8787 → Provider-Pool mit 429-Failover, OpenAI ↔ Anthropic-Brücke und Handy-Not-Aus." width="960" />
 </picture>
 
-## MCP und lokale Plugins · v0.14.10
+## MCP und lokale Plugins · v0.14.11
 
 Verbinde sechs MCP-Clients ohne Bun. Installiere Bun separat, um geprüfte Tools, Chat-Anbieter oder Middleware auszuführen.
 
@@ -121,15 +121,15 @@ Verbinde sechs MCP-Clients ohne Bun. Installiere Bun separat, um geprüfte Tools
 
 </details>
 
-Upgrade-, Ledger-Prüf- und Rückbauschritte: [Release Notes v0.14.10](docs/releases/v0.14.10.md).
+Upgrade-, Ledger-Prüf- und Rückbauschritte: [Release Notes v0.14.11](docs/releases/v0.14.11.md).
 
 Nach dem Upgrade melden status, doctor und up ein noch laufendes älteres Gateway. Starte es mit `magpie-rust down && magpie-rust up` neu. Führe bei Homebrew 7 vor der Installation `brew trust wnzai/tap` aus.
 
 ### Was lässt sich übernehmen?
 
-Vergleiche Magpie-Rust v0.14.10 mit yetone/magpie v0.1.7847. Magpie-Rust enthält einen reinen Rust-MCP-Router/Hub, `mcp-client`-Anbindung (inklusive OpenWork), die Desktop-Extensions-Oberfläche und einen optionalen lokalen Bun-Host für geprüfte Tool-, Chat-Anbieter- und Chat-Middleware-Plugins; behalte Magpie für Plugin-OAuth, vollständige JS/`magpie.hooks`, GUI-Seiten, Library-Sync und absichtsbasierte Routen.
+Vergleiche Magpie-Rust v0.14.11 mit yetone/magpie v0.1.7847. Magpie-Rust enthält einen reinen Rust-MCP-Router/Hub, `mcp-client`-Anbindung (inklusive OpenWork), die Desktop-Extensions-Oberfläche und einen optionalen lokalen Bun-Host für geprüfte Tool-, Chat-Anbieter- und Chat-Middleware-Plugins; behalte Magpie für Plugin-OAuth, vollständige JS/`magpie.hooks`, GUI-Seiten, Library-Sync und absichtsbasierte Routen.
 
-Magpie-Rust v0.14.10 · yetone/magpie v0.1.7847 · [Quellen](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Testnachweise](docs/migration.md)
+Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [Quellen](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Testnachweise](docs/migration.md)
 
 | Funktion | Umfang | Migration |
 | --- | --- | --- |
@@ -575,9 +575,9 @@ Claude Code, Codex und OpenCode deuten `429` als temporäres Upstream-Ratenlimit
 
 | Dokument | Inhalt |
 | --- | --- |
-| [Release Notes (`v0.14.10`)](docs/releases/v0.14.10.md) | Nativer MCP-Router/Hub/On-Demand/Pin/Probe, `mcp-client` + OpenWork, Desktop Extensions, optionaler Bun-Host, Ledger-Prüfungen und Upgrade/Rollback |
+| [Release Notes (`v0.14.11`)](docs/releases/v0.14.11.md) | Nativer MCP-Router/Hub/On-Demand/Pin/Probe, `mcp-client` + OpenWork, Desktop Extensions, optionaler Bun-Host, Ledger-Prüfungen und Upgrade/Rollback |
 | [Änderungsprotokoll (`CHANGELOG`)](CHANGELOG.md) | Vollständige Versionshistorie |
-| [Migrationsleitfaden](docs/migration.md) | Ausführungsmodi, Funktionsvergleich (`v0.14.10` vs `yetone/magpie v0.1.7847`), lokale Tests, Rückbau und CLI-Größenprüfung |
+| [Migrationsleitfaden](docs/migration.md) | Ausführungsmodi, Funktionsvergleich (`v0.14.11` vs `yetone/magpie v0.1.7847`), lokale Tests, Rückbau und CLI-Größenprüfung |
 | [MCP-Routing & Hub](docs/mcp.md) | Stdio-Router, Client-Richtlinien, `--probe`, `pin`, [Loopback-Hub](docs/mcp-hub.md) und [On-Demand-Discovery](docs/mcp-on-demand.md) |
 | [MCP-Client-Wiring & OpenWork](docs/mcp-client.md) | Konfliktfreies `mcp-client`-Wiring/Rückbau für 6 Clients (inkl. OpenWork) und optionale schreibgeschützte DeskDive-Snippets |
 | [Lokale Bun-Plugins & Middleware](docs/plugin-host.md) | Optionaler Bun-Tool-Host, unabhängiges `unpack`/`update`/`rollback`, Chat-Middleware, [Anbieter-Host](docs/plugin-provider-host.md), [Worker-Wiederverwendung](docs/plugin-reuse-experiment.md) und [Original-Brücke](docs/plugin-bridge.md) |

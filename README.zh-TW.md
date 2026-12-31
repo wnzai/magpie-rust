@@ -26,7 +26,7 @@
 
 **CLI** `7.78 MiB` · **閒置記憶體**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
-<p><sub>本機實測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.10 ↗</a></sub></p>
+<p><sub>本機實測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.11 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
@@ -84,7 +84,7 @@ magpie-rust quota
   <img src="assets/showcase-light.svg" alt="Agent → 127.0.0.1:8787 上的 magpie-rust → Provider 池（429 自動切換路由組、OpenAI ↔ Anthropic 橋接、手機熔斷）。" width="960" />
 </picture>
 
-## MCP 與本機外掛 · v0.14.10
+## MCP 與本機外掛 · v0.14.11
 
 六種用戶端可直接接入 MCP，無需 Bun。要執行已審閱的工具外掛、Chat 提供者或中介軟體時，再另行安裝 Bun。
 
@@ -121,15 +121,15 @@ magpie-rust quota
 
 </details>
 
-升級、台帳驗證與回退步驟見 [v0.14.10 發行說明](docs/releases/v0.14.10.md)。
+升級、台帳驗證與回退步驟見 [v0.14.11 發行說明](docs/releases/v0.14.11.md)。
 
 升級後，若舊版閘道仍在執行，status、doctor 和 up 會提示版本不符。用 `magpie-rust down && magpie-rust up` 重新啟動。Homebrew 7 安裝前先執行 `brew trust wnzai/tap`。
 
 ### 哪些功能可以遷移？
 
-下表對照 Magpie-Rust v0.14.10 與 yetone/magpie v0.1.7847。Magpie-Rust 提供純 Rust MCP 路由/Hub、含 OpenWork 的 `mcp-client` 接線、桌面端擴充入口，以及選用本機 Bun 工具/Chat 供應商/Chat 中介軟體宿主；外掛 OAuth 登入、完整 JS/`magpie.hooks`、GUI 頁面、Library 同步與意圖路由仍需保留 Magpie。
+下表對照 Magpie-Rust v0.14.11 與 yetone/magpie v0.1.7847。Magpie-Rust 提供純 Rust MCP 路由/Hub、含 OpenWork 的 `mcp-client` 接線、桌面端擴充入口，以及選用本機 Bun 工具/Chat 供應商/Chat 中介軟體宿主；外掛 OAuth 登入、完整 JS/`magpie.hooks`、GUI 頁面、Library 同步與意圖路由仍需保留 Magpie。
 
-Magpie-Rust v0.14.10 · yetone/magpie v0.1.7847 · [對照來源](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [測試依據](docs/migration.md)
+Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [對照來源](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [測試依據](docs/migration.md)
 
 | 功能 | 支援程度 | 遷移建議 |
 | --- | --- | --- |
@@ -266,7 +266,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 連線失敗、429 或明確的額度耗盡（402/422）可觸發切換。POST 遇到結果不明的 5xx 或逾時，可用 --shared-idempotency 搭配共用的 Idempotency-Key，或明確啟用 --failover-on-5xx。重送可能產生費用。
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.10 發行說明](docs/releases/v0.14.10.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.11 發行說明](docs/releases/v0.14.11.md)
 
 另外還回傳帳號池欄位：`providers`（名稱、協定、模型、優先順序、`enabled`、`api_key_source`，不含金鑰本身）、`groups`（策略與有序 `provider/model` 目標）、`profiles` 與 `active_profile`、`agent_routes`（Agent → `provider/model` 或 `group/name`）、`gate`（手機熔斷狀態）以及 `usage_ledger`（按 Provider / 路由組 / Agent 統計的請求數、429/503 次數、故障轉移與 Token）。`/api/status` 作為別名保留。
 
@@ -581,9 +581,9 @@ cargo test --offline --locked
 
 | 文件 | 說明 |
 | --- | --- |
-| [發行說明（`v0.14.10`）](docs/releases/v0.14.10.md) | 原生 MCP 路由/Hub/按需發現/pin/probe、`mcp-client` 與 OpenWork、桌面端擴充、選用本機 Bun 宿主、台帳驗證與升級/回退步驟 |
+| [發行說明（`v0.14.11`）](docs/releases/v0.14.11.md) | 原生 MCP 路由/Hub/按需發現/pin/probe、`mcp-client` 與 OpenWork、桌面端擴充、選用本機 Bun 宿主、台帳驗證與升級/回退步驟 |
 | [變更紀錄（CHANGELOG）](CHANGELOG.md) | 各版本完整更新歷程 |
-| [遷移與驗證指南](docs/migration.md) | 執行模式、功能對照（`v0.14.10` vs `yetone/magpie v0.1.7847`）、本機測試、還原步驟與 CLI 大小驗證 |
+| [遷移與驗證指南](docs/migration.md) | 執行模式、功能對照（`v0.14.11` vs `yetone/magpie v0.1.7847`）、本機測試、還原步驟與 CLI 大小驗證 |
 | [MCP 路由與 Hub](docs/mcp.md#中文) | stdio 路由、依用戶端策略、`--probe`、`pin`、[回送 Hub](docs/mcp-hub.md) 與 [按需發現](docs/mcp-on-demand.md) |
 | [MCP 用戶端接線與 OpenWork](docs/mcp-client.md) | 6 用戶端（含 OpenWork）防衝突 `mcp-client` 接線/移除與選用唯讀 DeskDive 設定片段 |
 | [本機 Bun 外掛與中介軟體](docs/plugin-host.zh-CN.md) | 按需 Bun 中介軟體、[工具宿主與獨立切版/回退](docs/plugin-host.md)、[供應商宿主](docs/plugin-provider-host.md)、[Worker 重用](docs/plugin-reuse-experiment.md) 與 [原版橋接](docs/plugin-bridge.md#中文) |
