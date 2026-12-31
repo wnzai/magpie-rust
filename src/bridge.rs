@@ -1,4 +1,6 @@
 //! Explicit Messages <-> Chat and Messages <-> Responses adapters. Unknown semantics fail closed.
+pub mod responses_chat;
+
 use crate::{sessions::SessionStore, usage::Chunk, *};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as V;
