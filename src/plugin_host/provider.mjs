@@ -1,6 +1,48 @@
 import { createConnection } from "node:net"
 import { once } from "node:events"
 
+const WORKBUDDY_PROVIDERS = new Set(["workbuddy", "workbuddy-ai"])
+const QUEUE_LIMIT = 8192
+
+async function workbuddyQueueSignal(response, provider) {
+  if (response.status !== 429 || !WORKBUDDY_PROVIDERS.has(provider) || !response.body) return false
+  const reader = response.body.getReader()
+  // A slow error body must not stall a request that already returned 429.
+  let expired = false
+  const timer = setTimeout(() => {
+    expired = true
+    void reader.cancel().catch(() => {})
+  }, 500)
+  const chunks = []
+  let size = 0
+  try {
+    for (;;) {
+      const part = await reader.read()
+      if (part.done) break
+      size += part.value.byteLength
+      if (size > QUEUE_LIMIT) {
+        void reader.cancel().catch(() => {})
+        return false
+      }
+      chunks.push(part.value)
+    }
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+  if (expired) return false
+  let value
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)))
+  } catch {
+    return false
+  }
+  const text = typeof value?.msg === "string" ? value.msg
+    : typeof value?.error?.message === "string" ? value.error.message : typeof value?.message === "string" ? value.message : ""
+  return /^(?:WorkBuddy[^:]{0,12}: )?queue\.waiting\.title$/.test(text.trim())
+}
+
 export async function provider(hooks, request) {
   const id = request.provider
   const config = { provider: {} }
@@ -108,12 +150,13 @@ export async function provider(hooks, request) {
     redirect: "error", signal,
   })
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
+  const queueWaiting = await workbuddyQueueSignal(response, id)
   const socket = createConnection({ host: "127.0.0.1", port: request.port })
   await once(socket, "connect")
   const write = data => new Promise((resolve, reject) => {
     socket.write(data, error => error ? reject(error) : resolve())
   })
-  await write(request.token + "\n" + JSON.stringify({ status: response.status, type, updatedAuth: request.updatedAuth }) + "\n")
+  await write(request.token + "\n" + JSON.stringify({ status: response.status, type, queueWaiting, updatedAuth: request.updatedAuth }) + "\n")
   if (response.ok && response.body) {
     for await (const chunk of response.body) await write(chunk)
   }
