@@ -392,14 +392,21 @@ impl Report {
 
     pub fn observe(&mut self, chunk: &Chunk) {
         self.output_bytes = self.output_bytes.saturating_add(chunk.bytes.len() as u64);
-        self.tokens.update(chunk.tokens);
+        if self.status.is_success() {
+            self.tokens.update(chunk.tokens);
+        }
         if let Some(resp) = &chunk.completed_response {
             self.completed_response = Some(resp.clone());
         }
         // Streaming error responses share the JSON budget. Skip optional
         // inspection if the sample would exceed either limit.
+        let limit = if self.status.is_success() {
+            MAX_JSON_SAMPLE_BYTES
+        } else {
+            crate::routes::MAX_ERROR_PEEK_BYTES
+        };
         if let Some(sample) = &mut self.json_sample
-            && sample.extend(&chunk.bytes, MAX_JSON_SAMPLE_BYTES).is_err()
+            && sample.extend(&chunk.bytes, limit).is_err()
         {
             self.json_sample = None;
         }
@@ -416,16 +423,30 @@ impl Report {
 
 impl Drop for Report {
     fn drop(&mut self) {
-        let complete = !self.failed && (self.eof || self.expected_bytes == Some(self.output_bytes));
+        let http_error = self.status.is_client_error() || self.status.is_server_error();
+        let complete = !self.failed
+            && match self.expected_bytes {
+                Some(n) if http_error => n == self.output_bytes,
+                _ => self.eof || self.expected_bytes == Some(self.output_bytes),
+            };
+        let complete_error = complete && http_error;
         let duration_ms = self.started.elapsed().as_secs_f64() * 1000.0;
         let mut parsed_json: Option<Value> = None;
         if complete
             && let Some(sample) = self.json_sample.take()
             && let Ok(bytes) = sample.finish()
-            && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
         {
-            self.tokens.update(Tokens::from_json(&body));
-            parsed_json = Some(body);
+            if complete_error {
+                // Merge each counter once. The body takes precedence over headers.
+                if let Some(tokens) = Tokens::from_failed_json(&self.route, &bytes) {
+                    self.tokens.update(tokens);
+                }
+            } else if self.status.is_success()
+                && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+            {
+                self.tokens.update(Tokens::from_json(&body));
+                parsed_json = Some(body);
+            }
         }
 
         if complete
@@ -441,21 +462,30 @@ impl Drop for Report {
             }
         }
 
-        let recorded = if let Some((usage_ledger, ctx)) = &self.usage_ledger {
-            Some(usage_ledger.record_completion_detailed(
-                ctx,
-                self.status.as_u16(),
-                !complete,
-                self.output_bytes,
-                self.tokens.input(),
-                self.tokens.output(),
-                self.tokens.cache_read(),
-                self.tokens.cache_write(),
-                Some(duration_ms),
-            ))
-        } else {
-            None
-        };
+        let recorded = self.usage_ledger.as_ref().map(|(usage_ledger, ctx)| {
+            if complete_error {
+                usage_ledger.record_reported_completion(
+                    ctx,
+                    self.status.as_u16(),
+                    true,
+                    self.output_bytes,
+                    self.tokens,
+                    duration_ms,
+                )
+            } else {
+                usage_ledger.record_completion_detailed(
+                    ctx,
+                    self.status.as_u16(),
+                    !complete,
+                    self.output_bytes,
+                    self.tokens.input(),
+                    self.tokens.output(),
+                    self.tokens.cache_read(),
+                    self.tokens.cache_write(),
+                    Some(duration_ms),
+                )
+            }
+        });
 
         if let Some((recent, seq)) = &self.trace {
             recent.complete_trace(
@@ -517,7 +547,7 @@ impl Drop for Report {
                 Tokens::default()
             };
             let (cost_usd, cache_saved_usd, unpriced) = if complete
-                && self.status.is_success()
+                && (http_error || self.status.is_success())
                 && let Some(rec) = recorded.as_ref()
             {
                 let has_tok = rec.input_tokens > 0 || rec.output_tokens > 0;

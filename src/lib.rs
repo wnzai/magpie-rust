@@ -8001,14 +8001,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 } else {
                     StatusCode::BAD_GATEWAY
                 };
-                state.usage_ledger.record_completion(
-                    &ledger_ctx,
-                    code.as_u16(),
-                    true,
-                    0,
-                    header_tokens.input(),
-                    header_tokens.output(),
-                );
                 log(
                     route,
                     code,
@@ -8017,16 +8009,50 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     Some("bridge_upstream_error"),
                 );
                 let retry_after = upstream.headers().get(header::RETRY_AFTER).cloned();
-                let mut err_resp = if status == StatusCode::OK {
-                    bridge::mismatch(mode, active_streaming, group_members)
+                // Use the same bounded read for diagnostics and metering. Never
+                // read a mismatched success stream to look for error usage.
+                let error_body = if status == StatusCode::OK {
+                    None
                 } else {
-                    let error_body = tokio::time::timeout(
+                    tokio::time::timeout(
                         Duration::from_secs(2),
                         decoding.read(upstream, 16384, Duration::from_secs(2)),
                     )
                     .await
                     .ok()
-                    .and_then(Result::ok);
+                    .and_then(Result::ok)
+                };
+                let mut tokens = usage::Tokens::default();
+                if (status.is_client_error() || status.is_server_error())
+                    && let Some(body) = error_body.as_deref()
+                {
+                    tokens = header_tokens;
+                    let path = match mode {
+                        bridge::Mode::MessagesToChat
+                        | bridge::Mode::ResponsesToChat
+                        | bridge::Mode::GeminiToChat => "/v1/chat/completions",
+                        bridge::Mode::MessagesToResponses => "/v1/responses",
+                        bridge::Mode::ChatToMessages
+                        | bridge::Mode::ResponsesToMessages
+                        | bridge::Mode::GeminiToMessages => "/v1/messages",
+                    };
+                    if is_json_media_type(&media_type)
+                        && let Some(reported) = usage::Tokens::from_failed_json(path, body)
+                    {
+                        tokens.update(reported);
+                    }
+                }
+                state.usage_ledger.record_reported_completion(
+                    &ledger_ctx,
+                    code.as_u16(),
+                    true,
+                    0,
+                    tokens,
+                    req_started.elapsed().as_secs_f64() * 1000.0,
+                );
+                let mut err_resp = if status == StatusCode::OK {
+                    bridge::mismatch(mode, active_streaming, group_members)
+                } else {
                     if status == StatusCode::TOO_MANY_REQUESTS
                         && matches!(
                             mode,
@@ -8250,6 +8276,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     Some(0)
                 } else if is_sse || translating || decoding.is_encoded() {
                     None
+                } else if status.is_client_error() || status.is_server_error() {
+                    // Quota peeking replays a stream without its size hint. Hyper
+                    // may stop polling at Content-Length without asking for EOF.
+                    upstream.content_length().or_else(|| {
+                        headers
+                            .get(header::CONTENT_LENGTH)?
+                            .to_str()
+                            .ok()?
+                            .parse()
+                            .ok()
+                    })
                 } else {
                     upstream.content_length()
                 };
