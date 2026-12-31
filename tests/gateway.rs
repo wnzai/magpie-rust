@@ -3103,3 +3103,105 @@ async fn zstd_responses_enforce_both_limits_before_forwarding() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     upstream.abort();
 }
+
+#[tokio::test]
+async fn decoded_body_budget_spares_short_turns_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (arrive, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = gate.clone();
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().fallback(move |request: Request| {
+            let arrive = arrive.clone();
+            let gate = gate.clone();
+            async move {
+                let bytes = to_bytes(request.into_body(), 4096).await.unwrap();
+                if bytes.len() >= 128 {
+                    arrive.send(()).unwrap();
+                    gate.acquire().await.unwrap().forget();
+                }
+                Json(json!({"size":bytes.len()}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let gateway = Gateway::start_with(
+        &url,
+        &[
+            "--max-task-input-bytes",
+            "1024",
+            "--max-request-bytes",
+            "4096",
+            "--duplicate-window-ms",
+            "0",
+        ],
+    )
+    .await;
+    let http = client();
+    let send = |mut data: String, size: usize, compressed: bool| {
+        data.push_str(&" ".repeat(size - data.len()));
+        let req = http
+            .post(gateway.url("/v1/responses"))
+            .bearer_auth("synthetic")
+            .header(header::CONTENT_TYPE, "application/json")
+            .timeout(std::time::Duration::from_secs(4));
+        if compressed {
+            req.header(header::CONTENT_ENCODING, "zstd")
+                .body(zstd::bulk::compress(data.as_bytes(), 1).unwrap())
+        } else {
+            req.body(data)
+        }
+    };
+    let history = json!({"model":"qa","input":(0..24).map(|i|json!({"type":"function_call_output","call_id":format!("call_{i}"),"output":"ok"})).collect::<Vec<_>>()}).to_string();
+    let images = json!({"model":"qa","input":[{"role":"user","content":vec![json!({"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});16]}]}).to_string();
+    let short = json!({"model":"qa","input":"hello"}).to_string();
+    let mut held = Vec::new();
+    for req in [
+        send(history.clone(), 4096, false),
+        send(images.clone(), 4096, true),
+    ] {
+        held.push(tokio::spawn(req.send()));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), arrivals.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    for compressed in [false, true] {
+        let res = send(short.clone(), 64, compressed).send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        let res = send(history.clone(), 4096, compressed)
+            .header("x-magpie-task-id", "retry")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 503);
+        assert_eq!(res.headers()["retry-after"], "1");
+        assert_eq!(res.headers()["x-should-retry"], "true");
+        assert_eq!(
+            res.json::<Value>().await.unwrap()["error"]["reason"],
+            "request_body_busy"
+        );
+    }
+    assert!(arrivals.try_recv().is_err());
+    release.add_permits(5);
+    for task in held {
+        assert_eq!(task.await.unwrap().unwrap().status(), 200);
+    }
+    for (size, status) in [(1024, 200), (64, 400)] {
+        let res = send(short.clone(), size, true)
+            .header("x-magpie-task-id", "retry")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+    }
+    assert_eq!(
+        send(history, 4096, false).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(send(short, 4097, false).send().await.unwrap().status(), 400);
+    upstream.abort();
+}

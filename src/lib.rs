@@ -627,6 +627,7 @@ impl DuplicateTracker {
 }
 
 struct Gateway {
+    body_room: tokio::sync::Semaphore,
     decoders: request_encoding::Decoders,
     kimi_roles: Option<kimi_desktop::Roles>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -1154,6 +1155,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        body_room: tokio::sync::Semaphore::new(2 * config.max_request_bytes as usize),
         decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
         kimi_roles,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -1374,6 +1376,7 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
         "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
         "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
+        "request_body_busy" => "large request bodies are busy. Retry later.".to_owned(),
         "request_decoder_busy" => "request decompression is busy. Retry later.".to_owned(),
         "request_body_error" => "the request body could not be read. Retry the request or check `magpie-rust status`.".to_owned(),
         "request_body_timeout" => format!(
@@ -1515,6 +1518,7 @@ fn static_reason(reason: &str) -> &'static str {
         "unsupported_request_encoding",
         "invalid_request_zstd",
         "request_decoder_busy",
+        "request_body_busy",
         "request_body_error",
         "request_body_timeout",
         "invalid_request_json",
@@ -1613,14 +1617,8 @@ async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Re
     response
 }
 
-fn decoder_busy(route: &str, limit: u64) -> Response {
-    let mut response = body_failure(
-        route,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "request_decoder_busy",
-        0,
-        limit,
-    );
+fn request_busy(route: &str, reason: &str, limit: u64) -> Response {
+    let mut response = body_failure(route, StatusCode::SERVICE_UNAVAILABLE, reason, 0, limit);
     response
         .headers_mut()
         .insert("x-should-retry", HeaderValue::from_static("true"));
@@ -4265,7 +4263,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             Err(DecodeError::Limit) => {
                 return body_failure(route, REJECTED, "request_bytes_exceeded", limit + 1, limit);
             }
-            Err(DecodeError::Busy) => return decoder_busy(route, limit),
+            Err(DecodeError::Busy) => return request_busy(route, "request_decoder_busy", limit),
             Err(_) => return body_failure(route, REJECTED, "invalid_request_zstd", 0, limit),
         };
         for name in [
@@ -4280,7 +4278,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         body
     };
+    // Reserve decoded bytes through upstream handling. Never queue a waiter
+    // holding a complete upload. At the default limit, turns below 1 MiB
+    // bypass admission even when two maximum-sized requests are in flight.
     let estimate = body.len() as u64;
+    let _body_permit = if estimate >= (limit / 32).clamp(1, 1024 * 1024) {
+        match state.body_room.try_acquire_many(estimate as u32) {
+            Ok(permit) => Some(permit),
+            Err(_) => return request_busy(route, "request_body_busy", limit * 2),
+        }
+    } else {
+        None
+    };
     let privacy_on = state.privacy_enabled(&reg_snap);
     if route == "/v1/messages/count_tokens" {
         return count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
