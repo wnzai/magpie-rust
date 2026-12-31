@@ -6002,11 +6002,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         {
                             let (replayed, peeked) = routes::peek_error_body(
                                 response,
-                                if timed {
-                                    Duration::from_secs(timeout_secs)
-                                } else {
-                                    Duration::from_millis(250)
-                                },
+                                Duration::from_secs(timeout_secs),
                             )
                             .await;
                             response = replayed;

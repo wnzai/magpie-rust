@@ -352,6 +352,14 @@ pub async fn peek_error_body(
     let Ok(decoding) = crate::decompress::prepare(response.headers_mut(), false, false) else {
         return (response, None);
     };
+    // A 429 already tells us to try the next eligible target. Its body
+    // only refines cooldown scope. Bound that extra wait independently of
+    // the idle timeout on a body we may still have to forward intact.
+    let probe_limit = if response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        std::time::Duration::from_millis(250)
+    } else {
+        std::time::Duration::from_secs(5)
+    };
     let mut rebuilt = axum::http::Response::builder()
         .status(response.status())
         .version(response.version());
@@ -365,8 +373,7 @@ pub async fn peek_error_body(
     let mut buf = Vec::new();
     let mut complete = false;
     let mut error = None;
-    let probe_deadline =
-        tokio::time::Instant::now() + idle_timeout.min(std::time::Duration::from_secs(5));
+    let probe_deadline = tokio::time::Instant::now() + idle_timeout.min(probe_limit);
     while buf.len() <= 65536 {
         match tokio::time::timeout_at(probe_deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
@@ -455,6 +462,36 @@ fn names_model(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rate_scope_deadline_does_not_truncate_a_late_error_body() {
+        use futures_util::{StreamExt, stream};
+        use std::time::Duration;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let first = stream::iter([Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
+            b"first",
+        ))]);
+        let rest = stream::once(async move {
+            wait.await.unwrap();
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"-last"))
+        });
+        let response = axum::http::Response::builder()
+            .status(429)
+            .header("retry-after", "60")
+            .body(reqwest::Body::wrap_stream(first.chain(rest)))
+            .unwrap()
+            .into();
+        let (response, peek) = tokio::time::timeout(
+            Duration::from_secs(2),
+            peek_error_body(response, Duration::from_secs(5)),
+        )
+        .await
+        .expect("a stalled 429 must not use the full upstream timeout");
+        assert!(peek.is_none());
+        assert_eq!(response.headers()["retry-after"], "60");
+        release.send(()).unwrap();
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"first-last");
+    }
 
     #[test]
     fn parameter_codes_are_structured_and_scoped_to_one_event() {
