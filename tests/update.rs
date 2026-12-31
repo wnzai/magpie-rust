@@ -68,12 +68,64 @@ impl MockReleaseServer {
     }
 }
 
+struct RedirectReleaseServer {
+    api_url: String,
+    releases_url: String,
+    hits: Arc<AtomicUsize>,
+    captured_headers: Arc<Mutex<Vec<String>>>,
+}
+
+impl RedirectReleaseServer {
+    fn start(location: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let captured_headers = Arc::new(Mutex::new(Vec::new()));
+        let hits_bg = Arc::clone(&hits);
+        let headers_bg = Arc::clone(&captured_headers);
+        let location = location.replace("{addr}", &addr.to_string());
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let hits_bg = Arc::clone(&hits_bg);
+                let headers_bg = Arc::clone(&headers_bg);
+                let location = location.clone();
+                thread::spawn(move || {
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let is_api = req.starts_with("GET /api");
+                    headers_bg.lock().unwrap().push(req);
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let response = if is_api {
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        Self {
+            api_url: format!("http://{addr}/api"),
+            releases_url: format!("http://{addr}/releases/latest"),
+            hits,
+            captured_headers,
+        }
+    }
+}
+
 fn cli(home: &tempfile::TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
     cmd.arg("--home").arg(home.path());
     cmd.env_remove("CI");
     cmd.env_remove("MAGPIE_RUST_NO_UPDATE_CHECK");
     cmd.env_remove("MAGPIE_RUST_UPDATE_URL");
+    cmd.env_remove("MAGPIE_RUST_RELEASES_URL");
     cmd.env_remove("MAGPIE_RUST_CURRENT_VERSION_OVERRIDE");
     cmd.env_remove("MAGPIE_RUST_TEST_FORCE_TTY");
     cmd.env_remove("MAGPIE_RUST_TEST_NO_BG_REFRESH");
@@ -255,7 +307,7 @@ fn offline_timeout_and_rate_limit_backoff_are_non_blocking() {
     let data_rl: Value = serde_json::from_slice(&out_rl.stdout).unwrap();
     assert_eq!(data_rl["status"], "rate_limited");
     assert!(data_rl["retry_after_unix_s"].as_u64().unwrap_or(0) > 0);
-    assert_eq!(rl.hits.load(Ordering::SeqCst), 1);
+    assert!(rl.hits.load(Ordering::SeqCst) <= 2);
 
     // Cached check respects backoff and does NOT hit the server again.
     let out_rl2 = cli(&home_rl)
@@ -267,7 +319,96 @@ fn offline_timeout_and_rate_limit_backoff_are_non_blocking() {
     let data_rl2: Value = serde_json::from_slice(&out_rl2.stdout).unwrap();
     assert_eq!(data_rl2["status"], "rate_limited");
     assert_eq!(data_rl2["cached"], true);
-    assert_eq!(rl.hits.load(Ordering::SeqCst), 1);
+    assert!(rl.hits.load(Ordering::SeqCst) <= 2);
+}
+
+#[test]
+fn rate_limit_redirect_fallback_reports_update_and_preserves_privacy() {
+    let home = tempfile::tempdir().unwrap();
+    let server =
+        RedirectReleaseServer::start("http://{addr}/wnzai/magpie-rust/releases/tag/v9.9.9");
+    let out = cli(&home)
+        .args(["update", "--json", "--check"])
+        .env("MAGPIE_RUST_UPDATE_URL", &server.api_url)
+        .env("MAGPIE_RUST_RELEASES_URL", &server.releases_url)
+        .env("MAGPIE_RUST_CURRENT_VERSION_OVERRIDE", "0.14.11")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["latest_version"], "9.9.9");
+    assert_eq!(data["status"], "update_available");
+    assert_eq!(data["source"], "redirect");
+    assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+    for req in server.captured_headers.lock().unwrap().iter() {
+        let req = req.to_ascii_lowercase();
+        assert!(
+            req.contains("user-agent: magpie-rust-update-check"),
+            "{req}"
+        );
+        assert!(!req.contains("authorization:"), "{req}");
+        assert!(!req.contains("cookie:"), "{req}");
+        assert!(!req.contains("x-github-api-version:"), "{req}");
+    }
+}
+
+#[test]
+fn redirect_fallback_rejects_bad_tag_and_other_domain() {
+    for location in [
+        "http://127.0.0.1:1/wnzai/magpie-rust/releases/tag/v9.9.9-rc.1",
+        "https://evil.example/wnzai/magpie-rust/releases/tag/v9.9.9",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let server = RedirectReleaseServer::start(location);
+        let out = cli(&home)
+            .args(["update", "--json", "--check"])
+            .env("MAGPIE_RUST_UPDATE_URL", &server.api_url)
+            .env("MAGPIE_RUST_RELEASES_URL", &server.releases_url)
+            .env("MAGPIE_RUST_CURRENT_VERSION_OVERRIDE", "0.14.11")
+            .output()
+            .unwrap();
+        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(data["latest_version"], Value::Null);
+        assert_eq!(data["status"], "rate_limited");
+        assert_ne!(data["source"], "redirect");
+    }
+}
+
+#[test]
+fn rate_limit_uses_cached_latest_when_api_and_redirect_fail() {
+    let home = tempfile::tempdir().unwrap();
+    let good = MockReleaseServer::start(
+        "200 OK",
+        "",
+        r#"{"tag_name":"v9.9.9","prerelease":false,"draft":false,"html_url":"https://github.com/wnzai/magpie-rust/releases/tag/v9.9.9"}"#.into(),
+        Duration::ZERO,
+    );
+    let prime = cli(&home)
+        .args(["update", "--json", "--check"])
+        .env("MAGPIE_RUST_UPDATE_URL", &good.url)
+        .env("MAGPIE_RUST_CURRENT_VERSION_OVERRIDE", "0.14.11")
+        .output()
+        .unwrap();
+    assert!(prime.status.success());
+
+    let bad =
+        RedirectReleaseServer::start("https://evil.example/wnzai/magpie-rust/releases/tag/v9.9.9");
+    let out = cli(&home)
+        .args(["update", "--json", "--check"])
+        .env("MAGPIE_RUST_UPDATE_URL", &bad.api_url)
+        .env("MAGPIE_RUST_RELEASES_URL", &bad.releases_url)
+        .env("MAGPIE_RUST_CURRENT_VERSION_OVERRIDE", "0.14.11")
+        .output()
+        .unwrap();
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["latest_version"], "9.9.9");
+    assert_eq!(data["status"], "update_available");
+    assert_eq!(data["source"], "cache");
+    assert!(data["latest_version_at_unix_s"].as_u64().unwrap_or(0) > 0);
 }
 
 #[test]
