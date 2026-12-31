@@ -613,6 +613,103 @@ async fn kimi_count_tokens_handles_tools_and_never_contacts_the_upstream() {
 }
 
 #[tokio::test]
+async fn caller_budgets_and_duplicates_follow_the_user_across_clients() {
+    let home = tempfile::tempdir().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app=Router::new().route("/v1/chat/completions",post(move ||{
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async {Json(json!({"model":"m","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}))}
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "fixture",
+            "--protocol",
+            "openai",
+            "--base-url",
+            &url,
+            "--api-key",
+            "synthetic",
+        ],
+        &[],
+    );
+    let issue = |name: &str| {
+        run_ok(home.path(), &["key", "add", name], &[])
+            .lines()
+            .find_map(|line| {
+                line.split_once("save it now): ")
+                    .map(|(_, v)| v.trim().to_owned())
+            })
+            .unwrap()
+    };
+    let alice = issue("alice");
+    let bob = issue("bob");
+    let gw = RunningGateway::start(
+        home.path(),
+        &[
+            "--max-task-requests",
+            "2",
+            "--duplicate-window-ms",
+            "60000",
+            "--max-identical-requests",
+            "1",
+        ],
+        &[],
+    )
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = |header: &str, key: &str, text: &str, task: bool| {
+        let req = client
+            .post(format!("http://{}/v1/chat/completions", gw.addr))
+            .header(header, key)
+            .json(&json!({"model":"fixture/m","messages":[{"role":"user","content":text}]}));
+        if task {
+            req.header("x-magpie-task-id", "build").send()
+        } else {
+            req.send()
+        }
+    };
+    for (i, key) in [&alice, &bob].into_iter().enumerate() {
+        let r = send("x-magpie-key", key, "start", true).await.unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "first task request for caller {i}"
+        );
+        assert_eq!(r.headers()["x-magpie-task-requests"], "1");
+        r.bytes().await.unwrap();
+    }
+    for key in [&alice, &bob] {
+        let r = send("x-api-key", key, "follow-up", true).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["x-magpie-task-requests"], "2");
+        r.bytes().await.unwrap();
+        let bearer = format!("Bearer {key}");
+        let r = send("authorization", &bearer, "over budget", true)
+            .await
+            .unwrap();
+        assert!(r.text().await.unwrap().contains("task_requests_exceeded"));
+        let r = send("x-magpie-key", key, "same prompt", false)
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        r.bytes().await.unwrap();
+        let r = send("authorization", &bearer, "same prompt", false)
+            .await
+            .unwrap();
+        assert!(r.text().await.unwrap().contains("duplicate_request"));
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 6);
+    server.abort();
+}
+
+#[tokio::test]
 async fn workbuddy_pickers_drive_real_gateway_and_preserve_native_edits() {
     let tmp = tempfile::tempdir().unwrap();
     let h = tmp.path();
