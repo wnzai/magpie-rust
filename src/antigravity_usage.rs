@@ -120,16 +120,48 @@ struct UsageBucket {
 
 fn iso_utc(value: &str) -> bool {
     let b = value.as_bytes();
-    b.len() == 20
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'T'
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b'Z'
-        && b.iter()
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+        || !b
+            .iter()
             .enumerate()
             .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let year = u32::from(b[0] - b'0') * 1000
+        + u32::from(b[1] - b'0') * 100
+        + u32::from(b[2] - b'0') * 10
+        + u32::from(b[3] - b'0');
+    let month = u32::from(b[5] - b'0') * 10 + u32::from(b[6] - b'0');
+    let day = u32::from(b[8] - b'0') * 10 + u32::from(b[9] - b'0');
+    let hour = u32::from(b[11] - b'0') * 10 + u32::from(b[12] - b'0');
+    let minute = u32::from(b[14] - b'0') * 10 + u32::from(b[15] - b'0');
+    let second = u32::from(b[17] - b'0') * 10 + u32::from(b[18] - b'0');
+    if year == 0 || month == 0 || month > 12 || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    day >= 1 && day <= days[(month - 1) as usize]
 }
 
 fn parse(value: Value) -> Result<Vec<Group>, &'static str> {
@@ -257,6 +289,13 @@ mod tests {
         assert!((groups[0].buckets[0].remaining_percent - 68.14809).abs() < 1e-9);
         assert_eq!(groups[0].buckets[1].remaining_percent, 100.0);
         assert_eq!(groups[0].buckets[0].reset_time, "2026-12-31T12:34:56Z");
+    }
+    #[test]
+    fn validates_utc_calendar_and_leap_days() {
+        assert!(iso_utc("2024-02-29T23:59:59Z"));
+        assert!(!iso_utc("2023-02-29T23:59:59Z"));
+        assert!(!iso_utc("2024-04-31T00:00:00Z"));
+        assert!(!iso_utc("2024-99-01T00:00:00Z"));
     }
     #[test]
     fn rejects_missing_zero_and_out_of_range() {
