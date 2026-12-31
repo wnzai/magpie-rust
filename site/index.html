@@ -762,7 +762,7 @@ footer a:hover { color: var(--text); }
         </div>
         <p class="meta-note" id="hero-dl-meta" data-dl-meta></p>
         <div class="hero-links">
-          <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.11" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotes">v0.14.11 Release Notes</span> ↗</a>
+          <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.12" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotes">v0.14.12 Release Notes</span> ↗</a>
           <a href="https://github.com/wnzai/magpie-rust/issues" target="_blank" rel="noopener"><span data-i18n="linkIssues">Open Issues</span> ↗</a>
           <a href="https://github.com/wnzai/magpie-rust/pulls" target="_blank" rel="noopener"><span data-i18n="linkPrs">Open PRs</span> ↗</a>
           <a href="https://github.com/wnzai/magpie-rust/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener"><span data-i18n="linkContribute">Contribute</span> ↗</a>
@@ -915,7 +915,7 @@ footer a:hover { color: var(--text); }
         <article class="change-card">
           <div class="change-meta">
             <span class="change-tag">v0.14.9</span>
-            <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.9" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotesPrev">v0.14.9 Release Notes</span> ↗</a>
+            <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.14.9.md" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotesPrev">v0.14.9 Release Notes</span> ↗</a>
           </div>
           <h3 data-i18n="chg0127Title">Previous patch · v0.14.9</h3>
           <p data-i18n-rich="chg0127Body">Cleans up orphaned `live-gateways/` entries and stale lease files after `SIGKILL` across `up`, `down`, `status`, `doctor`, and `quota` on Unix and Windows; auto-discovers `~/.config/opencode/opencode.jsonc` without `OPENCODE_CONFIG` (with byte-for-byte restore on `disconnect`) and fixes the APK `SHA256SUMS.txt` upload race; hardens OAuth singleflight token refresh, hybrid failover, and subscription refresh-health visibility.</p>
@@ -1699,7 +1699,7 @@ magpie-rust serve --max-task-requests 16 --duplicate-window-ms 2000</code></pre>
   <section id="verified" class="block reveal">
     <h2><span data-i18n="verified">Local measurements</span></h2>
     <div class="card">
-      <h3><a href="https://github.com/wnzai/magpie-rust/blob/main/docs/benchmarks.json">macOS arm64 · v0.14.11</a> · <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.11">v0.14.11 Release</a></h3>
+      <h3><a href="https://github.com/wnzai/magpie-rust/blob/main/docs/benchmarks.json">macOS arm64 · v0.14.11</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.14.11.md">v0.14.11 Release</a></h3>
       <p data-i18n="verifiedDetail">v0.14.11 macOS arm64 local build: CLI 7.78 MiB (8,154,656 B), idle RSS 5.4 MiB (12.3 MiB loaded), Apple M5 loopback mock JSON p50 +62 µs, SSE p50 +78 µs · v0.14.11 Release macOS arm64 DMG 7.79 MiB (8,168,253 B).</p>
       <pre><code>cargo build --release --locked
 cargo run --release --locked --example overhead -- target/release/magpie-rust

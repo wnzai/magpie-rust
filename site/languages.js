@@ -2665,7 +2665,7 @@ const translations = {
   }
 };
 
-const RELEASE_TAG_URL = "https://github.com/wnzai/magpie-rust/releases/tag/v0.14.11";
+const RELEASE_TAG_URL = "https://github.com/wnzai/magpie-rust/releases/tag/v0.14.12";
 const CONSOLE_BUDGET = 8;
 const AGENTS = [
   { id: "claude", name: "Claude Code", proto: "anthropic", path: "POST /v1/messages" },
@@ -2689,25 +2689,25 @@ function consoleInit() {
 consoleInit();
 const OS_ASSETS = {
   mac: {
-    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.11/magpie-rust-desktop-macos-arm64.dmg",
+    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.12/magpie-rust-desktop-macos-arm64.dmg",
     labelKey: "osDownloadMac",
     metaKey: "osMetaMac",
     badgeLabel: "macOS"
   },
   win: {
-    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.11/magpie-rust-desktop-windows-x64.msi",
+    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.12/magpie-rust-desktop-windows-x64.msi",
     labelKey: "osDownloadWin",
     metaKey: "osMetaWin",
     badgeLabel: "Windows"
   },
   linux: {
-    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.11/magpie-rust-desktop-linux-x64.AppImage",
+    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.12/magpie-rust-desktop-linux-x64.AppImage",
     labelKey: "osDownloadLinux",
     metaKey: "osMetaLinux",
     badgeLabel: "Linux"
   },
   android: {
-    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.11/magpie-rust-android-v0.14.11-vc58-release.apk",
+    url: "https://github.com/wnzai/magpie-rust/releases/download/v0.14.12/magpie-rust-android-v0.14.12-vc59-release.apk",
     labelKey: "osDownloadAndroid",
     metaKey: "osMetaAndroid",
     badgeLabel: "Android"
@@ -3568,9 +3568,9 @@ document.getElementById("copy-agent")?.addEventListener("click", async (event) =
 (function initUpgradeSwitcher() {
   const UPGRADE_COMMANDS = {
     homebrew: "brew update && brew upgrade wnzai/tap/magpie-rust",
-    script: "curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.11/scripts/install.sh | sh -s -- v0.14.11",
-    desktop: "curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.11/scripts/install.sh | sh -s -- --desktop v0.14.11",
-    cargo: "cargo install --locked --git https://github.com/wnzai/magpie-rust --tag v0.14.11",
+    script: "curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.12/scripts/install.sh | sh -s -- v0.14.12",
+    desktop: "curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.12/scripts/install.sh | sh -s -- --desktop v0.14.12",
+    cargo: "cargo install --locked --git https://github.com/wnzai/magpie-rust --tag v0.14.12",
     windows: "magpie-rust update"
   };
   const buttons = Array.from(document.querySelectorAll("[data-upgrade-channel]"));
