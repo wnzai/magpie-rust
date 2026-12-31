@@ -5,6 +5,17 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.11] - 2026-12-31
+
+### Added
+
+- Inspect active requests in the CLI and API (#220).
+
+### Fixed
+
+- Wait for MCP stdio child cleanup after failed startup, cancellation and shutdown (#219).
+- Gate README and website downloads on published assets (#217, #218).
+
 ## [0.14.10] - 2026-12-31
 
 ### Added
