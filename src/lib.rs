@@ -310,6 +310,9 @@ struct Config {
     /// (for example https://api.anthropic.com or http://127.0.0.1:8080).
     #[arg(long, env = "MAGPIE_RUST_UPSTREAM", value_parser = upstream_url)]
     upstream: Option<Url>,
+    /// Startup health probe for a registry-only gateway.
+    #[arg(skip)]
+    registry_probe: Option<Url>,
     #[command(flatten)]
     routes: routes::Routes,
     /// Largest request body, in bytes, forwarded in a single request (default 32 MiB, maximum 64 MiB).
@@ -678,7 +681,6 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
     let mut subcommand = None;
     let mut provider_subcommand = None;
     let mut preview = false;
-    let mut has_upstream_arg = false;
     let mut has_listen_arg = false;
     let mut has_upstream_proxy_arg = false;
     while let Some(arg) = args.next() {
@@ -694,9 +696,6 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             home = Some(value.into());
         } else if arg == "--preview" {
             preview = true;
-        } else if arg == "--upstream" || arg.to_str().is_some_and(|v| v.starts_with("--upstream="))
-        {
-            has_upstream_arg = true;
         } else if arg == "--upstream-proxy"
             || arg
                 .to_str()
@@ -810,22 +809,6 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         }
         path
     });
-    let mut registry_error: Option<String> = None;
-    // Allow provider-pool-only setups to run `serve` or `doctor` without a separate `magpie-rust.env`.
-    if matches!(cmd, Some("serve" | "doctor"))
-        && !has_upstream_arg
-        && !preview
-        && std::env::var_os("MAGPIE_RUST_UPSTREAM").is_none()
-    {
-        match registry::load_default_upstream() {
-            Ok(Some(default_upstream)) => {
-                // SAFETY: no other threads exist yet.
-                unsafe { std::env::set_var("MAGPIE_RUST_UPSTREAM", default_upstream) };
-            }
-            Ok(None) => {}
-            Err(err) => registry_error = Some(err),
-        }
-    }
     // If LAN sharing is configured in magpie.json and --listen / MAGPIE_RUST_LISTEN wasn't set,
     // default `serve` to the configured share listen address (e.g. 0.0.0.0:8787).
     if cmd == Some("serve")
@@ -861,26 +844,34 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         Err(err) => err.exit(),
     };
     cli.home = cli.home.map(|h| normalize_home_path(&h));
-    if let Command::Serve(config) = &cli.command
+    if let Command::Serve(config) = &mut cli.command
         && config.upstream.is_none()
-        && !registry::load().is_ok_and(|reg| !reg.plugin_routes.is_empty())
     {
-        if let Some(reg_err) = registry_error {
-            return fatal(bin_name, &reg_err);
+        let reg = match registry::load() {
+            Ok(reg) => reg,
+            Err(err) => return fatal(bin_name, &err),
+        };
+        if let Some(provider) = reg.primary_provider() {
+            match upstream_url(&provider.base_url) {
+                Ok(url) => config.registry_probe = Some(url),
+                Err(err) => return fatal(bin_name, &err),
+            }
         }
-        let place = setup::config_path().map_or_else(
-            || "a config file".to_owned(),
-            |path| path.display().to_string(),
-        );
-        return fatal(
-            bin_name,
-            &format!(
-                "no upstream configured. Run `{bin_name} setup` for interactive onboarding, \
+        if config.registry_probe.is_none() && reg.plugin_routes.is_empty() {
+            let place = setup::config_path().map_or_else(
+                || "a config file".to_owned(),
+                |path| path.display().to_string(),
+            );
+            return fatal(
+                bin_name,
+                &format!(
+                    "no upstream configured. Run `{bin_name} setup` for interactive onboarding, \
                      or `{bin_name} provider add <name> ...`, \
                      or `{bin_name} init --upstream <URL>` to write {place}, \
                      or pass --upstream <URL>, or set MAGPIE_RUST_UPSTREAM."
-            ),
-        );
+                ),
+            );
+        }
     }
     let done = |r: Result<(), String>| match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -1096,7 +1087,7 @@ async fn serve(
         paths::preflight_atomic_write(path)
             .map_err(|_| "Idle renewal needs a writable registry")?;
     }
-    if config.upstream.is_none() && initial.plugin_routes.is_empty() {
+    if config.diagnostic_upstream().is_none() && initial.plugin_routes.is_empty() {
         return Err("no upstream configured. Run magpie-rust setup or add a provider.".into());
     }
     let oauth = Arc::new(oauth::OAuthManager::new(registry_path));
@@ -1196,7 +1187,7 @@ async fn serve(
     paths::write_stderr_line(json!({
         "event": "listening",
         "address": address,
-        "upstream": state.config.upstream.as_ref().map(|url| url.origin().ascii_serialization()),
+        "upstream": state.config.diagnostic_upstream().map(|url| url.origin().ascii_serialization()),
         "upstream_proxy": state.upstream_proxy.redacted_display(),
         "config_file": config_file,
         "message": format!(
@@ -1376,6 +1367,7 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "unsupported_content_encoding" => "the upstream returned an unsupported Content-Encoding that Magpie-Rust cannot decode (502 Bad Gateway).".to_owned(),
         "unknown_route_group" => "unknown routing group. Create it with `magpie-rust group add <name> --models ...` or inspect `magpie-rust group list`.".to_owned(),
         "unknown_provider" => "unknown provider prefix in model. Check configured providers with `magpie-rust provider list`, or add one with `magpie-rust provider add <name> ...`.".to_owned(),
+        "unroutable_model" => "no route matched this request. Check `magpie-rust provider list` and use a provider/model, bind the client (for example `magpie-rust claude <provider/model>`), or create a routing group with `magpie-rust group add`.".to_owned(),
         "agent_model_not_allowed" => "The selected model is not allowed on the bound group's first provider.".to_owned(),
         "invalid_model_group_alias" => "This model alias no longer points to a same-model Responses failover group.".to_owned(),
         "invalid_agent_model_group" => "The bound group no longer has a valid first provider for its agent model allowlist.".to_owned(),
@@ -1518,6 +1510,7 @@ fn static_reason(reason: &str) -> &'static str {
         "unsupported_content_encoding",
         "unknown_route_group",
         "unknown_provider",
+        "unroutable_model",
         "empty_route_group",
         "agent_model_not_allowed",
         "invalid_agent_model_group",
@@ -4971,10 +4964,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
     }
 
-    if pool_dispatch.is_none() && state.config.upstream.is_none() {
-        log(route, REJECTED, estimate, 0, Some("unknown_provider"));
-        return failure(REJECTED, "unknown_provider", 0, 0, "routes");
-    }
     let allow_5xx_replay = replay || state.config.failover_on_5xx;
     let mut failover_diag_headers: Vec<(&'static str, String)> = Vec::new();
     let mut did_failover = false;
@@ -6399,7 +6388,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             )),
         )
     } else {
-        // Legacy single-upstream & explicit `/bridge/v1/*` path (preserved 100% intact).
+        // Only explicitly configured URLs can receive unrouted requests.
+        let legacy_route = match explicit_mode {
+            Some(bridge::Mode::MessagesToChat) => "/v1/chat/completions",
+            Some(bridge::Mode::ChatToMessages | bridge::Mode::ResponsesToMessages) => {
+                "/v1/messages"
+            }
+            _ => route,
+        };
+        let targets = state.config.targets(Some(legacy_route));
+        if targets.is_empty() {
+            let reason = "unroutable_model";
+            log(route, REJECTED, estimate, 0, Some(reason));
+            return failure(REJECTED, reason, 0, 0, "routes");
+        }
         let (
             mut active_mode,
             mut req_path,
@@ -6578,11 +6580,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             ) => unreachable!(),
             None => (None, path, body, headers, false, false),
         };
-        let targets = state.config.targets(Some(if explicit_mode.is_some() {
-            req_path
-        } else {
-            route
-        }));
         let cross_plan: Option<CrossPlan<'_>> =
             if explicit_mode.is_none() && parts.method == Method::POST {
                 match route {

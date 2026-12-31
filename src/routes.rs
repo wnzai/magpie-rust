@@ -45,6 +45,10 @@ impl Routes {
     }
 }
 impl Config {
+    pub fn diagnostic_upstream(&self) -> Option<&Url> {
+        self.upstream.as_ref().or(self.registry_probe.as_ref())
+    }
+
     pub fn targets(&self, path: Option<&str>) -> Vec<&Url> {
         let r = &self.routes;
         let primary = match path.map(|p| p.trim_end_matches('/')) {
@@ -55,7 +59,15 @@ impl Config {
             Some(p) if p.starts_with("/v1/responses/") => r.openai_upstream.as_ref(),
             _ => None,
         }
-        .or(self.upstream.as_ref());
+        .or(if path.is_none() {
+            self.diagnostic_upstream()
+        } else {
+            self.upstream.as_ref()
+        });
+        // Backup URLs supplement an explicit primary or protocol override.
+        if path.is_some() && primary.is_none() {
+            return Vec::new();
+        }
         let mut urls: Vec<_> = primary.into_iter().collect();
         let overrides = [r.anthropic_upstream.as_ref(), r.openai_upstream.as_ref()];
         for url in overrides

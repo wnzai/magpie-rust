@@ -882,7 +882,7 @@ pub async fn handler(
         "uptime_s": state.started.elapsed().as_secs(),
         "config": {
             "listen": state.listen.to_string(),
-            "upstream": config.upstream.as_ref().map(|url| url.origin().ascii_serialization()),
+            "upstream": config.diagnostic_upstream().map(|url| url.origin().ascii_serialization()),
             "upstream_proxy": state.upstream_proxy.redacted_display(),
             "max_request_bytes": config.max_request_bytes,
             "max_task_requests": config.max_task_requests,

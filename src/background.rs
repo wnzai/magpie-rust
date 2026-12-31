@@ -483,7 +483,7 @@ pub fn validate_lease_env() -> io::Result<()> {
 fn io_err_with_path(op: &str, path: &Path, err: io::Error) -> io::Error {
     let clean = crate::paths::strip_temp_path(&err);
     if let Some(msg) = crate::paths::storage_full_message(&clean, Some(path)) {
-        return io::Error::new(clean.kind(), msg);
+        return io::Error::new(io::ErrorKind::StorageFull, msg);
     }
     let msg = clean.to_string();
     let path_str = path.display().to_string();
@@ -515,6 +515,15 @@ fn open_lock(path: &std::path::Path) -> io::Result<fs::File> {
         .map_err(|e| io_err_with_path("cannot write", path, e))?;
     verify_opened_file_identity(&file, path, &[], "lock file")?;
     Ok(file)
+}
+
+fn lock_background(lease: &LeasePaths) -> io::Result<fs::File> {
+    let dir = lease.pid.parent().unwrap();
+    fs::create_dir_all(dir).map_err(|e| io_err_with_path("cannot create directory", dir, e))?;
+    let lock = open_lock(&lease.lock)?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|e| io_err_with_path("cannot lock", &lease.lock, e))?;
+    Ok(lock)
 }
 
 fn open_log_file(log_path: &Path, config_path: &Path) -> io::Result<fs::File> {
@@ -1997,12 +2006,27 @@ pub fn run(
         || reg_for_share.as_ref().is_some_and(|r| r.share.enabled);
     let lease = resolve_lease_paths()?;
     let path = lease.pid.clone();
-    let lease_dir = path.parent().unwrap();
-    fs::create_dir_all(lease_dir)
-        .map_err(|e| io_err_with_path("cannot create directory", lease_dir, e))?;
-    let lock = open_lock(&lease.lock)?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|e| io_err_with_path("cannot lock", &lease.lock, e))?;
+    let (lock, lock_notice) = match lock_background(&lease) {
+        Ok(lock) => (Some(lock), None),
+        Err(err)
+            if matches!(cmd, Command::Status { .. })
+                && matches!(
+                    err.kind(),
+                    io::ErrorKind::StorageFull
+                        | io::ErrorKind::ReadOnlyFilesystem
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::WouldBlock
+                ) =>
+        {
+            (
+                None,
+                Some(format!(
+                    "Reading status without the background lock. Stale runtime files were left in place. {err}"
+                )),
+            )
+        }
+        Err(err) => return Err(err.into()),
+    };
     let pid = fs::read_to_string(&path)
         .ok()
         .and_then(|p| p.trim().parse::<u32>().ok());
@@ -2182,10 +2206,10 @@ pub fn run(
     };
     match cmd {
         Command::Status { json, .. } => {
-            let stale_cleanup = StaleCleanupReport {
+            let stale_cleanup = lock.as_ref().map(|_| StaleCleanupReport {
                 live_gateways_removed: cleanup_stale_live_gateways_for_lease(&lease),
                 lease_files_removed: cleanup_stale_managed_lease(&lease),
-            };
+            });
             let status = status
                 .filter(|s| is_recognized_gateway_status(&lease, probe_addr, s))
                 .or_else(probe_live_endpoint_status);
@@ -2263,8 +2287,11 @@ pub fn run(
             {
                 data["client_conflicts"] = conflicts.clone();
             }
-            if let Some(notice) = stale_cleanup.notice() {
+            if let Some(notice) = stale_cleanup.and_then(|report| report.notice()) {
                 data["stale_cleanup_notice"] = json!(notice);
+            }
+            if let Some(notice) = lock_notice.as_deref() {
+                data["status_lock_notice"] = json!(notice);
             }
             if json {
                 println!("{data}")
@@ -2294,6 +2321,9 @@ pub fn run(
                     println!("✗ Stopped  http://{addr}");
                 }
                 if let Some(notice) = data["stale_cleanup_notice"].as_str() {
+                    println!("  · {notice}");
+                }
+                if let Some(notice) = lock_notice {
                     println!("  · {notice}");
                 }
                 println!(
