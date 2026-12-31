@@ -6,6 +6,50 @@ from unittest.mock import patch
 import readme_release as pins
 
 
+class PluginOAuthTest(unittest.TestCase):
+    def test_login_precedes_saved_session_use(self):
+        readmes = list(pins.ROOT.glob("README*.md"))
+        self.assertEqual(len(readmes), 8)
+        for path in readmes:
+            with self.subTest(language=path.name):
+                rows = [line for line in path.read_text().splitlines()
+                        if line.startswith("|") and "`doubao-work`" in line]
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertLess(row.index("`plugin host login`"), row.index("`plugin host serve --oauth`"))
+                # Both commands can be ordered correctly while the text still
+                # describes serve as a second sign-in.
+                if path.name == "README.zh-CN.md":
+                    self.assertRegex(row, r"先用\s*`plugin host login`\s*登录，再用\s*"
+                                          r"`plugin host serve --oauth`\s*加载已保存的会话并启动服务。")
+                elif path.name == "README.zh-TW.md":
+                    self.assertRegex(row, r"先用\s*`plugin host login`\s*登入，再用\s*"
+                                          r"`plugin host serve --oauth`\s*載入已儲存的工作階段並啟動服務。")
+                for marker in ("v0.14.13 macOS arm64", "doubao-work", "kimi-work", "workbuddy"):
+                    self.assertIn(marker, row)
+
+    def test_host_example_uses_saved_account(self):
+        guide = (pins.ROOT / "docs/plugin-provider-host.md").read_text()
+        commands = [line.split()[3:] for line in guide.splitlines()
+                    if line.startswith("magpie-rust plugin host ") and "--name workbuddy" in line]
+        self.assertEqual([cmd[0] for cmd in commands],
+                         ["auth-methods", "login", "status", "serve", "logout"])
+        account = ["--name", "workbuddy", "--provider", "workbuddy"]
+        self.assertEqual(commands[1][1:], account + ["--method", "0"])
+        self.assertEqual(commands[3][1:], account + ["--oauth", "--gateway-key-env",
+                                                   "MAGPIE_PLUGIN_LOCAL_KEY", "--listen", "127.0.0.1:3430"])
+
+    def test_published_cli_scope(self):
+        parity = (pins.ROOT / "docs/magpie-parity.md").read_text()
+        section = parity.split("## v0.14.13 macOS arm64", 1)[1].split("\n## ", 1)[0]
+        rows = [line for line in section.splitlines() if line.startswith("| `")]
+        self.assertEqual(len(rows), 3)
+        self.assertIn("Only WorkBuddy", section)
+        self.assertIn("仅 WorkBuddy", section)
+        for baseline in ("68fe333", "Trae CN", "Qwen Token Plan Cookie"):
+            self.assertNotIn(baseline, section)
+
+
 class DownloadTest(unittest.TestCase):
     def setUp(self):
         self.files = {p.name: p.read_text() for p in pins.ROOT.glob("README*.md")}

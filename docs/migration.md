@@ -105,11 +105,10 @@ you need:
      adapters and runtime extensions remain unsupported.
    - **Provider plugins ([`plugin-provider-host.md`](plugin-provider-host.md)):**
      Foreground loopback Chat/Responses/SSE daemon (`plugin host serve --provider`) for
-     reviewed OpenAI-compatible, OpenAI, or no-SDK catalogs using an explicit
-     API key (`--api-key-env` + separate `--gateway-key-env`), connected via
-     `plugin discover` and `plugin add`. *Limits:* excludes OAuth, interactive
-     prompts, callbacks, token refresh, account selection, provider migration,
-     usage, check-ins, model catalog downloads, SDK protocol conversion, and
+     reviewed OpenAI-compatible, OpenAI, or no-SDK catalogs. Use an explicit API key (`--api-key-env`) or
+     `--oauth` after local plugin login. Set a separate `--gateway-key-env`
+     and connect via `plugin discover` and `plugin add`. *Limits:* account selection,
+     provider migration, usage, check-ins, model catalog downloads, SDK protocol conversion, and
      `chat.headers`.
    - **Gateway middleware ([`plugin-host.md#gateway-middleware`](plugin-host.md#gateway-middleware),
      [中文说明](plugin-host.zh-CN.md)):** Offline `cases.json` verification
@@ -122,7 +121,7 @@ you need:
      (`fix-tool-args`), other protocols, combined request+stream hooks,
      `magpie.hooks`, and `moejs`.
    - **Best for:** Running specific reviewed local OpenCode tool packages, a
-     Chat/Responses/SSE provider plugin with your own API key, or audited Chat middleware
+     Chat/Responses/SSE provider plugin with an API key or compatible OAuth, or audited Chat middleware
      without keeping original Magpie running.
 
 3. **Original Magpie loopback bridge (`plugin list/discover/add/routes/remove`)**
@@ -130,7 +129,7 @@ you need:
      `plugin/<provider>/<model>` ([`plugin-bridge.md`](plugin-bridge.md), LAN
      sharing off, Chat Completions and SSE only).
    - **Best for:** Workflows that still depend on original Magpie for plugin
-     OAuth/sign-in, managed plugin accounts/auto-updates, full `moejs`
+     sign-in flows the local host cannot handle, managed plugin accounts/auto-updates, full `moejs`
      middleware or `magpie.hooks`, GUI plugin pages, Library sync, or
      non-Chat/unsupported provider plugins.
 
@@ -175,7 +174,7 @@ you need:
 | Client setup | [Magpie's agent list](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md#agents) includes Pi and other integrations. [Magpie-Rust](../src/clients.rs) has HTTP gateway adapters for Claude Code, Codex, OpenCode, and Gemini CLI, plus conflict-safe [`mcp-client`](mcp-client.md) MCP binding for `openwork`, `opencode`, `claude`, `codex`, `gemini`, and `cursor` (with OpenWork `--project <WORKSPACE>` flat `mcp` handling and zero `runtime.sqlite` mutation). Existing client-side extensions remain the client's responsibility. |
 | Routing | [Magpie groups](https://github.com/yetone/magpie/blob/v0.1.7847/README.md#routing-groups) can nest and route by intent. [Magpie-Rust groups](../src/registry.rs) use flat `provider/model` targets. Recreate them and check weights, token windows, and fallback order. Similar mode names do not imply identical scheduling. |
 | Authentication | [Magpie subscriptions](https://github.com/yetone/magpie/blob/v0.1.7847/README.md#subscriptions) include Copilot. [Magpie-Rust OAuth](../src/oauth.rs) imports supported Codex, Claude, and Gemini credentials and stores tokens in the registry (`0600` on Unix). Check the account and model before using a paid fallback. |
-| Provider plugins | Magpie's [provider host](https://github.com/yetone/magpie/blob/v0.1.7847/docs/subsystems/provider-plugins.md) handles plugin sign-in and requests. Magpie-Rust's optional local Bun [`plugin host serve`](plugin-provider-host.md) serves reviewed OpenAI-compatible/OpenAI Chat/Responses JSON/SSE providers with an explicit API key (no OAuth, token refresh, account selection, usage, or SDK conversion). For plugin sign-in and full provider plugins, keep original Magpie running and [bridge a selected model](plugin-bridge.md) (`plugin/<provider>/<model>`, loopback Chat/SSE only, LAN sharing off). |
+| Provider plugins | Magpie's [provider host](https://github.com/yetone/magpie/blob/v0.1.7847/docs/subsystems/provider-plugins.md) handles plugin sign-in and requests. Magpie-Rust's optional local Bun [`plugin host serve`](plugin-provider-host.md) supports API keys or `--oauth` with compatible plugins. The [original package tests](magpie-parity.md) simulate authorization and upstream traffic. For unsupported sign-in flows and managed accounts, keep original Magpie running and [bridge a selected model](plugin-bridge.md) on loopback. |
 | Middleware | [Magpie gateway middleware](https://github.com/yetone/magpie/blob/v0.1.7847/docs/subsystems/gateway-middleware.md) can rewrite requests or responses. Magpie-Rust provides the native [`block-patterns`](block-patterns.md) guard (`guard check` / `guard on`), offline `cases.json` verification (`plugin host check-middleware`), and opt-in foreground Bun [`serve --middleware`](plugin-host.md#gateway-middleware) (`request`/`response`/`both`/`event` on direct loopback `POST /v1/chat/completions`, plain text / `choices[].delta.content` only). Full `moejs` hooks, tool-arg/reasoning rewrites, non-Chat protocols, and `magpie.hooks` still require original Magpie. |
 | Tools, pages and adapters | Magpie has [plugin tools](https://github.com/yetone/magpie/blob/v0.1.7847/docs/subsystems/plugin-tools.md), [runtime extensions](https://github.com/yetone/magpie/blob/v0.1.7847/docs/subsystems/plugin-runtime.md), and [agent plugins](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md#agent-plugins). Magpie-Rust's optional local Bun [`plugin host mcp`](plugin-host.md) runs reviewed OpenCode `tool` plugins (JSON Schema / Zod v3/v4) over MCP stdio with independent `unpack`/`update`/`rollback` version switching. Explicit `skills:read` snapshots use `plugin host skills --help`; built-in agent adapters and offline pages are package/platform-specific and reported by `plugin check` (run `plugin check --help` first). There is no shared JS session, custom agent-adapter API, or runtime extension support. |
 | Client plugins | [Magpie Library](https://github.com/yetone/magpie/blob/v0.1.7847/internal/cli/library_plugin_cli.go) distributes Claude plugins and Pi packages. Importing providers does not install or synchronize them. |

@@ -71,7 +71,7 @@ magpie-rust quota
 | 你遇到的问题 | 🦀 **Magpie-Rust** | 试一试 |
 | :--- | :--- | :--- |
 | **只改一家供应商** | 单独更新一家，其他供应商的配置保持原样。 | [`provider update`](docs/provider-edit.md) |
-| **插件能否沿用** | OpenCode 工具可用 Bun 运行。插件登录与完整 JS 钩子仍需原版。 | [`plugin host inspect`](docs/plugin-host.md) |
+| **插件能否沿用** | OpenCode 工具可用 Bun 运行。兼容插件可在本机登录，完整 JS 钩子仍需原版。 | [`plugin host inspect`](docs/plugin-host.md) |
 | **六种 MCP 客户端** | 先预览项目配置，确认后再接入。 | [`mcp-client preview`](docs/mcp-client.md) |
 | **订阅限流了** | 把支持的订阅账号放在故障转移组首位，API Key 放在后面兜底。切到付费服务可能产生费用。 | [429 → 200](https://wnzai.github.io/magpie-rust/?lang=zh-CN#live-demo) |
 | **同一步反复跑** | 拦截短时间内的重复请求。带上 `X-Magpie-Task-Id`，还能限制整个任务的请求次数和输入字节数。 | [X-Magpie-Task-Id](docs/architecture.md) |
@@ -117,7 +117,7 @@ magpie-rust quota
   magpie-rust mcp doctor --probe math --json --strict
   ```
   [本地 Bun 中间件](docs/plugin-host.zh-CN.md) · [本地 Bun 插件宿主](docs/plugin-host.md) · [提供商宿主](docs/plugin-provider-host.md) · [Worker 复用](docs/plugin-reuse-experiment.md)
-- **保留需要原版环境的插件。** 依赖插件 OAuth 登录、完整 JS 钩子、GUI 插件页面或 Library 同步时，请继续运行原版 Magpie。兼容的 Chat 模型可通过[本机桥接](docs/plugin-bridge.md#中文)接入。
+- **保留需要原版环境的插件。** 依赖宿主不支持的登录流程、完整 JS 钩子、GUI 插件页面或 Library 同步时，请继续运行原版 Magpie。兼容的 Chat 模型可通过[本机桥接](docs/plugin-bridge.md#中文)接入。
 
 </details>
 
@@ -127,7 +127,7 @@ magpie-rust quota
 
 ### 哪些功能能迁移？
 
-下表对照 Magpie-Rust v0.14.11 与 yetone/magpie v0.1.7847。Magpie-Rust 提供纯 Rust MCP 路由/Hub、含 OpenWork 的 `mcp-client` 接线、桌面端扩展入口，以及可选本机 Bun 工具/Chat 提供商/Chat 中间件宿主；插件 OAuth 登录、完整 JS/`magpie.hooks`、GUI 页面、Library 同步和意图路由仍需保留 Magpie。
+下表对照 Magpie-Rust v0.14.11 与 yetone/magpie v0.1.7847。Magpie-Rust 提供纯 Rust MCP 路由/Hub、含 OpenWork 的 `mcp-client` 接线、桌面端扩展入口，以及可选本机 Bun 工具/Chat 提供商/Chat 中间件宿主；宿主不支持的登录流程、完整 JS/`magpie.hooks`、GUI 页面、Library 同步和意图路由仍需保留 Magpie。
 
 Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [对照来源](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [测试依据](docs/migration.md)
 
@@ -136,8 +136,8 @@ Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [对照来源](https://github
 | API Key 与模型 | 对齐 | 可导入支持的 Anthropic Messages、OpenAI Chat 和 Responses 提供商、密钥池、模型列表和 `quotaGroups`。检查跳过的条目。在桌面端或用 `provider update` 单独编辑一个供应商。 [↗](docs/provider-edit.md) |
 | 客户端配置 | 部分 | HTTP 网关支持 Claude Code、Codex、OpenCode、Gemini CLI；`mcp-client` 支持 6 类客户端（`openwork`、`opencode`、`claude`、`codex`、`gemini`、`cursor`）防冲突 MCP 接线且不写自动审批。Pi 等其他集成继续使用 Magpie。 [↗](docs/mcp-client.md) |
 | 分组路由 | 部分 | 手动重建单层组。`order` 对应 `failover`，`rotate` 对应 `round-robin`。核对 `usage` 和 `pace` 配置。缺少 `smart`、嵌套组和意图分类器。 |
-| OAuth 与订阅 | 部分 | 可导入 Codex、Claude 或 Gemini 凭据。核对模型和协议。Copilot 和插件登录继续使用 Magpie。 |
-| 提供商插件 | 部分 | 可选本机 Bun `plugin host serve` 支持已审阅的显式 API Key Chat/Responses/SSE 提供商（不含 OAuth、刷新、用量与协议转换）。插件登录与完整提供商插件继续使用原版 Magpie + 本机回环桥接。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
+| OAuth 与订阅 | 部分 | 可导入 Codex、Claude 或 Gemini 凭据。核对模型和协议。Copilot 继续使用 Magpie。 |
+| 提供商插件 | 部分 | 本机 Bun 宿主支持 API Key。兼容插件先用 `plugin host login` 登录，再用 `plugin host serve --oauth` 加载已保存的会话并启动服务。v0.14.13 macOS arm64 单独复验了以下原包的模拟授权：`doubao-work`、`kimi-work`、`workbuddy`。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
 | 网关中间件 | 部分 | 原生 `block-patterns` 规则、离线 `cases.json` 检查（`check-middleware`）及前台按需开启的 Bun `serve --middleware`（仅回环直连 `POST /v1/chat/completions` 纯文本 `request`/`response`/`both`/`event`）。`moejs` 完整钩子、工具参数改写、其他协议和 `magpie.hooks` 仍需原版 Magpie。 [↗](docs/block-patterns.md) · [↗](docs/plugin-host.zh-CN.md) |
 | 插件工具与扩展 | 部分 | 可选本机 Bun `plugin host mcp` 经 MCP stdio 运行已审阅的 OpenCode 工具插件，支持 SHA-256 审批及 `unpack`/`update`/`rollback` 独立切版回退。`skills:read` 只能通过 `plugin host skills --help` 明确授权；内置 Agent 适配器和离线页面取决于包与平台。没有共享 JS 会话或运行时扩展。先运行 `magpie-rust plugin check --help` (main)，检查结果只代表审阅发现，不能证明插件一定可执行。 [↗](docs/plugin-host.md) |
 | 客户端插件 | 缺失 | 不提供 Library 的 Claude 插件或 Pi 包同步。客户端扩展需单独管理。 |
@@ -374,8 +374,8 @@ curl --fail http://127.0.0.1:8787/healthz
 Magpie-Rust 将三层运行模式清晰拆分，全部按需开启：
 
 - **Rust/Tauri 原生网关与 MCP（默认，零 Bun/Node 依赖）：** HTTP 模型网关、原生 [`block-patterns`](docs/block-patterns.md) 规则、内置 [`mcp serve`](docs/mcp.md#中文) stdio 路由（空表启动、按客户端 `--allow`/`--limit` 策略、只读 `mcp doctor --probe`、`mcp pin` 漂移拦截）、可选回环 [`mcp hub`](docs/mcp-hub.md)（按客户端令牌文件、`--idle` 回收、显式 `--share-stateless`）、可选 [`--on-demand`](docs/mcp-on-demand.md) 按需发现（`find_tools` + 刷新 `tools/list`）、面向 6 客户端的防冲突 [`mcp-client`](docs/mcp-client.md) 接线，以及桌面端 **扩展** 面板（[`desktop-extensions.md`](docs/desktop-extensions.md#中文)）。
-- **可选本机 Bun 插件宿主（`plugin host`，默认关闭）：** 需用户自行安装 Bun（以当前系统用户权限执行，非沙箱；不自动下载、无在线市场）。须经 `inspect` → `trust --sha256`（默认禁用）→ 显式 `enable`，支持不升级 Magpie-Rust 单独校验解包、切换与回退插件版本（`unpack`/`update`/`rollback --accept`）。覆盖已审阅的 OpenCode 工具插件（`plugin host mcp`，可选无状态 `--reuse-idle-ms`）、显式 API Key 的 Chat/Responses/SSE 提供商插件（`plugin host serve`）、离线 `cases.json` 检查（`check-middleware`）与前台 `POST /v1/chat/completions` 中间件（`serve --middleware`）。
-- **原版 Magpie 回环桥接（`plugin discover`/`add`）：** 仅当需要插件 OAuth 登录、托管账号/自动更新、完整 `moejs`/`magpie.hooks`、GUI 插件页或 Library 同步时保留原版运行（[`plugin-bridge.md`](docs/plugin-bridge.md#中文)）。
+- **可选本机 Bun 插件宿主（`plugin host`，默认关闭）：** 需用户自行安装 Bun（以当前系统用户权限执行，非沙箱；不自动下载、无在线市场）。须经 `inspect` → `trust --sha256`（默认禁用）→ 显式 `enable`，支持不升级 Magpie-Rust 单独校验解包、切换与回退插件版本（`unpack`/`update`/`rollback --accept`）。覆盖已审阅的 OpenCode 工具插件（`plugin host mcp`，可选无状态 `--reuse-idle-ms`）、使用 API Key 或兼容 OAuth 的 Chat/Responses/SSE 提供商插件（`plugin host serve`）、离线 `cases.json` 检查（`check-middleware`）与前台 `POST /v1/chat/completions` 中间件（`serve --middleware`）。
+- **原版 Magpie 回环桥接（`plugin discover`/`add`）：** 仅当需要宿主不支持的登录流程、托管账号/自动更新、完整 `moejs`/`magpie.hooks`、GUI 插件页或 Library 同步时保留原版运行（[`plugin-bridge.md`](docs/plugin-bridge.md#中文)）。
 - **调用审批与 OpenWork 边界：** `mcp-client` 绝不写入自动审批标记（Claude `.mcp.json` 保持待批准，Codex 需信任项目，Gemini 省略 `trust`，可选只读 `mcp-client deskdive-guide` 保留 DeskDive 本地 HUD `Confirm`）。OpenWork 仅支持 `--project <WORKSPACE>` 扁平 `mcp` 映射、不改动 `runtime.sqlite`、拒绝 UTF-8 BOM 与扁平/嵌套混用，修改后需在 OpenWork 执行 **Reload engine**。
 
 [MCP 路由](docs/mcp.md#中文) · [客户端接线与 OpenWork](docs/mcp-client.md) · [回环 MCP Hub](docs/mcp-hub.md) · [工具按需发现](docs/mcp-on-demand.md) · [本地 Bun 中间件](docs/plugin-host.zh-CN.md) · [本地 Bun 插件宿主](docs/plugin-host.md) · [Bun 提供商宿主](docs/plugin-provider-host.md) · [Worker 复用](docs/plugin-reuse-experiment.md) · [原版 Magpie 桥接](docs/plugin-bridge.md#中文) · [桌面端扩展入口](docs/desktop-extensions.md#中文)
