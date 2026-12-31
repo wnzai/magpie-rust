@@ -198,6 +198,10 @@ input:checked::before{content:"✓";display:block;text-align:center;font:700 13p
     <h2><span data-label="byAuth"></span><span class="small muted mono" id="by-auth-sub"></span></h2>
     <div id="by-auth"></div>
   </section>
+  <section class="card hidden" id="by-account-card" data-section="by-account">
+    <h2><span data-label="byAccount"></span><span class="small muted mono" id="by-account-sub"></span></h2>
+    <div id="by-account"></div>
+  </section>
   <div class="grid">
     <section class="card"><h2><span data-label="provider"></span><span class="small muted mono" id="provider-sub"></span></h2><div id="by-provider"></div></section>
     <section class="card"><h2><span data-label="model"></span><span class="small muted mono" id="model-sub"></span></h2><div id="by-model"></div></section>
@@ -259,7 +263,7 @@ const labels={
   skippedRows:["Skipped lines","跳过行数","略過行數"],
   today:["Today","今天","今天"],all:["All","全部","全部"],errors:["Errors only","仅错误","僅錯誤"],export:["Export CSV","导出 CSV","匯出 CSV"],
   refresh:["Refresh","刷新","重新整理"],byAuth:["Subscription vs API Key","订阅 OAuth vs API Key","訂閱 OAuth vs API Key"],
-  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],
+  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],byAccount:["By Account / Key Slot","按账号 / Key 槽位","按帳號 / Key 槽位"],accountSlot:["Account slot","账号槽位","帳號槽位"],anonymousKey:["Anonymous key slot","匿名 Key 槽位","匿名 Key 槽位"],
   provider:["By Provider","按 Provider","按 Provider"],model:["By Model","按模型","按模型"],client:["By Client","按客户端","按用戶端"],
   budgets:["USD & Token Budgets","USD 与 Token 预算","USD 與 Token 預算"],
   pool:["Providers, OAuth & Failover","Provider、订阅 OAuth 与故障转移","Provider、訂閱 OAuth 與容錯移轉"],
@@ -405,6 +409,23 @@ function renderByAuth(map){
     const reqs=Math.round(fin(b.client_requests)??num(b.requests));
     const fo=num(b.failovers)>0?` · ${Math.round(num(b.failovers))} fo`:"";
     return `<div class="bar-row"><span title="${esc(label)}"><span class="tag ${k==="subscription"?"ok":"blue"}">${esc(k==="subscription"?"SUB":k==="api_key"?"API":k)}</span>${esc(label)}</span><div class="meter"><span class="${cls}" style="width:${pct}%"></span></div><span class="mono small muted">${fmtTok(tot)} · ${reqs} req${fo} · ${cost(b)}</span></div>`;
+  }).join("");
+}
+function renderByAccount(map){
+  const entries=Object.entries(obj(map)).map(([k,b])=>[k,obj(b)]).filter(([,b])=>num(b.requests)>0||tokOf(b)>0);
+  $("by-account-card").classList.toggle("hidden",!entries.length);
+  if(!entries.length)return;
+  const max=Math.max(1,...entries.map(([,b])=>tokOf(b)));
+  const totalTok=entries.reduce((s,[,b])=>s+tokOf(b),0);
+  $("by-account-sub").textContent=`${fmtTok(totalTok)} tok`;
+  $("by-account").innerHTML=entries.map(([key,b],i)=>{
+    // Keep account attribution useful without exposing phone numbers, emails or keys.
+    const raw=str(key), split=raw.indexOf(" ("), provider=split>0?raw.slice(0,split):raw;
+    const label=provider+" · "+t(split>0?"accountSlot":"anonymousKey")+" "+(i+1);
+    const tot=tokOf(b),pct=pctW(Math.round((tot/max)*100));
+    const reqs=Math.round(fin(b.client_requests)??num(b.requests));
+    const fo=num(b.failovers)>0?` · ${Math.round(num(b.failovers))} fo`:"";
+    return `<div class="bar-row"><span title="${esc(label)}">${esc(label)}</span><div class="meter"><span style="width:${pct}%"></span></div><span class="mono small muted">${fmtTok(tot)} · ${reqs} req${fo} · ${cost(b)}</span></div>`;
   }).join("");
 }
 function renderBudgets(list){
@@ -603,6 +624,7 @@ function renderStatusPanels(){
   $("serving-pill").textContent=str(st.current_provider)?`${t("serving")}: ${str(st.current_provider)}`:"";
   if(!Object.keys(obj(quota.by_auth)).length&&obj(st.usage_ledger).by_auth){
     renderByAuth(obj(st.usage_ledger).by_auth);
+    renderByAccount(obj(st.usage_ledger).by_account);
   }
   if(!arr(quota.budgets).length&&arr(st.budgets).length){
     renderBudgets(st.budgets);
@@ -719,6 +741,7 @@ function renderQuota(){
     [t("burn")+" · "+t("observed")+" "+observation,rateAvailable?rateCost:"—",rateAvailable?`${num(b.tokens_per_minute).toFixed(1)} tok/min${fin(b.estimated_daily_limit_eta_seconds)!=null?" · ETA "+fmtSec(b.estimated_daily_limit_eta_seconds):""}`:"—"],
   ].map(([l,v,s])=>`<div class="kpi"><div class="label">${esc(l)}</div><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join("");
   renderByAuth(q.by_auth&&typeof q.by_auth==="object"?q.by_auth:obj(obj(statusData).usage_ledger).by_auth);
+  renderByAccount(q.by_account&&typeof q.by_account==="object"?q.by_account:obj(obj(statusData).usage_ledger).by_account);
   renderBudgets(Array.isArray(q.budgets)?q.budgets:obj(statusData).budgets);
   renderBars($("by-provider"),q.by_provider);
   renderBars($("by-model"),q.by_model);
