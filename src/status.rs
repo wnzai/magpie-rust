@@ -895,6 +895,7 @@ pub async fn handler(
             "max_request_bytes": config.max_request_bytes,
             "max_task_requests": config.max_task_requests,
             "max_task_input_bytes": config.max_task_input_bytes,
+            "body_room_wait_ms": config.body_room_wait_ms,
             "duplicate_window_ms": config.duplicate_window_ms,
             "max_identical_requests": config.max_identical_requests,
             "max_attempts": config.max_attempts,
