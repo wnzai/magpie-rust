@@ -104,6 +104,84 @@ fn extract_system_text(obj: &Map<String, V>) -> Option<String> {
     (!joined.is_empty()).then(|| joined.join("\n\n"))
 }
 
+type PendingCalls = std::collections::HashMap<String, Vec<String>>;
+
+const INVALID_TOOL_ORDER: BridgeReject = (
+    "invalid_gemini_request",
+    "function responses must immediately follow matching calls before other content",
+);
+
+// agy labels results as model parts. Only the result prefix belongs to the
+// caller. Moving a later result ahead of text or a new call changes history.
+fn upstream_turns(contents: &[V]) -> Result<Vec<(&'static str, &[V])>, BridgeReject> {
+    let mut turns = Vec::new();
+    for content in contents {
+        let Some(parts) = content.get("parts").and_then(V::as_array) else {
+            continue;
+        };
+        let model = content["role"] == "model";
+        let mut results = 0;
+        for (i, part) in parts.iter().enumerate() {
+            let call = part
+                .get("functionCall")
+                .or_else(|| part.get("function_call"));
+            if let Some(response) = function_response(part) {
+                if i != results
+                    || !response.is_object()
+                    || part.get("text").is_some()
+                    || part.get("inlineData").is_some()
+                    || part.get("inline_data").is_some()
+                    || call.is_some()
+                    || part["thought"] == true
+                    || (part.get("functionResponse").is_some()
+                        && part.get("function_response").is_some())
+                {
+                    return Err(INVALID_TOOL_ORDER);
+                }
+                results += 1;
+            } else if let Some(call) = call
+                && (!model
+                    || !call.is_object()
+                    || part.get("text").is_some()
+                    || part["thought"] == true)
+            {
+                return Err(INVALID_TOOL_ORDER);
+            }
+        }
+        let (responses, rest) = parts.split_at(results);
+        if !responses.is_empty() {
+            turns.push(("user", responses));
+        }
+        if !rest.is_empty() {
+            turns.push((if model { "assistant" } else { "user" }, rest));
+        }
+    }
+    Ok(turns)
+}
+
+fn function_response(part: &V) -> Option<&V> {
+    part.get("functionResponse")
+        .or_else(|| part.get("function_response"))
+}
+
+fn take_result_id(
+    pending: &mut PendingCalls,
+    response: &Map<String, V>,
+) -> Result<String, BridgeReject> {
+    let name = response.get("name").and_then(V::as_str).unwrap_or("tool");
+    let ids = pending.get_mut(name).ok_or(INVALID_TOOL_ORDER)?;
+    let index = match response
+        .get("id")
+        .and_then(V::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => ids.iter().position(|v| v == id).ok_or(INVALID_TOOL_ORDER)?,
+        None if !ids.is_empty() => 0,
+        None => return Err(INVALID_TOOL_ORDER),
+    };
+    Ok(ids.remove(index))
+}
+
 fn push_anthropic_blocks(messages: &mut Vec<V>, role: &str, blocks: Vec<V>) {
     if blocks.is_empty() {
         return;
@@ -243,17 +321,14 @@ pub fn to_anthropic_request_from_value(
         .ok_or_else(invalid)?;
     let mut messages = Vec::new();
     let mut call_seq = 0u64;
-    let mut pending_call_ids: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
+    let mut pending_call_ids = PendingCalls::new();
 
-    for content in contents {
-        let role = match content.get("role").and_then(V::as_str) {
-            Some("model") => "assistant",
-            _ => "user",
-        };
-        let Some(parts) = content.get("parts").and_then(V::as_array) else {
-            continue;
-        };
+    for (role, parts) in upstream_turns(contents)? {
+        if function_response(&parts[0]).is_none()
+            && pending_call_ids.values().any(|ids| !ids.is_empty())
+        {
+            return Err(INVALID_TOOL_ORDER);
+        }
         let mut blocks = Vec::new();
         for part in parts {
             if part.get("thought").and_then(V::as_bool) == Some(true) {
@@ -288,26 +363,8 @@ pub fn to_anthropic_request_from_value(
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": args}));
-            } else if let Some(fr) = part
-                .get("functionResponse")
-                .or_else(|| part.get("function_response"))
-                .and_then(V::as_object)
-            {
-                let name = fr.get("name").and_then(V::as_str).unwrap_or("tool");
-                let id = fr
-                    .get("id")
-                    .and_then(V::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        pending_call_ids
-                            .get_mut(name)
-                            .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
-                    })
-                    .unwrap_or_else(|| {
-                        call_seq += 1;
-                        format!("call_{call_seq}")
-                    });
+            } else if let Some(fr) = function_response(part).and_then(V::as_object) {
+                let id = take_result_id(&mut pending_call_ids, fr)?;
                 let resp_str = fr
                     .get("response")
                     .map(|r| {
@@ -429,17 +486,14 @@ pub fn to_openai_chat_request_from_value(
         .filter(|a| !a.is_empty())
         .ok_or_else(invalid)?;
     let mut call_seq = 0u64;
-    let mut pending_call_ids: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
+    let mut pending_call_ids = PendingCalls::new();
 
-    for content in contents {
-        let role = match content.get("role").and_then(V::as_str) {
-            Some("model") => "assistant",
-            _ => "user",
-        };
-        let Some(parts) = content.get("parts").and_then(V::as_array) else {
-            continue;
-        };
+    for (role, parts) in upstream_turns(contents)? {
+        if function_response(&parts[0]).is_none()
+            && pending_call_ids.values().any(|ids| !ids.is_empty())
+        {
+            return Err(INVALID_TOOL_ORDER);
+        }
         let mut texts = Vec::new();
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
@@ -449,6 +503,14 @@ pub fn to_openai_chat_request_from_value(
             }
             if let Some(text) = part.get("text").and_then(V::as_str) {
                 if !text.is_empty() {
+                    // Chat serializes content before tool_calls, unlike ordered
+                    // Anthropic blocks. Do not move text across a call.
+                    if !tool_calls.is_empty() {
+                        return Err((
+                            "invalid_gemini_request",
+                            "Chat cannot preserve text after a function call",
+                        ));
+                    }
                     texts.push(text.to_owned());
                 }
             } else if let Some(fc) = part
@@ -479,26 +541,8 @@ pub fn to_openai_chat_request_from_value(
                     "type": "function",
                     "function": {"name": name, "arguments": args},
                 }));
-            } else if let Some(fr) = part
-                .get("functionResponse")
-                .or_else(|| part.get("function_response"))
-                .and_then(V::as_object)
-            {
-                let name = fr.get("name").and_then(V::as_str).unwrap_or("tool");
-                let id = fr
-                    .get("id")
-                    .and_then(V::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        pending_call_ids
-                            .get_mut(name)
-                            .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
-                    })
-                    .unwrap_or_else(|| {
-                        call_seq += 1;
-                        format!("call_{call_seq}")
-                    });
+            } else if let Some(fr) = function_response(part).and_then(V::as_object) {
+                let id = take_result_id(&mut pending_call_ids, fr)?;
                 let resp_str = fr
                     .get("response")
                     .map(|r| {
@@ -1061,6 +1105,176 @@ pub fn from_openai_chat_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn converted(contents: V) -> (V, V) {
+        let request = json!({"contents":contents});
+        let chat: V = serde_json::from_slice(
+            &to_openai_chat_request_from_value(&request, "demo", true).unwrap(),
+        )
+        .unwrap();
+        let ant: V = serde_json::from_slice(
+            &to_anthropic_request_from_value(&request, "demo", true).unwrap(),
+        )
+        .unwrap();
+        (chat["messages"].clone(), ant["messages"].clone())
+    }
+
+    #[test]
+    fn agy_preserves_model_text_and_next_call_after_result() {
+        for (call, result) in [
+            ("functionCall", "functionResponse"),
+            ("function_call", "function_response"),
+        ] {
+            let (chat, ant) = converted(json!([
+                {"role":"user","parts":[{"text":"ask"}]},
+                {"role":"model","parts":[{(call):{"name":"read","id":"a"}}]},
+                {"role":"model","parts":[
+                    {(result):{"name":"read","id":"a","response":"first"}},
+                    {"text":"model text"},
+                    {(call):{"name":"read","id":"b"}}
+                ]},
+                {"role":"user","parts":[{(result):{"name":"read","response":"second"}},{"text":"follow up"}]},
+                {"role":"model","parts":[{"text":"done"}]}
+            ]));
+            assert_eq!(
+                chat[2],
+                json!({"role":"tool","tool_call_id":"a","content":"first"})
+            );
+            assert_eq!(chat[3]["role"], "assistant");
+            assert_eq!(chat[3]["content"], "model text");
+            assert_eq!(chat[3]["tool_calls"][0]["id"], "b");
+            assert_eq!(
+                chat[4],
+                json!({"role":"tool","tool_call_id":"b","content":"second"})
+            );
+            assert_eq!(chat[5], json!({"role":"user","content":"follow up"}));
+            assert_eq!(chat[6], json!({"role":"assistant","content":"done"}));
+            assert_eq!(ant[2]["role"], "user");
+            assert_eq!(ant[2]["content"][0]["tool_use_id"], "a");
+            assert_eq!(ant[3]["role"], "assistant");
+            assert_eq!(ant[3]["content"][0]["text"], "model text");
+            assert_eq!(ant[3]["content"][1]["id"], "b");
+            assert_eq!(ant[4]["role"], "user");
+            assert_eq!(ant[4]["content"][0]["tool_use_id"], "b");
+            assert_eq!(ant[4]["content"][1]["text"], "follow up");
+            assert_eq!(ant[5]["role"], "assistant");
+        }
+    }
+
+    #[test]
+    fn agy_model_text_after_result_is_a_separate_assistant_turn() {
+        let (chat, ant) = converted(json!([
+            {"role":"user","parts":[{"text":"ask"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"read","id":"a"}}]},
+            {"role":"model","parts":[{"functionResponse":{"name":"read","id":"a","response":"ok"}},{"text":"reply"}]}
+        ]));
+        assert_eq!(chat[2]["role"], "tool");
+        assert_eq!(chat[3], json!({"role":"assistant","content":"reply"}));
+        assert_eq!(ant[2]["role"], "user");
+        assert_eq!(ant[2]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(ant[3]["role"], "assistant");
+        assert_eq!(ant[3]["content"][0]["text"], "reply");
+    }
+
+    #[test]
+    fn agy_parallel_results_keep_ids_in_response_order() {
+        let (chat, ant) = converted(json!([
+            {"role":"model","parts":[
+                {"functionCall":{"name":"read","id":"a"}},
+                {"functionCall":{"name":"read","id":"b"}}]},
+            {"role":"model","parts":[
+                {"functionResponse":{"name":"read","id":"b","response":"second"}},
+                {"functionResponse":{"name":"read","id":"a","response":"first"}},
+                {"text":"finished"}]}
+        ]));
+        assert_eq!(chat[1]["tool_call_id"], "b");
+        assert_eq!(chat[2]["tool_call_id"], "a");
+        assert_eq!(chat[3]["role"], "assistant");
+        assert_eq!(chat[3]["content"], "finished");
+        assert_eq!(ant[1]["content"][0]["tool_use_id"], "b");
+        assert_eq!(ant[1]["content"][1]["tool_use_id"], "a");
+        assert_eq!(ant[2]["role"], "assistant");
+        assert_eq!(ant[2]["content"][0]["text"], "finished");
+    }
+
+    #[test]
+    fn chat_rejects_text_interleaved_between_tool_calls() {
+        let request = json!({"contents":[
+            {"role":"model","parts":[
+                {"functionCall":{"name":"read","id":"a"}},
+                {"text":"between"},
+                {"functionCall":{"name":"read","id":"b"}}]}
+        ]});
+        assert!(to_openai_chat_request_from_value(&request, "demo", true).is_err());
+        let ant: V = serde_json::from_slice(
+            &to_anthropic_request_from_value(&request, "demo", true).unwrap(),
+        )
+        .unwrap();
+        let blocks = &ant["messages"][0]["content"];
+        assert_eq!(blocks[0]["id"], "a");
+        assert_eq!(blocks[1]["text"], "between");
+        assert_eq!(blocks[2]["id"], "b");
+    }
+
+    #[test]
+    fn agy_rejects_unrepresentable_result_order() {
+        let call = json!({"functionCall":{"name":"read","id":"a"}});
+        let result = json!({"functionResponse":{"name":"read","id":"a","response":"ok"}});
+        for parts in [
+            json!([{"text":"before result"},result]),
+            json!([result,{"text":"between"},result]),
+            json!([{"text":"ambiguous","functionResponse":{"id":"a"}}]),
+        ] {
+            let req = json!({"contents":[{"role":"model","parts":[call]},{"role":"model","parts":parts}]});
+            assert!(to_openai_chat_request_from_value(&req, "demo", true).is_err());
+            assert!(to_anthropic_request_from_value(&req, "demo", true).is_err());
+        }
+    }
+
+    #[test]
+    fn agy_model_role_function_response_reaches_both_upstreams() {
+        for key in ["functionResponse", "function_response"] {
+            let request = json!({"contents": [
+                {"role":"user","parts":[{"text":"read fixture"}]},
+                {"role":"model","parts":[{"functionCall":{
+                    "id":"call_test","name":"read_file","args":{}
+                }}]},
+                {"role":"model","parts":[{(key):{
+                    "id":"call_test","name":"read_file","response":{"output":"fixture_marker"}
+                }}]}
+            ]});
+            let chat: V = serde_json::from_slice(
+                &to_openai_chat_request_from_value(&request, "demo", true).unwrap(),
+            )
+            .unwrap();
+            let messages = chat["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[1]["tool_calls"][0]["id"], "call_test");
+            assert_eq!(messages[2]["role"], "tool");
+            assert_eq!(messages[2]["tool_call_id"], "call_test");
+            assert!(
+                messages[2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture_marker")
+            );
+
+            let anthropic: V = serde_json::from_slice(
+                &to_anthropic_request_from_value(&request, "demo", true).unwrap(),
+            )
+            .unwrap();
+            let result = &anthropic["messages"][2];
+            assert_eq!(result["role"], "user");
+            assert_eq!(result["content"][0]["type"], "tool_result");
+            assert_eq!(result["content"][0]["tool_use_id"], "call_test");
+            assert!(
+                result["content"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture_marker")
+            );
+        }
+    }
 
     #[test]
     fn extract_system_text_filters_thought_parts_for_both_targets() {
