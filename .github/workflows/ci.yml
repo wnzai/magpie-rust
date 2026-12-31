@@ -35,7 +35,8 @@ jobs:
         run: python3 scripts/test_check_pages_release.py
       - run: python3 -B scripts/test_site.py
       - run: python3 -B scripts/test_readme_release.py
-      - name: Verify public README downloads
+      - name: Verify public README downloads on branches and pull requests
+        if: github.ref_type != 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/readme_release.py

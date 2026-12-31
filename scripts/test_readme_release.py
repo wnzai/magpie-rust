@@ -1,6 +1,8 @@
 """Exercise release transitions offline across every translation."""
-import unittest
 import re
+import tempfile
+import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import readme_release as pins
@@ -91,6 +93,37 @@ class DownloadTest(unittest.TestCase):
         for name, text in self.files.items():
             for match in pattern.finditer(text):
                 self.assertEqual(match.group(2), match.group(3)[1:], f"{name}: release-notes label/link mismatch")
+
+
+class TagSnapshotTest(unittest.TestCase):
+    def test_tag_preflight_is_offline_and_rejects_drift_in_each_file(self):
+        files = {name: (pins.ROOT / name).read_text(encoding="utf-8")
+                 for name in pins.INSTALL_MODES}
+        stable, code = re.search(r"android-(v[\d.]+)-vc(\d+)", files["README.md"]).groups()
+        tag = "v99.1.2"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(pins.gate, {"evaluate_release_readiness": None}):
+            root = Path(tmp)
+            (root / "site").mkdir()
+            for name, text in files.items():
+                (root / name).write_text(text.replace(stable, tag), encoding="utf-8")
+            pins.check_tag(root, tag, code)
+            for name in files:
+                path = root / name
+                text = path.read_text(encoding="utf-8")
+                changes = [(f"/{tag}/scripts/install.sh", f"/{stable}/scripts/install.sh"),
+                           (f"/download/{tag}/", f"/download/{stable}/")]
+                arg = re.search(r"sh -s -- (?:--desktop )?" + re.escape(tag), text)[0]
+                changes += [(arg, arg.replace(tag, stable)), (arg, arg.removesuffix(tag))]
+                for before, after in changes:
+                    with self.subTest(name=name, before=before, after=after):
+                        self.assertIn(before, text)
+                        path.write_text(text.replace(before, after, 1), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, re.escape(name)):
+                            pins.check_tag(root, tag, code)
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, re.escape(name)):
+                    pins.check_tag(root, tag, code)
+                path.write_text(text, encoding="utf-8")
 
 
 if __name__ == "__main__":
