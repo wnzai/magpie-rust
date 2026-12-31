@@ -1,0 +1,32 @@
+name: QA MCP Hub Intel
+on:
+  push:
+    branches: [qa-mcp-hub-intel]
+permissions:
+  contents: read
+jobs:
+  mcp-hub-intel:
+    runs-on: macos-13
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c6545ea71c0ef0ca5a7114760e5d7aeb6bf4f662
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-apple-darwin
+      - name: Build fixed commit
+        run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: Run pin case and full MCP hub test
+        shell: bash
+        run: |
+          set -euo pipefail
+          qa_tmp=$(mktemp -d "${TMPDIR:-/tmp}/orca-magpie-qa-XXXX")
+          cleanup() { python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$qa_tmp"; }
+          trap cleanup EXIT HUP INT TERM
+          bin="$GITHUB_WORKSPACE/target/x86_64-apple-darwin/release/magpie-rust"
+          export PYTHONPATH="$GITHUB_WORKSPACE/tests"
+          /usr/bin/time -p python3 -IB tests/mcp_hub_pin.py "$bin"
+          /usr/bin/time -p python3 -IB tests/mcp_hub.py "$bin"
+          printf '清理：删除了 1 个临时目录，约 0 G\n'
