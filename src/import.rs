@@ -678,6 +678,7 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     let mut oauth_imported = Vec::new();
     let mut summaries = Vec::new();
     let mut partial = !warnings.is_empty();
+    let requested_entries = partial || !parsed.is_empty() || login_count > 0;
     let mut matching_routes = 0usize;
 
     // Preview and commit must make the same decisions. Commit under the registry lock.
@@ -779,6 +780,19 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
         Some(registry::update(apply)?.0)
     };
 
+    // A matching route is an idempotent skip. Keep the normal report available
+    // on stdout even when every requested entry was blocked.
+    let outcome = if !args.dry_run
+        && requested_entries
+        && matching_routes == 0
+        && imported.is_empty()
+        && overwritten.is_empty()
+        && picker_changes.is_empty()
+    {
+        Err("All requested entries were blocked. Nothing was written. Review the warnings with import-magpie --dry-run --json before retrying.".into())
+    } else {
+        Ok(())
+    };
     if args.json {
         let out = json!({
             "source": "providers.json",
@@ -805,7 +819,7 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
             "{}",
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
         );
-        return Ok(());
+        return outcome;
     }
 
     let mode = if args.dry_run { " (dry run)" } else { "" };
@@ -878,7 +892,7 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
             oauth_imported.len()
         );
     }
-    Ok(())
+    outcome
 }
 
 #[cfg(test)]

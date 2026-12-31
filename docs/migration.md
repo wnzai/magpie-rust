@@ -248,6 +248,12 @@ you need:
    not verify live availability or replace credentials. `matching_existing_routes`
    counts same-name bindings with matching identity, model list and enabled state.
 
+   If every requested entry is blocked and no picker rule changes, the normal
+   import exits with code 1. The report remains on stdout, including with
+   `--json`. A subscription without a static model list cannot create a route.
+   Verify the account's allowed models before retrying. A dry run, a matching
+   existing route or a successful partial import still returns 0 by default.
+
    Add `--reject-partial` to stop the entire write if the importer blocks or
    skips requested entries, including an existing route skipped without
    `--overwrite`. The preview still reports `partial` so you can review it.
@@ -256,6 +262,8 @@ you need:
 
    导入前先看预览。若有条目被阻止或跳过，`--reject-partial` 会取消本次整批写入。
    已匹配的订阅模型数来自本地目录，实际可用模型还需与原服务核对。
+   若所有请求的条目都被阻止且没有更新模型选择规则，普通导入会保留报告并以 1 退出。
+   缺少静态模型列表的订阅无法创建路由，请核实账号允许使用的模型后再试。
 
    Existing providers with the same name are skipped unless you pass
    `--overwrite`. The import writes only to the Magpie-Rust registry and leaves

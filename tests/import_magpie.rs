@@ -1660,6 +1660,59 @@ async fn scoped_import_checks_each_account_and_fails_closed_before_dispatch() {
     mock.abort();
 }
 
+fn run_blocked(home: &Path, args: &[&str]) -> String {
+    let out = run_bin(home, args, &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("All requested entries were blocked"));
+    assert!(error.contains("Nothing was written"));
+    assert!(!error.contains("private") && !error.contains("account-"));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn dynamic_login_alone_fails_but_does_not_prevent_a_partial_api_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = home.join("providers.json");
+    let registry = home.join(".config/magpie-rust/magpie.json");
+    let login = json!({"agent":"codex","auth":{"tokens":{
+        "access_token":"synthetic-private","account_id":"account-fixture"}}});
+    fs::write(home.join("logins.json"), json!([login]).to_string()).unwrap();
+    let cmd = ["import-magpie", "--from", source.to_str().unwrap()];
+    let apply = [&cmd[..], &["--json"]].concat();
+    let strict = [&apply[..], &["--reject-partial"]].concat();
+    let dry = [&strict[..], &["--dry-run"]].concat();
+    let preview: Value = serde_json::from_str(&run_ok(home, &dry, &[])).unwrap();
+    assert_eq!(preview["oauth_logins_found"], 1);
+    assert_eq!(preview["oauth_logins_eligible"], 0);
+    assert_eq!(preview["partial"], true);
+    assert!(!run_bin(home, &strict, &[]).status.success());
+    let report: Value = serde_json::from_str(&run_blocked(home, &apply)).unwrap();
+    assert_eq!(report["warnings"], preview["warnings"]);
+    assert_eq!(report["imported"], json!([]));
+    assert!(run_blocked(home, &cmd).contains("missing static models"));
+    assert!(!registry.exists());
+
+    fs::write(&source, "[]").unwrap();
+    run_ok(home, &[&apply[..], &["--no-logins"]].concat(), &[]);
+    assert!(!registry.exists());
+    let api = json!({"id":"office","openai":"http://127.0.0.1:9",
+        "key":"synthetic-private","models":["one"]});
+    fs::write(&source, json!([api]).to_string()).unwrap();
+    assert!(!run_bin(home, &strict, &[]).status.success());
+    assert!(!registry.exists());
+    let report: Value = serde_json::from_str(&run_ok(home, &apply, &[])).unwrap();
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["imported"], json!(["office"]));
+    let bytes = fs::read(&registry).unwrap();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["providers"].as_object().unwrap().len(), 1);
+    assert_eq!(saved["providers"]["office"]["models"], api["models"]);
+    run_ok(home, &apply, &[]);
+    assert_eq!(fs::read(&registry).unwrap(), bytes);
+}
+
 #[test]
 fn incompatible_import_is_redacted_and_global_blocks_are_atomic() {
     let home = tempfile::tempdir().unwrap();
@@ -1695,7 +1748,12 @@ fn incompatible_import_is_redacted_and_global_blocks_are_atomic() {
             .extend(patch.as_object().unwrap().clone());
         fs::write(&source, json!([copy]).to_string()).unwrap();
         for mode in [vec!["--overwrite", "--dry-run"], vec!["--overwrite"]] {
-            let out = run_ok(h, &[&args[..], &mode].concat(), &[]);
+            let command = [&args[..], &mode].concat();
+            let out = if mode.contains(&"--dry-run") {
+                run_ok(h, &command, &[])
+            } else {
+                run_blocked(h, &command)
+            };
             assert!(!out.contains("private"));
             assert!(out.contains("blocked"));
             assert_eq!(fs::read(&file).unwrap(), before);
@@ -1706,7 +1764,7 @@ fn incompatible_import_is_redacted_and_global_blocks_are_atomic() {
     run_ok(h, &["provider", "update", "p", "--models", "a"], &[]);
     let narrowed = fs::read(&file).unwrap();
     fs::write(&source, json!([route]).to_string()).unwrap();
-    assert!(run_ok(h, &[&args[..], &["--overwrite"]].concat(), &[]).contains("blocked"));
+    assert!(run_blocked(h, &[&args[..], &["--overwrite"]].concat()).contains("blocked"));
     assert_eq!(fs::read(&file).unwrap(), narrowed);
     // Restore the entire synthetic snapshot, including account ceilings.
     fs::write(&file, &before).unwrap();
@@ -1753,7 +1811,7 @@ fn login_order_never_assigns_a_different_owner_or_a_default_catalog() {
     off["on"] = json!(false);
     for data in [json!([dynamic]), json!([off]), json!([a, b]), json!([b, a])] {
         fs::write(&logins, data.to_string()).unwrap();
-        let out = run_ok(h, &cmd, &[]);
+        let out = run_blocked(h, &cmd);
         assert!(
             out.contains("blocked") && !out.contains("account-a") && !out.contains("account-b")
         );
@@ -1765,7 +1823,7 @@ fn login_order_never_assigns_a_different_owner_or_a_default_catalog() {
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(doc["providers"]["codex-oauth"]["models"], a["models"]);
     fs::write(&logins, json!([b]).to_string()).unwrap();
-    assert!(run_ok(h, &cmd, &[]).contains("blocked"));
+    assert!(run_blocked(h, &cmd).contains("blocked"));
     assert_eq!(fs::read(&registry).unwrap(), bytes);
 }
 
