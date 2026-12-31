@@ -5603,7 +5603,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             allow_5xx_replay
                         };
                         if can_failover {
-                            if subscription_failover {
+                            // The 422 quota path already recorded the correct scope.
+                            // A second subscription write would cool the whole account.
+                            if subscription_failover
+                                && !(status_code == 422 && reason == "quota_exhausted")
+                            {
                                 cool_subscription_member(
                                     &state,
                                     &cand_provider_name,

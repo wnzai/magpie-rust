@@ -181,6 +181,8 @@ enum Fault {
     TooLarge,
     StreamError,
     ToolCut,
+    Param422,
+    Param422Stream,
 }
 
 impl Fault {
@@ -204,6 +206,8 @@ impl Fault {
             Fault::BadRequest => "400",
             Fault::TooLarge => "413",
             Fault::ToolCut => "tool_cut",
+            Fault::Param422 => "param_422",
+            Fault::Param422Stream => "param_422_stream",
             Fault::StreamError => "stream_error",
         }
     }
@@ -295,6 +299,8 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
         ),
         (
             Fault::Ok
+            | Fault::Param422
+            | Fault::Param422Stream
             | Fault::ToolCut
             | Fault::StreamError
             | Fault::SlowHeaders
@@ -469,6 +475,14 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
             let fault = *f.lock().unwrap();
             match fault {
                 Fault::Ok => success(&path, &body, "sub-ok", kind == Kind::Codex),
+                Fault::Param422 | Fault::Param422Stream => {
+                    let (media, data) = if matches!(fault, Fault::Param422Stream) {
+                        ("text/event-stream", format!("event: error\ndata: {PARAM_ERROR}\n\n"))
+                    } else {
+                        ("application/json", PARAM_ERROR.to_owned())
+                    };
+                    (StatusCode::UNPROCESSABLE_ENTITY, [(header::CONTENT_TYPE, media)], Body::from(data)).into_response()
+                }
                 Fault::ToolCut => {
                     let fragment = if path.ends_with("/messages") {
                         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_a\",\"name\":\"lookup\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n"
@@ -486,7 +500,7 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
                 Fault::Budget422Stream => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     [(header::CONTENT_TYPE, "text/event-stream")],
-                    Body::from("data: {\"error\":{\"message\":\"Budget has been exceeded\"}}\n\n"),
+                    Body::from("data: {\"error\":{\"message\":\"Budget has been exceeded for sub-model\"}}\n\n"),
                 )
                     .into_response(),
                 Fault::Bad422Stream => (
@@ -957,6 +971,7 @@ async fn account_credential_and_quota_failures_move_to_the_api_key_member() {
     report(&m, cases.len(), &failures);
 }
 
+const PARAM_ERROR: &str = r#"{"error":{"type":"invalid_request_error","param":"max_tokens","message":"context budget exceeded for sub-model"}}"#;
 const BAD_FRAME: &str = "event: error\r\ndata: {\"error\":\r\ndata: {\"message\":\"Budget exceeded for context\",\"code\":\"invalid_parameter\"}}\r\n\r\n";
 
 /// A subscription that reports an exhausted budget as HTTP 422 is cooled down
@@ -969,6 +984,8 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
         (Route::Responses, "openai-responses"),
     ] {
         for (fault, expect_backup, expect_reason) in [
+            (Fault::Param422, false, ""),
+            (Fault::Param422Stream, false, ""),
             (Fault::ToolCut, false, ""),
             (Fault::Budget422, true, "quota_exhausted"),
             (Fault::Bad422, false, ""),
@@ -977,48 +994,68 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
             (Fault::StreamError, false, ""),
         ] {
             let home = tempfile::tempdir().unwrap();
-            let primary = spawn_subscription(Kind::Claude).await;
+            let kind = if protocol == "anthropic" {
+                Kind::Claude
+            } else {
+                Kind::Codex
+            };
+            let primary = spawn_subscription(kind).await;
             *primary.fault.lock().unwrap() = fault;
+            import_oauth(
+                home.path(),
+                kind,
+                "primary-key",
+                &base_url_for(kind, primary.addr),
+                "http://127.0.0.1:1/token",
+                now_s() + 7200,
+            );
             let (backup, backup_hits) = spawn_backup().await;
-            for (name, protocol, addr, model) in [
-                ("primary-key", protocol, primary.addr, "m"),
-                ("backup-key", "openai", backup, "m"),
-            ] {
-                run_ok(
-                    home.path(),
-                    &[
-                        "provider",
-                        "add",
-                        name,
-                        "--protocol",
-                        protocol,
-                        "--base-url",
-                        &format!("http://{addr}"),
-                        "--api-key",
-                        "sk-test",
-                        "--models",
-                        model,
-                    ],
-                );
-            }
             run_ok(
                 home.path(),
                 &[
-                    "group",
+                    "provider",
                     "add",
-                    "quota-422",
-                    "models=primary-key/m,backup-key/m",
-                    "routing=failover",
+                    "backup-key",
+                    "--protocol",
+                    "openai",
+                    "--base-url",
+                    &format!("http://{backup}"),
+                    "--api-key",
+                    "sk-test",
+                    "--models",
+                    "m",
                 ],
             );
+            let cfg_path = home.path().join(".config/magpie-rust/magpie.json");
+            let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+            cfg["groups"]["quota-422"] = json!({
+                "name": "quota-422", "strategy": "failover",
+                "targets": [
+                    {"provider":"primary-key", "model":SUB_MODEL},
+                    {"provider":"backup-key", "model":"m"}
+                ]
+            });
+            fs::write(cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
             let gw = Gateway::start(home.path(), &[]).await;
             let before = backup_hits.load(Ordering::SeqCst);
             let stream = matches!(
                 fault,
-                Fault::Budget422Stream | Fault::Bad422Stream | Fault::StreamError | Fault::ToolCut
+                Fault::Param422Stream
+                    | Fault::Budget422Stream
+                    | Fault::Bad422Stream
+                    | Fault::StreamError
+                    | Fault::ToolCut
             );
             let first = send(&gw, route, "group/quota-422", stream).await;
             assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+            if matches!(fault, Fault::Param422 | Fault::Param422Stream) {
+                let expected = if stream {
+                    format!("event: error\ndata: {PARAM_ERROR}\n\n")
+                } else {
+                    PARAM_ERROR.to_owned()
+                };
+                assert!(first.body == expected);
+            }
             if matches!(fault, Fault::Bad422Stream) {
                 assert!(first.body.as_bytes() == BAD_FRAME.as_bytes());
             }
@@ -1054,6 +1091,13 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
                 "fault={fault:?} cooldown state mismatch"
             );
 
+            if matches!(fault, Fault::Budget422Stream) {
+                assert_eq!(cooled.len(), 1);
+                assert_eq!(cooled[0].0, "primary-key/sub-model");
+            } else if matches!(fault, Fault::Budget422) {
+                assert_eq!(cooled.len(), 1);
+                assert_eq!(cooled[0].0, "primary-key");
+            }
             if expect_backup {
                 *primary.fault.lock().unwrap() = Fault::Ok;
                 let before = backup_hits.load(Ordering::SeqCst);

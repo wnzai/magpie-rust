@@ -261,6 +261,14 @@ pub fn plan_exhausted(text: &str) -> bool {
 }
 
 fn parameter_error(value: &Value) -> bool {
+    let error = &value["error"];
+    if error["type"] == "invalid_request_error"
+        && error["param"]
+            .as_str()
+            .is_some_and(|param| !param.trim().is_empty())
+    {
+        return true;
+    }
     [
         &value["error"]["code"],
         &value["error"]["type"],
