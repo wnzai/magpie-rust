@@ -13,7 +13,7 @@ pub type Rejection = (&'static str, u64, u64, &'static str);
 /// A task's ledger key (ID scoped by client credentials) and its raw ID.
 pub type TaskId = (Key, String);
 
-pub fn identify(headers: &HeaderMap) -> Result<Option<TaskId>, ()> {
+pub fn label(headers: &HeaderMap) -> Result<Option<String>, ()> {
     let mut values = headers
         .get_all(HEADER)
         .iter()
@@ -30,19 +30,25 @@ pub fn identify(headers: &HeaderMap) -> Result<Option<TaskId>, ()> {
     {
         return Err(());
     }
-    let label = String::from_utf8_lossy(id).into_owned();
-    Ok(Some((digest(&[&credentials(headers), id]), label)))
+    Ok(Some(String::from_utf8_lossy(id).into_owned()))
 }
 
-/// Digest of the client credentials: `Authorization` (OpenAI style) and
-/// `x-api-key` (Anthropic style).
-pub fn credentials(headers: &HeaderMap) -> Key {
+/// Share the task and duplicate budgets across clients of the same verified
+/// caller. Unmanaged clients retain their existing credential scope.
+pub fn caller_scope(headers: &HeaderMap, caller: Option<&crate::share::CallerKey>) -> Key {
+    if let Some(caller) = caller {
+        return digest(&[caller.key_hash.as_bytes()]);
+    }
     let field = |name| {
         headers
             .get(name)
             .map_or(&[][..], |value: &axum::http::HeaderValue| value.as_bytes())
     };
     digest(&[field(header::AUTHORIZATION.as_str()), field("x-api-key")])
+}
+
+pub fn scoped_id(scope: &Key, label: String) -> TaskId {
+    (digest(&[scope, label.as_bytes()]), label)
 }
 
 #[derive(Default)]
