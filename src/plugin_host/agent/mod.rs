@@ -67,6 +67,8 @@ enum Adapter {
     Agy,
     Cowork,
     Junie,
+    Workbuddy,
+    WorkbuddyAi,
     Nanobot,
     Uebox,
     Zycode,
@@ -171,6 +173,16 @@ struct Package {
     digest: &'static str,
 }
 impl Adapter {
+    fn built_in_catalog(self) -> bool {
+        matches!(self, Self::Workbuddy | Self::WorkbuddyAi)
+    }
+    fn state_id(self) -> &'static str {
+        match self {
+            Self::Workbuddy => "workbuddy",
+            Self::WorkbuddyAi => "workbuddy-ai",
+            _ => self.package().id,
+        }
+    }
     fn package(self) -> Package {
         match self {
             Self::Aider => Package {
@@ -336,6 +348,9 @@ impl Adapter {
                 entry: "./junie.agent.js",
                 digest: "c2c4da417b1d26819bbe9f0280de9e0654f8e2ac457d7eb4f6baf1fee73d134d",
             },
+            Self::Workbuddy | Self::WorkbuddyAi => {
+                unreachable!("built-in catalog adapter has no package")
+            }
             Self::Nanobot => Package {
                 id: "nanobot",
                 version: "0.1.2",
@@ -405,6 +420,9 @@ impl Adapter {
             Self::Agy => "@magpie-community/agent-agy",
             Self::Cowork => "@magpie-community/agent-cowork",
             Self::Junie => "@magpie-community/agent-junie",
+            Self::Workbuddy | Self::WorkbuddyAi => {
+                unreachable!("built-in catalog adapter has no npm package")
+            }
             Self::Nanobot => "@magpie-community/agent-nanobot",
             Self::Uebox => "@magpie-community/agent-uebox",
             Self::Nowledge => "@magpie-community/agent-nowledge-mem",
@@ -440,6 +458,8 @@ impl Adapter {
                 | Self::Lorca
                 | Self::Uebox
                 | Self::UosAi
+                | Self::Workbuddy
+                | Self::WorkbuddyAi
         )
     }
     /// Agents whose file lists the gateway's models, so connect can refresh it.
@@ -457,6 +477,8 @@ impl Adapter {
                 | Self::BestAgent
                 | Self::Cowork
                 | Self::Junie
+                | Self::Workbuddy
+                | Self::WorkbuddyAi
                 | Self::Nanobot
                 | Self::Uebox
                 | Self::UosAi
@@ -478,7 +500,7 @@ impl Adapter {
         self.reads_catalog()
     }
     fn catalog(self, reg: &crate::registry::Registry) -> Result<Value, &'static str> {
-        let mut catalog = crate::model_catalog(reg, Some(self.package().id), false, None);
+        let mut catalog = crate::model_catalog(reg, Some(self.state_id()), false, None);
         if matches!(self, Self::Reeve) {
             reeve::prices(reg, catalog["data"].as_array_mut().ok_or(IO)?);
         }
@@ -507,6 +529,8 @@ impl Adapter {
             | Self::BestAgent
             | Self::Cowork
             | Self::Junie
+            | Self::Workbuddy
+            | Self::WorkbuddyAi
             | Self::Nanobot
             | Self::Uebox
             | Self::ChatCut
@@ -580,6 +604,21 @@ impl Adapter {
             Self::Agy => (&[".gemini", "antigravity-cli"], "magpie-settings.json"),
             Self::Cowork => (&[".codely"], "ide-settings.json"),
             Self::Junie => (&[".junie", "magpie"], "connection.json"),
+            Self::Workbuddy => {
+                if let Some(raw) = std::env::var_os("WORKBUDDY_CONFIG_DIR") {
+                    let p = PathBuf::from(raw);
+                    if !p.is_absolute()
+                        || !p.starts_with(home)
+                        || p.components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err("Expected WORKBUDDY_CONFIG_DIR within the selected home".into());
+                    }
+                    return Ok(p.join("models.json"));
+                }
+                (&[".workbuddy"], "models.json")
+            }
+            Self::WorkbuddyAi => (&[".workbuddy-ai"], "models.json"),
             Self::Nanobot => (&[".nanobot"], "config.json"),
             Self::Uebox => {
                 let override_dir = std::env::var_os("UEBOX_USER_DATA").filter(|x| !x.is_empty());
@@ -747,7 +786,12 @@ impl Adapter {
             Self::UosAi => unreachable!(),
             Self::Meowcode => meowcode::edit(input, addr, model, rows),
             Self::Agy => Err("AGY requires the base settings".into()),
-            Self::Cowork | Self::Junie | Self::Nowledge | Self::Zycode => {
+            Self::Cowork
+            | Self::Junie
+            | Self::Workbuddy
+            | Self::WorkbuddyAi
+            | Self::Nowledge
+            | Self::Zycode => {
                 unreachable!("catalog adapters use multi-file path")
             }
             Self::ChatCut | Self::OpenFish => desktop::edit(self, input, addr, model, rows),
@@ -1056,6 +1100,12 @@ pub(crate) enum Agent {
     /// Use the static adapter for Junie CLI.
     #[command(subcommand)]
     Junie(Action),
+    /// Configure WorkBuddy's local model picker.
+    #[command(name = "workbuddy", subcommand)]
+    Workbuddy(Action),
+    /// Configure WorkBuddy AI's local model picker.
+    #[command(name = "workbuddy-ai", subcommand)]
+    WorkbuddyAi(Action),
     /// Use the static adapter for nanobot.
     #[command(subcommand)]
     Nanobot(Action),
@@ -1247,7 +1297,7 @@ pub(super) fn install_hint(report: &Value) -> Option<String> {
     };
     Some(format!(
         "Review the package, then run magpie-rust agent {} preview{model}. The built-in adapter does not execute JavaScript.",
-        kind.package().id
+        kind.state_id()
     ))
 }
 
@@ -1310,7 +1360,9 @@ fn execute(kind: Adapter, action: Action, home: &Path) -> Result<Value, String> 
         return Err("expected an existing absolute home directory".into());
     }
     if let Action::Preview(t) | Action::Connect(t) = &action {
-        verify(kind)?;
+        if !kind.built_in_catalog() {
+            verify(kind)?;
+        }
         match (kind.connect_only(), t.model.as_deref()) {
             (true, None) => {}
             (true, Some(_)) => {
@@ -1356,11 +1408,14 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
         return zycode::apply_entry(action, home, rows);
     }
     let path = kind.config(home)?;
-    if matches!(kind, Adapter::Cowork | Adapter::Junie) {
+    if matches!(
+        kind,
+        Adapter::Cowork | Adapter::Junie | Adapter::Workbuddy | Adapter::WorkbuddyAi
+    ) {
         if matches!(kind, Adapter::Cowork) {
             config_home_matches(home, "CODELY_CLI_HOME", ".codely")?
-        } else {
-            config_home_matches(home, "JUNIE_HOME", ".junie")?
+        } else if matches!(kind, Adapter::Junie) {
+            config_home_matches(home, "JUNIE_HOME", ".junie")?;
         }
         return catalog_agents::apply(kind, action, home, rows);
     }
@@ -1401,7 +1456,7 @@ fn apply_at(
     rows: &[Value],
     active_gateway: impl Fn() -> Option<SocketAddr>,
 ) -> Result<Value, String> {
-    let id = kind.package().id;
+    let id = kind.state_id();
     let path = path.to_owned();
     let backup = home.join(format!(".magpie-rust-{id}.restore.json"));
     let preview = matches!(action, Action::Preview(_));
@@ -1721,6 +1776,7 @@ fn apply_at(
                 Adapter::Agy=>"Restart agy",
                 Adapter::Cowork=>"Restart Cowork",
                 Adapter::Junie=>"Restart Junie",
+                Adapter::Workbuddy | Adapter::WorkbuddyAi=>"Restart WorkBuddy",
                 Adapter::Nanobot=>"Restart nanobot",
                 Adapter::Uebox=>"Restart UEBox",
                 Adapter::Nowledge=> unreachable!(),
@@ -1978,6 +2034,8 @@ pub(crate) fn run(agent: Agent, home: Option<PathBuf>) -> Result<(), String> {
         Agent::Agy(AgyAction::Run{args}) =>return agy::launch(&home.or_else(std::env::home_dir).ok_or("set --home")?,args), Agent::Agy(AgyAction::Config(a)) => (Adapter::Agy, a),
         Agent::Cowork(a) => (Adapter::Cowork, a),
         Agent::Junie(a) => (Adapter::Junie, a),
+        Agent::Workbuddy(a) => (Adapter::Workbuddy, a),
+        Agent::WorkbuddyAi(a) => (Adapter::WorkbuddyAi, a),
         Agent::Nanobot(a) => (Adapter::Nanobot, a),
         Agent::Uebox(a) => (Adapter::Uebox, a),
         Agent::NowledgeMem(options) => return nowledge::run(options, home.or_else(std::env::home_dir).ok_or(IO)?),

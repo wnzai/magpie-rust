@@ -611,3 +611,108 @@ async fn kimi_count_tokens_handles_tools_and_never_contacts_the_upstream() {
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     task.abort();
 }
+
+#[tokio::test]
+async fn workbuddy_pickers_drive_real_gateway_and_preserve_native_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = tmp.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let app=Router::new().route("/v1/chat/completions",post(|headers:HeaderMap,Json(body):Json<Value>|async move{
+        assert_eq!(headers["authorization"],"Bearer synthetic");
+        Json(json!({"id":"c1","object":"chat.completion","model":body["model"],"choices":[{"index":0,"message":{"role":"assistant","content":body["model"]},"finish_reason":"stop"}]}))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    run_ok(
+        h,
+        &[
+            "provider",
+            "add",
+            "demo",
+            "--base-url",
+            &format!("http://{upstream}"),
+            "--api-key",
+            "synthetic",
+            "--models",
+            "alpha,beta",
+        ],
+        &[],
+    );
+    let gw = RunningGateway::start(h, &[], &[]).await;
+    let addr = gw.addr.to_string();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let custom = h.join("custom");
+    let envs = [("WORKBUDDY_CONFIG_DIR", custom.to_str().unwrap())];
+    for (agent, dir, model) in [
+        ("workbuddy", custom.clone(), "alpha"),
+        ("workbuddy-ai", h.join(".workbuddy-ai"), "beta"),
+    ] {
+        let path = dir.join("models.json");
+        let invoke = |action: &str| {
+            let mut args = vec!["--home", h.to_str().unwrap(), "agent", agent, action];
+            if matches!(action, "preview" | "connect") {
+                args.extend(["--listen", &addr]);
+            }
+            run_ok(h, &args, &envs)
+        };
+        invoke("preview");
+        assert!(!path.exists());
+        invoke("connect");
+        assert!(invoke("status").contains("configured"));
+        let mut entries: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entry = entries
+            .iter()
+            .find(|v| v["id"] == format!("demo/{model}"))
+            .unwrap();
+        assert_eq!(
+            entry["url"],
+            format!("http://{addr}/agent/{agent}/v1/chat/completions")
+        );
+        let reply: Value = client
+            .post(entry["url"].as_str().unwrap())
+            .bearer_auth(entry["apiKey"].as_str().unwrap())
+            .json(&json!({"model":entry["id"],"messages":[{"role":"user","content":"echo"}]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply["choices"][0]["message"]["content"], model);
+        let original = entries[0]["url"].clone();
+        entries[0]["url"] = json!("http://localhost:1234/user");
+        let changed = serde_json::to_vec(&entries).unwrap();
+        std::fs::write(&path, &changed).unwrap();
+        assert!(
+            !run_cli(
+                h,
+                &["--home", h.to_str().unwrap(), "agent", agent, "disconnect"],
+                &envs
+            )
+            .status
+            .success()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        entries[0]["url"] = original;
+        entries[0]["apiKey"] = json!("native-encrypted");
+        entries.push(json!({"id":"mine"}));
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({"models":entries})).unwrap(),
+        )
+        .unwrap();
+        invoke("disconnect");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
+            json!({"models":[{"id":"mine"}]})
+        );
+    }
+    server.abort();
+}
