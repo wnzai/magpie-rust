@@ -1,7 +1,7 @@
 //! Explicit Messages <-> Chat and Messages <-> Responses adapters. Unknown semantics fail closed.
 pub mod responses_chat;
 
-use crate::{sessions::SessionStore, usage::Chunk, *};
+use crate::{sessions::HistoryReader, usage::Chunk, *};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::Value as V;
 use std::{borrow::Cow, fmt::Write as _, io};
@@ -4438,7 +4438,7 @@ pub fn responses_request(bytes: &Bytes) -> Result<(Bytes, bool), ResponsesReject
 /// against the local gateway `SessionStore`.
 pub fn responses_request_with_sessions(
     bytes: &Bytes,
-    sessions: Option<&SessionStore>,
+    sessions: Option<&mut HistoryReader<'_>>,
 ) -> Result<(Bytes, bool), ResponsesReject> {
     let v: V = serde_json::from_slice(bytes).map_err(|_| {
         (
@@ -4451,7 +4451,7 @@ pub fn responses_request_with_sessions(
 
 pub fn responses_request_with_sessions_from_value(
     v: &V,
-    sessions: Option<&SessionStore>,
+    sessions: Option<&mut HistoryReader<'_>>,
 ) -> Result<(Bytes, bool), ResponsesReject> {
     let invalid = || {
         (
