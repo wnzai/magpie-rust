@@ -240,6 +240,23 @@ you need:
    magpie-rust import-magpie --no-logins
    ```
 
+   Run `import-magpie --dry-run --json` against the intended destination first.
+   `oauth_logins_found` counts source entries read, while `oauth_logins_eligible`
+   counts entries accepted for import planning. For a single dynamic login,
+   `dynamic_login_existing_model_count` reports the local catalog size only if
+   exactly one enabled subscription matches its account and endpoint. It does
+   not verify live availability or replace credentials. `matching_existing_routes`
+   counts same-name bindings with matching identity, model list and enabled state.
+
+   Add `--reject-partial` to stop the entire write if the importer blocks or
+   skips requested entries, including an existing route skipped without
+   `--overwrite`. The preview still reports `partial` so you can review it.
+   This guard covers the importer's supported inputs. Check groups, client
+   bindings, account permissions and real model availability separately.
+
+   导入前先看预览。若有条目被阻止或跳过，`--reject-partial` 会取消本次整批写入。
+   已匹配的订阅模型数来自本地目录，实际可用模型还需与原服务核对。
+
    Existing providers with the same name are skipped unless you pass
    `--overwrite`. The import writes only to the Magpie-Rust registry and leaves
    the original Magpie files untouched. Because the registry can store
