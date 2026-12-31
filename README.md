@@ -341,11 +341,14 @@ magpie-rust provider test my-provider --model my-model --key-slot 2 --online
 ```
 
 Online testing requires one loopback-only gateway on Unix and an owner-only
-locked live registration. The CLI authenticates with the local control token
+locked live registration. On Windows, `--online` reports unsupported without
+dispatching a request. Standalone testing and live status remain available.
+The CLI authenticates with the local control token
 and sends only the provider ID, model ID and slot number. The gateway resolves
 the saved key, applies its live limits and cooldowns, and records the attempt
 once in its own ledger. A 429 with Retry-After can cool the tested slot. Only
 one test runs at a time. Normal traffic continues while a test runs.
+Both modes enforce the original account's model permissions for imported providers.
 
 An older, ambiguous or unprotected gateway reports online testing as unsupported.
 Sharing, required local caller keys, privacy mode and middleware disable online

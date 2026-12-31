@@ -5515,6 +5515,27 @@ async fn provider_connection_test_pins_a_saved_slot_and_accounts_for_one_attempt
     let active = probe("pool", "fixture-model", "1", &[]);
     assert!(!active.status.success());
     assert!(String::from_utf8_lossy(&active.stderr).contains("inactive gateway"));
+    #[cfg(windows)]
+    {
+        let online = run_bin(
+            magpie_bin(),
+            home.path(),
+            &[
+                "provider", "test", "pool", "--online", "--model", "fixture-model", "--key-slot", "1",
+            ],
+            &[],
+        );
+        assert!(!online.status.success());
+        assert!(online.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&online.stderr).contains("unsupported"));
+        let response = http_client()
+            .post(gateway.url("/api/provider/test"))
+            .json(&json!({"provider":"pool","model":"fixture-model","key_slot":1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
     drop(gateway);
 
     run_ok(
