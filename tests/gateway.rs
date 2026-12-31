@@ -3216,7 +3216,10 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
         assert_eq!(res.status(), 200);
     }
     for (user, expected) in [("synthetic", 400), ("other", 503)] {
-        let res = send(short.clone(), 256, false)
+        let res = http
+            .post(gateway.url("/v1/responses"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(format!("{short:256}"))
             .bearer_auth(user)
             .header("x-magpie-task-id", "shared")
             .send()
