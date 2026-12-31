@@ -289,20 +289,38 @@ async fn online_provider_test_is_authenticated_pinned_and_accounted_once() {
             .unwrap(),
         (1, "fixture-model".into(), true)
     );
+    // The online test outlives the caller. Its journal row is visible before
+    // flush finishes and the exclusive test lock is dropped. Slot zero can
+    // only fail locally, so it can observe admission without billing a probe.
+    let admission = || async {
+        let response = request()
+            .header("x-magpie-local-token", token)
+            .json(&json!({"provider":"pool","model":"fixture-model","key_slot":0}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        response.json::<Value>().await.unwrap()
+    };
+    assert_eq!(admission().await["error"], "connection test already active");
     disconnected.abort();
     assert!(disconnected.await.unwrap_err().is_cancelled());
     release.notify_one();
     let journal = home.path().join(".config/magpie-rust/usage.jsonl");
     timeout(Duration::from_secs(5), async {
         loop {
-            if fs::read_to_string(&journal).is_ok_and(|text| text.lines().count() == 9) {
-                break;
+            match admission().await["error"].as_str() {
+                Some("invalid API key slot") => break,
+                Some("connection test already active") => {}
+                _ => panic!("unexpected connection test admission result"),
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
     .unwrap();
+    assert_eq!(fs::read_to_string(&journal).unwrap().lines().count(), 9);
+    assert!(received.try_recv().is_err());
     for (code, slot) in [(503, 1), (202, 2), (203, 1), (429, 1)] {
         mode.store(code, Ordering::Relaxed);
         let output = probe(home.path(), "fixture-model", &slot.to_string());

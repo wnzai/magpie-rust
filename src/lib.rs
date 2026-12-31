@@ -350,7 +350,7 @@ struct Config {
     /// Allow keyed writes to fail over only when every target shares deduplication.
     #[arg(long, env = "MAGPIE_RUST_SHARED_IDEMPOTENCY", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     shared_idempotency: bool,
-    /// Explicitly allow group POST requests to fail over on ambiguous 5xx / timeout errors
+    /// Explicitly allow group POST failover on 5xx, timeouts or disconnects before headers
     /// without an Idempotency-Key (may double-bill if the first upstream already processed it).
     #[arg(long, env = "MAGPIE_RUST_FAILOVER_ON_5XX", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     failover_on_5xx: bool,
@@ -1454,6 +1454,7 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "plugin_redirect" => "the plugin gateway returned an HTTP redirect, which Magpie-Rust refuses (502 Bad Gateway).".to_owned(),
         "invalid_bridge_json" => "the upstream returned a JSON response that could not be translated for this protocol (502 Bad Gateway).".to_owned(),
         "all_accounts_in_cooldown" => "all eligible accounts are cooling down; retry after Retry-After.".to_owned(),
+        "upstream_disconnected_before_headers" => "the upstream disconnected before response headers arrived. It may have processed the request. Check its status before retrying.".to_owned(),
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
         "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
         "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
@@ -1600,6 +1601,7 @@ fn static_reason(reason: &str) -> &'static str {
         "invalid_bridge_json",
         "all_accounts_in_cooldown",
         "upstream_request_failed",
+        "upstream_disconnected_before_headers",
         "unsupported_request_encoding",
         "invalid_request_zstd",
         "request_decoder_busy",
@@ -3668,6 +3670,88 @@ fn caller_quota_exceeded(
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BRIDGE_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+// Called only on send() failures, never after accepting response headers.
+// Do not log reqwest's source text: it can contain the request URL.
+fn send_failure(err: &reqwest::Error) -> &'static str {
+    if err.is_connect() {
+        return "connection_failed";
+    }
+    if err.is_timeout() {
+        return "timeout";
+    }
+    let mut cause = std::error::Error::source(err);
+    while let Some(e) = cause {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+        if e.downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+            || e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+                )
+            })
+        {
+            return "disconnect_before_headers";
+        }
+        cause = e.source();
+    }
+    "request_failed"
+}
+
+// A lost response does not prove the service never received the POST.
+// Use exactly the same replay permission as for an ambiguous header timeout.
+fn may_switch_after_send(err: &reqwest::Error, can_replay: bool) -> bool {
+    err.is_connect()
+        || (can_replay && (err.is_timeout() || send_failure(err) == "disconnect_before_headers"))
+}
+
+fn send_failure_response(
+    reason: &'static str,
+    mode: Option<bridge::Mode>,
+    members: usize,
+    attempts: u32,
+    limit: u64,
+    blocked: bool,
+) -> Response {
+    let disconnected = reason == "upstream_disconnected_before_headers";
+    let mut response = if let Some(mode) = mode {
+        if !disconnected {
+            return bridge::diagnostic(
+                mode,
+                StatusCode::BAD_GATEWAY,
+                "upstream_connection_failed",
+                "could not reach the upstream. Check the provider address and network, then retry.",
+                members,
+            );
+        }
+        bridge::diagnostic(
+            mode,
+            StatusCode::BAD_GATEWAY,
+            reason,
+            &message(reason, attempts.into(), limit),
+            members,
+        )
+    } else {
+        failure(
+            StatusCode::BAD_GATEWAY,
+            reason,
+            attempts.into(),
+            limit,
+            "attempts",
+        )
+    };
+    response
+        .headers_mut()
+        .insert("x-should-retry", HeaderValue::from_static("false"));
+    if disconnected && blocked {
+        response.headers_mut().insert(
+            "x-magpie-failover-skipped",
+            HeaderValue::from_static("disconnect_before_headers:requires_replay_permission"),
+        );
+    }
+    response
+}
+
 fn log_attempt(member: &str, attempt: u32, result: Result<&reqwest::Response, &str>) {
     let (status, media, failure) = match result {
         Ok(r) => {
@@ -3685,7 +3769,7 @@ fn log_attempt(member: &str, attempt: u32, result: Result<&reqwest::Response, &s
         Err(reason) => (None, "none".to_owned(), Some(reason)),
     };
     paths::write_stderr_line(
-        json!({"event":"upstream_attempt","member":member,"attempt":attempt,"status":status,"content_type":media,"failure":failure}),
+        json!({"event":"upstream_attempt","time_unix_ms":share::now_unix_ms(),"member":member,"attempt":attempt,"status":status,"content_type":media,"failure":failure}),
     );
 }
 
@@ -5582,13 +5666,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     log_attempt(
                         &cand_provider_name,
                         attempts,
-                        result.as_ref().map_err(|e| {
-                            if e.is_connect() {
-                                "connection_failed"
-                            } else {
-                                "request_failed"
-                            }
-                        }),
+                        result.as_ref().map_err(send_failure),
                     );
                     result
                 }
@@ -6482,16 +6560,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             .map(|off| idx + 1 + off)
                     };
                     if let Some(next_i) = next_distinct_idx
-                        && (err.is_connect()
-                            || ((allow_5xx_replay || subscription_failover) && err.is_timeout()))
+                        && may_switch_after_send(&err, allow_5xx_replay || subscription_failover)
                     {
                         let next_cand = &prepared[next_i];
                         let reason = if proxy_unreachable.is_some() {
                             "upstream_proxy_unreachable"
                         } else if err.is_timeout() {
                             "timeout"
-                        } else {
+                        } else if err.is_connect() {
                             "connect_failed"
+                        } else {
+                            "disconnect_before_headers"
                         };
                         // A dead proxy is the way out, not the account.
                         if subscription_failover && proxy_unreachable.is_none() {
@@ -6530,6 +6609,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         "upstream_proxy_unreachable"
                     } else if err.is_connect() {
                         "upstream_connect_failed"
+                    } else if send_failure(&err) == "disconnect_before_headers" {
+                        "upstream_disconnected_before_headers"
                     } else {
                         "upstream_request_failed"
                     };
@@ -6555,21 +6636,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             u64::from(attempt_limit) * total_targets as u64,
                         );
                     }
-                    if let Some(mode) = cand_mode {
-                        return bridge::diagnostic(
-                            mode,
-                            StatusCode::BAD_GATEWAY,
-                            "upstream_connection_failed",
-                            "could not reach the upstream. Check the provider address and network, then retry.",
-                            group_members,
-                        );
-                    }
-                    return failure(
-                        StatusCode::BAD_GATEWAY,
+                    return send_failure_response(
                         reason,
-                        attempts.into(),
+                        cand_mode,
+                        group_members,
+                        attempts,
                         u64::from(attempt_limit) * total_targets as u64,
-                        "attempts",
+                        next_distinct_idx.is_some() && !allow_5xx_replay && !subscription_failover,
                     );
                 }
             }
@@ -6960,13 +7033,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     log_attempt(
                         &target.origin().ascii_serialization(),
                         attempts,
-                        result.as_ref().map_err(|e| {
-                            if e.is_connect() {
-                                "connection_failed"
-                            } else {
-                                "request_failed"
-                            }
-                        }),
+                        result.as_ref().map_err(send_failure),
                     );
                     result
                 }
@@ -7445,15 +7512,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         &unreachable_proxies,
                     );
                     if let Some((next_slot, next_url)) = next_candidate
-                        && (err.is_connect() || (replay && err.is_timeout()))
+                        && may_switch_after_send(&err, replay)
                     {
                         did_failover = true;
                         let reason = if proxy_unreachable.is_some() {
                             "upstream_proxy_unreachable"
                         } else if err.is_timeout() {
                             "timeout"
-                        } else {
+                        } else if err.is_connect() {
                             "connect_failed"
+                        } else {
+                            "disconnect_before_headers"
                         };
                         let origin = target.origin().ascii_serialization();
                         last_failover_from = Some(origin.clone());
@@ -7499,6 +7568,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         "upstream_proxy_unreachable"
                     } else if err.is_connect() {
                         "upstream_connect_failed"
+                    } else if send_failure(&err) == "disconnect_before_headers" {
+                        "upstream_disconnected_before_headers"
                     } else {
                         "upstream_request_failed"
                     };
@@ -7539,21 +7610,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             u64::from(attempt_limit) * total_targets as u64,
                         );
                     }
-                    if let Some(mode) = active_mode {
-                        return bridge::diagnostic(
-                            mode,
-                            StatusCode::BAD_GATEWAY,
-                            "upstream_connection_failed",
-                            "could not reach the upstream. Check the provider address and network, then retry.",
-                            group_members,
-                        );
-                    }
-                    return failure(
-                        StatusCode::BAD_GATEWAY,
+                    return send_failure_response(
                         reason,
-                        attempts.into(),
+                        active_mode,
+                        group_members,
+                        attempts,
                         u64::from(attempt_limit) * total_targets as u64,
-                        "attempts",
+                        next_candidate.is_some() && !replay,
                     );
                 }
             }
