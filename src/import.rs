@@ -41,6 +41,9 @@ pub struct ImportMagpieArgs {
     /// Preview providers that would be imported without writing `magpie.json`.
     #[arg(long)]
     pub dry_run: bool,
+    /// Refuse to write if any requested entry is blocked or skipped.
+    #[arg(long)]
+    pub reject_partial: bool,
     /// Overwrite existing providers in `magpie.json` when names collide.
     #[arg(long)]
     pub overwrite: bool,
@@ -576,7 +579,13 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     };
 
     let blocked_logins = !warnings.is_empty();
+    let mut login_count = 0usize;
+    let mut dynamic_scope = None;
+    let mut existing_subscription = None;
     let mut oauth_logins_parsed = 0usize;
+    if !args.no_logins && args.logins.is_some() && !has_oauth_logins {
+        return Err("Explicit logins.json was not found. No changes written.".into());
+    }
     if !args.no_logins
         && let Some(lp) = logins_path.as_deref().filter(|p| p.is_file())
     {
@@ -592,6 +601,7 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
             .as_array()
             .or_else(|| raw["logins"].as_array())
             .ok_or("invalid login data")?;
+        login_count = entries.len();
         let (login_models, login_caps) = entries
             .first()
             .and_then(Value::as_object)
@@ -622,7 +632,18 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
                     .iter()
                     .any(|k| v.get(*k).is_some())
             });
-        if ambiguous {
+        if entries.len() == 1
+            && entries[0].get("models").is_none()
+            && let [dynamic] = login_providers.as_slice()
+            && dynamic
+                .oauth
+                .as_ref()
+                .and_then(|o| o.effective_account_id())
+                .is_some()
+        {
+            dynamic_scope = Some(registry::ImportScope::new(dynamic));
+        }
+        if ambiguous && !entries.is_empty() {
             warnings.push("Subscription migration blocked: missing static models, ambiguous account ownership or unsupported login scope; import separately with verified permissions.".into());
         }
         for mut lp_prov in login_providers.into_iter().filter(|_| !ambiguous) {
@@ -656,11 +677,28 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
     let mut skipped = Vec::new();
     let mut oauth_imported = Vec::new();
     let mut summaries = Vec::new();
+    let mut partial = !warnings.is_empty();
+    let mut matching_routes = 0usize;
 
     // Preview and commit must make the same decisions. Commit under the registry lock.
     let apply = |reg: &mut registry::Registry| -> Result<(bool, ()), String> {
+        // A matching local subscription is useful for migration planning only.
+        // Never replace an existing login or assume its catalog matches a dynamic one.
+        if let Some(scope) = dynamic_scope.as_ref() {
+            let mut matches = reg
+                .providers
+                .values()
+                .filter(|p| p.enabled && p.oauth.is_some() && scope.matches(p));
+            if let Some(p) = matches.next()
+                && matches.next().is_none()
+            {
+                existing_subscription = Some(p.models.len());
+            }
+        }
+        let before_picker = warnings.len();
         picker_changes =
             crate::visibility::merge(&mut reg.model_pickers, rules, args.overwrite, &mut warnings);
+        partial |= warnings.len() != before_picker;
         let mut dirty = !picker_changes.is_empty();
         for (index, provider) in parsed.into_iter().enumerate() {
             let name = provider.name.clone();
@@ -683,6 +721,9 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
                             .get(&name)
                             .is_some_and(|old| old != &scope)
                 });
+            if existed && !conflict {
+                matching_routes += 1;
+            }
             if conflict {
                 warnings.push("Existing route blocked: account, endpoint, enabled state or manual catalog differs; registry entry preserved.".into());
             }
@@ -725,6 +766,10 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
                 dirty = true;
             }
         }
+        partial |= !skipped.is_empty() || login_count != oauth_imported.len();
+        if args.reject_partial && partial && !args.dry_run {
+            return Err("Import stopped before writing: requested entries were blocked or skipped. Review import-magpie --dry-run --json.".into());
+        }
         Ok((dirty, ()))
     };
     let saved_path = if args.dry_run {
@@ -748,7 +793,11 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
             "skipped": skipped,
             "warnings": warnings,
             "oauth_logins_detected": has_oauth_logins,
-            "oauth_logins_found": oauth_logins_parsed,
+            "oauth_logins_found": login_count,
+            "oauth_logins_eligible": oauth_logins_parsed,
+            "matching_existing_routes": matching_routes,
+            "dynamic_login_existing_model_count": existing_subscription,
+            "partial": partial,
             "oauth_logins_imported": oauth_imported,
             "providers": summaries,
         });
@@ -761,6 +810,14 @@ pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> 
 
     let mode = if args.dry_run { " (dry run)" } else { "" };
     println!("Magpie-Rust import-magpie{mode}: providers.json");
+    if partial {
+        println!("  Partial import: some entries were blocked or skipped.");
+    }
+    if let Some(n) = existing_subscription {
+        println!(
+            "  Existing subscription account matches ({n} local models). Dynamic model availability is unverified. No login replaced."
+        );
+    }
     if summaries.is_empty() {
         println!("  (no importable providers found)");
     } else {
