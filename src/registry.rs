@@ -21,6 +21,7 @@ use serde_json::{Value, json, value::RawValue};
 use crate::{setup, upstream_url};
 
 mod edit;
+pub(crate) use edit::codex_catalog::import_codex;
 
 const SCHEMA_VERSION: u32 = 1;
 const AGENTS: &[&str] = &["claude", "codex", "opencode", "gemini"];
@@ -630,6 +631,9 @@ impl Profile {
 pub struct ImportScope {
     models: std::collections::BTreeSet<String>,
     binding: [u8; 32],
+    // A live first import grants only the access token actually checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_token: Option<[u8; 32]>,
     enabled: bool,
 }
 
@@ -660,11 +664,18 @@ impl ImportScope {
         Self {
             models: p.models.iter().cloned().collect(),
             binding: Self::identity(p),
+            checked_token: None,
             enabled: p.enabled,
         }
     }
     pub(crate) fn matches(&self, p: &Provider) -> bool {
         self.binding == Self::identity(p)
+            && self.checked_token.is_none_or(|expected| {
+                p.oauth
+                    .as_ref()
+                    .and_then(|o| o.effective_access_token())
+                    .is_some_and(|token| hash_bytes(token.as_bytes()) == expected)
+            })
     }
 }
 
@@ -2380,7 +2391,11 @@ pub fn save_to_path(path: &Path, reg: &Registry) -> Result<PathBuf, String> {
 fn write_document(path: &Path, document: &impl Serialize) -> Result<PathBuf, String> {
     let mut data = serde_json::to_vec_pretty(document).map_err(|e| e.to_string())?;
     data.push(b'\n');
-    let (tmp, target) = crate::paths::prepare_write(path, &data, Some(0o600))
+    write_registry_bytes(path, &data)
+}
+
+fn write_registry_bytes(path: &Path, data: &[u8]) -> Result<PathBuf, String> {
+    let (tmp, target) = crate::paths::prepare_write(path, data, Some(0o600))
         .map_err(|e| crate::paths::display_io_error(&e, path))?;
     retry_persist_loop(
         tmp,

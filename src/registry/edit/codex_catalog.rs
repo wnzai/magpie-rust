@@ -1,8 +1,10 @@
 use super::*;
+mod first_import;
 use crate::oauth::{
     CODEX_DEFAULT_BASE_URL, CODEX_DEFAULT_CLIENT_ID, CODEX_DEFAULT_TOKEN_URL, CachedOAuthEntry,
     OAuthProviderKind, decode_jwt_payload, extract_jwt_exp, now_unix_s,
 };
+pub(crate) use first_import::import_codex;
 use reqwest::{StatusCode, header};
 use std::collections::HashSet;
 
@@ -149,18 +151,31 @@ fn principal(p: &Provider) -> std::result::Result<(String, String), &'static str
 }
 
 fn fetch_official(p: &Provider, version: &str) -> std::result::Result<Listed, String> {
+    Catalog::listed(&official_bytes(p, version)?)
+}
+
+fn official_bytes(p: &Provider, version: &str) -> std::result::Result<Vec<u8>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "Cannot start the Codex catalog HTTP client.")?;
-    runtime.block_on(fetch_at(
+    runtime.block_on(fetch_bytes(
         p,
         version,
         &format!("{CODEX_DEFAULT_BASE_URL}/models"),
     ))
 }
 
+#[cfg(test)]
 async fn fetch_at(p: &Provider, version: &str, url: &str) -> std::result::Result<Listed, String> {
+    Catalog::listed(&fetch_bytes(p, version, url).await?)
+}
+
+async fn fetch_bytes(
+    p: &Provider,
+    version: &str,
+    url: &str,
+) -> std::result::Result<Vec<u8>, String> {
     const MAX_BYTES: usize = 16 * 1024 * 1024;
     const UNAVAILABLE: &str = "Cannot read the official Codex model catalog.";
     let oauth = p.oauth.as_ref().ok_or(UNAVAILABLE)?;
@@ -236,7 +251,7 @@ async fn fetch_at(p: &Provider, version: &str, url: &str) -> std::result::Result
         }
         body.extend_from_slice(&chunk);
     }
-    Catalog::listed(&body)
+    Ok(body)
 }
 
 fn fingerprint(

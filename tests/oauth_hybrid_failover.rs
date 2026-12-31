@@ -545,6 +545,21 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
     .await;
     let client = http_client();
 
+    // Some requests may reach the gateway after the first failed refresh
+    // has already cooled the subscription. Require a concrete skip in that
+    // case, not a failover event for a refresh they never attempted.
+    fn assert_cooled_skip(headers: &reqwest::header::HeaderMap) {
+        assert!(!headers.contains_key("x-magpie-failover-reason"));
+        let seconds = headers["x-magpie-skipped-targets"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("codex-oauth:cooldown_")
+            .and_then(|s| s.strip_suffix('s'))
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("expected the cooled Codex subscription to be skipped");
+        assert!((1..=1800).contains(&seconds));
+    }
+
     // Case A: 64 concurrent requests hitting 503 (60ms) -> strictly 1 refresh hit and fast failover!
     let t0 = Instant::now();
     let mut handles = Vec::with_capacity(64);
@@ -560,15 +575,24 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK);
             assert_eq!(r.headers()["x-magpie-provider"], "openai-backup");
-            assert_eq!(
-                r.headers()["x-magpie-failover-reason"],
-                "oauth_refresh_failed"
-            );
+            if let Some(reason) = r.headers().get("x-magpie-failover-reason") {
+                assert_eq!(reason, "oauth_refresh_failed");
+                assert_eq!(r.headers()["x-magpie-failover-from"], "codex-oauth");
+                true
+            } else {
+                assert_cooled_skip(r.headers());
+                false
+            }
         }));
     }
+    let mut saw_refresh_failure = false;
     for h in handles {
-        h.await.unwrap();
+        saw_refresh_failure |= h.await.unwrap();
     }
+    assert!(
+        saw_refresh_failure,
+        "no request reported the refresh failure"
+    );
     let burst_503_ms = t0.elapsed().as_millis();
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -580,7 +604,7 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
         "coalesced 503 failover should finish quickly (got {burst_503_ms} ms)"
     );
 
-    // Case B: Case A cooled the subscription member for 1 minute, so this request
+    // Case B: Case A cooled the subscription member, so this request
     // legitimately skips refresh and fails over directly to the API-key member.
     // The cooldown is intentional: repeated requests must not hammer a failed
     // subscription credential while it is cooling down.
@@ -594,6 +618,7 @@ async fn stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secr
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()["x-magpie-provider"], "openai-backup");
+    assert_cooled_skip(r.headers());
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,

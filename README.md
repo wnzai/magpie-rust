@@ -146,6 +146,20 @@ Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [Source comparison](https://g
 | MCP and Library | Partial | Native Rust `mcp serve` stdio router, optional loopback `mcp hub`, `--on-demand`, `mcp doctor --probe`, `mcp pin`, `mcp-client` (6 clients including OpenWork) and Desktop Extensions tab. No MCP OAuth, SSE transport, remote/LAN MCP sharing or Library/shared skills sync. [↗](docs/mcp.md) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
 | Sharing and sync | Partial | LAN caller keys support daily token and monthly USD caps (`mcp hub` is loopback-only). Keep Magpie for remote configuration and WebDAV or S3 sync. |
 
+### First import of a dynamic Codex subscription
+
+Ordinary `import-magpie` stays offline. If a Magpie login has no static `models`, you can explicitly check exact model slugs against the official live Codex catalog. Use the original `logins.json` in place so sibling restrictions are checked. Keep all source files intact.
+
+```sh
+magpie-rust import-magpie --logins ~/.config/magpie/logins.json --codex-models MODEL --dry-run --json
+magpie-rust import-magpie --logins ~/.config/magpie/logins.json --codex-models MODEL --apply REVISION
+magpie-rust import-magpie --undo RECEIPT
+```
+
+Replace `MODEL` with one slug or a comma-separated selection. Preview and apply each send the saved access token and workspace ID to the official catalog. Apply requires the preview's `revision` and an unchanged source, registry and response. Only listed selections and recognized declared capabilities are saved. Undo uses the apply result's `receipt` offline and refuses any subsequent registry edit. It restores an existing registry byte for byte. If no registry existed, it leaves an empty JSON object.
+
+This strict mode accepts one explicitly enabled Codex login with matching workspace, member and email, an unexpired official client token, and an absent or empty provider list. Settings may contain appearance and language preferences or empty model filters. Standard Go workspace labels (such as `email · Team`) must match token claims. Plan-restricted models require an exact access-token plan match. Models requiring a special executor, orchestrator or review policy are excluded. Unknown restrictions, renamed identities, existing Codex accounts and alias collisions block import. No redirects, custom endpoints, refresh, overwrite or partial imports. Only the checked access token is retained, so access ends when it expires.
+
 ### Try one client
 
 Close Claude Code. Preview the import and check warnings. Back up your registry, then import supported providers and build a group with your own model IDs. The import can also copy supported logins unless you pass `--no-logins`.

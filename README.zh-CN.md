@@ -144,6 +144,20 @@ Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [对照来源](https://github
 | MCP 与资源库 | 部分 | 原生 Rust `mcp serve` stdio 路由、可选回环 `mcp hub`、`--on-demand`、`mcp doctor --probe`、`mcp pin`、6 客户端 `mcp-client`（含 OpenWork）及桌面端扩展面板。不含 MCP OAuth、SSE 传输、远程/局域网 MCP 共享或 Library/共享技能同步。 [↗](docs/mcp.md#中文) · [↗](docs/mcp-hub.md) · [↗](docs/mcp-on-demand.md) |
 | 共享与同步 | 部分 | 局域网调用方密钥支持每日 token 和每月美元额度（`mcp hub` 仅限本机回环）。远程配置及 WebDAV 或 S3 同步请保留 Magpie。 |
 
+### 首次导入动态 Codex 订阅
+
+普通 `import-magpie` 继续离线运行。若原版 Magpie 登录没有静态 `models`，可以显式选择模型，向官方实时目录核对。请直接使用原目录的 `logins.json`，保留相邻配置供检查。
+
+```sh
+magpie-rust import-magpie --logins ~/.config/magpie/logins.json --codex-models MODEL --dry-run --json
+magpie-rust import-magpie --logins ~/.config/magpie/logins.json --codex-models MODEL --apply REVISION
+magpie-rust import-magpie --undo RECEIPT
+```
+
+将 `MODEL` 换成准确的模型 ID，多个用逗号分隔。预览和应用各向官方目录发送一次访问令牌和工作区 ID。应用时填入预览返回的 `revision`，源登录、配置库和目录响应均须保持一致。只保存所选可见模型及可识别的声明能力。离线撤销使用应用返回的 `receipt`，配置库有任何后续改动都会拒绝撤销。已有配置文件会逐字节恢复。若导入前没有配置文件，撤销后会留下空的 JSON 对象。
+
+该模式仅支持一个明确启用的 Codex 登录，要求工作区、成员、邮箱一致，官方客户端令牌有效，同目录的提供商列表为空或不存在。设置中允许外观、语言偏好及空的模型筛选项。Go 标准工作区展示名（如 `邮箱 · Team`）须与令牌声明一致。有计划限制的模型须精确匹配访问令牌中的计划。要求专用执行环境、编排器或审核策略的模型无法导入。遇到未知限制、改名身份、已有 Codex 账号或别名冲突会拒绝导入。不支持重定向、自定义端点、刷新、覆盖或部分导入。仅保存核验过的访问令牌，到期即失效。
+
 ### 先试一个客户端
 
 关闭 Claude Code。预览导入结果并检查警告。备份现有配置库后，导入支持的提供商，用自己的模型 ID 建组。导入时也可能复制支持的登录凭据，可用 `--no-logins` 跳过。
