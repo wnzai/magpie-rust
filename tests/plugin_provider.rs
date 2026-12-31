@@ -714,6 +714,35 @@ async fn workbuddy_queue_is_normalized_only_for_trusted_provider() {
         assert_eq!(body.contains("workbuddy_queue_waiting"), queued, "{text}");
         assert!(!body.contains("queue.waiting.title"));
     }
+    for (text, queued) in [("queue", true), ("ordinary", false), ("extended", false)] {
+        let request = json!({
+            "model":"plugin/workbuddy/echo","max_tokens":32,"stream":true,
+            "messages":[{"role":"user","content":text}]
+        });
+        let response = client
+            .post(format!("http://{addr}/v1/messages"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!response.headers().contains_key("retry-after"));
+        let body = response.text().await.unwrap();
+        assert!(
+            !body.contains("queue.waiting.title") && !body.contains("synthetic-private-marker")
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["type"], "error");
+        assert_eq!(parsed["error"]["type"], "rate_limit_error");
+        assert_eq!(
+            parsed["error"]["code"],
+            if queued {
+                "workbuddy_queue_waiting"
+            } else {
+                "upstream_status"
+            }
+        );
+    }
     let other = home.join("other.mjs");
     fs::write(
         &other,

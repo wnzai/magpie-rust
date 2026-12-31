@@ -7704,15 +7704,29 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 let mut err_resp = if status == StatusCode::OK {
                     bridge::mismatch(mode, active_streaming, group_members)
                 } else {
-                    let summary = tokio::time::timeout(
+                    let error_body = tokio::time::timeout(
                         Duration::from_secs(2),
                         decoding.read(upstream, 16384, Duration::from_secs(2)),
                     )
                     .await
                     .ok()
-                    .and_then(Result::ok)
-                    .map(|b| bridge::safe_summary(&b))
-                    .unwrap_or_default();
+                    .and_then(Result::ok);
+                    if status == StatusCode::TOO_MANY_REQUESTS
+                        && matches!(mode, bridge::Mode::MessagesToChat)
+                        && ledger_ctx.provider == "plugin"
+                        && selected_plugin.is_some()
+                        && error_body.as_deref().is_some_and(|body| {
+                            plugin::is_workbuddy_queue(ledger_ctx.model.as_deref(), body)
+                        })
+                    {
+                        let mut envelope = plugin::workbuddy_queue_error();
+                        envelope["type"] = json!("error");
+                        return (status, axum::Json(envelope)).into_response();
+                    }
+                    let summary = error_body
+                        .as_deref()
+                        .map(bridge::safe_summary)
+                        .unwrap_or_default();
                     let advice = match status.as_u16() {
                         401 | 403 => "Check your provider key and model access.",
                         429 => "Check your quota and retry later.",
