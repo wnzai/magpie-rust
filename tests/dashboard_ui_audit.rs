@@ -800,7 +800,7 @@ fn site_keeps_palette_version_and_i18n_contract() {
     let manifest = fs::read_to_string(root.join("site/site.webmanifest")).unwrap();
     assert!(!manifest.is_empty());
 
-    let version = env!("CARGO_PKG_VERSION");
+    let source_version = env!("CARGO_PKG_VERSION");
     for required in ["#FFFFFF", "#F8FAFC", "#E5E7EB", "#0A0A0A", "#0B0B0E"] {
         assert!(
             html.contains(required),
@@ -809,10 +809,34 @@ fn site_keeps_palette_version_and_i18n_contract() {
     }
     assert_no_banned_colors("site/index.html", &html);
     assert_no_banned_colors("site/languages.js", &js);
+    // Release metadata is prepared before its assets are published. The live
+    // site must keep naming the published stable release until the Pages gate
+    // observes every asset for the pending Cargo version.
+    let stable_version = html
+        .split("<span class=\"brand-ver\">v")
+        .nth(1)
+        .and_then(|rest| rest.split('<').next())
+        .expect("site must expose a stable release version in the brand");
     assert!(
-        html.contains(&format!("v{version}")),
-        "site must show the current release v{version}"
+        Path::new(root)
+            .join(format!("docs/releases/v{stable_version}.md"))
+            .is_file(),
+        "site stable release v{stable_version} must have release notes"
     );
+    assert!(
+        html.contains(&format!("releases/tag/v{stable_version}")),
+        "site release notes must use the stable release tag v{stable_version}"
+    );
+    assert!(
+        html.contains(&format!("releases/download/v{stable_version}/")),
+        "site downloads must use the stable release tag v{stable_version}"
+    );
+    if stable_version != source_version {
+        assert!(
+            !html.contains(&format!("releases/download/v{source_version}/")),
+            "site must not link unpublished Cargo version v{source_version}"
+        );
+    }
     assert!(html.contains("prefers-reduced-motion"));
 
     // Mobile header controls must meet the 44px tap-target guideline.
