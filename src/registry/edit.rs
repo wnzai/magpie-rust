@@ -4,6 +4,8 @@ use super::*;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+pub(super) mod codex_catalog;
+
 type Object = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Args)]
@@ -312,9 +314,9 @@ impl Patch {
 fn update(path: &Path, name: &str, expected: Option<&str>, patch: Patch) -> Result<bool> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let _lock = lock_registry_dir(dir, path).map_err(|_| Error::Write)?;
-    let (mut registry, mut document) = read(path)?;
+    let (mut registry, document) = read(path)?;
     let p = registry.providers.get(name).ok_or(Error::Missing)?;
-    let mut entries = providers(&document)?;
+    let entries = providers(&document)?;
     let raw = entries.get(name).ok_or(Error::Missing)?;
     if expected.is_some_and(|rev| revision(raw) != rev) {
         return Err(Error::Stale);
@@ -360,13 +362,24 @@ fn update(path: &Path, name: &str, expected: Option<&str>, patch: Patch) -> Resu
     let previous = registry.primary_provider().map(|p| p.base_url.clone());
     registry.providers.insert(name.into(), provider);
     let restart = previous.as_ref() != registry.primary_provider().map(|p| &p.base_url);
+    write_provider(path, document, entries, name, updated)?;
+    Ok(restart)
+}
+
+fn write_provider(
+    path: &Path,
+    mut document: Object,
+    mut entries: Object,
+    name: &str,
+    updated: Box<RawValue>,
+) -> Result<()> {
     entries.insert(name.into(), updated);
     document.insert(
         "providers".into(),
         serde_json::value::to_raw_value(&entries).map_err(|_| Error::Invalid)?,
     );
     write_document(path, &document).map_err(|_| Error::Write)?;
-    Ok(restart)
+    Ok(())
 }
 
 fn catalog(
