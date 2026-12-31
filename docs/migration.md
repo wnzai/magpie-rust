@@ -318,7 +318,7 @@ you need:
    registry route and the old binding must still be verifiable from its backup.
    Markers without route history must be rebound individually. Existing markers
    owned by another registry are skipped even with this flag.
-   WorkBuddy bindings are eligible only when their restore state belongs to the selected home and records the exact old listener. Custom model entries remain in place. A changed managed entry, missing restore state, or path outside the selected home stops the batch before any client is changed.
+   WorkBuddy bindings are eligible only when their restore state belongs to the selected home and records the exact old listener. Custom model entries remain in place. An untracked catalog is left alone. A changed managed endpoint or a path outside the selected home stops the batch.
 
    Stop the background
    gateway with `magpie-rust down` only if you started it for this trial and no other clients are using it.

@@ -8,13 +8,28 @@ struct Plan {
     marker: Vec<u8>,
 }
 
-struct WorkbuddyPlan {
-    path: PathBuf,
-    before: Vec<u8>,
-    bytes: Vec<u8>,
-    state_path: PathBuf,
-    state_before: Vec<u8>,
-    state_bytes: Vec<u8>,
+// WorkBuddy uses one private restore file rather than the standard client
+// sidecars. Record only completed writes and undo them in reverse order.
+#[derive(Default)]
+struct CatalogWrites<'a>(Vec<(&'a Path, &'a str, &'a str)>);
+impl<'a> CatalogWrites<'a> {
+    fn replace(&mut self, path: &'a Path, old: &'a str, new: &'a str) -> Result<(), String> {
+        if read(path).map_err(|e| e.to_string())?.as_deref() != Some(old.as_bytes()) {
+            return Err("WorkBuddy settings changed during migration".into());
+        }
+        write_with_mode(path, new.as_bytes(), false, Some(0o600)).map_err(|e| e.to_string())?;
+        self.0.push((path, old, new));
+        Ok(())
+    }
+}
+impl Drop for CatalogWrites<'_> {
+    fn drop(&mut self) {
+        for &(path, old, new) in self.0.iter().rev() {
+            if read(path).ok().flatten().as_deref() == Some(new.as_bytes()) {
+                let _ = write_with_mode(path, old.as_bytes(), false, Some(0o600));
+            }
+        }
+    }
 }
 
 pub(crate) fn run(home: Option<PathBuf>, args: Rewire) -> Result<(), String> {
@@ -69,7 +84,7 @@ fn migrate(
     routes: &BTreeMap<String, String>,
 ) -> Result<Value, String> {
     let (_, files, _) = client_files(home.clone(), Some(args.to))?;
-    let mut locks = if args.dry_run {
+    let locks = if args.dry_run {
         Vec::new()
     } else {
         // Lock the same logical client paths as a normal binding, before loading
@@ -80,40 +95,7 @@ fn migrate(
         )?
     };
     let mut plans = Vec::new();
-    let mut workbuddy = Vec::new();
     let mut skipped = Vec::new();
-    let workbuddy_home = home
-        .clone()
-        .or_else(std::env::home_dir)
-        .ok_or("set --home")?;
-    for (id, ai) in [("workbuddy", false), ("workbuddy-ai", true)] {
-        match crate::plugin::agent::catalog_agents::rewire_workbuddy(
-            &workbuddy_home,
-            ai,
-            args.from,
-            args.to,
-            args.adopt_legacy,
-        ) {
-            Ok(Some((path, before, bytes, state_before, state_bytes))) => {
-                workbuddy.push(WorkbuddyPlan {
-                    state_path: workbuddy_home.join(format!(".magpie-rust-{id}.restore.json")),
-                    path,
-                    before,
-                    bytes,
-                    state_before,
-                    state_bytes,
-                })
-            }
-            Ok(None) => (),
-            Err(e) => return Err(format!("{id}: {e}; nothing was moved")),
-        }
-    }
-    if !args.dry_run {
-        locks.extend(lock_wire_targets(
-            Some(&workbuddy_home),
-            workbuddy.iter().map(|p| ("workbuddy", &p.path)),
-        )?);
-    }
     for (name, path) in files {
         if !has_binding(name, &path) {
             continue;
@@ -159,25 +141,33 @@ fn migrate(
             return Err("client bindings share a configuration file; nothing was moved".into());
         }
     }
-    let names: Vec<_> = plans.iter().map(|p| p.file.name).collect();
-    if !args.dry_run {
-        for p in &workbuddy {
-            crate::paths::preflight_dir_writable(p.path.parent().unwrap_or(Path::new(".")))
-                .map_err(|e| format!("{}: {e}; nothing was moved", p.path.display()))?;
-            crate::paths::preflight_dir_writable(p.state_path.parent().unwrap_or(Path::new(".")))
-                .map_err(|e| format!("{}: {e}; nothing was moved", p.state_path.display()))?;
-            if p.path.exists()
-                && std::fs::metadata(&p.path)
-                    .map_err(|e| e.to_string())?
-                    .permissions()
-                    .readonly()
-            {
-                return Err(format!(
-                    "{}: configuration is read-only; nothing was moved",
-                    p.path.display()
-                ));
+    let home = home.or_else(std::env::home_dir).ok_or("set --home")?;
+    let mut catalogs = Vec::new();
+    for ai in [false, true] {
+        if let Some(plan) =
+            crate::plugin::agent::catalog_agents::rewire_workbuddy(&home, ai, owner, args)?
+        {
+            for path in [&plan.path, &plan.state_path] {
+                if !destinations.insert(normalize_for_lock(path)) {
+                    return Err("client bindings share a configuration file".into());
+                }
+                if !args.dry_run {
+                    crate::paths::ensure_writable(path)
+                        .and_then(|_| {
+                            crate::paths::preflight_dir_writable(path.parent().unwrap_or(&home))
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
             }
+            catalogs.push(plan);
         }
+    }
+    let names: Vec<_> = plans
+        .iter()
+        .map(|p| p.file.name)
+        .chain(catalogs.iter().map(|p| p.id))
+        .collect();
+    if !args.dry_run {
         for plan in &plans {
             plan.file
                 .ensure_writable()
@@ -191,46 +181,21 @@ fn migrate(
             notices: Vec::new(),
             committed: false,
         };
-        for p in &workbuddy {
-            if let Err(e) = (|| -> io::Result<()> {
-                crate::paths::write_atomic(&p.path, &p.bytes, false, None)?;
-                crate::paths::write_atomic(&p.state_path, &p.state_bytes, false, Some(0o600))
-            })() {
-                for old in workbuddy.iter().rev() {
-                    let _ = crate::paths::write_atomic(&old.path, &old.before, false, None);
-                    let _ = crate::paths::write_atomic(
-                        &old.state_path,
-                        &old.state_before,
-                        false,
-                        Some(0o600),
-                    );
-                }
-                return Err(format!("workbuddy: {e}; nothing was moved"));
-            }
-        }
         for plan in &plans {
             // Verify before taking a rollback snapshot, so an externally edited
             // file that fails verification is not overwritten by rollback.
-            if let Err(e) = plan.file.verify_unchanged().and_then(|_| {
-                if read(&plan.file.marker)? != plan.file.meta_raw
-                    || read(&plan.file.backup)? != plan.file.saved
-                {
-                    return Err(io::Error::other("binding sidecars changed"));
-                }
-                Ok(())
-            }) {
-                for old in workbuddy.iter().rev() {
-                    let _ = crate::paths::write_atomic(&old.path, &old.before, false, None);
-                    let _ = crate::paths::write_atomic(
-                        &old.state_path,
-                        &old.state_before,
-                        false,
-                        Some(0o600),
-                    );
-                }
-                return Err(format!("{}: {e}; nothing was moved", plan.file.name));
-            }
-            if let Err(e) = tx.apply_file(&plan.file, || {
+            plan.file
+                .verify_unchanged()
+                .and_then(|_| {
+                    if read(&plan.file.marker)? != plan.file.meta_raw
+                        || read(&plan.file.backup)? != plan.file.saved
+                    {
+                        return Err(io::Error::other("binding sidecars changed"));
+                    }
+                    Ok(())
+                })
+                .map_err(|e| format!("{}: {e}", plan.file.name))?;
+            tx.apply_file(&plan.file, || {
                 if plan.file.before.as_deref() != Some(plan.bytes.as_slice()) {
                     write_with_mode(
                         &plan.file.write_path,
@@ -245,23 +210,18 @@ fn migrate(
                     false,
                     plan.file.marker_mode,
                 )
-            }) {
-                for old in workbuddy.iter().rev() {
-                    let _ = crate::paths::write_atomic(&old.path, &old.before, false, None);
-                    let _ = crate::paths::write_atomic(
-                        &old.state_path,
-                        &old.state_before,
-                        false,
-                        Some(0o600),
-                    );
-                }
-                return Err(format!("{e}; nothing was moved"));
-            }
+            })?;
         }
+        let mut writes = CatalogWrites::default();
+        for p in &catalogs {
+            writes.replace(&p.path, &p.before, &p.after)?;
+            writes.replace(&p.state_path, &p.state_before, &p.state_after)?;
+        }
+        writes.0.clear();
         tx.commit();
     }
     Ok(
-        json!({"dry_run": args.dry_run, "from": args.from, "to": args.to, "clients": names.into_iter().chain(workbuddy.iter().map(|p| if p.state_path.file_name().and_then(|n| n.to_str()).unwrap_or("").contains("ai") { "workbuddy-ai" } else { "workbuddy" })).collect::<Vec<_>>(), "skipped": skipped}),
+        json!({"dry_run": args.dry_run, "from": args.from, "to": args.to, "clients": names, "skipped": skipped}),
     )
 }
 

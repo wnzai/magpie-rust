@@ -651,3 +651,37 @@ fn rewire_workbuddy_conflict_keeps_mixed_batch_unchanged() {
     assert!(!h.run(&move_args()).status.success());
     assert_eq!(h.snapshot(), before);
 }
+
+#[test]
+fn rewire_workbuddy_across_address_families_preserves_late_edits() {
+    let h = Home::new();
+    let path = h.path.join(".workbuddy/models.json");
+    let state = h.path.join(".magpie-rust-workbuddy.restore.json");
+    h.ok(&["agent", "workbuddy", "connect", "--listen", OLD_LISTEN]);
+    let mut live: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let custom = json!({"id":"added-later","url":"http://127.0.0.1:39181/user"});
+    live.as_array_mut().unwrap().push(custom.clone());
+    fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+    for (from, to) in [
+        (OLD_LISTEN, "[::1]:39182"),
+        ("[::1]:39182", "127.0.0.2:39183"),
+    ] {
+        let args = ["rewire", "--from", from, "--to", to, "--json"];
+        let snapshot = || [fs::read(&path).unwrap(), fs::read(&state).unwrap()];
+        let before = snapshot();
+        let preview: Value =
+            serde_json::from_str(&h.ok(&[&args[..], &["--dry-run"]].concat())).unwrap();
+        assert_eq!(preview["clients"], json!(["workbuddy"]));
+        assert_eq!(before, snapshot());
+        h.ok(&args);
+        let current: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            current[0]["url"],
+            format!("http://{to}/agent/workbuddy/v1/chat/completions")
+        );
+        assert_eq!(current.as_array().unwrap().last(), Some(&custom));
+    }
+    h.ok(&["agent", "workbuddy", "disconnect"]);
+    let remaining: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(remaining, json!([custom]));
+}
