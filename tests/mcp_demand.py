@@ -172,7 +172,7 @@ def exercise(binary):
         assert "changed" in a.call("one__echo", 29)["error"]["message"]
         assert "limit" in a.call("one__echo", 30)["error"]["message"]
         shared.with_suffix(".changed").unlink()
-        cli("pin", "one")
+        cli("pin", "one", retry_timeout=True)
         assert page(a, 31)[0] == ["find_tools"]
         assert find(b, 32, server="one", query="echo")["matches"] == 1
         shared.with_suffix(".changed").touch()

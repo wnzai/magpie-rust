@@ -146,14 +146,17 @@ def hub(binary, idle=10, on_demand=False):
         env = {"HOME": home, "MCP_TEST_SECRET": PRIVATE}
         base = [str(Path(binary).resolve()), "--home", home, "mcp"]
 
-        def cli(*args, success=True):
-            # Pin only performs discovery. Retry one exact timeout after the
-            # failed probe has cleaned up its subprocess on slower runners.
-            for attempt in range(2):
+        def cli(*args, success=True, retry_timeout=False):
+            for attempt in range(2 if retry_timeout else 1):
                 result = subprocess.run([*base, *args], env=env, capture_output=True, timeout=10)
                 if (result.returncode == 0) == success:
                     return result.stdout
-                if args[:1] != ("pin",) or b"MCP request timed out" not in result.stderr or attempt:
+                if (
+                    not retry_timeout
+                    or attempt
+                    or result.returncode != 1
+                    or result.stderr.strip() != b"magpie-rust: MCP request timed out"
+                ):
                     break
             assert (result.returncode == 0) == success, result.stderr
             return result.stdout
