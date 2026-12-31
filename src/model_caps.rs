@@ -6,8 +6,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 /// Reasoning levels, weakest first, as the original gateway lists them.
-const LEVELS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+const LEVELS: [&str; 9] = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 /// Input kinds a client may be told about.
 const MODALITIES: [&str; 5] = ["text", "image", "audio", "video", "pdf"];
@@ -81,7 +89,7 @@ fn known(
     (!out.is_empty()).then_some(out)
 }
 
-fn levels(v: &Value) -> Option<Vec<String>> {
+pub(crate) fn levels(v: &Value) -> Option<Vec<String>> {
     // plain names, or the {"effort": …} objects of supported_reasoning_levels
     known(v, &LEVELS, |item| {
         item.as_str()

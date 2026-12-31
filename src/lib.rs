@@ -3439,6 +3439,37 @@ pub(crate) fn model_catalog(
         }
     }
 
+    // The Codex picker can rediscover an explicitly configured legacy prefix.
+    // Mirror only listed models, never a group override (including a stale one).
+    if agent.is_some_and(|a| a.eq_ignore_ascii_case("codex"))
+        && !anthropic
+        && let Some(target) = reg.request_provider_name("codex")
+        && target != "codex"
+        && let Some(p) = reg.providers.get(target).filter(|p| p.enabled)
+    {
+        for model in &p.models {
+            let id = format!("codex/{model}");
+            let canonical = format!("{target}/{model}");
+            if !reg.permits_imported(target, model)
+                || reg.request_model_group(&id).is_some()
+                || ["*", "codex"].iter().any(|key| {
+                    reg.model_pickers
+                        .get(*key)
+                        .is_some_and(|picker| !picker.shows(&canonical))
+                })
+                || !seen.insert(id.clone())
+            {
+                continue;
+            }
+            entries.push(ModelEntry {
+                id,
+                display_name: format!("{model} (codex)"),
+                description: format!("Provider {target} ({})", p.protocol.as_str()),
+                owned_by: target.to_owned(),
+            });
+        }
+    }
+
     if let Some(global) = reg.model_pickers.get("*") {
         entries.retain(|entry| global.shows(&entry.id));
     }
@@ -3460,9 +3491,13 @@ pub(crate) fn model_catalog(
 
     // Only concrete provider entries have advertised capabilities. Never
     // inherit one member's settings for a whole fallback group.
-    let publish = |id: &str, row: &mut Value| {
-        let Some((provider, model)) = id.split_once('/') else {
+    let publish = |entry: &ModelEntry, row: &mut Value| {
+        let Some((prefix, model)) = entry.id.split_once('/') else {
             return;
+        };
+        let provider = match prefix {
+            "plugin" | "group" => prefix,
+            _ => &entry.owned_by,
         };
         if let Some(caps) = match provider {
             "plugin" if reg.plugin_routes.contains_key(model) => reg.plugin_model_caps.get(model),
@@ -3497,7 +3532,7 @@ pub(crate) fn model_catalog(
                     "description": e.description,
                     "created_at": "2026-01-01T00:00:00Z",
                 });
-                publish(&e.id, &mut row);
+                publish(&e, &mut row);
                 row
             })
             .collect();
@@ -3519,7 +3554,7 @@ pub(crate) fn model_catalog(
                     "display_name": e.display_name,
                     "description": e.description,
                 });
-                publish(&e.id, &mut row);
+                publish(&e, &mut row);
                 row
             })
             .collect();
