@@ -1785,3 +1785,98 @@ async fn middleware_event_tool_calls_repairs_stream_and_preserves_invariants() {
     event_child.kill().await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn messages_to_declared_chat_plugin_uses_native_chat_and_restores_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let catalog = json!({
+        "object":"list","has_more":false,
+        "data":[{"id":MODEL,"magpie_protocol":"chat","object":"model",
+                 "owned_by":"laboratory","magpie_label":"echo"}]
+    });
+    let app = Router::new()
+        .route("/v1/models", get(move || async move { Json(catalog) }))
+        .route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                assert!(!headers.contains_key("x-api-key"));
+                assert_eq!(body["model"], MODEL);
+                assert_eq!(body["messages"][0]["role"], "system");
+                assert_eq!(body["tools"][0]["function"]["name"], "lookup");
+                let usage = json!({"prompt_tokens":7,"completion_tokens":2});
+                let message = json!({"role":"assistant","content":"pong"});
+                if body["stream"] == true {
+                    assert_eq!(body["stream_options"]["include_usage"], true);
+                    let chunk = json!({"id":"reply","model":MODEL,"object":"chat.completion.chunk",
+                    "choices":[{"index":0,"delta":message,"finish_reason":"stop"}],"usage":usage});
+                    return (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                        .into_response();
+                }
+                Json(
+                    json!({"id":"reply","model":MODEL,"object":"chat.completion",
+                "choices":[{"index":0,"message":message,"finish_reason":"stop"}],"usage":usage}),
+                )
+                .into_response()
+            }),
+        );
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    plugin(
+        root,
+        &[
+            "add",
+            "--gateway",
+            &origin,
+            "--key-env",
+            "MAGPIE_PLUGIN_TEST_KEY",
+            "--model",
+            MODEL,
+        ],
+        true,
+    )
+    .await;
+    let (mut gw, _logs, base) = start_gateway(root, &[]).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for stream in [false, true] {
+        let request = json!({
+            "model":format!("plugin/{MODEL}"),"max_tokens":32,"system":"be brief","stream":stream,
+            "messages":[{"role":"user","content":"ping"}],
+            "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{}}}]
+        });
+        let response = client
+            .post(format!("{base}/v1/messages"))
+            .header("x-api-key", "local-synthetic")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        if stream {
+            let text = response.text().await.unwrap();
+            assert!(
+                text.contains("message_start")
+                    && text.contains("pong")
+                    && text.contains("message_stop"),
+                "{text}"
+            );
+        } else {
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(body["type"], "message");
+            assert_eq!(body["content"][0]["text"], "pong");
+            assert_eq!(body["usage"]["input_tokens"], 7);
+            assert_eq!(body["usage"]["output_tokens"], 2);
+        }
+    }
+    gw.kill().await.unwrap();
+    upstream.abort();
+}

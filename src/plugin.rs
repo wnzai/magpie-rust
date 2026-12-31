@@ -108,6 +108,8 @@ pub(crate) struct Route {
     gateway: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
 }
 
 impl Route {
@@ -559,6 +561,7 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
                 Route {
                     gateway: gateway.gateway,
                     key_env: gateway.key_env,
+                    protocol: catalog.protocols.get(&model).map(|s| (*s).to_owned()),
                 },
                 catalog.caps.remove(&model),
                 false,
@@ -577,6 +580,7 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
                 Route {
                     gateway,
                     key_env: None,
+                    protocol: None,
                 },
                 None,
                 true,
@@ -722,6 +726,29 @@ pub(crate) fn prepare(
         return None;
     }
     let key = bearer(saved.key_env.as_deref()).ok()?;
+    // Only translate for a model whose catalog explicitly declared Chat.
+    // Older routes without protocol metadata retain their native endpoint.
+    let (path, mode, body, streaming) = if route == "/v1/messages"
+        && saved.protocol.as_deref() == Some("chat")
+    {
+        let value = crate::prepare_value_with_model(body, parsed_json.as_deref(), model, false)?;
+        let (translated, stream) =
+            crate::bridge::request_from_value_with_caps(value, reg.plugin_model_caps.get(model))
+                .ok()?;
+        (
+            "/v1/chat/completions",
+            Some(crate::bridge::Mode::MessagesToChat),
+            translated,
+            stream,
+        )
+    } else {
+        (
+            route,
+            None,
+            crate::rewrite_model_from(body, parsed_json, raw_idx, model, true)?,
+            false,
+        )
+    };
     Some(PreparedCandidate {
         route_leaf: None,
         demoted: false,
@@ -732,11 +759,11 @@ pub(crate) fn prepare(
         oauth_cfg: None,
         codex_collect_sse: false,
         target: Url::parse(&saved.gateway).ok()?,
-        path: route.to_owned(),
-        mode: None,
-        body: crate::rewrite_model_from(body, parsed_json, raw_idx, model, true)?,
+        path: path.to_owned(),
+        mode,
+        body,
         headers: crate::openai_bridge_headers(&key, None)?,
-        streaming: false,
+        streaming,
         include_usage: false,
     })
 }
