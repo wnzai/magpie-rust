@@ -73,16 +73,25 @@ jobs:
             https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-agent-uos-ai-0.1.1.tgz
           # The tests pin SHA-512 and the unpacked tree digest. No package code is executed.
           MAGPIE_TEST_AGENT_DIST="$dir" cargo test --locked --test agent_uos_ai
-      - name: Check the original Agent Office offline snapshot
+      - name: Check the original Agent Office and Skill Usage offline snapshots
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          archive="$(mktemp "$RUNNER_TEMP/office.XXXXXXXX")"
+          dir="$(mktemp -d "$RUNNER_TEMP/plugin-pages.XXXXXXXX")"
+          trap 'rm -r "$dir"' EXIT
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
-            --retry 3 --max-time 60 -o "$archive" \
+            --retry 3 --max-time 60 -o "$dir/office.tgz" \
             https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-page-agent-office-0.3.23.tgz
-          python3 -IB scripts/check_agent_office.py target/debug/magpie-rust "$archive"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --retry 3 --max-time 60 -o "$dir/skill-usage.tgz" \
+            https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-page-skill-usage-0.3.1.tgz
+          test_cli="$(cargo test --locked --lib --no-run --message-format=json | python3 -IB -c 'import json, sys
+          for line in sys.stdin:
+              record = json.loads(line)
+              if record.get("executable") and record["target"]["kind"] == ["lib"] and record["target"]["name"] == "magpie_rust":
+                  print(record["executable"])')"
+          python3 -IB scripts/check_page_registry.py target/debug/magpie-rust "$test_cli" "$dir/office.tgz" "$dir/skill-usage.tgz"
       - name: Verify Mail Watch previews with synthetic observations
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         timeout-minutes: 5
@@ -93,16 +102,6 @@ jobs:
             --retry 3 --max-time 60 -o "$archive" \
             https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-hooks-mail-watch-0.1.0.tgz
           python3 -IB scripts/check_mail_watch.py target/debug/magpie-rust "$archive"
-      - name: Verify Skill Usage previews with synthetic observations
-        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          archive="$(mktemp "$RUNNER_TEMP/skill-usage.XXXXXXXX")"
-          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
-            --retry 3 --max-time 60 -o "$archive" \
-            https://raw.githubusercontent.com/magpie-community/plugins/106966e47ac9bed7bd70f173d123845d9770ad76/tgz/magpie-community-page-skill-usage-0.3.1.tgz
-          python3 -IB scripts/check_skill_usage.py target/debug/magpie-rust "$archive"
       - name: Verify the reviewed Reserve package and changed-entry fallback
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         timeout-minutes: 5

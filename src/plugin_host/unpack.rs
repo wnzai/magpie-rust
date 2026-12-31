@@ -1,4 +1,4 @@
-use super::{Result, source};
+use super::{Result, install, source};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::bufread::GzDecoder;
 use serde_json::{Value, json};
@@ -294,24 +294,25 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
     .into_iter()
     .filter(|field| manifest.get(field).is_some())
     .collect();
+    let (compatibility, next) = install::guidance(&source_report, install::Stage::Unpacked);
     let mut result = json!({
         "action": "unpacked_for_review",
+        "executed": false,
+        "compatibility": compatibility,
         "integrity": integrity,
         "source": source_report,
         "files": files,
         "bytes": size,
         "manifest_fields_to_review": fields,
         "risk": "Integrity checks bytes only. Bun plugins run with your OS privileges and can access files, network and subprocesses.",
-        "next": "Review every file, import and dependency. Run plugin host inspect on source.path and compare the digest. To approve or update, use plugin host trust --name NAME PATH --sha256 REVIEWED_DIGEST, then enable explicitly."
+        "next": next
     });
     if result["source"]["page_only"] == true {
-        result["next"] = json!(source::PAGE_NEXT);
         result["risk"] = json!(
             "Integrity checks bytes only. HTML and linked assets may contain active content."
         );
     }
     if result["source"]["review_only"] == true {
-        result["next"] = json!(source::review_next(&result["source"]));
         result["risk"] =
             json!("Integrity verifies bytes only. Review files as text without executing them.");
     }
