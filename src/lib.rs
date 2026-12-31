@@ -327,10 +327,17 @@ struct Config {
     #[arg(long, env = "MAGPIE_RUST_MAX_TASK_INPUT_BYTES", default_value_t = 8_388_608, value_parser = clap::value_parser!(u64).range(1..=1_099_511_627_776))]
     max_task_input_bytes: u64,
     /// Maximum wait for room before reading an identity upload of at least
-    /// 1 MiB with a known length. Compressed or unknown-length uploads try
-    /// once after reading/decoding. 0 disables the wait.
-    #[arg(long, env = "MAGPIE_RUST_BODY_ROOM_WAIT_MS", default_value_t = 30_000, value_parser = clap::value_parser!(u64).range(0..=120_000))]
+    /// 1 MiB with a known length (0 disables waiting). With waiting enabled,
+    /// only `Expect: 100-continue` clients queue unless eager uploads are
+    /// explicitly allowed. Compressed and unknown-length uploads never queue.
+    #[arg(long, env = "MAGPIE_RUST_BODY_ROOM_WAIT_MS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=120_000))]
     body_room_wait_ms: u64,
+    /// Also let large uploads sent without `Expect: 100-continue` wait for
+    /// body room. Their body bytes hide a client's FIN or RST, so a waiter
+    /// that disconnects may keep its place until the wait ends. Requires
+    /// a nonzero `--body-room-wait-ms`.
+    #[arg(long, env = "MAGPIE_RUST_BODY_ROOM_WAIT_EAGER_UPLOADS", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
+    body_room_wait_eager_uploads: bool,
     /// Window for counting identical requests, in milliseconds. 0 disables duplicate blocking.
     #[arg(long, env = "MAGPIE_RUST_DUPLICATE_WINDOW_MS", default_value_t = 2_000)]
     duplicate_window_ms: u64,
@@ -645,6 +652,53 @@ fn body_room_bytes(limit: u64) -> u64 {
 
 // Waiters have not read or decoded their bodies, but still hold a connection.
 const BODY_ROOM_MAX_WAITERS: usize = 8;
+/// How often a waiting client's socket is looked at for a FIN or RST.
+const BODY_ROOM_PEER_CHECK: Duration = Duration::from_millis(50);
+
+enum RoomWait<'a> {
+    Taken(tokio::sync::SemaphorePermit<'a>),
+    /// Waited `wait`, or saw body bytes it may not wait behind.
+    NoRoom,
+    ClientGone,
+    ShuttingDown,
+}
+
+/// Waits up to `wait` for `bytes` of `room`. With `peer`, the client's socket
+/// is checked every `BODY_ROOM_PEER_CHECK`: a FIN or RST ends the wait and so
+/// frees its place in the queue for the ones behind it. Bytes on the socket
+/// hide a later FIN or RST; the wait then goes on only if `blind_ok`.
+async fn wait_for_body_room<'a>(
+    room: &'a tokio::sync::Semaphore,
+    bytes: u32,
+    wait: Duration,
+    mut peer: Option<&http_server::PeerSocket>,
+    blind_ok: bool,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> RoomWait<'a> {
+    let deadline = tokio::time::sleep(wait);
+    let acquire = room.acquire_many(bytes);
+    tokio::pin!(deadline, acquire);
+    let mut check = tokio::time::interval(BODY_ROOM_PEER_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return RoomWait::ShuttingDown,
+            permit = &mut acquire => {
+                return permit.map_or(RoomWait::NoRoom, RoomWait::Taken);
+            }
+            () = &mut deadline => return RoomWait::NoRoom,
+            _ = check.tick(), if peer.is_some() => {
+                match peer.map(http_server::PeerSocket::state) {
+                    Some(http_server::PeerState::Gone) => return RoomWait::ClientGone,
+                    Some(http_server::PeerState::Unknown) if !blind_ok => return RoomWait::NoRoom,
+                    Some(http_server::PeerState::Unknown) => peer = None,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
 
 struct Gateway {
     body_room: tokio::sync::Semaphore,
@@ -1407,6 +1461,8 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
             "not enough room for this body in the gateway's {limit}-byte large-request budget; the provider was not asked. Retry after other large requests finish."
         ),
         "request_decoder_busy" => "request decompression is busy. Retry later.".to_owned(),
+        "request_client_closed" => "the client closed the connection while its request waited for body room; nothing was read or forwarded.".to_owned(),
+        "gateway_shutting_down" => "magpie-rust is shutting down; the provider was not asked. Retry once it is running again.".to_owned(),
         "request_body_error" => "the request body could not be read. Retry the request or check `magpie-rust status`.".to_owned(),
         "request_body_timeout" => format!(
             "the client stopped sending the request body for {limit}s (408 Request Timeout). Nothing was forwarded upstream; retry the request."
@@ -4284,31 +4340,65 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
         request_busy(route, "request_body_busy", body_room_bytes(limit))
     };
+    let expects_continue = parts
+        .headers
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let mut body_permit = None;
     if let Some(size) = declared.filter(|size| !zstd && *size >= BODY_ROOM_FREE) {
         let room = &state.body_room;
         body_permit = room.try_acquire_many(size as u32).ok();
         // Wait only before reading. Do not retain decoded zstd/chunked
-        // bodies in this queue or delay an already exhausted task.
+        // bodies in this queue or delay an already exhausted task. A
+        // client waiting for 100 Continue sends nothing more until let in,
+        // so its FIN or RST shows on the socket and ends its wait. Others
+        // wait, blind to a disconnect, only when the operator chose it.
+        let peer = parts
+            .extensions
+            .get::<http_server::PeerSocket>()
+            .filter(|_| expects_continue);
+        let blind_ok = state.config.body_room_wait_eager_uploads;
         if body_permit.is_none()
             && state.config.body_room_wait_ms > 0
+            && (peer.is_some() || blind_ok)
             && task_refusal(size).is_none()
             && let Ok(_waiting) = state.body_room_waiters.try_acquire()
         {
-            body_permit = tokio::time::timeout(
+            match wait_for_body_room(
+                room,
+                size as u32,
                 Duration::from_millis(state.config.body_room_wait_ms),
-                room.acquire_many(size as u32),
+                peer,
+                blind_ok,
+                &state.shutdown,
             )
             .await
-            .ok()
-            .and_then(Result::ok);
+            {
+                RoomWait::Taken(permit) => body_permit = Some(permit),
+                RoomWait::NoRoom => {}
+                RoomWait::ClientGone => {
+                    let mut response = body_failure(
+                        route,
+                        StatusCode::BAD_REQUEST,
+                        "request_client_closed",
+                        size,
+                        limit,
+                    );
+                    response
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    return response;
+                }
+                RoomWait::ShuttingDown => {
+                    let mut response = request_busy(route, "gateway_shutting_down", 0);
+                    response
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    return response;
+                }
+            }
         }
-        if body_permit.is_none()
-            && parts
-                .headers
-                .get(header::EXPECT)
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
-        {
+        if body_permit.is_none() && expects_continue {
             return busy_response(size);
         }
     }

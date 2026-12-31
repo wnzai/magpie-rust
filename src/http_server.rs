@@ -14,7 +14,7 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -115,6 +115,153 @@ impl HttpBody for IdleBody {
     }
 }
 
+/// What a non-consuming look at a client's socket shows while its request
+/// waits before its body is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerState {
+    /// Nothing unread and the connection is open.
+    Quiet,
+    /// The client closed (FIN) or reset (RST) the connection.
+    Gone,
+    /// Bytes are waiting to be read. A FIN or RST behind them cannot be seen
+    /// without reading them, so the connection's liveness is unknown.
+    Unknown,
+}
+
+/// A request's view of its connection's socket. It can only look while the
+/// connection still owns the socket: `ClientIo` marks it closed before the
+/// descriptor is dropped, under the same lock, so a look never reaches a
+/// reused descriptor.
+#[derive(Clone)]
+pub(crate) struct PeerSocket {
+    #[cfg(any(unix, windows))]
+    raw: Arc<std::sync::Mutex<Option<RawSocket>>>,
+}
+
+#[cfg(unix)]
+type RawSocket = std::os::fd::RawFd;
+#[cfg(windows)]
+type RawSocket = std::os::windows::io::RawSocket;
+
+impl PeerSocket {
+    /// Peeks one byte without consuming it. Never blocks: the socket is
+    /// non-blocking while tokio owns it.
+    pub(crate) fn state(&self) -> PeerState {
+        #[cfg(any(unix, windows))]
+        {
+            let raw = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(raw) = *raw else {
+                return PeerState::Gone;
+            };
+            // SAFETY: `raw` stays open while the lock is held: `ClientIo`
+            // takes the lock and clears it before its socket is dropped.
+            #[cfg(unix)]
+            let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+            #[cfg(windows)]
+            let socket = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(raw) };
+            let mut byte = [std::mem::MaybeUninit::<u8>::uninit()];
+            match socket2::SockRef::from(&socket).peek(&mut byte) {
+                Ok(0) => PeerState::Gone,
+                Ok(_) => PeerState::Unknown,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    PeerState::Quiet
+                }
+                Err(_) => PeerState::Gone,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        PeerState::Unknown
+    }
+}
+
+/// The accepted stream, shared with its requests' `PeerSocket` by
+/// descriptor only. Reads and writes are the stream's own.
+struct ClientIo {
+    stream: tokio::net::TcpStream,
+    #[cfg(any(unix, windows))]
+    raw: Arc<std::sync::Mutex<Option<RawSocket>>>,
+}
+
+impl ClientIo {
+    fn new(stream: tokio::net::TcpStream) -> (Self, PeerSocket) {
+        #[cfg(unix)]
+        let raw = Arc::new(std::sync::Mutex::new(Some(
+            std::os::fd::AsRawFd::as_raw_fd(&stream),
+        )));
+        #[cfg(windows)]
+        let raw = Arc::new(std::sync::Mutex::new(Some(
+            std::os::windows::io::AsRawSocket::as_raw_socket(&stream),
+        )));
+        let peer = PeerSocket {
+            #[cfg(any(unix, windows))]
+            raw: raw.clone(),
+        };
+        (
+            Self {
+                stream,
+                #[cfg(any(unix, windows))]
+                raw,
+            },
+            peer,
+        )
+    }
+}
+
+impl Drop for ClientIo {
+    fn drop(&mut self) {
+        // Runs before `stream` is dropped and its descriptor closed.
+        #[cfg(any(unix, windows))]
+        {
+            *self.raw.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for ClientIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for ClientIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 fn is_connection_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -153,6 +300,7 @@ pub(crate) async fn serve(
             },
             () = &mut shutdown => break,
         };
+        let (stream, peer_socket) = ClientIo::new(stream);
         let service = router
             .clone()
             .map_request(move |request: Request<Incoming>| {
@@ -164,6 +312,7 @@ pub(crate) async fn serve(
                     })
                 });
                 request.extensions_mut().insert(ConnectInfo(peer));
+                request.extensions_mut().insert(peer_socket.clone());
                 request
             });
         let connection =

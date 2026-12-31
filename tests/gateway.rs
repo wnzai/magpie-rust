@@ -3384,7 +3384,14 @@ async fn long_tool_history_waits_for_room_beside_short_turns_and_recovers() {
     });
     let gateway = Gateway::start_with(
         &url,
-        &["--duplicate-window-ms", "0", "--body-room-wait-ms", "1500"],
+        &[
+            "--duplicate-window-ms",
+            "0",
+            "--body-room-wait-ms",
+            "1500",
+            // reqwest sends its body at once: waiting for it is opt-in.
+            "--body-room-wait-eager-uploads",
+        ],
     )
     .await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -3555,4 +3562,208 @@ async fn task_budget_refusal_does_not_wait_for_room() {
         .unwrap()
         .unwrap();
     assert_eq!(status, 100);
+}
+
+/// Sends an `Expect: 100-continue` upload's headers and returns at once.
+async fn start_upload(address: SocketAddr, size: usize) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let headers = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic\r\nContent-Type: application/json\r\nContent-Length: {size}\r\nExpect: 100-continue\r\n\r\n"
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    socket
+}
+
+/// The status of the first response line within `wait`, if one came.
+async fn status_within(socket: &mut tokio::net::TcpStream, wait: Duration) -> Option<u16> {
+    let mut line = String::new();
+    let read = timeout(wait, BufReader::new(socket).read_line(&mut line)).await;
+    read.ok()?.ok()?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Disconnect {
+    Fin,
+    Rst,
+}
+
+fn disconnect(socket: tokio::net::TcpStream, how: Disconnect) {
+    if let Disconnect::Rst = how {
+        socket2::SockRef::from(&socket)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+    }
+    drop(socket);
+}
+
+#[tokio::test]
+async fn disconnected_waiter_leaves_the_room_queue_at_once() {
+    for how in [Disconnect::Fin, Disconnect::Rst] {
+        let gateway = Gateway::start(&["--body-room-wait-ms", "20000"]).await;
+        // Hold 56 of the 64 MiB room, leaving 8 MiB.
+        let mut held = Vec::new();
+        for size in [32, 16, 8] {
+            let (status, socket) = expect_upload(gateway.address, size * MIB, "").await;
+            assert_eq!(status, 100);
+            held.push(socket);
+        }
+        // W1 needs 30 MiB and queues first, then its client goes away.
+        let mut first = start_upload(gateway.address, 30 * MIB).await;
+        assert_eq!(
+            status_within(&mut first, Duration::from_millis(300)).await,
+            None
+        );
+        disconnect(first, how);
+        // W2 needs 20 MiB. Once 16 MiB are freed it fits, and the departed
+        // W1 ahead of it must not hold it back.
+        let mut second = start_upload(gateway.address, 20 * MIB).await;
+        assert_eq!(
+            status_within(&mut second, Duration::from_millis(300)).await,
+            None
+        );
+        drop(held.remove(1));
+        assert_eq!(
+            status_within(&mut second, Duration::from_secs(2)).await,
+            Some(100),
+            "{how:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn disconnected_waiters_free_their_waiting_places() {
+    let gateway = Gateway::start(&["--body-room-wait-ms", "20000"]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        waiting.push(start_upload(gateway.address, 2 * MIB).await);
+    }
+    for socket in &mut waiting {
+        assert_eq!(
+            status_within(socket, Duration::from_millis(100)).await,
+            None
+        );
+    }
+    // All eight places are taken.
+    let mut ninth = start_upload(gateway.address, 2 * MIB).await;
+    assert_eq!(
+        status_within(&mut ninth, Duration::from_secs(2)).await,
+        Some(503)
+    );
+    disconnect(waiting.pop().unwrap(), Disconnect::Fin);
+    disconnect(waiting.pop().unwrap(), Disconnect::Rst);
+    // Within a few checks both places are free again: two new uploads wait.
+    let started = std::time::Instant::now();
+    let mut joined = Vec::new();
+    while joined.len() < 2 {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "places not freed"
+        );
+        let mut socket = start_upload(gateway.address, 2 * MIB).await;
+        match status_within(&mut socket, Duration::from_millis(250)).await {
+            None => joined.push(socket),
+            Some(status) => assert_eq!(status, 503),
+        }
+    }
+    // Freed room lets every live waiter in.
+    drop(held.pop());
+    for socket in waiting.iter_mut().chain(joined.iter_mut()) {
+        assert_eq!(
+            status_within(socket, Duration::from_secs(2)).await,
+            Some(100)
+        );
+    }
+}
+
+#[tokio::test]
+async fn uploads_that_hide_a_disconnect_wait_only_when_chosen() {
+    let gateway = Gateway::start(&["--body-room-wait-ms", "20000"]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    // An eager sender's body bytes hide its FIN or RST: it does not wait.
+    let body = json!({"model":"qa","input":"hello"}).to_string();
+    let body = body.clone() + &" ".repeat(2 * MIB - body.len());
+    let started = std::time::Instant::now();
+    let res = client()
+        .post(gateway.url("/v1/responses"))
+        .bearer_auth("synthetic")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Neither does a client that stops waiting for 100 Continue and sends.
+    let mut early = start_upload(gateway.address, 2 * MIB).await;
+    assert_eq!(
+        status_within(&mut early, Duration::from_millis(300)).await,
+        None
+    );
+    {
+        use tokio::io::AsyncWriteExt;
+        early.write_all(b"{").await.unwrap();
+    }
+    assert_eq!(
+        status_within(&mut early, Duration::from_secs(1)).await,
+        Some(503)
+    );
+}
+
+#[tokio::test]
+async fn large_uploads_do_not_wait_by_default() {
+    let gateway = Gateway::start(&[]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    assert_eq!(expect_upload(gateway.address, 2 * MIB, "").await.0, 503);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_ends_room_waits() {
+    let mut gateway = Gateway::start(&["--body-room-wait-ms", "60000"]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    let mut waiter = start_upload(gateway.address, 2 * MIB).await;
+    assert_eq!(
+        status_within(&mut waiter, Duration::from_millis(300)).await,
+        None
+    );
+    let pid = gateway._process.id().unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        status_within(&mut waiter, Duration::from_secs(2)).await,
+        Some(503)
+    );
+    // Holders that never send their bodies are this test's, not the wait's.
+    drop(held);
+    let exit = timeout(Duration::from_secs(5), gateway._process.wait())
+        .await
+        .expect("gateway exits after its waits end")
+        .unwrap();
+    assert!(exit.success(), "{exit:?}");
 }
