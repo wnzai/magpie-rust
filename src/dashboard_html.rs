@@ -9,8 +9,8 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
 <title>Magpie-Rust · Live Observability</title>
 <style>
 :root{--bg:#FFFFFF;--panel:#FFFFFF;--panel2:#F8FAFC;--line:#E5E7EB;--line-strong:#CBD5E1;--text:#0A0A0A;--muted:#475569;--ink:#0A0A0A;--ink-fg:#FFFFFF;--blue:#1D4ED8;--blue-bg:#EFF6FF;--blue-line:rgba(29,78,216,.24);--ok:#047857;--ok-bg:#ECFDF5;--ok-line:rgba(4,120,87,.24);--warn:#C2410C;--warn-bg:#F8FAFC;--warn-line:rgba(194,65,12,.38);--warn-solid:#C2410C;--err-solid:#B91C1C;--solid-fg:#FFFFFF;--err:#B91C1C;--err-bg:#FEF2F2;--err-line:rgba(185,28,28,.26);--track:#F1F5F9;--mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
-:root[data-theme="dark"]{--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#F8FAFC;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}
-@media (prefers-color-scheme:dark){:root:not([data-theme]){--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#F8FAFC;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#FFFFFF;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}
+@media (prefers-color-scheme:dark){:root:not([data-theme]){--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#FFFFFF;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}}
 *{box-sizing:border-box}html{overflow-x:clip}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,"PingFang SC",sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:6px}
@@ -20,9 +20,10 @@ header{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:c
 .pill.blue{background:var(--blue-bg);color:var(--blue)}
 .pill.warn{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-line)}
 .pill.err{background:var(--err-bg);color:var(--err);border:1px solid var(--err-line)}
-.seg{display:inline-flex;flex-wrap:wrap;padding:.18rem;border-radius:999px;background:var(--track);gap:.12rem;max-width:100%}
+.seg{display:inline-flex;flex-wrap:wrap;padding:3px;border:1px solid var(--muted);border-radius:999px;background:var(--track);gap:3px;max-width:100%}
 .seg button{border:0;background:transparent;color:var(--muted);padding:.24rem .68rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;white-space:nowrap;transition:background .12s,color .12s}
-.seg button.on{background:var(--panel);color:var(--text);box-shadow:0 1px 2px rgba(15,23,42,.08)}
+.seg button:hover{background:var(--line-strong);color:var(--text)}
+.seg button.on{background:var(--ink);color:var(--ink-fg)}
 .btn{display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:.3rem .78rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;text-decoration:none;white-space:nowrap;transition:border-color .14s,opacity .14s}
 .btn:hover{border-color:var(--line-strong)}
 .btn.primary{background:var(--ink);color:var(--ink-fg);border-color:var(--ink)}
@@ -124,6 +125,31 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 #storage-health:empty{display:none}
 #storage-health .pill{white-space:normal;max-width:100%}
 #storage-health code{white-space:normal;user-select:all}
+#activity,#flight-detail{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem .8rem}
+#activity{background:var(--panel2);border-radius:12px;padding:.7rem 1rem;font-weight:600}
+#flight-count{font:700 1.1rem var(--mono)}
+#flight-detail span{font:500 .8rem var(--mono);overflow-wrap:anywhere;color:var(--ok)}
+#retry{color:var(--err);margin-left:auto}
+[hidden],#retry:empty,#flight-detail:empty{display:none}
+#serving-pill{white-space:normal;overflow-wrap:anywhere;max-width:100%}
+.btn,.btn:hover{border:1px solid var(--muted)}
+input[type=checkbox]{appearance:none;border:2px solid var(--muted);border-radius:6px;width:18px;height:18px;flex:none;margin:0;cursor:pointer}
+input:checked{background:var(--ink);border-color:var(--ink)}
+input:checked::before{content:"✓";display:block;text-align:center;font:700 13px/14px sans-serif;color:var(--ink-fg)}
+.right label{display:inline-flex;align-items:center;gap:8px;min-height:44px;min-width:44px;padding:0 12px;cursor:pointer}
+@media(max-width:600px){
+ .btn,.seg button{min-width:44px;min-height:44px}
+ .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .seg{border-radius:14px;gap:4px;padding:4px}
+ #trace-filter{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
+ #trace-filter button{padding-inline:.25rem}
+ .card-tools{min-width:0;max-width:100%}
+ .cmd-row .cmd{overflow:auto;white-space:pre;min-height:44px;line-height:26px}
+ .cmd-row{min-width:0}
+ .kpi,#safety-kpis .kpi{padding:.6rem}
+ .kpi .val{font-size:1.08rem}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
 <body>
@@ -147,14 +173,19 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
   </div>
 </header>
 <main>
+  <section id="activity">
+    <span data-label="flight"></span><strong id="flight-count">—</strong>
+    <div id="flight-detail"></div>
+    <span id="retry" role="status" aria-live="polite"></span>
+  </section>
   <div id="gate-banner" role="alert" aria-live="polite"></div>
   <section class="card" id="safety-card" aria-labelledby="safety-title">
     <h2 id="safety-title"><span data-label="safety"></span><span class="small muted mono" id="safety-sub"></span></h2>
     <div class="kpis" id="safety-kpis"></div>
     <div class="gate-cmds hidden" id="gate-cmds">
       <p class="small muted"><span data-label="gateReadOnly"></span> <code class="prov-cmd">CTRL</code> <span data-label="gateCtrlHint"></span></p>
-      <div class="cmd-row"><span class="cmd-label" data-label="pauseCmd"></span><code class="cmd" id="gate-pause-cmd"></code><button class="btn" type="button" data-copy="gate-pause-cmd" data-label="copy"></button></div>
-      <div class="cmd-row"><span class="cmd-label" data-label="resumeCmd"></span><code class="cmd" id="gate-resume-cmd"></code><button class="btn" type="button" data-copy="gate-resume-cmd" data-label="copy"></button></div>
+      <div class="cmd-row"><span class="cmd-label" id="pause-label" data-label="pauseCmd"></span><code class="cmd" tabindex="0" id="gate-pause-cmd"></code><button class="btn" type="button" aria-labelledby="pause-label pause-copy" id="pause-copy" data-copy="gate-pause-cmd" data-label="copy"></button></div>
+      <div class="cmd-row"><span class="cmd-label" id="resume-label" data-label="resumeCmd"></span><code class="cmd" tabindex="0" id="gate-resume-cmd"></code><button class="btn" type="button" aria-labelledby="resume-label resume-copy" id="resume-copy" data-copy="gate-resume-cmd" data-label="copy"></button></div>
       <p class="small muted" id="copy-status" role="status" aria-live="polite"></p>
     </div>
   </section>
@@ -197,7 +228,7 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
   </section>
   <section class="card">
     <h2>
-      <span data-label="stream"></span>
+      <span id="trace-title" data-label="stream"></span>
       <span class="card-tools">
         <span class="seg" id="trace-filter">
           <button type="button" data-filter="all" class="on" data-label="filterAll"></button>
@@ -208,7 +239,7 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
         <span class="small muted mono" id="stream-state">SSE</span>
       </span>
     </h2>
-    <div class="scroll"><table><thead><tr><th data-label="local"></th><th data-label="clientCol"></th><th data-label="route"></th><th data-label="status"></th><th data-label="duration"></th><th data-label="tokens"></th><th data-label="cost"></th><th data-label="flags"></th></tr></thead><tbody id="trace-body"></tbody></table></div>
+    <div class="scroll" tabindex="0"><table aria-labelledby="trace-title"><thead><tr><th data-label="local"></th><th data-label="clientCol"></th><th data-label="route"></th><th data-label="status"></th><th data-label="duration"></th><th data-label="tokens"></th><th data-label="cost"></th><th data-label="flags"></th></tr></thead><tbody id="trace-body"></tbody></table></div>
   </section>
 </main>
 <script>
@@ -216,6 +247,8 @@ let win="today",errOnly=false,traceFilter="all",extClient="all",traces=[],quota=
 const $=id=>document.getElementById(id);
 const MCP_CLIENTS=[["all","All"],["claude","Claude"],["codex","Codex"],["opencode","OpenCode"],["gemini","Gemini"],["cursor","Cursor"],["openwork","OpenWork"]];
 const labels={
+  flight:["In flight","进行中","進行中"],providerSlots:["Provider","供应商","供應商"],clientSlots:["Client","客户端","用戶端"],
+  retry:["Update failed · Retrying…","更新失败 · 正在重试…","更新失敗 · 正在重試…"],
   storage:["Ledger Storage Health","账本存储健康","帳本儲存健康"],
   activeFile:["Active","活跃文件","使用中檔案"],archive:["Archive","压缩归档","壓縮封存"],
   coldDays:["days","天","天"],storageOk:["Healthy","正常","正常"],
@@ -306,6 +339,11 @@ function theme(value){
   const dark=value?value==="dark":system.matches;
   document.documentElement.dataset.theme=dark?"dark":"light";
   $("theme").textContent=t(dark?"light":"dark");
+}
+function syncButtons(){
+  for(const button of document.querySelectorAll(".seg button")){
+    button.setAttribute("aria-pressed",String(button.classList.contains("on")));
+  }
 }
 function language(){
   document.documentElement.lang=lang;
@@ -537,8 +575,28 @@ function renderStorage(value){
   const content=`<strong>${t("storage")}</strong><span class="pill ${warnings.length?"warn":""}">${warnings.join(" · ")||t("storageOk")}</span>${metrics}${warnings.length?"<code>magpie-rust quota --offline --json</code>":""}`;
   if(el.innerHTML!==content)el.innerHTML=content;
 }
+function renderFlight(snapshot){
+  const count=fin(snapshot.in_flight);
+  if(count==null)return;
+  const total=$("flight-count");
+  total.textContent=String(count);
+  total.dataset.count=String(count);
+  const groups=obj(snapshot.in_flight_breakdown);
+  const detail=$("flight-detail");
+  detail.textContent="";
+  if(count<=0)return;
+  for(const [key,label] of [["by_provider","providerSlots"],["by_client","clientSlots"]]){
+    for(const [name,n] of Object.entries(obj(groups[key]))){
+      if(num(n)<=0)continue;
+      const slot=document.createElement("span");
+      slot.textContent=t(label)+" · "+name+" × "+num(n);
+      detail.append(slot);
+    }
+  }
+}
 function renderStatusPanels(){
   const st=obj(statusData);
+  renderFlight(st);
   renderStorage(st.ledger_storage);
   renderSafety(st);
   renderGate(st.gate);
@@ -622,10 +680,15 @@ function renderStatusPanels(){
     }).join("");
   }
 }
+async function snapshot(path){
+  const response=await fetch(path,{signal:AbortSignal.timeout(8000)});
+  if(!response.ok)throw Error();
+  const data=obj(await response.json());
+  if(!Object.keys(data).length)throw Error();
+  return data;
+}
 async function loadStatus(){
-  const response=await fetch("/api/status");
-  if(!response.ok)return;
-  statusData=obj(await response.json().catch(()=>null));
+  statusData=await snapshot("/api/status");
   cooldowns=arr(statusData.cooldowns).map(cd=>({...cd,until_unix_ms:fin(cd.until_unix_ms)??(fin(cd.remaining_seconds)!=null?Date.now()+1000*fin(cd.remaining_seconds):0)}));
   renderCooldowns();
   renderStatusPanels();
@@ -633,9 +696,8 @@ async function loadStatus(){
 async function load(){
   const selected=win;
   $("csv-link").href=`/api/quota?window=${encodeURIComponent(win)}&format=csv`;
-  const r=await fetch(`/api/quota?window=${encodeURIComponent(win)}&offline=false`);
-  if(!r.ok)return;
-  const data=obj(await r.json().catch(()=>null));
+  const data=await snapshot(`/api/quota?window=${encodeURIComponent(win)}&offline=false`);
+
   if(win!==selected)return;
   quota=data;
   renderQuota();
@@ -693,7 +755,7 @@ $("win-seg").addEventListener("click",e=>{
   const b=e.target.closest("button[data-win]");if(!b)return;
   win=b.dataset.win;
   for(const x of $("win-seg").querySelectorAll("button"))x.classList.toggle("on",x===b);
-  load();
+  refresh();
 });
 $("extensions-card").addEventListener("click",e=>{
   const b=e.target.closest("button[data-ext-client]");if(!b)return;
@@ -714,10 +776,29 @@ $("err-only").addEventListener("change",e=>{
   for(const x of $("trace-filter").querySelectorAll("button"))x.classList.toggle("on",x.dataset.filter===traceFilter);
   renderTraces();
 });
+document.addEventListener("click",()=>syncButtons());
 language();
-function refresh(){Promise.allSettled([load(),loadStatus()])}
+syncButtons();
+let polling=false;
+async function refresh(){
+  if(polling)return;
+  polling=true;
+  const selected=win;
+  try{
+    const [usage,state]=await Promise.allSettled([load(),loadStatus()]);
+    syncButtons();
+    const failed=state.status==="rejected"||usage.status==="rejected";
+    if(state.status==="rejected"&&usage.status==="fulfilled")renderFlight(quota);
+    const message=failed?t("retry"):"";
+    if($("retry").textContent!==message)$("retry").textContent=message;
+    $("live-pill").hidden=failed;
+  }finally{
+    polling=false;
+    if(selected!==win)refresh();
+  }
+}
 refresh();
-setInterval(refresh,2500);
+setInterval(refresh,1500);
 setInterval(renderCooldowns,1000);
 connectSse();
 </script>
