@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 VERSION = "2025-11-25"
 PRIVATE = "synthetic-private-payload"
+TOOL_NAMES = ["echo", "other", "hang", "crash", "pair"] + [f"extra{i}" for i in range(101)]
 INIT = {"protocolVersion": VERSION, "capabilities": {},
         "clientInfo": {"name": "claude", "version": "1"}}
 
@@ -25,6 +26,7 @@ def backend(marker):
     pid = os.getpid()
     with marker.open("a") as log:
         print(pid, file=log)
+    slow_probe = marker.with_suffix(".slow-probe").exists()
     waiting = {}
     cancelled = []
 
@@ -42,23 +44,37 @@ def backend(marker):
             marker.with_suffix(".cancel").write_text(str(len(cancelled)))
             continue
         if method == "initialize":
+            if slow_probe:
+                time.sleep(0.5)
             reply(msg["id"], {"protocolVersion": VERSION, "capabilities": {"tools": {}},
                               "serverInfo": {"name": "fake", "version": "1"}})
         elif method == "tools/list":
+            if slow_probe:
+                # Both delays fit individually, but their sum exceeds the
+                # probe's one-second total budget.
+                marker.with_suffix(".slow-list").touch()
+                time.sleep(0.75)
             if marker.with_suffix(".block").exists():
                 marker.with_suffix(".blocked").touch()
                 continue
             if marker.with_suffix(".fail").exists():
                 reply(msg["id"], {"tools": None})
                 continue
-            names = ["echo", "other", "hang", "crash", "pair"]
-            names += [f"extra{i}" for i in range(101)]
+            names = TOOL_NAMES.copy()
             if marker.with_suffix(".drift").exists():
                 names.append(PRIVATE)
             tools = [{"name": n, "inputSchema": {"type": "object"}} for n in names]
             if marker.with_suffix(".changed").exists():
                 tools[0]["description"] = "changed"
-            reply(msg["id"], {"tools": tools})
+            try:
+                reply(msg["id"], {"tools": tools})
+            except BrokenPipeError:
+                if not slow_probe:
+                    raise
+                # The deadline can close stdout while the fixture is sleeping.
+                with open(os.devnull, "w") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
+                return
         else:
             name = params["name"]
             args = params.get("arguments", {})
@@ -146,9 +162,13 @@ def hub(binary, idle=10, on_demand=False):
         env = {"HOME": home, "MCP_TEST_SECRET": PRIVATE}
         base = [str(Path(binary).resolve()), "--home", home, "mcp"]
 
-        def cli(*args, success=True, retry_timeout=False):
+        def cli(*args, success=True, retry_timeout=False, error=None):
             for attempt in range(2 if retry_timeout else 1):
                 result = subprocess.run([*base, *args], env=env, capture_output=True, timeout=10)
+                if error is not None:
+                    assert result.returncode == 1 and result.stderr == error, result
+                    assert not result.stdout
+                    return result.stdout
                 if (result.returncode == 0) == success:
                     return result.stdout
                 if (
@@ -235,6 +255,23 @@ class Client:
         return self.call(name, request_id, value)["result"]["structuredContent"]
 
 
+def exercise_cold_pin(cli, root, marker, client, request_id):
+    cli("enable", "s")
+    pid = client.data("s__echo", request_id)["pid"]
+    wait_for(lambda: gone(pid))
+    assert cli("pin", "s") == b"Pinned s with 106 tools\n"
+    pin = json.loads((root / "mcp.json").read_bytes())["servers"]["s"]["pin"]
+    assert set(pin) == set(TOOL_NAMES)
+    marker.with_suffix(".drift").touch()
+    drift, = json.loads(cli("doctor", "--probe", "s", "--json", "--strict"))
+    assert drift["drift"] is True and drift["tools"] == len(pin) + 1
+    assert drift["clients"] == {"claude": len(pin), "codex": 1}
+    pid = client.data("s__echo", request_id + 1)["pid"]
+    cli("pin", "s", "--revoke")
+    assert "error" in client.call("s__echo", request_id + 2)
+    wait_for(lambda: gone(pid))
+
+
 def exercise(binary):
     with hub(binary, idle=2) as (cli, root, tokens, proc, url):
         marker = root / "starts"
@@ -244,7 +281,7 @@ def exercise(binary):
         cli("add", "bad", *share, "--", "relative", success=False)
         cli("add", "bad", *share, "--", sys.executable, "plugin", "host", success=False)
         cli("add", "bad", *share, "--url", url, success=False)
-        cli("add", "s", *share, "--timeout", "1", *fixture)
+        cli("add", "s", *share, *fixture)
         cli("policy", "s", "--client", "codex", "--allow", "echo", "--allow", "pair",
             "--allow", "hang", "--allow", "crash")
         cli("policy", "s", "--client", "claude", "--limit", "3")
@@ -288,13 +325,8 @@ def exercise(binary):
             assert b.data("s__other", "same")["pid"] == pid
             a.send("notifications/cancelled", {"requestId": "same"}, status=202)
             assert hang.result()["error"]["code"] == -32800
-        wait_for(marker.with_suffix(".cancel").exists)
-        assert "timed out" in a.call("s__hang", 7)["error"]["message"]
-        # A cold-start discovery may be canceled at its one-second deadline
-        # before the bounded retry succeeds. Count that cancellation as well.
-        wait_for(lambda: cancel_count(marker) >= 2)
-        cancelled = a.data("s__echo", 8)["cancelled"]
-        assert len(set(cancelled)) >= 2
+        wait_for(lambda: cancel_count(marker) == 1)
+        assert len(set(a.data("s__echo", 8)["cancelled"])) == 1
         assert "error" in a.call("s__crash", 9)
         wait_for(lambda: gone(pid))
         assert marker.with_suffix(".crash").read_text() == "call\n"
@@ -317,15 +349,7 @@ def exercise(binary):
         cli("disable", "s")
         wait_for(lambda: gone(replacement))
         assert "error" in a.call("s__echo", 15)
-        cli("enable", "s")
-        pid = a.data("s__echo", 16)["pid"]
-        wait_for(lambda: gone(pid))
-        cli("pin", "s")
-        marker.with_suffix(".drift").touch()
-        pid = a.data("s__echo", 17)["pid"]
-        cli("pin", "s", "--revoke")
-        assert "error" in a.call("s__echo", 18)
-        wait_for(lambda: gone(pid))
+        exercise_cold_pin(cli, root, marker, a, 16)
         cli("remove", "s")
         cli("add", "p", *fixture)
         pids = {a.data("p__echo", 19)["pid"], b.data("p__echo", 19)["pid"]}

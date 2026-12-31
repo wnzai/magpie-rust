@@ -303,6 +303,12 @@ fn authenticated_hub_sharing_and_lifecycle() {
 
 #[cfg(unix)]
 #[test]
+fn cold_pin_uses_one_discovery_deadline_and_recovers() {
+    run_fixture("mcp_pin_deadline.py");
+}
+
+#[cfg(unix)]
+#[test]
 fn on_demand_discovery_and_native_calls() {
     run_fixture("mcp_demand.py");
 }
