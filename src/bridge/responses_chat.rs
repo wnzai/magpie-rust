@@ -363,7 +363,6 @@ impl ChatResponsesEvents {
                 } else {
                     None
                 };
-                drop(tool);
                 if let Some((id, name)) = add {
                     self.event("response.output_item.added", json!({"output_index":idx+1,"item":{"type":"function_call","id":id,"call_id":id,"name":name,"arguments":""}}), &mut out);
                 }
