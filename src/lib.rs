@@ -5611,7 +5611,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             allow_5xx_replay
                         };
                         if can_failover {
-                            if subscription_failover {
+                            // The 422 quota path already recorded the correct scope.
+                            // A second subscription write would cool the whole account.
+                            if subscription_failover
+                                && !(status_code == 422 && reason == "quota_exhausted")
+                            {
                                 cool_subscription_member(
                                     &state,
                                     &cand_provider_name,
@@ -7702,7 +7706,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 let report_error =
                     move |reason| log(&route_owned, status, estimate, attempts, Some(reason));
-                let body = if is_sse && !no_body {
+                // A 422 SSE refusal can end after a single error frame. Replay
+                // it verbatim without requiring a successful stream terminator.
+                let body = if is_sse && !no_body && status != StatusCode::UNPROCESSABLE_ENTITY {
                     // Invalid SSE terminates the response body after the original status and headers.
                     headers.remove(header::CONTENT_LENGTH);
                     if !headers.contains_key(header::CONTENT_TYPE) {

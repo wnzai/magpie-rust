@@ -487,7 +487,7 @@ impl<'de> de::Deserialize<'de> for AnthropicFastEvent<'de> {
     }
 }
 
-fn extract_sse_data(raw: &[u8]) -> Option<Cow<'_, str>> {
+pub(crate) fn extract_sse_data(raw: &[u8]) -> Option<Cow<'_, str>> {
     let s = std::str::from_utf8(raw)
         .ok()?
         .trim_start_matches('\u{feff}');
