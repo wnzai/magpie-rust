@@ -87,10 +87,11 @@ impl Names {
     }
 }
 
-pub fn read(path: &Path, names: &Names, warnings: &mut Vec<String>) -> Result<Rules, String> {
+pub fn read(path: &Path, names: &Names, skip_picker: bool) -> Result<Rules, String> {
     let mut rules = Rules::new();
     const LIMIT: u64 = 4 * 1024 * 1024;
-    const ERR: &str = "Cannot read model picker rules in settings.json. Check the file or pass --no-visibility to skip them.";
+    const ERR: &str =
+        "Cannot read model picker rules in settings.json. Check the file before importing.";
     match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(rules),
         Ok(m) if m.is_file() && m.len() <= LIMIT => {}
@@ -104,14 +105,13 @@ pub fn read(path: &Path, names: &Names, warnings: &mut Vec<String>) -> Result<Ru
         return Err(ERR.into());
     }
     let obj: serde_json::Map<String, Value> = serde_json::from_slice(&data).map_err(|_| ERR)?;
-    if obj
-        .get("disabledModels")
-        .and_then(Value::as_array)
-        .is_some_and(|v| !v.is_empty())
+    if let Some(blocks) = obj.get("disabledModels").filter(|v| !v.is_null())
+        && !blocks.as_array().is_some_and(Vec::is_empty)
     {
-        warnings.push(
-            "Global model blocks are not imported. Review them before switching clients.".into(),
-        );
+        return Err("Migration blocked: global disabledModels requires gateway-wide enforcement; no changes written.".into());
+    }
+    if skip_picker {
+        return Ok(rules);
     }
     for key in ["visible", "hiddenModels", "pickedModels", "orderedModels"] {
         let Some(raw) = obj.get(key).filter(|v| !v.is_null()) else {

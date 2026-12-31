@@ -3220,6 +3220,9 @@ pub(crate) fn model_catalog(
 
     for p in &providers {
         for m in &p.models {
+            if !reg.permits_imported(&p.name, m) {
+                continue;
+            }
             let id = format!("{}/{}", p.name, m);
             if seen.insert(id.clone()) {
                 entries.push(ModelEntry {
@@ -3248,7 +3251,11 @@ pub(crate) fn model_catalog(
     // the provider was registered without an explicit --models list.
     for g in reg.groups.values() {
         for t in &g.targets {
-            if let Some(p) = reg.providers.get(&t.provider).filter(|p| p.enabled) {
+            if let Some(p) = reg
+                .providers
+                .get(&t.provider)
+                .filter(|p| p.enabled && reg.permits_imported(&t.provider, &t.model))
+            {
                 let id = t.spec();
                 if seen.insert(id.clone()) {
                     entries.push(ModelEntry {
@@ -3267,7 +3274,10 @@ pub(crate) fn model_catalog(
             && !model.is_empty()
             && model != "*"
             && model != "passthrough"
-            && let Some(p) = reg.providers.get(prov).filter(|p| p.enabled)
+            && let Some(p) = reg
+                .providers
+                .get(prov)
+                .filter(|p| p.enabled && reg.permits_imported(prov, model))
         {
             let id = format!("{prov}/{model}");
             if seen.insert(id.clone()) {
@@ -3285,7 +3295,11 @@ pub(crate) fn model_catalog(
         let enabled_targets: Vec<String> = g
             .targets
             .iter()
-            .filter(|t| reg.providers.get(&t.provider).is_some_and(|p| p.enabled))
+            .filter(|t| {
+                reg.providers
+                    .get(&t.provider)
+                    .is_some_and(|p| p.enabled && reg.permits_imported(&t.provider, &t.model))
+            })
             .map(registry::GroupTarget::spec)
             .collect();
         if enabled_targets.is_empty() {
@@ -3822,7 +3836,7 @@ async fn classify_group_intent(
         return None;
     }
     let provider = reg.providers.get(provider_name)?.clone();
-    if !provider.enabled {
+    if !provider.enabled || !reg.permits_imported(provider_name, model) {
         return None;
     }
     let path = match provider.protocol {
@@ -4733,6 +4747,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             Some(m.to_owned())
         } else if let Some(bound) = bound_agent_route {
             Some(bound.clone())
+        } else if normalized_model.is_some_and(|m| reg.ambiguous_import(m)) {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "ambiguous_import_use_provider_prefix",
+                0,
+                0,
+                "routes",
+            );
         } else if let Some(m) = normalized_model
             && let Some(prov) = find_provider_for_bare_model(reg, route, m)
         {
@@ -4763,6 +4785,15 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             );
         }
 
+        if target_spec.is_none() && !reg.imported_scopes.is_empty() {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "unresolved_import_model",
+                0,
+                0,
+                "routes",
+            );
+        }
         if let Some(spec) = target_spec {
             let automatic_intent = if requested_intent.is_none() {
                 spec.strip_prefix("group/").and_then(|name| {

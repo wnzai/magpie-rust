@@ -210,9 +210,30 @@ you need:
    `/agent/claude/v1/models` with `/v1/models` on your local gateway before
    connecting a client. A named agent header overrides the URL prefix.
    These are picker preferences only. They do not block requests, recreate
-   routing groups or migrate global `disabledModels` rules.
+   routing groups or migrate global `disabledModels` rules. Nonempty global blocks
+   stop migration even with `--no-visibility`. Keep the original gateway in place
+   until these rules can be enforced. Check the preview's warnings before switching.
 
-   迁移前请先预览。默认读取同目录下的 `settings.json`，保留各客户端的模型显示范围和顺序。使用 `--no-visibility` 可跳过。模型隐藏只影响列表，调用权限和全局禁用规则需另外核对。
+   **Account scopes.** Use a fresh isolated registry. A static catalog is the
+   maximum request scope, also for explicit prefixes, aliases and groups.
+   Enabled keys are matched by Magpie KeyID. A shared pool is accepted only
+   when every active key has the same effective scope. A pool can retry another
+   key. For single-slot checks, supply separately verified one-key entries with
+   distinct IDs and request `provider/model`. Unbound duplicate bare names and
+   unlisted models fail locally. Model picker edits cannot grant access.
+   `noModels`, missing static catalogs, incompatible pools, unknown owners and
+   unsupported restrictions appear as blocked warnings. A subscription requires
+   one unambiguous login with a verified explicit `models` string list.
+   Ordinary dynamic logins are skipped, never replaced with a default menu.
+
+   `--overwrite` cannot reassign a route to a different account, change its
+   enabled state or replace a different manual model list. A skipped entry leaves
+   its existing configuration active. Review stale routes separately. Back up
+   the private registry before applying, stop the isolated gateway and restore
+   the entire previous file (or discard the new isolated home) to roll back.
+   Restore before downgrading to an older binary that ignores imported scopes.
+
+   迁移前请先预览。默认读取同目录下的 `settings.json`，保留各客户端的模型显示范围和顺序。使用 `--no-visibility` 可跳过。模型隐藏只影响列表。全局禁用规则会阻止迁移，静态许可跟随账号，异权密钥池和缺少可靠目录的订阅会列出拒绝原因。同名模型请显式指定账号前缀。回滚时停掉隔离网关，恢复原注册表后再切换旧版。
 3. Import after reviewing the preview:
 
    ```sh
