@@ -11,7 +11,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -39,7 +39,15 @@ fn cli(home: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
-async fn upstreams() -> (String, String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+async fn upstreams() -> (
+    String,
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<Mutex<[usize; 4]>>,
+) {
+    let format_hits = Arc::new(Mutex::new([0usize; 4]));
+    let format_hits_task = Arc::clone(&format_hits);
     let primary_hits = Arc::new(AtomicUsize::new(0));
     let backup_hits = Arc::new(AtomicUsize::new(0));
     let primary_hits_task = Arc::clone(&primary_hits);
@@ -71,6 +79,10 @@ async fn upstreams() -> (String, String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         let model = body["model"].as_str().unwrap_or("claude-sonnet-4-6");
         let native = model.contains("native-model");
+        if model == "claude-sonnet-4-6" || native {
+            let index = (native as usize) * 2 + body["stream"].as_bool().unwrap_or(false) as usize;
+            format_hits_task.lock().unwrap()[index] += 1;
+        }
         let usage = if native { json!({"input_tokens":14000,"input_tokens_details":{"cached_tokens":12000},"output_tokens":500,"total_tokens":14500}) } else { json!({"input_tokens":2000,"cache_read_input_tokens":12000,"output_tokens":500,"total_tokens":14500}) };
         let out = json!({"id":"resp-synth","object":"response","status":"completed","model":model,"output":[{"type":"message","id":"msg-synth","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":usage});
         if !path.ends_with("/responses") { return (StatusCode::NOT_FOUND, "protocol").into_response(); }
@@ -99,6 +111,7 @@ async fn upstreams() -> (String, String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         format!("http://{ba}"),
         primary_hits,
         backup_hits,
+        format_hits,
     )
 }
 struct Gateway {
@@ -159,7 +172,7 @@ fn quota(home: &Path) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     let home = tempfile::tempdir().unwrap();
-    let (primary, backup, primary_hits, backup_hits) = upstreams().await;
+    let (primary, backup, primary_hits, backup_hits, format_hits) = upstreams().await;
     cli(
         home.path(),
         &[
@@ -269,6 +282,7 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     }
     assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
     assert_eq!(backup_hits.load(Ordering::SeqCst), 4);
+    assert_eq!(*format_hits.lock().unwrap(), [1, 1, 1, 1]);
     let r = call(&gw.addr, "claude-sub2/mystery-model", false).await;
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("ok"));
@@ -287,6 +301,7 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     let r = call(&gw.addr, "claude-sub2/free-model", false).await;
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("ok"));
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 6);
     let st: Value = reqwest::get(format!("http://{}/api/status", gw.addr))
         .await
         .unwrap()
@@ -296,9 +311,12 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     let pri = &st["usage_ledger"]["by_provider"]["claude-main"];
     let sub = &st["usage_ledger"]["by_provider"]["claude-sub2"];
     assert_eq!(pri["requests"], 1);
+    assert_eq!(pri["client_requests"], 0);
     assert_eq!(pri["errors"], 1);
     assert_eq!(pri["input_tokens"], 0);
     assert_eq!(pri["cost_usd"], 0.0);
+    assert_eq!(sub["requests"], 6);
+    assert_eq!(sub["client_requests"], 6);
     assert_eq!(sub["success"], 6);
     assert_eq!(sub["input_tokens"], 84000);
     assert_eq!(sub["cache_read_tokens"], 72000);
@@ -332,6 +350,17 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
         0.0
     );
     assert_eq!(
+        st["usage_ledger"]["by_model"]["free-model"]["unpriced_requests"],
+        0
+    );
+    assert!(
+        recent
+            .iter()
+            .any(|x| x["request_model"] == "claude-sub2/free-model"
+                && x["priced"] == true
+                && x["cost_usd"] == 0.0)
+    );
+    assert_eq!(
         st["usage_ledger"]["by_client"]["Claude Code"]["input_tokens"],
         84000
     );
@@ -355,6 +384,8 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     assert_eq!(accounts["claude-sub2"]["input_tokens"], 84000);
     assert_eq!(st["usage_ledger"]["totals"]["upstream_attempts"], 7);
     let q = quota(home.path());
+    assert_eq!(q["totals"]["requests"], 7);
+    assert_eq!(q["totals"]["client_requests"], 6);
     assert_eq!(q["totals"]["input_tokens"], 84000);
     assert_eq!(q["totals"]["cache_read_tokens"], 72000);
     assert_eq!(q["totals"]["output_tokens"], 3000);
@@ -368,6 +399,7 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
         .await
         .unwrap();
     assert_eq!(st2["usage_ledger"]["totals"]["requests"], 7);
+    assert_eq!(st2["usage_ledger"]["totals"]["client_requests"], 6);
     assert_eq!(st2["usage_ledger"]["totals"]["input_tokens"], 84000);
     assert_eq!(st2["usage_ledger"]["totals"]["cache_read_tokens"], 72000);
     assert_eq!(st2["usage_ledger"]["totals"]["output_tokens"], 3000);
