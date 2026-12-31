@@ -3156,6 +3156,14 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     let history = json!({"model":"qa","input":(0..24).map(|i|json!({"type":"function_call_output","call_id":format!("call_{i}"),"output":"ok"})).collect::<Vec<_>>()}).to_string();
     let images = json!({"model":"qa","input":[{"role":"user","content":vec![json!({"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});16]}]}).to_string();
     let short = json!({"model":"qa","input":"hello"}).to_string();
+    // Reserve 62 MiB without uploading it. The identity and zstd turns
+    // below must account for exactly the remaining 2 MiB while in flight.
+    let mut reservations = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 31 * MIB, "").await;
+        assert_eq!(status, 100);
+        reservations.push(socket);
+    }
     let mut held = Vec::new();
     for req in [
         send(history.clone(), MIB, false),
@@ -3219,7 +3227,7 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
         let res = http
             .post(gateway.url("/v1/responses"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(format!("{short:width$}", width = MIB))
+            .body(short.clone() + &" ".repeat(MIB - short.len()))
             .bearer_auth(user)
             .header("x-magpie-task-id", "shared")
             .send()
