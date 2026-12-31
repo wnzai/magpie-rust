@@ -30,6 +30,8 @@ use crate::{clients, setup};
 pub const DEFAULT_RELEASE_API_URL: &str =
     "https://api.github.com/repos/wnzai/magpie-rust/releases/latest";
 pub const RELEASES_BASE_URL: &str = "https://github.com/wnzai/magpie-rust/releases";
+pub const DEFAULT_RELEASES_LATEST_URL: &str =
+    "https://github.com/wnzai/magpie-rust/releases/latest";
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const MIN_BACKOFF_SECS: u64 = 15 * 60;
 const DEFAULT_BACKOFF_SECS: u64 = 60 * 60;
@@ -206,6 +208,10 @@ pub struct UpdateState {
     pub skipped_version: Option<String>,
     #[serde(default)]
     pub dismissed_version: Option<String>,
+    #[serde(default)]
+    pub latest_version_source: Option<String>,
+    #[serde(default)]
+    pub latest_version_at_unix_s: u64,
 }
 
 impl Default for UpdateState {
@@ -219,6 +225,8 @@ impl Default for UpdateState {
             release_url: None,
             skipped_version: None,
             dismissed_version: None,
+            latest_version_source: None,
+            latest_version_at_unix_s: 0,
         }
     }
 }
@@ -248,6 +256,8 @@ pub struct UpdateReport {
     pub upgrade_command: String,
     pub checked_at_unix_s: u64,
     pub retry_after_unix_s: Option<u64>,
+    pub source: Option<String>,
+    pub latest_version_at_unix_s: Option<u64>,
 }
 
 pub fn state_path() -> Option<PathBuf> {
@@ -329,6 +339,25 @@ fn endpoint_url() -> Result<Url, String> {
     if !is_https && !is_local_http {
         return Err("update URL must use HTTPS (or loopback HTTP for local testing)".into());
     }
+    Ok(url)
+}
+
+fn releases_latest_url(endpoint: &Url) -> Result<Url, String> {
+    if let Ok(raw) = env::var("MAGPIE_RUST_RELEASES_URL")
+        && !raw.trim().is_empty()
+    {
+        return Url::parse(&raw).map_err(|e| format!("invalid releases URL: {e}"));
+    }
+    if endpoint
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("api.github.com"))
+    {
+        return Url::parse(DEFAULT_RELEASES_LATEST_URL).map_err(|e| e.to_string());
+    }
+    // Local test endpoints mirror the API path on the same loopback server.
+    let mut url = endpoint.clone();
+    url.set_path("/releases/latest");
+    url.set_query(None);
     Ok(url)
 }
 
@@ -427,6 +456,7 @@ enum FetchOutcome {
     Stable {
         version: String,
         release_url: String,
+        source: &'static str,
     },
     NoStableRelease,
     RateLimited {
@@ -476,7 +506,7 @@ fn fetch_latest_stable(now: u64) -> FetchOutcome {
         };
         // Privacy invariant: send NO version, OS, arch, hostname, cookie, or token.
         let resp = match client
-            .get(url)
+            .get(url.clone())
             .header(reqwest::header::USER_AGENT, "magpie-rust-update-check")
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
@@ -488,6 +518,49 @@ fn fetch_latest_stable(now: u64) -> FetchOutcome {
         let status = resp.status();
         if status.as_u16() == 429 || status.as_u16() == 403 {
             let backoff_until_unix_s = parse_backoff_secs(resp.headers(), now);
+            if let Ok(releases_url) = releases_latest_url(&url)
+                && let Ok(redirect_client) = reqwest::Client::builder()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .timeout(REQUEST_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            {
+                // The releases page is intentionally requested without API headers.
+                if let Ok(releases_resp) = redirect_client
+                    .get(releases_url.clone())
+                    .header(reqwest::header::USER_AGENT, "magpie-rust-update-check")
+                    .send()
+                    .await
+                    && releases_resp.status().is_redirection()
+                    && let Some(location) = releases_resp.headers().get(reqwest::header::LOCATION)
+                    && let Ok(location) = location.to_str()
+                    && let Ok(location_url) = releases_resp.url().join(location)
+                    && location_url.scheme() == releases_url.scheme()
+                    && location_url.host_str() == releases_url.host_str()
+                    && location_url.query().is_none()
+                    && location_url.fragment().is_none()
+                {
+                    let segments: Vec<_> = location_url
+                        .path_segments()
+                        .map(|s| s.collect())
+                        .unwrap_or_default();
+                    if segments.len() == 5
+                        && segments[..4] == ["wnzai", "magpie-rust", "releases", "tag"]
+                        && let Some(tag) = segments.last()
+                        && let Some(ver) = tag
+                            .strip_prefix('v')
+                            .and_then(SemVer::parse)
+                            .filter(SemVer::is_stable)
+                        && format!("v{}", ver.normalized()) == *tag
+                    {
+                        return FetchOutcome::Stable {
+                            version: ver.normalized(),
+                            release_url: format!("{RELEASES_BASE_URL}/tag/{tag}"),
+                            source: "redirect",
+                        };
+                    }
+                }
+            }
             return FetchOutcome::RateLimited {
                 backoff_until_unix_s,
             };
@@ -518,6 +591,7 @@ fn fetch_latest_stable(now: u64) -> FetchOutcome {
         FetchOutcome::Stable {
             version: normalized,
             release_url,
+            source: "api",
         }
     })
 }
@@ -555,6 +629,9 @@ fn build_report(
     let cmd = upgrade_command(method, latest_version.as_deref(), &release_url);
     let retry_after_unix_s =
         (state.backoff_until_unix_s > now).then_some(state.backoff_until_unix_s);
+    let source = state.latest_version_source.clone();
+    let latest_version_at_unix_s =
+        (state.latest_version_at_unix_s > 0).then_some(state.latest_version_at_unix_s);
     UpdateReport {
         current_version: current.to_owned(),
         latest_version,
@@ -569,6 +646,8 @@ fn build_report(
         upgrade_command: cmd,
         checked_at_unix_s: state.last_checked_unix_s,
         retry_after_unix_s,
+        source,
+        latest_version_at_unix_s,
     }
 }
 
@@ -603,10 +682,13 @@ pub fn check(cached_only: bool, surface: Surface) -> UpdateReport {
         FetchOutcome::Stable {
             version,
             release_url,
+            source,
         } => {
             state.last_checked_unix_s = now;
             state.backoff_until_unix_s = 0;
             state.latest_version = Some(version);
+            state.latest_version_source = Some(source.to_owned());
+            state.latest_version_at_unix_s = now;
             state.release_url = Some(release_url);
             let _ = save_state(&state);
             CheckStatus::UpToDate
@@ -622,7 +704,13 @@ pub fn check(cached_only: bool, surface: Surface) -> UpdateReport {
         } => {
             state.backoff_until_unix_s = backoff_until_unix_s;
             let _ = save_state(&state);
-            CheckStatus::RateLimited
+            if state.latest_version.is_some() {
+                state.latest_version_source = Some("cache".to_owned());
+                let _ = save_state(&state);
+                CheckStatus::UpToDate
+            } else {
+                CheckStatus::RateLimited
+            }
         }
         FetchOutcome::Offline => CheckStatus::Offline,
     };
@@ -758,11 +846,23 @@ pub fn run(args: UpdateArgs) -> Result<(), String> {
         }
         CheckStatus::RateLimited => {
             println!("  Status:          Rate limited by GitHub API; backing off automatically.");
-            println!("  Releases:        {}", report.release_url);
+            println!(
+                "  Next step:       Run `magpie-rust update --check` after the automatic retry, or open {} now.",
+                report.release_url
+            );
+            if let Some(retry) = report.retry_after_unix_s {
+                println!("  Retry after:      Unix time {retry}.");
+            }
         }
         CheckStatus::Offline => {
             println!("  Status:          Offline or update server unreachable (non-blocking).");
-            println!("  Releases:        {}", report.release_url);
+            println!(
+                "  Next step:       Open {} or run `magpie-rust update --check` when online.",
+                report.release_url
+            );
+            println!(
+                "  Automatic retry: the next automatic check is after the 24-hour cache interval."
+            );
         }
         CheckStatus::Disabled => {
             println!("  Status:          Automatic update checks are disabled.");
