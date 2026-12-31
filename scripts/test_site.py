@@ -239,7 +239,7 @@ class SiteRegressionTests(unittest.TestCase):
                 self.assertIn(term, strings["chg0130Body"], lang)
             self.assertRegex(strings["chg0127Title"], r"v0\.14\.(?:9|11)")
             self.assertRegex(strings["linkReleaseNotesPrev"], r"v0\.14\.(?:9|11)")
-            for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
+            for term in ("bridge failures", "32 MiB", "doctor port", "HTTP 422", "Claude Code"):
                 self.assertIn(term, strings["chg0127Body"], lang)
             for term in ("v0.14.2", "v0.14.13", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "historical local DMG measurement", "not a public release artifact"):
                 self.assertIn(term, strings["verifiedDetail"], lang)
