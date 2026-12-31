@@ -58,13 +58,21 @@ struct Catalog {
 struct Row {
     slug: String,
     visibility: String,
+    #[serde(default)]
+    supported_reasoning_levels: Value,
+}
+
+#[derive(Debug, Default)]
+struct Listed {
+    models: Vec<String>,
+    levels: BTreeMap<String, Vec<String>>,
 }
 
 impl Catalog {
-    fn listed(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+    fn listed(bytes: &[u8]) -> std::result::Result<Listed, String> {
         let catalog: Self = serde_json::from_slice(bytes).map_err(|_| BAD_CATALOG)?;
         let mut seen = HashSet::new();
-        let mut listed = Vec::new();
+        let mut listed = Listed::default();
         for row in catalog.models {
             let slug = row.slug;
             if slug.is_empty()
@@ -78,10 +86,13 @@ impl Catalog {
                 return Err(BAD_CATALOG.into());
             }
             if row.visibility == "list" {
-                listed.push(slug);
+                if let Some(levels) = crate::model_caps::levels(&row.supported_reasoning_levels) {
+                    listed.levels.insert(slug.clone(), levels);
+                }
+                listed.models.push(slug);
             }
         }
-        if listed.is_empty() {
+        if listed.models.is_empty() {
             return Err(BAD_CATALOG.into());
         }
         Ok(listed)
@@ -137,7 +148,7 @@ fn principal(p: &Provider) -> std::result::Result<(String, String), &'static str
     Ok((account_id, user.to_owned()))
 }
 
-fn fetch_official(p: &Provider, version: &str) -> std::result::Result<Vec<String>, String> {
+fn fetch_official(p: &Provider, version: &str) -> std::result::Result<Listed, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -149,11 +160,7 @@ fn fetch_official(p: &Provider, version: &str) -> std::result::Result<Vec<String
     ))
 }
 
-async fn fetch_at(
-    p: &Provider,
-    version: &str,
-    url: &str,
-) -> std::result::Result<Vec<String>, String> {
+async fn fetch_at(p: &Provider, version: &str, url: &str) -> std::result::Result<Listed, String> {
     const MAX_BYTES: usize = 16 * 1024 * 1024;
     const UNAVAILABLE: &str = "Cannot read the official Codex model catalog.";
     let oauth = p.oauth.as_ref().ok_or(UNAVAILABLE)?;
@@ -254,7 +261,24 @@ fn fingerprint(
     format!("{:x}", Sha256::digest(state))
 }
 
-fn save_models(path: &Path, document: Object, name: &str, models: &[String]) -> Result<()> {
+// Keep unrecognized fields and exact user values in every pre-existing row.
+fn raw_caps(document: &Object, name: &str) -> Result<Option<Object>> {
+    let entries = providers(document)?;
+    let entry = entries.get(name).ok_or(Error::Missing)?;
+    let fields: Object = serde_json::from_str(entry.get()).map_err(|_| Error::Read)?;
+    fields
+        .get("model_caps")
+        .map(|v| serde_json::from_str(v.get()).map_err(|_| Error::Read))
+        .transpose()
+}
+
+fn save_models(
+    path: &Path,
+    document: Object,
+    name: &str,
+    models: &[String],
+    caps: Option<Object>,
+) -> Result<()> {
     let entries = providers(&document)?;
     let entry = entries.get(name).ok_or(Error::Missing)?;
     let mut fields: Object = serde_json::from_str(entry.get()).map_err(|_| Error::Read)?;
@@ -262,6 +286,14 @@ fn save_models(path: &Path, document: Object, name: &str, models: &[String]) -> 
         "models".into(),
         serde_json::value::to_raw_value(models).map_err(|_| Error::Invalid)?,
     );
+    if let Some(caps) = caps {
+        fields.insert(
+            "model_caps".into(),
+            serde_json::value::to_raw_value(&caps).map_err(|_| Error::Invalid)?,
+        );
+    } else {
+        fields.remove("model_caps");
+    }
     let updated = serde_json::value::to_raw_value(&fields).map_err(|_| Error::Invalid)?;
     write_provider(path, document, entries, name, updated)
 }
@@ -274,15 +306,35 @@ fn undo(path: &Path, name: &str, receipt: &str) -> std::result::Result<Value, St
     let principal = principal(p)?;
     let (count, digest) = receipt.split_once(':').ok_or(INVALID_UNDO)?;
     let count: usize = count.parse().map_err(|_| INVALID_UNDO)?;
-    let split = p
-        .models
-        .len()
-        .checked_sub(count)
-        .filter(|_| count > 0)
-        .ok_or(INVALID_UNDO)?;
+    let mut caps = raw_caps(&document, name).map_err(Error::message)?;
+    // Old receipts were just count:digest. New ones identify only the rows
+    // inserted by this apply, including a levels-only backfill (count zero).
+    let (operation, digest) = if let Some((metadata, digest)) = digest.rsplit_once(':') {
+        let (present, ids) = metadata.split_once(':').ok_or(INVALID_UNDO)?;
+        let rows = caps.as_mut().ok_or(INVALID_UNDO)?;
+        for id in ids.split(',') {
+            let raw = rows.remove(id).ok_or(INVALID_UNDO)?;
+            // Typed deserialization drops unknown fields and normalizes levels.
+            // Refuse to delete even an extension or an unrecognized user level.
+            if serde_json::from_str::<Value>(raw.get()).map_err(|_| INVALID_UNDO)?
+                != json!(p.model_caps.get(id))
+            {
+                return Err(INVALID_UNDO.into());
+            }
+        }
+        if present == "new" && rows.is_empty() {
+            caps = None;
+        }
+        (format!("undo/{count}/{metadata}"), digest)
+    } else if count > 0 {
+        ("undo".to_owned(), digest)
+    } else {
+        return Err(INVALID_UNDO.into());
+    };
+    let split = p.models.len().checked_sub(count).ok_or(INVALID_UNDO)?;
     let (before, added) = p.models.split_at(split);
     if fingerprint(
-        "undo",
+        &operation,
         p,
         &principal,
         registry.imported_scopes.get(name),
@@ -292,14 +344,14 @@ fn undo(path: &Path, name: &str, receipt: &str) -> std::result::Result<Value, St
     {
         return Err(INVALID_UNDO.into());
     }
-    save_models(path, document, name, before).map_err(Error::message)?;
+    save_models(path, document, name, before, caps).map_err(Error::message)?;
     Ok(json!({"status": "undone", "removed": added}))
 }
 
 fn run_at(
     args: SyncArgs,
     path: &Path,
-    fetch: impl FnOnce(&Provider, &str) -> std::result::Result<Vec<String>, String>,
+    fetch: impl FnOnce(&Provider, &str) -> std::result::Result<Listed, String>,
 ) -> std::result::Result<Value, String> {
     if let Some(receipt) = &args.undo {
         return undo(path, &args.name, receipt);
@@ -335,6 +387,7 @@ fn run_at(
         return Err("The saved import scope does not authorize this Codex account.".into());
     }
     let available: Vec<_> = listed
+        .models
         .into_iter()
         .filter(|id| scope.is_none_or(|s| s.models.contains(id)))
         .collect();
@@ -349,6 +402,11 @@ fn run_at(
     {
         return Err("Select unique model slugs listed for this account and allowed by its saved import scope.".into());
     }
+    let levels: BTreeMap<_, _> = listed
+        .levels
+        .into_iter()
+        .filter(|(id, _)| selected.contains(id) && !p.model_caps.contains_key(id))
+        .collect();
     let added: Vec<_> = args
         .models
         .into_iter()
@@ -371,7 +429,7 @@ fn run_at(
         .iter()
         .filter(|id| competing.iter().any(|(slug, ..)| slug == id))
         .collect();
-    let routing = serde_json::to_string(&(&args.client_version, p.priority, &competing))
+    let routing = serde_json::to_string(&(&args.client_version, p.priority, &competing, &levels))
         .map_err(|_| STALE)?;
     let revision = fingerprint(
         &format!("apply/{routing}"),
@@ -388,19 +446,44 @@ fn run_at(
     {
         return Err(STALE.into());
     }
-    if added.is_empty() {
+    if added.is_empty() && levels.is_empty() {
         return Ok(json!({"status": "unchanged", "added": []}));
     }
     if args.apply.is_none() {
         return Ok(
-            json!({"status": "preview", "added": added, "revision": revision, "bare_model_conflicts": conflicts}),
+            json!({"status": "preview", "added": added, "levels": levels, "revision": revision, "bare_model_conflicts": conflicts}),
         );
     }
     let mut models = p.models.clone();
     models.extend(added.iter().cloned());
-    let digest = fingerprint("undo", p, &principal, scope, &models, &added);
-    let receipt = format!("{}:{digest}", added.len());
-    save_models(path, document, &args.name, &models).map_err(Error::message)?;
+    let mut caps = raw_caps(&document, &args.name).map_err(Error::message)?;
+    let mut updated = p.clone();
+    let count = added.len();
+    let (operation, prefix) = if levels.is_empty() {
+        ("undo".to_owned(), count.to_string())
+    } else {
+        let presence = if caps.is_some() { "existing" } else { "new" };
+        let rows = caps.get_or_insert_with(Object::new);
+        for (id, values) in &levels {
+            let row = json!({"levels": values});
+            rows.insert(
+                id.clone(),
+                serde_json::value::to_raw_value(&row).map_err(|_| STALE)?,
+            );
+            updated
+                .model_caps
+                .insert(id.clone(), serde_json::from_value(row).map_err(|_| STALE)?);
+        }
+        let ids = levels.keys().cloned().collect::<Vec<_>>().join(",");
+        let metadata = format!("{presence}:{ids}");
+        (
+            format!("undo/{count}/{metadata}"),
+            format!("{count}:{metadata}"),
+        )
+    };
+    let digest = fingerprint(&operation, &updated, &principal, scope, &models, &added);
+    let receipt = format!("{prefix}:{digest}");
+    save_models(path, document, &args.name, &models, caps).map_err(Error::message)?;
     Ok(json!({"status": "applied", "added": added, "undo": receipt}))
 }
 

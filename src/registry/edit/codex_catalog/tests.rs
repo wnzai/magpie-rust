@@ -84,12 +84,15 @@ fn args(name: &str, models: &[&str]) -> SyncArgs {
     }
 }
 
-fn synthetic_catalog(p: &Provider, _: &str) -> std::result::Result<Vec<String>, String> {
+fn synthetic_catalog(p: &Provider, _: &str) -> std::result::Result<Listed, String> {
     let (workspace, user) = principal(p)?;
     if workspace == WORKSPACE && user == USER {
         Catalog::listed(catalog().to_string().as_bytes())
     } else {
-        Ok(vec![OLD.into()])
+        Ok(Listed {
+            models: vec![OLD.into()],
+            ..Default::default()
+        })
     }
 }
 
@@ -230,7 +233,8 @@ async fn catalog_transport_is_read_only_and_does_not_follow_redirects() {
             &format!("{base}/backend-api/codex/models")
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .models,
         NEW
     );
     let error = fetch_at(&p, DEFAULT_CLIENT_VERSION, &format!("{base}/redirect"))
@@ -309,4 +313,181 @@ fn preview_reports_bare_conflicts_and_detects_a_change_before_apply() {
     let after = run_at(args("personal", &NEW), &path, synthetic_catalog).unwrap();
     assert_eq!(after["bare_model_conflicts"], json!([NEW[1]]));
     assert_eq!(read_json(&path), registry);
+}
+
+fn with_levels(_: &Provider, _: &str) -> std::result::Result<Listed, String> {
+    let mut data = catalog();
+    data["models"][0]["supported_reasoning_levels"] = json!(["high"]);
+    data["models"][2]["supported_reasoning_levels"] = json!([
+        {"effort":"persistent"}, {"effort":"high"}, {"effort":"unknown"},
+        {"effort":"high"}, {"effort":7}, {"effort":"ultra"}
+    ]);
+    Catalog::listed(data.to_string().as_bytes())
+}
+
+#[test]
+fn explicit_levels_round_trip_without_overwriting_user_rows() {
+    let (_dir, path, mut original) = fixture();
+    original["providers"]["personal"]["model_caps"][NEW[0]] =
+        json!({"levels":["low"], "extension": {"future":true}});
+    write(&path, &original);
+    let preview = run_at(args("personal", &NEW), &path, with_levels).unwrap();
+    assert_eq!(
+        preview["levels"],
+        json!({(NEW[2]): ["high","ultra","persistent"]})
+    );
+    let apply = || {
+        let mut a = args("personal", &NEW);
+        a.apply = Some(preview["revision"].as_str().unwrap().into());
+        a
+    };
+    assert_eq!(
+        run_at(apply(), &path, synthetic_catalog).unwrap_err(),
+        STALE
+    );
+    assert_eq!(read_json(&path), original);
+    let result = run_at(apply(), &path, with_levels).unwrap();
+    let receipt = result["undo"].as_str().unwrap();
+    let saved = read_json(&path);
+    let mut expected = original.clone();
+    expected["providers"]["personal"]["models"] = json!([OLD, NEW[0], NEW[1], NEW[2]]);
+    expected["providers"]["personal"]["model_caps"][NEW[2]] =
+        json!({"levels":["high","ultra","persistent"]});
+    assert_eq!(saved, expected);
+    let registry = read(&path).map_err(Error::message).unwrap().0;
+    let rows = crate::model_catalog(&registry, Some("codex"), false, None);
+    for prefix in ["personal", "codex"] {
+        for (i, levels) in [
+            json!(["low"]),
+            Value::Null,
+            json!(["high", "ultra", "persistent"]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = format!("{prefix}/{}", NEW[i]);
+            let row = rows["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap();
+            assert_eq!(&row["reasoning_levels"], levels);
+        }
+    }
+    for edit in [
+        json!({"levels":["high"]}),
+        json!({"levels":["high","ultra","persistent"],"future":true}),
+    ] {
+        let mut changed = saved.clone();
+        changed["providers"]["personal"]["model_caps"][NEW[2]] = edit;
+        write(&path, &changed);
+        assert_eq!(undo(&path, "personal", receipt).unwrap_err(), INVALID_UNDO);
+        assert_eq!(read_json(&path), changed);
+    }
+    write(&path, &saved);
+    undo(&path, "personal", receipt).unwrap();
+    assert_eq!(read_json(&path), original);
+}
+
+#[test]
+fn backfill_only_restores_absent_or_empty_caps() {
+    for absent in [true, false] {
+        let (_dir, path, mut original) = fixture();
+        let p = &mut original["providers"]["personal"];
+        p["models"] = json!([NEW[2]]);
+        if absent {
+            p.as_object_mut().unwrap().remove("model_caps");
+        } else {
+            p["model_caps"] = json!({});
+        }
+        write(&path, &original);
+        let preview = run_at(args("personal", &NEW[2..]), &path, with_levels).unwrap();
+        assert_eq!(preview["added"], json!([]));
+        let mut apply = args("personal", &NEW[2..]);
+        apply.apply = Some(preview["revision"].as_str().unwrap().into());
+        let result = run_at(apply, &path, with_levels).unwrap();
+        let receipt = result["undo"].as_str().unwrap();
+        assert_eq!(
+            run_at(args("personal", &NEW[2..]), &path, with_levels).unwrap()["status"],
+            "unchanged"
+        );
+        undo(&path, "personal", receipt).unwrap();
+        assert_eq!(read_json(&path), original);
+    }
+}
+
+#[test]
+fn codex_alias_respects_real_prefix_scope_groups_visibility_and_removal() {
+    let (_dir, _, mut data) = fixture();
+    let id = format!("codex/{OLD}");
+    let count = |data: &Value, agent: &str| {
+        let reg: Registry = serde_json::from_value(data.clone()).unwrap();
+        let rows = crate::model_catalog(&reg, Some(agent), false, None);
+        rows["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["id"] == id)
+            .count()
+    };
+    data["providers"]["personal"]["models"] = json!([OLD, OLD]);
+    assert_eq!(count(&data, "codex"), 1);
+    assert_eq!(count(&data, "claude"), 0);
+    let original = data.clone();
+    for enabled in [false, true] {
+        data["providers"]["codex"] = json!({"name":"codex","protocol":"openai-responses","base_url":"http://127.0.0.1","enabled":enabled,"models":["different"]});
+        assert_eq!(count(&data, "codex"), 0);
+    }
+    data = original.clone();
+    data["providers"]["personal"]["enabled"] = json!(false);
+    assert_eq!(count(&data, "codex"), 0);
+    data = original.clone();
+    let mut scope =
+        ImportScope::new(&serde_json::from_value(data["providers"]["personal"].clone()).unwrap());
+    scope.models.clear();
+    data["imported_scopes"]["personal"] = json!(scope);
+    assert_eq!(count(&data, "codex"), 0);
+    data = original.clone();
+    data["provider_aliases"][&id] = json!("group/g");
+    assert_eq!(count(&data, "codex"), 0);
+    data["groups"]["g"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"provider":"colleague","model":OLD}));
+    let reg: Registry = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(reg.request_model_group(&id), Some(Ok("group/g")));
+    assert_eq!(count(&data, "codex"), 0);
+    data = original.clone();
+    data["model_pickers"]["codex"]["hidden"] = json!([format!("personal/{OLD}")]);
+    assert_eq!(count(&data, "codex"), 0);
+    data = original;
+    data["provider_aliases"]["codex"] = json!("missing");
+    assert_eq!(count(&data, "codex"), 0);
+    data["provider_aliases"] = json!({});
+    assert_eq!(count(&data, "codex"), 0);
+}
+
+#[test]
+fn legacy_slug_only_receipt_still_undoes_without_rewriting_user_caps() {
+    let (_dir, path, original) = fixture();
+    let mut registry = original.clone();
+    registry["providers"]["personal"]["models"] = json!([OLD, NEW[0]]);
+    write(&path, &registry);
+    let p: Provider = serde_json::from_value(registry["providers"]["personal"].clone()).unwrap();
+    // Reproduce the pre-levels receipt independently of the current writer.
+    let state = serde_json::to_vec(&(
+        "undo",
+        "personal",
+        (WORKSPACE, USER),
+        ImportScope::identity(&p),
+        Option::<ImportScope>::None,
+        [OLD, NEW[0]],
+        [NEW[0]],
+        &p.model_caps,
+    ))
+    .unwrap();
+    let receipt = format!("1:{:x}", Sha256::digest(state));
+    undo(&path, "personal", &receipt).unwrap();
+    assert_eq!(read_json(&path), original);
 }
