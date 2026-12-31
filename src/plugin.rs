@@ -745,6 +745,7 @@ pub(crate) fn selection<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     state: &Gateway,
+    history: &mut crate::sessions::HistoryReader<'_>,
     reg: &registry::Registry,
     model: &str,
     method: &axum::http::Method,
@@ -823,7 +824,7 @@ pub(crate) fn prepare(
         }
         ("/v1/responses", Some("messages")) => {
             // The local session store has no caller namespace.
-            let sessions = caller.is_none().then_some(state.sessions.as_ref());
+            let sessions = caller.is_none().then_some(history);
             let (translated, stream) =
                 bridge::responses_request_with_sessions_from_value(&value()?, sessions).ok()?;
             (

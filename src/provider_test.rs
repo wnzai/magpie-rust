@@ -182,7 +182,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         &headers,
         None,
         &candidate,
-        &sessions,
+        &mut sessions.reader(),
         Some(key),
         slot_label,
         None,

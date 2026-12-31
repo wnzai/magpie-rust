@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -44,10 +44,13 @@ pub struct PendingTurn {
     pub previous_response_id: Option<String>,
     pub conversation_id: Option<String>,
     pub input_items: Vec<Value>,
+    access: HistoryAccess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredResponse {
+    #[serde(skip)]
+    generation: Arc<()>,
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_response_id: Option<String>,
@@ -61,6 +64,8 @@ struct StoredResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredConversation {
+    #[serde(skip)]
+    generation: Arc<()>,
     id: String,
     items: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,11 +79,74 @@ struct PersistedSessions {
     conversations: HashMap<String, StoredConversation>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum HistoryError {
+    ConflictingIds,
+    Missing,
+    Cycle,
+    TooDeep,
+}
+
 pub struct SessionStore {
     ttl_ms: u128,
     max_entries: usize,
     persist_path: Option<PathBuf>,
     inner: Mutex<PersistedSessions>,
+}
+
+// A request holds only identities, never a second copy of the historical payload.
+// A live reference protects a slow turn against TTL pruning, but does not make
+// expired history readable by new requests or bypass the store's capacity cap.
+#[derive(Debug, Default, Clone)]
+struct HistoryAccess {
+    ancestors: Vec<(String, Arc<()>)>,
+    conversation: Option<Arc<()>>,
+}
+
+pub struct HistoryReader<'a> {
+    store: &'a SessionStore,
+    access: Option<HistoryAccess>,
+}
+
+impl HistoryReader<'_> {
+    pub fn expand_history(
+        &mut self,
+        previous: Option<&str>,
+        conversation: Option<&str>,
+    ) -> Result<Vec<Value>, HistoryError> {
+        let (items, access) = self.store.read_history(previous, conversation)?;
+        // Multiple routing candidates for this request must use the same chain.
+        if self
+            .access
+            .as_ref()
+            .is_some_and(|first| !first.matches(&access))
+        {
+            return Err(HistoryError::Missing);
+        }
+        self.access = Some(access);
+        Ok(items)
+    }
+
+    pub fn attach(self, turn: &mut PendingTurn) {
+        turn.access = self.access.unwrap_or_default();
+    }
+}
+
+impl HistoryAccess {
+    fn matches(&self, other: &Self) -> bool {
+        let same_conversation = match (&self.conversation, &other.conversation) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_conversation
+            && self.ancestors.len() == other.ancestors.len()
+            && self
+                .ancestors
+                .iter()
+                .zip(&other.ancestors)
+                .all(|((_, a), (_, b))| Arc::ptr_eq(a, b))
+    }
 }
 
 impl SessionStore {
@@ -108,17 +176,21 @@ impl SessionStore {
         conversation: Option<&str>,
         mut matches: impl FnMut(&Value) -> bool,
     ) -> bool {
-        let mut data = self.inner.lock().expect("session store poisoned");
-        prune_expired(&mut data, now_ms(), self.ttl_ms);
+        let data = self.inner.lock().expect("session store poisoned");
+        let now = now_ms();
         if let Some(id) = conversation {
             return data
                 .conversations
                 .get(id)
+                .filter(|entry| self.live(entry.last_access_unix_ms, now))
                 .is_some_and(|entry| entry.items.iter().any(matches));
         }
         let mut cursor = previous;
         for _ in 0..MAX_CHAIN_DEPTH {
-            let Some(entry) = cursor.and_then(|id| data.responses.get(id)) else {
+            let Some(entry) = cursor
+                .and_then(|id| data.responses.get(id))
+                .filter(|entry| self.live(entry.last_access_unix_ms, now))
+            else {
                 break;
             };
             if entry.input_items.iter().any(&mut matches) {
@@ -129,61 +201,82 @@ impl SessionStore {
         false
     }
 
-    /// Expands historical items for a `previous_response_id` or `conversation`.
-    /// Returns `Err("unsupported_stateful_responses")` if `previous_response_id`
-    /// is unknown or expired so callers fail closed rather than silently dropping context.
-    pub fn expand_history(
-        &self,
-        previous_response_id: Option<&str>,
-        conversation_id: Option<&str>,
-    ) -> Result<Vec<Value>, &'static str> {
-        if previous_response_id.is_some() && conversation_id.is_some() {
-            return Err("invalid_responses_request");
+    pub fn reader(&self) -> HistoryReader<'_> {
+        HistoryReader {
+            store: self,
+            access: None,
         }
-        let now = now_ms();
-        let mut guard = self.inner.lock().expect("session store poisoned");
-        prune_expired(&mut guard, now, self.ttl_ms);
-
-        if let Some(prev_id) = previous_response_id {
-            let mut chain_ids = Vec::new();
-            let mut visited = HashSet::new();
-            let mut cursor = Some(prev_id.to_owned());
-            while let Some(id) = cursor {
-                if chain_ids.len() >= MAX_CHAIN_DEPTH || !visited.insert(id.clone()) {
-                    return Err("unsupported_stateful_responses");
-                }
-                let Some(entry) = guard.responses.get(&id) else {
-                    return Err("unsupported_stateful_responses");
-                };
-                chain_ids.push(id);
-                cursor = entry.previous_response_id.clone();
-            }
-            chain_ids.reverse();
-            let mut expanded = Vec::new();
-            for id in &chain_ids {
-                if let Some(entry) = guard.responses.get_mut(id) {
-                    entry.last_access_unix_ms = now;
-                    expanded.extend(entry.input_items.iter().cloned());
-                    expanded.extend(entry.output_items.iter().cloned());
-                }
-            }
-            return Ok(expanded);
-        }
-
-        if let Some(conv_id) = conversation_id {
-            if let Some(conv) = guard.conversations.get_mut(conv_id) {
-                conv.last_access_unix_ms = now;
-                return Ok(conv.items.clone());
-            }
-            return Ok(Vec::new());
-        }
-
-        Ok(Vec::new())
     }
 
-    /// Records a completed Responses API response (`id` + `output`) for a prior request turn.
+    #[cfg(test)]
+    fn expand_history(
+        &self,
+        previous: Option<&str>,
+        conversation: Option<&str>,
+    ) -> Result<Vec<Value>, HistoryError> {
+        self.reader().expand_history(previous, conversation)
+    }
+
+    fn read_history(
+        &self,
+        previous: Option<&str>,
+        conversation: Option<&str>,
+    ) -> Result<(Vec<Value>, HistoryAccess), HistoryError> {
+        if previous.is_some() && conversation.is_some() {
+            return Err(HistoryError::ConflictingIds);
+        }
+        let data = self.inner.lock().expect("session store poisoned");
+        let now = now_ms();
+        let mut access = HistoryAccess::default();
+        if let Some(id) = conversation {
+            if let Some(conv) = data
+                .conversations
+                .get(id)
+                .filter(|c| self.live(c.last_access_unix_ms, now))
+            {
+                access.conversation = Some(Arc::clone(&conv.generation));
+                return Ok((conv.items.clone(), access));
+            }
+            return Ok((Vec::new(), access));
+        }
+        let mut cursor = previous;
+        let mut visited = HashSet::new();
+        while let Some(id) = cursor {
+            if !visited.insert(id) {
+                return Err(HistoryError::Cycle);
+            }
+            if access.ancestors.len() >= MAX_CHAIN_DEPTH {
+                return Err(HistoryError::TooDeep);
+            }
+            let entry = data
+                .responses
+                .get(id)
+                .filter(|r| self.live(r.last_access_unix_ms, now))
+                .ok_or(HistoryError::Missing)?;
+            access
+                .ancestors
+                .push((id.to_owned(), Arc::clone(&entry.generation)));
+            cursor = entry.previous_response_id.as_deref();
+        }
+        let mut items = Vec::new();
+        for (id, _) in access.ancestors.iter().rev() {
+            let entry = &data.responses[id];
+            items.extend(entry.input_items.iter().cloned());
+            items.extend(entry.output_items.iter().cloned());
+        }
+        Ok((items, access))
+    }
+
+    fn live(&self, last: u128, now: u128) -> bool {
+        self.ttl_ms != 0 && now.saturating_sub(last) <= self.ttl_ms
+    }
+
+    /// Commit only the history used by this successful response.
     pub fn record_response(&self, turn: &PendingTurn, response_obj: &Value) {
-        if !turn.store_enabled && turn.conversation_id.is_none() {
+        if response_obj
+            .get("status")
+            .is_some_and(|status| status != "completed")
+        {
             return;
         }
         let Some(resp_id) = response_obj
@@ -196,48 +289,93 @@ impl SessionStore {
         let Some(raw_output) = response_obj.get("output").and_then(Value::as_array) else {
             return;
         };
-        let output_items: Vec<Value> = raw_output
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("message" | "function_call" | "reasoning" | "web_search_call")
-                )
-            })
-            .cloned()
-            .collect();
+        let output_items: Vec<Value> = if turn.store_enabled {
+            raw_output
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("message" | "function_call" | "reasoning" | "web_search_call")
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        let approx_bytes = serde_json::to_vec(&turn.input_items)
-            .map_or(MAX_ENTRY_BYTES + 1, |v| v.len())
-            + serde_json::to_vec(&output_items).map_or(MAX_ENTRY_BYTES + 1, |v| v.len());
-        if approx_bytes > MAX_ENTRY_BYTES {
+        let save_turn = turn.store_enabled
+            && serde_json::to_vec(&turn.input_items).map_or(MAX_ENTRY_BYTES + 1, |v| v.len())
+                + serde_json::to_vec(&output_items).map_or(MAX_ENTRY_BYTES + 1, |v| v.len())
+                <= MAX_ENTRY_BYTES;
+
+        let mut guard = self.inner.lock().expect("session store poisoned");
+        let now = now_ms();
+        let access = &turn.access;
+        // Check the entire chain before changing any link. IDs can be reused
+        // while an upstream request is in flight.
+        if access.ancestors.iter().any(|(id, generation)| {
+            !guard
+                .responses
+                .get(id)
+                .is_some_and(|r| Arc::ptr_eq(generation, &r.generation))
+        }) {
+            return;
+        }
+        if let Some(generation) = &access.conversation {
+            let Some(conv) = turn
+                .conversation_id
+                .as_ref()
+                .and_then(|id| guard.conversations.get_mut(id))
+            else {
+                return;
+            };
+            if !Arc::ptr_eq(generation, &conv.generation) {
+                return;
+            }
+            conv.last_access_unix_ms = now;
+        }
+        for (id, _) in &access.ancestors {
+            guard.responses.get_mut(id).unwrap().last_access_unix_ms = now;
+        }
+        if !save_turn && access.ancestors.is_empty() && access.conversation.is_none() {
+            return;
+        }
+        prune_expired(&mut guard, now, self.ttl_ms);
+        if !save_turn {
+            self.persist(&guard);
             return;
         }
 
-        let now = now_ms();
-        let mut guard = self.inner.lock().expect("session store poisoned");
-        prune_expired(&mut guard, now, self.ttl_ms);
-
-        if turn.store_enabled {
-            guard.responses.insert(
-                resp_id.to_owned(),
-                StoredResponse {
-                    id: resp_id.to_owned(),
-                    previous_response_id: turn.previous_response_id.clone(),
-                    conversation_id: turn.conversation_id.clone(),
-                    input_items: turn.input_items.clone(),
-                    output_items: output_items.clone(),
-                    created_unix_ms: now,
-                    last_access_unix_ms: now,
-                },
-            );
-        }
+        guard.responses.insert(
+            resp_id.to_owned(),
+            StoredResponse {
+                generation: Arc::default(),
+                id: resp_id.to_owned(),
+                previous_response_id: turn.previous_response_id.clone(),
+                conversation_id: turn.conversation_id.clone(),
+                input_items: turn.input_items.clone(),
+                output_items: output_items.clone(),
+                created_unix_ms: now,
+                last_access_unix_ms: now,
+            },
+        );
 
         if let Some(conv_id) = &turn.conversation_id {
+            // An older in-flight request may still hold an expired generation.
+            // Start fresh when this request did not read that conversation.
+            if guard
+                .conversations
+                .get(conv_id)
+                .is_some_and(|c| !self.live(c.last_access_unix_ms, now))
+            {
+                guard.conversations.remove(conv_id);
+            }
             let conv = guard
                 .conversations
                 .entry(conv_id.clone())
                 .or_insert_with(|| StoredConversation {
+                    generation: Arc::default(),
                     id: conv_id.clone(),
                     items: Vec::new(),
                     last_response_id: None,
@@ -255,20 +393,25 @@ impl SessionStore {
 
         evict_to_cap(&mut guard, self.max_entries);
 
-        if let Some(path) = &self.persist_path
-            && let Err(err) = write_persisted(path, &guard)
-        {
+        self.persist(&guard);
+    }
+
+    fn persist(&self, state: &PersistedSessions) {
+        let Some(path) = &self.persist_path else {
+            return;
+        };
+        if let Err(err) = write_persisted(path, state) {
             crate::paths::write_stderr_line(format_args!("cannot write {}: {err}", path.display()));
         }
     }
 
     pub fn stats_json(&self) -> Value {
-        let now = now_ms();
         let mut guard = self.inner.lock().expect("session store poisoned");
+        let now = now_ms();
         prune_expired(&mut guard, now, self.ttl_ms);
         json!({
-            "responses": guard.responses.len(),
-            "conversations": guard.conversations.len(),
+            "responses": guard.responses.values().filter(|r| self.live(r.last_access_unix_ms, now)).count(),
+            "conversations": guard.conversations.values().filter(|c| self.live(c.last_access_unix_ms, now)).count(),
             "ttl_secs": self.ttl_ms / 1000,
             "max_entries": self.max_entries,
             "persisted": self.persist_path.is_some(),
@@ -303,6 +446,7 @@ pub fn capture_request_turn_from_value(v: &Value) -> Option<PendingTurn> {
         previous_response_id,
         conversation_id,
         input_items,
+        access: HistoryAccess::default(),
     })
 }
 
@@ -364,12 +508,12 @@ fn prune_expired(state: &mut PersistedSessions, now: u128, ttl_ms: u128) {
         state.conversations.clear();
         return;
     }
-    state
-        .responses
-        .retain(|_, v| now.saturating_sub(v.last_access_unix_ms) <= ttl_ms);
-    state
-        .conversations
-        .retain(|_, v| now.saturating_sub(v.last_access_unix_ms) <= ttl_ms);
+    state.responses.retain(|_, v| {
+        Arc::strong_count(&v.generation) > 1 || now.saturating_sub(v.last_access_unix_ms) <= ttl_ms
+    });
+    state.conversations.retain(|_, v| {
+        Arc::strong_count(&v.generation) > 1 || now.saturating_sub(v.last_access_unix_ms) <= ttl_ms
+    });
 }
 
 fn evict_to_cap(state: &mut PersistedSessions, max_entries: usize) {
@@ -407,7 +551,10 @@ fn write_persisted(path: &Path, state: &PersistedSessions) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     if !dir.is_dir() {
         if dir.file_name().is_some_and(|n| n == "nonexistent") {
-            return Ok(());
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "session directory unavailable",
+            ));
         }
         fs::create_dir_all(dir)?;
     }
@@ -493,7 +640,7 @@ mod tests {
         // Unknown previous_response_id fails closed.
         assert_eq!(
             reloaded.expand_history(Some("resp_unknown"), None),
-            Err("unsupported_stateful_responses")
+            Err(HistoryError::Missing)
         );
 
         // Conversation accumulates across turns.
@@ -516,6 +663,299 @@ mod tests {
         let conv_hist = reloaded.expand_history(None, Some("conv_a")).unwrap();
         assert_eq!(conv_hist.len(), 2);
         assert_eq!(conv_hist[1]["content"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn non_storing_completion_persists_only_accessed_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let cfg = SessionConfig {
+            persist_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let store = SessionStore::open(cfg.clone());
+        for (id, parent) in [
+            ("root", None),
+            ("main", Some("root")),
+            ("branch", Some("root")),
+        ] {
+            let turn = capture_request_turn_from_value(&json!({
+                "input": id, "previous_response_id": parent
+            }))
+            .unwrap();
+            store.record_response(&turn, &json!({"id": id, "output": [msg_out(id)]}));
+        }
+        // Backdate the snapshot without sleeps. Only the accessed chain should
+        // survive reopening with a shorter TTL.
+        let mut saved = load_persisted(&path).unwrap();
+        let old = now_ms() - 120_000;
+        for entry in saved.responses.values_mut() {
+            entry.last_access_unix_ms = old;
+        }
+        write_persisted(&path, &saved).unwrap();
+        let store = SessionStore::open(cfg.clone());
+        let mut turn = capture_request_turn_from_value(&json!({
+            "input": "private input", "store": false, "previous_response_id": "main"
+        }))
+        .unwrap();
+        let mut reader = store.reader();
+        let expected = reader.expand_history(Some("main"), None).unwrap();
+        reader.attach(&mut turn);
+        assert_eq!(
+            load_persisted(&path).unwrap().responses["root"].last_access_unix_ms,
+            old
+        );
+        let reply = json!({"id": "private", "output": [msg_out("private reply")]});
+        // A failed atomic write must not mark the refresh as persisted.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        store.record_response(&turn, &reply);
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        store.record_response(&turn, &reply);
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains("private"));
+        let reloaded = SessionStore::open(SessionConfig {
+            ttl: Duration::from_secs(60),
+            ..cfg
+        });
+        assert_eq!(
+            reloaded.expand_history(Some("main"), None).unwrap(),
+            expected
+        );
+        assert_eq!(
+            reloaded.expand_history(Some("branch"), None),
+            Err(HistoryError::Missing)
+        );
+
+        // A native response did not use this local history.
+        turn.access = HistoryAccess::default();
+        fs::remove_file(&path).unwrap();
+        store.record_response(&turn, &reply);
+        assert!(!path.exists());
+    }
+
+    fn begin(store: &SessionStore, request: Value) -> PendingTurn {
+        let mut turn = capture_request_turn_from_value(&request).unwrap();
+        let mut reader = store.reader();
+        reader
+            .expand_history(
+                turn.previous_response_id.as_deref(),
+                turn.conversation_id.as_deref(),
+            )
+            .unwrap();
+        reader.attach(&mut turn);
+        turn
+    }
+
+    #[test]
+    fn unsuccessful_reports_do_not_leak_access_into_other_snapshots() {
+        use crate::usage::{Chunk, Report};
+        use axum::http::StatusCode;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let store = Arc::new(SessionStore::open(SessionConfig {
+            persist_path: Some(path.clone()),
+            ..Default::default()
+        }));
+        for (id, parent) in [("a", None), ("aa", Some("a")), ("b", None)] {
+            let turn = begin(&store, json!({"input":id, "previous_response_id":parent}));
+            store.record_response(&turn, &json!({"id":id, "output":[msg_out(id)]}));
+        }
+        let old = now_ms() - 120_000;
+        {
+            let mut data = store.inner.lock().unwrap();
+            for entry in data.responses.values_mut() {
+                entry.last_access_unix_ms = old;
+            }
+            store.persist(&data);
+        }
+        let before = fs::read(&path).unwrap();
+        let success = begin(
+            &store,
+            json!({"input":"private","previous_response_id":"b","store":false}),
+        );
+        for (http, status, eof, failed) in [
+            (500, "completed", true, false),
+            (200, "completed", false, false),
+            (200, "completed", true, true),
+            (200, "incomplete", true, false),
+            (200, "failed", true, false),
+            (200, "cancelled", true, false),
+        ] {
+            let turn = begin(
+                &store,
+                json!({"input":"private","previous_response_id":"aa","store":false}),
+            );
+            let mut report = Report::new(
+                "/bridge/v1/responses",
+                StatusCode::from_u16(http).unwrap(),
+                None,
+                None,
+                false,
+            )
+            .with_session_capture(Arc::clone(&store), turn);
+            let mut chunk = Chunk::from(Bytes::from_static(b"event"));
+            chunk.completed_response = Some(json!({"id":"private","status":status,"output":[]}));
+            report.observe(&chunk);
+            if eof {
+                report.eof();
+            }
+            if failed {
+                report.failed();
+            }
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.record_response(&success, &json!({"id":"private","output":[]}));
+        let disk = load_persisted(&path).unwrap();
+        assert_eq!(disk.responses["a"].last_access_unix_ms, old);
+        assert_eq!(disk.responses["aa"].last_access_unix_ms, old);
+        assert!(disk.responses["b"].last_access_unix_ms > old);
+        let restarted = SessionStore::open(SessionConfig {
+            ttl: Duration::from_secs(60),
+            persist_path: Some(path),
+            ..Default::default()
+        });
+        assert_eq!(
+            restarted.expand_history(Some("aa"), None),
+            Err(HistoryError::Missing)
+        );
+        assert!(restarted.expand_history(Some("b"), None).is_ok());
+    }
+
+    #[test]
+    fn slow_completion_preserves_only_the_validated_generation() {
+        let store = SessionStore::open(Default::default());
+        let root = begin(&store, json!({"input":"original"}));
+        store.record_response(&root, &json!({"id":"root","output":[]}));
+        let slow = begin(
+            &store,
+            json!({"input":"slow","previous_response_id":"root"}),
+        );
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .responses
+            .get_mut("root")
+            .unwrap()
+            .last_access_unix_ms = 0;
+        assert_eq!(store.stats_json()["responses"], 0);
+        assert_eq!(
+            store.expand_history(Some("root"), None),
+            Err(HistoryError::Missing)
+        );
+        store.record_response(&slow, &json!({"id":"child","output":[]}));
+        assert_eq!(store.expand_history(Some("child"), None).unwrap().len(), 2);
+
+        let stale = begin(
+            &store,
+            json!({"input":"stale","previous_response_id":"child"}),
+        );
+        store.record_response(&root, &json!({"id":"root","output":[]}));
+        let old = now_ms() - 5000;
+        for entry in store.inner.lock().unwrap().responses.values_mut() {
+            entry.last_access_unix_ms = old;
+        }
+        store.record_response(&stale, &json!({"id":"wrong","output":[]}));
+        let data = store.inner.lock().unwrap();
+        assert!(!data.responses.contains_key("wrong"));
+        assert!(
+            data.responses
+                .values()
+                .all(|r| r.last_access_unix_ms == old)
+        );
+    }
+
+    #[test]
+    fn non_storing_conversation_never_appends_private_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.json");
+        let store = SessionStore::open(SessionConfig {
+            persist_path: Some(path.clone()),
+            ..Default::default()
+        });
+        let first = begin(&store, json!({"input":"initial","conversation":"c"}));
+        store.record_response(&first, &json!({"id":"r","output":[msg_out("ok")]}));
+        let old = now_ms() - 5000;
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conversations
+            .get_mut("c")
+            .unwrap()
+            .last_access_unix_ms = old;
+        let private = begin(
+            &store,
+            json!({"input":"private","conversation":"c","store":false}),
+        );
+        assert_eq!(
+            store.inner.lock().unwrap().conversations["c"].last_access_unix_ms,
+            old
+        );
+        store.record_response(
+            &private,
+            &json!({"id":"private","output":[msg_out("private")]}),
+        );
+        let disk = load_persisted(&path).unwrap();
+        assert_eq!(disk.conversations["c"].items.len(), 2);
+        assert!(disk.conversations["c"].last_access_unix_ms > old);
+        assert!(!fs::read_to_string(&path).unwrap().contains("private"));
+    }
+
+    #[test]
+    fn rejected_chains_leave_all_access_times_untouched() {
+        let store = SessionStore::open(SessionConfig::default());
+        let mut previous = None;
+        for i in 1..=MAX_CHAIN_DEPTH + 1 {
+            let turn = capture_request_turn_from_value(&json!({
+                "input": "hello", "previous_response_id": previous
+            }))
+            .unwrap();
+            let id = format!("r{i}");
+            store.record_response(&turn, &json!({"id":id, "output":[msg_out("ok")]}));
+            previous = Some(id);
+        }
+        let request = |id: &str| {
+            crate::bridge::responses_request_with_sessions_from_value(
+                &json!({"model":"m", "previous_response_id":id, "input":"next", "store":false}),
+                Some(&mut store.reader()),
+            )
+        };
+        assert_eq!(store.expand_history(Some("r64"), None).unwrap().len(), 128);
+        let old = now_ms() - 10_000;
+        {
+            let mut state = store.inner.lock().unwrap();
+            for entry in state.responses.values_mut() {
+                entry.last_access_unix_ms = old;
+            }
+        }
+        let (code, detail) = request("r65").unwrap_err();
+        assert_eq!(code, "previous_response_chain_too_deep");
+        assert!(detail.contains("64 ancestors"));
+        assert_eq!(
+            request("unknown").unwrap_err().0,
+            "unsupported_stateful_responses"
+        );
+        for (parent, err) in [
+            ("missing", HistoryError::Missing),
+            ("r2", HistoryError::Cycle),
+        ] {
+            {
+                let mut state = store.inner.lock().unwrap();
+                let root = state.responses.get_mut("r1").unwrap();
+                root.previous_response_id = Some(parent.into());
+            }
+            assert_eq!(store.expand_history(Some("r2"), None), Err(err));
+        }
+        let state = store.inner.lock().unwrap();
+        assert!(
+            state
+                .responses
+                .values()
+                .all(|r| r.last_access_unix_ms == old)
+        );
     }
 
     #[test]

@@ -2624,7 +2624,7 @@ fn prepare_candidates_for_target(
     client_headers: &HeaderMap,
     idem: Option<&HeaderValue>,
     cand: &registry::Candidate,
-    sessions: &sessions::SessionStore,
+    sessions: &mut sessions::HistoryReader<'_>,
     oauth_mgr: &oauth::OAuthManager,
 ) -> Result<Vec<PreparedCandidate>, PrepError> {
     if cand.provider.auth == registry::AuthMode::Oauth {
@@ -2785,7 +2785,7 @@ fn prepare_candidate_with_key(
     client_headers: &HeaderMap,
     idem: Option<&HeaderValue>,
     cand: &registry::Candidate,
-    sessions: &sessions::SessionStore,
+    sessions: &mut sessions::HistoryReader<'_>,
     provider_key: Option<String>,
     key_slot: Option<(usize, usize)>,
     oauth_cfg: Option<Arc<oauth::CachedOAuthEntry>>,
@@ -4980,6 +4980,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         (body, 0)
     };
 
+    let mut history = state.sessions.reader();
     let pending_responses_turn = if parts.method == Method::POST
         && matches!(route, "/v1/responses" | "/bridge/v1/responses")
     {
@@ -5059,6 +5060,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
         let candidate = plugin::prepare(
             &state,
+            &mut history,
             &reg_snap,
             model,
             &parts.method,
@@ -5264,7 +5266,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             &headers,
                             idem.as_ref(),
                             cand,
-                            &state.sessions,
+                            &mut history,
                             &state.oauth,
                         )
                         .and_then(|mut list| {
@@ -6929,7 +6931,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     Some(v) => {
                         match bridge::responses_request_with_sessions_from_value(
                             v,
-                            Some(&state.sessions),
+                            Some(&mut history),
                         ) {
                             Ok(parsed) => parsed,
                             Err((reason, detail)) => {
@@ -6939,8 +6941,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         }
                     }
                     None => {
-                        match bridge::responses_request_with_sessions(&body, Some(&state.sessions))
-                        {
+                        match bridge::responses_request_with_sessions(&body, Some(&mut history)) {
                             Ok(parsed) => parsed,
                             Err((reason, detail)) => {
                                 log(route, REJECTED, estimate, 0, Some(reason));
@@ -7055,12 +7056,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             let (translated, streaming) = match parsed_json_body.as_ref() {
                                 Some(v) => bridge::responses_request_with_sessions_from_value(
                                     v,
-                                    Some(&state.sessions),
+                                    Some(&mut history),
                                 )
                                 .ok()?,
                                 None => bridge::responses_request_with_sessions(
                                     &req_body,
-                                    Some(&state.sessions),
+                                    Some(&mut history),
                                 )
                                 .ok()?,
                             };
@@ -7757,6 +7758,15 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let original_route = route;
     let route_owned = public_path(route).to_owned();
 
+    // Native Responses can succeed without ever using the local history.
+    let pending_responses_turn = pending_responses_turn.and_then(|mut turn| {
+        if active_mode == Some(bridge::Mode::ResponsesToMessages) {
+            history.attach(&mut turn);
+        } else if !turn.store_enabled {
+            return None;
+        }
+        Some(turn)
+    });
     let (status, mut headers, body) = match upstream_outcome {
         UpstreamOutcome::BufferedJson {
             status,
@@ -8773,7 +8783,7 @@ mod credential_regression_tests {
                     &headers,
                     None,
                     &cand,
-                    &sessions,
+                    &mut sessions.reader(),
                     &oauth,
                 );
                 let err = match result {
@@ -8812,7 +8822,7 @@ mod credential_regression_tests {
                 &headers,
                 None,
                 &cand,
-                &sessions,
+                &mut sessions.reader(),
                 &oauth,
             );
             let err = match result {
@@ -8842,7 +8852,7 @@ mod credential_regression_tests {
             &HeaderMap::new(),
             None,
             &cand,
-            &sessions,
+            &mut sessions.reader(),
             &oauth,
         );
         let err = match result {
@@ -8902,7 +8912,7 @@ mod credential_regression_tests {
                     &headers,
                     None,
                     &cand,
-                    &sessions,
+                    &mut sessions.reader(),
                     &oauth,
                 )
                 .unwrap();
@@ -8952,7 +8962,7 @@ mod credential_regression_tests {
                 &headers,
                 None,
                 &pass,
-                &sessions,
+                &mut sessions.reader(),
                 &oauth,
             )
             .unwrap();
@@ -8973,7 +8983,7 @@ mod credential_regression_tests {
                 &headers,
                 None,
                 &local,
-                &sessions,
+                &mut sessions.reader(),
                 &oauth,
             )
             .unwrap();
