@@ -51,6 +51,9 @@ fn safe_parent(home: &Path, path: &Path) -> Result<(), String> {
     let rel = parent.strip_prefix(home).map_err(|_| IO)?;
     let mut cur = home.to_owned();
     for component in rel.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(IO.into());
+        }
         cur.push(component);
         match cur.symlink_metadata() {
             Ok(m) if m.is_dir() => (),
@@ -65,6 +68,8 @@ fn valid_state(kind: Adapter, home: &Path, state: &State) -> Result<(), String> 
     let (conn, set, cfg, dir) = junie_paths(home);
     let fixed: Vec<PathBuf> = if matches!(kind, Adapter::Cowork) {
         vec![ide, settings]
+    } else if matches!(kind, Adapter::Workbuddy | Adapter::WorkbuddyAi) {
+        vec![workbuddy_path(home, matches!(kind, Adapter::WorkbuddyAi))]
     } else {
         vec![conn, set, cfg]
     };
@@ -141,6 +146,225 @@ fn junie_paths(home: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         home.join(".junie/config.json"),
         home.join(".junie/magpie/models"),
     )
+}
+
+fn workbuddy_path(home: &Path, ai: bool) -> PathBuf {
+    let dir = if !ai {
+        std::env::var_os("WORKBUDDY_CONFIG_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    } else {
+        None
+    };
+    dir.unwrap_or_else(|| home.join(if ai { ".workbuddy-ai" } else { ".workbuddy" }))
+        .join("models.json")
+}
+
+fn workbuddy_entry(row: &Value, id: &str, addr: SocketAddr, ai: bool) -> Result<Value, String> {
+    let context = catalog_rows::context(row).unwrap_or(200_000);
+    let mut e = json!({
+        "id": id, "name": catalog_rows::name(row).unwrap_or(id), "vendor": "magpie",
+        "apiKey": if ai { "magpie-workbuddy-ai" } else { "magpie-workbuddy" },
+        "url": format!("http://{addr}/agent/{}/v1/chat/completions", if ai { "workbuddy-ai" } else { "workbuddy" }),
+        "maxInputTokens": context, "supportsToolCall": true,
+        "supportsImages": catalog_rows::images(row), "supportsReasoning": false,
+    });
+    if context > 200_000 {
+        e["contextWindow"] = json!({"supportedLengths":[200_000,context],"defaultLength":context});
+    }
+    if let Some(n) = catalog_rows::output(row) {
+        e["maxOutputTokens"] = json!(n);
+    }
+    let efforts = catalog_rows::efforts(row);
+    let mut levels = Vec::new();
+    for level in &efforts {
+        if level != "none" && !levels.contains(level) {
+            levels.push(level.clone());
+        }
+    }
+    if !levels.is_empty() {
+        e["supportsReasoning"] = json!(true);
+        let enabled: Vec<_> = levels.iter().filter(|l| *l != "disabled").collect();
+        let default_effort = levels
+            .iter()
+            .find(|l| *l == "medium")
+            .or_else(|| enabled.get(enabled.len() / 2).copied())
+            .unwrap_or(&levels[0]);
+        e["reasoning"] = json!({"supportedEfforts":levels,"canDisableThinking":efforts.iter().any(|x| x == "none"),"defaultEffort":default_effort});
+    }
+    Ok(e)
+}
+
+fn workbuddy_edit(
+    home: &Path,
+    addr: SocketAddr,
+    model: &str,
+    rows: &[Value],
+    ai: bool,
+) -> Result<Vec<FileState>, String> {
+    let path = workbuddy_path(home, ai);
+    safe_parent(home, &path)?;
+    let before = read(&path)?;
+    let raw = before.as_deref().unwrap_or("[]");
+    let doc: Value = serde_json::from_str(raw).map_err(|_| "Expected a JSON object or array")?;
+    if !doc.is_array() && !doc.is_object() {
+        return Err("WorkBuddy models must be a JSON object or array".into());
+    }
+    let node = crate::mcp_client::jsonc::parse_document(raw).map_err(|_| IO)?;
+    if super::lorca::has_duplicate_keys(raw) || !crate::clients::canonical_numbers(&node) {
+        return Err("WorkBuddy models must have unique keys and lossless numbers".into());
+    }
+    let (mut list, object) = if let Some(list) = doc.as_array() {
+        (list.clone(), None)
+    } else {
+        let mut object = doc.as_object().cloned().ok_or(IO)?;
+        if object.get("models").is_some_and(|m| !m.is_array()) {
+            return Err("WorkBuddy models must be an array".into());
+        }
+        (
+            object
+                .remove("models")
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default(),
+            Some(object),
+        )
+    };
+    if !rows.iter().any(|r| r["id"] == model) {
+        return Err("Model unavailable for WorkBuddy; check magpie-rust models".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for row in rows {
+        let id = catalog_rows::id(row).ok_or(IO)?;
+        if !ids.insert(id)
+            || list.iter().any(|e| {
+                e.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| v.strip_prefix("custom-local:").unwrap_or(v) == id)
+            })
+        {
+            return Err("Existing WorkBuddy model conflicts with the gateway catalog".into());
+        }
+        list.push(workbuddy_entry(row, id, addr, ai)?);
+    }
+    let out = if let Some(mut doc) = object {
+        if let Some(existing) = doc.get("availableModels") {
+            if !existing.is_array() {
+                return Err("WorkBuddy availableModels must be an array".into());
+            }
+            // The native client treats an empty allow-list as an intentional choice.
+            if !existing.as_array().is_some_and(Vec::is_empty) {
+                let mut available = existing.as_array().cloned().unwrap_or_default();
+                for row in rows {
+                    let id = Value::from(catalog_rows::id(row).ok_or(IO)?);
+                    if !available.iter().any(|v| v == &id) {
+                        available.push(id);
+                    }
+                }
+                doc.insert("availableModels".into(), Value::Array(available));
+            }
+        }
+        doc.insert("models".into(), Value::Array(list));
+        serde_json::to_string_pretty(&Value::Object(doc)).map_err(|_| IO)?
+    } else {
+        serde_json::to_string_pretty(&Value::Array(list)).map_err(|_| IO)?
+    } + "\n";
+    Ok(vec![FileState {
+        path,
+        before,
+        applied: out,
+    }])
+}
+
+fn rollback_workbuddy(f: &FileState, current: &Option<String>) -> Result<Option<String>, String> {
+    let raw = current.as_deref().ok_or(IO)?;
+    let node = crate::mcp_client::jsonc::parse_document(raw).map_err(|_| IO)?;
+    if super::lorca::has_duplicate_keys(raw) || !crate::clients::canonical_numbers(&node) {
+        return Err(IO.into());
+    }
+    let mut live: Value = serde_json::from_str(raw).map_err(|_| IO)?;
+    let applied: Value = serde_json::from_str(&f.applied).map_err(|_| IO)?;
+    let before: Value = f
+        .before
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| IO)?
+        .unwrap_or_else(|| json!([]));
+    let original: std::collections::HashSet<&str> = before
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            before
+                .get("models")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|v| v.get("id").and_then(Value::as_str))
+        .collect();
+    let managed: std::collections::HashSet<&str> = applied
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            applied
+                .get("models")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|v| v.get("id").and_then(Value::as_str))
+        .filter(|id| !original.contains(id))
+        .collect();
+    // WorkBuddy can encrypt apiKey or change the document shape on save.
+    // An id alone does not establish ownership of a replacement entry.
+    let list = if live.is_array() {
+        live.as_array_mut()
+    } else {
+        live.get_mut("models").and_then(Value::as_array_mut)
+    }
+    .ok_or(IO)?;
+    for id in &managed {
+        let mut matching = list.iter().filter(|m| m["id"].as_str() == Some(*id));
+        let entry = matching.next().ok_or(IO)?;
+        let expected = applied
+            .as_array()
+            .or_else(|| applied["models"].as_array())
+            .ok_or(IO)?
+            .iter()
+            .find(|m| m["id"].as_str() == Some(*id))
+            .ok_or(IO)?;
+        if matching.next().is_some()
+            || entry["url"] != expected["url"]
+            || entry["vendor"] != expected["vendor"]
+        {
+            return Err(IO.into());
+        }
+    }
+    list.retain(|v| !v["id"].as_str().is_some_and(|id| managed.contains(id)));
+    if let Some(v) = live.get_mut("availableModels") {
+        let old = before.get("availableModels").and_then(Value::as_array);
+        let added = applied.get("availableModels").and_then(Value::as_array);
+        v.as_array_mut().ok_or(IO)?.retain(|v| {
+            !v.as_str().is_some_and(|id| managed.contains(id))
+                || old.is_some_and(|a| a.contains(v))
+                || !added.is_some_and(|a| a.contains(v))
+        });
+    }
+    if f.before.is_none()
+        && ((live.as_array().is_some_and(Vec::is_empty))
+            || live
+                .get("models")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+                && live.as_object().is_some_and(|o| o.len() == 1))
+    {
+        return Ok(None);
+    }
+    serde_json::to_string_pretty(&live)
+        .map(|s| Some(s + "\n"))
+        .map_err(|_| IO.into())
 }
 
 fn cow_edit(
@@ -319,6 +543,9 @@ fn rollback_text(
     if current.as_ref() == Some(&f.applied) || *current == f.before {
         return Ok(f.before.clone());
     }
+    if f.path == workbuddy_path(home, false) || f.path == workbuddy_path(home, true) {
+        return rollback_workbuddy(f, current);
+    }
     let (ide, store) = cow_paths(home);
     let (_, settings, config, _) = junie_paths(home);
     let fields: &[&str] = if f.path == ide {
@@ -411,7 +638,7 @@ pub(super) fn apply(
     home: &Path,
     rows: &[Value],
 ) -> Result<Value, String> {
-    let id = kind.package().id;
+    let id = kind.state_id();
     let _lock = matches!(action, Action::Connect(_) | Action::Disconnect)
         .then(|| super::lock(home, id))
         .transpose()?;
@@ -450,7 +677,14 @@ pub(super) fn apply(
         }
         Action::Preview(t) | Action::Connect(t) => {
             let addr = super::binding_address(&t)?;
-            let model = t.model.ok_or(IO)?;
+            let model = if kind.built_in_catalog() {
+                rows.first()
+                    .and_then(catalog_rows::id)
+                    .ok_or("WorkBuddy catalog is empty")?
+                    .to_owned()
+            } else {
+                t.model.ok_or(IO)?
+            };
             if let Some(st) = existing {
                 if status == "configured" && st.addr == addr && st.model == model {
                     return Ok(json!({"state":status,"changed":false}));
@@ -459,6 +693,14 @@ pub(super) fn apply(
             }
             let files = if matches!(kind, Adapter::Cowork) {
                 cow_edit(home, addr, &model, rows)?
+            } else if matches!(kind, Adapter::Workbuddy | Adapter::WorkbuddyAi) {
+                workbuddy_edit(
+                    home,
+                    addr,
+                    &model,
+                    rows,
+                    matches!(kind, Adapter::WorkbuddyAi),
+                )?
             } else {
                 safe_parent(home, &junie_paths(home).3.join("profile.json"))?;
                 junie_edit(home, addr, &model, rows)?
@@ -487,5 +729,132 @@ pub(super) fn apply(
                 json!({"state":if preview{"preview"}else{"configured"},"agent":id,"models":rows.len(),"model":st.model,"files":st.files.len(),"baseUrl":format!("http://{addr}/agent/{id}/v1")}),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod workbuddy_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tempfile::tempdir;
+
+    fn row(id: &str) -> Value {
+        json!({"id":id,"display_name":"Model","context_window":300000,
+            "max_output_tokens":4096,"modalities":{"input":["text","image"]},
+            "reasoning_levels":["low","high"]})
+    }
+
+    #[test]
+    fn workbuddy_preserves_list_models_and_emits_capabilities() {
+        let h = tempdir().unwrap();
+        let p = h.path().join(".workbuddy/models.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            r#"[{"id":"user/model","vendor":"Custom","apiKey":"keep"}]"#,
+        )
+        .unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+        let files = workbuddy_edit(
+            h.path(),
+            addr,
+            "provider/model",
+            &[row("provider/model")],
+            false,
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&files[0].applied).unwrap();
+        assert_eq!(out[0]["id"], "user/model");
+        assert_eq!(out[1]["supportsToolCall"], true);
+        assert_eq!(out[1]["contextWindow"]["defaultLength"], 300000);
+        assert_eq!(out[1]["reasoning"]["supportedEfforts"][0], "low");
+        assert_eq!(out[1]["reasoning"]["defaultEffort"], "high");
+    }
+
+    #[test]
+    fn workbuddy_rejects_invalid_shapes_and_duplicate_keys() {
+        let h = tempdir().unwrap();
+        let p = h.path().join(".workbuddy/models.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+        for raw in ["null", r#"{"models":{}}"#, r#"{"models":[],"models":[]}"#] {
+            fs::write(&p, raw).unwrap();
+            assert!(
+                workbuddy_edit(
+                    h.path(),
+                    addr,
+                    "provider/model",
+                    &[row("provider/model")],
+                    false
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn workbuddy_empty_allow_list_stays_empty_and_rollback_keeps_user_model() {
+        let h = tempdir().unwrap();
+        let p = h.path().join(".workbuddy/models.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            r#"{"models":[{"id":"user/model","vendor":"magpie"}],"availableModels":[]}"#,
+        )
+        .unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+        let files = workbuddy_edit(
+            h.path(),
+            addr,
+            "provider/model",
+            &[row("provider/model")],
+            false,
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&files[0].applied).unwrap();
+        assert!(out["availableModels"].as_array().unwrap().is_empty());
+        let mut changed: Value = serde_json::from_str(&files[0].applied).unwrap();
+        changed["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"user/new"}));
+        let rolled = rollback_workbuddy(&files[0], &Some(serde_json::to_string(&changed).unwrap()))
+            .unwrap()
+            .unwrap();
+        let restored: Value = serde_json::from_str(&rolled).unwrap();
+        assert_eq!(
+            restored["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v["id"].as_str())
+                .collect::<Vec<_>>(),
+            vec!["user/model", "user/new"]
+        );
+    }
+
+    #[test]
+    fn workbuddy_preserves_object_shape_and_available_models() {
+        let h = tempdir().unwrap();
+        let p = h.path().join(".workbuddy-ai/models.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            r#"{"models":[{"id":"user/model"}],"availableModels":["user/model"]}"#,
+        )
+        .unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+        let files = workbuddy_edit(
+            h.path(),
+            addr,
+            "provider/model",
+            &[row("provider/model")],
+            true,
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&files[0].applied).unwrap();
+        assert!(out["models"].is_array());
+        assert_eq!(out["availableModels"].as_array().unwrap().len(), 2);
+        assert_eq!(out["models"][0]["id"], "user/model");
     }
 }
