@@ -6499,3 +6499,145 @@ async fn claude_direct_tool_history_reaches_backup_during_primary_cooldown() {
     assert_eq!(ledger["by_provider"]["second"]["upstream_attempts"], 2);
     task.abort();
 }
+
+// The service can read a whole POST and then disappear without returning a status.
+// TCP health probes connect with no payload and must not count as attempts.
+#[tokio::test]
+async fn lost_headers_respect_group_replay_permission_and_count_actual_sends() {
+    use tokio::io::AsyncReadExt;
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", primary.local_addr().unwrap());
+    let received = Arc::new(AtomicUsize::new(0));
+    let hits = received.clone();
+    let disconnect = tokio::spawn(async move {
+        loop {
+            let (socket, _) = primary.accept().await.unwrap();
+            let mut input = BufReader::new(socket);
+            let mut size = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if input.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = Some(len.trim().parse::<usize>().unwrap());
+                }
+            }
+            if let Some(size) = size {
+                let mut bytes = vec![0; size];
+                input.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap()["model"],
+                    "main"
+                );
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_url = format!("http://{}", backup.local_addr().unwrap());
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let count = forwarded.clone();
+    let service = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(req.headers()["x-api-key"], "mock-b");
+                let message: Value = serde_json::from_slice(&to_bytes(req.into_body(), 4096).await.unwrap()).unwrap();
+                assert_eq!(message["model"], "alt");
+                Json(json!({"id":"msg_b","type":"message","role":"assistant","model":"alt",
+                    "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}))
+            }
+        });
+        axum::serve(backup, app).await.unwrap();
+    });
+    let client = http_client();
+    let mut backups = 0;
+    for (index, (flags, key, switch)) in [
+        (&[][..], None, false),
+        (&[][..], Some("turn"), false),
+        (&["--shared-idempotency"][..], None, false),
+        (&["--shared-idempotency"][..], Some("turn"), true),
+        (&["--failover-on-5xx"][..], None, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let home = tempfile::tempdir().unwrap();
+        for (name, base, token) in [("one", &url, "mock-a"), ("two", &backup_url, "mock-b")] {
+            run_ok(
+                home.path(),
+                &[
+                    "provider",
+                    "add",
+                    name,
+                    "--protocol",
+                    "anthropic",
+                    "--base-url",
+                    base,
+                    "--api-key",
+                    token,
+                ],
+                &[],
+            );
+        }
+        run_ok(
+            home.path(),
+            &[
+                "group",
+                "add",
+                "pair",
+                "models=one/main,two/alt",
+                "routing=failover",
+            ],
+            &[],
+        );
+        let gw = RunningGateway::start(home.path(), flags, &[]).await;
+        let mut req = client.post(gw.url("/v1/messages")).json(&json!({
+            "model":"group/pair","max_tokens":32,"messages":[{"role":"user","content":"check"}]
+        }));
+        if let Some(key) = key {
+            req = req.header("idempotency-key", key);
+        }
+        let res = req.timeout(Duration::from_secs(5)).send().await.unwrap();
+        if switch {
+            assert_eq!(res.status(), 200);
+            assert_eq!(
+                res.headers()["x-magpie-failover-reason"],
+                "disconnect_before_headers"
+            );
+            assert_eq!(
+                res.json::<Value>().await.unwrap()["content"][0]["text"],
+                "ok"
+            );
+            backups += 1;
+        } else {
+            assert_eq!(res.status(), 502);
+            assert_eq!(res.headers()["x-should-retry"], "false");
+            assert_eq!(
+                res.headers()["x-magpie-failover-skipped"],
+                "disconnect_before_headers:requires_replay_permission"
+            );
+            let body = res.text().await.unwrap();
+            assert!(body.contains("upstream_disconnected_before_headers"));
+            assert!(!body.contains("mock-a") && !body.contains(&url));
+        }
+        assert_eq!(received.load(Ordering::SeqCst), index + 1);
+        assert_eq!(forwarded.load(Ordering::SeqCst), backups);
+        let status = client
+            .get(gw.url("/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let totals = &status["usage_ledger"]["totals"];
+        assert_eq!(totals["upstream_attempts"], if switch { 2 } else { 1 });
+        assert_eq!(totals["failovers"], u64::from(switch));
+        assert_eq!(totals["client_requests"], 1);
+    }
+    disconnect.abort();
+    service.abort();
+}
