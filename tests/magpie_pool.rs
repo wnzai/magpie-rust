@@ -960,10 +960,17 @@ async fn group_failover_openai_chat_and_responses_to_anthropic_respects_stateful
     let oa_url = format!("http://{}", oa_listener.local_addr().unwrap());
     let oa_task = tokio::spawn(async move {
         let app = Router::new().fallback(|req: Request| async move {
+            assert_eq!(req.headers()["authorization"], "Bearer sk-oa-iso");
+            assert!(!req.headers().contains_key("x-api-key"));
             match req.uri().path() {
                 "/v1/chat/completions" => (
                     StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({"error":{"message":"quota exceeded"}})),
+                    [("retry-after", "0")],
+                    Json(json!({"error":{"message":"quota exceeded"},"usage":{
+                        "prompt_tokens":12,"completion_tokens":3,
+                        "prompt_tokens_details":{"cached_tokens":7},
+                        "cache_creation_input_tokens":90000
+                    }})),
                 )
                     .into_response(),
                 _ => (
@@ -1074,6 +1081,22 @@ async fn group_failover_openai_chat_and_responses_to_anthropic_respects_stateful
         chat_body["choices"][0]["message"]["content"],
         "ant-backup-reply"
     );
+
+    let status = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let providers = &status["usage_ledger"]["by_provider"];
+    assert_eq!(providers["openai"]["input_tokens"], 12);
+    assert_eq!(providers["openai"]["output_tokens"], 3);
+    assert_eq!(providers["openai"]["cache_read_tokens"], 7);
+    assert_eq!(providers["openai"]["cache_write_tokens"], 0);
+    assert_eq!(providers["anthropic"]["input_tokens"], 15);
+    assert_eq!(providers["anthropic"]["output_tokens"], 9);
 
     // Stateless Responses 503 WITHOUT Idempotency-Key MUST NOT replay!
     let r_resp_unkeyed = client
@@ -6657,6 +6680,15 @@ async fn group_prunes_cooled_keys_before_trying_the_next_model() {
             captured.lock().unwrap().push(format!("{key}/{model}"));
             if model == "limited" && key == "first" {
                 let kind = body["messages"][0]["content"].as_str().unwrap();
+                if kind == "billed" || kind == "foreign" {
+                    let usage = if kind == "billed" {
+                        json!({"input_tokens":13,"output_tokens":1,"cache_read_input_tokens":20,"cache_creation_input_tokens":90000})
+                    } else {
+                        json!({"prompt_tokens":800,"completion_tokens":30})
+                    };
+                    return (StatusCode::TOO_MANY_REQUESTS, [("retry-after","120")],
+                        Json(json!({"error":{"message":"quota reached"},"usage":usage}))).into_response();
+                }
                 if kind == "rate" {
                     return (StatusCode::TOO_MANY_REQUESTS,[("retry-after","120")], Json(json!({"error":{"message":"quota reached"}}))).into_response();
                 }
@@ -6674,6 +6706,8 @@ async fn group_prunes_cooled_keys_before_trying_the_next_model() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for (kind, expected) in [
         ("account", vec!["first/limited", "backup/final"]),
+        ("billed", vec!["first/limited", "backup/final"]),
+        ("foreign", vec!["first/limited", "backup/final"]),
         ("rate", vec!["first/limited", "backup/final"]),
         ("model", vec!["first/limited", "first/other"]),
         ("extra-key", vec!["first/limited", "second/limited"]),
@@ -6755,6 +6789,19 @@ async fn group_prunes_cooled_keys_before_trying_the_next_model() {
             .await
             .unwrap();
         let totals = &status["usage_ledger"]["totals"];
+        if matches!(kind, "billed" | "foreign" | "rate") {
+            let failed = &status["usage_ledger"]["by_provider"]["one"];
+            let billed = kind == "billed";
+            assert_eq!(failed["status_429"], 1);
+            assert_eq!(failed["errors"], 1);
+            assert_eq!(failed["input_tokens"], if billed { 90033 } else { 0 });
+            assert_eq!(failed["output_tokens"], u64::from(billed));
+            assert_eq!(failed["cache_read_tokens"], if billed { 20 } else { 0 });
+            assert_eq!(failed["cache_write_tokens"], if billed { 90000 } else { 0 });
+            assert_eq!(totals["success"], 1);
+            assert_eq!(totals["input_tokens"], if billed { 90037 } else { 4 });
+            assert_eq!(totals["output_tokens"], if billed { 3 } else { 2 });
+        }
         assert_eq!(totals["client_requests"], 1);
         assert_eq!(totals["upstream_attempts"], expected.len());
         assert_eq!(totals["failovers"], expected.len() - 1);

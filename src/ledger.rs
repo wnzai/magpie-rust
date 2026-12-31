@@ -447,7 +447,7 @@ pub struct UsageEvent {
 impl UsageEvent {
     fn is_unpriced_usage(&self) -> bool {
         !self.priced
-            && (200..300).contains(&self.status)
+            && (self.failover || (200..300).contains(&self.status))
             && (self.input_tokens > 0
                 || self.output_tokens > 0
                 || self.reported_total_tokens.unwrap_or(0) > 0)
@@ -1931,42 +1931,28 @@ impl UsageLedger {
     }
 
     pub fn record_failover(&self, ctx: &RecordContext, status: u16) {
-        let client = if ctx.client.is_empty() {
-            observability::normalize_client(&ctx.agent, None).to_owned()
-        } else {
-            ctx.client.clone()
-        };
-        let ev = UsageEvent {
-            time_unix_ms: now_ms(),
-            provider: ctx.provider.clone(),
-            group: ctx.group.clone(),
-            agent: ctx.agent.clone(),
-            client,
-            caller: ctx.caller.clone(),
-            model: ctx.model.clone(),
-            request_model: ctx.request_model.clone(),
-            account: ctx.account.clone(),
-            route: ctx.route.clone(),
+        self.record_failover_usage(ctx, status, crate::usage::Tokens::default());
+    }
+
+    pub(crate) fn record_failover_usage(
+        &self,
+        ctx: &RecordContext,
+        status: u16,
+        tokens: crate::usage::Tokens,
+    ) {
+        self.record_completion_with_policy(
+            ctx,
             status,
-            failed: true,
-            failover: true,
-            input_bytes: ctx.input_bytes,
-            output_bytes: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            reported_total_tokens: None,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            estimated_input_tokens: 0,
-            estimated_output_tokens: 0,
-            estimated: false,
-            cost_usd: 0.0,
-            cache_saved_usd: 0.0,
-            priced: true,
-            ttfb_ms: ctx.ttfb_ms,
-            duration_ms: ctx.ttfb_ms,
-        };
-        self.record_event(ev);
+            true,
+            0,
+            tokens.input(),
+            tokens.output(),
+            tokens.cache_read(),
+            tokens.cache_write(),
+            ctx.ttfb_ms,
+            Some(tokens),
+            true,
+        );
     }
 
     pub fn record_completion(
@@ -2015,6 +2001,7 @@ impl UsageLedger {
             reported_cache_write,
             duration_ms,
             None,
+            false,
         )
     }
 
@@ -2040,6 +2027,7 @@ impl UsageLedger {
             tokens.cache_write(),
             Some(duration_ms),
             Some(tokens),
+            false,
         )
     }
 
@@ -2055,11 +2043,12 @@ impl UsageLedger {
         reported_cache_read: Option<u64>,
         reported_cache_write: Option<u64>,
         duration_ms: Option<f64>,
-        probe_usage: Option<crate::usage::Tokens>,
+        reported_only: Option<crate::usage::Tokens>,
+        failover: bool,
     ) -> RecordedUsage {
         let completed_ok = (200..300).contains(&status) && !failed;
-        let estimate = completed_ok && probe_usage.is_none();
-        let keep_reported = completed_ok || probe_usage.is_some();
+        let estimate = completed_ok && reported_only.is_none();
+        let keep_reported = completed_ok || reported_only.is_some();
         let count = |reported: Option<u64>, bytes| match (keep_reported, reported, estimate) {
             (true, Some(n), _) => (n, 0),
             (_, None, true) => {
@@ -2102,7 +2091,11 @@ impl UsageLedger {
                 None => (0.0, 0.0, false),
             }
         } else {
-            (0.0, 0.0, probe_usage.is_none() || ctx.price.is_some())
+            (
+                0.0,
+                0.0,
+                failover || reported_only.is_none() || ctx.price.is_some(),
+            )
         };
         let client = if ctx.client.is_empty() {
             observability::normalize_client(&ctx.agent, None).to_owned()
@@ -2122,12 +2115,12 @@ impl UsageLedger {
             route: ctx.route.clone(),
             status,
             failed,
-            failover: false,
+            failover,
             input_bytes: ctx.input_bytes,
             output_bytes,
             input_tokens,
             output_tokens,
-            reported_total_tokens: probe_usage.and_then(crate::usage::Tokens::total),
+            reported_total_tokens: reported_only.and_then(crate::usage::Tokens::total),
             cache_read_tokens,
             cache_write_tokens,
             estimated_input_tokens,
@@ -5209,6 +5202,36 @@ mod tests {
         for burn in [disk, after_restart] {
             assert_eq!(serde_json::to_value(burn).unwrap(), json!(live));
         }
+    }
+
+    #[test]
+    fn failed_attempt_usage_charges_provider_and_caller_without_estimates() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+        let ctx = test_ctx(
+            "anthropic",
+            Some("pool"),
+            "claude",
+            Some("alice"),
+            Some("claude-opus-5-5"),
+            pricing::resolve_price(&BTreeMap::new(), "anthropic", Some("claude-opus-5-5")),
+        );
+        let tokens = crate::usage::Tokens::from_failed_json(
+            "/v1/messages",
+            br#"{"usage":{"input_tokens":3,"cache_creation_input_tokens":90000}}"#,
+        )
+        .unwrap();
+        ledger.record_failover_usage(&ctx, 429, tokens);
+        let totals = ledger.snapshot().totals;
+        assert_eq!(totals.estimated_requests, 0);
+        assert_eq!(totals.output_tokens, 0);
+        assert_eq!(totals.cache_write_tokens, 90000);
+        assert!(totals.cost_usd > 0.0);
+        assert_eq!(ledger.provider_window_usage("anthropic", 0), 90003);
+        assert_eq!(
+            ledger.caller_window_usage("alice", 0),
+            (90003, totals.cost_usd)
+        );
     }
 
     #[test]
