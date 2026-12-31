@@ -626,7 +626,16 @@ impl DuplicateTracker {
     }
 }
 
+// Small turns bypass admission even with a reduced per-upload limit.
+// Keep the 64 MiB floor independent of that limit, with room for two
+// maximum uploads when the operator explicitly allows larger requests.
+const BODY_ROOM_FREE: u64 = 1 << 20;
+fn body_room_bytes(limit: u64) -> u64 {
+    (2 * limit).max(64 << 20)
+}
+
 struct Gateway {
+    body_room: tokio::sync::Semaphore,
     decoders: request_encoding::Decoders,
     kimi_roles: Option<kimi_desktop::Roles>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -1154,6 +1163,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        body_room: tokio::sync::Semaphore::new(body_room_bytes(config.max_request_bytes) as usize),
         decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
         kimi_roles,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -1374,6 +1384,7 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
         "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
         "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
+        "request_body_busy" => "large request bodies are busy. Retry later.".to_owned(),
         "request_decoder_busy" => "request decompression is busy. Retry later.".to_owned(),
         "request_body_error" => "the request body could not be read. Retry the request or check `magpie-rust status`.".to_owned(),
         "request_body_timeout" => format!(
@@ -1515,6 +1526,7 @@ fn static_reason(reason: &str) -> &'static str {
         "unsupported_request_encoding",
         "invalid_request_zstd",
         "request_decoder_busy",
+        "request_body_busy",
         "request_body_error",
         "request_body_timeout",
         "invalid_request_json",
@@ -1610,14 +1622,8 @@ async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Re
     response
 }
 
-fn decoder_busy(route: &str, limit: u64) -> Response {
-    let mut response = body_failure(
-        route,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "request_decoder_busy",
-        0,
-        limit,
-    );
+fn request_busy(route: &str, reason: &str, limit: u64) -> Response {
+    let mut response = body_failure(route, StatusCode::SERVICE_UNAVAILABLE, reason, 0, limit);
     response
         .headers_mut()
         .insert("x-should-retry", HeaderValue::from_static("true"));
@@ -4232,6 +4238,35 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         false
     };
+    // Reserve known identity lengths before polling the body. Only clients
+    // waiting for 100 Continue can reliably avoid sending the upload. For
+    // eager senders preserve validation errors before reporting contention.
+    let busy_response = |bytes: u64| {
+        if route != "/v1/messages/count_tokens"
+            && let Some(task) = task_key.as_ref()
+            && let Err((reason, count, cap, unit)) = state.tasks.preflight(
+                task,
+                bytes,
+                state.config.max_task_requests.into(),
+                state.config.max_task_input_bytes,
+            )
+        {
+            return failure(REJECTED, reason, count, cap, unit);
+        }
+        request_busy(route, "request_body_busy", body_room_bytes(limit))
+    };
+    let mut body_permit = None;
+    if let Some(size) = declared.filter(|size| !zstd && *size >= BODY_ROOM_FREE) {
+        body_permit = state.body_room.try_acquire_many(size as u32).ok();
+        if body_permit.is_none()
+            && parts
+                .headers
+                .get(header::EXPECT)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+        {
+            return busy_response(size);
+        }
+    }
     let body = match read_request_body(body, limit as usize).await {
         Ok(body) => body,
         Err(RequestBodyError::Limit) => {
@@ -4263,7 +4298,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             Err(DecodeError::Limit) => {
                 return body_failure(route, REJECTED, "request_bytes_exceeded", limit + 1, limit);
             }
-            Err(DecodeError::Busy) => return decoder_busy(route, limit),
+            Err(DecodeError::Busy) => return request_busy(route, "request_decoder_busy", limit),
             Err(_) => return body_failure(route, REJECTED, "invalid_request_zstd", 0, limit),
         };
         for name in [
@@ -4279,9 +4314,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         body
     };
     let estimate = body.len() as u64;
+    // Compressed and chunked uploads need the actual decoded length.
+    // Keep any reservation until the handler returns, including retries.
+    if body_permit.is_none() && estimate >= BODY_ROOM_FREE {
+        body_permit = state.body_room.try_acquire_many(estimate as u32).ok();
+    }
+    let busy = estimate >= BODY_ROOM_FREE && body_permit.is_none();
     let privacy_on = state.privacy_enabled(&reg_snap);
     if route == "/v1/messages/count_tokens" {
-        return count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
+        let response = count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
+        if busy && response.status().is_success() {
+            return request_busy(route, "request_body_busy", body_room_bytes(limit));
+        }
+        return response;
     }
     let body = if let Some(agent @ ("kimi-primary" | "kimi-secondary")) = path_agent
         && route == "/v1/chat/completions"
@@ -4436,6 +4481,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             0,
             "request",
         );
+    }
+    // Reject before invoking any external middleware or mutating the ledger.
+    if busy {
+        return busy_response(estimate);
     }
     let middleware = state.middleware.as_ref().filter(|binding| {
         parts.method == Method::POST
