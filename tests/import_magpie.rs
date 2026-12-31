@@ -1919,3 +1919,57 @@ async fn imported_probe_and_restarted_gateway_share_the_same_account_ceiling() {
     assert_eq!(hits.lock().unwrap().last(), Some(&(2, json!("demo-0"))));
     server.abort();
 }
+
+#[test]
+fn reject_partial_keeps_existing_subscription_and_picker_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = home.join("providers.json");
+    let logins = home.join("logins.json");
+    let registry = home.join(".config/magpie-rust/magpie.json");
+    let route = json!({"id":"primary","baseAPI":"responses","responses":"http://127.0.0.1:9",
+        "keys":[{"key":"synthetic-key-a"},{"key":"synthetic-key-b"}],"models":["one"]});
+    let second = json!({"id":"second","openai":"http://127.0.0.1:9","key":"synthetic-key-c","models":["two"]});
+    fs::write(&source, json!([route]).to_string()).unwrap();
+    let mut login = json!({"agent":"codex","models":["explicit-one","explicit-two"],
+        "auth":{"tokens":{"access_token":"synthetic-private","account_id":"fixture-account"}}});
+    fs::write(&logins, json!([login]).to_string()).unwrap();
+    let args = [
+        "import-magpie",
+        "--from",
+        source.to_str().unwrap(),
+        "--reject-partial",
+        "--json",
+    ];
+    let result = run_ok(home, &args, &[]);
+    let report: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(report["partial"], false);
+    let before = fs::read(&registry).unwrap();
+    login.as_object_mut().unwrap().remove("models");
+    fs::write(&logins, json!([login]).to_string()).unwrap();
+    fs::write(&source, json!([route, second]).to_string()).unwrap();
+    fs::write(
+        home.join("settings.json"),
+        r#"{"visible":{"claude":["second"]}}"#,
+    )
+    .unwrap();
+    let dry = [&args[..], &["--dry-run"]].concat();
+    let preview = run_ok(home, &dry, &[]);
+    for marker in ["synthetic-private", "fixture-account", "synthetic-key"] {
+        assert!(!preview.contains(marker));
+    }
+    let report: Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["matching_existing_routes"], 1);
+    assert_eq!(report["oauth_logins_found"], 1);
+    assert_eq!(report["oauth_logins_eligible"], 0);
+    assert_eq!(report["dynamic_login_existing_model_count"], 2);
+    let result = run_bin(home, &[&args[..], &["--overwrite"]].concat(), &[]);
+    assert!(!result.status.success());
+    assert_eq!(fs::read(&registry).unwrap(), before);
+    login["auth"]["tokens"]["account_id"] = json!("different-account");
+    fs::write(&logins, json!([login]).to_string()).unwrap();
+    let preview: Value = serde_json::from_str(&run_ok(home, &dry, &[])).unwrap();
+    assert!(preview["dynamic_login_existing_model_count"].is_null());
+    assert_eq!(fs::read(&registry).unwrap(), before);
+}
