@@ -2092,6 +2092,14 @@ pub(crate) fn report_with(
     if opencode_included && let Some(note) = opencode_notice {
         report["client_notices"] = json!([note]);
     }
+    if restored_clients.contains("claude") {
+        let mut notices = report["client_notices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        notices.push(json!("After restoring Claude settings, let active turns finish, then restart the Claude Code process and resume your chat. Running sessions may still use the previous gateway credentials."));
+        report["client_notices"] = json!(notices);
+    }
     if !mismatched_clients.is_empty() {
         report["client_port_mismatches"] = json!(mismatched_clients);
     }
