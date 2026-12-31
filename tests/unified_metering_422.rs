@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 use std::{
     path::Path,
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -35,27 +39,38 @@ fn cli(home: &Path, args: &[&str]) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
-async fn upstreams() -> (String, String) {
+async fn upstreams() -> (String, String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let backup_hits = Arc::new(AtomicUsize::new(0));
+    let primary_hits_task = Arc::clone(&primary_hits);
+    let backup_hits_task = Arc::clone(&backup_hits);
     let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pa = primary.local_addr().unwrap();
-    let p = Router::new().fallback(|_req: Request| async {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error":{"code":"budget_exceeded","message":"synthetic quota"}})),
-        )
-            .into_response()
+    let p = Router::new().fallback(move |_req: Request| {
+        let hits = Arc::clone(&primary_hits_task);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error":{"code":"budget_exceeded","message":"synthetic quota"}})),
+            )
+                .into_response()
+        }
     });
     tokio::spawn(async move {
         axum::serve(primary, p).await.unwrap();
     });
     let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ba = backup.local_addr().unwrap();
-    let b = Router::new().fallback(|req: Request| async move {
+    let b = Router::new().fallback(move |req: Request| {
+        let hits = Arc::clone(&backup_hits_task);
+        async move {
+        hits.fetch_add(1, Ordering::SeqCst);
         let path = req.uri().path().to_owned();
-        let native = req.headers().get("x-synth-usage").and_then(|v| v.to_str().ok()) == Some("native");
         let raw = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
         let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         let model = body["model"].as_str().unwrap_or("claude-sonnet-4-6");
+        let native = model.contains("native-model");
         let usage = if native { json!({"input_tokens":14000,"input_tokens_details":{"cached_tokens":12000},"output_tokens":500,"total_tokens":14500}) } else { json!({"input_tokens":2000,"cache_read_input_tokens":12000,"output_tokens":500,"total_tokens":14500}) };
         let out = json!({"id":"resp-synth","object":"response","status":"completed","model":model,"output":[{"type":"message","id":"msg-synth","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}],"usage":usage});
         if !path.ends_with("/responses") { return (StatusCode::NOT_FOUND, "protocol").into_response(); }
@@ -74,11 +89,17 @@ async fn upstreams() -> (String, String) {
             return ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(s)).into_response();
         }
         Json(out).into_response()
+        }
     });
     tokio::spawn(async move {
         axum::serve(backup, b).await.unwrap();
     });
-    (format!("http://{pa}"), format!("http://{ba}"))
+    (
+        format!("http://{pa}"),
+        format!("http://{ba}"),
+        primary_hits,
+        backup_hits,
+    )
 }
 struct Gateway {
     child: Child,
@@ -111,15 +132,16 @@ async fn gateway(home: &Path) -> Gateway {
         addr: v["address"].as_str().unwrap().to_owned(),
     }
 }
-async fn call(addr: &str, model: &str, stream: bool, native_usage: bool) -> reqwest::Response {
-    let mut req = reqwest::Client::new()
+async fn call(addr: &str, model: &str, stream: bool) -> reqwest::Response {
+    reqwest::Client::new()
         .post(format!("http://{addr}/v1/messages"))
-        .header("anthropic-version", "2023-06-01");
-    if native_usage {
-        req = req.header("x-synth-usage", "native");
-    }
-    req.json(&json!({"model":model,"stream":stream,"max_tokens":16,"messages":[{"role":"user","content":"synthetic"}]})).send().await.unwrap()
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({"model":model,"stream":stream,"max_tokens":16,"messages":[{"role":"user","content":"synthetic"}]}))
+        .send()
+        .await
+        .unwrap()
 }
+
 fn quota(home: &Path) -> Value {
     let out = Command::new(bin())
         .arg("--home")
@@ -137,7 +159,7 @@ fn quota(home: &Path) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     let home = tempfile::tempdir().unwrap();
-    let (primary, backup) = upstreams().await;
+    let (primary, backup, primary_hits, backup_hits) = upstreams().await;
     cli(
         home.path(),
         &[
@@ -151,7 +173,7 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
             "--api-key",
             "synthetic",
             "--models",
-            "claude-sonnet-4-6",
+            "claude-sonnet-4-6,native-model",
         ],
     );
     cli(
@@ -167,7 +189,7 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
             "--api-key",
             "synthetic",
             "--models",
-            "claude-sonnet-4-6,mystery-model,free-model",
+            "claude-sonnet-4-6,native-model,mystery-model,free-model",
         ],
     );
     cli(
@@ -183,9 +205,31 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     cli(
         home.path(),
         &[
+            "group",
+            "add",
+            "claude-native",
+            "models=claude-main/native-model,claude-sub2/native-model",
+            "routing=failover",
+        ],
+    );
+    cli(
+        home.path(),
+        &[
             "price",
             "set",
-            "openai-responses/claude-sonnet-4-6",
+            "claude-sub2/claude-sonnet-4-6",
+            "--input",
+            "1",
+            "--output",
+            "2",
+        ],
+    );
+    cli(
+        home.path(),
+        &[
+            "price",
+            "set",
+            "claude-sub2/native-model",
             "--input",
             "1",
             "--output",
@@ -193,8 +237,8 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
         ],
     );
     let mut gw = gateway(home.path()).await;
-    for (stream, native) in [(false, true), (true, false)] {
-        let r = call(&gw.addr, "group/claude-ha", stream, native).await;
+    for stream in [false, true] {
+        let r = call(&gw.addr, "group/claude-ha", stream).await;
         assert_eq!(r.status(), 200);
         let body = r.text().await.unwrap();
         assert!(
@@ -208,7 +252,24 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
             );
         }
     }
-    let r = call(&gw.addr, "claude-sub2/mystery-model", false, true).await;
+    for stream in [false, true] {
+        let r = call(&gw.addr, "group/claude-native", stream).await;
+        assert_eq!(r.status(), 200);
+        let body = r.text().await.unwrap();
+        assert!(
+            body.contains("ok"),
+            "native client response missing content: {body}"
+        );
+        if stream {
+            assert!(
+                body.contains("message_stop"),
+                "native stream did not terminate: {body}"
+            );
+        }
+    }
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(backup_hits.load(Ordering::SeqCst), 4);
+    let r = call(&gw.addr, "claude-sub2/mystery-model", false).await;
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("ok"));
     cli(
@@ -223,7 +284,7 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
             "0",
         ],
     );
-    let r = call(&gw.addr, "claude-sub2/free-model", false, false).await;
+    let r = call(&gw.addr, "claude-sub2/free-model", false).await;
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("ok"));
     let st: Value = reqwest::get(format!("http://{}/api/status", gw.addr))
@@ -238,12 +299,12 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     assert_eq!(pri["errors"], 1);
     assert_eq!(pri["input_tokens"], 0);
     assert_eq!(pri["cost_usd"], 0.0);
-    assert_eq!(sub["success"], 4);
-    assert_eq!(sub["input_tokens"], 56000);
-    assert_eq!(sub["cache_read_tokens"], 48000);
-    assert_eq!(sub["output_tokens"], 2000);
+    assert_eq!(sub["success"], 6);
+    assert_eq!(sub["input_tokens"], 84000);
+    assert_eq!(sub["cache_read_tokens"], 72000);
+    assert_eq!(sub["output_tokens"], 3000);
     assert_eq!(sub["unpriced_requests"], 1);
-    assert!((sub["cost_usd"].as_f64().unwrap() - 0.0342).abs() < 1e-9);
+    assert!((sub["cost_usd"].as_f64().unwrap() - 0.0168).abs() < 1e-9);
     let recent = st["recent_requests"].as_array().unwrap();
     assert!(
         recent
@@ -272,16 +333,16 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
     );
     assert_eq!(
         st["usage_ledger"]["by_client"]["Claude Code"]["input_tokens"],
-        56000
+        84000
     );
     assert_eq!(
         st["usage_ledger"]["by_group"]["claude-ha"]["input_tokens"],
         28000
     );
     let q = quota(home.path());
-    assert_eq!(q["totals"]["input_tokens"], 56000);
-    assert_eq!(q["totals"]["cache_read_tokens"], 48000);
-    assert_eq!(q["totals"]["output_tokens"], 2000);
+    assert_eq!(q["totals"]["input_tokens"], 84000);
+    assert_eq!(q["totals"]["cache_read_tokens"], 72000);
+    assert_eq!(q["totals"]["output_tokens"], 3000);
     assert_eq!(q["totals"]["unpriced_requests"], 1);
     gw.child.kill().await.unwrap();
     let mut gw2 = gateway(home.path()).await;
@@ -291,11 +352,11 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st2["usage_ledger"]["totals"]["requests"], 5);
-    assert_eq!(st2["usage_ledger"]["totals"]["input_tokens"], 56000);
-    assert_eq!(st2["usage_ledger"]["totals"]["cache_read_tokens"], 48000);
-    assert_eq!(st2["usage_ledger"]["totals"]["output_tokens"], 2000);
-    assert_eq!(st2["usage_ledger"]["totals"]["cost_usd"], 0.0342);
+    assert_eq!(st2["usage_ledger"]["totals"]["requests"], 7);
+    assert_eq!(st2["usage_ledger"]["totals"]["input_tokens"], 84000);
+    assert_eq!(st2["usage_ledger"]["totals"]["cache_read_tokens"], 72000);
+    assert_eq!(st2["usage_ledger"]["totals"]["output_tokens"], 3000);
+    assert!((st2["usage_ledger"]["totals"]["cost_usd"].as_f64().unwrap() - 0.0168).abs() < 1e-9);
     assert_eq!(st2["usage_ledger"]["totals"]["unpriced_requests"], 1);
     gw2.child.kill().await.unwrap();
 }
