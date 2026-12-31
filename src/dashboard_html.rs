@@ -76,7 +76,7 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 .tag.ok{background:var(--ok-bg);color:var(--ok)}.tag.warn{background:var(--warn-bg);color:var(--warn)}.tag.err{background:var(--err-bg);color:var(--err)}.tag.blue{background:var(--blue-bg);color:var(--blue)}
 .bar-row>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .account-row>span:last-child{white-space:normal;overflow-wrap:anywhere;min-width:0}
-.account-label{display:flex;align-items:baseline;gap:.35rem;min-width:0;flex-wrap:wrap}.account-provider{min-width:0;overflow-wrap:anywhere}.account-slot{white-space:nowrap;flex:none;color:var(--text)}
+.account-label{display:flex;align-items:baseline;gap:.35rem;min-width:0;flex-wrap:wrap}.account-provider{min-width:0;white-space:normal;overflow-wrap:anywhere}.account-slot{white-space:nowrap;flex:none;color:var(--text)}
 @media(max-width:768px){.account-row{grid-template-columns:minmax(0,1fr);gap:.26rem;margin:.72rem 0}.account-row>span:first-child,.account-row>span:last-child{max-width:none;white-space:normal;overflow-wrap:anywhere}.account-row .meter{grid-row:2;grid-column:1/-1}}
 .alerts,.alert,.kpi{min-width:0;overflow-wrap:anywhere}
 #cooldowns{display:flex;gap:.5rem;flex-wrap:wrap}

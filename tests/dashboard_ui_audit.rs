@@ -286,6 +286,10 @@ async fn dashboard_response_has_security_headers_clean_palette_and_safety_contro
     }
     assert_no_banned_colors("dashboard HTML", &html);
     assert!(html.contains(":focus-visible") && html.contains("prefers-color-scheme:dark"));
+    assert!(
+        html.contains(".account-provider{min-width:0;white-space:normal;overflow-wrap:anywhere}")
+    );
+    assert!(html.contains(".account-slot{white-space:nowrap;flex:none"));
 
     // Safety Controls panel: localized title, four scannable tiles, gate state hook.
     for required in [
