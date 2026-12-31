@@ -237,8 +237,8 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
             for term in ("Codex", "0.14.13"):
                 self.assertIn(term, strings["chg0130Body"], lang)
-            self.assertRegex(strings["chg0127Title"], r"v0\.14\.(?:9|11)")
-            self.assertRegex(strings["linkReleaseNotesPrev"], r"v0\.14\.(?:9|11)")
+            self.assertIn("v0.14.9", strings["chg0127Title"])
+            self.assertIn("v0.14.9", strings["linkReleaseNotesPrev"])
             migration_terms = {
                 "en": "bridge failures", "zh-CN": "桥接失败", "zh-TW": "橋接失敗",
                 "ja": "ブリッジ失敗", "ko": "브리지 실패", "es": "fallos del puente",
@@ -247,7 +247,14 @@ class SiteRegressionTests(unittest.TestCase):
             quota_terms = {"de": "HTTP-422"}
             for term in (migration_terms[lang], "32 MiB", quota_terms.get(lang, "HTTP 422"), {"de": "Claude-Codes"}.get(lang, "Claude Code")):
                 self.assertIn(term, strings["chg0127Body"], lang)
-            for term in ("v0.14.2", "v0.14.13", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "historical local DMG measurement", "not a public release artifact"):
+            baseline_terms = {
+                "en": "local baseline", "zh-CN": "本地基线", "zh-TW": "本機基線",
+                "ja": "ローカル基準", "ko": "로컬 기준", "es": "Base local",
+                "de": "Lokale macOS-arm64-Basis", "fr": "Base locale",
+            }
+            nums = {"de": ("8.154.656 B", "8.168.253 B"), "fr": ("8,154,656 B", "8,168,253 B")}
+            cli_bytes, dmg_bytes = nums.get(lang, ("8,154,656 B", "8,168,253 B"))
+            for term in (baseline_terms[lang], "v0.14.13", "7.78 MiB", cli_bytes, "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", dmg_bytes):
                 self.assertIn(term, strings["verifiedDetail"], lang)
 
     def test_429_503_example_simulation_markers_and_reversible_scope(self) -> None:
