@@ -337,3 +337,136 @@ fn preserves_unrelated_data_and_rejects_existing_codex_under_another_name() {
     args.undo = None;
     assert_eq!(run(&args, &path, |_, _| panic!()).unwrap_err(), CONFLICT);
 }
+
+fn discovery_catalog() -> Value {
+    let mut data = catalog();
+    let row = data["models"][0].as_object_mut().unwrap();
+    row.extend(json!({
+        "minimal_client_version":"0.177.0",
+        "additional_speed_tiers":["fast"], "comp_hash":"opaque",
+        "include_apps_usage_instructions":true, "include_plugin_usage_instructions":false,
+        "include_skills_usage_instructions":true, "support_verbosity":true,
+        "supports_experimental_context":true, "supports_reasoning_effort_updates":true,
+        "use_responses_lite":true, "node_repl_auto_review_required":true, "node_repl_disabled":false,
+        "multi_agent_version":"v2", "multi_agent_reasoning_effort":"xhigh", "tool_mode":"code_mode_only",
+        "available_access_programs":{"cyber":["standard","daybreak_blue"],"daybreak_availability":"available"}
+    }).as_object().unwrap().clone());
+    data
+}
+
+#[test]
+fn discovery_metadata_is_validated_but_never_imported() {
+    let (_dir, path, mut args) = fixture();
+    let plain = run(&args, &path, fetch).unwrap();
+    let discovered = |_: &Provider, _: &str| Ok(discovery_catalog().to_string().into_bytes());
+    let preview = run(&args, &path, discovered).unwrap();
+    assert_eq!(preview["model_caps"], plain["model_caps"]);
+    assert_eq!(preview["models"], plain["models"]);
+    args.apply = Some(preview["revision"].as_str().unwrap().into());
+    assert_eq!(run(&args, &path, fetch).unwrap_err(), STALE);
+    run(&args, &path, discovered).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    for key in discovery_catalog()["models"][0].as_object().unwrap().keys() {
+        if catalog()["models"][0].get(key).is_none() {
+            assert!(!saved.contains(key), "{key}");
+        }
+    }
+    let reg = snapshot(&path).unwrap().0;
+    assert!(reg.permits_imported(NAME, "chosen"));
+    assert!(!reg.permits_imported(NAME, "other"));
+}
+
+#[test]
+fn discovery_requires_compatible_versions_and_standard_access() {
+    let (_dir, path, args) = fixture();
+    let check = |key: &str, value: Value, allowed: bool| {
+        let mut data = discovery_catalog();
+        data["models"][0][key] = value.clone();
+        let result = run(&args, &path, |_, _| Ok(data.to_string().into_bytes()));
+        if allowed {
+            assert!(result.is_ok(), "{key} {value}");
+        } else {
+            assert_eq!(result.unwrap_err(), BAD_CATALOG, "{key} {value}");
+        }
+    };
+    for version in ["0.9.99", "0.176.999", "0.177.0"] {
+        check("minimal_client_version", json!(version), true);
+    }
+    for version in [
+        "0.177.1",
+        "0.1000.0",
+        "1.0.0",
+        "0.177",
+        "0.177.0.1",
+        "0.1.0-beta",
+        "0.1.+2",
+        "0.01.0",
+        "0.4294967296.0",
+    ] {
+        check("minimal_client_version", json!(version), false);
+    }
+    for programs in [
+        json!({}),
+        json!({"cyber":[],"daybreak_availability":"unavailable_for_model"}),
+        json!({"cyber":["standard"],"daybreak_availability":"enrollment_required"}),
+        json!({"cyber":["standard","daybreak_red"]}),
+    ] {
+        check("available_access_programs", programs, true);
+    }
+    for programs in [
+        json!({"cyber":["daybreak_red"]}),
+        json!({"cyber":["standard","future"]}),
+        json!({"cyber":[1]}),
+        json!({"cyber":"standard"}),
+        json!({"cyber":[],"required":true}),
+        json!({"cyber":[],"daybreak_availability":"unknown"}),
+        json!({"daybreak_availability":"default"}),
+    ] {
+        check("available_access_programs", programs, false);
+    }
+    for key in discovery_catalog()["models"][0].as_object().unwrap().keys() {
+        if catalog()["models"][0].get(key).is_none() {
+            check(key, json!(42), false);
+        }
+    }
+    for (key, value) in [
+        ("additional_speed_tiers", json!([{}])),
+        ("tool_mode", json!("future")),
+        ("multi_agent_version", json!("future")),
+        ("multi_agent_reasoning_effort", json!("future")),
+        ("visibility", json!("hide")),
+        ("supported_in_api", json!(false)),
+        ("input_modalities", json!(["image"])),
+        ("available_in_plans", json!(["team"])),
+        ("account_id", json!("other")),
+        ("required_program", json!("future")),
+        ("allow_only_chatgpt_workspace_executor", json!(true)),
+    ] {
+        check(key, value, false);
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn discovery_checks_every_selected_row_before_writing() {
+    let (_dir, path, mut args) = fixture();
+    let mut data = discovery_catalog();
+    let rows = data["models"].as_array_mut().unwrap();
+    rows.truncate(1);
+    for index in 1..9 {
+        let mut row = rows[0].clone();
+        let slug = format!("model-{index}");
+        row["slug"] = json!(slug);
+        args.codex_models.push(slug);
+        rows.push(row);
+    }
+    let preview = run(&args, &path, |_, _| Ok(data.to_string().into_bytes())).unwrap();
+    assert_eq!(preview["models"], json!(args.codex_models));
+    args.apply = Some(preview["revision"].as_str().unwrap().into());
+    data["models"][8]["minimal_client_version"] = json!("0.178.0");
+    assert_eq!(
+        run(&args, &path, |_, _| Ok(data.to_string().into_bytes())).unwrap_err(),
+        BAD_CATALOG
+    );
+    assert!(!path.exists());
+}

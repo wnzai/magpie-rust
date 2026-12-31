@@ -149,6 +149,123 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
     Some((p, hash_bytes(&bytes)))
 }
 
+fn release(version: &str) -> Option<[u32; 3]> {
+    let mut parts = version.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        *number = part.parse().ok()?;
+        if part != number.to_string() {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(numbers)
+}
+
+// Discovery lists explicit choices. Never select one, or accept a model
+// requiring Daybreak (advertised without a standard alternative).
+fn standard_access(value: &Value) -> bool {
+    if value.as_object().is_some_and(|o| o.is_empty()) {
+        return true;
+    }
+    let Some(programs) = value["cyber"].as_array() else {
+        return false;
+    };
+    only(value, &["cyber", "daybreak_availability"])
+        && value.get("daybreak_availability").is_none_or(|v| {
+            matches!(
+                v.as_str(),
+                Some("default" | "available" | "enrollment_required" | "unavailable_for_model")
+            )
+        })
+        && programs.iter().all(|v| {
+            matches!(
+                v.as_str(),
+                Some("standard" | "daybreak_blue" | "daybreak_red")
+            )
+        })
+        && (programs.is_empty() || programs.iter().any(|v| v == "standard"))
+}
+
+// Validate client options only. They do not configure tools, request
+// parameters, access programs, or capabilities on the imported provider.
+fn catalog_field(key: &str, value: &Value) -> bool {
+    match key {
+        "minimal_client_version" => value
+            .as_str()
+            .and_then(release)
+            .zip(release(DEFAULT_CLIENT_VERSION))
+            .is_some_and(|(min, client)| min <= client),
+        "available_access_programs" => standard_access(value),
+        "supported_in_api" => value == true,
+        "additional_speed_tiers" => value
+            .as_array()
+            .is_some_and(|tiers| tiers.iter().all(Value::is_string)),
+        "comp_hash" => value.is_string(),
+        "include_apps_usage_instructions"
+        | "include_plugin_usage_instructions"
+        | "include_skills_usage_instructions"
+        | "support_verbosity"
+        | "supports_experimental_context"
+        | "supports_reasoning_effort_updates"
+        | "use_responses_lite"
+        | "node_repl_auto_review_required"
+        | "node_repl_disabled" => value.is_boolean(),
+        "tool_mode" => matches!(
+            value.as_str(),
+            Some("direct" | "code_mode" | "code_mode_only")
+        ),
+        "multi_agent_version" => matches!(value.as_str(), Some("disabled" | "v1" | "v2" | "v3")),
+        "multi_agent_reasoning_effort" => matches!(
+            value.as_str(),
+            Some(
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
+            )
+        ),
+        "slug"
+        | "visibility"
+        | "display_name"
+        | "description"
+        | "base_instructions"
+        | "model_messages"
+        | "shell_type"
+        | "upgrade"
+        | "availability_nux"
+        | "supports_reasoning_summaries"
+        | "default_reasoning_summary"
+        | "supports_verbosity"
+        | "default_verbosity"
+        | "apply_patch_tool_type"
+        | "web_search_tool_type"
+        | "truncation_policy"
+        | "supports_parallel_tool_calls"
+        | "supports_image_detail_original"
+        | "auto_compact_token_limit"
+        | "effective_context_window_percent"
+        | "experimental_supported_tools"
+        | "supports_search_tool"
+        | "supports_websockets"
+        | "prefer_websockets"
+        | "priority"
+        | "context_window"
+        | "max_context_window"
+        | "max_output_tokens"
+        | "input_modalities"
+        | "supported_reasoning_levels"
+        | "default_reasoning_level"
+        | "service_tiers" => true,
+        _ => false,
+    }
+}
+
 fn select(p: &mut Provider, models: &[String], body: &[u8]) -> Option<()> {
     let catalog = unique(body)?;
     let listed = Catalog::listed(body).ok()?;
@@ -163,49 +280,10 @@ fn select(p: &mut Provider, models: &[String], body: &[u8]) -> Option<()> {
             .as_array()?
             .iter()
             .find(|row| row["slug"] == model.as_str())?;
-        if !only(
-            row,
-            &[
-                "slug",
-                "visibility",
-                "display_name",
-                "description",
-                // Client presentation and instructions are never copied.
-                "base_instructions",
-                "model_messages",
-                "shell_type",
-                "upgrade",
-                "availability_nux",
-                "supports_reasoning_summaries",
-                "default_reasoning_summary",
-                "supports_verbosity",
-                "default_verbosity",
-                "apply_patch_tool_type",
-                "web_search_tool_type",
-                "truncation_policy",
-                "supports_parallel_tool_calls",
-                "supports_image_detail_original",
-                "auto_compact_token_limit",
-                "effective_context_window_percent",
-                "experimental_supported_tools",
-                "supports_search_tool",
-                "supports_websockets",
-                "prefer_websockets",
-                "supported_in_api",
-                "priority",
-                "context_window",
-                "max_context_window",
-                "max_output_tokens",
-                "input_modalities",
-                "supported_reasoning_levels",
-                "default_reasoning_level",
-                "service_tiers",
-                "available_access_programs",
-            ],
-        ) || row.get("supported_in_api").is_some_and(|v| v != true)
-            || row
-                .get("available_access_programs")
-                .is_some_and(|v| v != &json!({}))
+        if !row
+            .as_object()?
+            .iter()
+            .all(|(key, value)| catalog_field(key, value))
             || row
                 .get("input_modalities")
                 .is_some_and(|v| !v.as_array().is_some_and(|a| a.contains(&json!("text"))))
