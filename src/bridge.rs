@@ -1914,9 +1914,7 @@ pub fn translate_json_value(mode: Mode, value: V) -> Option<Bytes> {
         }
         Mode::ChatToMessages => Some(chat_answer(value)?.to_string().into()),
         Mode::ResponsesToMessages => Some(responses_answer(value)?.to_string().into()),
-        Mode::ResponsesToChat => {
-            responses_chat::chat_to_responses_json(&serde_json::to_vec(&value).ok()?)
-        }
+        Mode::ResponsesToChat => responses_chat::chat_to_responses_json(&value),
         Mode::GeminiToMessages => crate::gemini::from_anthropic_value(&value),
         Mode::GeminiToChat => crate::gemini::from_openai_chat_value(&value),
     }

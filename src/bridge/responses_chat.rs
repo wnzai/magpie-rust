@@ -63,12 +63,14 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
     }
     // Codex requests sealed reasoning for use by its own API. Chat cannot
     // consume it. Keep client-only metadata local, as in the Messages bridge.
-    if top
-        .get("include")
-        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(|a|a.iter().all(|x|x=="reasoning.encrypted_content")))
-        || top
-            .get("background")
-            .is_some_and(|v| !v.is_null() && v != false)
+    if top.get("include").is_some_and(|v| {
+        !v.is_null()
+            && !v
+                .as_array()
+                .is_some_and(|a| a.iter().all(|x| x == "reasoning.encrypted_content"))
+    }) || top
+        .get("background")
+        .is_some_and(|v| !v.is_null() && v != false)
         || top
             .get("truncation")
             .is_some_and(|v| !v.is_null() && v != "disabled")
@@ -111,9 +113,12 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
         opts.insert("include_usage".into(), json!(true));
     }
     if let Some(reasoning) = top.get("reasoning").filter(|v| !v.is_null()) {
-        super::fields(reasoning,"effort summary generate_summary").ok_or(UNSUPPORTED)?;
+        super::fields(reasoning, "effort summary generate_summary").ok_or(UNSUPPORTED)?;
         let ro = reasoning.as_object().ok_or_else(invalid)?;
-        if ro.get("summary").is_some_and(|v| !v.is_null() && v!="auto" && v!="none") {
+        if ro
+            .get("summary")
+            .is_some_and(|v| !v.is_null() && v != "auto" && v != "none")
+        {
             return Err(UNSUPPORTED);
         }
         if let Some(effort) = ro.get("effort").and_then(V::as_str) {
@@ -177,12 +182,13 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
 }
 
 /// Converts a Chat Completions JSON response to a Responses response.
-pub fn chat_to_responses_json(bytes: &[u8]) -> Option<Bytes> {
-    let v: V = serde_json::from_slice(bytes).ok()?;
+pub fn chat_to_responses_json(v: &V) -> Option<Bytes> {
     if v.get("error").is_some_and(|x| !x.is_null()) {
         return None;
     }
-    let choice = v.get("choices")?.as_array()?.first()?;
+    let [choice] = v.get("choices")?.as_array()?.as_slice() else {
+        return None;
+    };
     let msg = choice.get("message")?;
     let id = v.get("id")?.as_str()?.to_owned();
     let model = v.get("model")?.as_str()?.to_owned();
@@ -207,10 +213,10 @@ pub fn chat_to_responses_json(bytes: &[u8]) -> Option<Bytes> {
     if output.is_empty() {
         return None;
     }
-    let finish = choice
-        .get("finish_reason")
-        .and_then(V::as_str)
-        .unwrap_or("stop");
+    let finish = choice.get("finish_reason")?.as_str()?;
+    if !matches!(finish, "stop" | "length" | "tool_calls") {
+        return None;
+    }
     let status = if finish == "length" {
         "incomplete"
     } else {
@@ -222,39 +228,68 @@ pub fn chat_to_responses_json(bytes: &[u8]) -> Option<Bytes> {
         resp["incomplete_details"] = json!({"reason":"max_output_tokens"});
     }
     if let Some(u) = v.get("usage").filter(|x| !x.is_null()) {
-        resp["usage"] = json!({"input_tokens":u.get("prompt_tokens")?.as_u64()?,"output_tokens":u.get("completion_tokens")?.as_u64()?});
+        resp["usage"] = response_usage(u)?;
     }
     Some(resp.to_string().into())
+}
+
+fn response_usage(usage: &V) -> Option<V> {
+    let input = usage["prompt_tokens"].as_u64()?;
+    let output = usage["completion_tokens"].as_u64()?;
+    let mut converted = json!({"input_tokens":input, "output_tokens":output,
+        "total_tokens":input.checked_add(output)?});
+    if let Some(n) = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(V::as_u64)
+    {
+        converted["input_tokens_details"] = json!({"cached_tokens":n});
+    }
+    if let Some(n) = usage
+        .pointer("/completion_tokens_details/reasoning_tokens")
+        .and_then(V::as_u64)
+    {
+        converted["output_tokens_details"] = json!({"reasoning_tokens":n});
+    }
+    Some(converted)
 }
 
 #[derive(Default)]
 struct ChatResponsesEvents {
     seq: u64,
-    created: bool,
-    done: bool,
     id: String,
     model: String,
-    item_id: String,
-    text: String,
-    tools: std::collections::BTreeMap<usize, ToolState>,
+    // Keep arrival order independent of Chat tool indices, even for parallel calls.
+    items: Vec<V>,
+    message: Option<usize>,
+    reasoning: Option<usize>,
+    tools: std::collections::BTreeMap<u64, usize>,
+    bytes: usize,
     usage: Option<V>,
     finish: Option<String>,
+    done: bool,
 }
-#[derive(Default)]
-struct ToolState {
-    id: String,
-    name: String,
-    args: String,
-    added: bool,
-}
+
 impl ChatResponsesEvents {
     fn event(&mut self, typ: &str, mut body: V, out: &mut String) {
-        self.seq += 1;
         body["type"] = json!(typ);
         body["sequence_number"] = json!(self.seq);
+        self.seq += 1;
         out.push_str(&format!("event: {typ}\ndata: {body}\n\n"));
     }
+    fn add(&mut self, item: V, out: &mut String) -> usize {
+        let index = self.items.len();
+        self.event(
+            "response.output_item.added",
+            json!({"output_index":index,"item":item}),
+            out,
+        );
+        self.items.push(item);
+        index
+    }
     fn push(&mut self, raw: &[u8]) -> Option<String> {
+        if self.done {
+            return None;
+        }
         let data = extract_sse_data(raw)?;
         if data.is_empty() {
             return Some(String::new());
@@ -263,167 +298,158 @@ impl ChatResponsesEvents {
             return self.finish();
         }
         let v: V = serde_json::from_str(&data).ok()?;
-        if v.get("error").is_some() {
+        if !v["error"].is_null() {
             return None;
         }
-        if let Some(u) = v.get("usage").filter(|x| !x.is_null()) {
-            self.usage = Some(
-                json!({"input_tokens":u["prompt_tokens"],"output_tokens":u["completion_tokens"]}),
-            );
+        if !v["usage"].is_null() {
+            self.usage = Some(response_usage(&v["usage"])?);
         }
-        let choices = v.get("choices").and_then(V::as_array)?;
+        let choices = v["choices"].as_array()?;
         if choices.is_empty() {
             return Some(String::new());
         }
-        let c = choices.first()?;
-        let d = c.get("delta")?;
+        if choices.len() != 1 || self.finish.is_some() {
+            return None;
+        }
+        let choice = &choices[0];
+        let delta = choice.get("delta")?;
         let mut out = String::new();
-        if !self.created {
-            self.id = v["id"].as_str()?.to_owned();
+        if self.id.is_empty() {
+            self.id = v["id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 512)?
+                .to_owned();
             self.model = v["model"].as_str()?.to_owned();
-            self.item_id = format!("{}_message", self.id);
-            self.event("response.created", json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}), &mut out);
-            self.event("response.output_item.added", json!({"output_index":0,"item":{"type":"message","id":self.item_id,"role":"assistant","content":[]}}), &mut out);
-            self.created = true;
+            self.event("response.created",json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}),&mut out);
         }
-        if let Some(t) = d
-            .get("content")
-            .and_then(V::as_str)
+        if let Some(r) = delta["reasoning_content"]
+            .as_str()
+            .or_else(|| delta["reasoning"].as_str())
             .filter(|s| !s.is_empty())
         {
-            if self.text.len() + t.len() > 4 * 1024 * 1024 {
-                return None;
-            }
-            self.text.push_str(t);
-            self.event(
-                "response.output_text.delta",
-                json!({"output_index":0,"content_index":0,"item_id":self.item_id,"delta":t}),
-                &mut out,
-            );
+            let index = match self.reasoning {
+                Some(i) => i,
+                None => {
+                    let i=self.add(json!({"type":"reasoning","id":format!("{}_reasoning",self.id),"summary":[]}),&mut out);
+                    self.reasoning = Some(i);
+                    self.items[i]["summary"] = json!([{"type":"summary_text","text":""}]);
+                    self.event("response.reasoning_summary_part.added",json!({"output_index":i,"item_id":self.items[i]["id"],"summary_index":0,"part":self.items[i]["summary"][0]}),&mut out);
+                    i
+                }
+            };
+            self.append(index, "/summary/0/text", r)?;
+            self.event("response.reasoning_summary_text.delta",json!({"output_index":index,"item_id":self.items[index]["id"],"summary_index":0,"delta":r}),&mut out);
         }
-        if let Some(r) = d
-            .get("reasoning_content")
-            .or_else(|| d.get("reasoning"))
-            .and_then(V::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            let rid = format!("{}_reasoning", self.id);
-            self.event(
-                "response.output_item.added",
-                json!({"output_index":2,"item":{"type":"reasoning","id":rid,"summary":[]}}),
-                &mut out,
-            );
-            self.event(
-                "response.reasoning_summary_text.delta",
-                json!({"output_index":2,"item_id":rid,"delta":r}),
-                &mut out,
-            );
+        if let Some(t) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+            let index = match self.message {
+                Some(i) => i,
+                None => {
+                    let i=self.add(json!({"type":"message","id":format!("{}_message",self.id),"role":"assistant","status":"in_progress","content":[]}),&mut out);
+                    self.message = Some(i);
+                    self.items[i]["content"] =
+                        json!([{"type":"output_text","text":"","annotations":[]}]);
+                    self.event("response.content_part.added",json!({"output_index":i,"item_id":self.items[i]["id"],"content_index":0,"part":self.items[i]["content"][0]}),&mut out);
+                    i
+                }
+            };
+            self.append(index, "/content/0/text", t)?;
+            self.event("response.output_text.delta",json!({"output_index":index,"content_index":0,"item_id":self.items[index]["id"],"delta":t}),&mut out);
         }
-        if let Some(calls) = d.get("tool_calls").and_then(V::as_array) {
-            for call in calls {
-                let idx = call
-                    .get("index")
-                    .and_then(V::as_u64)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or(())
-                    .ok()?;
-                if idx >= 128 {
-                    return None;
-                }
-                let f = &call["function"];
-                let tool = self.tools.entry(idx).or_default();
-                if let Some(id) = call.get("id").and_then(V::as_str).filter(|s| !s.is_empty()) {
-                    if !tool.id.is_empty() && tool.id != id {
+        if let Some(calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
+            for call in calls.as_array()? {
+                let idx = call["index"].as_u64().filter(|n| *n < 128)?;
+                let f = call.get("function")?;
+                let index = if let Some(&i) = self.tools.get(&idx) {
+                    if call["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && self.items[i]["call_id"] != id)
+                        || f["name"]
+                            .as_str()
+                            .is_some_and(|name| !name.is_empty() && self.items[i]["name"] != name)
+                    {
                         return None;
                     }
-                    tool.id.push_str(id);
-                }
-                if let Some(name) = f.get("name").and_then(V::as_str).filter(|s| !s.is_empty()) {
-                    if !tool.name.is_empty() && tool.name != name {
-                        return None;
-                    }
-                    tool.name.push_str(name);
-                }
-                let add = if !tool.added && !tool.id.is_empty() && !tool.name.is_empty() {
-                    tool.added = true;
-                    Some((tool.id.clone(), tool.name.clone()))
+                    i
                 } else {
-                    None
-                };
-                let delta = if let Some(args) = f
-                    .get("arguments")
-                    .and_then(V::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if tool.args.len() + args.len() > 1024 * 1024 {
+                    let id = call["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 512)?;
+                    let name = f["name"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 512)?;
+                    if self.items.iter().any(|item| item["id"] == id) {
                         return None;
                     }
-                    tool.args.push_str(args);
-                    Some((tool.id.clone(), args.to_owned()))
-                } else {
-                    None
+                    let i=self.add(json!({"type":"function_call","id":id,"call_id":id,"name":name,"arguments":"","status":"in_progress"}),&mut out);
+                    self.tools.insert(idx, i);
+                    i
                 };
-                if let Some((id, name)) = add {
-                    self.event("response.output_item.added", json!({"output_index":idx+1,"item":{"type":"function_call","id":id,"call_id":id,"name":name,"arguments":""}}), &mut out);
-                }
-                if let Some((id, args)) = delta {
-                    self.event(
-                        "response.function_call_arguments.delta",
-                        json!({"output_index":idx+1,"item_id":id,"delta":args}),
-                        &mut out,
-                    );
+                if let Some(args) = f["arguments"].as_str().filter(|s| !s.is_empty()) {
+                    self.append(index, "/arguments", args)?;
+                    self.event("response.function_call_arguments.delta",json!({"output_index":index,"item_id":self.items[index]["id"],"delta":args}),&mut out);
                 }
             }
         }
-        if let Some(reason) = c
-            .get("finish_reason")
-            .and_then(V::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.finish = Some(reason.to_owned());
+        if !choice["finish_reason"].is_null() {
+            self.finish = Some(choice["finish_reason"].as_str()?.to_owned());
         }
         Some(out)
     }
-    fn finish(&mut self) -> Option<String> {
-        if self.done || !self.created {
+    fn append(&mut self, index: usize, path: &str, fragment: &str) -> Option<()> {
+        self.bytes = self.bytes.checked_add(fragment.len())?;
+        let V::String(text) = self.items.get_mut(index)?.pointer_mut(path)? else {
             return None;
-        }
-        let mut out = String::new();
-        if !self.text.is_empty() {
-            self.event(
-                "response.output_text.done",
-                json!({"output_index":0,"content_index":0,"item_id":self.item_id,"text":self.text}),
-                &mut out,
-            );
-        }
-        self.event("response.output_item.done",json!({"output_index":0,"item":{"type":"message","id":self.item_id,"role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}}),&mut out);
-        if self.text.is_empty() && self.tools.is_empty() {
-            return None;
-        }
-        for (idx, tool) in std::mem::take(&mut self.tools) {
-            let call_id = tool.id;
-            let name = tool.name;
-            let args = tool.args;
-            self.event(
-                "response.function_call_arguments.done",
-                json!({"output_index":idx+1,"item_id":call_id,"arguments":args}),
-                &mut out,
-            );
-            if serde_json::from_str::<V>(&args).is_err() {
-                return None;
-            }
-            self.event("response.output_item.done", json!({"output_index":idx+1,"item":{"type":"function_call","id":call_id,"call_id":call_id,"name":name,"arguments":args}}), &mut out);
-        }
-        let status = if self.finish.as_deref() == Some("length") {
-            "incomplete"
-        } else {
-            "completed"
         };
-        let mut output = Vec::new();
-        if !self.text.is_empty() {
-            output.push(json!({"type":"message","id":self.item_id,"role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}));
+        if self.bytes > 4 * 1024 * 1024
+            || (path == "/arguments" && text.len() + fragment.len() > 1024 * 1024)
+        {
+            return None;
         }
-        let mut response = json!({"id":self.id,"object":"response","model":self.model,"status":status,"output":output});
+        text.push_str(fragment);
+        Some(())
+    }
+    fn finish(&mut self) -> Option<String> {
+        if self.done || (self.message.is_none() && self.tools.is_empty()) {
+            return None;
+        }
+        let status = match self.finish.as_deref()? {
+            "length" => "incomplete",
+            "stop" => "completed",
+            "tool_calls" if !self.tools.is_empty() => "completed",
+            _ => return None,
+        };
+        let mut out = String::new();
+        for i in 0..self.items.len() {
+            let id = self.items[i]["id"].clone();
+            if self.message == Some(i) {
+                self.items[i]["status"] = json!(status);
+                self.event("response.output_text.done",json!({"output_index":i,"item_id":id,"content_index":0,"text":self.items[i]["content"][0]["text"]}),&mut out);
+                self.event("response.content_part.done",json!({"output_index":i,"item_id":id,"content_index":0,"part":self.items[i]["content"][0]}),&mut out);
+            } else if self.reasoning == Some(i) {
+                self.event("response.reasoning_summary_text.done",json!({"output_index":i,"item_id":id,"summary_index":0,"text":self.items[i]["summary"][0]["text"]}),&mut out);
+                self.event("response.reasoning_summary_part.done",json!({"output_index":i,"item_id":id,"summary_index":0,"part":self.items[i]["summary"][0]}),&mut out);
+            } else {
+                let args = self.items[i]["arguments"].as_str()?;
+                if status == "completed" {
+                    serde_json::from_str::<serde::de::IgnoredAny>(args).ok()?;
+                }
+                self.event(
+                    "response.function_call_arguments.done",
+                    json!({"output_index":i,"item_id":id,"arguments":args}),
+                    &mut out,
+                );
+                self.items[i]["status"] = json!(status);
+            }
+            self.event(
+                "response.output_item.done",
+                json!({"output_index":i,"item":self.items[i]}),
+                &mut out,
+            );
+        }
+        let mut response = json!({"id":self.id,"object":"response","model":self.model,"status":status,"output":self.items});
+        if status == "incomplete" {
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        }
         if let Some(u) = self.usage.take() {
             response["usage"] = u;
         }
@@ -441,12 +467,26 @@ impl ChatResponsesEvents {
     }
 }
 
-/// Converts a validated Chat SSE stream into Responses SSE and emits an error
-/// plus an I/O failure if the upstream ends before a terminal event.
 pub fn chat_to_responses_stream(
     input: impl Stream<Item = io::Result<Chunk>> + Send,
 ) -> impl Stream<Item = io::Result<Chunk>> + Send {
-    async_stream::stream! { pin_mut!(input); let mut state=ChatResponsesEvents::default(); let mut upstream_err=None; while let Some(item)=input.next().await { let mut chunk=match item { Ok(c)=>c, Err(e)=>{upstream_err=Some(e);break} }; let Some(out)=state.push(&chunk.bytes) else {break}; chunk.bytes=out.into(); yield Ok(chunk); if state.done{return;} } if !state.done { yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_stream_malformed\",\"message\":\"Magpie-Rust: upstream event stream ended early or contained invalid SSE.\"}\n\n"))); yield Err(upstream_err.unwrap_or_else(||io::Error::other("incomplete Chat stream"))); } }
+    async_stream::stream! {
+        pin_mut!(input);
+        let mut state=ChatResponsesEvents::default();
+        let mut upstream_err=None;
+        while let Some(item)=input.next().await {
+            let mut chunk=match item {
+                Ok(c)=>c,
+                Err(e)=>{upstream_err=Some(e);break}
+            };
+            let Some(out)=state.push(&chunk.bytes) else {break};
+            chunk.bytes=out.into();
+            yield Ok(chunk);
+            if state.done{return;}
+        }
+        yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_stream_malformed\",\"message\":\"Magpie-Rust: incomplete Chat stream\"}\n\n")));
+        yield Err(upstream_err.unwrap_or_else(||io::Error::other("incomplete Chat stream")));
+    }
 }
 
 fn format_to_chat(v: &V) -> Result<V, BridgeReject> {
@@ -646,19 +686,33 @@ fn content_parts(v: Option<&V>) -> Result<V, BridgeReject> {
 fn tools_to_chat(v: &V) -> Result<Vec<V>, BridgeReject> {
     let arr = v.as_array().ok_or_else(invalid)?;
     let mut out = Vec::new();
-    let mut flat=Vec::new();
+    let mut flat = Vec::new();
     for tool in arr {
-        if tool["type"]=="namespace" {
-            super::fields(tool,"type name description tools").ok_or(UNSUPPORTED)?;
-            let children=tool["tools"].as_array().ok_or_else(invalid)?;
-            if children.iter().any(|child|child["type"]!="function"){return Err(UNSUPPORTED);}
+        if tool["type"] == "namespace" {
+            super::fields(tool, "type name description tools").ok_or(UNSUPPORTED)?;
+            let children = tool["tools"].as_array().ok_or_else(invalid)?;
+            if children.iter().any(|child| child["type"] != "function") {
+                return Err(UNSUPPORTED);
+            }
             flat.extend(children);
-        } else {flat.push(tool);}
+        } else {
+            flat.push(tool);
+        }
     }
-    let mut names=std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
     for t in flat {
-        let name=t.get("name").or_else(||t.pointer("/function/name")).and_then(V::as_str).filter(|name|!name.is_empty()).ok_or_else(invalid)?;
-        if !names.insert(name) {return Err(("unsupported_responses_tool","ambiguous tool name across namespaces"));}
+        let name = t
+            .get("name")
+            .or_else(|| t.pointer("/function/name"))
+            .and_then(V::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(invalid)?;
+        if !names.insert(name) {
+            return Err((
+                "unsupported_responses_tool",
+                "ambiguous tool name across namespaces",
+            ));
+        }
         let typ = t.get("type").and_then(V::as_str).ok_or_else(invalid)?;
         match typ {
             "custom" => out.push(t.clone()),
@@ -704,6 +758,78 @@ fn choice_to_chat(v: &V) -> Result<V, BridgeReject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn frame(state: &mut ChatResponsesEvents, delta: V, finish: V) -> Option<String> {
+        let data = json!({"id":"reply","model":"mock","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        state.push(format!("data: {data}\n\n").as_bytes())
+    }
+    #[test]
+    fn parallel_tool_fragments_and_late_usage_produce_one_complete_response() {
+        let mut state = ChatResponsesEvents::default();
+        let mut all = frame(&mut state, json!({"reasoning_content":"part"}), V::Null).unwrap();
+        all += &frame(&mut state, json!({"reasoning_content":" two"}), V::Null).unwrap();
+        all += &frame(
+            &mut state,
+            json!({"tool_calls":[
+                {"index":0,"id":"first","function":{"name":"left","arguments":"{\"x\":"}},
+                {"index":1,"id":"second","function":{"name":"right","arguments":"{\"y\":"}}
+            ]}),
+            V::Null,
+        )
+        .unwrap();
+        all += &frame(
+            &mut state,
+            json!({"tool_calls":[
+                {"index":1,"function":{"arguments":"2}"}},
+                {"index":0,"id":"first","function":{"name":"left","arguments":"1}"}}
+            ]}),
+            json!("tool_calls"),
+        )
+        .unwrap();
+        assert!(!state.done);
+        let tail = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":5}}});
+        all += &state.push(format!("data: {tail}\n\n").as_bytes()).unwrap();
+        all += &state.push(b"data: [DONE]\n\n").unwrap();
+        assert!(state.push(b"data: [DONE]\n\n").is_none());
+        let frames: Vec<V> = all
+            .lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        for (i, e) in frames.iter().enumerate() {
+            assert_eq!(e["sequence_number"], i);
+        }
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["type"] == "response.output_item.added")
+                .count(),
+            3
+        );
+        let response = &frames.last().unwrap()["response"];
+        assert_eq!(response["usage"]["total_tokens"], 11);
+        assert_eq!(
+            response["usage"]["input_tokens_details"]["cached_tokens"],
+            5
+        );
+        assert_eq!(response["output"][0]["summary"][0]["text"], "part two");
+        assert_eq!(response["output"][1]["call_id"], "first");
+        assert_eq!(response["output"][1]["arguments"], "{\"x\":1}");
+        assert_eq!(response["output"][2]["call_id"], "second");
+        assert_eq!(response["output"][2]["arguments"], "{\"y\":2}");
+    }
+    #[tokio::test]
+    async fn truncated_chat_is_not_a_completed_response() {
+        let bytes=Bytes::from_static(b"data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n");
+        let input = futures_util::stream::iter([Ok(Chunk::from(bytes))]);
+        let result = chat_to_responses_stream(input).collect::<Vec<_>>().await;
+        assert!(result.last().unwrap().is_err());
+        assert!(
+            result
+                .iter()
+                .flatten()
+                .all(|c| !String::from_utf8_lossy(&c.bytes).contains("response.completed"))
+        );
+    }
     #[test]
     fn converts_messages_reasoning_tools_and_limits() {
         let v = json!({"model":"m","instructions":"be terse","reasoning":{"effort":"high"},"max_output_tokens":42,"tools":[{"type":"function","name":"weather","description":"d","parameters":{"type":"object"}}],"input":[{"type":"reasoning","summary":[{"text":"plan"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call","call_id":"c","name":"weather","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"ok"}]});
@@ -726,13 +852,15 @@ mod tests {
     }
     #[test]
     fn rejects_ambiguous_namespace_tools_and_unknown_options() {
-        let function=json!({"type":"function","name":"lookup"});
-        let namespace=json!({"type":"namespace","name":"local","tools":[function]});
+        let function = json!({"type":"function","name":"lookup"});
+        let namespace = json!({"type":"namespace","name":"local","tools":[function]});
         for request in [
             json!({"model":"m","input":"ask","tools":[function,namespace]}),
             json!({"model":"m","input":"ask","unknown_setting":true}),
             json!({"model":"m","input":"ask","include":["other"]}),
-        ] { assert!(responses_to_chat_request(&request).is_err()); }
+        ] {
+            assert!(responses_to_chat_request(&request).is_err());
+        }
     }
 
     #[test]
@@ -744,9 +872,7 @@ mod tests {
     #[test]
     fn converts_chat_receipt_with_usage_and_tool() {
         let chat = json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}});
-        let out: V =
-            serde_json::from_slice(&chat_to_responses_json(chat.to_string().as_bytes()).unwrap())
-                .unwrap();
+        let out: V = serde_json::from_slice(&chat_to_responses_json(&chat).unwrap()).unwrap();
         assert_eq!(out["status"], "completed");
         assert_eq!(out["usage"]["input_tokens"], 3);
         assert_eq!(out["output"][1]["type"], "function_call");

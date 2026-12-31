@@ -1878,8 +1878,8 @@ async fn messages_to_declared_chat_plugin_uses_native_chat_and_restores_reply() 
         }
     }
     // Codex sends namespaced tools and an include hint on both first and resumed turns.
-    for stream in [false,true] {
-        let request=json!({
+    for stream in [false, true] {
+        let request = json!({
             "model":format!("plugin/{MODEL}"),"store":false,"stream":stream,
             "instructions":"be brief","include":["reasoning.encrypted_content"],
             "client_metadata":{},"reasoning":{"effort":"medium","summary":"auto"},
@@ -1890,19 +1890,27 @@ async fn messages_to_declared_chat_plugin_uses_native_chat_and_restores_reply() 
                      {"role":"assistant","content":[{"type":"output_text","text":"hi"}]},
                      {"role":"user","content":"ping"}]
         });
-        let response=client.post(format!("{base}/v1/responses")).json(&request).send().await.unwrap();
-        assert_eq!(response.status(),200);
-        let answer=if stream {
-            let frames=parse_sse_json_frames(&response.text().await.unwrap());
-            let done=frames.iter().filter(|frame|frame["type"]=="response.completed").collect::<Vec<_>>();
-            assert_eq!(done.len(),1);
+        let response = client
+            .post(format!("{base}/v1/responses"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let answer = if stream {
+            let frames = parse_sse_json_frames(&response.text().await.unwrap());
+            let done = frames
+                .iter()
+                .filter(|frame| frame["type"] == "response.completed")
+                .collect::<Vec<_>>();
+            assert_eq!(done.len(), 1);
             done[0]["response"].clone()
         } else {
             response.json::<Value>().await.unwrap()
         };
-        assert_eq!(answer["output"][0]["content"][0]["text"],"pong");
-        assert_eq!(answer["usage"]["input_tokens"],7);
-        assert_eq!(answer["usage"]["output_tokens"],2);
+        assert_eq!(answer["output"][0]["content"][0]["text"], "pong");
+        assert_eq!(answer["usage"]["input_tokens"], 7);
+        assert_eq!(answer["usage"]["output_tokens"], 2);
     }
     gw.kill().await.unwrap();
     upstream.abort();
