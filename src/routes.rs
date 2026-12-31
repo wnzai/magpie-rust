@@ -352,14 +352,7 @@ pub async fn peek_error_body(
     let Ok(decoding) = crate::decompress::prepare(response.headers_mut(), false, false) else {
         return (response, None);
     };
-    // A 429 already tells us to try the next eligible target. Its body
-    // only refines cooldown scope. Bound that extra wait independently of
-    // the idle timeout on a body we may still have to forward intact.
-    let probe_limit = if response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
-        std::time::Duration::from_millis(250)
-    } else {
-        std::time::Duration::from_secs(5)
-    };
+    let rate_limited = response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS;
     let mut rebuilt = axum::http::Response::builder()
         .status(response.status())
         .version(response.version());
@@ -370,10 +363,19 @@ pub async fn peek_error_body(
         idle_timeout,
         Some(crate::decompress::MAX_ERROR_DECOMPRESSED_BYTES),
     ));
+    // A 429 already tells us to try the next eligible target. Its body
+    // only refines cooldown scope. Bound that extra wait independently of
+    // the idle timeout on a body we may still have to forward intact.
+    let idle_timeout = if rate_limited {
+        idle_timeout.min(std::time::Duration::from_millis(250))
+    } else {
+        idle_timeout
+    };
     let mut buf = Vec::new();
     let mut complete = false;
     let mut error = None;
-    let probe_deadline = tokio::time::Instant::now() + idle_timeout.min(probe_limit);
+    let probe_deadline =
+        tokio::time::Instant::now() + idle_timeout.min(std::time::Duration::from_secs(5));
     while buf.len() <= 65536 {
         match tokio::time::timeout_at(probe_deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
