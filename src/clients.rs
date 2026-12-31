@@ -118,7 +118,7 @@ fn normalize_for_lock(path: &Path) -> PathBuf {
 
 // A binding belongs to the registry path that created it, not merely to a
 // model name or port that another isolated instance could also use.
-fn registry_owner() -> Option<String> {
+pub(crate) fn registry_owner() -> Option<String> {
     crate::registry::registry_path()
         .map(|path| digest(normalize_for_lock(&path).as_os_str().as_encoded_bytes()))
 }

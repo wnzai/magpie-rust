@@ -23,6 +23,12 @@ struct State {
     addr: SocketAddr,
     model: String,
     catalog: String,
+    #[serde(default)]
+    registry_owner: Option<String>,
+}
+
+fn registry_owner() -> Option<String> {
+    crate::clients::registry_owner()
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {
@@ -375,60 +381,137 @@ pub(crate) fn rewire_workbuddy(
     ai: bool,
     from: SocketAddr,
     to: SocketAddr,
+    adopt_legacy: bool,
 ) -> Result<Option<(PathBuf, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
     let id = if ai { "workbuddy-ai" } else { "workbuddy" };
     let state_path = state_path(home, id);
     let state_raw = fs::read(&state_path).map_err(|_| IO)?;
-    let state: Value = serde_json::from_slice(&state_raw).map_err(|_| IO)?;
-    if state["addr"].as_str().and_then(|s| s.parse().ok()) != Some(from) {
+    let state: State = serde_json::from_slice(&state_raw).map_err(|_| IO)?;
+    valid_state(
+        if ai {
+            Adapter::WorkbuddyAi
+        } else {
+            Adapter::Workbuddy
+        },
+        home,
+        &state,
+    )?;
+    match (state.registry_owner.as_deref(), registry_owner().as_deref()) {
+        (Some(existing), Some(current)) if existing != current => return Ok(None),
+        (Some(_), None) => return Ok(None),
+        (None, _) if !adopt_legacy => return Err(
+            "WorkBuddy binding has no verified registry ownership; use --adopt-legacy after review"
+                .into(),
+        ),
+        _ => (),
+    }
+    if state.addr != from {
+        eprintln!("wb addr {:?} != {:?}", state.addr, from);
         return Ok(None);
     }
-    let files = state["files"].as_array().ok_or(IO)?;
-    if files.len() != 1 {
+    if state.files.len() != 1 {
         return Err("invalid WorkBuddy binding state".into());
     }
-    let file = &files[0];
-    let path: PathBuf = file["path"].as_str().ok_or(IO)?.into();
+    let file = &state.files[0];
+    let path = file.path.clone();
     let expected_path = workbuddy_path(home, ai);
     if path != expected_path {
         return Err("WorkBuddy binding points outside the selected home".into());
     }
-    let applied = file["applied"].as_str().ok_or(IO)?;
-    let before = file["before"].as_str();
-    let old_doc: Value = serde_json::from_str(applied).map_err(|_| IO)?;
-    let current = fs::read_to_string(&path).map_err(|_| IO)?;
+    let applied = file.applied.clone();
+    let before = file.before.as_deref();
+    let old_doc: Value = serde_json::from_str(&applied).map_err(|_| IO)?;
+    safe_parent(home, &path)?;
+    let current = read(&path)?.ok_or(IO)?;
     let mut live: Value = serde_json::from_str(&current).map_err(|_| IO)?;
-    let old_list = old_doc.as_array().or_else(|| old_doc["models"].as_array()).ok_or(IO)?;
+    let node = crate::mcp_client::jsonc::parse_document(&current).map_err(|_| IO)?;
+    if super::lorca::has_duplicate_keys(&current) || !crate::clients::canonical_numbers(&node) {
+        return Err("WorkBuddy configuration has duplicate keys or lossy numbers".into());
+    }
+    let old_list = old_doc
+        .as_array()
+        .or_else(|| old_doc["models"].as_array())
+        .ok_or(IO)?;
     let before_doc = before.and_then(|s| serde_json::from_str::<Value>(s).ok());
     let original: std::collections::HashSet<&str> = before_doc
         .as_ref()
         .and_then(|v| v.as_array().or_else(|| v["models"].as_array()))
-        .into_iter().flatten()
-        .filter_map(|v| v["id"].as_str()).collect();
-    let managed: Vec<(&str, &Value)> = old_list.iter()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    let managed: Vec<(&str, &Value)> = old_list
+        .iter()
         .filter_map(|v| v["id"].as_str().map(|id| (id, v)))
         .filter(|(id, _)| !original.contains(id))
         .collect();
+    let managed_ids: std::collections::HashSet<&str> = managed.iter().map(|(id, _)| *id).collect();
     let list = if live.is_array() {
         live.as_array_mut().ok_or(IO)?
     } else {
-        live.get_mut("models").and_then(Value::as_array_mut).ok_or(IO)?
+        live.get_mut("models")
+            .and_then(Value::as_array_mut)
+            .ok_or(IO)?
     };
     for (id, expected) in managed {
-        let mut entries: Vec<_> = list.iter_mut().filter(|v| v["id"].as_str() == Some(id)).collect();
-        if entries.len() != 1 || entries[0]["vendor"] != expected["vendor"] || entries[0]["url"] != expected["url"] {
+        let mut entries: Vec<_> = list
+            .iter_mut()
+            .filter(|v| v["id"].as_str() == Some(id))
+            .collect();
+        if entries.len() != 1
+            || entries[0]["vendor"] != expected["vendor"]
+            || entries[0]["url"] != expected["url"]
+        {
             return Err("WorkBuddy configuration changed since connect".into());
         }
         let old_url = expected["url"].as_str().ok_or(IO)?;
-        let new_url = old_url.replace(&format!("127.0.0.1:{}", from.port()), &format!("127.0.0.1:{}", to.port()));
+        let new_url = old_url.replace(
+            &format!("127.0.0.1:{}", from.port()),
+            &format!("127.0.0.1:{}", to.port()),
+        );
         entries[0]["url"] = Value::String(new_url);
     }
     let next_text = serde_json::to_string_pretty(&live).map_err(|_| IO)? + "\n";
-    let mut next_state = state.clone();
-    next_state["addr"] = json!(to);
-    next_state["files"][0]["applied"] = json!(next_text);
+    let mut next_state = state;
+    next_state.addr = to;
+    next_state.registry_owner = registry_owner();
+    let mut applied_doc: Value = serde_json::from_str(&applied).map_err(|_| IO)?;
+    let managed_urls = if applied_doc.is_array() {
+        applied_doc.as_array_mut().ok_or(IO)?
+    } else {
+        applied_doc
+            .get_mut("models")
+            .and_then(Value::as_array_mut)
+            .ok_or(IO)?
+    };
+    for entry in managed_urls {
+        if managed_ids.contains(entry["id"].as_str().unwrap_or_default())
+            && let Some(url) = entry["url"].as_str()
+        {
+            if let Ok(parsed) = reqwest::Url::parse(url) {
+                if parsed
+                    .host_str()
+                    .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_loopback())
+                    && parsed.port() == Some(from.port())
+                {
+                    let new_url =
+                        url.replacen(&format!("http://{from}"), &format!("http://{to}"), 1);
+                    entry["url"] = Value::String(new_url);
+                }
+            }
+        }
+    }
+    next_state.files[0].applied =
+        serde_json::to_string_pretty(&applied_doc).map_err(|_| IO)? + "\n";
     let next_state_raw = serde_json::to_vec(&next_state).map_err(|_| IO)?;
-    Ok(Some((path, current.into_bytes(), next_text.into_bytes(), state_raw, next_state_raw)))
+    Ok(Some((
+        path,
+        current.into_bytes(),
+        next_text.into_bytes(),
+        state_raw,
+        next_state_raw,
+    )))
 }
 
 fn cow_edit(
@@ -679,6 +762,7 @@ fn restore(home: &Path, id: &str, state: &State) -> Result<(), String> {
         addr: state.addr,
         model: state.model.clone(),
         catalog: state.catalog.clone(),
+        registry_owner: state.registry_owner.clone(),
     };
     if updated.files != state.files {
         let raw = serde_json::to_vec(&updated).map_err(|_| IO)?;
@@ -774,6 +858,7 @@ pub(super) fn apply(
                 addr,
                 model,
                 catalog,
+                registry_owner: registry_owner(),
             };
             valid_state(kind, home, &st)?;
             if !preview {
