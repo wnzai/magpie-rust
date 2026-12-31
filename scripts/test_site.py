@@ -241,7 +241,7 @@ class SiteRegressionTests(unittest.TestCase):
             self.assertRegex(strings["linkReleaseNotesPrev"], r"v0\.14\.(?:9|11)")
             for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
                 self.assertIn(term, strings["chg0127Body"], lang)
-            for term in ("v0.14.6", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
+            for term in ("v0.14.2", "v0.14.13", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "historical local DMG measurement", "not a public release artifact"):
                 self.assertIn(term, strings["verifiedDetail"], lang)
 
     def test_429_503_example_simulation_markers_and_reversible_scope(self) -> None:
@@ -415,8 +415,7 @@ class SiteRegressionTests(unittest.TestCase):
             f"magpie-rust-android-{tag}-vc{SITE_ANDROID_VC}-release.apk",
         ):
             self.assertIn(f'releases/download/{tag}/{asset}', self.html)
-        self.assertNotIn("releases/download/v0.14.11/", self.html)
-        self.assertNotIn("releases/download/v0.14.11/", self.html)
+        self.assertNotIn("releases/download/v0.14.12/", self.html)
 
     def test_internal_anchors_and_assembled_assets_exist(self) -> None:
         ids = set(re.findall(r'\bid="([^"]+)"', self.html))
