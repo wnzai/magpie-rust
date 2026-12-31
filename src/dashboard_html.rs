@@ -263,7 +263,7 @@ const labels={
   skippedRows:["Skipped lines","跳过行数","略過行數"],
   today:["Today","今天","今天"],all:["All","全部","全部"],errors:["Errors only","仅错误","僅錯誤"],export:["Export CSV","导出 CSV","匯出 CSV"],
   refresh:["Refresh","刷新","重新整理"],byAuth:["Subscription vs API Key","订阅 OAuth vs API Key","訂閱 OAuth vs API Key"],
-  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],byAccount:["By Account / Key Slot","按账号 / Key 槽位","按帳號 / Key 槽位"],accountSlot:["Account slot","账号槽位","帳號槽位"],keySlot:["Key slot","Key 槽位","Key 槽位"],unslottedAccount:["Unslotted account","未分槽账号","未分槽帳號"],
+  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],byAccount:["By Account / Key Slot","按账号 / Key 槽位","按帳號 / Key 槽位"],accountSlot:["Account slot","账号槽位","帳號槽位"],keySlot:["Key slot","Key 槽位","Key 槽位"],unslottedAccount:["Unslotted account","未分槽账号","未分槽帳號"],inShort:["in","输入","輸入"],outShort:["out","输出","輸出"],cacheReadShort:["cache rd","缓存读","快取讀"],cacheWriteShort:["cache wr","缓存写","快取寫"],
   provider:["By Provider","按 Provider","按 Provider"],model:["By Model","按模型","按模型"],client:["By Client","按客户端","按用戶端"],
   budgets:["USD & Token Budgets","USD 与 Token 预算","USD 與 Token 預算"],
   pool:["Providers, OAuth & Failover","Provider、订阅 OAuth 与故障转移","Provider、訂閱 OAuth 與容錯移轉"],
@@ -437,8 +437,10 @@ function renderByAccount(map,providers){
     const label=provider?provider+" · "+(trustedSlot||t("unslottedAccount")):t("unslottedAccount");
     const tot=tokOf(b),pct=pctW(Math.round((tot/max)*100));
     const reqs=Math.round(fin(b.client_requests)??num(b.requests));
+    const attempts=Math.round(fin(b.upstream_attempts)??num(b.requests));
     const fo=num(b.failovers)>0?` · ${Math.round(num(b.failovers))} fo`:"";
-    return `<div class="bar-row"><span title="${esc(label)}">${esc(label)}</span><div class="meter"><span style="width:${pct}%"></span></div><span class="mono small muted">${fmtTok(tot)} · ${reqs} req${fo} · ${cost(b)}</span></div>`;
+    const detail=`${reqs} req · ${attempts} ${t("attempts")} · ${t("inShort")} ${fmtTok(b.input_tokens)} / ${t("outShort")} ${fmtTok(b.output_tokens)} · ${t("cacheReadShort")} ${fmtTok(b.cache_read_tokens)} / ${t("cacheWriteShort")} ${fmtTok(b.cache_write_tokens)}${fo} · ${cost(b)}`;
+    return `<div class="bar-row"><span title="${esc(label)}">${esc(label)}</span><div class="meter"><span style="width:${pct}%"></span></div><span class="mono small muted" title="${esc(detail)}">${esc(detail)}</span></div>`;
   }).join("");
 }
 function renderBudgets(list){

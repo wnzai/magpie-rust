@@ -573,7 +573,7 @@ const src = fs.readFileSync(process.argv[2], "utf8") +
 vm.runInContext(src, ctx);
 const BAD = ["bad", null, undefined, NaN, Infinity, -Infinity, {}, [], "NaN", "", true, -5, 1e308, "12abc"];
 const fail = [];
-const accountBucket = { requests: 2, client_requests: 2, input_tokens: 10, output_tokens: 5, total_tokens: 15, cache_read_tokens: 1, cache_write_tokens: 0, cost_usd: 0, failovers: 0, unpriced_requests: 0 };
+const accountBucket = { requests: 2, upstream_attempts: 3, client_requests: 2, input_tokens: 10, output_tokens: 5, total_tokens: 15, cache_read_tokens: 1, cache_write_tokens: 0, cost_usd: 0, failovers: 0, unpriced_requests: 0 };
 for (let i = 0; i < BAD.length; i++) {
   const v = k => BAD[(i + k) % BAD.length];
   // String fields: "NaN"/"Infinity" are legitimate names, so use non-numeric junk instead.
@@ -620,6 +620,7 @@ for (let i = 0; i < BAD.length; i++) {
   if (!/bar-row/.test(el("budgets").innerHTML)) fail.push(`case ${i} budget rows missing`);
   if (!/Key slot 1\/2/.test(el("by-account").innerHTML) || !/Key slot 2\/2/.test(el("by-account").innerHTML)) fail.push(`case ${i} trusted account slots missing`);
   if (!/Unslotted account/.test(el("by-account").innerHTML)) fail.push(`case ${i} unslotted account missing`);
+  if (!/3 upstream attempts/.test(el("by-account").innerHTML) || !/cache rd 1 \/ cache wr 0/.test(el("by-account").innerHTML)) fail.push(`case ${i} account details missing`);
   if (el("by-account").innerHTML.includes("PRIVATE_ACCOUNT")) fail.push(`case ${i} account identity leaked`);
   if (!/task-item/.test(el("tasks").innerHTML)) fail.push(`case ${i} task rows missing`);
   if ((el("safety-kpis").innerHTML.match(/class="kpi/g) || []).length !== 4) fail.push(`case ${i} safety tiles missing`);
