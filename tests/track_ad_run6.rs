@@ -1531,6 +1531,16 @@ async fn high1b_share_require_key_local_quota_flushes_while_unauth_http_401() {
             "unauthenticated {path} must return 401 under --require-key-local"
         );
     }
+    // A malformed compressed upload must not reach a decoder before authentication.
+    let unauth = client
+        .post(gw.url("/v1/responses"))
+        .header("content-encoding", "zstd")
+        .body("corrupt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
     // Wrong local control token MUST also return 401!
     let bad_tok = client
         .get(gw.url("/api/status?flush=true"))

@@ -5142,7 +5142,7 @@ async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
                 let path = req.uri().path().to_owned();
                 let body = axum::body::to_bytes(req.into_body(), 8192).await.unwrap();
                 let value: Value = serde_json::from_slice(&body).unwrap();
-                Json(json!({"selected":name,"routed_model":value["model"],"path":path,"input":value["input"]}))
+                Json(json!({"selected":name,"routed_model":value["model"],"path":path,"input":value["input"],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}))
             });
             axum::serve(listener,app).await.unwrap();
         }));
@@ -5150,12 +5150,17 @@ async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
     let gw = RunningGateway::start(home.path(), &[], &[]).await;
     let input = json!([{"type":"compaction","encrypted_content":"synthetic"}]);
     for path in ["/v1/responses/compact", "/agent/codex/v1/responses/compact"] {
-        let resp = http_client()
-            .post(gw.url(path))
-            .json(&json!({"model":"secondqa/second","input":input}))
-            .send()
-            .await
-            .unwrap();
+        let payload = json!({"model":"secondqa/second","input":input});
+        let request = http_client().post(gw.url(path));
+        let request = if path.starts_with("/agent/") {
+            request
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .body(zstd::bulk::compress(&serde_json::to_vec(&payload).unwrap(), 1).unwrap())
+        } else {
+            request.json(&payload)
+        };
+        let resp = request.send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let data: Value = resp.json().await.unwrap();
         assert_eq!(data["routed_model"], "second");
@@ -5172,6 +5177,19 @@ async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
     let data: Value = resp.json().await.unwrap();
     assert_eq!(data["selected"], "primaryqa");
     assert_eq!(data["routed_model"], "first");
+    let status: Value = http_client()
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let targets = &status["usage_ledger"]["by_target"];
+    assert_eq!(targets["secondqa/second"]["requests"], 2);
+    assert_eq!(targets["secondqa/second"]["input_tokens"], 24);
+    assert_eq!(targets["secondqa/second"]["output_tokens"], 6);
+    assert_eq!(targets["primaryqa/first"]["requests"], 1);
     for server in servers {
         server.abort();
     }

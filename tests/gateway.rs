@@ -2968,3 +2968,138 @@ async fn bridge_failure_diagnostics() {
     }
     task.abort();
 }
+
+#[tokio::test]
+async fn zstd_responses_enforce_both_limits_before_forwarding() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().fallback(move |request: Request| {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let (parts, body) = request.into_parts();
+                let bytes = to_bytes(body, 2048).await.unwrap();
+                assert!(!parts.headers.contains_key(header::CONTENT_ENCODING));
+                assert!(!parts.headers.contains_key(header::TRANSFER_ENCODING));
+                assert_eq!(
+                    parts.headers[header::CONTENT_LENGTH],
+                    bytes.len().to_string()
+                );
+                Json(json!({"size":bytes.len()}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let gateway = Gateway::start_with(
+        &url,
+        &[
+            "--max-request-bytes",
+            "1024",
+            "--max-identical-requests",
+            "1",
+            "--duplicate-window-ms",
+            "30000",
+        ],
+    )
+    .await;
+    let http = client();
+    let send = |path: &str| {
+        http.post(gateway.url(path))
+            .bearer_auth("synthetic")
+            .header("x-magpie-task-id", "codex-upload")
+            .header(header::CONTENT_ENCODING, "ZsTd")
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let payload = |n: usize| {
+        let mut json = json!({"model":"qa","input":[]}).to_string();
+        json.push_str(&" ".repeat(n - json.len()));
+        assert_eq!(json.len(), n);
+        json
+    };
+    let exact = payload(1024);
+    let pack = |s: &str| zstd::bulk::compress(s.as_bytes(), 1).unwrap();
+    let frame = pack(&exact);
+    let path = "/v1/responses";
+    let mut truncated = frame.clone();
+    truncated.pop();
+    let mut trailing = frame.clone();
+    trailing.push(0);
+    for bad in [
+        vec![],
+        vec![0, 1, 2, 3],
+        truncated,
+        trailing,
+        frame.repeat(2),
+    ] {
+        let response = send(path).body(bad).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_rejection(response, json!({"reason":"invalid_request_zstd"})).await;
+    }
+    for wire in [vec![0; 1025], pack(&payload(1025))] {
+        let response = send(path).body(wire).send().await.unwrap();
+        assert_rejection(
+            response,
+            json!({"reason":"request_bytes_exceeded","limit":1024}),
+        )
+        .await;
+    }
+    for request in [
+        send(path).header(header::CONTENT_ENCODING, "identity"),
+        http.post(gateway.url(path))
+            .header(header::CONTENT_ENCODING, "gzip"),
+        http.post(gateway.url(path))
+            .header(header::CONTENT_ENCODING, "zstd, identity"),
+    ] {
+        let response = request.body(frame.clone()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_rejection(response, json!({"reason":"unsupported_request_encoding"})).await;
+    }
+    let chunks = futures_util::stream::iter([
+        Ok::<_, std::io::Error>(Bytes::from(vec![0; 1024])),
+        Ok(Bytes::from_static(&[0])),
+    ]);
+    let over = send(path)
+        .body(reqwest::Body::wrap_stream(chunks))
+        .send()
+        .await
+        .unwrap();
+    assert_rejection(
+        over,
+        json!({"reason":"request_bytes_exceeded","limit":1024}),
+    )
+    .await;
+    let bad_json = send(path).body(pack("not-json")).send().await.unwrap();
+    assert_rejection(bad_json, json!({"reason":"invalid_request_json"})).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    for route in [path, "/agent/codex/v1/responses/compact"] {
+        let wire = if route == path {
+            reqwest::Body::from(frame.clone())
+        } else {
+            let chunks = frame
+                .chunks(3)
+                .map(|c| Ok::<_, std::io::Error>(Bytes::copy_from_slice(c)))
+                .collect::<Vec<_>>();
+            reqwest::Body::wrap_stream(futures_util::stream::iter(chunks))
+        };
+        let response = send(route).body(wire).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected = if route == path { "1024" } else { "2048" };
+        assert_eq!(response.headers()["x-magpie-task-input-bytes"], expected);
+        assert_eq!(response.json::<Value>().await.unwrap()["size"], 1024);
+    }
+    let repeated = http
+        .post(gateway.url(path))
+        .bearer_auth("synthetic")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-magpie-task-id", "codex-upload")
+        .body(exact)
+        .send()
+        .await
+        .unwrap();
+    assert_rejection(repeated, json!({"reason":"duplicate_request"})).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    upstream.abort();
+}
