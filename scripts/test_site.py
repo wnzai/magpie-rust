@@ -230,7 +230,7 @@ class SiteRegressionTests(unittest.TestCase):
             for key, terms in (
                 ("mRowKeysDesc", ("provider update",)),
                 ("mRowMiddlewareDesc", ("block-patterns", "guard on rules.json")),
-                ("mRowProvPluginsDesc", ("Magpie", "Chat Completions", "SSE")),
+                ("mRowProvPluginsDesc", ("plugin host login", "plugin host serve --oauth", "SSE")),
             ):
                 for term in terms:
                     self.assertIn(term, strings[key], f"{lang}.{key}")
@@ -239,7 +239,13 @@ class SiteRegressionTests(unittest.TestCase):
                 self.assertIn(term, strings["chg0130Body"], lang)
             self.assertRegex(strings["chg0127Title"], r"v0\.14\.(?:9|11)")
             self.assertRegex(strings["linkReleaseNotesPrev"], r"v0\.14\.(?:9|11)")
-            for term in ("bridge failures", "32 MiB", "doctor port", "HTTP 422", "Claude Code"):
+            migration_terms = {
+                "en": "bridge failures", "zh-CN": "桥接失败", "zh-TW": "橋接失敗",
+                "ja": "ブリッジ失敗", "ko": "브리지 실패", "es": "fallos del puente",
+                "de": "Bridge-Fehler", "fr": "échecs du pont",
+            }
+            quota_terms = {"de": "HTTP-422"}
+            for term in (migration_terms[lang], "32 MiB", quota_terms.get(lang, "HTTP 422"), {"de": "Claude-Codes"}.get(lang, "Claude Code")):
                 self.assertIn(term, strings["chg0127Body"], lang)
             for term in ("v0.14.2", "v0.14.13", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "historical local DMG measurement", "not a public release artifact"):
                 self.assertIn(term, strings["verifiedDetail"], lang)
@@ -304,6 +310,14 @@ class SiteRegressionTests(unittest.TestCase):
             "https://github.com/wnzai/magpie-rust/discussions",
         ):
             self.assertIn(url, self.html, f"missing community/release link: {url}")
+
+    def test_release_cards_keep_historical_links_and_facts_aligned(self) -> None:
+        self.assertIn('docs/releases/v0.14.12.md', self.html)
+        self.assertIn('docs/releases/v0.14.9.md', self.html)
+        self.assertIn('v0.14.9 (historical)', self.html)
+        self.assertIn('request-body limit to 32 MiB', self.html)
+        self.assertIn('HTTP 422 quota members', self.html)
+        self.assertNotIn('MCP routing fixes', self.html)
 
     def test_macos_signing_guidance_in_every_language(self) -> None:
         # Check the meaning of the localized warnings, including the target of
