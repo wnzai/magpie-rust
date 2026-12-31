@@ -5,3 +5,6 @@ target/
 *.keystore
 mobile/android/dist/
 mobile/android/*.apk
+
+# Local QA evidence stays in the worktree.
+/reports/
