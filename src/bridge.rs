@@ -1339,6 +1339,37 @@ fn anthropic_thinking_to_effort(
     }
 }
 
+pub(crate) const OPUS_55: &str = "claude-opus-5-5";
+pub(crate) const OPUS_55_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn apply_anthropic_effort(
+    out: &mut serde_json::Map<String, V>,
+    model: &str,
+    effort: &str,
+    max_tokens: &mut u64,
+    explicit_max_tokens: bool,
+    unsupported: &'static str,
+) -> Result<(), BridgeReject> {
+    if model.rsplit('/').next() == Some(OPUS_55) {
+        if effort == "ultra" {
+            return Err((
+                unsupported,
+                "Claude Opus 5.5 has no equivalent for Codex ultra. Select max for the highest Anthropic effort, or choose a model that supports ultra.",
+            ));
+        }
+        if OPUS_55_EFFORTS.contains(&effort) {
+            // Adaptive thinking shares the caller's output limit.
+            out.insert("thinking".into(), json!({"type": "adaptive"}));
+            out.insert("output_config".into(), json!({"effort": effort}));
+            return Ok(());
+        }
+    }
+    if let Some(thinking) = effort_to_anthropic_thinking(effort, max_tokens, explicit_max_tokens)? {
+        out.insert("thinking".into(), thinking);
+    }
+    Ok(())
+}
+
 fn effort_to_anthropic_thinking(
     effort: &str,
     max_tokens: &mut u64,
@@ -3231,14 +3262,17 @@ pub fn chat_request_from_value(v: &V) -> Result<(Bytes, bool, bool), BridgeRejec
         (Some(_), None) | (None, Some(_)) => return Err(invalid()),
         (None, None) => 4096,
     };
-    let thinking = match v.get("reasoning_effort").filter(|x| !x.is_null()) {
-        Some(eff) => effort_to_anthropic_thinking(
+    let mut out = serde_json::Map::new();
+    if let Some(eff) = v.get("reasoning_effort").filter(|x| !x.is_null()) {
+        apply_anthropic_effort(
+            &mut out,
+            model,
             eff.as_str().ok_or_else(invalid)?,
             &mut max_tokens,
             explicit_max_tokens,
-        )?,
-        None => None,
-    };
+            "unsupported_chat_field",
+        )?;
+    }
     let stream = match v.get("stream").filter(|x| !x.is_null()) {
         Some(x) => x.as_bool().ok_or_else(invalid)?,
         None => false,
@@ -3269,12 +3303,8 @@ pub fn chat_request_from_value(v: &V) -> Result<(Bytes, bool, bool), BridgeRejec
         None => None,
     };
 
-    let mut out = serde_json::Map::new();
     out.insert("model".into(), json!(model));
     out.insert("max_tokens".into(), json!(max_tokens));
-    if let Some(th) = thinking {
-        out.insert("thinking".into(), th);
-    }
     if stream {
         out.insert("stream".into(), json!(true));
     }
@@ -4429,23 +4459,25 @@ pub fn responses_request_with_sessions_from_value(
         },
         None => 4096,
     };
-    let thinking = match obj.get("reasoning").filter(|x| !x.is_null()) {
-        Some(r) => {
-            if fields(r, "effort summary generate_summary").is_none() {
-                return Err((
-                    "unsupported_responses_field",
-                    "reasoning contains unsupported fields for Anthropic Messages",
-                ));
-            }
-            if let Some(eff) = r.get("effort").filter(|x| !x.is_null()) {
-                let eff_str = eff.as_str().ok_or_else(invalid)?;
-                effort_to_anthropic_thinking(eff_str, &mut max_tokens, explicit_max_tokens)?
-            } else {
-                None
-            }
+    let mut out = serde_json::Map::new();
+    if let Some(r) = obj.get("reasoning").filter(|x| !x.is_null()) {
+        if fields(r, "effort summary generate_summary").is_none() {
+            return Err((
+                "unsupported_responses_field",
+                "reasoning contains unsupported fields for Anthropic Messages",
+            ));
         }
-        None => None,
-    };
+        if let Some(eff) = r.get("effort").filter(|x| !x.is_null()) {
+            apply_anthropic_effort(
+                &mut out,
+                model,
+                eff.as_str().ok_or_else(invalid)?,
+                &mut max_tokens,
+                explicit_max_tokens,
+                "unsupported_responses_field",
+            )?;
+        }
+    }
     let stream = match obj.get("stream").filter(|x| !x.is_null()) {
         Some(x) => x.as_bool().ok_or_else(invalid)?,
         None => false,
@@ -4474,12 +4506,8 @@ pub fn responses_request_with_sessions_from_value(
         }
     }
 
-    let mut out = serde_json::Map::new();
     out.insert("model".into(), json!(model));
     out.insert("max_tokens".into(), json!(max_tokens));
-    if let Some(th) = thinking {
-        out.insert("thinking".into(), th);
-    }
     if stream {
         out.insert("stream".into(), json!(true));
     }
@@ -6433,6 +6461,119 @@ mod tests {
             );
             assert!(!body.contains("[DONE]") && !body.contains("private"));
         }
+    }
+
+    #[test]
+    fn opus_55_responses_preserve_effort_model_and_output_limit() {
+        for model in ["claude-opus-5-5", "tripo-claude/claude-opus-5-5"] {
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                for limit in [None, Some(1024), Some(32768)] {
+                    let mut request = json!({
+                        "model": model, "input": "synthetic", "stream": true,
+                        "reasoning": {"effort": effort},
+                        "tools": [{"type":"function","name":"lookup","parameters":{"type":"object"}}]
+                    });
+                    if let Some(limit) = limit {
+                        request["max_output_tokens"] = json!(limit);
+                    }
+                    let (bytes, stream) = responses_request(&request.to_string().into()).unwrap();
+                    let body: V = serde_json::from_slice(&bytes).unwrap();
+                    assert!(stream);
+                    assert_eq!(body["stream"], true);
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["max_tokens"], limit.unwrap_or(4096));
+                    assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+                    assert_eq!(body["output_config"], json!({"effort":effort}));
+                    assert_eq!(body["tools"][0]["name"], "lookup");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opus_55_chat_preserves_effort_and_completion_limit() {
+        let mut request = json!({
+            "model":"claude-opus-5-5", "max_completion_tokens":512,
+            "messages":[{"role":"user","content":"synthetic"}]
+        });
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            request["reasoning_effort"] = json!(effort);
+            let (bytes, _, _) = chat_request_from_value(&request).unwrap();
+            let body: V = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["max_tokens"], 512);
+            assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+            assert_eq!(body["output_config"], json!({"effort":effort}));
+        }
+        request["reasoning_effort"] = json!("ultra");
+        let (reason, detail) = chat_request_from_value(&request).unwrap_err();
+        assert_eq!(reason, "unsupported_chat_field");
+        assert!(detail.contains("ultra") && detail.contains("max"));
+    }
+
+    #[tokio::test]
+    async fn opus_55_adaptive_stream_preserves_thinking_tool_and_usage() {
+        let mut events = ResponsesEvents::default();
+        let mut stream = String::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":12,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"synthetic"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_test","name":"lookup","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"id\":1}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}),
+            json!({"type":"message_stop"}),
+        ] {
+            stream.push_str(&events.push(format!("data: {event}").as_bytes()).unwrap());
+        }
+        let validated: Vec<_> = sse::validated(
+            futures_util::stream::iter([Ok(Bytes::from(stream.clone()))]),
+            sse::Mode::Responses,
+            |reason| panic!("unexpected SSE validation error: {reason}"),
+        )
+        .collect()
+        .await;
+        assert!(validated.iter().all(Result::is_ok));
+        let terminal: V = serde_json::from_str(
+            stream
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .next_back()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        let response = &terminal["response"];
+        assert_eq!(response["model"], "claude-opus-5-5");
+        assert_eq!(response["output"][0]["summary"][0]["text"], "plan");
+        assert_eq!(response["output"][1]["call_id"], "call_test");
+        assert_eq!(response["output"][1]["arguments"], "{\"id\":1}");
+        assert_eq!(
+            response["usage"],
+            json!({"input_tokens":12,"output_tokens":9,"total_tokens":21})
+        );
+    }
+
+    #[test]
+    fn opus_55_responses_ultra_requires_explicit_user_choice() {
+        let mut request = json!({
+            "model":"claude-opus-5-5", "input":"synthetic",
+            "reasoning":{"effort":"ultra"}, "max_output_tokens":32768
+        });
+        for model in ["claude-opus-5-5", "tripo-claude/claude-opus-5-5"] {
+            request["model"] = json!(model);
+            let (reason, detail) = responses_request(&request.to_string().into()).unwrap_err();
+            assert_eq!(reason, "unsupported_responses_field");
+            assert!(detail.contains("ultra") && detail.contains("max"));
+            let response = responses_reject(reason, detail);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()["x-should-retry"], "false");
+        }
+        request["model"] = json!("other");
+        request["reasoning"]["effort"] = json!("max");
+        assert!(responses_request(&request.to_string().into()).is_err());
     }
 
     #[test]

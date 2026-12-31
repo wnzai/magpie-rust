@@ -2925,6 +2925,175 @@ async fn subscription_passthrough_forwards_auth_verbatim_never_logs_and_fails_ov
 }
 
 #[tokio::test]
+async fn codex_opus_55_native_efforts_and_streaming_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&seen);
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |req: Request| {
+            let captured = Arc::clone(&captured);
+            async move {
+                let path = req.uri().path().to_owned();
+                let bytes = to_bytes(req.into_body(), 1 << 20).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                captured.lock().unwrap().push((path.clone(), body));
+                if path == "/v1/responses" {
+                    return Json(json!({"id":"resp_test","model":"gpt-5.5","status":"completed","output":[]}))
+                        .into_response();
+                }
+                let stream = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_test\",\"name\":\"lookup\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"id\\\":1}\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], stream).into_response()
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (provider, protocol, model) in [
+        ("tripo-claude", "anthropic", "claude-opus-5-5"),
+        ("openai", "openai", "gpt-5.5"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                provider,
+                "--protocol",
+                protocol,
+                "--base-url",
+                &upstream,
+                "--api-key",
+                "synthetic",
+                "--models",
+                model,
+            ],
+            &[],
+        );
+    }
+    let config = home.path().join(".config/magpie-rust/magpie.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let levels = ["low", "medium", "high", "xhigh", "max"];
+    let imported = json!({"levels":["low","medium","high","xhigh","max","ultra"]});
+    registry["providers"]["tripo-claude"]["model_caps"]["claude-opus-5-5"] = imported.clone();
+    registry["providers"]["openai"]["model_caps"]["gpt-5.5"] = imported.clone();
+    fs::write(config, serde_json::to_vec(&registry).unwrap()).unwrap();
+    let gw = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"], &[]).await;
+    let client = http_client();
+    let catalog: Value = client
+        .get(gw.url("/v1/models"))
+        .header("user-agent", "codex")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = catalog["data"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+    let opus = row("tripo-claude/claude-opus-5-5");
+    assert_eq!(opus["reasoning_levels"], json!(levels));
+    assert_eq!(
+        opus["supported_reasoning_levels"],
+        json!(levels.map(|effort| json!({"effort":effort})))
+    );
+    assert_eq!(
+        row("openai/gpt-5.5")["reasoning_levels"],
+        imported["levels"]
+    );
+
+    let mut request = json!({
+        "model":"tripo-claude/claude-opus-5-5", "stream":true, "input":"synthetic",
+        "max_output_tokens":1024, "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
+        "reasoning":{"effort":"low"}
+    });
+    for (index, effort) in levels.iter().enumerate() {
+        request["reasoning"]["effort"] = json!(effort);
+        let response = client
+            .post(gw.url("/v1/responses"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stream = response.text().await.unwrap();
+        let terminal: Value = serde_json::from_str(
+            stream
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .next_back()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        let result = &terminal["response"];
+        assert_eq!(result["model"], "claude-opus-5-5");
+        assert_eq!(result["output"][0]["call_id"], "tool_test");
+        assert_eq!(result["output"][0]["arguments"], "{\"id\":1}");
+        assert_eq!(
+            result["usage"],
+            json!({"input_tokens":12,"output_tokens":9,"total_tokens":21})
+        );
+        let requests = seen.lock().unwrap();
+        let (path, body) = &requests[index];
+        assert_eq!(path, "/v1/messages");
+        assert_eq!(body["model"], "claude-opus-5-5");
+        assert_eq!(body["max_tokens"], 1024);
+        assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+        assert_eq!(body["output_config"], json!({"effort":effort}));
+        assert_eq!(body["tools"][0]["name"], "lookup");
+    }
+    let status: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let usage = &status["usage_ledger"]["by_provider"]["tripo-claude"];
+    assert_eq!(usage["success"], 5);
+    assert_eq!(usage["input_tokens"], 60);
+    assert_eq!(usage["output_tokens"], 45);
+    request["reasoning"]["effort"] = json!("ultra");
+    let response = client
+        .post(gw.url("/v1/responses"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let error: Value = response.json().await.unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("ultra") && message.contains("max"));
+    assert_eq!(seen.lock().unwrap().len(), 5);
+
+    request["stream"] = json!(false);
+    request["model"] = json!("openai/gpt-5.5");
+    let response = client
+        .post(gw.url("/v1/responses"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    request["model"] = json!("gpt-5.5");
+    assert_eq!(
+        seen.lock().unwrap()[5],
+        ("/v1/responses".to_owned(), request)
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn v080_models_discovery_claude_context_opencode_codex_namespace_and_gemini_bridge() {
     let home = tempfile::tempdir().unwrap();
     let seen_bodies: Arc<std::sync::Mutex<Vec<Value>>> =

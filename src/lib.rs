@@ -3268,19 +3268,27 @@ pub(crate) fn model_catalog(
     // Only concrete provider entries have advertised capabilities. Never
     // inherit one member's settings for a whole fallback group.
     let publish = |id: &str, row: &mut Value| {
-        if let Some((provider, model)) = id.split_once('/')
-            && let Some(caps) = match provider {
-                "plugin" if reg.plugin_routes.contains_key(model) => {
-                    reg.plugin_model_caps.get(model)
-                }
-                "group" => None,
-                _ => reg
-                    .providers
-                    .get(provider)
-                    .and_then(|p| p.model_caps.get(model)),
-            }
-        {
+        let Some((provider, model)) = id.split_once('/') else {
+            return;
+        };
+        if let Some(caps) = match provider {
+            "plugin" if reg.plugin_routes.contains_key(model) => reg.plugin_model_caps.get(model),
+            "group" => None,
+            _ => reg
+                .providers
+                .get(provider)
+                .and_then(|p| p.model_caps.get(model)),
+        } {
             caps.publish(row);
+        }
+        // Imported catalogs can advertise Codex-only levels on Claude.
+        if model == bridge::OPUS_55
+            && reg
+                .providers
+                .get(provider)
+                .is_some_and(|p| p.protocol == registry::Protocol::Anthropic)
+        {
+            model_caps::publish_efforts(row, &bridge::OPUS_55_EFFORTS);
         }
     };
     if anthropic {
