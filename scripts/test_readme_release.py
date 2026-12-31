@@ -17,7 +17,14 @@ class PluginOAuthTest(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 row = rows[0]
                 self.assertLess(row.index("`plugin host login`"), row.index("`plugin host serve --oauth`"))
-                self.assertNotRegex(row, r"`plugin host serve --oauth`\s*(?:登录|登入)")
+                # Both commands can be ordered correctly while the text still
+                # describes serve as a second sign-in.
+                if path.name == "README.zh-CN.md":
+                    self.assertRegex(row, r"先用\s*`plugin host login`\s*登录，再用\s*"
+                                          r"`plugin host serve --oauth`\s*加载已保存的会话并启动服务。")
+                elif path.name == "README.zh-TW.md":
+                    self.assertRegex(row, r"先用\s*`plugin host login`\s*登入，再用\s*"
+                                          r"`plugin host serve --oauth`\s*載入已儲存的工作階段並啟動服務。")
                 for marker in ("v0.14.13 macOS arm64", "doubao-work", "kimi-work", "workbuddy"):
                     self.assertIn(marker, row)
 
