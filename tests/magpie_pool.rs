@@ -5521,7 +5521,14 @@ async fn provider_connection_test_pins_a_saved_slot_and_accounts_for_one_attempt
             magpie_bin(),
             home.path(),
             &[
-                "provider", "test", "pool", "--online", "--model", "fixture-model", "--key-slot", "1",
+                "provider",
+                "test",
+                "pool",
+                "--online",
+                "--model",
+                "fixture-model",
+                "--key-slot",
+                "1",
             ],
             &[],
         );
