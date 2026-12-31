@@ -818,7 +818,9 @@ fn site_keeps_palette_version_and_i18n_contract() {
         .and_then(|rest| rest.split('<').next())
         .expect("site must expose a stable release version in the brand");
     assert!(
-        Path::new(root).join(format!("docs/releases/v{stable_version}.md")).is_file(),
+        Path::new(root)
+            .join(format!("docs/releases/v{stable_version}.md"))
+            .is_file(),
         "site stable release v{stable_version} must have release notes"
     );
     assert!(
