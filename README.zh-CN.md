@@ -137,7 +137,7 @@ Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [对照来源](https://github
 | 客户端配置 | 部分 | HTTP 网关支持 Claude Code、Codex、OpenCode、Gemini CLI；`mcp-client` 支持 6 类客户端（`openwork`、`opencode`、`claude`、`codex`、`gemini`、`cursor`）防冲突 MCP 接线且不写自动审批。Pi 等其他集成继续使用 Magpie。 [↗](docs/mcp-client.md) |
 | 分组路由 | 部分 | 手动重建单层组。`order` 对应 `failover`，`rotate` 对应 `round-robin`。核对 `usage` 和 `pace` 配置。缺少 `smart`、嵌套组和意图分类器。 |
 | OAuth 与订阅 | 部分 | 可导入 Codex、Claude 或 Gemini 凭据。核对模型和协议。Copilot 继续使用 Magpie。 |
-| 提供商插件 | 部分 | 本机 Bun 宿主支持 API Key，兼容插件也可用 `plugin host serve --oauth` 登录。以下原包仅验证了模拟授权：`doubao-work`、`kimi-work`、`workbuddy`。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
+| 提供商插件 | 部分 | 本机 Bun 宿主支持 API Key。兼容插件先用 `plugin host login` 登录，再用 `plugin host serve --oauth` 加载已保存的会话并启动服务。v0.14.13 macOS arm64 单独复验了以下原包的模拟授权：`doubao-work`、`kimi-work`、`workbuddy`。 [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md#中文) |
 | 网关中间件 | 部分 | 原生 `block-patterns` 规则、离线 `cases.json` 检查（`check-middleware`）及前台按需开启的 Bun `serve --middleware`（仅回环直连 `POST /v1/chat/completions` 纯文本 `request`/`response`/`both`/`event`）。`moejs` 完整钩子、工具参数改写、其他协议和 `magpie.hooks` 仍需原版 Magpie。 [↗](docs/block-patterns.md) · [↗](docs/plugin-host.zh-CN.md) |
 | 插件工具与扩展 | 部分 | 可选本机 Bun `plugin host mcp` 经 MCP stdio 运行已审阅的 OpenCode 工具插件，支持 SHA-256 审批及 `unpack`/`update`/`rollback` 独立切版回退。`skills:read` 只能通过 `plugin host skills --help` 明确授权；内置 Agent 适配器和离线页面取决于包与平台。没有共享 JS 会话或运行时扩展。先运行 `magpie-rust plugin check --help` (main)，检查结果只代表审阅发现，不能证明插件一定可执行。 [↗](docs/plugin-host.md) |
 | 客户端插件 | 缺失 | 不提供 Library 的 Claude 插件或 Pi 包同步。客户端扩展需单独管理。 |
