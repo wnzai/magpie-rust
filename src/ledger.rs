@@ -3057,6 +3057,15 @@ impl Drop for LiveEndpointGuard {
     }
 }
 
+fn live_endpoint_lock_contended(error: &io::Error) -> bool {
+    // Windows reports ERROR_LOCK_VIOLATION, which need not map to WouldBlock.
+    // Do not treat unrelated open or locking failures as a live gateway.
+    error.kind() == io::ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .is_some_and(|code| fs2::lock_contended_error().raw_os_error() == Some(code))
+}
+
 fn discover_live_endpoints(dir: &Path) -> Vec<(PathBuf, LiveGatewayEndpoint)> {
     let live_dir = dir.join("live-gateways");
     let Ok(entries) = fs::read_dir(&live_dir) else {
@@ -3080,7 +3089,7 @@ fn discover_live_endpoints(dir: &Path) -> Vec<(PathBuf, LiveGatewayEndpoint)> {
             .ok()
             .is_some_and(|f| {
                 fs2::FileExt::try_lock_exclusive(&f)
-                    .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+                    .is_err_and(|error| live_endpoint_lock_contended(&error))
             });
         if !is_alive {
             continue;
@@ -4949,6 +4958,37 @@ fn run_quota_watch(args: &QuotaArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_endpoint_discovery_requires_actual_lock_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], 12345));
+        let guard = LiveEndpointGuard::register(
+            Some(dir.path().to_owned()),
+            address,
+            "synthetic-control-token",
+            false,
+        );
+        let endpoints = discover_live_endpoints(dir.path());
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].1.address, address.to_string());
+        assert!(!endpoints[0].1.online_provider_test);
+        #[cfg(windows)]
+        assert!(!guard.supports_online_test());
+
+        // The registration still exists, but without its lock it is stale.
+        fs2::FileExt::unlock(guard._lock_file.as_ref().unwrap()).unwrap();
+        assert!(guard.json_path.as_ref().unwrap().is_file());
+        assert!(discover_live_endpoints(dir.path()).is_empty());
+        assert!(live_endpoint_lock_contended(&fs2::lock_contended_error()));
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!live_endpoint_lock_contended(&io::Error::from(kind)));
+        }
+    }
 
     fn test_ctx(
         provider: &str,
