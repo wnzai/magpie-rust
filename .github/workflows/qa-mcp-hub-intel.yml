@@ -27,6 +27,22 @@ jobs:
           trap cleanup EXIT HUP INT TERM
           bin="$GITHUB_WORKSPACE/target/x86_64-apple-darwin/release/magpie-rust"
           export PYTHONPATH="$GITHUB_WORKSPACE/tests"
-          /usr/bin/time -p python3 -IB tests/mcp_hub_pin.py "$bin"
+          /usr/bin/time -p python3 - "$bin" <<'PY'
+          import sys
+          from pathlib import Path
+          from mcp_hub import hub
+          binary = sys.argv[1]
+          with hub(binary, idle=2) as (cli, root, tokens, proc, url):
+              marker = root / "starts"
+              fixture = ["--", sys.executable, str(Path("tests/mcp_hub.py").resolve()), "--backend", str(marker)]
+              share = ["--share-stateless", "--client", "codex", "--client", "claude"]
+              cli("add", "s", *share, "--timeout", "1", *fixture)
+              cli("policy", "s", "--client", "codex", "--allow", "echo", "--allow", "pair")
+              cli("pin", "s")
+              marker.with_suffix(".drift").touch()
+              cli("pin", "s", "--revoke")
+              cli("remove", "s")
+          print("MCP hub one-second pin/revoke passed")
+          PY
           /usr/bin/time -p python3 -IB tests/mcp_hub.py "$bin"
           printf '清理：删除了 1 个临时目录，约 0 G\n'
