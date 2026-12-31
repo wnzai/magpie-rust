@@ -71,7 +71,7 @@ Use API keys, local models or supported OAuth accounts with Claude Code, Codex, 
 | What you need | 🦀 **Magpie-Rust** | Try it |
 | :--- | :--- | :--- |
 | **One provider at a time** | Change one provider without resubmitting the others. | [`provider update`](docs/provider-edit.md) |
-| **Check your plugin before switching** | Run OpenCode tools with Bun. Keep Magpie for plugin sign-in and full JS hooks. | [`plugin host inspect`](docs/plugin-host.md) |
+| **Check your plugin before switching** | Run OpenCode tools with Bun. Compatible plugins support local OAuth. Full JS hooks require Magpie. | [`plugin host inspect`](docs/plugin-host.md) |
 | **Six MCP clients** | Preview a project change before connecting. | [`mcp-client preview`](docs/mcp-client.md) |
 | **A subscription runs out** | Put a supported subscription first and a paid API key second in a failover group. The backup can incur charges. | [429 → 200](https://wnzai.github.io/magpie-rust/?lang=en#live-demo) |
 | **An agent keeps retrying** | Block repeated requests and cap calls or input bytes per task with `X-Magpie-Task-Id`. | [X-Magpie-Task-Id](docs/architecture.md) |
@@ -119,7 +119,7 @@ Connect six MCP clients without Bun. Install Bun separately to run reviewed tool
   magpie-rust mcp doctor --probe math --json --strict
   ```
   [Local Bun plugins & middleware](docs/plugin-host.md) · [Provider host](docs/plugin-provider-host.md) · [Worker reuse](docs/plugin-reuse-experiment.md)
-- **Keep plugins that depend on the original host.** Use Magpie for plugin OAuth, full JavaScript hooks, GUI plugin pages or Library sync. Connect compatible Chat models through the [loopback bridge](docs/plugin-bridge.md).
+- **Keep plugins that depend on the original host.** Use Magpie for unsupported sign-in flows, full JavaScript hooks, GUI plugin pages or Library sync. Connect compatible Chat models through the [loopback bridge](docs/plugin-bridge.md).
 
 </details>
 
@@ -129,7 +129,7 @@ After an upgrade, status, doctor and up warn if an older gateway is still runnin
 
 ### What carries over?
 
-Compare Magpie-Rust v0.14.11 with yetone/magpie v0.1.7847. Magpie-Rust includes a native Rust MCP router/hub, `mcp-client` binding (including OpenWork), Desktop Extensions UI, and an optional local Bun host for reviewed tool, Chat/Responses provider, and Chat middleware plugins; keep Magpie for plugin OAuth/sign-in, full JS/`magpie.hooks` middleware, GUI plugin pages, Library sync, and intent routing.
+Compare Magpie-Rust v0.14.11 with yetone/magpie v0.1.7847. Magpie-Rust includes a native Rust MCP router/hub, `mcp-client` binding (including OpenWork), Desktop Extensions UI, and an optional local Bun host for reviewed tool, Chat/Responses provider, and Chat middleware plugins; keep Magpie for unsupported sign-in flows, full JS/`magpie.hooks` middleware, GUI plugin pages, Library sync, and intent routing.
 
 Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [Source comparison](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Test evidence](docs/migration.md)
 
@@ -138,8 +138,8 @@ Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [Source comparison](https://g
 | API keys and models | Aligned | Import supported Anthropic Messages, OpenAI Chat and Responses providers, key pools, model lists and `quotaGroups`. Check skipped entries. Edit one provider in Desktop or with `provider update`. [↗](docs/provider-edit.md) |
 | Client setup | Partial | HTTP gateway adapters for Claude Code, Codex, OpenCode and Gemini CLI; conflict-safe `mcp-client` MCP wiring for 6 clients (`openwork`, `opencode`, `claude`, `codex`, `gemini`, `cursor`, zero auto-approve). Keep other agents such as Pi in Magpie. [↗](docs/mcp-client.md) |
 | Group routing | Partial | Rebuild flat groups. Map `order` to `failover` and `rotate` to `round-robin`. Check `usage` and `pace` settings. No `smart`, nested groups or intent classifier. |
-| OAuth and subscriptions | Partial | Import Codex, Claude or Gemini credentials. Check the model and protocol. Keep Copilot and plugin-based sign-in in Magpie. |
-| Provider plugins | Partial | Optional local Bun `plugin host serve` handles reviewed Chat/Responses/SSE providers with an explicit API key (no OAuth, refresh, usage or SDK conversion). Keep original Magpie + loopback bridge for plugin sign-in and full provider plugins. [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md) |
+| OAuth and subscriptions | Partial | Import Codex, Claude or Gemini credentials. Check the model and protocol. Keep Copilot in Magpie. |
+| Provider plugins | Partial | The local Bun host supports API keys and `plugin host serve --oauth` for compatible plugins. We tested simulated OAuth only with these original packages: `doubao-work`, `kimi-work`, `workbuddy`. [↗](docs/plugin-provider-host.md) · [↗](docs/plugin-bridge.md) |
 | Gateway middleware | Partial | Native `block-patterns` guard, offline `cases.json` check (`check-middleware`), and opt-in foreground Bun `serve --middleware` (`request`/`response`/`both`/`event` on direct loopback `POST /v1/chat/completions`, plain text only). Keep Magpie for `moejs`/tool-arg rewrites, other protocols and `magpie.hooks`. [↗](docs/block-patterns.md) · [↗](docs/plugin-host.md#gateway-middleware) |
 | Plugin tools and extensions | Partial | Optional local Bun `plugin host mcp` runs reviewed OpenCode tool plugins over MCP stdio with SHA-256 trust and independent `unpack`/`update`/`rollback` version switching. Explicit `skills:read` snapshots use `plugin host skills --help`; reviewed built-in agent adapters and offline pages are package-specific. No shared JS session or runtime extensions. Run `magpie-rust plugin check --help` (main) first, and treat a detected entry as a review result, not proof of execution. [↗](docs/plugin-host.md) |
 | Client plugins | Missing | No Library sync for Claude plugins or Pi packages. Manage client-side extensions separately. |
@@ -493,8 +493,8 @@ See [deployment](docs/deployment.md) for release installation, containers, and h
 Magpie-Rust keeps three runtime modes cleanly separated and opt-in:
 
 - **Native Rust / Tauri (default, zero Bun/Node):** HTTP model gateway, native [`block-patterns`](docs/block-patterns.md) guard, built-in [`mcp serve`](docs/mcp.md) stdio router (empty on start, per-client `--allow`/`--limit` policy, read-only `mcp doctor --probe`, `mcp pin` drift blocking), optional loopback [`mcp hub`](docs/mcp-hub.md) (per-client bearer token files, `--idle` reaping, opt-in `--share-stateless`), opt-in [`--on-demand`](docs/mcp-on-demand.md) discovery (`find_tools` + `tools/list` refresh), conflict-safe [`mcp-client`](docs/mcp-client.md) wiring for 6 clients (`openwork`, `opencode`, `claude`, `codex`, `gemini`, `cursor`), and the Desktop **Extensions** tab ([`desktop-extensions.md`](docs/desktop-extensions.md)).
-- **Optional local Bun host (`plugin host`, off by default):** uses a separately installed Bun binary (runs with your OS privileges—not a sandbox; no auto-downloads or online marketplace). Requires `inspect` → `trust --sha256` (registered disabled) → `enable`, and supports independent version switching and rollback (`unpack` / `update` / `rollback` with `--accept DIGEST`) without updating Magpie-Rust. Covers reviewed OpenCode tool plugins over MCP stdio (`plugin host mcp`, opt-in stateless `--reuse-idle-ms`), Chat/Responses/SSE provider plugins with an explicit API key (`plugin host serve`), offline `cases.json` checks (`check-middleware`), and foreground `POST /v1/chat/completions` middleware (`serve --middleware`).
-- **Original Magpie loopback bridge (`plugin discover`/`add`):** keep original Magpie running only when you need plugin OAuth/sign-in, managed plugin accounts/auto-updates, full `moejs` hooks/`magpie.hooks`, GUI plugin pages, or Library sync ([`plugin-bridge.md`](docs/plugin-bridge.md)).
+- **Optional local Bun host (`plugin host`, off by default):** uses a separately installed Bun binary (runs with your OS privileges—not a sandbox; no auto-downloads or online marketplace). Requires `inspect` → `trust --sha256` (registered disabled) → `enable`, and supports independent version switching and rollback (`unpack` / `update` / `rollback` with `--accept DIGEST`) without updating Magpie-Rust. Covers reviewed OpenCode tool plugins over MCP stdio (`plugin host mcp`, opt-in stateless `--reuse-idle-ms`), Chat/Responses/SSE provider plugins with an API key or supported OAuth (`plugin host serve`), offline `cases.json` checks (`check-middleware`), and foreground `POST /v1/chat/completions` middleware (`serve --middleware`).
+- **Original Magpie loopback bridge (`plugin discover`/`add`):** keep original Magpie running only when you need unsupported sign-in flows, managed plugin accounts/auto-updates, full `moejs` hooks/`magpie.hooks`, GUI plugin pages, or Library sync ([`plugin-bridge.md`](docs/plugin-bridge.md)).
 - **Approval & OpenWork boundaries:** `mcp-client` never writes auto-approve flags (Claude `.mcp.json` stays `Pending approval`, Codex requires a trusted project, Gemini omits `trust`, and optional `mcp-client deskdive-guide` keeps DeskDive's local HUD `Confirm`). OpenWork uses `--project <WORKSPACE>` flat `mcp` layout without touching `runtime.sqlite` (refuses UTF-8 BOM and flat/nested mixing; trigger **Reload engine** in OpenWork after edits).
 
 [MCP router](docs/mcp.md) · [Client binding & OpenWork](docs/mcp-client.md) · [Loopback MCP Hub](docs/mcp-hub.md) · [On-demand tools](docs/mcp-on-demand.md) · [Local Bun plugins & middleware](docs/plugin-host.md) · [Bun provider host](docs/plugin-provider-host.md) · [Worker reuse](docs/plugin-reuse-experiment.md) · [Original Magpie bridge](docs/plugin-bridge.md) · [Desktop Extensions UI](docs/desktop-extensions.md)

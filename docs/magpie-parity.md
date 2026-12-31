@@ -13,6 +13,12 @@ Scope: [original provider plugins](https://github.com/magpie-community/plugins/t
 | — | Isolated desktop profiles 独立桌面目录 · `plugin_oauth_login_refresh_status_and_logout` checks profile continuity and removal | — |
 | — | — | Interactive account prompts 交互账号选择 · `plugin host login --help` offers only a method index |
 
+## Published CLI check · 正式包复验
+
+The public macOS arm64 CLI passed the three simulations below with the original packages. Only WorkBuddy exercised renewal. The five-package retest and API-key baseline below are separate experiments. See the [local host commands](plugin-provider-host.md#local-oauth--本地登录).
+
+公开 macOS arm64 CLI 通过了下表三个原包的模拟授权测试，仅 WorkBuddy 验证了续期。后文的五包复测与假 Key 对照属于其他实验。真实供应商登录、桌面应用和线上推理均未验证。操作见[本机宿主](plugin-provider-host.md#local-oauth--本地登录)。
+
 ## Reproduce the original OAuth flow · 原包登录回归
 
 Run `scripts/e2e-original-oauth.sh` from a checkout with Git, Cargo, Python 3 and Bun ≥1.5.0 on macOS or Linux. The script fetches the pinned community commit above, shares `CARGO_TARGET_DIR` and removes its temporary tree on exit. Use `MAGPIE_PLUGIN_CHECKOUT` for a local Git mirror and `MAGPIE_TEST_BUN` to select a specific executable. All plugin requests use synthetic desktop fixtures or in-process HTTP responses via a Bun preload. No vendor credentials are needed.

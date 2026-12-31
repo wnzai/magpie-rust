@@ -80,17 +80,23 @@ Choose a matching protocol for each client. The bridge does not translate across
 
 ## Local OAuth · 本地登录
 
+The [original package checks](magpie-parity.md) used the public macOS arm64 CLI with `doubao-work` 0.1.37, `kimi-work` 0.1.24 and `workbuddy` 0.2.98. All three passed simulated login, status, model listing, Chat, SSE and logout. Only WorkBuddy exercised refresh and rejection (401). Desktop apps, vendor accounts and upstream responses were simulated. For managed accounts, unsupported sign-in flows, full hooks or plugin pages, keep [original Magpie](plugin-bridge.md) running.
+
+使用公开 macOS arm64 CLI 和上述三个原包进行[回环复验](magpie-parity.md)。三包均通过模拟登录、状态查询、模型列表、普通及流式聊天和登出。仅 WorkBuddy 验证了续期成功和拒绝续期（401）。桌面应用、供应商授权和上游响应均为模拟。托管账号、宿主不支持的登录流程、完整钩子和插件页面仍需[原版 Magpie](plugin-bridge.md#中文)。
+
 After reviewing and enabling a plugin, choose a zero-based OAuth index from its methods. Use an interactive terminal for the private sign-in link. Only open a link you recognize. For code callbacks, pipe a single line from a private input source into login. The host accepts auto and code callbacks for five minutes. The plugin handles the browser or its own desktop window.
 
 审查并启用插件后，从零开始选择 OAuth 方法编号。授权链接只显示在交互终端，请确认地址后再打开。授权码模式需从受保护的标准输入传入一行，避免回显。自动回调及授权码的等待时间为五分钟。
 
+Example only. Check the method index before login. / 以下仅为示例，登录前请核对方法编号。
+
 ~~~sh
-magpie-rust plugin host auth-methods --name trae --json
-magpie-rust plugin host login --name trae --provider trae-cn --method 0
-magpie-rust plugin host status --name trae --provider trae-cn
-magpie-rust plugin host serve --name trae --provider trae-cn --oauth --gateway-key-env MAGPIE_PLUGIN_LOCAL_KEY --listen 127.0.0.1:3430
+magpie-rust plugin host auth-methods --name workbuddy --json
+magpie-rust plugin host login --name workbuddy --provider workbuddy --method 0
+magpie-rust plugin host status --name workbuddy --provider workbuddy
+magpie-rust plugin host serve --name workbuddy --provider workbuddy --oauth --gateway-key-env MAGPIE_PLUGIN_LOCAL_KEY --listen 127.0.0.1:3430
 # After stopping the host / 停止宿主后
-magpie-rust plugin host logout --name trae --provider trae-cn
+magpie-rust plugin host logout --name workbuddy --provider workbuddy
 ~~~
 
 Use a separate gateway key as above. The local record is bound to the approved digest, plugin name and provider. It stores plaintext plugin fields next to the host registry (Unix 0600, profile 0700, Windows inherits the user directory ACL). Keep that directory private. Each login gets a new HOME. Plugins execute with your user privileges and may write other files. Logout removes the host record and its profile. Vendor revocation is separate.
