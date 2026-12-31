@@ -10,6 +10,8 @@ const INVALID: &str = "expected an npm package name with optional exact version 
 const BAD_INDEX: &str = "invalid plugin catalog entry";
 const TRANSPORT: &str = "cannot download plugin metadata or archive";
 
+pub(super) const PAGE_SERVICE_UNSUPPORTED: &str = "The bundled page service is unsupported.";
+
 // This is the review-only source digest produced from the exact 0.1.0 archive.
 // Keep the native routing hint gated by both package identity and this digest.
 const RESERVE_PACKAGE: &str = "@magpie-community/middleware-reserve";
@@ -329,7 +331,7 @@ fn install_bytes(
 }
 
 // Static inspection only. A module entry is not evidence of a working hook.
-fn assessment(report: &Value) -> (&'static str, String) {
+pub(super) fn assessment(report: &Value) -> (&'static str, String) {
     if let Some(hint) = super::agent::install_hint(report) {
         return if super::agent::supported_here(report) {
             (
@@ -428,7 +430,7 @@ pub(in crate::plugin) fn display(value: &Value) {
             .as_array()
             .is_some_and(|a| a.iter().any(|v| v == "page_service"))
         {
-            println!("  The bundled page service is unsupported.");
+            println!("  {PAGE_SERVICE_UNSUPPORTED}");
         }
     }
 }

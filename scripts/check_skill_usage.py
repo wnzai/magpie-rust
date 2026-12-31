@@ -86,9 +86,12 @@ def check(executable: Path, archive: Path) -> None:
         package = home / "package"
         unpack = run("plugin", "host", "unpack", str(archive), "--integrity", SRI, "--dir", str(package))
         unpack.check_returncode()
-        source = json.loads(unpack.stdout)["source"]
+        report = json.loads(unpack.stdout)
+        source = report["source"]
         if source["sha256"] != DIGEST or source.get("package") != PACKAGE:
             raise RuntimeError("Unexpected Skill Usage package digest")
+        if report["executed"] is not False or report["compatibility"]["status"] != "skill_snapshot":
+            raise RuntimeError("Unexpected Skill Usage unpack classification")
         package.rename(store / DIGEST)
 
         bad = run("plugin", "host", "skill-usage", "--agent", "claude", "--output", str(output), "--lang", "en", input_text="{bad json}\n")
@@ -101,12 +104,23 @@ def check(executable: Path, archive: Path) -> None:
             ]}}) + "\n"
             for stamp, skill in [(today + "T03:05:05Z", "alpha"), (today + "T04:05:06Z", "beta"), (today + "T04:06:06Z", "alpha")]
         )
+        session += json.dumps({"timestamp": today + "T04:07:06Z", "type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Read", "input": {"file_path": str(home / "skills" / "gamma" / "SKILL.md")}},
+        ]}}) + "\n"
         result = run("plugin", "host", "skill-usage", "--agent", "claude", "--output", str(output), "--lang", "en", input_text=session)
         result.check_returncode()
         page = html.unescape(output.read_text())
         blobs = list(documents(page.encode()))
-        if not all(any(token in blob for blob in blobs) for token in (b"alpha", b"beta")):
-            raise RuntimeError("missing synthesized skills")
+        rows = next(
+            (json.loads(line.removeprefix(b"const data=").removesuffix(b";"))["rows"]
+             for blob in blobs for line in blob.splitlines() if line.startswith(b"const data=")),
+            [],
+        )
+        day = str(int(datetime.fromisoformat(today + "T00:00:00+00:00").timestamp()) * 1000)
+        if {row["name"]: row["days"] for row in rows} != {
+            "alpha": {day: [3, 0]}, "beta": {day: [1, 0]}, "gamma": {day: [0, 1]},
+        }:
+            raise RuntimeError("Unexpected explicit or inferred skill counts")
         if any(b"PRIVATE_MARKER" in blob or str(home).encode() in blob for blob in blobs) or b"/Users/" in b"\n".join(blobs):
             raise RuntimeError("source path leaked into page")
         if "script-src data:" not in page or "connect-src 'none'" not in page:
@@ -116,6 +130,13 @@ def check(executable: Path, archive: Path) -> None:
         overwritten = run("plugin", "host", "skill-usage", "--agent", "claude", "--output", str(output), "--lang", "en", input_text=session)
         if overwritten.returncode == 0 or output.read_bytes() != original:
             raise RuntimeError("existing output was overwritten")
+
+        (store / DIGEST).rename(package)
+        revoked = home / "revoked.html"
+        removed = run("plugin", "host", "skill-usage", "--agent", "claude", "--output", str(revoked), "--lang", "en", input_text=session)
+        if removed.returncode <= 0 or revoked.exists():
+            raise RuntimeError("removed package was accepted")
+        package.rename(store / DIGEST)
 
         # A reviewed tree is immutable. Changing even an unused asset invalidates it.
         changed = store / DIGEST / "page" / "dashboard.js"

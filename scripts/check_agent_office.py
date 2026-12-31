@@ -52,9 +52,18 @@ def check(exe, home, archive):
     package = home / "package"
     unpack = run("plugin", "host", "unpack", archive, "--integrity", SRI, "--dir", package)
     unpack.check_returncode()
-    sha = json.loads(unpack.stdout)["source"]["sha256"]
+    report = json.loads(unpack.stdout)
+    sha = report["source"]["sha256"]
     if sha != DIGEST:
         raise RuntimeError("Unexpected Agent Office digest")
+    if report["executed"] is not False or report["compatibility"]["status"] != "offline_page":
+        raise RuntimeError("Unexpected Agent Office unpack classification")
+
+    args = ["plugin", "host", "page", "--sha256", sha, "--lang", "en"]
+    absent = home / "absent.html"
+    result = run(*args, "--output", absent, "--allow-usage-day")
+    if result.returncode <= 0 or absent.exists():
+        raise RuntimeError("Uninstalled Agent Office package was accepted")
     package.rename(store / sha)
 
     def classification():
@@ -73,7 +82,6 @@ def check(exe, home, archive):
     ledger.write_text("".join(json.dumps(row) + "\n" for row in events))
     before = ledger.read_bytes(), ledger.stat().st_mtime_ns
     failures = []
-    args = ["plugin", "host", "page", "--sha256", sha, "--lang", "en"]
     try:
         for name, flags in [("none", []), ("summary", ["--allow-usage-summary"])]:
             output = home / (name + ".html")
@@ -98,6 +106,13 @@ def check(exe, home, archive):
                 failures.append("unexpected script permissions")
             if not all(v in page for v in (str(today), "Codex", "Claude Code", "105 <small>Tokens", "<td>50</td><td>10</td><td><b>60", "<td>40</td><td>5</td><td><b>45")):
                 failures.append("unexpected token totals")
+        # Removing the installed tree revokes future exports with the same digest.
+        (store / sha).rename(package)
+        revoked = home / "revoked.html"
+        result = run(*args, "--output", revoked, "--allow-usage-day")
+        if result.returncode <= 0 or revoked.exists():
+            failures.append("removed package was accepted")
+        package.rename(store / sha)
     finally:
         if before != (ledger.read_bytes(), ledger.stat().st_mtime_ns):
             raise RuntimeError("ledger modified")
