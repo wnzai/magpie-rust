@@ -156,6 +156,18 @@ pub struct InFlightGuard {
 }
 
 impl InFlightGuard {
+    pub fn set_client(&self, client: &str) {
+        if let Some((_, current)) = self
+            .tracker
+            .active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .get_mut(&self.id)
+        {
+            *current = client.to_owned();
+        }
+    }
+
     pub fn set_provider(&self, provider: &str) {
         if let Some((current, _)) = self
             .tracker

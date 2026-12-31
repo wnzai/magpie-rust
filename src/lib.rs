@@ -4057,6 +4057,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .map(str::to_owned);
     let client_name =
         observability::normalize_client(&resolved_agent, user_agent.as_deref()).to_owned();
+    if let Some(guard) = &in_flight_guard {
+        guard.set_client(&client_name);
+    }
 
     let task_key = match task::identify(&parts.headers) {
         Ok(key) => key,
@@ -5175,6 +5178,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if is_group {
                 tried_members.insert((cand_provider_name.clone(), cand_model.clone()));
                 group_members = tried_members.len();
+            }
+            if let Some(guard) = &in_flight_guard {
+                guard.set_provider(&cand_provider_name);
             }
             let req = state
                 .client
@@ -6504,6 +6510,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let next = next_usable.map(|(_, url)| url);
             attempts += 1;
             local_attempts += 1;
+            if let Some(guard) = &in_flight_guard {
+                guard.set_provider(&target.origin().ascii_serialization());
+            }
             // Re-evaluate every attempt, including bridge and fallback targets.
             let ua = direct_user_agent(&reg_snap, target, caller_ua.as_ref());
             req_headers.remove(header::USER_AGENT);
