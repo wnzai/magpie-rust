@@ -218,6 +218,46 @@ pub(super) fn wire_settings(
     Ok(text.into_bytes())
 }
 
+/// Change only the managed values that differ between the verified old and
+/// new bindings. In particular, do not serialize unrelated JSON/JSONC text.
+pub(super) fn rewire_settings(
+    name: &str,
+    target: Option<&str>,
+    installed: &[u8],
+    replacement: &[u8],
+    current: &[u8],
+) -> Result<Vec<u8>, String> {
+    let model = model_path(target);
+    let spec = Settings::for_client(name, &model);
+    let old = spec.parse(installed, "recorded settings")?;
+    let new = spec.parse(replacement, "new settings")?;
+    let current = spec.parse(current, "current settings")?;
+    let mut spans = Vec::new();
+    for path in &spec.paths {
+        let before = value(Some(&old), path)?;
+        let after = value(Some(&new), path)?;
+        if before == after {
+            continue;
+        }
+        if value(Some(&current), path)? != before {
+            return Err(format!("{} changed since connect", path.join(".")));
+        }
+        let node = current
+            .root
+            .get_path(path)
+            .ok_or("managed settings changed")?;
+        let next = raw(&new, path).ok_or("cannot replace managed settings")?;
+        spans.push((node.span.start, node.span.end, next));
+    }
+    spans.sort_by_key(|span| span.0);
+    let mut text = current.text;
+    for (start, end, replacement) in spans.into_iter().rev() {
+        text.replace_range(start..end, replacement);
+    }
+    spec.parse(text.as_bytes(), "rewired settings")?;
+    Ok(text.into_bytes())
+}
+
 // JSON numbers outside the native integer range can compare equal after
 // rounding. Do not replace a user-supplied spelling with the old text.
 pub(crate) fn canonical_numbers(node: &JsonNode) -> bool {

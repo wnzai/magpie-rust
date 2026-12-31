@@ -204,6 +204,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Move existing client bindings between two loopback gateway addresses.
+    Rewire(clients::Rewire),
     /// Restore client files after checking for conflicts.
     #[command(hide = true)]
     Disconnect(clients::Client),
@@ -733,7 +735,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         if !probe
             && !matches!(
                 cmd,
-                Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
+                Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset" | "rewire")
             )
         {
             legacy::migrate_config_dir(&cfg_base);
@@ -757,7 +759,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
         if !probe
             && !matches!(
                 cmd,
-                Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
+                Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset" | "rewire")
             )
         {
             legacy::migrate_default_config_dir();
@@ -774,6 +776,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             "configure"
                 | "disconnect"
                 | "reset"
+                | "rewire"
                 | "down"
                 | "service"
                 | "update"
@@ -966,6 +969,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 dry_run,
             ))
         }
+        Command::Rewire(args) => done(clients::rewire(cli.home, args)),
         Command::Disconnect(c) => {
             let json = c.json;
             done(clients::run(cli.home, Some((c, false)), false, json, false))

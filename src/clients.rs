@@ -46,10 +46,30 @@ pub struct Client {
     #[arg(long)]
     pub listen: Option<SocketAddr>,
 }
+#[derive(Args)]
+pub struct Rewire {
+    /// Exact old gateway address, as recorded in the existing binding.
+    #[arg(long)]
+    pub from: SocketAddr,
+    /// New fixed loopback gateway address.
+    #[arg(long)]
+    pub to: SocketAddr,
+    /// Preview eligible bindings without writing files.
+    #[arg(long, visible_alias = "preview")]
+    pub dry_run: bool,
+    /// Confirm ownership of older markers whose recorded route matches this registry.
+    #[arg(long)]
+    pub adopt_legacy: bool,
+    /// Print machine-readable results without configuration contents.
+    #[arg(long)]
+    pub json: bool,
+}
 mod codex_restore;
 mod gemini_env;
 mod json_restore;
+mod rewire;
 pub(crate) use json_restore::canonical_numbers;
+pub(crate) use rewire::run as rewire;
 
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -94,6 +114,13 @@ fn normalize_for_lock(path: &Path) -> PathBuf {
             return path.to_path_buf();
         }
     }
+}
+
+// A binding belongs to the registry path that created it, not merely to a
+// model name or port that another isolated instance could also use.
+fn registry_owner() -> Option<String> {
+    crate::registry::registry_path()
+        .map(|path| digest(normalize_for_lock(&path).as_os_str().as_encoded_bytes()))
 }
 
 struct ClientLockGuard {
@@ -537,7 +564,11 @@ struct File {
 }
 impl File {
     fn load(name: &'static str, path: PathBuf) -> io::Result<Self> {
-        let file = Self::load_path(name, path)?;
+        Self::load_with_migration(name, path, true)
+    }
+
+    fn load_with_migration(name: &'static str, path: PathBuf, migrate: bool) -> io::Result<Self> {
+        let file = Self::load_path(name, path, migrate)?;
         if name != "codex" {
             return Ok(file);
         }
@@ -553,7 +584,7 @@ impl File {
                 .with_extension("toml.magpie-rust.bak")
                 .try_exists()?
         {
-            return Self::load_path("codex-profile", profile);
+            return Self::load_path("codex-profile", profile, migrate);
         }
         let Some(raw) = file.before.as_deref() else {
             return Ok(file);
@@ -568,13 +599,15 @@ impl File {
             .get("model_provider")
             .is_some_and(|p| !matches!(p.as_str(), Some("openai" | "magpie-rust")))
         {
-            return Self::load_path("codex-profile", profile);
+            return Self::load_path("codex-profile", profile, migrate);
         }
         Ok(file)
     }
 
-    fn load_path(name: &'static str, path: PathBuf) -> io::Result<Self> {
-        let _ = crate::legacy::migrate_client_backup(&path)?;
+    fn load_path(name: &'static str, path: PathBuf, migrate: bool) -> io::Result<Self> {
+        if migrate {
+            crate::legacy::migrate_client_backup(&path)?;
+        }
         let suffix = |s: &str| {
             let mut p = path.as_os_str().to_owned();
             p.push(s);
@@ -752,13 +785,29 @@ impl File {
         }
     }
 
+    fn check_registry_owner(&self) -> io::Result<()> {
+        if let Some(owner) = self.meta.as_ref().and_then(|m| m.get("registry_owner"))
+            && owner.as_str() != registry_owner().as_deref()
+        {
+            return Err(io::Error::other(
+                "binding belongs to another gateway registry",
+            ));
+        }
+        Ok(())
+    }
+
     fn preflight_write(&self) -> io::Result<()> {
+        self.check_registry_owner()?;
         self.check_codex_profile()?;
         self.verify_unchanged()?;
         self.ensure_writable()?;
         if (self.meta.is_some() || self.saved.is_some()) && !self.intact() {
             return Err(self.rebind_error());
         }
+        self.preflight_write_dirs()
+    }
+
+    fn preflight_write_dirs(&self) -> io::Result<()> {
         let write_dir = self.write_path.parent().unwrap_or(Path::new("."));
         crate::paths::preflight_dir_writable(write_dir)
             .map_err(|e| io::Error::new(e.kind(), crate::paths::display_io_error(&e, write_dir)))?;
@@ -885,6 +934,7 @@ impl File {
         self.check_codex_profile()?;
         self.verify_unchanged()?;
         self.ensure_writable()?;
+        let owner = registry_owner();
         if self.meta.is_some() || self.saved.is_some() {
             if !self.intact() {
                 return Err(self.rebind_error());
@@ -905,6 +955,9 @@ impl File {
                 meta["mode"] = json!(m);
             }
             let old = self.meta.as_ref().unwrap();
+            if let Some(owner) = owner {
+                meta["registry_owner"] = json!(owner);
+            }
             match (old.get("route"), route) {
                 // A repeated binding keeps the route from before the first one.
                 (Some(first), Some((_, wrote))) if first.is_object() => {
@@ -944,6 +997,9 @@ impl File {
         if let Some(m) = orig_mode {
             meta["mode"] = json!(m);
         }
+        if let Some(owner) = owner {
+            meta["registry_owner"] = json!(owner);
+        }
         if let Some((before, wrote)) = route {
             meta["route"] = json!({"before": before, "wrote": wrote});
         }
@@ -972,6 +1028,9 @@ impl File {
             let orig_mode = self.before_mode;
             let sidecar = sidecar_mode(orig_mode);
             let mut meta = json!({"managed":"magpie-rust","listen":addr,"existed":self.before.is_some(),"original":digest(original),"installed":digest(data)});
+            if let Some(owner) = registry_owner() {
+                meta["registry_owner"] = json!(owner);
+            }
             if let Some(m) = orig_mode {
                 meta["mode"] = json!(m);
             }
@@ -1553,6 +1612,15 @@ impl ClientWireTransaction {
         self.committed = true;
     }
 
+    fn apply_file(
+        &mut self,
+        file: &File,
+        apply: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), String> {
+        self.snapshots.push(FileSnapshot::from_file(file));
+        apply().map_err(|err| format!("{}: {err}", file.name))
+    }
+
     fn rollback_in_place(&mut self) {
         for snap in self.snapshots.iter().rev() {
             snap.rollback();
@@ -1607,6 +1675,23 @@ fn agent_of(name: &str) -> &str {
     }
 }
 
+// Acquire client locks in deterministic canonical-path order (deduplicated)
+// to prevent AB-BA deadlocks across concurrent multi-agent bindings.
+fn lock_wire_targets<'a>(
+    home: Option<&Path>,
+    files: impl Iterator<Item = (&'static str, &'a PathBuf)>,
+) -> Result<Vec<ClientLockGuard>, String> {
+    let mut targets: Vec<_> = files
+        .map(|(name, path)| (name, normalize_for_lock(path), path))
+        .collect();
+    targets.sort_by(|a, b| a.1.cmp(&b.1));
+    targets.dedup_by(|a, b| a.1 == b.1);
+    targets
+        .into_iter()
+        .map(|(name, _, path)| lock_client_path(home, path).map_err(|e| format!("{name}: {e}")))
+        .collect()
+}
+
 pub(crate) fn wire_batch_with_rollback(
     home: Option<PathBuf>,
     bindings: &[(&str, Option<&str>)],
@@ -1631,20 +1716,10 @@ pub(crate) fn wire_batch_with_rollback(
             return Err(format!("unknown agent '{agent}'"));
         }
     }
-    // Acquire client locks in deterministic canonical-path order (deduplicated)
-    // to prevent AB-BA deadlocks across concurrent multi-agent bindings.
-    let mut lock_targets: Vec<(&'static str, PathBuf, PathBuf)> = matched
-        .iter()
-        .map(|(name, path, _)| (*name, normalize_for_lock(path), path.clone()))
-        .collect();
-    lock_targets.sort_by(|a, b| a.1.cmp(&b.1));
-    lock_targets.dedup_by(|a, b| a.1 == b.1);
-    let mut locks = Vec::with_capacity(lock_targets.len());
-    for (name, _, path) in lock_targets {
-        locks.push(
-            lock_client_path(lock_home.as_deref(), &path).map_err(|e| format!("{name}: {e}"))?,
-        );
-    }
+    let locks = lock_wire_targets(
+        lock_home.as_deref(),
+        matched.iter().map(|(name, path, _)| (*name, path)),
+    )?;
     // Load and preflight every target file before mutating any of them.
     let mut loaded: Vec<(File, Option<&str>)> = Vec::with_capacity(matched.len());
     for (name, path, target) in matched {
@@ -1660,17 +1735,13 @@ pub(crate) fn wire_batch_with_rollback(
     };
     let mut opencode_noticed = false;
     for (file, target) in loaded {
-        tx.snapshots.push(FileSnapshot::from_file(&file));
         let agent = agent_of(file.name);
         let route = routes.and_then(|r| {
             r.after
                 .get(agent)
                 .map(|wrote| (r.before.get(agent).map(String::as_str), wrote.as_str()))
         });
-        if let Err(err) = file.apply_target(addr, target, route) {
-            tx.rollback();
-            return Err(format!("{}: {err}", file.name));
-        }
+        tx.apply_file(&file, || file.apply_target(addr, target, route))?;
         if file.name == "codex-profile" {
             tx.notices
                 .push("Launch: codex --profile magpie-rust".into());

@@ -2130,6 +2130,23 @@ fn persist_prepared_registry_write(prepared: PreparedRegistryWrite) -> Result<Pa
     Ok(display_path)
 }
 
+/// Holds the registry lock while inspecting or updating its client bindings.
+/// The registry itself is never written by a port migration.
+pub(crate) fn with_client_routes<T>(
+    preview: bool,
+    action: impl FnOnce(&BTreeMap<String, String>) -> Result<T, String>,
+) -> Result<T, String> {
+    let path = registry_path().ok_or("cannot find a config directory")?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _guard = if preview {
+        try_lock_shared_registry_dir(dir)
+    } else {
+        Some(lock_registry_dir(dir, &path)?)
+    };
+    let (reg, _) = read_registry_document(&path)?;
+    action(&reg.agent_routes)
+}
+
 /// Runs a client reset under the registry lock, taken before the client
 /// locks as binding does. `reset` restores the client files and returns the
 /// agent routes their bindings replaced; those routes go back, or are

@@ -128,6 +128,40 @@ pub(super) fn restore(
     }
 }
 
+/// Keep assignments and comments exactly as the user left them, changing
+/// only the managed endpoint assignment after its old value is verified.
+pub(super) fn rewire(
+    installed: &[u8],
+    replacement: &[u8],
+    current: &[u8],
+) -> Result<Vec<u8>, String> {
+    let old = parse(installed, "recorded .env")?;
+    let new = parse(replacement, "new .env")?;
+    let current = parse(current, "current .env")?;
+    let old_base = old
+        .iter()
+        .find(|line| line.key == Some(BASE))
+        .and_then(value)
+        .ok_or("recorded endpoint missing")?;
+    let new_base = new
+        .iter()
+        .find(|line| line.key == Some(BASE))
+        .and_then(value)
+        .ok_or("new endpoint missing")?;
+    let mut out = String::new();
+    for line in current {
+        if line.key == Some(BASE) {
+            if value(&line) != Some(old_base) {
+                return Err("Gemini endpoint changed since connect".into());
+            }
+            out.push_str(&line.raw.replacen(old_base, new_base, 1));
+        } else {
+            out.push_str(&line.raw);
+        }
+    }
+    Ok(out.into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
