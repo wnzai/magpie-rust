@@ -47,6 +47,20 @@ pub struct ImportMagpieArgs {
     /// Overwrite existing providers in `magpie.json` when names collide.
     #[arg(long)]
     pub overwrite: bool,
+    /// Preview an online first import from one enabled Codex login. Select exact slugs.
+    #[arg(long, value_delimiter = ',', requires = "logins", conflicts_with_all = ["from", "no_logins", "no_visibility", "overwrite"])]
+    pub codex_models: Vec<String>,
+    /// Recheck the official catalog and commit the previewed Codex import.
+    #[arg(
+        long,
+        requires = "codex_models",
+        conflicts_with = "dry_run",
+        value_name = "REVISION"
+    )]
+    pub apply: Option<String>,
+    /// Undo an unchanged first Codex import offline.
+    #[arg(long, conflicts_with_all = ["codex_models", "apply", "from", "logins", "no_logins", "no_visibility", "overwrite", "dry_run"], value_name = "RECEIPT")]
+    pub undo: Option<String>,
     /// Print redacted machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
@@ -554,6 +568,9 @@ fn parse_magpie_providers(
 }
 
 pub fn run(args: ImportMagpieArgs, home: Option<PathBuf>) -> Result<(), String> {
+    if !args.codex_models.is_empty() || args.undo.is_some() {
+        return registry::import_codex(args);
+    }
     let source_path = match args.from {
         Some(p) => p,
         None => default_magpie_providers_path(home.as_deref())
