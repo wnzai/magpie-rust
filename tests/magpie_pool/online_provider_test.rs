@@ -423,6 +423,89 @@ async fn online_provider_test_applies_gateway_limits_and_rejects_ambiguous_profi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_provider_test_respects_imported_account_catalog() {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::Relaxed);
+            let data: Value = serde_json::from_slice(&to_bytes(req.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(data["model"], "fixture-model");
+            Json(json!({
+                "status":"completed", "model":"fixture-model",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixture-private-result"}]}],
+                "usage":{"input_tokens":12,"output_tokens":4}
+            }))
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = home.path().join("providers.json");
+    let first = "fixture-private-first";
+    let second = "fixture-private-second";
+    let account = |key: &str| format!("{:x}", Sha256::digest(key.as_bytes()))[..10].to_string();
+    fs::write(
+        &source,
+        json!([{
+            "id":"pool", "responses":url, "key":first, "keys":[{"key":second}],
+            "models":["fixture-model"],
+            "accountModels":{(account(first)):["fixture-model"],(account(second)):["fixture-model"]}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let imported = run_ok(
+        home.path(),
+        &[
+            "import-magpie",
+            "--from",
+            source.to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!imported.contains("fixture-private"));
+    let path = home.path().join(".config/magpie-rust/magpie.json");
+    let mut registry: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Before scoped imports the catalog is the only restriction. With scopes,
+    // simulate an editable catalog widened beyond the original account grant.
+    if registry["imported_scopes"]["pool"].is_object() {
+        registry["providers"]["pool"]["models"] = json!(["fixture-model", "excluded"]);
+        fs::write(path, registry.to_string()).unwrap();
+    }
+    let gateway = RunningGateway::start(home.path(), &[], &[]).await;
+    for slot in ["1", "2"] {
+        let rejected = probe(home.path(), "excluded", slot);
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 0);
+    let quota: Value =
+        serde_json::from_str(&run_ok(home.path(), &["quota", "--offline", "--json"], &[])).unwrap();
+    assert_eq!(quota["totals"]["requests"], 0);
+    let normal = http_client()
+        .post(gateway.url("/v1/responses"))
+        .json(&json!({"model":"pool/fixture-model","input":"ordinary request"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(normal.status().is_success());
+    let _ = normal.bytes().await.unwrap();
+    assert!(probe(home.path(), "fixture-model", "2").status.success());
+    assert_eq!(hits.load(Ordering::Relaxed), 2);
+    let quota: Value =
+        serde_json::from_str(&run_ok(home.path(), &["quota", "--offline", "--json"], &[])).unwrap();
+    assert_eq!(quota["totals"]["requests"], 2);
+    assert_eq!(quota["by_account"]["pool (key1/2)"]["requests"], 1);
+    assert_eq!(quota["by_account"]["pool (key2/2)"]["requests"], 1);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn online_provider_test_never_posts_to_legacy_gateway() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
