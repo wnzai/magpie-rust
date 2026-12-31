@@ -2267,6 +2267,7 @@ fn cool_subscription_member(
         provider,
         account,
         group,
+        None,
         reason,
         subscription_cooldown_ms(reason),
     );
@@ -3919,12 +3920,12 @@ fn routing_token_estimate(value: Option<&Value>, raw: &[u8]) -> u64 {
             if ch.is_ascii() {
                 ascii_run += 1;
             } else {
-                total += ((ascii_run + 3) / 4) as u64;
+                total += ascii_run.div_ceil(4) as u64;
                 ascii_run = 0;
                 total += 1;
             }
         }
-        total + ((ascii_run + 3) / 4) as u64
+        total + ascii_run.div_ceil(4) as u64
     }
     fn walk(v: &Value) -> u64 {
         match v {
@@ -5948,6 +5949,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             &cand_provider_name,
                             cand_ctx.account.as_deref(),
                             cand_group_name.as_deref(),
+                            model_scoped_422.then_some(cand_model.as_str()),
                             "quota_exhausted",
                             subscription_cooldown_ms("quota_exhausted"),
                         );

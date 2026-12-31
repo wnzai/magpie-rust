@@ -342,7 +342,7 @@ impl PrivacyVault {
         }
         let mut output = None;
         let mut copied_through = 0;
-        let mut scan = 0;
+        let mut scan = input.find('{')?;
         while let Some(rel) = input[scan..].find("{{") {
             let start = scan + rel;
             scan = start + 2;
@@ -2183,6 +2183,69 @@ pub fn protect_sse_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_text_without_braces_does_not_touch_vault() {
+        let vault = PrivacyVault::with_literals(vec!["private\"value".into()]);
+        assert_eq!(
+            vault.restore_text("无占位符🙂", false),
+            ("无占位符🙂".into(), false)
+        );
+        let (placeholder, count) = vault.redact_text("private\"value");
+        assert_eq!(count, 1);
+        for escape in [false, true] {
+            for input in [
+                "",
+                "plain UTF-8 猫🙂",
+                "closing }}",
+                "stray {",
+                "{{unknown}}",
+            ] {
+                assert_eq!(vault.restore_text(input, escape), (input.into(), false));
+            }
+        }
+        assert_eq!(vault.stats_json(true)["restored_count"], 0);
+        let input = format!("before 猫 {{ stray }} {placeholder} after");
+        assert_eq!(
+            vault.restore_text(&input, false),
+            (input.replace(&placeholder, "private\"value"), true)
+        );
+        assert_eq!(
+            vault.restore_text(&input, true),
+            (input.replace(&placeholder, "private\\\"value"), true)
+        );
+        assert_eq!(vault.stats_json(true)["restored_count"], 2);
+    }
+
+    #[test]
+    #[ignore = "manual release-mode microbenchmark"]
+    fn restore_text_microbenchmark() {
+        use std::{hint::black_box, time::Instant};
+        let vault = PrivacyVault::with_literals(vec!["run24-private".into()]);
+        let (placeholder, count) = vault.redact_text("run24-private");
+        assert_eq!(count, 1);
+        for (name, input) in [
+            ("plain-96", "a".repeat(96)),
+            ("plain-4096", "a".repeat(4096)),
+            (
+                "literal-braces",
+                format!("{} {{ literal }}", "a".repeat(96)),
+            ),
+            ("placeholder", format!("{} {placeholder}", "a".repeat(96))),
+        ] {
+            let mut samples: Vec<f64> = Vec::new();
+            let iterations = 150_000;
+            for _ in 0..9 {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    black_box(vault.restore_text(black_box(&input), black_box(false)));
+                }
+                samples.push(start.elapsed().as_nanos() as f64 / f64::from(iterations));
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("{name}: {:.2} ns/op (median of 9)", samples[4]);
+        }
+    }
 
     #[test]
     fn url_credentials_are_confined_to_authority() {

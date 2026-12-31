@@ -552,7 +552,7 @@ fn messages(instructions: Option<&V>, input: Option<&V>) -> Result<Vec<V>, Bridg
             .get("type")
             .and_then(V::as_str)
             .or_else(|| item.get("role").map(|_| "message"))
-            .ok_or_else(|| ("unsupported_responses_field", "input item is missing type"))?;
+            .ok_or(("unsupported_responses_field", "input item is missing type"))?;
         match typ {
             "message" => {
                 let role = item.get("role").and_then(V::as_str).unwrap_or("user");

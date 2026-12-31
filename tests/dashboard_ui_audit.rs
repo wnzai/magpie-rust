@@ -46,7 +46,7 @@ fn magpie_bin() -> &'static str {
 fn isolated_command(home: &Path) -> StdCommand {
     let mut cmd = StdCommand::new(magpie_bin());
     for (k, _) in std::env::vars() {
-        if k.starts_with("MAGPIE_RUST_") || k.starts_with("MAGPIE_LEDGER_") {
+        if k.to_ascii_uppercase().starts_with("MAGPIE_") {
             cmd.env_remove(k);
         }
     }
@@ -59,7 +59,12 @@ fn isolated_command(home: &Path) -> StdCommand {
     ] {
         cmd.env_remove(key);
     }
-    cmd.env("HOME", home).arg("--home").arg(home);
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .arg("--home")
+        .arg(home);
     cmd
 }
 
@@ -88,7 +93,13 @@ impl Gateway {
             .args(["--listen", "127.0.0.1:0"])
             .arg("--control-dir")
             .arg(ctrl)
-            .args(["--max-attempts", "3", "--max-task-requests", "40"])
+            .args([
+                "--max-attempts",
+                "3",
+                "--max-task-requests",
+                "40",
+                "--privacy",
+            ])
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -189,7 +200,7 @@ fn seed(home: &Path) {
             "--client",
             "claude",
             "--",
-            "/bin/echo",
+            magpie_bin(),
         ],
     );
 }
@@ -291,7 +302,7 @@ async fn dashboard_response_has_security_headers_clean_palette_and_safety_contro
     );
     assert!(html.contains(".account-slot{white-space:nowrap;flex:none"));
 
-    // Safety Controls panel: localized title, four scannable tiles, gate state hook.
+    // Safety Controls panel: localized title, five scannable tiles, gate state hook.
     for required in [
         "id=\"safety-card\"",
         "id=\"safety-kpis\"",
@@ -300,6 +311,7 @@ async fn dashboard_response_has_security_headers_clean_palette_and_safety_contro
         "id=\"gate-state\"",
         "data-gate=",
         "gateState",
+        "privacyGuard",
         "loopGuard",
         "requestBudget",
         "maxAttempts",
@@ -448,7 +460,8 @@ async fn hostile_names_in_live_api_data_are_escaped_by_the_dashboard() {
         "${esc(str(g.name))}",
         "${esc(str(tk.id))}",
         "${esc(route)}",
-        "${esc(str(cd.key))}",
+        "${esc(cd.provider)}",
+        "${esc([cooldownReason(cd),...scopes].join(\" · \"))}",
         "${esc(str(r.account))}",
         "${esc(str(b.name))}",
         "${esc(str(uq.group))}",
@@ -588,6 +601,7 @@ for (let i = 0; i < BAD.length; i++) {
   const budget = k => ({ name: k % 2 ? XSS_A : XSS_B, scope: XSS_B, unit: k % 2 ? "USD" : "tokens", used_percent: "bad", used: "oops", limit: null, reset_in_seconds: v(k) });
   const status = {
     gate: ["active", "paused", "open", "bogus", null, {}][i % 6],
+    privacy: { enabled: v(1), redacted_count: v(2), restored_count: v(3) },
     config: { max_identical_requests: v(1), duplicate_window_ms: v(2), max_task_requests: "NaN", max_attempts: {}, retries: [] },
     current_provider: sv(3), failover_count: v(4),
     providers: [{ name: XSS_A, protocol: sv(1), enabled: true, auth: "oauth", oauth: { provider: {}, status: [], plan: XSS_B, expires_in_seconds: "bad", refresh_health: { state: "degraded", last_error_code: {} } } }, null, "x"],
@@ -609,7 +623,7 @@ for (let i = 0; i < BAD.length; i++) {
   };
   const traces = [{ seq: 1, time_unix_ms: "bad", status: "bad", provider: {}, routed_model: [], request_model: XSS_A, client: {}, account: [], flags: "str", ttfb_ms: "x", duration_ms: {}, input_tokens: "NaN", cost_usd: "bad", reason: {} }, { seq: 2, status: 503, flags: [{}, null, "failover"], failover_from: {}, failover_reason: [] }];
   ctx.__set("quota", quota); ctx.__set("status", status); ctx.__set("traces", traces);
-  ctx.__set("cooldowns", [{ key: {}, provider: [], until_unix_ms: Date.now() + 5000 }, { key: XSS_A, until_unix_ms: "bad" }]);
+  ctx.__set("cooldowns", [{ key: {}, provider: [], until_unix_ms: Date.now() + 5000 }, { key: XSS_A, provider: XSS_A, reason: XSS_B, model: XSS_B, until_unix_ms: Date.now() + 5000 }]);
   for (const fn of ["renderQuota", "renderStatusPanels", "renderTraces", "renderCooldowns"]) {
     try { ctx[fn](); } catch (e) { fail.push(`case ${i} ${fn}: ${e && e.stack}`); }
   }
@@ -629,7 +643,7 @@ for (let i = 0; i < BAD.length; i++) {
   if (!/3 upstream attempts/.test(el("by-account").innerHTML) || !/cache rd 1 \/ cache wr 0/.test(el("by-account").innerHTML) || !/2 req/.test(el("by-account").innerHTML)) fail.push(`case ${i} account details missing`);
   if (el("by-account").innerHTML.includes("PRIVATE_ACCOUNT")) fail.push(`case ${i} account identity leaked`);
   if (!/task-item/.test(el("tasks").innerHTML)) fail.push(`case ${i} task rows missing`);
-  if ((el("safety-kpis").innerHTML.match(/class="kpi/g) || []).length !== 4) fail.push(`case ${i} safety tiles missing`);
+  if ((el("safety-kpis").innerHTML.match(/class="kpi/g) || []).length !== 5) fail.push(`case ${i} safety tiles missing`);
 }
 // A filtered response that omits by_account must clear the old card rather than
 // borrowing the full-period status fallback. Language changes must rerender slots.
@@ -678,6 +692,10 @@ async fn remote_pause_gate_reflects_in_status_and_blocks_requests() {
     fs::write(&gate, "paused 1").unwrap();
     let paused = wait_for_gate(&base, "paused").await;
     assert_eq!(paused["config"]["max_attempts"], 3);
+    assert_eq!(paused["config"]["max_task_input_bytes"], 8_388_608);
+    assert_eq!(paused["privacy"]["enabled"], true);
+    assert_eq!(paused["privacy"]["redacted_count"], 0);
+    assert_eq!(paused["privacy"]["restored_count"], 0);
     let blocked = c
         .post(gw.url("/v1/chat/completions"))
         .json(&json!({"model": "group/opus-pool", "messages": [{"role": "user", "content": "x"}]}))

@@ -91,10 +91,10 @@ async fn start(home: &Path, up: std::net::SocketAddr) -> Gw {
     let mut l = BufReader::new(c.stderr.take().unwrap()).lines();
     let a = timeout(Duration::from_secs(10), async {
         while let Some(x) = l.next_line().await.unwrap() {
-            if let Ok(v) = serde_json::from_str::<Value>(&x) {
-                if v["event"] == "listening" {
-                    return v["address"].as_str().unwrap().parse().unwrap();
-                }
+            if let Ok(v) = serde_json::from_str::<Value>(&x)
+                && v["event"] == "listening"
+            {
+                return v["address"].as_str().unwrap().parse().unwrap();
             }
         }
         panic!("gateway stopped")

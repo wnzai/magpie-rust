@@ -1094,6 +1094,25 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
             if matches!(fault, Fault::Budget422Stream) {
                 assert_eq!(cooled.len(), 1);
                 assert_eq!(cooled[0].0, "primary-key/sub-model");
+                let status: Value = client()
+                    .get(gw.url("/api/status"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(status["cooldowns"][0]["provider"], "primary-key");
+                assert_eq!(status["cooldowns"][0]["model"], SUB_MODEL);
+                assert_eq!(status["cooldowns"][0]["reason"], "quota_exhausted");
+                assert!(
+                    status["cooldowns"][0]["remaining_seconds"]
+                        .as_u64()
+                        .unwrap()
+                        > 0
+                );
             } else if matches!(fault, Fault::Budget422) {
                 assert_eq!(cooled.len(), 1);
                 assert_eq!(cooled[0].0, "primary-key");

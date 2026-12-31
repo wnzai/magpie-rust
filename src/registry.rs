@@ -540,14 +540,10 @@ impl GroupRule {
         {
             return false;
         }
-        if !self.agents.is_empty()
-            && !ctx
+        self.agents.is_empty()
+            || ctx
                 .agent
                 .is_some_and(|agent| self.agents.iter().any(|v| v.eq_ignore_ascii_case(agent)))
-        {
-            return false;
-        }
-        true
     }
 }
 
