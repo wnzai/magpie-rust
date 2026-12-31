@@ -4514,14 +4514,22 @@ pub fn responses_request_with_sessions_from_value(
                 "stateful field conversation cannot be translated without local session storage",
             ));
         }
-        (prev, conv, Some(store)) => store.expand_history(prev, conv).map_err(|code| {
-            if code == "invalid_responses_request" {
-                invalid()
-            } else {
-                (
+        (prev, conv, Some(store)) => store.expand_history(prev, conv).map_err(|err| {
+            use crate::sessions::HistoryError;
+            match err {
+                HistoryError::ConflictingIds => invalid(),
+                HistoryError::Missing => (
                     "unsupported_stateful_responses",
                     "previous_response_id was not found or expired in the local gateway session store",
-                )
+                ),
+                HistoryError::TooDeep => (
+                    "previous_response_chain_too_deep",
+                    "previous_response_id chain exceeds the local gateway limit of 64 ancestors",
+                ),
+                HistoryError::Cycle => (
+                    "invalid_responses_request",
+                    "previous_response_id chain contains a cycle",
+                ),
             }
         })?,
     };

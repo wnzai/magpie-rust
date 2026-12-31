@@ -7764,6 +7764,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let original_route = route;
     let route_owned = public_path(route).to_owned();
 
+    // Native Responses can succeed without ever using the local history.
+    let pending_responses_turn = pending_responses_turn.filter(|turn| {
+        turn.store_enabled
+            || turn.conversation_id.is_some()
+            || active_mode == Some(bridge::Mode::ResponsesToMessages)
+    });
     let (status, mut headers, body) = match upstream_outcome {
         UpstreamOutcome::BufferedJson {
             status,
