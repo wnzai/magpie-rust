@@ -41,13 +41,23 @@ impl Home {
         home
     }
     fn run(&self, args: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        self.run_at(args, None)
+    }
+    fn run_at(&self, args: &[&str], listen: Option<&str>) -> Output {
+        // The optional executable permits isolated runs when other Cargo builds
+        // share the same target directory and replace the top-level binary.
+        let bin = std::env::var_os("MAGPIE_RUST_TEST_BIN")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_magpie-rust").into());
+        let mut cmd = Command::new(bin);
         cmd.env_clear();
         // Windows needs these to start a process; they hold no user settings.
         for key in ["SystemRoot", "windir", "SystemDrive"] {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
             }
+        }
+        if let Some(addr) = listen {
+            cmd.env("MAGPIE_RUST_LISTEN", addr);
         }
         let out = cmd
             .env("HOME", &self.path)
@@ -325,5 +335,233 @@ fn profile_use_records_the_routes_it_replaced() {
     assert_eq!(
         h.doc()["profiles"]["fast"]["agent_routes"],
         json!({"claude": "demo/new", "codex": "demo/gpt"})
+    );
+}
+
+const OLD_LISTEN: &str = "127.0.0.1:39181";
+const NEW_LISTEN: &str = "127.0.0.1:39182";
+
+fn bind_at(h: &Home, agent: &str, model: &str, addr: &str) {
+    let out = h.run_at(&[agent, model], Some(addr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn move_args() -> [&'static str; 6] {
+    ["rewire", "--from", OLD_LISTEN, "--to", NEW_LISTEN, "--json"]
+}
+
+#[test]
+fn rewire_preview_and_move_preserve_routes_backups_and_user_edits() {
+    let h = Home::new();
+    let codex = h.path.join(".codex/config.toml");
+    let custom = b"# personal provider\nmodel_provider = 'personal'\n[model_providers.personal]\nname = 'Personal'\nbase_url = 'http://127.0.0.1:1/v1'\nwire_api = 'responses'\n";
+    fs::write(&codex, custom).unwrap();
+    let config = h.path.join(".claude/settings.json");
+    let opencode = h.path.join(".config/opencode/opencode.jsonc");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(
+        &opencode,
+        b"{\n  // user note\n  \"theme\": \"system\",\n}\n",
+    )
+    .unwrap();
+    let gemini = h.path.join(".gemini/.env");
+    fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+    fs::write(&gemini, b"# personal\nUSER_VALUE=yes\n").unwrap();
+    h.ok(&["claude", "demo/old", "--no-wire"]);
+    bind_at(&h, "claude", "demo/new", OLD_LISTEN);
+    bind_at(&h, "codex", "demo/gpt", OLD_LISTEN);
+    bind_at(&h, "opencode", "demo/third", OLD_LISTEN);
+    bind_at(&h, "gemini", "demo/old", OLD_LISTEN);
+    let profile = codex.with_file_name("magpie-rust.config.toml");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    doc["userNote"] = json!(format!("http://{OLD_LISTEN}"));
+    fs::write(&config, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let mut env = fs::read(&gemini).unwrap();
+    env.extend_from_slice(b"# added while connected\nOTHER=kept\n");
+    fs::write(&gemini, env).unwrap();
+    let before = h.snapshot();
+    let mut preview = move_args().to_vec();
+    preview.push("--dry-run");
+    let data: Value = serde_json::from_str(&h.ok(&preview)).unwrap();
+    assert_eq!(
+        data["clients"],
+        json!([
+            "claude",
+            "codex-profile",
+            "opencode",
+            "gemini",
+            "gemini-env"
+        ])
+    );
+    assert_eq!(h.snapshot(), before);
+    let moved: Value = serde_json::from_str(&h.ok(&move_args())).unwrap();
+    assert_eq!(moved["clients"], data["clients"]);
+    assert_eq!(fs::read(&codex).unwrap(), custom);
+    assert!(fs::read_to_string(&profile).unwrap().contains(NEW_LISTEN));
+    assert!(fs::read_to_string(&opencode).unwrap().contains(NEW_LISTEN));
+    assert!(fs::read_to_string(&gemini).unwrap().contains(NEW_LISTEN));
+    assert!(fs::read_to_string(&gemini).unwrap().contains("OTHER=kept"));
+    let doc: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(
+        doc["env"]["ANTHROPIC_BASE_URL"],
+        format!("http://{NEW_LISTEN}")
+    );
+    assert_eq!(doc["env"]["ANTHROPIC_MODEL"], "demo/new");
+    assert_eq!(doc["userNote"], format!("http://{OLD_LISTEN}"));
+    for (path, bytes) in before {
+        if path.ends_with("magpie.json") || path.to_string_lossy().ends_with(".magpie-rust.bak") {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+    let after = h.snapshot();
+    let repeated: Value = serde_json::from_str(&h.ok(&move_args())).unwrap();
+    assert_eq!(repeated["clients"], json!([]));
+    assert_eq!(h.snapshot(), after);
+    h.ok(&["reset"]);
+    assert_eq!(h.routes(), routes(&[("claude", "demo/old")]));
+    assert_eq!(fs::read(&codex).unwrap(), custom);
+    assert!(!profile.exists());
+    let doc: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(doc["userNote"], format!("http://{OLD_LISTEN}"));
+    assert_eq!(
+        doc["env"]["ANTHROPIC_BASE_URL"],
+        "https://relay.example.invalid"
+    );
+    assert!(fs::read_to_string(&gemini).unwrap().contains("OTHER=kept"));
+    assert!(!fs::read_to_string(&gemini).unwrap().contains(NEW_LISTEN));
+}
+
+#[test]
+fn rewire_conflicts_leave_every_binding_and_registry_unchanged() {
+    let h = Home::new();
+    bind_at(&h, "claude", "demo/new", OLD_LISTEN);
+    bind_at(&h, "codex", "demo/gpt", OLD_LISTEN);
+    let codex = h.path.join(".codex/config.toml");
+    let original = fs::read(&codex).unwrap();
+    let changed = String::from_utf8(original.clone())
+        .unwrap()
+        .replace(OLD_LISTEN, "127.0.0.1:1");
+    fs::write(&codex, changed).unwrap();
+    let before = h.snapshot();
+    assert!(!h.run(&move_args()).status.success());
+    assert_eq!(h.snapshot(), before);
+    fs::write(&codex, original).unwrap();
+    h.ok(&["codex", "demo/third", "--no-wire"]);
+    let before = h.snapshot();
+    assert!(!h.run(&move_args()).status.success());
+    assert_eq!(h.snapshot(), before);
+}
+
+#[test]
+fn rewire_only_matches_this_registry_and_exact_old_address() {
+    let h = Home::new();
+    bind_at(&h, "claude", "demo/new", OLD_LISTEN);
+    bind_at(&h, "codex", "demo/gpt", OLD_LISTEN);
+    bind_at(&h, "opencode", "demo/third", "127.0.0.1:39183");
+    let codex = h.path.join(".codex/config.toml.magpie-rust.json");
+    let other = Home::new();
+    bind_at(&other, "codex", "demo/gpt", OLD_LISTEN);
+    let foreign: Value = serde_json::from_slice(
+        &fs::read(other.path.join(".codex/config.toml.magpie-rust.json")).unwrap(),
+    )
+    .unwrap();
+    let mut marker: Value = serde_json::from_slice(&fs::read(&codex).unwrap()).unwrap();
+    marker["registry_owner"] = foreign["registry_owner"].clone();
+    fs::write(&codex, serde_json::to_vec(&marker).unwrap()).unwrap();
+    let before = h.snapshot();
+    let data: Value = serde_json::from_str(&h.ok(&move_args())).unwrap();
+    assert_eq!(data["clients"], json!(["claude"]));
+    assert_eq!(data["skipped"], json!(["codex", "opencode"]));
+    for (path, bytes) in before {
+        if !path.starts_with(h.path.join(".claude")) {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn rewire_legacy_requires_explicit_ownership_confirmation_and_matching_route() {
+    let h = Home::new();
+    bind_at(&h, "claude", "demo/new", OLD_LISTEN);
+    let mut marker: Value = serde_json::from_slice(&fs::read(h.marker()).unwrap()).unwrap();
+    marker.as_object_mut().unwrap().remove("registry_owner");
+    fs::write(h.marker(), serde_json::to_vec(&marker).unwrap()).unwrap();
+    let before = h.snapshot();
+    assert!(h.fails(&move_args()).contains("--adopt-legacy"));
+    assert_eq!(h.snapshot(), before);
+    let mut adopt = move_args().to_vec();
+    adopt.push("--adopt-legacy");
+    assert!(h.run(&adopt).status.success());
+    let moved: Value = serde_json::from_slice(&fs::read(h.marker()).unwrap()).unwrap();
+    assert_eq!(moved["listen"], NEW_LISTEN);
+    assert!(moved["registry_owner"].is_string());
+    assert_eq!(moved["route"], marker["route"]);
+    h.ok(&["reset"]);
+    assert!(h.routes().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn rewire_readonly_marker_preflight_leaves_other_bindings_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new();
+    bind_at(&h, "claude", "demo/new", OLD_LISTEN);
+    bind_at(&h, "codex", "demo/gpt", OLD_LISTEN);
+    let marker = h.path.join(".codex/config.toml.magpie-rust.json");
+    let mode = fs::metadata(&marker).unwrap().permissions();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o400)).unwrap();
+    let before = h.snapshot();
+    let out = h.run(&move_args());
+    fs::set_permissions(&marker, mode).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(h.snapshot(), before);
+}
+
+#[test]
+fn rewire_keeps_edits_to_normal_codex_toml_and_opencode_jsonc() {
+    let h = Home::new();
+    bind_at(&h, "codex", "demo/gpt", OLD_LISTEN);
+    let codex = h.path.join(".codex/config.toml");
+    let text = fs::read_to_string(&codex).unwrap();
+    let text = text.replacen(
+        "# Magpie-Rust managed endpoint\n",
+        "# Magpie-Rust managed endpoint\n# later user comment\n",
+        1,
+    );
+    fs::write(&codex, text.as_bytes()).unwrap();
+    let opencode = h.path.join(".config/opencode/opencode.jsonc");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    fs::write(
+        &opencode,
+        b"{\n  // user note\n  \"theme\": \"system\",\n}\n",
+    )
+    .unwrap();
+    bind_at(&h, "opencode", "demo/third", OLD_LISTEN);
+    let raw = fs::read_to_string(&opencode).unwrap();
+    let raw = raw.replacen("// user note", "// user note\n  // later comment", 1);
+    fs::write(&opencode, raw.as_bytes()).unwrap();
+    h.ok(&move_args());
+    assert_eq!(
+        fs::read_to_string(&codex).unwrap(),
+        text.replace(OLD_LISTEN, NEW_LISTEN)
+    );
+    assert_eq!(
+        fs::read_to_string(&opencode).unwrap(),
+        raw.replace(OLD_LISTEN, NEW_LISTEN)
+    );
+    h.ok(&["reset"]);
+    assert!(
+        fs::read_to_string(codex)
+            .unwrap()
+            .contains("# later user comment")
+    );
+    assert!(
+        fs::read_to_string(opencode)
+            .unwrap()
+            .contains("// later comment")
     );
 }

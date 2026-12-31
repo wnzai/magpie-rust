@@ -255,6 +255,52 @@ pub(super) fn restore(
     Ok(Restored::Write(text.into_bytes()))
 }
 
+/// Replace the one endpoint in an edited, verified Codex configuration,
+/// retaining the value decoration and all unrelated TOML content.
+pub(super) fn rewire(
+    target: bool,
+    installed: &[u8],
+    replacement: &[u8],
+    current: &[u8],
+) -> Result<Vec<u8>, String> {
+    fn endpoint(doc: &DocumentMut, target: bool) -> Option<&str> {
+        let item = if target {
+            entry(doc).ok()??.as_table_like()?.get("base_url")?
+        } else {
+            doc.get("openai_base_url")?
+        };
+        item.as_str()
+    }
+    let (old, _) = parse(installed, "recorded config")?;
+    let (new, _) = parse(replacement, "new config")?;
+    let (mut cur, crlf) = parse(current, "current config")?;
+    let before = endpoint(&old, target).ok_or("recorded endpoint missing")?;
+    let after = endpoint(&new, target).ok_or("new endpoint missing")?;
+    if endpoint(&cur, target) != Some(before) {
+        return Err("Codex endpoint changed since connect".into());
+    }
+    let slot = if target {
+        cur.get_mut(PROVIDERS)
+            .and_then(Item::as_table_like_mut)
+            .and_then(|table| table.get_mut(ENTRY))
+            .and_then(Item::as_table_like_mut)
+            .and_then(|table| table.get_mut("base_url"))
+    } else {
+        cur.get_mut("openai_base_url")
+    }
+    .and_then(Item::as_value_mut)
+    .ok_or("Codex endpoint changed")?;
+    let decor = slot.decor().clone();
+    *slot = Value::from(after);
+    *slot.decor_mut() = decor;
+    let text = super::apply_line_endings(cur.to_string(), crlf);
+    let (check, _) = parse(text.as_bytes(), "rewired config")?;
+    if endpoint(&check, target) != Some(after) {
+        return Err("cannot safely replace the Codex endpoint".into());
+    }
+    Ok(text.into_bytes())
+}
+
 /// Removes a top-level key and moves the comments above it to whatever
 /// follows: the next key, else the first table, else the end of the file.
 fn remove_keeping_comments(doc: &mut DocumentMut, name: &str) {

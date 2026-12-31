@@ -294,6 +294,31 @@ you need:
    旧备份如果缺少路由记录，会提示并保留现有路由，仍可还原客户端文件。
    遇到配置冲突会整批停止。订阅、供应商和用量记录都会保留。
 
+   To move existing client bindings to a new loopback listener, first close
+   the clients and start your own gateway at the new address. Preview the
+   exact old address, review the selected bindings, then apply the same move:
+
+   ```sh
+   magpie-rust rewire --from 127.0.0.1:8787 --to 127.0.0.1:8788 --dry-run
+   magpie-rust rewire --from 127.0.0.1:8787 --to 127.0.0.1:8788
+   ```
+
+   `rewire` updates the built-in clients' verified managed settings together
+   (including both Gemini files and the separate Codex profile). It keeps the
+   original backups, models, gateway routes and unrelated settings, and leaves
+   bindings for other addresses or registries alone. A conflict stops the
+   batch, including edits to the generated Codex profile itself. The preview
+   checks content without writing; apply checks permissions and rechecks under
+   lock. Use `--json` for client names and addresses only. The listener and
+   gateway configuration are not changed by this command.
+
+   Markers created before registry ownership was recorded require explicit
+   confirmation. If you have verified they belong to this registry, add
+   `--adopt-legacy` to preview and apply. The saved route must match the current
+   registry route and the old binding must still be verifiable from its backup.
+   Markers without route history must be rebound individually. Existing markers
+   owned by another registry are skipped even with this flag.
+
    Stop the background
    gateway with `magpie-rust down` only if you started it for this trial and no other clients are using it.
 
