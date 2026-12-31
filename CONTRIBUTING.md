@@ -68,23 +68,32 @@ screen. To build installers headless, run `npx tauri build --ci` from `app/`.
 ## Release steps
 
 1. Bump the version in `Cargo.toml`, `app/package.json`, `app/package-lock.json`,
-   `app/src-tauri/Cargo.toml`, `app/src-tauri/tauri.conf.json`, `scripts/install.sh`,
-   the website, and the eight READMEs. Record a fresh measurement with its
-   environment in `docs/benchmarks.json` under `local_build`. Keep historical
-   comparison figures tied to their published sources. In
-   `mobile/android/AndroidManifest.xml`, match `android:versionName` and
-   increment `android:versionCode` by one. Add `docs/releases/vX.Y.Z.md`,
-   update `CHANGELOG.md`, and refresh `Cargo.lock` files.
-   Keep README download headings, installer commands and binary links pinned to the last verified release.
-2. Merge the release PR after CI passes, then tag `main`:
-   `git tag vX.Y.Z && git push origin vX.Y.Z`.
+   `app/src-tauri/Cargo.toml`, `app/src-tauri/tauri.conf.json`, and `scripts/install.sh`.
+   Record a fresh measurement with its environment in `docs/benchmarks.json`
+   under `local_build`; keep historical comparison figures tied to their sources.
+   Match `android:versionName`, increment `android:versionCode`, add the release
+   notes, update `CHANGELOG.md`, and refresh `Cargo.lock` files. The eight README
+   download sections and site downloads on `main` stay on the last verified release.
+2. Once the release prep PR has merged, prepare a release candidate commit on
+   top of the green release base. Update the eight README download sections and
+   website installer/download references to the candidate tag and update the site
+   test expectations. Keep that commit off `main` while assets are unpublished.
+   Run `python3 -IB scripts/readme_release.py --check-tag vX.Y.Z` and the site tests
+   at the candidate SHA. After independent review of that exact snapshot, green
+   checks on the release base and clearance of any release blockers, a maintainer
+   tags the reviewed candidate SHA (not whatever is at `main`):
+   `git tag -a vX.Y.Z <reviewed-sha> -m "Release vX.Y.Z" && git push origin vX.Y.Z`.
+   The Release workflow checks the tagged docs offline before building; branch
+   and PR CI still checks public README assets against GitHub Releases.
 3. Wait for the Release workflow to create the GitHub Release, then run
    `scripts/release-apk.sh vX.Y.Z` on the offline signing machine (see
-   [SIGNING.md](mobile/android/SIGNING.md)).
-4. Confirm the `android-apk` verification job, the Homebrew tap update
-   (`wnzai/homebrew-tap`), and the Pages deployment.
-
-5. Run `python3 -B scripts/readme_release.py --promote` on main and submit the README changes as a follow-up PR. If assets are pending, retry after upload. CI checks public assets independently.
+   [SIGNING.md](mobile/android/SIGNING.md)). Confirm `android-apk` verification
+   and the Homebrew tap update (`wnzai/homebrew-tap`).
+4. Submit the candidate's documentation changes to `main` in a follow-up PR
+   after asset verification. Pages deploys from `main` only after it independently
+   confirms the referenced assets are public. Verify the live Pages deployment
+   and spot-check the installer commands on the exact public tag and the homepage.
+   Do not move old tags or replace stable assets to correct historical docs.
 
 PRs are welcome, including reports with a minimal plugin reproduction. In release notes, describe what changed for users, link the relevant PRs and call out any remaining limitations.
 

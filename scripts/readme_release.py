@@ -1,4 +1,4 @@
-"""Check public README pins or promote them after the offline APK upload."""
+"""Check public README pins, promote them, or preflight an unpublished release tag."""
 import argparse
 import os
 import re
@@ -11,6 +11,49 @@ REPO = gate["DEFAULT_REPO"]
 BASE = f"https://github.com/{REPO}/releases/"
 RAW = f"https://raw.githubusercontent.com/{REPO}/"
 TAG = r"v\d+\.\d+\.\d+"
+README_NAMES = {"README.md", *(f"README.{lang}.md" for lang in
+                              ("de", "es", "fr", "ja", "ko", "zh-CN", "zh-TW"))}
+INSTALL_MODES = {
+    **dict.fromkeys(README_NAMES, ("", "", "", "--desktop ")),
+    "site/index.html": ("", "--desktop "),
+    "site/languages.js": ("", "--desktop "),
+}
+
+
+def check_installers(text, name, tag):
+    # Count all script references, not just valid commands: a typo, missing tag
+    # argument, or unpinned branch URL must not silently escape the check.
+    command = (rf"curl -fsSL {re.escape(RAW + tag)}/scripts/install\.sh"
+               rf" \| sh -s -- (--desktop )?{re.escape(tag)}(?=$|[\s`\"'<])")
+    modes = re.findall(command, text)
+    if sorted(modes) != list(INSTALL_MODES[name]) or text.count("scripts/install.sh") != len(modes):
+        raise ValueError(f"expected CLI and Desktop installers pinned to {tag} "
+                         "in both the script URL and the argument")
+
+
+def check_tag(root, tag, code):
+    """Validate the actual checkout; do not promote files or check unpublished assets."""
+    problems = []
+    for name in sorted(INSTALL_MODES):
+        try:
+            text = (root / name).read_text(encoding="utf-8")
+            check_installers(text, name, tag)
+            if name in README_NAMES:
+                validate(text, tag, code)
+            else:
+                downloads = re.findall(re.escape(BASE) + r"download/([^/\s]+)/", text)
+                apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
+                names = re.findall(re.escape(BASE) + r"download/[^/\s]+/([^\"'\s)]+)", text)
+                if (set(downloads) != {tag} or names.count(apk) < 1
+                        or any(name.startswith("magpie-rust-android-") and name != apk
+                               and name != apk + ".sha256" for name in names)):
+                    raise ValueError(f"active downloads and Android filename must target {tag} vc{code}")
+        except OSError as error:
+            problems.append(f"{name}: {error.strerror}")
+        except ValueError as error:
+            problems.append(f"{name}: {error}")
+    if problems:
+        raise ValueError("\n".join(problems))
 
 
 def validate(text, tag, code):
@@ -93,14 +136,25 @@ def check(files, target=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--promote", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--promote", action="store_true")
+    mode.add_argument("--check-tag", metavar="TAG", help="validate a candidate snapshot offline")
     args = parser.parse_args()
-    files = {path.name: path.read_text() for path in ROOT.glob("README*.md")}
     target = None
-    if args.promote:
-        version = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
-        manifest = (ROOT / "mobile/android/AndroidManifest.xml").read_text()
+    if args.promote or args.check_tag is not None:
+        version = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"), re.M)[1]
+        manifest = (ROOT / "mobile/android/AndroidManifest.xml").read_text(encoding="utf-8")
         target = ("v" + version, re.search(r'android:versionCode="(\d+)"', manifest)[1])
+    if args.check_tag is not None:
+        if not re.fullmatch(TAG, args.check_tag) or args.check_tag != target[0]:
+            parser.error(f"release tag must match the stable Cargo version {target[0]}")
+        try:
+            check_tag(ROOT, *target)
+        except ValueError as error:
+            parser.exit(1, f"{error}\n")
+        print(f"Install documentation matches {args.check_tag} (offline)")
+        raise SystemExit(0)
+    files = {path.name: path.read_text() for path in ROOT.glob("README*.md")}
     for name, text in check(files, target).items():
         if files[name] != text:
             (ROOT / name).write_text(text)

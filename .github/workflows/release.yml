@@ -17,12 +17,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  install_docs:
+    if: inputs.tag == ''
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify the tag's install documentation before building
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 -IB scripts/readme_release.py --check-tag "$RELEASE_TAG"
+
   desktop:
+    needs: install_docs
     if: inputs.tag == ''
     uses: ./.github/workflows/desktop.yml
 
   build:
     name: Build and test ${{ matrix.target }}
+    needs: install_docs
     if: inputs.tag == ''
     runs-on: ${{ matrix.runner }}
     strategy:
