@@ -529,7 +529,9 @@ function renderCooldowns(){
   }).join("");
   let expired=false;
   for(const el of document.querySelectorAll(".prov-cd[data-until]")){
-    if(Number(el.dataset.until)<=now)expired=true;
+    const rem=Number(el.dataset.until)-now;
+    if(rem<=0)expired=true;
+    else{const tm=el.querySelector("time");if(tm)tm.textContent=fmtSec(Math.ceil(rem/1000));}
   }
   if(expired)renderStatusPanels();
 }
@@ -710,11 +712,12 @@ function renderStatusPanels(){
       const oa=oauthBadgeParts(p);
       const cooling=p.enabled?active.filter(cd=>cd.provider===p.name):[];
       const blocked=providerBlocked(p.name);
-      const cdUntil=Math.min(...cooling.map(cd=>num(cd.until_unix_ms)));
+      const cdUntil=cooling.length?Math.min(...cooling.map(cd=>num(cd.until_unix_ms))):0;
+      const cdSec=cdUntil?Math.max(1,Math.ceil((cdUntil-now)/1000)):0;
       const authLabel=oa?t("subscription"):p.auth==="passthrough"?t("passthroughAuth"):t("apiKey");
       const apiHealth=p.auth==="api-key"?(p.api_key_configured?["ok",t("keyConfigured")]:["warn",t("keyMissing")]):null;
       const isServing=Boolean(p.enabled&&(hasCurrentProv?st.current_provider===p.name:fallbackName===p.name));
-      const dotCls=!p.enabled?"":cooling.length?"warn":oa?(oa.hState==="relogin_required"?"err":oa.hState==="degraded"?"warn":oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):apiHealth?.[0]||"";
+      const dotCls=!p.enabled?"":cdUntil?"warn":oa?(oa.hState==="relogin_required"?"err":oa.hState==="degraded"?"warn":oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):apiHealth?.[0]||"";
       const healthTag=oa?(oa.hState==="relogin_required"?`<span class="tag err">${esc(t("relogin"))}</span>`:oa.hState==="degraded"?`<span class="tag warn">${esc(oa.hLabel)}</span>`:""):"";
       const totTok=tokOf(u);
       const meta=[];
@@ -727,7 +730,7 @@ function renderStatusPanels(){
         meta.push(`${t("total")} ${fmtTok(totTok)} (in ${fmtTok(u.input_tokens)} / out ${fmtTok(u.output_tokens)} / rd ${fmtTok(u.cache_read_tokens)}) · ${cost(u)}`);
       }
       const cmdHtml=oa&&oa.cmdHint?`<code class="prov-cmd">${esc(oa.cmdHint)}</code>`:"";
-      return `<div class="prov-item" data-provider="${esc(str(p.name))}"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(str(p.name))}</strong><span class="small muted mono">${esc(str(p.protocol))}</span><span class="tag">${esc(authLabel)}${oa?` · ${esc(oa.kind)}`:""}</span>${oa?.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:`${oa?`<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>${healthTag}`:apiHealth?`<span class="tag ${apiHealth[0]}">${esc(apiHealth[1])}</span>`:""}${cooling.length?`<span class="tag warn prov-cd" data-until="${cdUntil}">${t(blocked?"cooldown":"partialCooldown")}</span>`:""}${isServing?`<span class="tag blue prov-serving">${t("serving")}</span>`:""}`}<span class="small muted mono push">${Math.round(num(u.requests))} req${num(u.status_429)||num(u.status_503)?` · <span class="tag err">${Math.round(num(u.status_429))}×429 ${Math.round(num(u.status_503))}×503</span>`:""}</span></div>${(meta.length||cmdHtml)?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}${cmdHtml}</div>`:""}</div>`;
+      return `<div class="prov-item" data-provider="${esc(str(p.name))}"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(str(p.name))}</strong><span class="small muted mono">${esc(str(p.protocol))}</span><span class="tag">${esc(authLabel)}${oa?` · ${esc(oa.kind)}`:""}</span>${oa?.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:`${oa?`<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>${healthTag}`:apiHealth?`<span class="tag ${apiHealth[0]}">${esc(apiHealth[1])}</span>`:""}${cdUntil?`<span class="tag warn prov-cd" data-until="${cdUntil}">${t(blocked?"cooldown":"partialCooldown")} · <time>${fmtSec(cdSec)}</time></span>`:""}${isServing?`<span class="tag blue prov-serving">${t("serving")}</span>`:""}`}<span class="small muted mono push">${Math.round(num(u.requests))} req${num(u.status_429)||num(u.status_503)?` · <span class="tag err">${Math.round(num(u.status_429))}×429 ${Math.round(num(u.status_503))}×503</span>`:""}</span></div>${(meta.length||cmdHtml)?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}${cmdHtml}</div>`:""}</div>`;
     }).join("");
     $("groups").innerHTML=groups.map(g=>{
       const targets=arr(g.targets);

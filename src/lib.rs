@@ -1674,7 +1674,14 @@ async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Re
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let client = observability::normalize_client(&agent, ua.as_deref()).to_owned();
-    let task = task::label(request.headers()).ok().flatten();
+    let task = task::label(request.headers()).ok().flatten().map(|id| {
+        let reg = state.registry.snapshot();
+        if state.privacy_enabled(&reg) {
+            state.privacy.redact_display(&id)
+        } else {
+            id
+        }
+    });
     let response = gate::forward(Arc::clone(&state), request).await;
     if response
         .extensions()
@@ -4286,8 +4293,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     }
 
     let caller_scope = task::caller_scope(&parts.headers, authenticated_caller.as_ref());
+    let privacy_on_entry = state.privacy_enabled(&reg_snap);
     let task_key = match task::label(&parts.headers) {
-        Ok(label) => label.map(|id| task::scoped_id(&caller_scope, id)),
+        Ok(label) => label.map(|id| {
+            let display = if privacy_on_entry {
+                state.privacy.redact_display(&id)
+            } else {
+                id.clone()
+            };
+            task::scoped_id_with_display(&caller_scope, &id, display)
+        }),
         Err(()) => {
             let reason = "invalid_task_id";
             log(route, REJECTED, 0, 0, Some(reason));

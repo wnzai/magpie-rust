@@ -106,6 +106,12 @@ impl TraceEntry {
     pub fn is_error(&self) -> bool {
         self.status >= 400 || self.blocked || self.flags.iter().any(|f| f == "incomplete_stream")
     }
+
+    pub fn redact_for_display(&mut self, vault: &crate::privacy::PrivacyVault) {
+        if let Some(task) = self.task.as_deref() {
+            self.task = Some(vault.redact_display(task));
+        }
+    }
 }
 
 pub struct TraceStart {
@@ -847,7 +853,15 @@ pub async fn handler(
     };
     let config = &state.config;
     let now = crate::share::now_unix_ms();
-    let (requests, latency) = state.requests.json();
+    let privacy = state
+        .privacy_enabled(&registry)
+        .then_some(state.privacy.as_ref());
+    let (mut requests, latency) = state.requests.json();
+    if let Some(vault) = privacy {
+        for entry in &mut requests {
+            entry.redact_for_display(vault);
+        }
+    }
     let (in_flight, in_flight_breakdown) = state.in_flight.snapshot();
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
@@ -904,7 +918,7 @@ pub async fn handler(
         },
         "upstream": state.health.first().map(|health| health.json()),
         "latency": latency,
-        "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes),
+        "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes, privacy),
         "recent_requests": requests,
         "in_flight": in_flight,
         "in_flight_breakdown": in_flight_breakdown,
@@ -924,7 +938,7 @@ pub async fn handler(
         "budgets": budgets,
         "extensions": extensions,
         "sessions": state.sessions.stats_json(),
-        "privacy": state.privacy.stats_json(state.privacy_enabled(&registry)),
+        "privacy": state.privacy.stats_json(privacy.is_some()),
         "share": {
             "enabled": share_active,
             "require_key_local": require_local,
@@ -960,7 +974,10 @@ pub async fn quota_handler(
         .as_deref()
         .is_some_and(|f| f.eq_ignore_ascii_case("csv"))
     {
-        let csv = ledger::export_csv(window, &snap, false, false, false);
+        let privacy = state
+            .privacy_enabled(&registry)
+            .then_some(state.privacy.as_ref());
+        let csv = ledger::export_csv_with_privacy(window, &snap, false, false, false, privacy);
         return (
             [
                 (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -1053,7 +1070,12 @@ pub async fn recent_handler(
     }
     let limit = query.limit.unwrap_or(20);
     let errors_only = query.errors_only.unwrap_or(false);
-    let (events, latest_seq) = state.requests.list(limit, query.after, errors_only);
+    let (mut events, latest_seq) = state.requests.list(limit, query.after, errors_only);
+    if state.privacy_enabled(&registry) {
+        for entry in &mut events {
+            entry.redact_for_display(&state.privacy);
+        }
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
@@ -1084,7 +1106,12 @@ pub async fn events_handler(
     let limit = query.limit.unwrap_or(20);
     let errors_only = query.errors_only.unwrap_or(false);
     if !wants_sse {
-        let (events, latest_seq) = state.requests.list(limit, query.after, errors_only);
+        let (mut events, latest_seq) = state.requests.list(limit, query.after, errors_only);
+        if state.privacy_enabled(&registry) {
+            for entry in &mut events {
+                entry.redact_for_display(&state.privacy);
+            }
+        }
         return (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({
@@ -1107,7 +1134,7 @@ pub async fn events_handler(
         errors_only,
     );
     let shutdown = state.shutdown.clone();
-    let stream = sse_trace_stream(subscription, errors_only)
+    let stream = sse_trace_stream(subscription, errors_only, Some(Arc::clone(&state)))
         .take_until(async move { shutdown.cancelled().await });
     Sse::new(stream)
         .keep_alive(
@@ -1121,12 +1148,13 @@ pub async fn events_handler(
 fn sse_trace_stream(
     subscription: TraceSubscription,
     errors_only: bool,
+    state: Option<Arc<Gateway>>,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
     async_stream::stream! {
         let TraceSubscription { replay, mut live, mut after } = subscription;
         let mut initial = replay.into_iter();
         loop {
-            let event = match initial.next() {
+            let mut event = match initial.next() {
                 Some(event) => event,
                 None => match live.recv().await {
                     Ok(event) => event,
@@ -1136,6 +1164,11 @@ fn sse_trace_stream(
             };
             if event.id <= after || (errors_only && !event.trace.is_error()) {
                 continue;
+            }
+            if let Some(gw) = state.as_ref()
+                && gw.privacy_enabled(&gw.registry.snapshot())
+            {
+                event.trace.redact_for_display(&gw.privacy);
             }
             if let Ok(data) = serde_json::to_string(&event.trace) {
                 after = event.id;
@@ -1638,7 +1671,7 @@ mod tests {
     }
 
     async fn read_trace_events(subscription: TraceSubscription) -> Vec<(u64, u64)> {
-        let body = Sse::new(sse_trace_stream(subscription, false))
+        let body = Sse::new(sse_trace_stream(subscription, false, None))
             .into_response()
             .into_body();
         let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();

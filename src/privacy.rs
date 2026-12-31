@@ -237,6 +237,68 @@ impl PrivacyVault {
         }
     }
 
+    fn placeholder_for_display(&self, out: &mut String, kind: SecretKind, raw: &str) {
+        let kidx = kind.idx();
+        {
+            let inner = self.inner.read().expect("privacy vault poisoned");
+            if let Some(existing) = inner.forward[kidx].get(raw) {
+                out.push_str(existing);
+                return;
+            }
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(self.salt);
+        hasher.update(kind.tag().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(raw.as_bytes());
+        let digest = hasher.finalize();
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "{{{{{}_{:02x}{:02x}{:02x}{:02x}}}}}",
+            kind.tag(),
+            digest[0],
+            digest[1],
+            digest[2],
+            digest[3]
+        );
+    }
+
+    fn redact_display_if_changed(&self, input: &str) -> Option<String> {
+        if input.len() < 6 && self.literals.is_empty() {
+            return None;
+        }
+        let spans = find_sensitive_spans(input, &self.literals, 0);
+        if spans.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        let mut changed = false;
+        for (start, end, kind) in spans {
+            if start < cursor {
+                continue;
+            }
+            out.push_str(&input[cursor..start]);
+            self.placeholder_for_display(&mut out, kind, &input[start..end]);
+            cursor = end;
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+        out.push_str(&input[cursor..]);
+        Some(out)
+    }
+
+    /// Redacts sensitive patterns and configured literals for observability surfaces
+    /// (such as task IDs in `/api/status`, `/api/events`, and CSV exports).
+    /// Reuses existing session placeholders without mutating request redaction counters.
+    pub fn redact_display(&self, input: &str) -> String {
+        self.redact_display_if_changed(input)
+            .unwrap_or_else(|| input.to_owned())
+    }
+
     fn redact_text_if_changed(&self, input: &str) -> Option<(String, u64)> {
         if input.len() < 6 && self.literals.is_empty() {
             return None;
@@ -2415,5 +2477,34 @@ mod tests {
             parsed["pem"].as_str().unwrap(),
             "-----BEGIN PRIVATE KEY-----\nLINE1\nLINE2\n-----END PRIVATE KEY-----"
         );
+    }
+
+    #[test]
+    fn redact_display_hides_literals_and_patterns_without_mutating_counters() {
+        let vault = PrivacyVault::with_literals(vec!["run24-private-fixture".to_owned()]);
+        let (body_redacted, body_count) = vault.redact_text("body run24-private-fixture");
+        assert_eq!(body_count, 1);
+        let placeholder = body_redacted.strip_prefix("body ").unwrap().to_owned();
+        assert!(placeholder.starts_with("{{TOKEN_") && placeholder.ends_with("}}"));
+
+        let stats_before = vault.stats_json(true);
+        // Exact literal reuses the exact placeholder established during body redaction.
+        assert_eq!(vault.redact_display("run24-private-fixture"), placeholder);
+        // Substring literal inside a larger task ID is also redacted.
+        let composite = vault.redact_display("task-run24-private-fixture-1");
+        assert_eq!(composite, format!("task-{placeholder}-1"));
+        assert!(!composite.contains("run24-private-fixture"));
+        // Built-in API key pattern is redacted even when not seen in a body.
+        let api_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+        let redacted_key = vault.redact_display(api_key);
+        assert!(redacted_key.starts_with("{{API_KEY_") && redacted_key.ends_with("}}"));
+        assert!(!redacted_key.contains(api_key));
+        // Idempotent when applied to an already-redacted placeholder.
+        assert_eq!(vault.redact_display(&placeholder), placeholder);
+        assert_eq!(vault.redact_display(&redacted_key), redacted_key);
+        // Benign task IDs remain unchanged.
+        assert_eq!(vault.redact_display("fixture-task"), "fixture-task");
+        // Display redaction must never inflate request redaction/restoration counters.
+        assert_eq!(vault.stats_json(true), stats_before);
     }
 }

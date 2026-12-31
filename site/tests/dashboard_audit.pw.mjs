@@ -119,12 +119,25 @@ try {
   const first = await checked(post("group/audit", "hide " + secret, "fixture-task"), 200);
   assert.equal(first.choices[0].message.content, "hide " + secret);
   await checked(post("backup/echo", "budget rejection", "fixture-task"), 400);
+  if (!baseline) {
+    const secretTask = await checked(post("backup/echo", "hide " + secret, secret), 200);
+    assert.equal(secretTask.choices[0].message.content, "hide " + secret);
+    const secretBlocked = await checked(post("backup/echo", "secret task budget rejection", secret), 400);
+    assert.equal(secretBlocked.error?.reason, "task_requests_exceeded");
+  }
   const status = await checked(fetch(url + "/api/status?flush=true"), 200);
   assert(status.failovers.some(x => x.provider_from === "limited" && x.provider_to === "backup"));
   assert(status.cooldowns.some(x => x.provider === "limited" && x.reason === "http_429" && x.model === "echo" && x.remaining_seconds > 0));
   assert(status.privacy.enabled && status.privacy.redacted_count >= 1 && status.privacy.restored_count >= 1);
   assert(status.budgets.some(x => x.name === "backup" && x.limit === 100));
   for (const value of [secret, key, "fixture-oauth-token", "fixture-oauth-account", "MAGPIE_PLUGIN_FIXTURE_KEY"]) assert(!JSON.stringify(status).includes(value));
+  if (!baseline) {
+    const eventsJson = await checked(fetch(url + "/api/events?limit=20"), 200);
+    assert(!JSON.stringify(eventsJson).includes(secret), "/api/events leaked secret task id");
+    const csvResp = await fetch(url + "/api/quota?window=today&format=csv");
+    assert.equal(csvResp.status, 200);
+    assert(!(await csvResp.text()).includes(secret), "/api/quota CSV leaked secret");
+  }
   browser = await chromium.launch({executablePath: PLAYWRIGHT_CHROMIUM_EXECUTABLE});
   for (const [width, height] of [[1440,900],[1024,768],[390,844],[320,660]]) {
     for (const locale of ["en-US","zh-CN"]) for (const colorScheme of ["light","dark"]) {
@@ -148,6 +161,8 @@ try {
         await contains("#safety-kpis", "Privacy redaction", "隐私脱敏");
         await contains("#safety-kpis", "MiB", "MiB");
         await contains("#plugin-list", "fixture/echo", "fixture/echo");
+        assert((await page.locator("#tasks").textContent()).includes("{{TOKEN_"), "#tasks missing redacted task placeholder");
+        assert(!(await page.content()).includes(secret), "dashboard DOM leaked secret");
         assert.equal(await page.locator("#gate-cmds").getAttribute("open"), null);
       }
       await screenshot(page, `${locale === "en-US" ? "" : "zh-"}${width}-${colorScheme}`);
