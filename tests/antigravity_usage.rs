@@ -97,3 +97,20 @@ fn fake_agy_large_output_and_inherited_stdout_are_bounded() {
     assert!(started.elapsed().as_secs() < 8);
     assert!(out.contains("\"requests\": 0"));
 }
+
+#[test]
+fn missing_agy_is_nonfatal_and_preserves_gateway_totals() {
+    let (root, agy) = fixture("valid");
+    let missing_path = root.path().join("missing-bin");
+    fs::create_dir(&missing_path).unwrap();
+    let (out, _, ok) = run(
+        root.path(),
+        &missing_path.join("agy"),
+        &["quota", "--antigravity-usage", "--json"],
+        "valid",
+    );
+    assert!(ok);
+    assert!(out.contains("\"status\": \"unavailable\""));
+    assert!(out.contains("\"requests\": 0"));
+    assert!(agy.exists());
+}
