@@ -1374,6 +1374,48 @@ fn messages_to_responses_effort<'a>(
     }
 }
 
+fn messages_to_chat_effort<'a>(
+    thinking: Option<&V>,
+    output_config: Option<&'a V>,
+    target_caps: Option<&crate::model_caps::ModelCaps>,
+) -> Result<Option<&'a str>, BridgeReject> {
+    let explicit = anthropic_output_effort(output_config)?
+        .map(|effort| {
+            let value = effort.as_str().filter(|s| !s.trim().is_empty()).ok_or((
+                "invalid_messages_request",
+                "output_config.effort must be a non-empty string",
+            ))?;
+            matches!(
+                value,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+            .then_some(value)
+            .ok_or((
+                "unsupported_messages_effort",
+                "OpenAI Chat does not define this reasoning effort level",
+            ))
+        })
+        .transpose()?;
+    let effort = anthropic_thinking_to_effort(thinking, explicit)?;
+    let Some(effort) = effort else {
+        return if explicit.is_some() {
+            Err((
+                "unsupported_messages_effort",
+                "OpenAI Chat cannot translate an explicit effort with thinking disabled",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    match target_caps.and_then(|caps| caps.supports_effort(effort)) {
+        Some(true) | None => Ok(Some(effort)),
+        Some(false) => Err((
+            "unsupported_messages_effort",
+            "The target Chat model's catalog does not advertise this reasoning effort",
+        )),
+    }
+}
+
 pub(crate) const OPUS_55: &str = "claude-opus-5-5";
 pub(crate) const OPUS_55_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -1449,7 +1491,14 @@ pub fn request(bytes: &Bytes) -> Result<(Bytes, bool), BridgeReject> {
     request_from_value(v)
 }
 
-pub fn request_from_value(mut v: V) -> Result<(Bytes, bool), BridgeReject> {
+pub fn request_from_value(v: V) -> Result<(Bytes, bool), BridgeReject> {
+    request_from_value_with_caps(v, None)
+}
+
+pub fn request_from_value_with_caps(
+    mut v: V,
+    target_caps: Option<&crate::model_caps::ModelCaps>,
+) -> Result<(Bytes, bool), BridgeReject> {
     let invalid = || {
         (
             "invalid_messages_request",
@@ -1488,13 +1537,8 @@ pub fn request_from_value(mut v: V) -> Result<(Bytes, bool), BridgeReject> {
     }
     let thinking = obj.remove("thinking");
     let output_config = obj.remove("output_config");
-    let output_effort = match anthropic_output_effort(output_config.as_ref())?.and_then(V::as_str) {
-        Some("low") => Some("low"),
-        Some("medium") => Some("medium"),
-        Some("high" | "max") => Some("high"),
-        _ => None,
-    };
-    if let Some(effort) = anthropic_thinking_to_effort(thinking.as_ref(), output_effort)? {
+    let effort = messages_to_chat_effort(thinking.as_ref(), output_config.as_ref(), target_caps)?;
+    if let Some(effort) = effort {
         obj.insert("reasoning_effort".into(), json!(effort));
     }
     if let Some(fmt) = output_config
@@ -6239,13 +6283,64 @@ mod tests {
         let (chat, _) = request_from_value(request.clone()).unwrap();
         assert_eq!(
             serde_json::from_slice::<V>(&chat).unwrap()["reasoning_effort"],
-            "high"
+            "max"
         );
         request["output_config"]["effort"] = json!("xhigh");
         let (chat, _) = request_from_value(request).unwrap();
         assert_eq!(
             serde_json::from_slice::<V>(&chat).unwrap()["reasoning_effort"],
-            "medium"
+            "xhigh"
+        );
+    }
+
+    #[test]
+    fn messages_to_chat_preserves_standard_high_effort_and_rejects_catalog_denials() {
+        let limited = crate::model_caps::ModelCaps::from_row(&json!({
+            "reasoning_levels": ["low", "medium", "high"]
+        }))
+        .unwrap();
+        for (effort, adaptive) in [("xhigh", true), ("max", false)] {
+            let mut request = json!({
+                "model":"synthetic", "max_tokens":32768,
+                "messages":[{"role":"user","content":"OrcaQA"}],
+                "output_config":{"effort":effort}
+            });
+            if adaptive {
+                request["thinking"] = json!({"type":"adaptive"});
+            }
+            let (body, _) = request_from_value_with_caps(request, None).unwrap();
+            let body: V = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["reasoning_effort"], effort);
+        }
+        let mut disabled = json!({
+            "model":"synthetic", "max_tokens":32768,
+            "messages":[{"role":"user","content":"OrcaQA"}],
+            "thinking":{"type":"disabled"},
+            "output_config":{"effort":"max"}
+        });
+        assert_eq!(
+            request_from_value_with_caps(disabled.clone(), None)
+                .unwrap_err()
+                .0,
+            "unsupported_messages_effort"
+        );
+        disabled["thinking"] = json!({"type":"adaptive"});
+        assert_eq!(
+            request_from_value_with_caps(disabled, Some(&limited))
+                .unwrap_err()
+                .0,
+            "unsupported_messages_effort"
+        );
+        let no_effort = json!({
+            "model":"synthetic", "max_tokens":32768,
+            "messages":[{"role":"user","content":"OrcaQA"}]
+        });
+        let (body, _) = request_from_value_with_caps(no_effort, Some(&limited)).unwrap();
+        assert!(
+            serde_json::from_slice::<V>(&body)
+                .unwrap()
+                .get("reasoning_effort")
+                .is_none()
         );
     }
 

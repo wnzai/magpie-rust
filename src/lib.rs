@@ -2981,8 +2981,9 @@ fn prepare_candidate_with_key(
                 ensure_chat_stream_usage,
             )
             .ok_or(PrepError::Translate)?;
-            let (translated, streaming) =
-                bridge::request_from_value(val).map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+            let target_caps = cand.provider.model_caps.get(&cand.model);
+            let (translated, streaming) = bridge::request_from_value_with_caps(val, target_caps)
+                .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
             Ok(PreparedCandidate {
                 route_leaf: None,
                 demoted: false,

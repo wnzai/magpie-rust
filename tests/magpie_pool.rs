@@ -1931,7 +1931,10 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
                 let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
                 let v: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(v["model"], "gpt-5.5");
-                assert_eq!(v["reasoning_effort"], "high");
+                assert!(matches!(
+                    v["reasoning_effort"].as_str(),
+                    Some("high" | "xhigh")
+                ));
                 assert!(v.get("thinking").is_none());
                 assert!(v.get("metadata").is_none());
                 assert!(v.get("context_management").is_none());
@@ -2118,6 +2121,28 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
     }
     assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 2);
 
+    let mut high_fidelity = claude_first["body"].clone();
+    high_fidelity["model"] = json!("group/cc-cross");
+    high_fidelity["output_config"]["effort"] = json!("xhigh");
+    let response = client
+        .post(gw.url("/v1/messages?beta=true"))
+        .header("x-api-key", "sk-client-cc")
+        .header("anthropic-version", "2023-06-01")
+        .json(&high_fidelity)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-magpie-provider"], "oa-backup");
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("event: message_stop")
+    );
+    assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 3);
+
     // Test both codex_first.json and codex_tool_result.json on /v1/responses!
     for (idx, fixture) in [&codex_first, &codex_tool_result].into_iter().enumerate() {
         let mut body = fixture["body"].clone();
@@ -2173,7 +2198,7 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
             .unwrap()
             .contains("oa-backup:unsupported_messages_content")
     );
-    assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(oa_backup_hits.load(Ordering::SeqCst), 3);
 
     ant_fail_task.abort();
     oa_backup_task.abort();
