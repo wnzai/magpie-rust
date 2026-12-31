@@ -6004,6 +6004,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     state
                         .rate_limits
                         .observe_headers(&obs_provider, response.headers());
+                    if response.status().is_success() && !cand_model.is_empty() {
+                        state.cooldowns.model_ready(
+                            &obs_provider,
+                            &cand_model,
+                            cand_key_slot,
+                            share::now_unix_ms().saturating_sub(req_started.elapsed().as_millis()),
+                        );
+                    }
                     let mut scoped_rate_rest = false;
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
                         // A 429 that refuses only this model's quota pool cools
@@ -6048,21 +6056,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             model_scoped.then_some(cand_model.as_str()),
                             response.headers(),
                         );
-                        // Mirror Magpie's initial one-minute rest for a named
-                        // model. Never guess an account-wide limit here.
-                        let recorded = recorded.or_else(|| {
-                            (!timed && model_scoped).then(|| {
-                                state.cooldowns.record_failure(
-                                    &ck,
-                                    &obs_provider,
-                                    cand_ctx.account.as_deref(),
-                                    cand_group_name.as_deref(),
-                                    Some(&cand_model),
-                                    "http_429",
-                                    60_000,
-                                )
-                            })
-                        });
                         if let Some(cd) = recorded {
                             scoped_rate_rest = model_scoped;
                             paths::write_stderr_line(json!({
