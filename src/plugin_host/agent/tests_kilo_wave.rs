@@ -1,7 +1,7 @@
 use super::*;
 
 fn bind(kind: Adapter, h: &Path, action: Action, rows: &[Value]) -> Result<Value, String> {
-    apply_rows(kind, action, h, rows)
+    apply_at(kind, action, h, &kind.config_in(h, None)?, rows, || None)
 }
 fn target(model: &str, addr: &str) -> Target {
     Target {

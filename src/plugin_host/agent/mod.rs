@@ -1367,7 +1367,14 @@ fn apply_rows(kind: Adapter, action: Action, home: &Path, rows: &[Value]) -> Res
     if matches!(kind, Adapter::Pig | Adapter::Pine) {
         return pair::apply(kind, action, home, &path, rows);
     }
-    apply_at(kind, action, home, &path, rows)
+    apply_at(
+        kind,
+        action,
+        home,
+        &path,
+        rows,
+        crate::background::active_gateway_listen,
+    )
 }
 
 fn binding_address(target: &Target) -> Result<SocketAddr, String> {
@@ -1392,6 +1399,7 @@ fn apply_at(
     home: &Path,
     path: &Path,
     rows: &[Value],
+    active_gateway: impl Fn() -> Option<SocketAddr>,
 ) -> Result<Value, String> {
     let id = kind.package().id;
     let path = path.to_owned();
@@ -1536,10 +1544,8 @@ fn apply_at(
                     .and_then(|(_, e)| e["baseUrl"].as_str())
                     .ok_or(IO)?
                     .to_owned();
-                let url = match crate::background::detect_active_gateway_listen() {
-                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
-                        format!("http://{a}/agent/minimax-design/v1")
-                    }
+                let url = match active_gateway().filter(|a| a.ip().is_loopback()) {
+                    Some(a) => format!("http://{a}/agent/minimax-design/v1"),
                     _ => prior,
                 };
                 let stale = design_catalog::connect(mode, &url, DESIGN_KEY, rows)
@@ -1556,10 +1562,8 @@ fn apply_at(
                     .as_str()
                     .ok_or(IO)?
                     .to_owned();
-                let url = match crate::background::detect_active_gateway_listen() {
-                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
-                        format!("http://{a}/agent/lorca/v1")
-                    }
+                let url = match active_gateway().filter(|a| a.ip().is_loopback()) {
+                    Some(a) => format!("http://{a}/agent/lorca/v1"),
                     _ => prior,
                 };
                 let want = lorca::provider(&url, LORCA_KEY, rows, 0);
@@ -1621,10 +1625,8 @@ fn apply_at(
                     (have, model, prior)
                 };
                 let (model, prior) = model.zip(prior).ok_or(IO)?;
-                let url = match crate::background::detect_active_gateway_listen() {
-                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
-                        format!("http://{a}/agent/{id}/v1")
-                    }
+                let url = match active_gateway().filter(|a| a.ip().is_loopback()) {
+                    Some(a) => format!("http://{a}/agent/{id}/v1"),
                     _ => prior,
                 };
                 let listed = catalog_rows::find(rows, &model);
@@ -1653,10 +1655,8 @@ fn apply_at(
                 let doc: Value = serde_json::from_str(text).map_err(|_| IO)?;
                 report["baseUrl"] = doc["magpie"]["baseUrl"].clone();
                 let prior = report["baseUrl"].as_str().ok_or(IO)?;
-                let url = match crate::background::detect_active_gateway_listen() {
-                    crate::background::ActiveGatewayListen::Single(a) if a.ip().is_loopback() => {
-                        format!("http://{a}/agent/pi-desktop-app/v1")
-                    }
+                let url = match active_gateway().filter(|a| a.ip().is_loopback()) {
+                    Some(a) => format!("http://{a}/agent/pi-desktop-app/v1"),
                     _ => prior.to_owned(),
                 };
                 let desired = pi_manifest::manifest(&url, PI_KEY, rows)?;

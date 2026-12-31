@@ -1,7 +1,15 @@
 use super::*;
 
 fn bind(home: &Path, action: Action, rows: &[Value]) -> Result<Value, String> {
-    apply_rows(Adapter::PiDesktop, action, home, rows)
+    let kind = Adapter::PiDesktop;
+    apply_at(
+        kind,
+        action,
+        home,
+        &kind.config_in(home, None)?,
+        rows,
+        || None,
+    )
 }
 fn target() -> Target {
     Target {
