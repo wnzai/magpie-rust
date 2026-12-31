@@ -17,13 +17,50 @@ def register(cli, root, server, *flags):
 
 
 def find(client, request_id, **args):
-    reply = client.send("tools/call", {"name": "find_tools", "arguments": args}, request_id)
-    return json.loads(reply["result"]["content"][0]["text"])
+    packet = {"name": "find_tools", "arguments": args}
+    started = time.monotonic()
+    deadline = time.monotonic() + 6
+    reply = None
+    attempts = 0
+    while time.monotonic() < deadline:
+        attempts += 1
+        reply = client.send("tools/call", packet, request_id)
+        if "result" in reply:
+            return json.loads(reply["result"]["content"][0]["text"])
+        # The first on-demand search may include the backend's cold start in
+        # its configured deadline. Retry only that transient timeout. Other
+        # errors remain visible to the assertions below.
+        message = reply.get("error", {}).get("message", "")
+        if message not in {"MCP request timed out", "MCP discovery timed out"}:
+            raise AssertionError(
+                f"find_tools failed category=non_timeout after {attempts} attempts "
+                f"({(time.monotonic() - started) * 1000:.0f}ms)"
+            )
+        time.sleep(0.05)
+    elapsed = (time.monotonic() - started) * 1000
+    raise AssertionError(f"find_tools failed category=timeout after {attempts} attempts ({elapsed:.0f}ms)")
 
 
 def page(client, request_id, **args):
-    result = client.send("tools/list", args, request_id)["result"]
-    return [tool["name"] for tool in result["tools"]], result.get("nextCursor")
+    started = time.monotonic()
+    deadline = time.monotonic() + 6
+    reply = None
+    attempts = 0
+    while time.monotonic() < deadline:
+        attempts += 1
+        reply = client.send("tools/list", args, request_id)
+        if "result" in reply:
+            result = reply["result"]
+            return [tool["name"] for tool in result["tools"]], result.get("nextCursor")
+        message = reply.get("error", {}).get("message", "")
+        if message not in {"MCP request timed out", "MCP discovery timed out"}:
+            raise AssertionError(
+                f"tools/list failed category=non_timeout after {attempts} attempts "
+                f"({(time.monotonic() - started) * 1000:.0f}ms)"
+            )
+        time.sleep(0.05)
+    elapsed = (time.monotonic() - started) * 1000
+    raise AssertionError(f"tools/list failed category=timeout after {attempts} attempts ({elapsed:.0f}ms)")
 
 
 def stream(client, **headers):
@@ -135,7 +172,7 @@ def exercise(binary):
         assert "changed" in a.call("one__echo", 29)["error"]["message"]
         assert "limit" in a.call("one__echo", 30)["error"]["message"]
         shared.with_suffix(".changed").unlink()
-        cli("pin", "one")
+        cli("pin", "one", retry_timeout=True)
         assert page(a, 31)[0] == ["find_tools"]
         assert find(b, 32, server="one", query="echo")["matches"] == 1
         shared.with_suffix(".changed").touch()

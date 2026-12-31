@@ -18,6 +18,7 @@ pub(super) struct Backend {
     tokens: Arc<http::Tokens>,
     session: Mutex<Option<Arc<Session>>>,
     lifetime: mpsc::Sender<()>,
+    recycle: std::sync::Mutex<Option<Arc<stdio::Completion>>>,
 }
 
 enum Wire {
@@ -150,6 +151,7 @@ impl Backend {
             tokens: Arc::default(),
             session: Mutex::new(None),
             lifetime,
+            recycle: std::sync::Mutex::new(None),
         }
     }
 
@@ -178,9 +180,18 @@ impl Backend {
         {
             return Ok(session.clone());
         }
+        let recycle = { self.recycle.lock().unwrap().clone() };
+        if let Some(completion) = recycle {
+            if !stdio::wait_for_completion(completion).await {
+                return Err("MCP cleanup timed out");
+            }
+            *self.recycle.lock().unwrap() = None;
+        }
         let wire = match &self.server.target {
             Target::Stdio { argv } => {
-                Wire::Stdio(stdio::Wire::spawn(argv, self.lifetime.clone(), self.hub)?)
+                let wire = stdio::Wire::spawn(argv, self.lifetime.clone(), self.hub)?;
+                *self.recycle.lock().unwrap() = Some(wire.completion());
+                Wire::Stdio(wire)
             }
             target @ Target::Http { .. } => {
                 Wire::Http(Arc::new(http::Wire::new(target, self.tokens.clone())?))
@@ -195,9 +206,20 @@ impl Backend {
             tools: std::sync::Mutex::new(None),
             lifetime: self.lifetime.clone(),
         };
-        session.initialize().await?;
+        if let Err(error) = session.initialize().await {
+            if let Wire::Stdio(wire) = &session.wire {
+                // A timed-out initialize drops the wire and asks its child
+                // task to terminate. Wait for that task before another
+                // connection can be attempted, preventing duplicate starts.
+                if !wire.stop_and_wait().await {
+                    return Err("MCP cleanup timed out");
+                }
+            }
+            return Err(error);
+        }
         let session = Arc::new(session);
         *slot = Some(session.clone());
+        *self.recycle.lock().unwrap() = None;
         Ok(session)
     }
 

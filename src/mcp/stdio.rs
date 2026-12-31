@@ -3,13 +3,16 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
 };
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
@@ -17,8 +20,14 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 pub(super) struct Wire {
     output: mpsc::Sender<Value>,
     pending: Pending,
+    completion: Arc<Completion>,
     // Closing this channel interrupts a writer blocked on a full subprocess pipe.
-    _stop: oneshot::Sender<()>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+pub(super) struct Completion {
+    done: AtomicBool,
+    notify: Notify,
 }
 
 // Stdio children do not inherit HOME or XDG_CONFIG_HOME. Resolve the registry
@@ -89,6 +98,11 @@ impl Wire {
         let stdout = child.stdout.take().ok_or("missing MCP stdout")?;
         let (output, rx) = mpsc::channel(64);
         let (stop, stopped) = oneshot::channel();
+        let completion = Arc::new(Completion {
+            done: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+        let finished = completion.clone();
         let pending = Pending::default();
         let replies = pending.clone();
         let replies_to_server = output.downgrade();
@@ -119,16 +133,33 @@ impl Wire {
                 let _ = child.kill().await;
             }
             drop(lifetime);
+            finished.done.store(true, Ordering::Release);
+            finished.notify.notify_waiters();
         });
         Ok(Self {
             output,
             pending,
-            _stop: stop,
+            completion,
+            stop: Mutex::new(Some(stop)),
         })
     }
 
+    pub fn completion(&self) -> Arc<Completion> {
+        self.completion.clone()
+    }
+
+    pub async fn stop_and_wait(&self) -> bool {
+        if self.completion.done.load(Ordering::Acquire) {
+            return true;
+        }
+        if let Some(stop) = self.stop.lock().unwrap().take() {
+            let _ = stop.send(());
+        }
+        wait_for_completion(self.completion.clone()).await
+    }
+
     pub fn closed(&self) -> bool {
-        self.output.is_closed()
+        self.completion.done.load(Ordering::Acquire)
     }
 
     pub fn send(&self, msg: Value) -> Result<()> {
@@ -149,6 +180,27 @@ impl Wire {
             let _ = self.send(msg);
         }
     }
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.lock().unwrap().take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+pub(super) async fn wait_for_completion(completion: Arc<Completion>) -> bool {
+    if completion.done.load(Ordering::Acquire) {
+        return true;
+    }
+    let notified = completion.notify.notified();
+    if completion.done.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .is_ok()
 }
 
 async fn write(mut stdin: ChildStdin, mut rx: mpsc::Receiver<Value>) -> Result<()> {
