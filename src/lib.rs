@@ -5689,12 +5689,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     state
                         .rate_limits
                         .observe_headers(&obs_provider, response.headers());
+                    let workbuddy_queue_waiting = is_plugin_route
+                        && response
+                            .headers()
+                            .get("x-magpie-workbuddy-queue")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("waiting");
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
                         // A 429 that refuses only this model's quota pool cools
                         // down provider+model, so the account's other models keep
                         // serving (yetone/magpie#11935). The body is replayed.
                         let mut model_scoped = false;
-                        if response.headers().contains_key("retry-after")
+                        if !workbuddy_queue_waiting
+                            && response.headers().contains_key("retry-after")
                             && !cand_model.is_empty()
                             && !response_media_type(response.headers())
                                 .starts_with("text/event-stream")
@@ -5717,14 +5724,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         } else {
                             observability::cooldown_key(&obs_provider, cand_key_slot)
                         };
-                        if let Some(cd) = state.cooldowns.record_429(
-                            &ck,
-                            &obs_provider,
-                            cand_ctx.account.as_deref(),
-                            cand_group_name.as_deref(),
-                            model_scoped.then_some(cand_model.as_str()),
-                            response.headers(),
-                        ) {
+                        if !workbuddy_queue_waiting
+                            && let Some(cd) = state.cooldowns.record_429(
+                                &ck,
+                                &obs_provider,
+                                cand_ctx.account.as_deref(),
+                                cand_group_name.as_deref(),
+                                model_scoped.then_some(cand_model.as_str()),
+                                response.headers(),
+                            )
+                        {
                             paths::write_stderr_line(json!({
                                 "event": "account_cooldown",
                                 "key": cd.key,
@@ -5742,30 +5751,31 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         next_meta.as_ref().is_some_and(|(np, nks, _)| {
                             *np == cand_provider_name && *nks != cand_key_slot
                         });
-                    let (response, reason, model_scoped_422) =
-                        if (is_group || allow_5xx_replay || next_is_same_provider_key)
-                            && next_meta.is_some()
-                        {
-                            if status_code == 422 {
-                                routes::classify_for_failover_with_model(
-                                    response,
-                                    next_is_same_provider_key || subscription_failover,
-                                    Duration::from_secs(timeout_secs),
-                                    Some(&cand_model),
-                                )
-                                .await
-                            } else {
-                                let (response, reason) = routes::classify_for_failover(
-                                    response,
-                                    next_is_same_provider_key || subscription_failover,
-                                    Duration::from_secs(timeout_secs),
-                                )
-                                .await;
-                                (response, reason, false)
-                            }
+                    let (response, reason, model_scoped_422) = if workbuddy_queue_waiting {
+                        (response, None, false)
+                    } else if (is_group || allow_5xx_replay || next_is_same_provider_key)
+                        && next_meta.is_some()
+                    {
+                        if status_code == 422 {
+                            routes::classify_for_failover_with_model(
+                                response,
+                                next_is_same_provider_key || subscription_failover,
+                                Duration::from_secs(timeout_secs),
+                                Some(&cand_model),
+                            )
+                            .await
                         } else {
-                            (response, None, false)
-                        };
+                            let (response, reason) = routes::classify_for_failover(
+                                response,
+                                next_is_same_provider_key || subscription_failover,
+                                Duration::from_secs(timeout_secs),
+                            )
+                            .await;
+                            (response, reason, false)
+                        }
+                    } else {
+                        (response, None, false)
+                    };
                     // Some subscription APIs report an exhausted allowance as HTTP 422
                     // instead of 429.  The classifier only marks that response when its
                     // bounded body contains quota wording, so ordinary parameter 422s

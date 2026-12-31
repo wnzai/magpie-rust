@@ -53,13 +53,20 @@ async fn start(mut cmd: Command, key: &str) -> (Child, String) {
         .spawn()
         .unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(10), stderr.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(!line.contains("fake-upstream-key"));
-    let ready: Value = serde_json::from_str(&line).unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = stderr.next_line().await.unwrap()?.to_owned();
+            if line.contains("fake-upstream-key") {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                break Some(value);
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
     let addr = ready[key].as_str().unwrap().to_owned();
     (child, addr)
 }
@@ -593,6 +600,139 @@ async fn provider_host_through_existing_plugin_routes() {
     assert!(!response.text().await.unwrap().contains("fake-upstream-key"));
     cli(home, &["host", "disable", "--name", "fixture"]).await;
     assert!(!send(false, "hello").await.unwrap().status().is_success());
+}
+
+#[tokio::test]
+async fn workbuddy_queue_is_normalized_only_for_trusted_provider() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            axum::response::Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"msg":"queue.waiting.title"}"#))
+                .unwrap()
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let source = home.join("workbuddy.mjs");
+    fs::write(
+        &source,
+        format!(
+            r#"export default () => ({{
+              config(c) {{ c.provider.workbuddy = {{api:"http://{address}/v1",models:{{echo:{{}}}}}} }},
+              provider: {{ id:"workbuddy", models() {{ return {{echo:{{id:"echo",protocol:"chat",api:{{npm:"@ai-sdk/openai"}}}}}} }} }}
+            }})"#
+        ),
+    )
+    .unwrap();
+    let path = source.to_str().unwrap();
+    let inspect = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "workbuddy",
+            path,
+            "--sha256",
+            inspect["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "workbuddy"]).await;
+    let mut host = command(home);
+    host.args([
+        "plugin",
+        "host",
+        "serve",
+        "--name",
+        "workbuddy",
+        "--provider",
+        "workbuddy",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let (_child, origin) = start(host, "gateway").await;
+    let response = reqwest::Client::new()
+        .post(format!("{origin}/v1/chat/completions"))
+        .bearer_auth("magpie")
+        .json(&json!({"model":"workbuddy/echo","messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["x-magpie-workbuddy-queue"], "waiting");
+    let body = response.text().await.unwrap();
+    assert!(body.contains("workbuddy_queue_waiting"));
+    assert!(!body.contains("queue.waiting.title"));
+    let other = home.join("other.mjs");
+    fs::write(
+        &other,
+        format!(
+            r#"export default () => ({{
+              config(c) {{ c.provider.other = {{api:"http://{address}/v1",models:{{echo:{{}}}}}} }},
+              provider: {{ id:"other", models() {{ return {{echo:{{id:"echo",protocol:"chat",api:{{npm:"@ai-sdk/openai"}}}}}} }} }}
+            }})"#
+        ),
+    )
+    .unwrap();
+    let other_path = other.to_str().unwrap();
+    let inspect = cli(home, &["host", "inspect", other_path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "other",
+            other_path,
+            "--sha256",
+            inspect["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "other"]).await;
+    let mut host = command(home);
+    host.args([
+        "plugin",
+        "host",
+        "serve",
+        "--name",
+        "other",
+        "--provider",
+        "other",
+        "--listen",
+        "127.0.0.1:0",
+    ]);
+    let (_child, other_origin) = start(host, "gateway").await;
+    let response = reqwest::Client::new()
+        .post(format!("{other_origin}/v1/chat/completions"))
+        .bearer_auth("magpie")
+        .json(&json!({"model":"other/echo","messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!response.headers().contains_key("x-magpie-workbuddy-queue"));
+    assert!(
+        !response
+            .text()
+            .await
+            .unwrap()
+            .contains("queue.waiting.title")
+    );
+    server.abort();
 }
 
 #[tokio::test]

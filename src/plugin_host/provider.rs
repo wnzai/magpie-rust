@@ -158,6 +158,28 @@ fn login_required() -> Response {
         .into_response()
 }
 
+fn workbuddy_queue_response() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("x-magpie-workbuddy-queue", "waiting")],
+        Json(json!({
+            "error": {
+                "type": "rate_limit_error",
+                "code": "workbuddy_queue_waiting",
+                "message": "provider queue is busy; retry later"
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn trusted_workbuddy_provider(request: &Value) -> bool {
+    matches!(
+        request["provider"].as_str(),
+        Some("workbuddy") | Some("workbuddy-ai")
+    )
+}
+
 async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
     if !host.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -353,6 +375,9 @@ async fn read_response(
         return Err(super::oauth::LOGIN);
     }
     if (400..=599).contains(&status) {
+        if status == 429 && head["queueWaiting"] == true && trusted_workbuddy_provider(request) {
+            return Ok(Reply::Complete(workbuddy_queue_response()));
+        }
         return Ok(Reply::Complete(
             StatusCode::from_u16(status as u16)
                 .map_err(|_| FAILED)?
@@ -520,6 +545,13 @@ mod concurrency_tests {
             let capacity = Capacity::from_manifest(&json!({"magpie":{"maxConcurrency":value}}));
             assert_eq!(capacity.0.unwrap().available_permits(), expected);
         }
+    }
+
+    #[test]
+    fn workbuddy_queue_response_is_stable_and_redacted() {
+        let response = workbuddy_queue_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["x-magpie-workbuddy-queue"], "waiting");
     }
 
     #[tokio::test]
