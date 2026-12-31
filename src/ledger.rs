@@ -86,6 +86,9 @@ pub struct QuotaArgs {
     /// Skip live upstream quotaGroup queries and show only local usage + cached headers.
     #[arg(long, alias = "no-upstream")]
     pub offline: bool,
+    /// Explicitly query the installed official Antigravity CLI for account quota.
+    #[arg(long = "antigravity-usage", conflicts_with_all = ["watch", "offline"])]
+    pub antigravity_usage: bool,
     /// Filter ledger to today (since 00:00 UTC).
     #[arg(long, conflicts_with_all = ["days_7", "days_30"])]
     pub today: bool,
@@ -3670,12 +3673,14 @@ struct QuotaReport {
     pending_events: usize,
     corrupt_lines: usize,
     in_memory_totals: Option<Value>,
+    antigravity: crate::antigravity_usage::Report,
 }
 
 fn collect_quota_report(
     reg: &crate::registry::Registry,
     window: TimeWindow,
     query_upstream: bool,
+    query_antigravity: bool,
 ) -> Result<QuotaReport, String> {
     let now = now_ms();
     let dir = ledger_dir();
@@ -3686,6 +3691,11 @@ fn collect_quota_report(
         crate::upstream_quota::fetch_all(reg)
     } else {
         Vec::new()
+    };
+    let antigravity = if query_antigravity {
+        crate::antigravity_usage::fetch()
+    } else {
+        crate::antigravity_usage::Report::disabled()
     };
 
     // Flush before taking usage.lock. A gateway's in-memory snapshot can omit
@@ -3977,6 +3987,7 @@ fn collect_quota_report(
         pending_events: live_flush.pending_events,
         corrupt_lines,
         in_memory_totals,
+        antigravity,
     })
 }
 
@@ -3995,7 +4006,7 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
     }
 
     let window = args.window();
-    let report = collect_quota_report(&reg, window, !args.offline)?;
+    let report = collect_quota_report(&reg, window, !args.offline, args.antigravity_usage)?;
 
     if let Some(ExportFormat::Csv) = args.export {
         print!(
@@ -4055,6 +4066,7 @@ pub fn run_quota(args: QuotaArgs) -> Result<(), String> {
             "cache": cache_summary_json(&report.snap.totals),
             "burn_rate": report.burn_rate,
             "upstream_quotas": report.upstream_quotas,
+            "antigravity": report.antigravity,
             "rate_limits": report.rate_limits,
             "cooldowns": report.cooldowns,
             "oauth_providers": report.oauth_providers,
@@ -4425,6 +4437,25 @@ fn print_quota_human(report: &QuotaReport, args: &QuotaArgs) {
             );
         }
     }
+    if report.antigravity.status != crate::antigravity_usage::Status::Disabled {
+        println!(
+            "\nAntigravity account quota [{}] (source: agy usage --json; scope: external account; excluded from gateway ledger)",
+            report.antigravity.status.as_str()
+        );
+        if let Some(groups) = &report.antigravity.groups {
+            for group in groups {
+                println!("  {}", group.name);
+                for bucket in &group.buckets {
+                    println!(
+                        "    {:<16} {:>6.2}%  resets {}",
+                        bucket.window, bucket.remaining_percent, bucket.reset_time
+                    );
+                }
+            }
+        } else if let Some(message) = report.antigravity.message {
+            println!("  {message}");
+        }
+    }
     if !report.rate_limits.is_empty() {
         println!();
         println!("Upstream Rate-Limit Windows (captured passively):");
@@ -4736,7 +4767,7 @@ fn run_quota_watch(args: &QuotaArgs) -> Result<(), String> {
     let mut iter = 0u32;
     loop {
         let reg = crate::registry::load()?;
-        let report = collect_quota_report(&reg, window, !args.offline)?;
+        let report = collect_quota_report(&reg, window, !args.offline, false)?;
         let frame = render_watch_frame(&report, interval_secs);
         let mut stdout = io::stdout().lock();
         let _ = stdout.write_all(frame.as_bytes());
