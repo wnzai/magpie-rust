@@ -782,6 +782,13 @@ fn doctor_reports_external_port_conflict_and_other_home_gateway() {
     assert_eq!(json_ext["port_available"], false);
     assert_eq!(json_ext["gateway_running"], false);
     assert!(json_ext["gateway_pid"].is_null());
+    assert!(out_ext.contains("external process"), "{out_ext}");
+    assert!(
+        json_ext["port_owner"]
+            .as_str()
+            .unwrap()
+            .contains("external process")
+    );
     drop(blocker);
 
     // 2. A gateway managed by a DIFFERENT home occupying the port -> must still report ✗ and exit non-zero.
@@ -818,6 +825,55 @@ fn doctor_reports_external_port_conflict_and_other_home_gateway() {
     .unwrap();
     assert_eq!(json_other["gateway_running"], false);
     assert!(json_other["gateway_pid"].is_null());
+    assert!(
+        out_other.contains("another Magpie-Rust gateway"),
+        "{out_other}"
+    );
+    assert!(out_other.contains("magpie-rust up --listen"), "{out_other}");
+    assert!(
+        json_other["port_owner"]
+            .as_str()
+            .unwrap()
+            .contains("another Magpie-Rust gateway")
+    );
+
+    // Redirects to a real gateway and oversized hello-shaped bodies must
+    // not confer identity on an unrelated listener.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (status, body) in [
+        (
+            axum::http::StatusCode::OK,
+            r#"{"pid":42,"upstreams":[]}"#.to_string(),
+        ),
+        (axum::http::StatusCode::FOUND, String::new()),
+        (
+            axum::http::StatusCode::OK,
+            format!(
+                r#"{{"name":"magpie","implementation":"magpie-rust","padding":"{}"}}"#,
+                "x".repeat(4096)
+            ),
+        ),
+    ] {
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let location = format!("http://{shared_addr}/api/hello");
+        let app = axum::Router::new().route(
+            "/api/hello",
+            axum::routing::get(move || async move {
+                (status, [(axum::http::header::LOCATION, location)], body)
+            }),
+        );
+        let server = runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let output = run_in_fail(home_a.path(), &addr, &["doctor", "--offline"]);
+        assert!(
+            output.contains("external process") && output.contains("--listen"),
+            "{output}"
+        );
+        assert!(!output.contains("magpie-rust down"), "{output}");
+        server.abort();
+    }
 
     run_in(home_other.path(), &shared_addr, &["down"]);
 }
@@ -1054,6 +1110,7 @@ fn connect_rejects_readonly_config_in_cjk_space_home_and_recovers_after_chmod() 
         for (k, _) in std::env::vars() {
             if k.starts_with("MAGPIE_RUST_")
                 || k.starts_with("CODEX_")
+                || k == "CLAUDE_CONFIG_DIR"
                 || k == "XDG_CONFIG_HOME"
                 || k == "APPDATA"
             {
@@ -1111,6 +1168,42 @@ fn connect_rejects_readonly_config_in_cjk_space_home_and_recovers_after_chmod() 
         "gpt-5.5",
     ]);
     assert!(prov.status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            ro_err.contains(&format!("chmod u+w '{}'", codex_cfg.display())),
+            "{ro_err}"
+        );
+        let claude = home.join(".claude/settings.json");
+        fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        fs::write(&claude, "{}").unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o444)).unwrap();
+        let registry = home.join(".config/magpie-rust/magpie.json");
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o644)).unwrap();
+        let connect = run_cmd(&["connect", "claude"]);
+        let fix = format!("chmod u+w '{}'", claude.display());
+        assert!(!connect.status.success());
+        assert!(String::from_utf8_lossy(&connect.stderr).contains(&fix));
+        let doc = run_cmd(&["doctor", "--offline"]);
+        let human = String::from_utf8_lossy(&doc.stdout);
+        assert!(
+            human.contains(&fix) && human.contains("read-only"),
+            "{human}"
+        );
+        assert!(
+            human.contains(&format!("chmod 600 '{}'", registry.display())),
+            "{human}"
+        );
+        let json = run_cmd(&["doctor", "--offline", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert!(
+            report["client_write_errors"]["claude"].is_string(),
+            "{report}"
+        );
+        assert_eq!(fs::read(&claude).unwrap(), b"{}");
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let ro_bind = run_cmd(&["codex", "p1/gpt-5.5"]);
     assert!(!ro_bind.status.success());
     assert_eq!(list_codex(), vec!["config.toml".to_owned()]);

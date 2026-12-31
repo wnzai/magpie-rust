@@ -77,6 +77,7 @@ pub(crate) fn storage_full_message(
     None
 }
 
+#[allow(dead_code)] // The desktop crate includes only a subset of this module.
 pub(crate) fn permission_hint(err: &io::Error) -> &'static str {
     match err.kind() {
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
@@ -86,6 +87,7 @@ pub(crate) fn permission_hint(err: &io::Error) -> &'static str {
     }
 }
 
+#[allow(dead_code)] // The desktop crate includes only a subset of this module.
 pub(crate) fn display_io_error(err: &io::Error, path: &Path) -> String {
     storage_full_message(err, Some(path)).unwrap_or_else(|| {
         format!(

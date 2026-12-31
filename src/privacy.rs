@@ -721,16 +721,30 @@ fn find_sensitive_spans(text: &str, literals: &[String], url_suffix_end: usize) 
     };
 
     // Match URL userinfo before tokens and emails so the entire credential is replaced.
-    let mut in_placeholder = placeholder_cursor();
+    let mut markers = placeholder_ranges.iter().copied().peekable();
     let pem = 0..spans.len();
     let mut overlaps = overlap_cursor([pem.clone()]);
     let mut urls = Vec::new();
     for url in urls_in(text) {
         if let Some(at) = url.userinfo_end
             && !overlaps(&spans, url.authority.start, at)
-            && !in_placeholder(url.authority.start, at)
         {
-            spans.push((url.authority.start, at, SecretKind::Token));
+            // A marker protects only its own bytes. Hide every gap in the
+            // credential, including plaintext between adjacent markers.
+            let mut cursor = url.authority.start;
+            while let Some(&(start, end)) = markers.peek() {
+                if start >= at {
+                    break;
+                }
+                markers.next();
+                if cursor < start {
+                    spans.push((cursor, start, SecretKind::Token));
+                }
+                cursor = cursor.max(end);
+            }
+            if cursor < at {
+                spans.push((cursor, at, SecretKind::Token));
+            }
         }
         urls.push(url);
     }
@@ -2481,6 +2495,31 @@ mod tests {
             }
             samples.sort_by(f64::total_cmp);
             println!("{name}: {:.2} ns/op (median of 9)", samples[4]);
+        }
+    }
+
+    #[test]
+    fn userinfo_markers_protect_only_their_own_bytes() {
+        for (userinfo, count) in [
+            ("demo:sample{{{EMAIL_12345678}}}", 2),
+            ("{{EMAIL_12345678}}", 0),
+            ("demo:{{EMAIL_12345678}}", 1),
+            ("{{EMAIL_12345678}}:sample{{TOKEN_abcd1234}}尾", 2),
+        ] {
+            let vault = PrivacyVault::new();
+            let url = format!("https://{userinfo}@db/");
+            let display = vault.redact_display(&url);
+            assert!(!vault.has_entries());
+            let mut request = json!({"messages":[{"role":"user","content":url}]});
+            assert_eq!(vault.redact_request_value(&mut request), count);
+            let masked = request["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(masked, display);
+            assert!(masked.contains("{{EMAIL_12345678}}"));
+            assert!(
+                !masked.contains("demo") && !masked.contains("sample") && !masked.contains('尾')
+            );
+            assert_eq!(vault.redact_display(masked), masked);
+            assert_eq!(vault.restore_text(masked, false), (url, count > 0));
         }
     }
 

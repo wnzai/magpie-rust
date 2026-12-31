@@ -1689,12 +1689,16 @@ async fn magpie_hello(addr: SocketAddr) -> Option<()> {
     (hello["name"] == "magpie" && hello["implementation"] == "magpie-rust").then_some(())
 }
 
-pub(crate) async fn port_conflict(addr: SocketAddr) -> String {
-    let owner = if magpie_hello(addr).await.is_some() {
+pub(crate) async fn port_owner(addr: SocketAddr) -> &'static str {
+    if magpie_hello(addr).await.is_some() {
         "another Magpie-Rust gateway. Stop it from its own home or terminal."
     } else {
         "an external process. Could not verify a Magpie-Rust gateway."
-    };
+    }
+}
+
+pub(crate) async fn port_conflict(addr: SocketAddr) -> String {
+    let owner = port_owner(addr).await;
     format!("{addr} is already in use by {owner} {}", port_hint(addr))
 }
 

@@ -43,6 +43,39 @@ def check_installers(text, name, tag):
                          "in both the script URL and the argument")
 
 
+def release_targets(text, name):
+    # Extract the entire destination before comparing it. Searching for the
+    # expected host inside a URL also accepts another host's path or query.
+    if name == "site/index.html":
+        pattern = r"""(?i)\shref\s*=\s*(["'])([^"']+)\1"""
+    elif name == "site/languages.js":
+        pattern = r"""(?m)^\s*url\s*:\s*(["'])([^"']+)\1\s*,?\s*$"""
+    else:
+        pattern = r"\]\(([^)\s]+)\)"
+    destinations = [m.groups()[-1] for m in re.finditer(pattern, text)]
+    targets = [url.partition("?")[0] for url in destinations]
+    downloads = [url for url in targets if "/releases/download/" in url
+                 or url.endswith((".dmg", ".apk", ".msi", ".AppImage", ".tar.gz", ".zip",
+                                  ".deb", ".exe", ".sha256", "/SHA256SUMS.txt"))]
+    if len(downloads) != text.count("/releases/download/"):
+        raise ValueError("malformed release download target")
+    return downloads + [url for url in targets if "/releases/tag/" in url]
+
+
+def check_site_downloads(text, name, tag, code):
+    apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
+    assets = {apk, "magpie-rust-desktop-macos-arm64.dmg",
+              "magpie-rust-desktop-windows-x64.msi", "magpie-rust-desktop-linux-x64.AppImage"}
+    if name == "site/index.html":
+        assets.add("SHA256SUMS.txt")
+        for asset in (apk, "magpie-rust-linux-arm64.tar.gz", "magpie-rust-windows-x86_64.zip"):
+            assets.update((asset, asset + ".sha256"))
+    expected = {f"{BASE}download/{tag}/{asset}" for asset in assets}
+    actual = {url for url in release_targets(text, name) if "/releases/download/" in url}
+    if actual != expected:
+        raise ValueError(f"invalid release downloads for {tag} vc{code}: {actual ^ expected}")
+
+
 def check_tag(root, tag, code):
     """Validate the actual checkout; do not promote files or check unpublished assets."""
     problems = []
@@ -53,17 +86,7 @@ def check_tag(root, tag, code):
             if name in README_NAMES:
                 validate(text, tag, code)
             else:
-                if name == "site/index.html" and re.search(
-                        r"""(?<!["'])""" + re.escape(BASE + "download/"), text):
-                    raise ValueError("malformed download URL prefix")
-                downloads = re.findall(re.escape(BASE) + r"download/([^/\s]+)/", text)
-                apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
-                names = re.findall(re.escape(BASE) + r"download/[^/\s]+/([^\"'\s)]+)", text)
-                names = [asset.partition("?")[0] for asset in names]
-                if (set(downloads) != {tag} or names.count(apk) < 1
-                        or any("magpie-rust-android-" in name and name != apk
-                               and name != apk + ".sha256" for name in names)):
-                    raise ValueError(f"active downloads and Android filename must target {tag} vc{code}")
+                check_site_downloads(text, name, tag, code)
         except OSError as error:
             problems.append(f"{name}: {error.strerror}")
         except ValueError as error:
@@ -95,8 +118,7 @@ def validate(text, tag, code):
     expected.add(f"{BASE}tag/{tag}")
     # Historical benchmark citations are independent of the download table.
     current = "\n".join(line for line in text.splitlines() if "yetone/magpie/releases/tag/" not in line)
-    links = re.findall(re.escape(BASE) + r"(?:download|tag)/[^)\s]+", current)
-    links = [url.partition("?")[0] for url in links]
+    links = release_targets(current, "README.md")
     commands = re.findall(r"sh -s -- (?:--desktop )?([^\s`]+)", text)
     scripts = re.findall(r"https://raw\.githubusercontent\.com/\S+/scripts/install\.sh", text)
     headings = re.findall(r"^### .*?(" + TAG + r")", text, re.M)

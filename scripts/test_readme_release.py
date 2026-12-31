@@ -110,13 +110,24 @@ class TagSnapshotTest(unittest.TestCase):
             for name in files:
                 path = root / name
                 text = path.read_text(encoding="utf-8")
-                queried = text.replace("scripts/install.sh ", "scripts/install.sh?ref=docs%20test ", 1)
+                queried = text.replace(".dmg)", ".dmg?download=1)").replace('.dmg"', '.dmg?download=1"')
+                queried = queried.replace("scripts/install.sh ", "scripts/install.sh?ref=docs%20test ", 1)
                 queried = re.sub(r"-release\.apk(?!\.)", "-release.apk?download=1", queried)
                 path.write_text(queried, encoding="utf-8")
                 pins.check_tag(root, tag, code)
                 path.write_text(text, encoding="utf-8")
                 changes = [(f"/{tag}/scripts/install.sh", f"/{stable}/scripts/install.sh"),
                            (f"/download/{tag}/", f"/download/{stable}/")]
+                download = f"{pins.BASE}download/{tag}/"
+                for prefix in ("x", "https://example.invalid/"):
+                    changes.append((download, prefix + download))
+                changes.extend((download, download.replace(before, after)) for before, after in
+                               (("https:", "http:"), ("github.com", "example.invalid"),
+                                ("/releases/download/", "/releases/broken/")))
+                for asset in ("magpie-rust-desktop-macos-arm64.dmg",
+                              "magpie-rust-linux-arm64.tar.gz", "magpie-rust-android-"):
+                    if download + asset in text:
+                        changes.append((download + asset, download + "x" + asset))
                 if name == "site/index.html":
                     changes.extend([("<code>curl", "<code>xcurl"),
                                     ("<code>curl", "<code>broken curl"),
