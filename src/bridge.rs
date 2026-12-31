@@ -503,6 +503,7 @@ pub enum Mode {
     MessagesToResponses,
     ChatToMessages,
     ResponsesToMessages,
+    ResponsesToChat,
     GeminiToMessages,
     GeminiToChat,
 }
@@ -553,7 +554,9 @@ pub fn safe_summary(bytes: &[u8]) -> String {
 
 pub fn invalid_field(mode: Mode, v: &V) -> &'static str {
     let fields: &[&str] = match mode {
-        Mode::MessagesToChat | Mode::GeminiToChat => &["id", "model", "choices"],
+        Mode::MessagesToChat | Mode::ResponsesToChat | Mode::GeminiToChat => {
+            &["id", "model", "choices"]
+        }
         Mode::MessagesToResponses => &["id", "model", "output"],
         _ => &["id", "model", "type", "role", "content", "stop_reason"],
     };
@@ -568,7 +571,9 @@ pub fn invalid_field(mode: Mode, v: &V) -> &'static str {
         }
     }
     match mode {
-        Mode::MessagesToChat | Mode::GeminiToChat => "choices[0].message, finish_reason or usage",
+        Mode::MessagesToChat | Mode::ResponsesToChat | Mode::GeminiToChat => {
+            "choices[0].message, finish_reason or usage"
+        }
         Mode::MessagesToResponses => "output or usage",
         _ => "content, stop_reason or usage",
     }
@@ -1909,6 +1914,9 @@ pub fn translate_json_value(mode: Mode, value: V) -> Option<Bytes> {
         }
         Mode::ChatToMessages => Some(chat_answer(value)?.to_string().into()),
         Mode::ResponsesToMessages => Some(responses_answer(value)?.to_string().into()),
+        Mode::ResponsesToChat => {
+            responses_chat::chat_to_responses_json(&serde_json::to_vec(&value).ok()?)
+        }
         Mode::GeminiToMessages => crate::gemini::from_anthropic_value(&value),
         Mode::GeminiToChat => crate::gemini::from_openai_chat_value(&value),
     }

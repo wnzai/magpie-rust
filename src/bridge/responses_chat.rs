@@ -1,9 +1,6 @@
 //! Conversion of an OpenAI Responses request into Chat Completions JSON.
 //!
-//! This is deliberately a request-only, pure JSON module.  Items which Chat
-//! cannot represent are rejected so a caller never gets a plausible but
-//! incomplete request.
-#![allow(dead_code)]
+//! Reject unrepresentable input items and ambiguous tool names before dispatch.
 
 use crate::{bridge::extract_sse_data, usage::Chunk};
 use bytes::Bytes;
@@ -47,29 +44,36 @@ pub fn responses_shaped(v: &V) -> bool {
 
 /// Converts a Responses body to the equivalent Chat Completions body.
 pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
+    if !responses_shaped(v) {
+        return Err(invalid());
+    }
     let top = v.as_object().ok_or_else(invalid)?;
+    super::fields(v,"model instructions input reasoning text tools tool_choice store stream stream_options max_output_tokens temperature top_p frequency_penalty presence_penalty stop logit_bias user seed response_format reasoning_effort verbosity parallel_tool_calls include client_metadata prompt_cache_key service_tier metadata background truncation").ok_or(UNSUPPORTED)?;
     let model = top
         .get("model")
         .and_then(V::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(invalid)?;
-    if non_null(top.get("previous_response_id")) || non_null(top.get("conversation")) {
-        return Err((
-            "unsupported_responses_field",
-            "stored conversations require the complete input and store=false",
-        ));
+    if top.get("stream").is_some_and(|v| !v.is_boolean())
+        || top
+            .get("instructions")
+            .is_some_and(|v| !v.is_string() && !v.is_null())
+    {
+        return Err(invalid());
     }
-    for key in [
-        "include",
-        "truncation",
-        "prompt_cache_retention",
-        "background",
-        "max_tool_calls",
-        "context_management",
-    ] {
-        if non_null(top.get(key)) {
-            return Err(UNSUPPORTED);
-        }
+    // Codex requests sealed reasoning for use by its own API. Chat cannot
+    // consume it. Keep client-only metadata local, as in the Messages bridge.
+    if top
+        .get("include")
+        .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(|a|a.iter().all(|x|x=="reasoning.encrypted_content")))
+        || top
+            .get("background")
+            .is_some_and(|v| !v.is_null() && v != false)
+        || top
+            .get("truncation")
+            .is_some_and(|v| !v.is_null() && v != "disabled")
+    {
+        return Err(UNSUPPORTED);
     }
     let mut out = Map::new();
     out.insert("model".into(), json!(model));
@@ -86,7 +90,9 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
         "logit_bias",
         "user",
         "seed",
-        "n",
+        "prompt_cache_key",
+        "service_tier",
+        "metadata",
         "response_format",
         "reasoning_effort",
         "verbosity",
@@ -96,8 +102,20 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
             out.insert(key.into(), value.clone());
         }
     }
+    if v["stream"] == true {
+        let opts = out
+            .entry("stream_options")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(invalid)?;
+        opts.insert("include_usage".into(), json!(true));
+    }
     if let Some(reasoning) = top.get("reasoning").filter(|v| !v.is_null()) {
+        super::fields(reasoning,"effort summary generate_summary").ok_or(UNSUPPORTED)?;
         let ro = reasoning.as_object().ok_or_else(invalid)?;
+        if ro.get("summary").is_some_and(|v| !v.is_null() && v!="auto" && v!="none") {
+            return Err(UNSUPPORTED);
+        }
         if let Some(effort) = ro.get("effort").and_then(V::as_str) {
             if out.contains_key("reasoning_effort") {
                 return Err((
@@ -156,12 +174,6 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
         return Err(("unsupported_responses_tool", "tool_choice requires tools"));
     }
     Ok(V::Object(out))
-}
-
-/// Parses and converts a JSON request, returning wire-ready bytes.
-pub fn responses_to_chat_json(bytes: &[u8]) -> Result<Bytes, BridgeReject> {
-    let value: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    Ok(responses_to_chat_request(&value)?.to_string().into())
 }
 
 /// Converts a Chat Completions JSON response to a Responses response.
@@ -535,7 +547,15 @@ fn reasoning_text(item: &V) -> String {
         .unwrap_or_default()
 }
 fn content_text(v: Option<&V>) -> Option<String> {
-    Some(content_parts(v).ok()?.as_str()?.to_owned())
+    let parts = content_parts(v).ok()?;
+    if let Some(text) = parts.as_str() {
+        return Some(text.to_owned());
+    }
+    parts
+        .as_array()?
+        .iter()
+        .map(|part| part.get("text")?.as_str())
+        .collect::<Option<String>>()
 }
 fn content_parts(v: Option<&V>) -> Result<V, BridgeReject> {
     let v = v.ok_or_else(invalid)?;
@@ -558,7 +578,19 @@ fn content_parts(v: Option<&V>) -> Result<V, BridgeReject> {
 fn tools_to_chat(v: &V) -> Result<Vec<V>, BridgeReject> {
     let arr = v.as_array().ok_or_else(invalid)?;
     let mut out = Vec::new();
-    for t in arr {
+    let mut flat=Vec::new();
+    for tool in arr {
+        if tool["type"]=="namespace" {
+            super::fields(tool,"type name description tools").ok_or(UNSUPPORTED)?;
+            let children=tool["tools"].as_array().ok_or_else(invalid)?;
+            if children.iter().any(|child|child["type"]!="function"){return Err(UNSUPPORTED);}
+            flat.extend(children);
+        } else {flat.push(tool);}
+    }
+    let mut names=std::collections::HashSet::new();
+    for t in flat {
+        let name=t.get("name").or_else(||t.pointer("/function/name")).and_then(V::as_str).filter(|name|!name.is_empty()).ok_or_else(invalid)?;
+        if !names.insert(name) {return Err(("unsupported_responses_tool","ambiguous tool name across namespaces"));}
         let typ = t.get("type").and_then(V::as_str).ok_or_else(invalid)?;
         match typ {
             "custom" => out.push(t.clone()),
@@ -624,6 +656,17 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn rejects_ambiguous_namespace_tools_and_unknown_options() {
+        let function=json!({"type":"function","name":"lookup"});
+        let namespace=json!({"type":"namespace","name":"local","tools":[function]});
+        for request in [
+            json!({"model":"m","input":"ask","tools":[function,namespace]}),
+            json!({"model":"m","input":"ask","unknown_setting":true}),
+            json!({"model":"m","input":"ask","include":["other"]}),
+        ] { assert!(responses_to_chat_request(&request).is_err()); }
+    }
+
     #[test]
     fn converts_schema_and_media() {
         let o=responses_to_chat_request(&json!({"model":"m","text":{"format":{"type":"json_schema","name":"x","schema":{}}},"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_file","file_data":"data:text/plain;base64,AA==","filename":"a.txt"}]}]})).unwrap();
