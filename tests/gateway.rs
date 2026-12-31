@@ -3135,6 +3135,8 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
             "1048576",
             "--duplicate-window-ms",
             "0",
+            "--body-room-wait-ms",
+            "0",
         ],
     )
     .await;
@@ -3286,7 +3288,7 @@ async fn expect_upload(
 
 #[tokio::test]
 async fn interrupted_upload_releases_declared_room() {
-    let gateway = Gateway::start(&[]).await;
+    let gateway = Gateway::start(&["--body-room-wait-ms", "0"]).await;
     let (first, held) = expect_upload(gateway.address, 32 * MIB, "").await;
     assert_eq!(first, 100);
     let (second, aborted) = expect_upload(gateway.address, 32 * MIB, "").await;
@@ -3311,7 +3313,13 @@ async fn interrupted_upload_releases_declared_room() {
 
 #[tokio::test]
 async fn reduced_upload_limit_keeps_the_shared_floor() {
-    let gateway = Gateway::start(&["--max-request-bytes", "16777216"]).await;
+    let gateway = Gateway::start(&[
+        "--max-request-bytes",
+        "16777216",
+        "--body-room-wait-ms",
+        "0",
+    ])
+    .await;
     // Header-only reservations exercise the floor without large allocations.
     let mut held = Vec::new();
     for _ in 0..4 {
@@ -3321,4 +3329,441 @@ async fn reduced_upload_limit_keeps_the_shared_floor() {
     }
     assert_eq!(expect_upload(gateway.address, MIB, "").await.0, 503);
     assert_eq!(expect_upload(gateway.address, MIB - 1, "").await.0, 100);
+}
+
+/// A Responses turn carrying a long tool history, padded with synthetic
+/// tool output to exactly `size` bytes.
+fn long_tool_history(size: usize) -> String {
+    let mut input = Vec::new();
+    for i in 0..400 {
+        input.push(json!({"type":"function_call","call_id":format!("call_{i}"),"name":"shell","arguments":"{\"cmd\":[\"cat\",\"src/lib.rs\"]}"}));
+        input
+            .push(json!({"type":"function_call_output","call_id":format!("call_{i}"),"output":""}));
+    }
+    let head = json!({"model":"qa","stream":false,"input":input}).to_string();
+    let pad = size - head.len();
+    let per = pad / 400;
+    let mut out = String::with_capacity(size);
+    let mut left = pad;
+    let mut parts = head.split("\"output\":\"\"").peekable();
+    while let Some(part) = parts.next() {
+        out.push_str(part);
+        if parts.peek().is_some() {
+            let n = if left > 2 * per { per } else { left };
+            left -= n;
+            out.push_str("\"output\":\"");
+            out.push_str(&"x".repeat(n));
+            out.push('"');
+        }
+    }
+    assert_eq!(out.len(), size);
+    out
+}
+
+#[tokio::test]
+async fn long_tool_history_waits_for_room_beside_short_turns_and_recovers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (arrive, mut arrivals) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = gate.clone();
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().fallback(move |request: Request| {
+            let arrive = arrive.clone();
+            let gate = gate.clone();
+            async move {
+                let bytes = to_bytes(request.into_body(), 80 * MIB).await.unwrap();
+                if bytes.len() >= MIB {
+                    arrive.send(bytes.len()).unwrap();
+                    gate.acquire().await.unwrap().forget();
+                }
+                Json(json!({"id":"resp_qa","object":"response","status":"completed","output":[],"size":bytes.len()}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let gateway = Gateway::start_with(
+        &url,
+        &[
+            "--duplicate-window-ms",
+            "0",
+            "--body-room-wait-ms",
+            "1500",
+            // reqwest sends its body at once: waiting for it is opt-in.
+            "--body-room-wait-eager-uploads",
+        ],
+    )
+    .await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = {
+        let url = gateway.url("/v1/responses");
+        move |body: String, compressed: bool| {
+            let req = http
+                .post(&url)
+                .bearer_auth("synthetic")
+                .header(header::CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(30));
+            if compressed {
+                req.header(header::CONTENT_ENCODING, "zstd")
+                    .body(zstd::bulk::compress(body.as_bytes(), 1).unwrap())
+            } else {
+                req.body(body)
+            }
+        }
+    };
+    let short = json!({"model":"qa","stream":false,"input":"hello"}).to_string();
+    async fn arrived(arrivals: &mut tokio::sync::mpsc::UnboundedReceiver<usize>) -> usize {
+        timeout(Duration::from_secs(10), arrivals.recv())
+            .await
+            .expect("upstream arrival")
+            .unwrap()
+    }
+
+    // Two long histories, one identity and one zstd as Codex sends it, hold
+    // 60 of the 64 MiB room at the upstream.
+    let a = tokio::spawn(send(long_tool_history(30 * MIB), false).send());
+    assert_eq!(arrived(&mut arrivals).await, 30 * MIB);
+    let b = tokio::spawn(send(long_tool_history(30 * MIB), true).send());
+    assert_eq!(arrived(&mut arrivals).await, 30 * MIB);
+
+    // A third long history waits instead of failing at once, while short
+    // turns pass beside it.
+    let c = tokio::spawn(send(long_tool_history(20 * MIB), false).send());
+    let shorts = (0..8).map(|_| tokio::spawn(send(short.clone(), false).send()));
+    for res in futures_util::future::join_all(shorts).await {
+        assert_eq!(res.unwrap().unwrap().status(), 200);
+    }
+    sleep(Duration::from_millis(300)).await;
+    assert!(arrivals.try_recv().is_err(), "c must wait for room");
+    assert!(!c.is_finished());
+    // Freeing one long turn lets the waiting one through within its wait.
+    release.add_permits(1);
+    assert_eq!(a.await.unwrap().unwrap().status(), 200);
+    assert_eq!(arrived(&mut arrivals).await, 20 * MIB);
+
+    // Now 50 MiB are held. A body that does not fit waits its bound and is
+    // answered 503. The zstd turn cannot queue after decoding.
+    for compressed in [false, true] {
+        let started = std::time::Instant::now();
+        let res = send(long_tool_history(20 * MIB), compressed)
+            .send()
+            .await
+            .unwrap();
+        let waited = started.elapsed();
+        assert_eq!(res.status(), 503, "compressed={compressed}");
+        if !compressed {
+            assert!(waited >= Duration::from_millis(1400), "{waited:?}");
+        }
+        assert_eq!(res.headers()["retry-after"], "1");
+        assert_eq!(res.headers()["x-should-retry"], "true");
+        let error = &res.json::<Value>().await.unwrap()["error"];
+        assert_eq!(error["reason"], "request_body_busy");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("provider was not asked"),
+            "{error}"
+        );
+    }
+    assert!(arrivals.try_recv().is_err());
+
+    // Recovery: with the room free again, the refused turn goes through.
+    release.add_permits(2);
+    assert_eq!(b.await.unwrap().unwrap().status(), 200);
+    assert_eq!(c.await.unwrap().unwrap().status(), 200);
+    for compressed in [false, true] {
+        let res = tokio::spawn(send(long_tool_history(20 * MIB), compressed).send());
+        assert_eq!(arrived(&mut arrivals).await, 20 * MIB);
+        release.add_permits(1);
+        assert_eq!(res.await.unwrap().unwrap().status(), 200);
+    }
+
+    // Boundaries: exactly the limit passes; one byte more is refused by
+    // magpie with a message naming the limit, for both encodings.
+    let res = tokio::spawn(send(long_tool_history(32 * MIB), false).send());
+    assert_eq!(arrived(&mut arrivals).await, 32 * MIB);
+    release.add_permits(1);
+    assert_eq!(res.await.unwrap().unwrap().status(), 200);
+    assert_eq!(
+        expect_upload(gateway.address, 32 * MIB + 1, "").await.0,
+        400
+    );
+    let res = send(long_tool_history(32 * MIB + 1), true)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    let error = &res.json::<Value>().await.unwrap()["error"];
+    assert_eq!(error["reason"], "request_bytes_exceeded");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("33554432"), "{message}");
+    assert!(message.contains("at most 67108864"), "{message}");
+    // Labelling the same in-bound history opts into the independent 8 MiB
+    // task budget, even when the decoded request and room limits allow it.
+    let res = send(long_tool_history(20 * MIB), true)
+        .header("x-magpie-task-id", "long-history")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    assert_eq!(
+        res.json::<Value>().await.unwrap()["error"]["reason"],
+        "task_input_bytes_exceeded"
+    );
+    assert_eq!(
+        send(short, false)
+            .header("x-magpie-task-id", "long-history")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(arrivals.try_recv().is_err());
+    upstream.abort();
+}
+
+#[tokio::test]
+async fn task_budget_refusal_does_not_wait_for_room() {
+    let gateway = Gateway::start(&[
+        "--max-task-input-bytes",
+        "1048576",
+        "--body-room-wait-ms",
+        "60000",
+    ])
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    // The room is full: a turn its task budget refuses is told so at once,
+    // and a turn it allows waits rather than being refused.
+    let started = std::time::Instant::now();
+    let (status, _) = expect_upload(gateway.address, MIB + 1, "x-magpie-task-id: t\r\n").await;
+    assert_eq!(status, 400);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        timeout(
+            Duration::from_millis(500),
+            expect_upload(gateway.address, MIB, "x-magpie-task-id: t\r\n")
+        )
+        .await
+        .is_err()
+    );
+    // A freed reservation lets a waiting one continue.
+    let waiting = tokio::spawn(expect_upload(gateway.address, 2 * MIB, ""));
+    sleep(Duration::from_millis(200)).await;
+    drop(held.pop());
+    let (status, _) = timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, 100);
+}
+
+/// Sends an `Expect: 100-continue` upload's headers and returns at once.
+async fn start_upload(address: SocketAddr, size: usize) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let headers = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic\r\nContent-Type: application/json\r\nContent-Length: {size}\r\nExpect: 100-continue\r\n\r\n"
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    socket
+}
+
+/// The status of the first response line within `wait`, if one came.
+async fn status_within(socket: &mut tokio::net::TcpStream, wait: Duration) -> Option<u16> {
+    let mut line = String::new();
+    let read = timeout(wait, BufReader::new(socket).read_line(&mut line)).await;
+    read.ok()?.ok()?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Disconnect {
+    Fin,
+    Rst,
+}
+
+fn disconnect(socket: tokio::net::TcpStream, how: Disconnect) {
+    if let Disconnect::Rst = how {
+        socket2::SockRef::from(&socket)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+    }
+    drop(socket);
+}
+
+#[tokio::test]
+async fn disconnected_waiter_leaves_the_room_queue_at_once() {
+    for how in [Disconnect::Fin, Disconnect::Rst] {
+        let gateway = Gateway::start(&["--body-room-wait-ms", "20000"]).await;
+        // Hold 56 of the 64 MiB room, leaving 8 MiB.
+        let mut held = Vec::new();
+        for size in [32, 16, 8] {
+            let (status, socket) = expect_upload(gateway.address, size * MIB, "").await;
+            assert_eq!(status, 100);
+            held.push(socket);
+        }
+        // W1 needs 30 MiB and queues first, then its client goes away.
+        let mut first = start_upload(gateway.address, 30 * MIB).await;
+        assert_eq!(
+            status_within(&mut first, Duration::from_millis(300)).await,
+            None
+        );
+        disconnect(first, how);
+        // W2 needs 20 MiB. Once 16 MiB are freed it fits, and the departed
+        // W1 ahead of it must not hold it back.
+        let mut second = start_upload(gateway.address, 20 * MIB).await;
+        assert_eq!(
+            status_within(&mut second, Duration::from_millis(300)).await,
+            None
+        );
+        drop(held.remove(1));
+        assert_eq!(
+            status_within(&mut second, Duration::from_secs(2)).await,
+            Some(100),
+            "{how:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn disconnected_waiters_free_their_waiting_places() {
+    let gateway = Gateway::start(&["--body-room-wait-ms", "20000"]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        waiting.push(start_upload(gateway.address, 2 * MIB).await);
+    }
+    for socket in &mut waiting {
+        assert_eq!(
+            status_within(socket, Duration::from_millis(100)).await,
+            None
+        );
+    }
+    // All eight places are taken.
+    let mut ninth = start_upload(gateway.address, 2 * MIB).await;
+    assert_eq!(
+        status_within(&mut ninth, Duration::from_secs(2)).await,
+        Some(503)
+    );
+    disconnect(waiting.pop().unwrap(), Disconnect::Fin);
+    disconnect(waiting.pop().unwrap(), Disconnect::Rst);
+    // Within a few checks both places are free again: two new uploads wait.
+    let started = std::time::Instant::now();
+    let mut joined = Vec::new();
+    while joined.len() < 2 {
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "places not freed"
+        );
+        let mut socket = start_upload(gateway.address, 2 * MIB).await;
+        match status_within(&mut socket, Duration::from_millis(250)).await {
+            None => joined.push(socket),
+            Some(status) => assert_eq!(status, 503),
+        }
+    }
+    // Freed room lets every live waiter in.
+    drop(held.pop());
+    for socket in waiting.iter_mut().chain(joined.iter_mut()) {
+        assert_eq!(
+            status_within(socket, Duration::from_secs(2)).await,
+            Some(100)
+        );
+    }
+}
+
+#[tokio::test]
+async fn uploads_that_hide_a_disconnect_wait_only_when_chosen() {
+    let gateway = Gateway::start(&["--body-room-wait-ms", "20000"]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    // An eager sender's body bytes hide its FIN or RST: it does not wait.
+    let body = json!({"model":"qa","input":"hello"}).to_string();
+    let body = body.clone() + &" ".repeat(2 * MIB - body.len());
+    let started = std::time::Instant::now();
+    let res = client()
+        .post(gateway.url("/v1/responses"))
+        .bearer_auth("synthetic")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 503);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Neither does a client that stops waiting for 100 Continue and sends.
+    let mut early = start_upload(gateway.address, 2 * MIB).await;
+    assert_eq!(
+        status_within(&mut early, Duration::from_millis(300)).await,
+        None
+    );
+    {
+        use tokio::io::AsyncWriteExt;
+        early.write_all(b"{").await.unwrap();
+    }
+    assert_eq!(
+        status_within(&mut early, Duration::from_secs(1)).await,
+        Some(503)
+    );
+}
+
+#[tokio::test]
+async fn large_uploads_do_not_wait_by_default() {
+    let gateway = Gateway::start(&[]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    assert_eq!(expect_upload(gateway.address, 2 * MIB, "").await.0, 503);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_ends_room_waits() {
+    let mut gateway = Gateway::start(&["--body-room-wait-ms", "60000"]).await;
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (status, socket) = expect_upload(gateway.address, 32 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    let mut waiter = start_upload(gateway.address, 2 * MIB).await;
+    assert_eq!(
+        status_within(&mut waiter, Duration::from_millis(300)).await,
+        None
+    );
+    let pid = gateway._process.id().unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        status_within(&mut waiter, Duration::from_secs(2)).await,
+        Some(503)
+    );
+    // Holders that never send their bodies are this test's, not the wait's.
+    drop(held);
+    let exit = timeout(Duration::from_secs(5), gateway._process.wait())
+        .await
+        .expect("gateway exits after its waits end")
+        .unwrap();
+    assert!(exit.success(), "{exit:?}");
 }

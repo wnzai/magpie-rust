@@ -318,7 +318,7 @@ struct Config {
     #[command(flatten)]
     routes: routes::Routes,
     /// Largest request body, in bytes, forwarded in a single request (default 32 MiB, maximum 64 MiB).
-    #[arg(long, env = "MAGPIE_RUST_MAX_REQUEST_BYTES", default_value_t = 33_554_432, value_parser = clap::value_parser!(u64).range(1..=67_108_864))]
+    #[arg(long, env = "MAGPIE_RUST_MAX_REQUEST_BYTES", default_value_t = 33_554_432, value_parser = clap::value_parser!(u64).range(1..=MAX_REQUEST_BYTES_CEILING))]
     max_request_bytes: u64,
     /// Requests allowed per X-Magpie-Task-Id.
     #[arg(long, env = "MAGPIE_RUST_MAX_TASK_REQUESTS", default_value_t = 32, value_parser = clap::value_parser!(u32).range(1..))]
@@ -326,6 +326,18 @@ struct Config {
     /// Total request-body bytes allowed per X-Magpie-Task-Id.
     #[arg(long, env = "MAGPIE_RUST_MAX_TASK_INPUT_BYTES", default_value_t = 8_388_608, value_parser = clap::value_parser!(u64).range(1..=1_099_511_627_776))]
     max_task_input_bytes: u64,
+    /// Maximum wait for room before reading an identity upload of at least
+    /// 1 MiB with a known length (0 disables waiting). With waiting enabled,
+    /// only `Expect: 100-continue` clients queue unless eager uploads are
+    /// explicitly allowed. Compressed and unknown-length uploads never queue.
+    #[arg(long, env = "MAGPIE_RUST_BODY_ROOM_WAIT_MS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=120_000))]
+    body_room_wait_ms: u64,
+    /// Also let large uploads sent without `Expect: 100-continue` wait for
+    /// body room. Their body bytes hide a client's FIN or RST, so a waiter
+    /// that disconnects may keep its place until the wait ends. Requires
+    /// a nonzero `--body-room-wait-ms`.
+    #[arg(long, env = "MAGPIE_RUST_BODY_ROOM_WAIT_EAGER_UPLOADS", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
+    body_room_wait_eager_uploads: bool,
     /// Window for counting identical requests, in milliseconds. 0 disables duplicate blocking.
     #[arg(long, env = "MAGPIE_RUST_DUPLICATE_WINDOW_MS", default_value_t = 2_000)]
     duplicate_window_ms: u64,
@@ -632,12 +644,65 @@ impl DuplicateTracker {
 // Keep the 64 MiB floor independent of that limit, with room for two
 // maximum uploads when the operator explicitly allows larger requests.
 const BODY_ROOM_FREE: u64 = 1 << 20;
+/// Largest accepted --max-request-bytes.
+const MAX_REQUEST_BYTES_CEILING: u64 = 64 << 20;
 fn body_room_bytes(limit: u64) -> u64 {
     (2 * limit).max(64 << 20)
 }
 
+// Waiters have not read or decoded their bodies, but still hold a connection.
+const BODY_ROOM_MAX_WAITERS: usize = 8;
+/// How often a waiting client's socket is looked at for a FIN or RST.
+const BODY_ROOM_PEER_CHECK: Duration = Duration::from_millis(50);
+
+enum RoomWait<'a> {
+    Taken(tokio::sync::SemaphorePermit<'a>),
+    /// Waited `wait`, or saw body bytes it may not wait behind.
+    NoRoom,
+    ClientGone,
+    ShuttingDown,
+}
+
+/// Waits up to `wait` for `bytes` of `room`. With `peer`, the client's socket
+/// is checked every `BODY_ROOM_PEER_CHECK`: a FIN or RST ends the wait and so
+/// frees its place in the queue for the ones behind it. Bytes on the socket
+/// hide a later FIN or RST; the wait then goes on only if `blind_ok`.
+async fn wait_for_body_room<'a>(
+    room: &'a tokio::sync::Semaphore,
+    bytes: u32,
+    wait: Duration,
+    mut peer: Option<&http_server::PeerSocket>,
+    blind_ok: bool,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> RoomWait<'a> {
+    let deadline = tokio::time::sleep(wait);
+    let acquire = room.acquire_many(bytes);
+    tokio::pin!(deadline, acquire);
+    let mut check = tokio::time::interval(BODY_ROOM_PEER_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return RoomWait::ShuttingDown,
+            permit = &mut acquire => {
+                return permit.map_or(RoomWait::NoRoom, RoomWait::Taken);
+            }
+            () = &mut deadline => return RoomWait::NoRoom,
+            _ = check.tick(), if peer.is_some() => {
+                match peer.map(http_server::PeerSocket::state) {
+                    Some(http_server::PeerState::Gone) => return RoomWait::ClientGone,
+                    Some(http_server::PeerState::Unknown) if !blind_ok => return RoomWait::NoRoom,
+                    Some(http_server::PeerState::Unknown) => peer = None,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 struct Gateway {
     body_room: tokio::sync::Semaphore,
+    body_room_waiters: tokio::sync::Semaphore,
     decoders: request_encoding::Decoders,
     kimi_roles: Option<kimi_desktop::Roles>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -1168,6 +1233,7 @@ async fn serve(
     }));
     let state = Arc::new(Gateway {
         body_room: tokio::sync::Semaphore::new(body_room_bytes(config.max_request_bytes) as usize),
+        body_room_waiters: tokio::sync::Semaphore::new(BODY_ROOM_MAX_WAITERS),
         decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
         kimi_roles,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -1345,8 +1411,11 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "unsupported_context_length" => "Use a budget within the model’s published context window.".into(),
         "context_length_exceeded" => "The estimated input exceeds this role’s context budget. Shorten the conversation.".into(),
         "context_count_unavailable" => "Cannot estimate this input. Check the text and tools or remove unsupported media.".into(),
+        "request_bytes_exceeded" if limit >= MAX_REQUEST_BYTES_CEILING => format!(
+            "request body is {estimate} bytes, over the per-request limit of {limit}, the largest magpie-rust allows; the provider was not asked. Compact the conversation (for example /compact) or start a new one."
+        ),
         "request_bytes_exceeded" => format!(
-            "request body is {estimate} bytes, over the per-request limit of {limit}. Restart magpie-rust with a larger --max-request-bytes (or MAGPIE_RUST_MAX_REQUEST_BYTES)."
+            "request body is {estimate} bytes, over the per-request limit of {limit}; the provider was not asked. Compact the conversation, or restart magpie-rust with a larger --max-request-bytes (or MAGPIE_RUST_MAX_REQUEST_BYTES, at most {MAX_REQUEST_BYTES_CEILING})."
         ),
         "task_requests_exceeded" => format!(
             "this task already used its {limit} requests. Start a new X-Magpie-Task-Id, or restart magpie-rust with a larger --max-task-requests."
@@ -1388,8 +1457,12 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
         "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
         "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
-        "request_body_busy" => "large request bodies are busy. Retry later.".to_owned(),
+        "request_body_busy" => format!(
+            "not enough room for this body in the gateway's {limit}-byte large-request budget; the provider was not asked. Retry after other large requests finish."
+        ),
         "request_decoder_busy" => "request decompression is busy. Retry later.".to_owned(),
+        "request_client_closed" => "the client closed the connection while its request waited for body room; nothing was read or forwarded.".to_owned(),
+        "gateway_shutting_down" => "magpie-rust is shutting down; the provider was not asked. Retry once it is running again.".to_owned(),
         "request_body_error" => "the request body could not be read. Retry the request or check `magpie-rust status`.".to_owned(),
         "request_body_timeout" => format!(
             "the client stopped sending the request body for {limit}s (408 Request Timeout). Nothing was forwarded upstream; retry the request."
@@ -4251,29 +4324,87 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Reserve known identity lengths before polling the body. Only clients
     // waiting for 100 Continue can reliably avoid sending the upload. For
     // eager senders preserve validation errors before reporting contention.
+    let task_refusal = |bytes: u64| {
+        task_key
+            .as_ref()
+            .filter(|_| route != "/v1/messages/count_tokens")
+            .and_then(|task| {
+                state
+                    .tasks
+                    .preflight(
+                        task,
+                        bytes,
+                        state.config.max_task_requests.into(),
+                        state.config.max_task_input_bytes,
+                    )
+                    .err()
+            })
+    };
     let busy_response = |bytes: u64| {
-        if route != "/v1/messages/count_tokens"
-            && let Some(task) = task_key.as_ref()
-            && let Err((reason, count, cap, unit)) = state.tasks.preflight(
-                task,
-                bytes,
-                state.config.max_task_requests.into(),
-                state.config.max_task_input_bytes,
-            )
-        {
+        if let Some((reason, count, cap, unit)) = task_refusal(bytes) {
             return failure(REJECTED, reason, count, cap, unit);
         }
         request_busy(route, "request_body_busy", body_room_bytes(limit))
     };
+    let expects_continue = parts
+        .headers
+        .get(header::EXPECT)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let mut body_permit = None;
     if let Some(size) = declared.filter(|size| !zstd && *size >= BODY_ROOM_FREE) {
-        body_permit = state.body_room.try_acquire_many(size as u32).ok();
+        let room = &state.body_room;
+        body_permit = room.try_acquire_many(size as u32).ok();
+        // Wait only before reading. Do not retain decoded zstd/chunked
+        // bodies in this queue or delay an already exhausted task. A
+        // client waiting for 100 Continue sends nothing more until let in,
+        // so its FIN or RST shows on the socket and ends its wait. Others
+        // wait, blind to a disconnect, only when the operator chose it.
+        let peer = parts
+            .extensions
+            .get::<http_server::PeerSocket>()
+            .filter(|_| expects_continue);
+        let blind_ok = state.config.body_room_wait_eager_uploads;
         if body_permit.is_none()
-            && parts
-                .headers
-                .get(header::EXPECT)
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+            && state.config.body_room_wait_ms > 0
+            && (peer.is_some() || blind_ok)
+            && task_refusal(size).is_none()
+            && let Ok(_waiting) = state.body_room_waiters.try_acquire()
         {
+            match wait_for_body_room(
+                room,
+                size as u32,
+                Duration::from_millis(state.config.body_room_wait_ms),
+                peer,
+                blind_ok,
+                &state.shutdown,
+            )
+            .await
+            {
+                RoomWait::Taken(permit) => body_permit = Some(permit),
+                RoomWait::NoRoom => {}
+                RoomWait::ClientGone => {
+                    let mut response = body_failure(
+                        route,
+                        StatusCode::BAD_REQUEST,
+                        "request_client_closed",
+                        size,
+                        limit,
+                    );
+                    response
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    return response;
+                }
+                RoomWait::ShuttingDown => {
+                    let mut response = request_busy(route, "gateway_shutting_down", 0);
+                    response
+                        .headers_mut()
+                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                    return response;
+                }
+            }
+        }
+        if body_permit.is_none() && expects_continue {
             return busy_response(size);
         }
     }
@@ -8243,6 +8374,9 @@ mod bool_flag_tests {
         };
         assert_eq!(cfg.max_request_bytes, 64 * 1024 * 1024);
         assert!(parse("67108865").is_err());
+        let over = message("request_bytes_exceeded", 67_108_865, cfg.max_request_bytes);
+        assert!(over.contains("largest magpie-rust allows"));
+        assert!(!over.contains("larger --max-request-bytes"));
     }
 
     #[test]
