@@ -263,7 +263,7 @@ const labels={
   skippedRows:["Skipped lines","跳过行数","略過行數"],
   today:["Today","今天","今天"],all:["All","全部","全部"],errors:["Errors only","仅错误","僅錯誤"],export:["Export CSV","导出 CSV","匯出 CSV"],
   refresh:["Refresh","刷新","重新整理"],byAuth:["Subscription vs API Key","订阅 OAuth vs API Key","訂閱 OAuth vs API Key"],
-  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],byAccount:["By Account / Key Slot","按账号 / Key 槽位","按帳號 / Key 槽位"],accountSlot:["Account slot","账号槽位","帳號槽位"],unslottedAccount:["Unslotted account","未分槽账号","未分槽帳號"],
+  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],byAccount:["By Account / Key Slot","按账号 / Key 槽位","按帳號 / Key 槽位"],accountSlot:["Account slot","账号槽位","帳號槽位"],keySlot:["Key slot","Key 槽位","Key 槽位"],unslottedAccount:["Unslotted account","未分槽账号","未分槽帳號"],
   provider:["By Provider","按 Provider","按 Provider"],model:["By Model","按模型","按模型"],client:["By Client","按客户端","按用戶端"],
   budgets:["USD & Token Budgets","USD 与 Token 预算","USD 與 Token 預算"],
   pool:["Providers, OAuth & Failover","Provider、订阅 OAuth 与故障转移","Provider、訂閱 OAuth 與容錯移轉"],
@@ -411,10 +411,14 @@ function renderByAuth(map){
     return `<div class="bar-row"><span title="${esc(label)}"><span class="tag ${k==="subscription"?"ok":"blue"}">${esc(k==="subscription"?"SUB":k==="api_key"?"API":k)}</span>${esc(label)}</span><div class="meter"><span class="${cls}" style="width:${pct}%"></span></div><span class="mono small muted">${fmtTok(tot)} · ${reqs} req${fo} · ${cost(b)}</span></div>`;
   }).join("");
 }
-function renderByAccount(map){
+function renderByAccount(map,providers){
   const entries=Object.entries(obj(map)).map(([k,b])=>[k,obj(b)]).filter(([,b])=>num(b.requests)>0||tokOf(b)>0);
   $("by-account-card").classList.toggle("hidden",!entries.length);
-  if(!entries.length)return;
+  if(!entries.length){
+    $("by-account").innerHTML="";
+    $("by-account-sub").textContent="";
+    return;
+  }
   const max=Math.max(1,...entries.map(([,b])=>tokOf(b)));
   const totalTok=entries.reduce((s,[,b])=>s+tokOf(b),0);
   $("by-account-sub").textContent=`${fmtTok(totalTok)} tok`;
@@ -422,9 +426,15 @@ function renderByAccount(map){
     // Keep account attribution useful without exposing phone numbers, emails or keys.
     // K1/K2 are trusted slot metadata from the ledger. Never infer a slot from row order.
     const raw=str(key), match=/^(.*?) \(([^()]*)\)$/.exec(raw);
-    const provider=match?match[1]:raw, account=match?match[2].trim():"";
-    const trustedSlot=/^K[1-9][0-9]*$/.test(account)?account:null;
-    const label=provider+" · "+(trustedSlot?t("accountSlot")+" "+trustedSlot:t("unslottedAccount"));
+    const candidate=match?match[1]:"", providerMap=obj(providers);
+    const provider=Object.prototype.hasOwnProperty.call(providerMap,candidate)?candidate:null;
+    const account=match?match[2].trim():"";
+    const keyFormat=/^key([1-9][0-9]*)\/([1-9][0-9]*)$/i.exec(account);
+    const shortFormat=/^K([1-9][0-9]*)$/.exec(account);
+    const trustedSlot=keyFormat && Number(keyFormat[1])<=Number(keyFormat[2])
+      ? t("keySlot")+" "+Number(keyFormat[1])+"/"+Number(keyFormat[2])
+      : shortFormat ? t("keySlot")+" "+Number(shortFormat[1]) : null;
+    const label=provider?provider+" · "+(trustedSlot||t("unslottedAccount")):t("unslottedAccount");
     const tot=tokOf(b),pct=pctW(Math.round((tot/max)*100));
     const reqs=Math.round(fin(b.client_requests)??num(b.requests));
     const fo=num(b.failovers)>0?` · ${Math.round(num(b.failovers))} fo`:"";
@@ -627,7 +637,6 @@ function renderStatusPanels(){
   $("serving-pill").textContent=str(st.current_provider)?`${t("serving")}: ${str(st.current_provider)}`:"";
   if(!Object.keys(obj(quota.by_auth)).length&&obj(st.usage_ledger).by_auth){
     renderByAuth(obj(st.usage_ledger).by_auth);
-    renderByAccount(obj(st.usage_ledger).by_account);
   }
   if(!arr(quota.budgets).length&&arr(st.budgets).length){
     renderBudgets(st.budgets);
@@ -744,7 +753,7 @@ function renderQuota(){
     [t("burn")+" · "+t("observed")+" "+observation,rateAvailable?rateCost:"—",rateAvailable?`${num(b.tokens_per_minute).toFixed(1)} tok/min${fin(b.estimated_daily_limit_eta_seconds)!=null?" · ETA "+fmtSec(b.estimated_daily_limit_eta_seconds):""}`:"—"],
   ].map(([l,v,s])=>`<div class="kpi"><div class="label">${esc(l)}</div><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join("");
   renderByAuth(q.by_auth&&typeof q.by_auth==="object"?q.by_auth:obj(obj(statusData).usage_ledger).by_auth);
-  renderByAccount(q.by_account&&typeof q.by_account==="object"?q.by_account:obj(obj(statusData).usage_ledger).by_account);
+  renderByAccount(q.by_account&&typeof q.by_account==="object"?q.by_account:{},q.by_provider);
   renderBudgets(Array.isArray(q.budgets)?q.budgets:obj(statusData).budgets);
   renderBars($("by-provider"),q.by_provider);
   renderBars($("by-model"),q.by_model);

@@ -568,7 +568,8 @@ ctx.window = ctx; ctx.globalThis = ctx;
 vm.createContext(ctx);
 // Expose top-level let/const bindings the harness needs to set.
 const src = fs.readFileSync(process.argv[2], "utf8") +
-  "\n;globalThis.__set=(k,v)=>{if(k==='quota')quota=v;if(k==='status')statusData=v;if(k==='traces')traces=v;if(k==='cooldowns')cooldowns=v;};";
+  "\n;globalThis.__set=(k,v)=>{if(k==='quota')quota=v;if(k==='status')statusData=v;if(k==='traces')traces=v;if(k==='cooldowns')cooldowns=v;};" +
+  "\n;globalThis.__accountCheck=()=>{const saved=quota.by_account;delete quota.by_account;renderQuota();const cleared=document.getElementById('by-account-card').classList.contains('hidden')&&!document.getElementById('by-account').innerHTML&&!document.getElementById('by-account-sub').textContent;quota.by_account=saved;renderQuota();language();return cleared&&/Key slot|Key 槽位/.test(document.getElementById('by-account').innerHTML);};";
 vm.runInContext(src, ctx);
 const BAD = ["bad", null, undefined, NaN, Infinity, -Infinity, {}, [], "NaN", "", true, -5, 1e308, "12abc"];
 const fail = [];
@@ -589,14 +590,14 @@ for (let i = 0; i < BAD.length; i++) {
     failovers: [{ time_unix_ms: "bad", reason: {}, from: sv(1), to: {}, group: [] }, null],
     tasks: [{ id: XSS_A, requests_used_percent: "bad", requests: { used: "oops", limit: null }, input_bytes: { used: NaN, limit: "x" }, total_tokens: "NaN", cost_usd: "bad" }, { id: {}, requests: "s", input_bytes: [] }],
     budgets: [budget(1), "junk"],
-    usage_ledger: { by_auth: { api_key: u(1), [XSS_A]: u(2) }, by_account: { "provider (K2)": accountBucket, "other-provider (K1)": accountBucket, "provider (PRIVATE_ACCOUNT)": accountBucket, "anonymous-provider": accountBucket } },
+    usage_ledger: { by_auth: { api_key: u(1), [XSS_A]: u(2) }, by_account: { "provider (K2)": accountBucket, "provider (key2/2)": accountBucket, "other-provider (key1/2)": accountBucket, "provider (PRIVATE_ACCOUNT)": accountBucket, "anonymous-provider": accountBucket } },
     extensions: { mcp_servers: [{ name: XSS_A, transport: {}, enabled: true, clients: "claude" }, null], plugins: [{ name: {}, package: [], version: {} }], plugin_routes: [{ model: XSS_B, gateway: {} }] },
   };
   const quota = {
     totals: { ...u(3), upstream_attempts: "bad" }, cache: { saved_usd: "bad", hit_rate_pct: "NaN" },
     burn_rate: { samples: "bad", observed_seconds: {}, usd_per_hour: Infinity, tokens_per_minute: "x", estimated_daily_limit_eta_seconds: "soon" },
     alerts: [{ severity: XSS_A, message: {}, used_percent: "bad" }, null],
-    by_provider: { [XSS_A]: u(4), ok: "junk" }, by_account: { "provider (K2)": accountBucket, "other-provider (K1)": accountBucket, "provider (PRIVATE_ACCOUNT)": accountBucket, "anonymous-provider": accountBucket }, by_model: "notobject", by_client: [u(5)],
+    by_provider: { [XSS_A]: u(4), provider: accountBucket, "other-provider": accountBucket, ok: "junk" }, by_account: { "provider (K2)": accountBucket, "provider (key2/2)": accountBucket, "other-provider (key1/2)": accountBucket, "provider (PRIVATE_ACCOUNT)": accountBucket, "anonymous-provider": accountBucket }, by_model: "notobject", by_client: [u(5)],
     budgets: [budget(2), budget(3)],
     upstream_quotas: [{ ok: true, provider: XSS_A, group: {}, used_percent: "bad", remaining: "oops", unit: {}, limit: null }, { ok: true, provider: "p", group: "g", used: 30, limit: 120 }],
     rate_limits: [{ provider: XSS_B, window: [], used_percent: "bad", remaining: "oops", limit: null, reset_in_seconds: "x" }, { provider: "p", window: "w", remaining: 40, limit: 200 }],
@@ -617,12 +618,15 @@ for (let i = 0; i < BAD.length; i++) {
   }
   if (!/bar-row/.test(el("windows").innerHTML)) fail.push(`case ${i} quota rows missing`);
   if (!/bar-row/.test(el("budgets").innerHTML)) fail.push(`case ${i} budget rows missing`);
-  if (!/Account slot K1/.test(el("by-account").innerHTML) || !/Account slot K2/.test(el("by-account").innerHTML)) fail.push(`case ${i} trusted account slots missing`);
+  if (!/Key slot 1\/2/.test(el("by-account").innerHTML) || !/Key slot 2\/2/.test(el("by-account").innerHTML)) fail.push(`case ${i} trusted account slots missing`);
   if (!/Unslotted account/.test(el("by-account").innerHTML)) fail.push(`case ${i} unslotted account missing`);
   if (el("by-account").innerHTML.includes("PRIVATE_ACCOUNT")) fail.push(`case ${i} account identity leaked`);
   if (!/task-item/.test(el("tasks").innerHTML)) fail.push(`case ${i} task rows missing`);
   if ((el("safety-kpis").innerHTML.match(/class="kpi/g) || []).length !== 4) fail.push(`case ${i} safety tiles missing`);
 }
+// A filtered response that omits by_account must clear the old card rather than
+// borrowing the full-period status fallback. Language changes must rerender slots.
+if (!ctx.__accountCheck()) fail.push("missing by_account or language rerender failed");
 if (fail.length) { console.log(fail.slice(0, 20).join("\n")); process.exit(1); }
 console.log("MALFORMED_OK");
 "#;
