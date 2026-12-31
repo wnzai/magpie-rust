@@ -180,6 +180,7 @@ enum Fault {
     BadRequest,
     TooLarge,
     StreamError,
+    ToolCut,
 }
 
 impl Fault {
@@ -202,6 +203,7 @@ impl Fault {
             Fault::NotFound => "404",
             Fault::BadRequest => "400",
             Fault::TooLarge => "413",
+            Fault::ToolCut => "tool_cut",
             Fault::StreamError => "stream_error",
         }
     }
@@ -276,7 +278,7 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
         ),
         (Fault::Bad422, _) => (
             422,
-            json!({"error": {"code": "invalid_parameter", "message": "max_tokens exceeds the context budget"}}),
+            json!({"error": {"code": "context_length_exceeded", "message": "context budget exceeded"}}),
         ),
         (Fault::ServerError, _) => (500, json!({"error": {"message": "internal error"}})),
         (Fault::BadGateway, _) => (502, json!({"error": {"message": "bad gateway"}})),
@@ -293,6 +295,7 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
         ),
         (
             Fault::Ok
+            | Fault::ToolCut
             | Fault::StreamError
             | Fault::SlowHeaders
             | Fault::Budget422Stream
@@ -466,6 +469,14 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
             let fault = *f.lock().unwrap();
             match fault {
                 Fault::Ok => success(&path, &body, "sub-ok", kind == Kind::Codex),
+                Fault::ToolCut => {
+                    let fragment = if path.ends_with("/messages") {
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_a\",\"name\":\"lookup\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n"
+                    } else {
+                        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":0,\"delta\":\"{\"}\n\n"
+                    };
+                    (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], Body::from(fragment)).into_response()
+                }
                 Fault::StreamError => (
                     StatusCode::OK,
                     [(header::CONTENT_TYPE, "text/event-stream")],
@@ -481,7 +492,7 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
                 Fault::Bad422Stream => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     [(header::CONTENT_TYPE, "text/event-stream")],
-                    Body::from("data: {\"error\":{\"message\":\"invalid input\"}}\n\n"),
+                    Body::from(BAD_FRAME),
                 )
                     .into_response(),
                 Fault::SlowHeaders => {
@@ -946,89 +957,112 @@ async fn account_credential_and_quota_failures_move_to_the_api_key_member() {
     report(&m, cases.len(), &failures);
 }
 
+const BAD_FRAME: &str = "event: error\r\ndata: {\"error\":\r\ndata: {\"message\":\"Budget exceeded for context\",\"code\":\"invalid_parameter\"}}\r\n\r\n";
+
 /// A subscription that reports an exhausted budget as HTTP 422 is cooled down
 /// after the first failover, so a concurrent follow-up goes directly to the
 /// API-key member. A regular validation 422 is forwarded and never cools.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn budget_422_cools_member_but_validation_422_does_not() {
-    for (fault, expect_backup, expect_reason) in [
-        (Fault::Budget422, true, "quota_exhausted"),
-        (Fault::Bad422, false, ""),
-        (Fault::Budget422Stream, true, "quota_exhausted"),
-        (Fault::Bad422Stream, false, ""),
-        (Fault::StreamError, false, ""),
+    for (route, protocol) in [
+        (Route::Messages, "anthropic"),
+        (Route::Responses, "openai-responses"),
     ] {
-        let home = tempfile::tempdir().unwrap();
-        let primary = spawn_subscription(Kind::Claude).await;
-        *primary.fault.lock().unwrap() = fault;
-        let (backup, backup_hits) = spawn_backup().await;
-        for (name, protocol, addr, model) in [
-            ("primary-key", "anthropic", primary.addr, "m"),
-            ("backup-key", "openai", backup, "m"),
+        for (fault, expect_backup, expect_reason) in [
+            (Fault::ToolCut, false, ""),
+            (Fault::Budget422, true, "quota_exhausted"),
+            (Fault::Bad422, false, ""),
+            (Fault::Budget422Stream, true, "quota_exhausted"),
+            (Fault::Bad422Stream, false, ""),
+            (Fault::StreamError, false, ""),
         ] {
+            let home = tempfile::tempdir().unwrap();
+            let primary = spawn_subscription(Kind::Claude).await;
+            *primary.fault.lock().unwrap() = fault;
+            let (backup, backup_hits) = spawn_backup().await;
+            for (name, protocol, addr, model) in [
+                ("primary-key", protocol, primary.addr, "m"),
+                ("backup-key", "openai", backup, "m"),
+            ] {
+                run_ok(
+                    home.path(),
+                    &[
+                        "provider",
+                        "add",
+                        name,
+                        "--protocol",
+                        protocol,
+                        "--base-url",
+                        &format!("http://{addr}"),
+                        "--api-key",
+                        "sk-test",
+                        "--models",
+                        model,
+                    ],
+                );
+            }
             run_ok(
                 home.path(),
                 &[
-                    "provider",
+                    "group",
                     "add",
-                    name,
-                    "--protocol",
-                    protocol,
-                    "--base-url",
-                    &format!("http://{addr}"),
-                    "--api-key",
-                    "sk-test",
-                    "--models",
-                    model,
+                    "quota-422",
+                    "models=primary-key/m,backup-key/m",
+                    "routing=failover",
                 ],
             );
-        }
-        run_ok(
-            home.path(),
-            &[
-                "group",
-                "add",
-                "quota-422",
-                "models=primary-key/m,backup-key/m",
-                "routing=failover",
-            ],
-        );
-        let gw = Gateway::start(home.path(), &[]).await;
-        let before = backup_hits.load(Ordering::SeqCst);
-        let stream = matches!(
-            fault,
-            Fault::Budget422Stream | Fault::Bad422Stream | Fault::StreamError
-        );
-        let first = send(&gw, Route::Chat, "group/quota-422", stream).await;
-        if !matches!(fault, Fault::StreamError) {
-            assert_eq!(first.status, if expect_backup { 200 } else { 422 });
-        }
-        if expect_backup {
-            assert_eq!(first.provider, "backup-key");
-        }
-        assert_eq!(first.reason, expect_reason);
-        assert_eq!(
-            backup_hits.load(Ordering::SeqCst) > before,
-            expect_backup,
-            "fault={fault:?} unexpectedly changed backup traffic"
-        );
-        let cooled = cooldown_keys(&gw).await;
-        assert_eq!(
-            cooled.iter().any(|(key, reason)| {
-                key.starts_with("primary-key") && reason == "quota_exhausted"
-            }),
-            expect_backup,
-            "fault={fault:?} cooldown state mismatch"
-        );
-
-        if expect_backup {
-            *primary.fault.lock().unwrap() = Fault::Ok;
+            let gw = Gateway::start(home.path(), &[]).await;
             let before = backup_hits.load(Ordering::SeqCst);
-            let second = send(&gw, Route::Chat, "group/quota-422", stream).await;
-            assert_eq!(second.status, 200);
-            assert_eq!(second.provider, "backup-key");
-            assert!(backup_hits.load(Ordering::SeqCst) > before);
+            let stream = matches!(
+                fault,
+                Fault::Budget422Stream | Fault::Bad422Stream | Fault::StreamError | Fault::ToolCut
+            );
+            let first = send(&gw, route, "group/quota-422", stream).await;
             assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+            if matches!(fault, Fault::Bad422Stream) {
+                assert!(first.body.as_bytes() == BAD_FRAME.as_bytes());
+            }
+            if matches!(fault, Fault::Bad422) {
+                let original = fault_response(Kind::Claude, fault);
+                let bytes = axum::body::to_bytes(original.into_body(), 65536)
+                    .await
+                    .unwrap();
+                assert!(first.body.as_bytes() == bytes.as_ref());
+            }
+            if matches!(fault, Fault::ToolCut) {
+                assert_eq!(first.status, 200);
+                assert_eq!(first.provider, "primary-key");
+            }
+            if !matches!(fault, Fault::StreamError | Fault::ToolCut) {
+                assert_eq!(first.status, if expect_backup { 200 } else { 422 });
+            }
+            if expect_backup {
+                assert_eq!(first.provider, "backup-key");
+            }
+            assert_eq!(first.reason, expect_reason);
+            assert_eq!(
+                backup_hits.load(Ordering::SeqCst) > before,
+                expect_backup,
+                "fault={fault:?} unexpectedly changed backup traffic"
+            );
+            let cooled = cooldown_keys(&gw).await;
+            assert_eq!(
+                cooled.iter().any(|(key, reason)| {
+                    key.starts_with("primary-key") && reason == "quota_exhausted"
+                }),
+                expect_backup,
+                "fault={fault:?} cooldown state mismatch"
+            );
+
+            if expect_backup {
+                *primary.fault.lock().unwrap() = Fault::Ok;
+                let before = backup_hits.load(Ordering::SeqCst);
+                let second = send(&gw, route, "group/quota-422", stream).await;
+                assert_eq!(second.status, 200);
+                assert_eq!(second.provider, "backup-key");
+                assert!(backup_hits.load(Ordering::SeqCst) > before);
+                assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+            }
         }
     }
 }

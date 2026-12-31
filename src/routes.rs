@@ -191,20 +191,7 @@ pub async fn classify_for_failover_with_model(
     // explicit parameter error takes precedence over allowance keywords.
     if status == 422
         && let Some(body) = peeked.as_deref()
-        && let Ok(value) = serde_json::from_slice::<Value>(body)
-        && [
-            &value["error"]["code"],
-            &value["error"]["type"],
-            &value["detail"]["code"],
-            &value["code"],
-        ]
-        .iter()
-        .any(|field| {
-            matches!(
-                field.as_str(),
-                Some("invalid_parameter" | "unsupported_parameter" | "context_length_exceeded")
-            )
-        })
+        && validation_error(body)
     {
         return (response, None, false);
     }
@@ -271,6 +258,38 @@ pub fn plan_exhausted(text: &str) -> bool {
         "hit your usage limit",
     ];
     WORDS.iter().any(|w| text.contains(w))
+}
+
+fn parameter_error(value: &Value) -> bool {
+    [
+        &value["error"]["code"],
+        &value["error"]["type"],
+        &value["detail"]["code"],
+        &value["code"],
+    ]
+    .iter()
+    .any(|field| {
+        matches!(
+            field.as_str(),
+            Some("invalid_parameter" | "unsupported_parameter" | "context_length_exceeded")
+        )
+    })
+}
+
+// Only inspect a completed, bounded probe. Do not consume the replay stream.
+fn validation_error(body: &[u8]) -> bool {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        return parameter_error(&value);
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized.split("\n\n").any(|frame| {
+        crate::bridge::extract_sse_data(frame.as_bytes())
+            .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+            .is_some_and(|value| parameter_error(&value))
+    })
 }
 
 /// Lowercased error words of a small JSON (or plain-text) error body.
@@ -416,6 +435,24 @@ fn names_model(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_codes_are_structured_and_scoped_to_one_event() {
+        for code in [
+            "invalid_parameter",
+            "context_length_exceeded",
+            "unsupported_parameter",
+        ] {
+            let refusal = serde_json::json!({"error":{"type":code,"message":"budget exceeded"}});
+            assert!(validation_error(refusal.to_string().as_bytes()));
+            assert!(validation_error(
+                format!(": ping\n\nevent: error\ndata: {refusal}\n\ndata: [DONE]\n\n").as_bytes()
+            ));
+        }
+        assert!(!validation_error(
+            br#"data: {"error":{"code":"budget_exceeded","message":"invalid_parameter"}}"#
+        ));
+    }
 
     #[test]
     fn model_scoped_limit_reads_pool_and_model_wording_only() {
