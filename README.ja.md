@@ -26,7 +26,7 @@
 
 **CLI** `7.78 MiB` · **待機時**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
-<p><sub>ローカル計測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.10 ↗</a></sub></p>
+<p><sub>ローカル計測 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.11 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
@@ -84,7 +84,7 @@ Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデ�
   <img src="assets/showcase-light.svg" alt="エージェント → 127.0.0.1:8787 の magpie-rust → 429 自動切替・OpenAI ↔ Anthropic ブリッジ・スマホ遮断を備えたプロバイダープール。" width="960" />
 </picture>
 
-## MCP とローカルプラグイン · v0.14.10
+## MCP とローカルプラグイン · v0.14.11
 
 6 種類のクライアントを Bun なしで MCP に接続。確認済みのツール、Chat プロバイダー、ミドルウェアの実行には Bun を別途インストールします。
 
@@ -121,15 +121,15 @@ Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデ�
 
 </details>
 
-アップグレード・台帳検証・ダウングレード手順は [v0.14.10 リリースノート](docs/releases/v0.14.10.md) を参照してください。
+アップグレード・台帳検証・ダウングレード手順は [v0.14.11 リリースノート](docs/releases/v0.14.11.md) を参照してください。
 
 更新後に古いゲートウェイが稼働中なら、status、doctor、up がバージョンの不一致を通知します。`magpie-rust down && magpie-rust up` で再起動してください。Homebrew 7 ではインストール前に `brew trust wnzai/tap` を実行します。
 
 ### 移行できる機能
 
-Magpie-Rust v0.14.10 と yetone/magpie v0.1.7847 を比較します。純 Rust の MCP ルーター/Hub、OpenWork 対応 `mcp-client` 配線、デスクトップ拡張 UI、および任意のローカル Bun ツール/Chat プロバイダー/Chat ミドルウェアホストを利用できます。プラグイン OAuth ログイン、完全な JS/`magpie.hooks`、GUI ページ、Library 同期、意図ルーティングには Magpie を維持してください。
+Magpie-Rust v0.14.11 と yetone/magpie v0.1.7847 を比較します。純 Rust の MCP ルーター/Hub、OpenWork 対応 `mcp-client` 配線、デスクトップ拡張 UI、および任意のローカル Bun ツール/Chat プロバイダー/Chat ミドルウェアホストを利用できます。プラグイン OAuth ログイン、完全な JS/`magpie.hooks`、GUI ページ、Library 同期、意図ルーティングには Magpie を維持してください。
 
-Magpie-Rust v0.14.10 · yetone/magpie v0.1.7847 · [比較資料](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [テストの根拠](docs/migration.md)
+Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [比較資料](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [テストの根拠](docs/migration.md)
 
 | 機能 | 対応状況 | 移行の判断 |
 | --- | --- | --- |
@@ -266,7 +266,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 接続失敗、429、明示的なクォータ枯渇（402/422）で切り替えることがあります。POST の 5xx やタイムアウトで処理結果が不明な場合は --shared-idempotency と共通の Idempotency-Key を使うか、--failover-on-5xx を明示的に指定します。再送には費用がかかる場合があります。
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.10 リリースノート](docs/releases/v0.14.10.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.11 リリースノート](docs/releases/v0.14.11.md)
 
 
 - **利用上限** — 本文のバイト数をリクエストごとに、合計バイト数と回数を X-Magpie-Task-Id ごとに制限します。HTTP 400 の error.message に変更すべき引数を示し、reason、estimate、limit を返します。
@@ -575,9 +575,9 @@ Claude Code・Codex・OpenCode は `429` を上流のレート制限と見なし
 
 | ドキュメント | 内容 |
 | --- | --- |
-| [リリースノート（`v0.14.10`）](docs/releases/v0.14.10.md) | ネイティブ MCP ルーター/Hub/オンデマンド/pin/probe、`mcp-client` と OpenWork、デスクトップ Extensions、任意 Bun ホスト、台帳確認とアップグレード/復元手順 |
+| [リリースノート（`v0.14.11`）](docs/releases/v0.14.11.md) | ネイティブ MCP ルーター/Hub/オンデマンド/pin/probe、`mcp-client` と OpenWork、デスクトップ Extensions、任意 Bun ホスト、台帳確認とアップグレード/復元手順 |
 | [変更履歴（CHANGELOG）](CHANGELOG.md) | バージョンごとの変更一覧 |
-| [移行・検証ガイド](docs/migration.md) | 実行モード、機能比較（`v0.14.10` vs `yetone/magpie v0.1.7847`）、ローカルテスト、復元手順、CLI サイズ検証 |
+| [移行・検証ガイド](docs/migration.md) | 実行モード、機能比較（`v0.14.11` vs `yetone/magpie v0.1.7847`）、ローカルテスト、復元手順、CLI サイズ検証 |
 | [MCP ルーティングと Hub](docs/mcp.md) | stdio ルーター、クライアント別ポリシー、`--probe`、`pin`、[ループバック Hub](docs/mcp-hub.md)、[オンデマンド発見](docs/mcp-on-demand.md) |
 | [MCP クライアント配線と OpenWork](docs/mcp-client.md) | OpenWork を含む 6 クライアントの競合回避 `mcp-client` 配線・解除と任意の読み取り専用 DeskDive 例 |
 | [ローカル Bun プラグインとミドルウェア](docs/plugin-host.md) | 任意の Bun ツールホスト、独立 `unpack`/`update`/`rollback`、Chat ミドルウェア、[プロバイダーホスト](docs/plugin-provider-host.md)、[ワーカー再利用](docs/plugin-reuse-experiment.md)、[本家ブリッジ](docs/plugin-bridge.md) |

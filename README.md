@@ -26,7 +26,7 @@ Put your subscription first and a backup API key next. Magpie-Rust can switch on
 
 **CLI** `7.78 MiB` · **Idle**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
-<p><sub>Local build · macOS arm64 · <a href="docs/benchmarks.json">v0.14.10 ↗</a></sub></p>
+<p><sub>Local build · macOS arm64 · <a href="docs/benchmarks.json">v0.14.11 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
@@ -84,7 +84,7 @@ A failover group can try a backup on HTTP 429. By default, a POST that returns 5
   <img src="assets/showcase-light.svg" alt="Agents → magpie-rust on 127.0.0.1:8787 → provider pool with group failover on 429, OpenAI ↔ Anthropic bridge and a phone kill-switch." width="960" />
 </picture>
 
-## MCP and local plugins · v0.14.10
+## MCP and local plugins · v0.14.11
 
 [Magpie compatibility and provider tests · 与原版 Magpie 的差距清单](docs/magpie-parity.md)
 
@@ -123,15 +123,15 @@ Connect six MCP clients without Bun. Install Bun separately to run reviewed tool
 
 </details>
 
-See the [v0.14.10 release notes](docs/releases/v0.14.10.md) for backups, usage checks and rollback.
+See the [v0.14.11 release notes](docs/releases/v0.14.11.md) for backups, usage checks and rollback.
 
 After an upgrade, status, doctor and up warn if an older gateway is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 uses `brew trust wnzai/tap` before installation.
 
 ### What carries over?
 
-Compare Magpie-Rust v0.14.10 with yetone/magpie v0.1.7847. Magpie-Rust includes a native Rust MCP router/hub, `mcp-client` binding (including OpenWork), Desktop Extensions UI, and an optional local Bun host for reviewed tool, Chat/Responses provider, and Chat middleware plugins; keep Magpie for plugin OAuth/sign-in, full JS/`magpie.hooks` middleware, GUI plugin pages, Library sync, and intent routing.
+Compare Magpie-Rust v0.14.11 with yetone/magpie v0.1.7847. Magpie-Rust includes a native Rust MCP router/hub, `mcp-client` binding (including OpenWork), Desktop Extensions UI, and an optional local Bun host for reviewed tool, Chat/Responses provider, and Chat middleware plugins; keep Magpie for plugin OAuth/sign-in, full JS/`magpie.hooks` middleware, GUI plugin pages, Library sync, and intent routing.
 
-Magpie-Rust v0.14.10 · yetone/magpie v0.1.7847 · [Source comparison](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Test evidence](docs/migration.md)
+Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [Source comparison](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [Test evidence](docs/migration.md)
 
 | Workflow | Coverage | Migration decision |
 | --- | --- | --- |
@@ -331,7 +331,7 @@ magpie-rust serve \
   --shared-idempotency
 ```
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.10 release notes](docs/releases/v0.14.10.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.11 release notes](docs/releases/v0.14.11.md)
 
 
 - **Local only by default.** It binds to `127.0.0.1:8787`, runs as a single binary, and needs no GUI. It never starts a model.
@@ -675,9 +675,9 @@ Claude Code, Codex, and OpenCode treat `429` as a transient upstream rate limit 
 
 | Document | What it covers |
 | --- | --- |
-| [Release notes (`v0.14.10`)](docs/releases/v0.14.10.md) | Native MCP router/Hub/on-demand/pin/probe, `mcp-client` + OpenWork, Desktop Extensions, optional local Bun host, ledger checks, and upgrade/rollback steps |
+| [Release notes (`v0.14.11`)](docs/releases/v0.14.11.md) | Native MCP router/Hub/on-demand/pin/probe, `mcp-client` + OpenWork, Desktop Extensions, optional local Bun host, ledger checks, and upgrade/rollback steps |
 | [Changelog](CHANGELOG.md) | Full version-by-version history |
-| [Migration guide](docs/migration.md) | Runtime modes, scope comparison (`v0.14.10` vs `yetone/magpie v0.1.7847`), local tests, rollback steps, and CLI size check |
+| [Migration guide](docs/migration.md) | Runtime modes, scope comparison (`v0.14.11` vs `yetone/magpie v0.1.7847`), local tests, rollback steps, and CLI size check |
 | [MCP routing & Hub](docs/mcp.md) | Stdio router, per-client policy, `--probe`, `pin`, [loopback Hub](docs/mcp-hub.md), and [`--on-demand`](docs/mcp-on-demand.md) |
 | [MCP client binding & OpenWork](docs/mcp-client.md) | Conflict-safe `mcp-client` wiring/rollback for 6 clients (including OpenWork) and optional read-only DeskDive snippets |
 | [Local Bun plugins & middleware](docs/plugin-host.md) | Opt-in Bun tool host, independent `unpack`/`update`/`rollback`, Chat middleware, [provider host](docs/plugin-provider-host.md), [worker reuse](docs/plugin-reuse-experiment.md), and [original bridge](docs/plugin-bridge.md) |

@@ -26,7 +26,7 @@
 
 **CLI** `7.78 MiB` · **空闲内存**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
-<p><sub>本地实测 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.10 ↗</a></sub></p>
+<p><sub>本地实测 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.11 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
@@ -84,7 +84,7 @@ magpie-rust quota
   <img src="assets/showcase-light.svg" alt="Agent → 127.0.0.1:8787 上的 magpie-rust → Provider 池（429 自动切换路由组、OpenAI ↔ Anthropic 桥接、手机熔断）。" width="960" />
 </picture>
 
-## MCP 与本地插件 · v0.14.10
+## MCP 与本地插件 · v0.14.11
 
 六种客户端可直接接入 MCP，无需 Bun。想运行审阅过的工具插件、Chat 提供商或中间件，再单独安装 Bun。
 
@@ -121,15 +121,15 @@ magpie-rust quota
 
 </details>
 
-升级前请阅读 [v0.14.10 发布说明](docs/releases/v0.14.10.md)，了解备份、用量核对和回退步骤。
+升级前请阅读 [v0.14.11 发布说明](docs/releases/v0.14.11.md)，了解备份、用量核对和回退步骤。
 
 升级后，如果旧版网关仍在运行，status、doctor 和 up 会提示版本不匹配。用 `magpie-rust down && magpie-rust up` 重启。Homebrew 7 安装前先执行 `brew trust wnzai/tap`。
 
 ### 哪些功能能迁移？
 
-下表对照 Magpie-Rust v0.14.10 与 yetone/magpie v0.1.7847。Magpie-Rust 提供纯 Rust MCP 路由/Hub、含 OpenWork 的 `mcp-client` 接线、桌面端扩展入口，以及可选本机 Bun 工具/Chat 提供商/Chat 中间件宿主；插件 OAuth 登录、完整 JS/`magpie.hooks`、GUI 页面、Library 同步和意图路由仍需保留 Magpie。
+下表对照 Magpie-Rust v0.14.11 与 yetone/magpie v0.1.7847。Magpie-Rust 提供纯 Rust MCP 路由/Hub、含 OpenWork 的 `mcp-client` 接线、桌面端扩展入口，以及可选本机 Bun 工具/Chat 提供商/Chat 中间件宿主；插件 OAuth 登录、完整 JS/`magpie.hooks`、GUI 页面、Library 同步和意图路由仍需保留 Magpie。
 
-Magpie-Rust v0.14.10 · yetone/magpie v0.1.7847 · [对照来源](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [测试依据](docs/migration.md)
+Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [对照来源](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [测试依据](docs/migration.md)
 
 | 功能 | 支持程度 | 迁移建议 |
 | --- | --- | --- |
@@ -327,7 +327,7 @@ magpie-rust serve \
   --shared-idempotency
 ```
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.10 发布说明](docs/releases/v0.14.10.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.11 发布说明](docs/releases/v0.14.11.md)
 
 另外还返回账号池字段：`providers`（名称、协议、模型、优先级、`enabled`、`api_key_source`，不含密钥本身）、`groups`（策略与有序 `provider/model` 目标）、`profiles` 与 `active_profile`、`agent_routes`（Agent → `provider/model` 或 `group/name`）、`gate`（手机熔断状态）以及 `usage_ledger`（按 Provider / 路由组 / Agent 统计的请求数、429/503 次数、故障转移与 Token）。`/api/status` 作为别名保留。
 
@@ -693,9 +693,9 @@ cargo test --offline --locked
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [发布说明（`v0.14.10`）](docs/releases/v0.14.10.md) | 原生 MCP 路由/Hub/按需发现/pin/probe、`mcp-client` 与 OpenWork、桌面端扩展、可选本机 Bun 宿主、台账校验与升级/回退步骤 |
+| [发布说明（`v0.14.11`）](docs/releases/v0.14.11.md) | 原生 MCP 路由/Hub/按需发现/pin/probe、`mcp-client` 与 OpenWork、桌面端扩展、可选本机 Bun 宿主、台账校验与升级/回退步骤 |
 | [变更日志（CHANGELOG）](CHANGELOG.md) | 各版本完整变更记录 |
-| [迁移与核验指南](docs/migration.md) | 运行模式、功能对照（`v0.14.10` vs `yetone/magpie v0.1.7847`）、本机测试、回滚步骤与 CLI 体积复现 |
+| [迁移与核验指南](docs/migration.md) | 运行模式、功能对照（`v0.14.11` vs `yetone/magpie v0.1.7847`）、本机测试、回滚步骤与 CLI 体积复现 |
 | [MCP 路由与 Hub](docs/mcp.md#中文) | stdio 路由、按客户端策略、`--probe`、`pin`、[回环 Hub](docs/mcp-hub.md) 与 [按需发现](docs/mcp-on-demand.md) |
 | [MCP 客户端接线与 OpenWork](docs/mcp-client.md) | 6 客户端（含 OpenWork）防冲突 `mcp-client` 接线/卸载与可选只读 DeskDive 配置片段 |
 | [本地 Bun 插件与中间件](docs/plugin-host.zh-CN.md) | 按需 Bun 中间件、[工具宿主与独立切版/回退](docs/plugin-host.md)、[提供商宿主](docs/plugin-provider-host.md)、[Worker 复用](docs/plugin-reuse-experiment.md) 与 [原版桥接](docs/plugin-bridge.md#中文) |

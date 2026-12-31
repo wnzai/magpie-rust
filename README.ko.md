@@ -26,7 +26,7 @@
 
 **CLI** `7.78 MiB` · **대기 메모리**&nbsp;`5.4 MiB` · **JSON**&nbsp;`+62 µs p50`
 
-<p><sub>로컬 측정 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.10 ↗</a></sub></p>
+<p><sub>로컬 측정 · macOS arm64 · <a href="docs/benchmarks.json">v0.14.11 ↗</a></sub></p>
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
@@ -84,7 +84,7 @@ Claude Code, Codex, OpenCode 및 Gemini CLI에서 API 키, 로컬 모델 또는 
   <img src="assets/showcase-light.svg" alt="에이전트 → 127.0.0.1:8787의 magpie-rust → 429 자동 전환, OpenAI ↔ Anthropic 브리지, 휴대폰 긴급 정지가 있는 프로바이더 풀." width="960" />
 </picture>
 
-## MCP 및 로컬 플러그인 · v0.14.10
+## MCP 및 로컬 플러그인 · v0.14.11
 
 Bun 없이 여섯 가지 클라이언트를 MCP에 연결합니다. 검토한 도구, Chat 공급자 또는 미들웨어를 실행할 때만 Bun을 별도로 설치하세요.
 
@@ -121,15 +121,15 @@ Bun 없이 여섯 가지 클라이언트를 MCP에 연결합니다. 검토한 �
 
 </details>
 
-업그레이드·원장 점검·다운그레이드 절차는 [v0.14.10 릴리스 노트](docs/releases/v0.14.10.md)를 참고하세요.
+업그레이드·원장 점검·다운그레이드 절차는 [v0.14.11 릴리스 노트](docs/releases/v0.14.11.md)를 참고하세요.
 
 업그레이드 후 이전 게이트웨이가 실행 중이면 status, doctor, up이 버전 불일치를 알립니다. `magpie-rust down && magpie-rust up`으로 재시작하세요. Homebrew 7에서는 설치 전에 `brew trust wnzai/tap`을 실행하세요.
 
 ### 어떤 기능을 이전할 수 있나요?
 
-Magpie-Rust v0.14.10과 yetone/magpie v0.1.7847을 비교합니다. 순수 Rust MCP 라우터/Hub, OpenWork 지원 `mcp-client` 연결, 데스크톱 확장 UI 및 선택형 로컬 Bun 도구/Chat 제공자/Chat 미들웨어 호스트를 사용할 수 있으며, 플러그인 OAuth 로그인, 전체 JS/`magpie.hooks`, GUI 페이지, Library 동기화 및 의도 기반 라우팅에는 Magpie를 유지하세요.
+Magpie-Rust v0.14.11과 yetone/magpie v0.1.7847을 비교합니다. 순수 Rust MCP 라우터/Hub, OpenWork 지원 `mcp-client` 연결, 데스크톱 확장 UI 및 선택형 로컬 Bun 도구/Chat 제공자/Chat 미들웨어 호스트를 사용할 수 있으며, 플러그인 OAuth 로그인, 전체 JS/`magpie.hooks`, GUI 페이지, Library 동기화 및 의도 기반 라우팅에는 Magpie를 유지하세요.
 
-Magpie-Rust v0.14.10 · yetone/magpie v0.1.7847 · [비교 자료](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [테스트 근거](docs/migration.md)
+Magpie-Rust v0.14.11 · yetone/magpie v0.1.7847 · [비교 자료](https://github.com/yetone/magpie/blob/v0.1.7847/docs/reference.md) · [테스트 근거](docs/migration.md)
 
 | 기능 | 지원 범위 | 이전 방법 |
 | --- | --- | --- |
@@ -575,9 +575,9 @@ Claude Code, Codex, OpenCode는 `429`를 업스트림 속도 제한으로 판단
 
 | 문서 | 설명 |
 | --- | --- |
-| [릴리스 노트 (`v0.14.10`)](docs/releases/v0.14.10.md) | 네이티브 MCP 라우터/Hub/온디맨드/pin/probe, `mcp-client` 및 OpenWork, 데스크톱 Extensions, 선택형 Bun 호스트, 원장 점검 및 업그레이드/롤백 절차 |
+| [릴리스 노트 (`v0.14.11`)](docs/releases/v0.14.11.md) | 네이티브 MCP 라우터/Hub/온디맨드/pin/probe, `mcp-client` 및 OpenWork, 데스크톱 Extensions, 선택형 Bun 호스트, 원장 점검 및 업그레이드/롤백 절차 |
 | [변경 기록 (CHANGELOG)](CHANGELOG.md) | 버전별 전체 변경 이력 |
-| [마이그레이션 및 검증 가이드](docs/migration.md) | 실행 모드, 기능 비교(`v0.14.10` vs `yetone/magpie v0.1.7847`), 로컬 테스트, 롤백 절차 및 CLI 크기 확인 |
+| [마이그레이션 및 검증 가이드](docs/migration.md) | 실행 모드, 기능 비교(`v0.14.11` vs `yetone/magpie v0.1.7847`), 로컬 테스트, 롤백 절차 및 CLI 크기 확인 |
 | [MCP 라우팅 및 Hub](docs/mcp.md) | stdio 라우터, 클라이언트별 정책, `--probe`, `pin`, [루프백 Hub](docs/mcp-hub.md), [온디맨드 검색](docs/mcp-on-demand.md) |
 | [MCP 클라이언트 연결 및 OpenWork](docs/mcp-client.md) | OpenWork 포함 6개 클라이언트 충돌 방지 `mcp-client` 연결·해제 및 선택형 읽기 전용 DeskDive 스니펫 |
 | [로컬 Bun 플러그인 및 미들웨어](docs/plugin-host.md) | 선택형 Bun 도구 호스트, 독립 `unpack`/`update`/`rollback`, Chat 미들웨어, [제공자 호스트](docs/plugin-provider-host.md), [워커 재사용](docs/plugin-reuse-experiment.md), [원본 브리지](docs/plugin-bridge.md) |
