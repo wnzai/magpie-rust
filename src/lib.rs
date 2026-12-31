@@ -1384,7 +1384,7 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "upstream_json_too_large" => "the upstream JSON response exceeded the maximum inspectable size (502 Bad Gateway).".to_owned(),
         "plugin_redirect" => "the plugin gateway returned an HTTP redirect, which Magpie-Rust refuses (502 Bad Gateway).".to_owned(),
         "invalid_bridge_json" => "the upstream returned a JSON response that could not be translated for this protocol (502 Bad Gateway).".to_owned(),
-        "all_accounts_in_cooldown" => "all accounts in the routing group are cooling down after HTTP 429; retry after Retry-After.".to_owned(),
+        "all_accounts_in_cooldown" => "all eligible accounts are cooling down; retry after Retry-After.".to_owned(),
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
         "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
         "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
@@ -3669,11 +3669,17 @@ fn all_accounts_in_cooldown_response(
     group: Option<&str>,
     retry_after_secs: u64,
     skipped_targets: &[String],
+    preparation_failure: Option<&'static str>,
 ) -> Response {
     let scope = group.map_or_else(|| "the target pool".to_owned(), |g| format!("group '{g}'"));
-    let msg = format!(
-        "Magpie-Rust: all accounts in {scope} are cooling down after HTTP 429; retry after {retry_after_secs}s."
-    );
+    let msg = match preparation_failure {
+        Some(reason) => format!(
+            "Magpie-Rust: eligible accounts in {scope} are cooling down. Another target could not handle this request ({reason}). Retry after {retry_after_secs}s."
+        ),
+        None => format!(
+            "Magpie-Rust: all accounts in {scope} are cooling down; retry after {retry_after_secs}s."
+        ),
+    };
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         [("retry-after", retry_after_secs.to_string())],
@@ -4711,6 +4717,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Check multi-provider / routing-group / agent-route dispatch first.
     // Match on path only so query parameters such as Claude Code's `?beta=true` are preserved.
     let mut pool_dispatch: Option<PoolDispatch> = None;
+    let mut preparation_failure = None;
     let bound_agent_route = explicit_agent
         .as_deref()
         .and_then(|agent| reg_snap.agent_routes.get(agent))
@@ -4987,6 +4994,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Ok(mut list) => prepared.append(&mut list),
                             Err(e) => {
                                 let (code, detail) = e.describe();
+                                preparation_failure.get_or_insert(code);
                                 paths::write_stderr_line(json!({
                                     "event": "candidate_skipped",
                                     "group": cand.group,
@@ -5126,16 +5134,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         if is_group || prepared.len() > 1 {
             let mut ready = Vec::with_capacity(prepared.len());
             let mut cooling: Vec<(String, u64)> = Vec::new();
-            let first_provider = prepared[0].provider_name.clone();
             let first_group = prepared[0].group_name.clone();
-            let first_model = prepared[0].model.clone();
-            let first_account = if let Some(ref ocfg) = prepared[0].oauth_cfg {
-                Some(format!("oauth:{}", ocfg.config.provider.as_str()))
-            } else {
-                prepared[0]
-                    .key_slot
-                    .map(|(slot, total)| format!("key{slot}/{total}"))
-            };
             for (cand, keys) in prepared.into_iter().zip(&original_cooldown_keys) {
                 if let Some((ck, rem_ms)) = cooldown_remaining_ms(keys) {
                     let rem_secs = rem_ms.div_ceil(1_000).max(1);
@@ -5148,28 +5147,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if ready.is_empty() {
                 let min_rem_ms = cooling.iter().map(|(_, ms)| *ms).min().unwrap_or(1_000);
                 let retry_after_secs = min_rem_ms.div_ceil(1_000).max(1);
-                let cd_ctx = ledger::RecordContext {
-                    provider: first_provider,
-                    group: first_group.clone(),
-                    agent: resolved_agent.clone(),
-                    client: client_name.clone(),
-                    caller: authenticated_caller.as_ref().map(|c| c.name.clone()),
-                    model: Some(first_model),
-                    request_model: request_model.clone(),
-                    account: first_account,
-                    route: public_path(route).to_owned(),
-                    input_bytes: estimate,
-                    price: None,
-                    ttfb_ms: None,
-                };
-                state.usage_ledger.record_completion(
-                    &cd_ctx,
-                    StatusCode::TOO_MANY_REQUESTS.as_u16(),
-                    true,
-                    0,
-                    None,
-                    None,
-                );
+                // No upstream was contacted. Keep the local rejection in request
+                // history without attributing a completion or a 429 to a provider.
                 if let Some(t) = ticket {
                     state.tasks.record_output(t, 0, usage::Tokens::default());
                 }
@@ -5184,6 +5163,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     first_group.as_deref(),
                     retry_after_secs,
                     &skipped_targets,
+                    preparation_failure,
                 );
             }
             prepared = ready;

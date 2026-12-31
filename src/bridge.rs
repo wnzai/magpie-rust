@@ -776,6 +776,15 @@ fn messages_role<'a>(message: &'a V, output_config: Option<&V>) -> Result<&'a st
     Ok(role)
 }
 
+// Anthropic marks ordinary client-side tools with caller.type=direct.
+// Only this exact marker is redundant. A server-side caller has other semantics.
+fn supported_tool_use_block(block: &V) -> bool {
+    fields(block, "type id name input cache_control caller").is_some()
+        && block
+            .get("caller")
+            .is_none_or(|caller| fields(caller, "type").is_some() && caller["type"] == "direct")
+}
+
 // Anthropic's per-tool streaming hint affects argument chunk boundaries,
 // not the schema. OpenAI controls its own chunking. Never forward the hint.
 fn supported_messages_tool_fields(tool: &V) -> bool {
@@ -1737,7 +1746,7 @@ pub fn request_from_value_with_caps(
                     // Safely degrade prior Anthropic thinking/server-search blocks when bridging to OpenAI Chat.
                 }
                 "tool_use" if role == "assistant" => {
-                    if fields(b, "type id name input cache_control").is_none() {
+                    if !supported_tool_use_block(b) {
                         return Err((
                             "unsupported_messages_content",
                             "tool_use block contains unsupported fields",
@@ -2487,7 +2496,7 @@ pub fn messages_to_responses_request_from_value(
                 "thinking" | "redacted_thinking" | "server_tool_use" | "web_search_tool_result"
                     if role == "assistant" => {}
                 "tool_use" if role == "assistant" => {
-                    if fields(b, "type id name input cache_control").is_none() {
+                    if !supported_tool_use_block(b) {
                         return Err((
                             "unsupported_messages_content",
                             "tool_use block contains unsupported fields",
@@ -6419,6 +6428,33 @@ mod tests {
             json!([{"type":"tool_result","tool_use_id":"unsafe","content":"no"}]);
         assert!(request_from_value(request.clone()).is_err());
         assert!(messages_to_responses_request_from_value(&request, None).is_err());
+    }
+
+    #[test]
+    fn messages_direct_tool_history_keeps_both_wire_formats_equivalent() {
+        let mut req = json!({"model":"demo","max_tokens":64,"stream":true,"messages":[
+            {"role":"user","content":"lookup"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":{"id":"a"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"done"}]}
+        ]});
+        let chat = request_from_value(req.clone()).unwrap();
+        let resp = messages_to_responses_request_from_value(&req, None).unwrap();
+        req["messages"][1]["content"][0]["caller"] = json!({"type":"direct"});
+        assert_eq!(request_from_value(req.clone()).unwrap(), chat);
+        assert_eq!(
+            messages_to_responses_request_from_value(&req, None).unwrap(),
+            resp
+        );
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"type":"direct","id":"other"}),
+            json!({"type":"code_execution_20250825","tool_id":"server"}),
+        ] {
+            req["messages"][1]["content"][0]["caller"] = invalid;
+            assert!(request_from_value(req.clone()).is_err());
+            assert!(messages_to_responses_request_from_value(&req, None).is_err());
+        }
     }
 
     #[test]
