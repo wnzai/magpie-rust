@@ -209,20 +209,23 @@ impl ModelCaps {
         } else {
             self.levels.as_deref().unwrap_or_default()
         };
-        if self.reasoning.is_some() || !levels.is_empty() {
-            obj.insert(
-                "reasoning".into(),
-                json!(self.reasoning.unwrap_or(false) || !levels.is_empty()),
-            );
-        }
         if !levels.is_empty() {
-            obj.insert("reasoning_levels".into(), json!(levels));
-            obj.insert(
-                "supported_reasoning_levels".into(),
-                Value::Array(levels.iter().map(|l| json!({"effort": l})).collect()),
-            );
+            publish_efforts(row, levels);
+        } else if let Some(reasoning) = self.reasoning {
+            obj.insert("reasoning".into(), json!(reasoning));
         }
     }
+}
+
+pub(crate) fn publish_efforts(row: &mut Value, levels: &[impl Serialize]) {
+    row["reasoning"] = json!(true);
+    row["reasoning_levels"] = json!(levels);
+    row["supported_reasoning_levels"] = Value::Array(
+        levels
+            .iter()
+            .map(|level| json!({"effort": level}))
+            .collect(),
+    );
 }
 
 #[cfg(test)]
