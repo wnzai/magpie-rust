@@ -8,6 +8,15 @@ struct Plan {
     marker: Vec<u8>,
 }
 
+struct WorkbuddyPlan {
+    path: PathBuf,
+    before: Vec<u8>,
+    bytes: Vec<u8>,
+    state_path: PathBuf,
+    state_before: Vec<u8>,
+    state_bytes: Vec<u8>,
+}
+
 pub(crate) fn run(home: Option<PathBuf>, args: Rewire) -> Result<(), String> {
     if [args.from, args.to]
         .iter()
@@ -71,7 +80,21 @@ fn migrate(
         )?
     };
     let mut plans = Vec::new();
+    let mut workbuddy = Vec::new();
     let mut skipped = Vec::new();
+    let workbuddy_home = home.clone().or_else(std::env::home_dir).ok_or("set --home")?;
+    for (id, ai) in [("workbuddy", false), ("workbuddy-ai", true)] {
+        match crate::plugin::agent::catalog_agents::rewire_workbuddy(
+            &workbuddy_home, ai, args.from, args.to,
+        ) {
+            Ok(Some((path, before, bytes, state_before, state_bytes))) => workbuddy.push(WorkbuddyPlan {
+                state_path: workbuddy_home.join(format!(".magpie-rust-{id}.restore.json")),
+                path, before, bytes, state_before, state_bytes,
+            }),
+            Ok(None) => (),
+            Err(e) => return Err(format!("{id}: {e}; nothing was moved")),
+        }
+    }
     for (name, path) in files {
         if !has_binding(name, &path) {
             continue;
@@ -119,6 +142,11 @@ fn migrate(
     }
     let names: Vec<_> = plans.iter().map(|p| p.file.name).collect();
     if !args.dry_run {
+        for p in &workbuddy {
+            if p.path.exists() && std::fs::metadata(&p.path).map_err(|e| e.to_string())?.permissions().readonly() {
+                return Err(format!("{}: configuration is read-only; nothing was moved", p.path.display()));
+            }
+        }
         for plan in &plans {
             plan.file
                 .ensure_writable()
@@ -132,6 +160,20 @@ fn migrate(
             notices: Vec::new(),
             committed: false,
         };
+        let mut applied_workbuddy: Vec<&WorkbuddyPlan> = Vec::new();
+        for p in &workbuddy {
+            if let Err(e) = (|| -> io::Result<()> {
+                std::fs::write(&p.path, &p.bytes)?;
+                std::fs::write(&p.state_path, &p.state_bytes)
+            })() {
+                for old in applied_workbuddy.into_iter().rev() {
+                    let _ = std::fs::write(&old.path, &old.before);
+                    let _ = std::fs::write(&old.state_path, &old.state_before);
+                }
+                return Err(format!("workbuddy: {e}; nothing was moved"));
+            }
+            applied_workbuddy.push(p);
+        }
         for plan in &plans {
             // Verify before taking a rollback snapshot, so an externally edited
             // file that fails verification is not overwritten by rollback.
@@ -146,7 +188,7 @@ fn migrate(
                     Ok(())
                 })
                 .map_err(|e| format!("{}: {e}", plan.file.name))?;
-            tx.apply_file(&plan.file, || {
+            if let Err(e) = tx.apply_file(&plan.file, || {
                 if plan.file.before.as_deref() != Some(plan.bytes.as_slice()) {
                     write_with_mode(
                         &plan.file.write_path,
@@ -161,12 +203,18 @@ fn migrate(
                     false,
                     plan.file.marker_mode,
                 )
-            })?;
+            }) {
+                for old in applied_workbuddy.into_iter().rev() {
+                    let _ = std::fs::write(&old.path, &old.before);
+                    let _ = std::fs::write(&old.state_path, &old.state_before);
+                }
+                return Err(format!("{e}; nothing was moved"));
+            }
         }
         tx.commit();
     }
     Ok(
-        json!({"dry_run": args.dry_run, "from": args.from, "to": args.to, "clients": names, "skipped": skipped}),
+        json!({"dry_run": args.dry_run, "from": args.from, "to": args.to, "clients": names.into_iter().chain(workbuddy.iter().map(|p| if p.state_path.file_name().and_then(|n| n.to_str()).unwrap_or("").contains("ai") { "workbuddy-ai" } else { "workbuddy" })).collect::<Vec<_>>(), "skipped": skipped}),
     )
 }
 

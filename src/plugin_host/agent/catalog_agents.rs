@@ -367,6 +367,70 @@ fn rollback_workbuddy(f: &FileState, current: &Option<String>) -> Result<Option<
         .map_err(|_| IO.into())
 }
 
+/// Rewrites only the managed WorkBuddy endpoint entries in an existing binding.
+/// The state file is the ownership record, so an untracked models file is never
+/// adopted by the client rewire command.
+pub(crate) fn rewire_workbuddy(
+    home: &Path,
+    ai: bool,
+    from: SocketAddr,
+    to: SocketAddr,
+) -> Result<Option<(PathBuf, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>, String> {
+    let id = if ai { "workbuddy-ai" } else { "workbuddy" };
+    let state_path = state_path(home, id);
+    let state_raw = fs::read(&state_path).map_err(|_| IO)?;
+    let state: Value = serde_json::from_slice(&state_raw).map_err(|_| IO)?;
+    if state["addr"].as_str().and_then(|s| s.parse().ok()) != Some(from) {
+        return Ok(None);
+    }
+    let files = state["files"].as_array().ok_or(IO)?;
+    if files.len() != 1 {
+        return Err("invalid WorkBuddy binding state".into());
+    }
+    let file = &files[0];
+    let path: PathBuf = file["path"].as_str().ok_or(IO)?.into();
+    let expected_path = workbuddy_path(home, ai);
+    if path != expected_path {
+        return Err("WorkBuddy binding points outside the selected home".into());
+    }
+    let applied = file["applied"].as_str().ok_or(IO)?;
+    let before = file["before"].as_str();
+    let old_doc: Value = serde_json::from_str(applied).map_err(|_| IO)?;
+    let current = fs::read_to_string(&path).map_err(|_| IO)?;
+    let mut live: Value = serde_json::from_str(&current).map_err(|_| IO)?;
+    let old_list = old_doc.as_array().or_else(|| old_doc["models"].as_array()).ok_or(IO)?;
+    let before_doc = before.and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let original: std::collections::HashSet<&str> = before_doc
+        .as_ref()
+        .and_then(|v| v.as_array().or_else(|| v["models"].as_array()))
+        .into_iter().flatten()
+        .filter_map(|v| v["id"].as_str()).collect();
+    let managed: Vec<(&str, &Value)> = old_list.iter()
+        .filter_map(|v| v["id"].as_str().map(|id| (id, v)))
+        .filter(|(id, _)| !original.contains(id))
+        .collect();
+    let list = if live.is_array() {
+        live.as_array_mut().ok_or(IO)?
+    } else {
+        live.get_mut("models").and_then(Value::as_array_mut).ok_or(IO)?
+    };
+    for (id, expected) in managed {
+        let mut entries: Vec<_> = list.iter_mut().filter(|v| v["id"].as_str() == Some(id)).collect();
+        if entries.len() != 1 || entries[0]["vendor"] != expected["vendor"] || entries[0]["url"] != expected["url"] {
+            return Err("WorkBuddy configuration changed since connect".into());
+        }
+        let old_url = expected["url"].as_str().ok_or(IO)?;
+        let new_url = old_url.replace(&format!("127.0.0.1:{}", from.port()), &format!("127.0.0.1:{}", to.port()));
+        entries[0]["url"] = Value::String(new_url);
+    }
+    let next_text = serde_json::to_string_pretty(&live).map_err(|_| IO)? + "\n";
+    let mut next_state = state.clone();
+    next_state["addr"] = json!(to);
+    next_state["files"][0]["applied"] = json!(next_text);
+    let next_state_raw = serde_json::to_vec(&next_state).map_err(|_| IO)?;
+    Ok(Some((path, current.into_bytes(), next_text.into_bytes(), state_raw, next_state_raw)))
+}
+
 fn cow_edit(
     home: &Path,
     addr: SocketAddr,
