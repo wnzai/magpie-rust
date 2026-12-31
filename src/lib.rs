@@ -22,6 +22,7 @@ mod paths;
 mod plugin;
 mod pricing;
 mod privacy;
+mod provider_test;
 mod registry;
 mod request_encoding;
 mod resume;
@@ -675,6 +676,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut home = std::env::var_os("MAGPIE_RUST_HOME").filter(|v| !v.is_empty());
     let mut subcommand = None;
+    let mut provider_subcommand = None;
     let mut preview = false;
     let mut has_upstream_arg = false;
     let mut has_listen_arg = false;
@@ -705,19 +707,26 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
             has_listen_arg = true;
         } else if subcommand.is_none() {
             subcommand = Some(arg);
+        } else if subcommand.as_deref() == Some(std::ffi::OsStr::new("provider"))
+            && provider_subcommand.is_none()
+        {
+            provider_subcommand = Some(arg);
         }
     }
     let cmd = subcommand.as_deref().and_then(|s| s.to_str());
+    let probe = provider_subcommand.as_deref() == Some(std::ffi::OsStr::new("test"));
     if let Some(home) = home {
         if home.is_empty() {
             return fatal(bin_name, "empty --home");
         }
         let home_path = normalize_home_path(&std::path::PathBuf::from(&home));
         let cfg_base = home_path.join(".config");
-        if !matches!(
-            cmd,
-            Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
-        ) {
+        if !probe
+            && !matches!(
+                cmd,
+                Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
+            )
+        {
             legacy::migrate_config_dir(&cfg_base);
         }
         let cfg = paths::config_path_in_config_dir(&cfg_base);
@@ -736,10 +745,12 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 }
             }
         }
-        if !matches!(
-            cmd,
-            Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
-        ) {
+        if !probe
+            && !matches!(
+                cmd,
+                Some("plugin" | "agent" | "mcp" | "mcp-client" | "reset")
+            )
+        {
             legacy::migrate_default_config_dir();
         }
     }
@@ -771,6 +782,9 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
     } else {
         match setup::load() {
             Ok(config) => config,
+            Err(_) if probe => {
+                return fatal(bin_name, "cannot load connection test settings");
+            }
             Err(err) => return fatal(bin_name, &err),
         }
     };
@@ -1087,7 +1101,10 @@ async fn serve(
     }
     let oauth = Arc::new(oauth::OAuthManager::new(registry_path));
     let mut _managed = background::running_lock()?;
-    let usage_ledger = Arc::new(ledger::UsageLedger::try_open(ledger::ledger_dir())?);
+    let ledger_dir = ledger::ledger_dir();
+    let _profile_lock = ledger::lock_probe_profile(ledger_dir.as_deref(), false)
+        .map_err(|_| "provider connection test is active or the profile lock is unavailable")?;
+    let usage_ledger = Arc::new(ledger::UsageLedger::try_open(ledger_dir)?);
     let alt_port = if config.listen.port() < u16::MAX {
         config.listen.port() + 1
     } else {

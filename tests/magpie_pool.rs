@@ -5319,3 +5319,245 @@ async fn zstd_codex_bursts_preserve_plain_requests_and_bill_each_turn_once() {
     assert_eq!(totals["output_tokens"], expected);
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_connection_test_pins_a_saved_slot_and_accounts_for_one_attempt() {
+    use std::sync::atomic::AtomicBool;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/gateway", listener.local_addr().unwrap());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let limited = Arc::new(AtomicBool::new(false));
+    let app = Router::new().fallback({
+        let seen = seen.clone();
+        let limited = limited.clone();
+        move |req: Request| {
+            let seen = seen.clone();
+            let limited = limited.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let body = to_bytes(body, 2048).await.unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                let slot = match parts.headers.get("authorization").unwrap().as_bytes() {
+                    b"Bearer fixture-private-first" => 1,
+                    b"Bearer fixture-private-second" => 2,
+                    _ => 0,
+                };
+                seen.lock()
+                    .unwrap()
+                    .push((slot, parts.uri.path().to_owned(), payload));
+                if limited.load(Ordering::Relaxed) {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": "fixture-private-error"
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "output": [{"text":"fixture-private-output"}],
+                            "usage": {"input_tokens": 12, "output_tokens": 4}
+                        })),
+                    )
+                }
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "pool",
+            "--protocol",
+            "openai-responses",
+            "--base-url",
+            &url,
+            "--models",
+            "fixture-model",
+            "--api-key",
+            "fixture-private-first",
+            "--api-keys",
+            "fixture-private-second",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "price",
+            "set",
+            "pool/fixture-model",
+            "--input",
+            "10",
+            "--output",
+            "20",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "standby",
+            "--protocol",
+            "openai-responses",
+            "--base-url",
+            &url,
+            "--models",
+            "fixture-model",
+            "--api-key",
+            "fixture-private-backup",
+            "--quota-limit",
+            "1",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "configured-backup",
+            "--models",
+            "pool/fixture-model,standby/fixture-model",
+        ],
+        &[],
+    );
+    run_ok(
+        home.path(),
+        &["codex", "group/configured-backup", "--no-wire"],
+        &[],
+    );
+    let cfg = home.path().join(".config/magpie-rust/magpie.json");
+    let saved = fs::read(&cfg).unwrap();
+    let probe = |name, model, slot, envs: &[(&str, &str)]| {
+        run_bin(
+            magpie_bin(),
+            home.path(),
+            &[
+                "provider",
+                "test",
+                name,
+                "--model",
+                model,
+                "--key-slot",
+                slot,
+            ],
+            envs,
+        )
+    };
+
+    for slot in ["1", "2"] {
+        let output = probe("pool", "fixture-model", slot, &[]);
+        assert!(output.status.success(), "{:?}", output.status);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-private"));
+        let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["key_slot"].as_u64(), slot.parse().ok());
+        assert_eq!(data["ok"], true);
+        assert_eq!(data["ledger_persisted"], true);
+        assert_eq!(data["usage_estimated"], false);
+        assert_eq!(data["input_tokens"], 12);
+        assert_eq!(data["output_tokens"], 4);
+        assert!((data["cost_usd"].as_f64().unwrap() - 0.0002).abs() < 1e-9);
+    }
+    limited.store(true, Ordering::Relaxed);
+    let output = probe(
+        "pool",
+        "fixture-model",
+        "1",
+        &[("MAGPIE_RUST_RETRIES", "4")],
+    );
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-private"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-private"));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], 429);
+    assert_eq!(result["error"], "rate_limited");
+    assert_eq!(result["cost_usd"].as_f64(), Some(0.0));
+    assert_eq!(fs::read(&cfg).unwrap(), saved);
+
+    assert!(!probe("pool", "missing-model", "1", &[]).status.success());
+    assert!(!probe("pool", "fixture-model", "3", &[]).status.success());
+    assert!(
+        !probe("missing-provider", "fixture-model", "1", &[])
+            .status
+            .success()
+    );
+    assert!(
+        !probe(
+            "pool",
+            "fixture-model",
+            "1",
+            &[("MAGPIE_RUST_MAX_REQUEST_BYTES", "1")]
+        )
+        .status
+        .success()
+    );
+    let over_budget = probe("standby", "fixture-model", "1", &[]);
+    assert!(!over_budget.status.success());
+    assert!(String::from_utf8_lossy(&over_budget.stderr).contains("provider budget"));
+    let gateway = RunningGateway::start(home.path(), &[], &[]).await;
+    let active = probe("pool", "fixture-model", "1", &[]);
+    assert!(!active.status.success());
+    assert!(String::from_utf8_lossy(&active.stderr).contains("inactive gateway"));
+    drop(gateway);
+
+    run_ok(
+        home.path(),
+        &["provider", "update", "pool", "--enabled", "false"],
+        &[],
+    );
+    assert!(!probe("pool", "fixture-model", "1", &[]).status.success());
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "ambiguous",
+            "--protocol",
+            "openai-responses",
+            "--base-url",
+            &url,
+            "--models",
+            "fixture-model",
+            "--api-key",
+            "fixture-private-first",
+            "--api-keys",
+            "env:UNSET_FIXTURE_PROBE_KEY",
+        ],
+        &[],
+    );
+    assert!(
+        !probe("ambiguous", "fixture-model", "1", &[])
+            .status
+            .success()
+    );
+
+    let hits = seen.lock().unwrap();
+    assert_eq!(
+        hits.iter().map(|(slot, _, _)| *slot).collect::<Vec<_>>(),
+        [1, 2, 1]
+    );
+    for (_, path, payload) in &*hits {
+        assert_eq!(path, "/gateway/v1/responses");
+        assert_eq!(payload["model"], "fixture-model");
+        assert_eq!(payload["max_output_tokens"], 16);
+        assert_eq!(payload["store"], false);
+        assert_eq!(payload["stream"], false);
+    }
+    let quota: Value =
+        serde_json::from_str(&run_ok(home.path(), &["quota", "--offline", "--json"], &[])).unwrap();
+    assert_eq!(quota["totals"]["requests"], 3);
+    assert_eq!(quota["totals"]["errors"], 1);
+    assert_eq!(quota["totals"]["output_tokens"], 8);
+    assert_eq!(quota["by_account"]["pool (key1/2)"]["requests"], 2);
+    assert_eq!(quota["by_account"]["pool (key2/2)"]["requests"], 1);
+    assert_eq!(quota["by_account"]["pool (key1/2)"]["errors"], 1);
+    server.abort();
+}

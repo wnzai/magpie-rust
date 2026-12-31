@@ -686,6 +686,49 @@ fn open_lock_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// A connection test needs exclusive access to the profile so it cannot
+/// bypass the live gateway's cooldowns and in-memory accounting limits.
+pub(crate) fn lock_probe_profile(
+    dir: Option<&Path>,
+    exclusive: bool,
+) -> io::Result<Option<fs::File>> {
+    let Some(dir) = dir.filter(|dir| dir_usable(dir)) else {
+        return Ok(None);
+    };
+    // The directory itself is stable across registry replacement, and opening
+    // it read-only preserves gateway service with a read-only config directory.
+    #[cfg(unix)]
+    let file = fs::File::open(dir)?;
+    #[cfg(not(unix))]
+    let file = match open_lock_file(&dir.join("provider-test.lock")) {
+        Ok(file) => file,
+        Err(error) if !exclusive && error.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if exclusive {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        // Gateways older than the profile lock still register live endpoints.
+        match fs::read_dir(dir.join("live-gateways")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "lock") {
+                        let listener = fs::File::open(path)?;
+                        fs2::FileExt::try_lock_shared(&listener)?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    } else {
+        fs2::FileExt::try_lock_shared(&file)?;
+    }
+    Ok(Some(file))
+}
+
 fn read_reset_epoch(path: Option<&Path>) -> u64 {
     let Some(p) = path else {
         return 0;

@@ -2442,6 +2442,8 @@ pub enum ProviderCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Test one saved API key slot on a configured model, with a single bounded request.
+    Test(crate::provider_test::Args),
     /// Remove a named provider.
     Remove { name: String },
     /// Route alternate request prefixes to an existing provider account.
@@ -2688,6 +2690,7 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
         ProviderCmd::Alias(cmd) => run_provider_alias(cmd),
         ProviderCmd::Update(args) => edit::run(*args),
         ProviderCmd::Editor => edit::editor(),
+        ProviderCmd::Test(args) => crate::provider_test::run(args),
         ProviderCmd::Add(args) => {
             let args = *args;
             validate_name("provider", &args.name)?;
