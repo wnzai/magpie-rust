@@ -630,6 +630,24 @@ fn loopback_host(headers: &HeaderMap) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+pub(crate) fn authorized_local_control(
+    state: &Gateway,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+) -> bool {
+    peer.ip().is_loopback()
+        && loopback_host(headers)
+        && headers
+            .get(crate::ledger::LOCAL_CONTROL_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                crate::share::constant_time_eq(
+                    &crate::share::hash_key(raw),
+                    &state.local_control_token_hash,
+                )
+            })
+}
+
 fn authorize_management(
     state: &Gateway,
     registry: &crate::registry::Registry,
@@ -648,18 +666,8 @@ fn authorize_management(
                 .into_response());
         }
     } else if !peer.ip().is_loopback() || require_local {
-        let local_token_ok = endpoint == "/api/status"
-            && peer.ip().is_loopback()
-            && loopback_host(headers)
-            && headers
-                .get(crate::ledger::LOCAL_CONTROL_TOKEN_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|raw| {
-                    crate::share::constant_time_eq(
-                        &crate::share::hash_key(raw),
-                        &state.local_control_token_hash,
-                    )
-                });
+        let local_token_ok =
+            endpoint == "/api/status" && authorized_local_control(state, peer, headers);
         let authed = local_token_ok
             || crate::share::extract_caller_key(headers)
                 .and_then(|(raw, _)| crate::share::verify_caller_key(&registry.caller_keys, &raw))

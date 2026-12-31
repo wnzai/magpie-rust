@@ -321,7 +321,7 @@ passthrough are rejected before sending.
 The command sends one fixed, non-streaming request to the provider's configured
 native endpoint with a 16-token output cap. It uses the configured upstream proxy
 and respects the request guard, request size, timeout, and provider token budget.
-There are no retries, redirects, account switches, or cooldown updates. The JSON
+There are no retries, redirects, or account switches. The JSON
 reports HTTP reachability, completion, returned model verification, and upstream
 usage separately. Verification requires a completed answer and a model identifier
 that matches the request or a recognized alias. A wrong or missing identifier
@@ -331,9 +331,27 @@ omits the split. Costs require a confirmed model and a token breakdown. The
 command never prints the response body, credentials, or unrecognized model
 identifiers.
 
-Run this command while the gateway for that profile is stopped. The exclusive
-profile lock keeps a standalone test from bypassing a running gateway's in-memory
-limits. The command does not stop the gateway or expose a management endpoint.
+By default the standalone command requires an inactive gateway and an exclusive
+profile lock. It never stops a gateway.
+
+To test a saved slot while a compatible local gateway is running, explicitly use
+
+```sh
+magpie-rust provider test my-provider --model my-model --key-slot 2 --online
+```
+
+Online testing requires one loopback-only gateway on Unix and an owner-only
+locked live registration. The CLI authenticates with the local control token
+and sends only the provider ID, model ID and slot number. The gateway resolves
+the saved key, applies its live limits and cooldowns, and records the attempt
+once in its own ledger. A 429 with Retry-After can cool the tested slot. Only
+one test runs at a time. Normal traffic continues while a test runs.
+
+An older, ambiguous or unprotected gateway reports online testing as unsupported.
+Sharing, required local caller keys, privacy mode and middleware disable online
+tests. A paused gateway, a cooling target or insufficient budget also refuses
+the test before dispatch. If the client disconnects, check the ledger before
+retrying. There is no automatic fallback to a standalone or ordinary request.
 
 ### Cross-protocol bridges & safe failover
 

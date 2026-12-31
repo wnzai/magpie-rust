@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Bytes,
@@ -8,7 +11,7 @@ use clap::{Args as ClapArgs, Parser};
 use serde_json::{Value, json};
 
 use crate::{
-    Cli, Command, GATEWAY_UA, block_patterns, decompress, is_json_media_type, ledger,
+    Cli, Command, GATEWAY_UA, Gateway, block_patterns, decompress, is_json_media_type, ledger,
     prepare_candidate_with_key, pricing, provider_user_agent, read_validated_json_body,
     registry::{self, AuthMode, Protocol, QuotaReset},
     response_media_type, sessions, share,
@@ -20,7 +23,11 @@ const INPUT: &str = "Say OK.";
 const OUTPUT_LIMIT: u64 = 16;
 const RESPONSE_BYTES: usize = 64 * 1024;
 
-#[derive(ClapArgs)]
+mod online;
+pub(crate) use online::{PATH, handler};
+
+#[derive(ClapArgs, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Args {
     /// Exact provider ID (aliases and routing groups are not accepted).
     provider: String,
@@ -30,6 +37,38 @@ pub(crate) struct Args {
     /// One-based slot in the provider's saved, deduplicated key list.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     key_slot: u32,
+    /// Explicitly use the authenticated local gateway for this profile.
+    #[arg(long)]
+    #[serde(skip)]
+    online: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    ok: bool,
+    status: u16,
+    error: Option<String>,
+    attempts: u8,
+    connected: bool,
+    completed: bool,
+    provider: String,
+    model: String,
+    key_slot: usize,
+    model_status: String,
+    model_verified: bool,
+    verified_model: Option<String>,
+    ledger_persisted: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    cost_usd: Option<f64>,
+    priced: bool,
+    usage_reported: bool,
+    usage_complete: bool,
+    reported_total_tokens: Option<u64>,
+    usage_estimated: bool,
 }
 
 pub(crate) fn run(args: Args) -> Result<(), String> {
@@ -37,18 +76,41 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|_| "cannot initialize connection test")?;
-    runtime.block_on(probe(args)).map_err(str::to_owned)
+    let report = if args.online {
+        runtime.block_on(online::request(args))
+    } else {
+        runtime.block_on(probe(args, None))
+    }?;
+    println!("{}", json!(report));
+    if !report.ledger_persisted {
+        return Err("connection test ledger persistence failed".into());
+    }
+    if !report.ok {
+        return Err("provider connection test failed".into());
+    }
+    Ok(())
 }
 
-async fn probe(args: Args) -> Result<(), &'static str> {
-    let config = match Cli::try_parse_from(["magpie-rust", "serve"]) {
-        Ok(Cli {
-            command: Command::Serve(config),
-            ..
-        }) => config,
-        _ => return Err("cannot load connection test limits"),
+async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'static str> {
+    let offline_config;
+    let config = if let Some(state) = &gateway {
+        &state.config
+    } else {
+        offline_config = match Cli::try_parse_from(["magpie-rust", "serve"]) {
+            Ok(Cli {
+                command: Command::Serve(config),
+                ..
+            }) => config,
+            _ => return Err("cannot load connection test limits"),
+        };
+        &offline_config
     };
-    let registry = registry::load().map_err(|_| "cannot load provider registry")?;
+    // Read the saved registry in the gateway process, failing closed on a broken
+    // reload instead of silently probing a cached, superseded key.
+    let registry = tokio::task::spawn_blocking(registry::load)
+        .await
+        .map_err(|_| "cannot load provider registry")?
+        .map_err(|_| "cannot load provider registry")?;
     if config.require_key_local || registry.share.require_key_local {
         return Err("connection test is unavailable when local caller keys are required");
     }
@@ -84,7 +146,7 @@ async fn probe(args: Args) -> Result<(), &'static str> {
     let slot = args.key_slot as usize;
     let key = keys
         .into_iter()
-        .nth(slot - 1)
+        .nth(slot.checked_sub(1).ok_or("invalid API key slot")?)
         .ok_or("requested API key slot is not configured")?;
 
     let (route, payload) = request(provider.protocol, &args.model);
@@ -96,7 +158,14 @@ async fn probe(args: Args) -> Result<(), &'static str> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    if let Some(guard) = block_patterns::load().map_err(|_| "cannot load request guard")?
+    let offline_guard;
+    let guard = if let Some(state) = &gateway {
+        state.guard.as_ref()
+    } else {
+        offline_guard = block_patterns::load().map_err(|_| "cannot load request guard")?;
+        offline_guard.as_ref()
+    };
+    if let Some(guard) = guard
         && guard
             .reject(route, &headers, &body, &mut payload, false, &sessions)
             .is_some()
@@ -138,27 +207,34 @@ async fn probe(args: Args) -> Result<(), &'static str> {
     if input_bytes > config.max_request_bytes || input_bytes > config.max_task_input_bytes {
         return Err("connection test exceeds the configured request size limit");
     }
-    let proxy = UpstreamProxy::load_effective().map_err(|_| "cannot load upstream proxy")?;
     let timeout = Duration::from_secs(config.upstream_timeout_secs.min(30));
-    let client = proxy
-        .apply_to_builder(
-            reqwest::Client::builder()
-                .user_agent(GATEWAY_UA)
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(timeout),
-        )
-        .build()
-        .map_err(|_| "cannot initialize upstream client")?;
+    let _profile;
+    let (client, ledger) = if let Some(state) = &gateway {
+        (state.client.clone(), Arc::clone(&state.usage_ledger))
+    } else {
+        let proxy = UpstreamProxy::load_effective().map_err(|_| "cannot load upstream proxy")?;
+        let client = proxy
+            .apply_to_builder(
+                reqwest::Client::builder()
+                    .user_agent(GATEWAY_UA)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(timeout),
+            )
+            .build()
+            .map_err(|_| "cannot initialize upstream client")?;
 
-    let dir = ledger::ledger_dir().ok_or("connection test requires a persistent usage ledger")?;
-    let _profile = ledger::lock_probe_profile(Some(&dir), true)
-        .map_err(|_| "connection test needs an inactive gateway and exclusive profile access")?
-        .ok_or("connection test requires a persistent usage ledger")?;
-    let ledger =
-        ledger::UsageLedger::try_open(Some(dir)).map_err(|_| "cannot open the usage ledger")?;
-    if !ledger.flush().is_persisted() {
+        let dir =
+            ledger::ledger_dir().ok_or("connection test requires a persistent usage ledger")?;
+        _profile = ledger::lock_probe_profile(Some(&dir), true)
+            .map_err(|_| "connection test needs an inactive gateway and exclusive profile access")?
+            .ok_or("connection test requires a persistent usage ledger")?;
+        let ledger =
+            ledger::UsageLedger::try_open(Some(dir)).map_err(|_| "cannot open the usage ledger")?;
+        (client, Arc::new(ledger))
+    };
+    if !flush(&ledger).await {
         return Err("cannot verify usage ledger persistence");
     }
     if let Some(limit) = provider.quota_limit.filter(|limit| *limit > 0) {
@@ -189,6 +265,12 @@ async fn probe(args: Args) -> Result<(), &'static str> {
         input_bytes,
         ttfb_ms: None,
     };
+    let _in_flight = if let Some(state) = &gateway {
+        online::admit(state, &registry, &ctx, slot_label)?;
+        Some(state.in_flight.enter(&ctx.provider, &ctx.client))
+    } else {
+        None
+    };
     let start = Instant::now();
     let result = client
         .post(format!(
@@ -198,12 +280,23 @@ async fn probe(args: Args) -> Result<(), &'static str> {
         ))
         .headers(prepared.headers)
         .body(prepared.body)
-        .send()
-        .await;
+        .timeout(timeout)
+        .send();
+    let result = if let Some(state) = &gateway {
+        online::send(state, result).await
+    } else {
+        Some(result.await)
+    };
     let observation = match result {
-        Ok(response) => observe(response, provider.protocol, timeout).await,
-        Err(error) if error.is_timeout() => Observation::transport(504, "upstream_timeout"),
-        Err(_) => Observation::transport(502, "upstream_transport_error"),
+        None => Observation::transport(503, "gateway_blocked"),
+        Some(Ok(response)) => {
+            if let Some(state) = &gateway {
+                online::observe_limits(state, &ctx, slot_label, &response);
+            }
+            observe(response, provider.protocol, timeout).await
+        }
+        Some(Err(error)) if error.is_timeout() => Observation::transport(504, "upstream_timeout"),
+        Some(Err(_)) => Observation::transport(502, "upstream_transport_error"),
     };
     let requested = ctx.request_model.as_deref().unwrap_or_default();
     let (model_status, verified_model) = identify_model(
@@ -242,28 +335,42 @@ async fn probe(args: Args) -> Result<(), &'static str> {
         tokens,
         start.elapsed().as_secs_f64() * 1000.0,
     );
-    let persisted = ledger.flush().is_persisted();
+    let persisted = flush(&ledger).await;
     let priced = usage_complete && usage.priced && ctx.price.is_some();
     let cost = (priced || (!usage_reported && !(200..300).contains(&observation.status)))
         .then_some(usage.cost_usd);
-    println!(
-        "{}",
-        json!({
-            "ok": error.is_none() && persisted, "status": observation.status, "error": error,
-            "attempts": 1, "connected": observation.connected, "completed": observation.completed,
-            "provider": ctx.provider, "model": ctx.request_model, "key_slot": slot,
-            "model_status": model_status, "model_verified": verified, "verified_model": ctx.model,
-            "ledger_persisted": persisted, "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens, "cache_read_tokens": usage.cache_read_tokens,
-            "cache_write_tokens": usage.cache_write_tokens, "cost_usd": cost,
-            "priced": priced, "usage_reported": usage_reported, "usage_complete": usage_complete,
-            "reported_total_tokens": tokens.total(), "usage_estimated": false,
-        })
-    );
-    if !persisted {
-        return Err("connection test ledger persistence failed");
-    }
-    error.map_or(Ok(()), |_| Err("provider connection test failed"))
+    Ok(Report {
+        ok: error.is_none() && persisted,
+        status: observation.status,
+        error: error.map(str::to_owned),
+        attempts: 1,
+        connected: observation.connected,
+        completed: observation.completed,
+        provider: ctx.provider,
+        model: ctx.request_model.unwrap_or_default(),
+        key_slot: slot,
+        model_status: model_status.to_owned(),
+        model_verified: verified,
+        verified_model: ctx.model,
+        ledger_persisted: persisted,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        cost_usd: cost,
+        priced,
+        usage_reported,
+        usage_complete,
+        reported_total_tokens: tokens.total(),
+        usage_estimated: false,
+    })
+}
+
+async fn flush(ledger: &Arc<ledger::UsageLedger>) -> bool {
+    let ledger = Arc::clone(ledger);
+    tokio::task::spawn_blocking(move || ledger.flush().is_persisted())
+        .await
+        .unwrap_or(false)
 }
 
 fn request(protocol: Protocol, model: &str) -> (&'static str, Value) {

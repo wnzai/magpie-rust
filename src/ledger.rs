@@ -2899,6 +2899,8 @@ struct LiveGatewayEndpoint {
     pid: u32,
     address: String,
     token: String,
+    #[serde(default)]
+    online_provider_test: bool,
 }
 
 /// Registers a running gateway instance (both managed `up` and foreground `serve`)
@@ -2926,7 +2928,12 @@ fn normalize_loopback_probe_addr(addr: SocketAddr) -> Option<SocketAddr> {
 }
 
 impl LiveEndpointGuard {
-    pub fn register(config_dir: Option<PathBuf>, listen: SocketAddr, token: &str) -> Self {
+    pub fn register(
+        config_dir: Option<PathBuf>,
+        listen: SocketAddr,
+        token: &str,
+        online_provider_test: bool,
+    ) -> Self {
         let Some(probe_addr) = normalize_loopback_probe_addr(listen) else {
             return Self {
                 json_path: None,
@@ -2982,6 +2989,7 @@ impl LiveEndpointGuard {
             pid,
             address: probe_addr.to_string(),
             token: token.to_owned(),
+            online_provider_test,
         };
         let Ok(bytes) = serde_json::to_vec(&rec) else {
             return Self {
@@ -3029,6 +3037,12 @@ impl LiveEndpointGuard {
             _lock_file: Some(lock_file),
         }
     }
+
+    pub fn supports_online_test(&self) -> bool {
+        self.json_path
+            .as_deref()
+            .is_some_and(private_runtime_record)
+    }
 }
 
 impl Drop for LiveEndpointGuard {
@@ -3043,8 +3057,7 @@ impl Drop for LiveEndpointGuard {
     }
 }
 
-fn discover_live_endpoints(dir: &Path) -> Vec<(SocketAddr, Option<String>)> {
-    let _ = crate::background::cleanup_stale_live_gateways_in(dir);
+fn discover_live_endpoints(dir: &Path) -> Vec<(PathBuf, LiveGatewayEndpoint)> {
     let live_dir = dir.join("live-gateways");
     let Ok(entries) = fs::read_dir(&live_dir) else {
         return Vec::new();
@@ -3056,23 +3069,73 @@ fn discover_live_endpoints(dir: &Path) -> Vec<(SocketAddr, Option<String>)> {
             continue;
         }
         let lock_path = path.with_extension("lock");
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            || !fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file())
+        {
+            continue;
+        }
         let is_alive = OpenOptions::new()
             .write(true)
             .open(&lock_path)
             .ok()
-            .is_some_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err());
+            .is_some_and(|f| {
+                fs2::FileExt::try_lock_exclusive(&f)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+            });
         if !is_alive {
             continue;
         }
         if let Ok(text) = fs::read_to_string(&path)
             && let Ok(ep) = serde_json::from_str::<LiveGatewayEndpoint>(&text)
             && let Ok(addr) = ep.address.parse::<SocketAddr>()
-            && let Some(probe) = normalize_loopback_probe_addr(addr)
+            && normalize_loopback_probe_addr(addr).is_some()
         {
-            found.push((probe, Some(ep.token)));
+            found.push((path, ep));
         }
     }
     found
+}
+
+#[cfg(unix)]
+fn private_runtime_record(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid has no arguments and does not modify memory.
+    let uid = unsafe { libc::geteuid() };
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(profile) = dir.parent() else {
+        return false;
+    };
+    [profile, dir].iter().all(|parent| {
+        fs::symlink_metadata(parent)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
+    }) && fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file() && meta.uid() == uid && meta.mode() & 0o077 == 0 && meta.nlink() == 1
+    })
+}
+
+#[cfg(not(unix))]
+fn private_runtime_record(_: &Path) -> bool {
+    false
+}
+
+/// A legacy, ambiguous or insecure registration is never a candidate for a POST.
+pub(crate) fn online_test_endpoint() -> Option<(SocketAddr, String)> {
+    let dir = ledger_dir()?;
+    let mut endpoints = discover_live_endpoints(&dir);
+    let (path, ep) = endpoints.pop()?;
+    let address = ep.address.parse::<SocketAddr>().ok()?;
+    if !endpoints.is_empty()
+        || !ep.online_provider_test
+        || !address.ip().is_loopback()
+        || path.file_name()?.to_str()? != format!("{}-{}.json", ep.pid, address.port())
+        || !private_runtime_record(&path)
+    {
+        return None;
+    }
+    Some((address, ep.token))
 }
 
 /// Resolves the local gateway probe address from the active managed gateway lease,
@@ -3109,7 +3172,16 @@ struct LiveFlushSummary {
 
 fn probe_live_status() -> (Option<Value>, Vec<PendingUsage>, LiveFlushSummary) {
     let mut targets: Vec<(SocketAddr, Option<String>)> = ledger_dir()
-        .map(|d| discover_live_endpoints(&d))
+        .map(|d| {
+            let _ = crate::background::cleanup_stale_live_gateways_in(&d);
+            discover_live_endpoints(&d)
+                .into_iter()
+                .filter_map(|(_, ep)| {
+                    let addr = normalize_loopback_probe_addr(ep.address.parse().ok()?)?;
+                    Some((addr, Some(ep.token)))
+                })
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(fallback) = local_gateway_probe_addr()
         && !targets.iter().any(|(a, _)| *a == fallback)

@@ -84,6 +84,15 @@ impl Store {
         self.standing_at(key, Instant::now())
     }
 
+    /// Read-only check for explicit tests. Only normal routing starts a recovery probe.
+    pub(crate) fn is_benched(&self, key: &str) -> bool {
+        self.members
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|m| m.benched_until.is_some())
+    }
+
     fn standing_at(&self, key: &str, now: Instant) -> Standing {
         let mut map = self.members.lock().unwrap();
         let Some(m) = map.get_mut(key) else {

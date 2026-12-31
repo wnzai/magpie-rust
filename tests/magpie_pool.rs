@@ -2,6 +2,10 @@
 //! 429/503 cross-protocol failover, agent shortcuts, scene profiles, lossless
 //! re-wiring, and persisted usage/quota ledger.
 
+#[cfg(unix)]
+#[path = "magpie_pool/online_provider_test.rs"]
+mod online_provider_test;
+
 use std::{
     fs,
     net::SocketAddr,
