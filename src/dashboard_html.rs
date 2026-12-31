@@ -263,7 +263,7 @@ const labels={
   skippedRows:["Skipped lines","跳过行数","略過行數"],
   today:["Today","今天","今天"],all:["All","全部","全部"],errors:["Errors only","仅错误","僅錯誤"],export:["Export CSV","导出 CSV","匯出 CSV"],
   refresh:["Refresh","刷新","重新整理"],byAuth:["Subscription vs API Key","订阅 OAuth vs API Key","訂閱 OAuth vs API Key"],
-  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],byAccount:["By Account / Key Slot","按账号 / Key 槽位","按帳號 / Key 槽位"],accountSlot:["Account slot","账号槽位","帳號槽位"],anonymousKey:["Anonymous key slot","匿名 Key 槽位","匿名 Key 槽位"],
+  authSub:["Subscription (OAuth)","订阅 OAuth","訂閱 OAuth"],authApi:["API Key","API Key","API Key"],authPass:["Passthrough","透传认证","透傳認證"],byAccount:["By Account / Key Slot","按账号 / Key 槽位","按帳號 / Key 槽位"],accountSlot:["Account slot","账号槽位","帳號槽位"],unslottedAccount:["Unslotted account","未分槽账号","未分槽帳號"],
   provider:["By Provider","按 Provider","按 Provider"],model:["By Model","按模型","按模型"],client:["By Client","按客户端","按用戶端"],
   budgets:["USD & Token Budgets","USD 与 Token 预算","USD 與 Token 預算"],
   pool:["Providers, OAuth & Failover","Provider、订阅 OAuth 与故障转移","Provider、訂閱 OAuth 與容錯移轉"],
@@ -418,10 +418,13 @@ function renderByAccount(map){
   const max=Math.max(1,...entries.map(([,b])=>tokOf(b)));
   const totalTok=entries.reduce((s,[,b])=>s+tokOf(b),0);
   $("by-account-sub").textContent=`${fmtTok(totalTok)} tok`;
-  $("by-account").innerHTML=entries.map(([key,b],i)=>{
+  $("by-account").innerHTML=entries.map(([key,b])=>{
     // Keep account attribution useful without exposing phone numbers, emails or keys.
-    const raw=str(key), split=raw.indexOf(" ("), provider=split>0?raw.slice(0,split):raw;
-    const label=provider+" · "+t(split>0?"accountSlot":"anonymousKey")+" "+(i+1);
+    // K1/K2 are trusted slot metadata from the ledger. Never infer a slot from row order.
+    const raw=str(key), match=/^(.*?) \(([^()]*)\)$/.exec(raw);
+    const provider=match?match[1]:raw, account=match?match[2].trim():"";
+    const trustedSlot=/^K[1-9][0-9]*$/.test(account)?account:null;
+    const label=provider+" · "+(trustedSlot?t("accountSlot")+" "+trustedSlot:t("unslottedAccount"));
     const tot=tokOf(b),pct=pctW(Math.round((tot/max)*100));
     const reqs=Math.round(fin(b.client_requests)??num(b.requests));
     const fo=num(b.failovers)>0?` · ${Math.round(num(b.failovers))} fo`:"";
