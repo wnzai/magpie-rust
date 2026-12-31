@@ -4548,7 +4548,12 @@ async fn user_agent_on_loopback() {
         );
     }
     let other = format!("{url}/other");
-    let gateway = RunningGateway::start(home.path(), &["--anthropic-upstream", &other], &[]).await;
+    let gateway = RunningGateway::start(
+        home.path(),
+        &["--upstream", &url, "--anthropic-upstream", &other],
+        &[],
+    )
+    .await;
     let client = http_client();
     let own = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
     for (name, route, ua, expected) in [
