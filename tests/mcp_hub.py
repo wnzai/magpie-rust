@@ -147,7 +147,14 @@ def hub(binary, idle=10, on_demand=False):
         base = [str(Path(binary).resolve()), "--home", home, "mcp"]
 
         def cli(*args, success=True):
-            result = subprocess.run([*base, *args], env=env, capture_output=True, timeout=10)
+            # Pin only performs discovery. Retry one exact timeout after the
+            # failed probe has cleaned up its subprocess on slower runners.
+            for attempt in range(2):
+                result = subprocess.run([*base, *args], env=env, capture_output=True, timeout=10)
+                if (result.returncode == 0) == success:
+                    return result.stdout
+                if args[:1] != ("pin",) or b"MCP request timed out" not in result.stderr or attempt:
+                    break
             assert (result.returncode == 0) == success, result.stderr
             return result.stdout
 
