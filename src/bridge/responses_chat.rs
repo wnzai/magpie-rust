@@ -5,8 +5,11 @@
 //! incomplete request.
 #![allow(dead_code)]
 
+use crate::{bridge::extract_sse_data, usage::Chunk};
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt, pin_mut};
 use serde_json::{Map, Value as V, json};
+use std::io;
 
 use super::BridgeReject;
 
@@ -159,6 +162,211 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
 pub fn responses_to_chat_json(bytes: &[u8]) -> Result<Bytes, BridgeReject> {
     let value: V = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     Ok(responses_to_chat_request(&value)?.to_string().into())
+}
+
+/// Converts a Chat Completions JSON response to a Responses response.
+pub fn chat_to_responses_json(bytes: &[u8]) -> Option<Bytes> {
+    let v: V = serde_json::from_slice(bytes).ok()?;
+    if v.get("error").is_some_and(|x| !x.is_null()) {
+        return None;
+    }
+    let choice = v.get("choices")?.as_array()?.first()?;
+    let msg = choice.get("message")?;
+    let id = v.get("id")?.as_str()?.to_owned();
+    let model = v.get("model")?.as_str()?.to_owned();
+    let mut output = Vec::new();
+    if let Some(r) = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(V::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        output.push(json!({"type":"reasoning","id":format!("{id}_reasoning"),"summary":[{"type":"summary_text","text":r}]}));
+    }
+    if let Some(text) = msg.get("content").and_then(V::as_str) {
+        output.push(json!({"type":"message","id":format!("{id}_message"),"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}));
+    }
+    if let Some(calls) = msg.get("tool_calls").and_then(V::as_array) {
+        for call in calls {
+            let f = call.get("function")?;
+            output.push(json!({"type":"function_call","id":call.get("id")?.as_str()?,"call_id":call.get("id")?.as_str()? ,"name":f.get("name")?.as_str()?,"arguments":f.get("arguments")?.as_str()? ,"status":"completed"}));
+        }
+    }
+    if output.is_empty() {
+        return None;
+    }
+    let finish = choice
+        .get("finish_reason")
+        .and_then(V::as_str)
+        .unwrap_or("stop");
+    let status = if finish == "length" {
+        "incomplete"
+    } else {
+        "completed"
+    };
+    let mut resp =
+        json!({"id":id,"object":"response","model":model,"status":status,"output":output});
+    if finish == "length" {
+        resp["incomplete_details"] = json!({"reason":"max_output_tokens"});
+    }
+    if let Some(u) = v.get("usage").filter(|x| !x.is_null()) {
+        resp["usage"] = json!({"input_tokens":u.get("prompt_tokens")?.as_u64()?,"output_tokens":u.get("completion_tokens")?.as_u64()?});
+    }
+    Some(resp.to_string().into())
+}
+
+#[derive(Default)]
+struct ChatResponsesEvents {
+    seq: u64,
+    created: bool,
+    done: bool,
+    id: String,
+    model: String,
+    item_id: String,
+    text: String,
+    tool: Option<(String, String, String)>,
+    usage: Option<V>,
+    finish: Option<String>,
+}
+impl ChatResponsesEvents {
+    fn event(&mut self, typ: &str, mut body: V, out: &mut String) {
+        self.seq += 1;
+        body["type"] = json!(typ);
+        body["sequence_number"] = json!(self.seq);
+        out.push_str(&format!("event: {typ}\ndata: {body}\n\n"));
+    }
+    fn push(&mut self, raw: &[u8]) -> Option<String> {
+        let data = extract_sse_data(raw)?;
+        if data.is_empty() {
+            return Some(String::new());
+        }
+        if data.trim() == "[DONE]" {
+            return self.finish();
+        }
+        let v: V = serde_json::from_str(&data).ok()?;
+        if v.get("error").is_some() {
+            return None;
+        }
+        if let Some(u) = v.get("usage").filter(|x| !x.is_null()) {
+            self.usage = Some(
+                json!({"input_tokens":u["prompt_tokens"],"output_tokens":u["completion_tokens"]}),
+            );
+        }
+        let c = v.get("choices")?.as_array()?.first()?;
+        let d = c.get("delta")?;
+        let mut out = String::new();
+        if !self.created {
+            self.id = v["id"].as_str()?.to_owned();
+            self.model = v["model"].as_str()?.to_owned();
+            self.item_id = format!("{}_message", self.id);
+            self.event("response.created",json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}),&mut out);
+            self.event("response.output_item.added",json!({"output_index":0,"item":{"type":"message","id":self.item_id,"role":"assistant","content":[]}}),&mut out);
+            self.created = true;
+        }
+        if let Some(t) = d
+            .get("content")
+            .and_then(V::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.text.push_str(t);
+            self.event(
+                "response.output_text.delta",
+                json!({"output_index":0,"content_index":0,"item_id":self.item_id,"delta":t}),
+                &mut out,
+            );
+        }
+        if let Some(r) = d
+            .get("reasoning_content")
+            .or_else(|| d.get("reasoning"))
+            .and_then(V::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.event(
+                "response.reasoning_summary_text.delta",
+                json!({"output_index":0,"item_id":format!("{}_reasoning",self.id),"delta":r}),
+                &mut out,
+            );
+        }
+        if let Some(calls) = d.get("tool_calls").and_then(V::as_array) {
+            for call in calls {
+                let f = &call["function"];
+                let id = call["id"].as_str().unwrap_or("");
+                let name = f["name"].as_str().unwrap_or("");
+                if self.tool.is_none() {
+                    self.tool = Some((id.to_owned(), name.to_owned(), String::new()));
+                    self.event("response.output_item.added",json!({"output_index":1,"item":{"type":"function_call","id":id,"call_id":id,"name":name,"arguments":""}}),&mut out);
+                }
+                if let Some(a) = f["arguments"].as_str() {
+                    if let Some((_, _, args)) = &mut self.tool {
+                        args.push_str(a);
+                    }
+                    self.event(
+                        "response.function_call_arguments.delta",
+                        json!({"output_index":1,"item_id":id,"delta":a}),
+                        &mut out,
+                    );
+                }
+            }
+        }
+        if !c["finish_reason"].is_null() {
+            self.finish = Some(c["finish_reason"].as_str()?.to_owned());
+            if let Some(end) = self.finish() {
+                out.push_str(&end);
+            }
+        }
+        Some(out)
+    }
+    fn finish(&mut self) -> Option<String> {
+        if self.done || !self.created {
+            return None;
+        }
+        let mut out = String::new();
+        if !self.text.is_empty() {
+            self.event(
+                "response.output_text.done",
+                json!({"output_index":0,"content_index":0,"item_id":self.item_id,"text":self.text}),
+                &mut out,
+            );
+        }
+        self.event("response.output_item.done",json!({"output_index":0,"item":{"type":"message","id":self.item_id,"role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}}),&mut out);
+        if let Some((call_id, name, args)) = self.tool.take() {
+            self.event(
+                "response.function_call_arguments.done",
+                json!({"output_index":1,"item_id":call_id,"arguments":args}),
+                &mut out,
+            );
+            let parsed: V = serde_json::from_str(&args).ok()?;
+            self.event("response.output_item.done", json!({"output_index":1,"item":{"type":"function_call","id":call_id,"call_id":call_id,"name":name,"arguments":parsed.to_string()}}), &mut out);
+        }
+        let status = if self.finish.as_deref() == Some("length") {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        let mut response = json!({"id":self.id,"object":"response","model":self.model,"status":status,"output":[]});
+        if let Some(u) = self.usage.take() {
+            response["usage"] = u;
+        }
+        self.event(
+            if status == "completed" {
+                "response.completed"
+            } else {
+                "response.incomplete"
+            },
+            json!({"response":response}),
+            &mut out,
+        );
+        self.done = true;
+        Some(out)
+    }
+}
+
+/// Converts a validated Chat SSE stream into Responses SSE and emits an error
+/// plus an I/O failure if the upstream ends before a terminal event.
+pub fn chat_to_responses_stream(
+    input: impl Stream<Item = io::Result<Chunk>> + Send,
+) -> impl Stream<Item = io::Result<Chunk>> + Send {
+    async_stream::stream! { pin_mut!(input); let mut state=ChatResponsesEvents::default(); let mut upstream_err=None; while let Some(item)=input.next().await { let mut chunk=match item { Ok(c)=>c, Err(e)=>{upstream_err=Some(e);break} }; let Some(out)=state.push(&chunk.bytes) else {break}; chunk.bytes=out.into(); yield Ok(chunk); if state.done{return;} } if !state.done { yield Ok(Chunk::from(Bytes::from_static(b"event: error\ndata: {\"type\":\"error\",\"code\":\"upstream_stream_malformed\",\"message\":\"Magpie-Rust: upstream event stream ended early or contained invalid SSE.\"}\n\n"))); yield Err(upstream_err.unwrap_or_else(||io::Error::other("incomplete Chat stream"))); } }
 }
 
 fn format_to_chat(v: &V) -> Result<V, BridgeReject> {
@@ -421,5 +629,15 @@ mod tests {
         let o=responses_to_chat_request(&json!({"model":"m","text":{"format":{"type":"json_schema","name":"x","schema":{}}},"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_file","file_data":"data:text/plain;base64,AA==","filename":"a.txt"}]}]})).unwrap();
         assert_eq!(o["response_format"]["type"], "json_schema");
         assert_eq!(o["messages"][0]["content"][0]["type"], "image_url");
+    }
+    #[test]
+    fn converts_chat_receipt_with_usage_and_tool() {
+        let chat = json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}});
+        let out: V =
+            serde_json::from_slice(&chat_to_responses_json(chat.to_string().as_bytes()).unwrap())
+                .unwrap();
+        assert_eq!(out["status"], "completed");
+        assert_eq!(out["usage"]["input_tokens"], 3);
+        assert_eq!(out["output"][1]["type"], "function_call");
     }
 }
