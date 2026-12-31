@@ -339,6 +339,38 @@ struct Catalog {
     protocols: BTreeMap<String, &'static str>,
 }
 
+fn declared_protocol(row: &Value) -> Option<&'static str> {
+    if let Some(protocol) = row["magpie_protocol"].as_str() {
+        return match protocol {
+            "messages" => Some("messages"),
+            "responses" => Some("responses"),
+            "chat" => Some("chat"),
+            _ => None,
+        };
+    }
+
+    // Native endpoint metadata describes what the original host already
+    // serves without translation. Infer a protocol only for an unambiguous
+    // single endpoint. A multi-endpoint model must keep each native path: a
+    // preference is not permission to translate it a second time.
+    let endpoints = row["native_endpoints"].as_array()?;
+    if endpoints.len() != 1 {
+        return None;
+    }
+    let endpoint = endpoints[0].as_str()?;
+    if let Some(preferred) = row["magpie_prefers"].as_str()
+        && preferred != endpoint
+    {
+        return None;
+    }
+    match endpoint {
+        "/v1/messages" => Some("messages"),
+        "/v1/responses" => Some("responses"),
+        "/v1/chat/completions" => Some("chat"),
+        _ => None,
+    }
+}
+
 async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
     let error = "original gateway discovery failed";
     let proxy = crate::upstream_proxy::UpstreamProxy::load_effective().unwrap_or_default();
@@ -393,14 +425,12 @@ async fn discover(args: &GatewayArgs) -> Result<Catalog, &'static str> {
         if let Some(info) = crate::model_caps::ModelCaps::from_row(row) {
             caps.insert(id.to_owned(), info);
         }
-        // Older gateways omit protocol hints. Do not infer an endpoint for them.
-        let protocol = match row["magpie_protocol"].as_str() {
-            Some("messages") => "messages",
-            Some("responses") => "responses",
-            Some("chat") => "chat",
-            _ => continue,
-        };
-        protocols.insert(id.to_owned(), protocol);
+        // Explicit local-host metadata wins. For original Magpie catalogs,
+        // accept only a single native endpoint; never infer from a preference
+        // when the host advertises multiple native paths.
+        if let Some(protocol) = declared_protocol(row) {
+            protocols.insert(id.to_owned(), protocol);
+        }
     }
     Ok(Catalog {
         ids,
@@ -778,6 +808,17 @@ pub(crate) fn prepare(
                 translated,
                 stream,
                 usage,
+            )
+        }
+        ("/v1/responses", Some("chat")) => {
+            let converted = bridge::responses_chat::responses_to_chat_request(&value()?).ok()?;
+            let stream = converted["stream"] == true;
+            (
+                "/v1/chat/completions",
+                Some(Mode::ResponsesToChat),
+                serde_json::to_vec(&converted).ok()?.into(),
+                stream,
+                false,
             )
         }
         ("/v1/responses", Some("messages")) => {

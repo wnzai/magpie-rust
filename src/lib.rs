@@ -6682,6 +6682,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             Some(
                 bridge::Mode::MessagesToResponses
+                | bridge::Mode::ResponsesToChat
                 | bridge::Mode::GeminiToMessages
                 | bridge::Mode::GeminiToChat,
             ) => unreachable!(),
@@ -7721,7 +7722,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     .ok()
                     .and_then(Result::ok);
                     if status == StatusCode::TOO_MANY_REQUESTS
-                        && matches!(mode, bridge::Mode::MessagesToChat)
+                        && matches!(
+                            mode,
+                            bridge::Mode::MessagesToChat | bridge::Mode::ResponsesToChat
+                        )
                         && ledger_ctx.provider == "plugin"
                         && selected_plugin.is_some()
                         && error_body.as_deref().is_some_and(|body| {
@@ -7729,7 +7733,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         })
                     {
                         let mut envelope = plugin::workbuddy_queue_error();
-                        envelope["type"] = json!("error");
+                        if mode == bridge::Mode::MessagesToChat {
+                            envelope["type"] = json!("error");
+                        }
                         return (status, axum::Json(envelope)).into_response();
                     }
                     let summary = error_body
@@ -8027,7 +8033,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         && ((active_mode.is_none() && original_route == "/v1/chat/completions")
                             || matches!(
                                 active_mode,
-                                Some(bridge::Mode::MessagesToChat | bridge::Mode::GeminiToChat)
+                                Some(
+                                    bridge::Mode::MessagesToChat
+                                        | bridge::Mode::ResponsesToChat
+                                        | bridge::Mode::GeminiToChat
+                                )
                             ))
                     {
                         sse::Mode::ChatCompletions
@@ -8101,6 +8111,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             }
                             Some(bridge::Mode::ChatToMessages) => {
                                 finish_sse!(bridge::chat_stream(events, active_include_usage))
+                            }
+                            Some(bridge::Mode::ResponsesToChat) => {
+                                finish_sse!(bridge::responses_chat::chat_to_responses_stream(
+                                    events
+                                ))
                             }
                             Some(bridge::Mode::ResponsesToMessages) => {
                                 finish_sse!(bridge::responses_stream(events))

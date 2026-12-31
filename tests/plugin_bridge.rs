@@ -188,6 +188,41 @@ async fn rejects_unsafe_origins_and_redacts_discovery_failures() {
     assert!(!home.path().join(".config/magpie-rust").exists());
 }
 
+#[tokio::test]
+async fn discover_accepts_native_endpoints_without_guessing_multichannel_models() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let catalog = json!({
+        "object":"list", "has_more":false,
+        "data":[
+            {"object":"model","id":"lab/anthropic","owned_by":"lab","magpie_label":"anthropic","native_endpoints":["/v1/messages"]},
+            {"object":"model","id":"lab/openai","owned_by":"lab","magpie_label":"openai","native_endpoints":["/v1/responses"],"magpie_prefers":"/v1/responses"},
+            {"object":"model","id":"lab/chat","owned_by":"lab","magpie_label":"chat","native_endpoints":["/v1/chat/completions"],"magpie_prefers":"/v1/messages"},
+            {"object":"model","id":"lab/multi","owned_by":"lab","magpie_label":"multi","native_endpoints":["/v1/messages","/v1/responses"],"magpie_prefers":"/v1/responses"},
+            {"object":"model","id":"lab/explicit","owned_by":"lab","magpie_label":"explicit","magpie_protocol":"messages","native_endpoints":["/v1/chat/completions","/v1/responses"]}
+        ]
+    });
+    let app = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let catalog = catalog.clone();
+            async move { Json(catalog) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let discovered = plugin(home.path(), &["discover", "--gateway", &origin], true).await;
+    assert_eq!(
+        discovered["protocols"]["lab/anthropic"], "messages",
+        "discovery={discovered}"
+    );
+    assert_eq!(discovered["protocols"]["lab/openai"], "responses");
+    assert_eq!(discovered["protocols"]["lab/explicit"], "messages");
+    assert!(discovered["protocols"].get("lab/chat").is_none());
+    assert!(discovered["protocols"].get("lab/multi").is_none());
+    server.abort();
+}
+
 async fn catalog(headers: HeaderMap) -> impl IntoResponse {
     if headers["authorization"] != format!("Bearer {KEY}") {
         return (
@@ -1876,6 +1911,41 @@ async fn messages_to_declared_chat_plugin_uses_native_chat_and_restores_reply() 
             assert_eq!(body["usage"]["input_tokens"], 7);
             assert_eq!(body["usage"]["output_tokens"], 2);
         }
+    }
+    // Codex sends namespaced tools and an include hint on both first and resumed turns.
+    for stream in [false, true] {
+        let request = json!({
+            "model":format!("plugin/{MODEL}"),"store":false,"stream":stream,
+            "instructions":"be brief","include":["reasoning.encrypted_content"],
+            "client_metadata":{},"reasoning":{"effort":"medium","summary":"auto"},
+            "tools":[{"type":"namespace","name":"local","tools":[
+                {"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}
+            ]}],
+            "input":[{"role":"user","content":"hello"},
+                     {"role":"assistant","content":[{"type":"output_text","text":"hi"}]},
+                     {"role":"user","content":"ping"}]
+        });
+        let response = client
+            .post(format!("{base}/v1/responses"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let answer = if stream {
+            let frames = parse_sse_json_frames(&response.text().await.unwrap());
+            let done = frames
+                .iter()
+                .filter(|frame| frame["type"] == "response.completed")
+                .collect::<Vec<_>>();
+            assert_eq!(done.len(), 1);
+            done[0]["response"].clone()
+        } else {
+            response.json::<Value>().await.unwrap()
+        };
+        assert_eq!(answer["output"][0]["content"][0]["text"], "pong");
+        assert_eq!(answer["usage"]["input_tokens"], 7);
+        assert_eq!(answer["usage"]["output_tokens"], 2);
     }
     gw.kill().await.unwrap();
     upstream.abort();
