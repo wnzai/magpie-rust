@@ -72,21 +72,13 @@ struct Totals {
 }
 
 impl Ledger {
-    pub fn admit(
-        &self,
-        task: Option<&TaskId>,
+    fn check(
+        tasks: &HashMap<Key, Totals>,
+        key: Key,
         input_bytes: u64,
         max_requests: u64,
         max_bytes: u64,
-        check_duplicate: impl FnOnce() -> Result<(), Rejection>,
-    ) -> Result<Option<Ticket>, Rejection> {
-        let Some((key, id)) = task else {
-            check_duplicate()?;
-            return Ok(None);
-        };
-        let key = *key;
-
-        let mut tasks = self.tasks.lock().expect("task ledger poisoned");
+    ) -> Result<(u64, u64), Rejection> {
         let count = tasks.len();
         let current = tasks.get(&key);
         if current.is_none() && count == CAPACITY {
@@ -106,6 +98,40 @@ impl Ledger {
             return Err(("task_input_bytes_exceeded", input_bytes, max_bytes, "bytes"));
         }
 
+        Ok((requests, input_bytes))
+    }
+
+    // A header-only rejection must never debit the task. Admission checks
+    // again under the same lock after reading and transforming the body.
+    pub fn preflight(
+        &self,
+        task: &TaskId,
+        input_bytes: u64,
+        max_requests: u64,
+        max_bytes: u64,
+    ) -> Result<(), Rejection> {
+        let tasks = self.tasks.lock().expect("task ledger poisoned");
+        Self::check(&tasks, task.0, input_bytes, max_requests, max_bytes).map(|_| ())
+    }
+
+    pub fn admit(
+        &self,
+        task: Option<&TaskId>,
+        input_bytes: u64,
+        max_requests: u64,
+        max_bytes: u64,
+        check_duplicate: impl FnOnce() -> Result<(), Rejection>,
+    ) -> Result<Option<Ticket>, Rejection> {
+        let Some((key, id)) = task else {
+            check_duplicate()?;
+            return Ok(None);
+        };
+        let key = *key;
+
+        let mut tasks = self.tasks.lock().expect("task ledger poisoned");
+        let count = tasks.len();
+        let (requests, input_bytes) =
+            Self::check(&tasks, key, input_bytes, max_requests, max_bytes)?;
         check_duplicate()?;
         let task = tasks.entry(key).or_insert_with(|| Totals {
             id: id.clone(),

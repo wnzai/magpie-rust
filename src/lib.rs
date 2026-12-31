@@ -4232,6 +4232,36 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         false
     };
+    // Reserve known identity lengths before polling the body. Only clients
+    // waiting for 100 Continue can reliably avoid sending the upload. For
+    // eager senders preserve validation errors before reporting contention.
+    let threshold = (limit / 32).clamp(1, 1024 * 1024);
+    let busy_response = |bytes: u64| {
+        if route != "/v1/messages/count_tokens"
+            && let Some(task) = task_key.as_ref()
+            && let Err((reason, count, cap, unit)) = state.tasks.preflight(
+                task,
+                bytes,
+                state.config.max_task_requests.into(),
+                state.config.max_task_input_bytes,
+            )
+        {
+            return failure(REJECTED, reason, count, cap, unit);
+        }
+        request_busy(route, "request_body_busy", limit * 2)
+    };
+    let mut body_permit = None;
+    if let Some(size) = declared.filter(|size| !zstd && *size >= threshold) {
+        body_permit = state.body_room.try_acquire_many(size as u32).ok();
+        if body_permit.is_none()
+            && parts
+                .headers
+                .get(header::EXPECT)
+                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+        {
+            return busy_response(size);
+        }
+    }
     let body = match read_request_body(body, limit as usize).await {
         Ok(body) => body,
         Err(RequestBodyError::Limit) => {
@@ -4278,21 +4308,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     } else {
         body
     };
-    // Reserve decoded bytes through upstream handling. Never queue a waiter
-    // holding a complete upload. At the default limit, turns below 1 MiB
-    // bypass admission even when two maximum-sized requests are in flight.
     let estimate = body.len() as u64;
-    let _body_permit = if estimate >= (limit / 32).clamp(1, 1024 * 1024) {
-        match state.body_room.try_acquire_many(estimate as u32) {
-            Ok(permit) => Some(permit),
-            Err(_) => return request_busy(route, "request_body_busy", limit * 2),
-        }
-    } else {
-        None
-    };
+    // Compressed and chunked uploads need the actual decoded length.
+    // Keep any reservation until the handler returns, including retries.
+    if body_permit.is_none() && estimate >= threshold {
+        body_permit = state.body_room.try_acquire_many(estimate as u32).ok();
+    }
+    let busy = estimate >= threshold && body_permit.is_none();
     let privacy_on = state.privacy_enabled(&reg_snap);
     if route == "/v1/messages/count_tokens" {
-        return count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
+        let response = count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
+        if busy && response.status().is_success() {
+            return request_busy(route, "request_body_busy", limit * 2);
+        }
+        return response;
     }
     let body = if let Some(agent @ ("kimi-primary" | "kimi-secondary")) = path_agent
         && route == "/v1/chat/completions"
@@ -4447,6 +4476,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             0,
             "request",
         );
+    }
+    // Reject before invoking any external middleware or mutating the ledger.
+    if busy {
+        return busy_response(estimate);
     }
     let middleware = state.middleware.as_ref().filter(|binding| {
         parts.method == Method::POST

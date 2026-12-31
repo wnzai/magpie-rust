@@ -3172,7 +3172,7 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     for compressed in [false, true] {
         let res = send(short.clone(), 64, compressed).send().await.unwrap();
         assert_eq!(res.status(), 200);
-        let res = send(history.clone(), 4096, compressed)
+        let res = send(short.clone(), 1024, compressed)
             .header("x-magpie-task-id", "retry")
             .send()
             .await
@@ -3184,6 +3184,45 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
             res.json::<Value>().await.unwrap()["error"]["reason"],
             "request_body_busy"
         );
+    }
+    for compressed in [false, true] {
+        for (data, size, reason) in [
+            (String::from("{"), 256, "invalid_request_json"),
+            (history.clone(), 4096, "task_input_bytes_exceeded"),
+        ] {
+            let res = send(data, size, compressed)
+                .header("x-magpie-task-id", "retry")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 400);
+            assert_eq!(
+                res.json::<Value>().await.unwrap()["error"]["reason"],
+                reason
+            );
+        }
+    }
+    let (status, _) = expect_upload(gateway.address, 4096, "").await;
+    assert_eq!(status, 503);
+    let (status, _) = expect_upload(gateway.address, 4096, "x-magpie-task-id: retry\r\n").await;
+    assert_eq!(status, 400);
+    // Exhaust one identity's task with short turns while the room is full.
+    for _ in 0..16 {
+        let res = send(short.clone(), 64, false)
+            .header("x-magpie-task-id", "shared")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    for (user, expected) in [("synthetic", 400), ("other", 503)] {
+        let res = send(short.clone(), 256, false)
+            .bearer_auth(user)
+            .header("x-magpie-task-id", "shared")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected);
     }
     assert!(arrivals.try_recv().is_err());
     release.add_permits(5);
@@ -3204,4 +3243,54 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     );
     assert_eq!(send(short, 4097, false).send().await.unwrap().status(), 400);
     upstream.abort();
+}
+
+async fn expect_upload(
+    address: SocketAddr,
+    size: usize,
+    extra: &str,
+) -> (u16, tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let headers = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer synthetic\r\nContent-Type: application/json\r\nContent-Length: {size}\r\n{extra}Expect: 100-continue\r\n\r\n"
+    );
+    socket.write_all(headers.as_bytes()).await.unwrap();
+    let mut line = String::new();
+    timeout(
+        Duration::from_secs(3),
+        BufReader::new(&mut socket).read_line(&mut line),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (
+        line.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        socket,
+    )
+}
+
+#[tokio::test]
+async fn interrupted_upload_releases_declared_room() {
+    let gateway = Gateway::start(&["--max-request-bytes", "4096"]).await;
+    let (first, held) = expect_upload(gateway.address, 4096, "").await;
+    assert_eq!(first, 100);
+    let (second, aborted) = expect_upload(gateway.address, 4096, "").await;
+    assert_eq!(second, 100);
+    assert_eq!(expect_upload(gateway.address, 4096, "").await.0, 503);
+    assert_eq!(expect_upload(gateway.address, 64, "").await.0, 100);
+    drop(aborted);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (status, _) = expect_upload(gateway.address, 4096, "").await;
+            if status == 100 {
+                break;
+            }
+            assert_eq!(status, 503);
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(held);
 }

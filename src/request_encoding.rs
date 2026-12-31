@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn overloaded_response_is_retryable_and_records_a_local_rejection() {
-        let response = crate::decoder_busy("/v1/responses", 1024);
+        let response = crate::request_busy("/v1/responses", "request_decoder_busy", 1024);
         assert_eq!(
             response.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
