@@ -120,6 +120,14 @@ class TagSnapshotTest(unittest.TestCase):
                         path.write_text(text.replace(before, after, 1), encoding="utf-8")
                         with self.assertRaisesRegex(ValueError, re.escape(name)):
                             pins.check_tag(root, tag, code)
+                if name.startswith("site/"):
+                    stale = text.replace(f"-vc{code}-", f"-vc{int(code) - 1}-", 1)
+                    self.assertNotEqual(stale, text)
+                    path.write_text(stale, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, re.escape(name)):
+                        pins.check_tag(root, tag, code)
+                    path.write_text(text, encoding="utf-8")
+                    pins.check_tag(root, tag, code)
                 path.unlink()
                 with self.assertRaisesRegex(ValueError, re.escape(name)):
                     pins.check_tag(root, tag, code)

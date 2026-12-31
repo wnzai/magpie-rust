@@ -42,8 +42,12 @@ def check_tag(root, tag, code):
                 validate(text, tag, code)
             else:
                 downloads = re.findall(re.escape(BASE) + r"download/([^/\s]+)/", text)
-                if set(downloads) != {tag}:
-                    raise ValueError(f"active download URLs must target {tag}")
+                apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
+                names = re.findall(re.escape(BASE) + r"download/[^/\s]+/([^\"'\s)]+)", text)
+                if (set(downloads) != {tag} or names.count(apk) < 1
+                        or any(name.startswith("magpie-rust-android-") and name != apk
+                               and name != apk + ".sha256" for name in names)):
+                    raise ValueError(f"active downloads and Android filename must target {tag} vc{code}")
         except OSError as error:
             problems.append(f"{name}: {error.strerror}")
         except ValueError as error:
