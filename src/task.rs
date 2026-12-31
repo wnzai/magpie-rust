@@ -47,8 +47,8 @@ pub fn caller_scope(headers: &HeaderMap, caller: Option<&crate::share::CallerKey
     digest(&[field(header::AUTHORIZATION.as_str()), field("x-api-key")])
 }
 
-pub fn scoped_id(scope: &Key, label: String) -> TaskId {
-    (digest(&[scope, label.as_bytes()]), label)
+pub fn scoped_id_with_display(scope: &Key, raw: &str, display: String) -> TaskId {
+    (digest(&[scope, raw.as_bytes()]), display)
 }
 
 #[derive(Default)]
@@ -180,7 +180,14 @@ impl Ledger {
     }
 
     /// Per-task usage against the configured limits, oldest task first.
-    pub fn snapshot(&self, max_requests: u64, max_bytes: u64) -> Vec<serde_json::Value> {
+    /// When `privacy` is provided, sensitive task labels are redacted for display
+    /// without altering the internal per-task budget keys.
+    pub fn snapshot(
+        &self,
+        max_requests: u64,
+        max_bytes: u64,
+        privacy: Option<&crate::privacy::PrivacyVault>,
+    ) -> Vec<serde_json::Value> {
         let tasks = self.tasks.lock().expect("task ledger poisoned");
         let mut rows: Vec<_> = tasks.values().collect();
         rows.sort_by_key(|task| task.number);
@@ -203,8 +210,11 @@ impl Ledger {
                 let in_tok = task.tokens.input().unwrap_or(0);
                 let out_tok = task.tokens.output().unwrap_or(0);
                 let total_tok = in_tok.saturating_add(out_tok);
+                let display_id = privacy
+                    .map(|vault| vault.redact_display(&task.id))
+                    .unwrap_or_else(|| task.id.clone());
                 serde_json::json!({
-                    "id": task.id,
+                    "id": display_id,
                     "number": task.number,
                     "requests": budget(task.requests, max_requests),
                     "requests_used_percent": pct(task.requests, max_requests),

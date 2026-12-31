@@ -359,6 +359,7 @@ impl CooldownStore {
         provider: &str,
         account: Option<&str>,
         group: Option<&str>,
+        model: Option<&str>,
         reason: &str,
         dur_ms: u64,
     ) -> CooldownStatus {
@@ -387,7 +388,7 @@ impl CooldownStore {
             provider: provider.to_owned(),
             account: account.map(str::to_owned),
             group: group.map(str::to_owned),
-            model: None,
+            model: model.map(str::to_owned),
             reason: reason.to_owned(),
             retry_after_seconds: secs,
             remaining_seconds: secs,
@@ -1341,6 +1342,26 @@ mod tests {
         // Automatically recovers once deadline passes.
         assert_eq!(store.remaining_ms_at("acct-a", now + 60_000), None);
         assert!(store.snapshot_at(now + 60_000).is_empty());
+    }
+
+    #[test]
+    fn failure_cooldown_preserves_model_scope_in_status() {
+        let store = CooldownStore::default();
+        let key = model_cooldown_key("sub", "test-model", Some((1, 2)));
+        let entry = store.record_failure(
+            &key,
+            "sub",
+            None,
+            Some("fallback"),
+            Some("test-model"),
+            "quota_exhausted",
+            60_000,
+        );
+        let status = serde_json::to_value(store.snapshot_at(entry.started_unix_ms)).unwrap();
+        assert_eq!(status[0]["model"], "test-model");
+        assert_eq!(status[0]["reason"], "quota_exhausted");
+        assert_eq!(status[0]["remaining_seconds"], 60);
+        assert_eq!(store.remaining_ms_at("sub", entry.started_unix_ms), None);
     }
 
     #[test]

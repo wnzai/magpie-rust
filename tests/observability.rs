@@ -1321,3 +1321,351 @@ async fn audit_regression_m2_direct_serve_sigterm_flushes_ledger_cleanly() {
     assert_eq!(saved["totals"]["input_tokens"], 40);
     assert_eq!(saved["totals"]["output_tokens"], 20);
 }
+
+#[tokio::test]
+async fn privacy_redacts_secret_task_id_across_status_events_csv_and_dashboard_while_preserving_budget()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let secret = "run24-private-fixture";
+    let key_secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            let text = body["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            assert!(
+                !text.contains(secret) && !text.contains(key_secret),
+                "upstream must never receive raw secret in body: {text}"
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": "chatcmpl_task_privacy",
+                    "object": "chat.completion",
+                    "model": "echo",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}
+                })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "priv-prov",
+            "--protocol",
+            "openai",
+            "--base-url",
+            &format!("http://{addr}"),
+            "--api-key",
+            "sk-upstream-never-leak",
+            "--models",
+            "echo",
+        ],
+        &[],
+    );
+
+    let gw = RunningGateway::start(
+        home.path(),
+        &[
+            ("MAGPIE_RUST_PRIVACY", "1"),
+            ("MAGPIE_RUST_PRIVACY_LITERALS", secret),
+            ("MAGPIE_RUST_MAX_TASK_REQUESTS", "1"),
+            ("MAGPIE_RUST_DUPLICATE_WINDOW_MS", "0"),
+        ],
+    )
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Send secret literal as both body content and X-Magpie-Task-Id.
+    let first = client
+        .post(gw.url("/v1/chat/completions"))
+        .header("x-magpie-task-id", secret)
+        .json(&json!({
+            "model": "priv-prov/echo",
+            "messages": [{"role": "user", "content": format!("hide {secret}")}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()["x-magpie-task-requests"], "1");
+    let first_body: Value = first.json().await.unwrap();
+    assert_eq!(
+        first_body["choices"][0]["message"]["content"],
+        format!("hide {secret}")
+    );
+
+    // 2. Second request with the same secret X-Magpie-Task-Id must still trigger 400 task_requests_exceeded.
+    let second = client
+        .post(gw.url("/v1/chat/completions"))
+        .header("x-magpie-task-id", secret)
+        .json(&json!({
+            "model": "priv-prov/echo",
+            "messages": [{"role": "user", "content": "second request"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::BAD_REQUEST);
+    let second_text = second.text().await.unwrap();
+    assert!(
+        second_text.contains("task_requests_exceeded"),
+        "expected task_requests_exceeded, got: {second_text}"
+    );
+    assert!(
+        !second_text.contains(secret),
+        "400 response must not echo secret task id: {second_text}"
+    );
+
+    // 3. Built-in sensitive pattern (API key) as X-Magpie-Task-Id gets its own budget bucket and redaction.
+    let third = client
+        .post(gw.url("/v1/chat/completions"))
+        .header("x-magpie-task-id", key_secret)
+        .json(&json!({
+            "model": "priv-prov/echo",
+            "messages": [{"role": "user", "content": "benign body"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), StatusCode::OK);
+    assert_eq!(third.headers()["x-magpie-task-requests"], "1");
+    let _ = third.text().await.unwrap();
+
+    let fourth = client
+        .post(gw.url("/v1/chat/completions"))
+        .header("x-magpie-task-id", key_secret)
+        .json(&json!({
+            "model": "priv-prov/echo",
+            "messages": [{"role": "user", "content": "second api-key task"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fourth.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        fourth
+            .text()
+            .await
+            .unwrap()
+            .contains("task_requests_exceeded")
+    );
+
+    // 4. /api/status?flush=true must expose redacted tasks[].id & recent_requests[].task with zero raw leakage.
+    let status_text = client
+        .get(gw.url("/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !status_text.contains(secret) && !status_text.contains(key_secret),
+        "/api/status leaked raw secret task id: {status_text}"
+    );
+    let status: Value = serde_json::from_str(&status_text).unwrap();
+    let tasks = status["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2);
+    let token_task_id = tasks[0]["id"].as_str().unwrap();
+    let key_task_id = tasks[1]["id"].as_str().unwrap();
+    assert!(
+        token_task_id.starts_with("{{TOKEN_") && token_task_id.ends_with("}}"),
+        "expected TOKEN placeholder for literal task id, got: {token_task_id}"
+    );
+    assert!(
+        key_task_id.starts_with("{{API_KEY_") && key_task_id.ends_with("}}"),
+        "expected API_KEY placeholder for api-key task id, got: {key_task_id}"
+    );
+    assert_eq!(tasks[0]["requests"]["used"], 1);
+    assert_eq!(tasks[0]["requests"]["limit"], 1);
+    assert_eq!(tasks[1]["requests"]["used"], 1);
+    assert_eq!(tasks[1]["requests"]["limit"], 1);
+
+    // Polling /api/status again must not inflate privacy.redacted_count.
+    let status_again: Value = client
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status_again["privacy"]["redacted_count"], status["privacy"]["redacted_count"],
+        "polling /api/status must not mutate privacy.redacted_count"
+    );
+
+    // 5. /api/recent & /api/events (JSON) must redact task fields.
+    for path in ["/api/recent?limit=20", "/api/events?limit=20"] {
+        let body = client
+            .get(gw.url(path))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            !body.contains(secret) && !body.contains(key_secret),
+            "{path} leaked raw secret task id: {body}"
+        );
+        assert!(
+            body.contains(token_task_id),
+            "{path} missing redacted literal task id"
+        );
+        assert!(
+            body.contains(key_task_id),
+            "{path} missing redacted api-key task id"
+        );
+    }
+
+    // 6. /api/events?stream=true (SSE) must emit redacted task fields with zero raw leakage.
+    let mut sse_resp = client
+        .get(gw.url("/api/events?stream=true&limit=20"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), sse_resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+                if sse_buf.matches("event: request").count() >= 4 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        sse_buf.matches("event: request").count() >= 4,
+        "expected >=4 SSE request events, got:\n{sse_buf}"
+    );
+    assert!(
+        !sse_buf.contains(secret) && !sse_buf.contains(key_secret),
+        "/api/events?stream=true leaked raw secret task id:\n{sse_buf}"
+    );
+    assert!(sse_buf.contains(token_task_id));
+    assert!(sse_buf.contains(key_task_id));
+
+    // 7. /api/quota?window=today&format=csv must not contain any secret.
+    let csv = client
+        .get(gw.url("/api/quota?window=today&format=csv"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!csv.contains(secret) && !csv.contains(key_secret));
+
+    // 8. Dashboard HTML + live /api/status renders redacted task IDs in #tasks with zero raw leakage.
+    let dash_html = client
+        .get(gw.url("/dashboard"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!dash_html.contains(secret) && !dash_html.contains(key_secret));
+    if Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let script = dash_html
+            .split("<script>")
+            .nth(1)
+            .unwrap()
+            .split("</script>")
+            .next()
+            .unwrap();
+        let check_dir = tempfile::tempdir().unwrap();
+        let dash_path = check_dir.path().join("dashboard.js");
+        let status_path = check_dir.path().join("status.json");
+        let expected_path = check_dir.path().join("expected.json");
+        let harness_path = check_dir.path().join("harness.js");
+        std::fs::write(&dash_path, script).unwrap();
+        std::fs::write(&status_path, &status_text).unwrap();
+        std::fs::write(
+            &expected_path,
+            serde_json::to_string(&json!({
+                "token_id": token_task_id,
+                "key_id": key_task_id,
+                "secret": secret,
+                "key_secret": key_secret,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &harness_path,
+            r#"
+const fs = require("fs");
+const vm = require("vm");
+const script = fs.readFileSync(process.argv[2], "utf8");
+const statusDataInput = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const expected = JSON.parse(fs.readFileSync(process.argv[4], "utf8"));
+const els = new Map();
+const classList = () => { const s = new Set(); return { add: c => s.add(c), remove: c => s.delete(c), contains: c => s.has(c), toggle: (c, on) => { (on ?? !s.has(c)) ? s.add(c) : s.delete(c); } }; };
+const el = id => {
+  if (!els.has(id)) els.set(id, { id, innerHTML: "", textContent: "", className: "", checked: false, href: "", dataset: {}, style: {}, classList: classList(), onclick: null, addEventListener() {}, querySelectorAll: () => [], querySelector: () => null });
+  return els.get(id);
+};
+const ctx = {
+  document: { getElementById: el, documentElement: { dataset: {}, lang: "en" }, querySelectorAll: () => [], addEventListener() {}, createRange: () => ({ selectNodeContents() {} }) },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  localStorage: { getItem: () => null, setItem() {} },
+  navigator: { language: "en-US", clipboard: { writeText: async () => {} } },
+  fetch: async () => ({ ok: false, json: async () => ({}) }),
+  EventSource: function () { this.addEventListener = () => {}; },
+  setInterval: () => 0, setTimeout: () => 0, clearTimeout() {}, getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+  Date, Math, Number, String, JSON, Object, Array, Map, Set, Promise, RegExp, encodeURIComponent, console,
+};
+ctx.window = ctx; ctx.globalThis = ctx;
+vm.createContext(ctx);
+vm.runInContext(script + "\n;globalThis.__render = (st) => { statusData = st; renderStatusPanels(); };", ctx);
+ctx.__render(statusDataInput);
+const tasksHtml = el("tasks").innerHTML;
+if (!tasksHtml.includes(expected.token_id) || !tasksHtml.includes(expected.key_id)) {
+  console.error("missing redacted placeholders in #tasks:", tasksHtml);
+  process.exit(1);
+}
+if (tasksHtml.includes(expected.secret) || tasksHtml.includes(expected.key_secret)) {
+  console.error("raw secret leaked in #tasks:", tasksHtml);
+  process.exit(1);
+}
+console.log("DASHBOARD_TASKS_REDACTED_OK");
+"#,
+        )
+        .unwrap();
+        let out = Command::new("node")
+            .arg(&harness_path)
+            .arg(&dash_path)
+            .arg(&status_path)
+            .arg(&expected_path)
+            .output()
+            .expect("run node dashboard check");
+        assert!(
+            out.status.success(),
+            "dashboard task redaction check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("DASHBOARD_TASKS_REDACTED_OK"));
+    }
+}

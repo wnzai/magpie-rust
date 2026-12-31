@@ -2827,11 +2827,24 @@ pub fn export_csv(
     by_client: bool,
     by_account: bool,
 ) -> String {
+    export_csv_with_privacy(window, snap, by_model, by_client, by_account, None)
+}
+
+pub fn export_csv_with_privacy(
+    window: TimeWindow,
+    snap: &LedgerSnapshot,
+    by_model: bool,
+    by_client: bool,
+    by_account: bool,
+    privacy: Option<&crate::privacy::PrivacyVault>,
+) -> String {
     let mut out = String::from(
         "window,dimension,name,requests,success,errors,status_429,status_503,failovers,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cache_hit_rate_pct,cost_usd,cache_saved_usd\n",
     );
     let mut push_row = |dim: &str, name: &str, b: &Bucket| {
         use std::fmt::Write;
+        let display_name = privacy.map(|vault| vault.redact_display(name));
+        let name = display_name.as_deref().unwrap_or(name);
         let _ = writeln!(
             out,
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{:.1},{:.6},{:.6}",

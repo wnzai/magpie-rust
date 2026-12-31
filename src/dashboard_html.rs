@@ -11,8 +11,8 @@ pub const DASHBOARD_HTML: &str = r##"<!doctype html>
 :root{--bg:#FFFFFF;--panel:#FFFFFF;--panel2:#F8FAFC;--line:#E5E7EB;--line-strong:#CBD5E1;--text:#0A0A0A;--muted:#475569;--ink:#0A0A0A;--ink-fg:#FFFFFF;--blue:#1D4ED8;--blue-bg:#EFF6FF;--blue-line:rgba(29,78,216,.24);--ok:#047857;--ok-bg:#ECFDF5;--ok-line:rgba(4,120,87,.24);--warn:#C2410C;--warn-bg:#F8FAFC;--warn-line:rgba(194,65,12,.38);--warn-solid:#C2410C;--err-solid:#B91C1C;--solid-fg:#FFFFFF;--err:#B91C1C;--err-bg:#FEF2F2;--err-line:rgba(185,28,28,.26);--track:#F1F5F9;--mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
 :root[data-theme="dark"]{--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#FFFFFF;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}
 @media (prefers-color-scheme:dark){:root:not([data-theme]){--bg:#0B0B0E;--warn-solid:#FBBF24;--err-solid:#F87171;--solid-fg:#0B0B0E;--panel:#121217;--panel2:#17171E;--line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);--text:#F4F5F8;--muted:#9CA3AF;--ink:#FFFFFF;--ink-fg:#0B0B0E;--blue:#60A5FA;--blue-bg:rgba(96,165,250,.14);--blue-line:rgba(96,165,250,.32);--ok:#34D399;--ok-bg:rgba(52,211,153,.14);--ok-line:rgba(52,211,153,.32);--warn:#FBBF24;--warn-bg:rgba(251,191,36,.14);--warn-line:rgba(251,191,36,.32);--err:#FCA5A5;--err-bg:rgba(239,68,68,.16);--err-line:rgba(248,113,113,.34);--track:rgba(255,255,255,.08);color-scheme:dark}}
-*{box-sizing:border-box}html{overflow-x:clip}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,"PingFang SC",sans-serif;-webkit-font-smoothing:antialiased;overflow-x:clip}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,"PingFang SC",sans-serif;-webkit-font-smoothing:antialiased}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:6px}
 header{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:.6rem .75rem;padding:.72rem 1.4rem;background:var(--panel);border-bottom:1px solid var(--line)}
 .brand{font-weight:700;letter-spacing:-.025em;font-size:1rem}
@@ -21,12 +21,12 @@ header{position:sticky;top:0;z-index:2;display:flex;flex-wrap:wrap;align-items:c
 .pill.warn{background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-line)}
 .pill.err{background:var(--err-bg);color:var(--err);border:1px solid var(--err-line)}
 .seg{display:inline-flex;flex-wrap:wrap;padding:3px;border:1px solid var(--muted);border-radius:999px;background:var(--track);gap:3px;max-width:100%}
-.seg button{border:0;background:transparent;color:var(--muted);padding:.24rem .68rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;white-space:nowrap;transition:background .12s,color .12s}
+.seg button{min-height:44px;min-width:44px;border:0;background:transparent;color:var(--muted);padding:.24rem .68rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;white-space:nowrap;transition:background .12s,color .12s}
 .seg button:hover{background:var(--line-strong);color:var(--text)}
 .seg button.on{background:var(--ink);color:var(--ink-fg)}
-.btn{display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:.3rem .78rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;text-decoration:none;white-space:nowrap;transition:border-color .14s,opacity .14s}
+.btn{min-height:44px;min-width:44px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:.3rem .78rem;border-radius:999px;cursor:pointer;font-weight:600;font-size:.78rem;text-decoration:none;white-space:nowrap;transition:border-color .14s,opacity .14s}
 .btn:hover{border-color:var(--line-strong)}
-.btn.primary{background:var(--ink);color:var(--ink-fg);border-color:var(--ink)}
+.btn.primary,.btn.primary:hover{background:var(--ink);color:var(--ink-fg);border-color:var(--ink)}
 .btn.primary:hover{opacity:.88}
 .right{margin-left:auto;display:flex;align-items:center;gap:.48rem;flex-wrap:wrap}
 main{max-width:82rem;margin:0 auto;padding:1.2rem 1.4rem 2rem;display:grid;grid-template-columns:minmax(0,1fr);gap:1rem}
@@ -44,7 +44,7 @@ main{max-width:82rem;margin:0 auto;padding:1.2rem 1.4rem 2rem;display:grid;grid-
 .kpi .label{font-size:.72rem;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}
 .kpi .val{font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums;margin-top:.15rem;letter-spacing:-.02em}
 .kpi .sub{font-size:.75rem;color:var(--muted);font-family:var(--mono);margin-top:.12rem;overflow-wrap:anywhere}
-#safety-kpis{grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr));gap:.6rem}
+#safety-kpis{grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));gap:.6rem}
 #safety-kpis .kpi{background:var(--panel2);padding:.75rem .85rem;border-left:3px solid var(--line-strong)}
 #safety-kpis .kpi.ok{border-left-color:var(--ok)}#safety-kpis .kpi.warn{border-left-color:var(--warn)}#safety-kpis .kpi.err{border-left-color:var(--err)}
 #safety-kpis .val{font-size:1.02rem;line-height:1.3}
@@ -54,6 +54,8 @@ main{max-width:82rem;margin:0 auto;padding:1.2rem 1.4rem 2rem;display:grid;grid-
 .cmd-row{display:grid;grid-template-columns:6.5rem minmax(0,1fr) auto;align-items:center;gap:.5rem .65rem}
 .cmd-label{font-size:.78rem;font-weight:650}
 .cmd{display:block;min-width:0;padding:.45rem .6rem;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font:500 .72rem/1.45 var(--mono);color:var(--text);overflow-wrap:anywhere;white-space:pre-wrap}
+#gate-cmds summary{display:flex;align-items:center;cursor:pointer;min-height:44px;width:fit-content;padding:0 .65rem;border:1px solid var(--muted);border-radius:8px}
+#gate-cmds summary::before{content:"+";margin-right:.5rem}#gate-cmds[open] summary::before{content:"−"}
 #copy-status:empty{display:none}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));gap:1rem}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:1rem 1.15rem;min-width:0}
@@ -72,7 +74,7 @@ main{max-width:82rem;margin:0 auto;padding:1.2rem 1.4rem 2rem;display:grid;grid-
 th,td{padding:.44rem .48rem;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 th{font-size:.7rem;color:var(--muted);font-weight:600}tr.err td{color:var(--err);background:var(--err-bg)}
 td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:22rem}
-.tag{display:inline-flex;align-items:center;padding:.1rem .44rem;border-radius:999px;font:600 .68rem var(--mono);background:var(--track);color:var(--muted);margin-right:.22rem;white-space:nowrap}
+.tag{display:inline-block;max-width:100%;overflow-wrap:anywhere;align-items:center;padding:.1rem .44rem;border-radius:999px;font:600 .68rem var(--mono);background:var(--track);color:var(--muted);margin-right:.22rem}
 .tag.ok{background:var(--ok-bg);color:var(--ok)}.tag.warn{background:var(--warn-bg);color:var(--warn)}.tag.err{background:var(--err-bg);color:var(--err)}.tag.blue{background:var(--blue-bg);color:var(--blue)}
 .bar-row>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .account-row>span:last-child{white-space:normal;overflow-wrap:anywhere;min-width:0}
@@ -81,8 +83,8 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 .alerts,.alert,.kpi{min-width:0;overflow-wrap:anywhere}
 #cooldowns{display:flex;gap:.5rem;flex-wrap:wrap}
 #cooldowns:empty,#alerts:empty,#serving-pill:empty,#gate-pill:empty,#gate-banner:empty{display:none}
-.cooldown{display:flex;align-items:center;gap:.65rem;max-width:100%;padding:.45rem .75rem;background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-line);border-radius:10px;font-weight:600}
-.cooldown .mono{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cooldown{display:flex;flex-wrap:wrap;align-items:center;gap:.65rem;max-width:100%;padding:.45rem .75rem;background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn-line);border-radius:10px;font-weight:600}
+.cooldown .mono,.prov-head>strong,.prov-head>.mono{min-width:0;overflow-wrap:anywhere}
 .cooldown time{flex:none;font-variant-numeric:tabular-nums}
 .prov-list{display:grid;gap:.5rem}
 .prov-item{padding:.68rem .8rem;border-radius:12px;background:var(--panel2);border:1px solid var(--line);display:grid;gap:.28rem;min-width:0}
@@ -112,6 +114,7 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 .hidden{display:none}
 @media(max-width:640px){
  td.route-cell{min-width:10.5rem}
+ td:last-child{min-width:12rem}
 }
 @media(max-width:600px){
  header{position:static;padding:.72rem;gap:.5rem}.right{margin:0;gap:.42rem}
@@ -122,7 +125,6 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
  .gate-banner{font-size:.9rem}
  .cmd-row{grid-template-columns:minmax(0,1fr) auto}.cmd-row .cmd{grid-column:1/-1;grid-row:2}
  .push{margin-left:0}
- .btn,.seg button{min-height:2.75rem}
 }
 #storage-health{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem .85rem;overflow-wrap:anywhere}
 #storage-health:empty{display:none}
@@ -135,19 +137,18 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 #retry{color:var(--err);margin-left:auto}
 [hidden],#retry:empty,#flight-detail:empty{display:none}
 #serving-pill{white-space:normal;overflow-wrap:anywhere;max-width:100%}
-.btn,.btn:hover{border:1px solid var(--muted)}
+.btn:not(.primary),.btn:not(.primary):hover{border:1px solid var(--muted)}
 input[type=checkbox]{appearance:none;border:2px solid var(--muted);border-radius:6px;width:18px;height:18px;flex:none;margin:0;cursor:pointer}
 input:checked{background:var(--ink);border-color:var(--ink)}
 input:checked::before{content:"✓";display:block;text-align:center;font:700 13px/14px sans-serif;color:var(--ink-fg)}
 .right label{display:inline-flex;align-items:center;gap:8px;min-height:44px;min-width:44px;padding:0 12px;cursor:pointer}
 @media(max-width:600px){
- .btn,.seg button{min-width:44px;min-height:44px}
  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
  .seg{border-radius:14px;gap:4px;padding:4px}
  #trace-filter{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
  #trace-filter button{padding-inline:.25rem}
  .card-tools{min-width:0;max-width:100%}
- .cmd-row .cmd{overflow:auto;white-space:pre;min-height:44px;line-height:26px}
+ .cmd-row .cmd{min-height:44px}
  .cmd-row{min-width:0}
  .kpi,#safety-kpis .kpi{padding:.6rem}
  .kpi .val{font-size:1.08rem}
@@ -185,15 +186,24 @@ input:checked::before{content:"✓";display:block;text-align:center;font:700 13p
   <section class="card" id="safety-card" aria-labelledby="safety-title">
     <h2 id="safety-title"><span data-label="safety"></span><span class="small muted mono" id="safety-sub"></span></h2>
     <div class="kpis" id="safety-kpis"></div>
-    <div class="gate-cmds hidden" id="gate-cmds">
+    <details class="gate-cmds hidden" id="gate-cmds">
+      <summary data-label="gateCommands"></summary>
+      <div class="gate-cmds">
       <p class="small muted"><span data-label="gateReadOnly"></span> <code class="prov-cmd">CTRL</code> <span data-label="gateCtrlHint"></span></p>
       <div class="cmd-row"><span class="cmd-label" id="pause-label" data-label="pauseCmd"></span><code class="cmd" tabindex="0" id="gate-pause-cmd"></code><button class="btn" type="button" aria-labelledby="pause-label pause-copy" id="pause-copy" data-copy="gate-pause-cmd" data-label="copy"></button></div>
       <div class="cmd-row"><span class="cmd-label" id="resume-label" data-label="resumeCmd"></span><code class="cmd" tabindex="0" id="gate-resume-cmd"></code><button class="btn" type="button" aria-labelledby="resume-label resume-copy" id="resume-copy" data-copy="gate-resume-cmd" data-label="copy"></button></div>
       <p class="small muted" id="copy-status" role="status" aria-live="polite"></p>
-    </div>
+      </div>
+    </details>
   </section>
   <div class="alerts" id="alerts"></div>
   <div id="cooldowns"></div>
+  <section class="card hidden" id="pool-card">
+    <h2><span data-label="pool"></span><span class="small muted mono" id="pool-sub"></span></h2>
+    <div class="prov-list" id="providers"></div>
+    <div class="group-list" id="groups"></div>
+    <ul class="failover-list" id="failovers"></ul>
+  </section>
   <section class="kpis" id="kpis"></section>
   <div class="small muted" data-label="estimate"></div>
   <section id="storage-health" class="card small" role="status" aria-live="polite"></section>
@@ -221,12 +231,6 @@ input:checked::before{content:"✓";display:block;text-align:center;font:700 13p
     <div id="budgets"></div>
   </section>
   <section class="card"><h2><span data-label="windows"></span><span class="small muted mono" data-label="thresholds"></span></h2><div id="windows"></div></section>
-  <section class="card hidden" id="pool-card">
-    <h2><span data-label="pool"></span><span class="small muted mono" id="pool-sub"></span></h2>
-    <div class="prov-list" id="providers"></div>
-    <div class="group-list" id="groups"></div>
-    <ul class="failover-list" id="failovers"></ul>
-  </section>
   <section class="card hidden" id="extensions-card">
     <h2><span data-label="extensions"></span><span class="small muted mono" id="ext-sub"></span></h2>
     <div class="ext-toolbar" id="ext-toolbar"></div>
@@ -285,7 +289,24 @@ const labels={
   spend:["Estimated cost","估算费用","估算費用"],estimate:["Costs are estimates for reference only and may differ from actual billing.","费用仅供估算参考，不等同于实际账单扣款。","費用僅供估算參考，不等同於實際帳單扣款。"],
   unpriced:["Unpriced","未定价","未定價"],requests:["client requests","次客户端请求","次用戶端請求"],attempts:["upstream attempts","次上游尝试","次上游嘗試"],
   io:["Tokens (In / Out)","Token（输入 / 输出）","Token（輸入 / 輸出）"],total:["Total","总计","總計"],cache:["Cache savings","缓存节省","快取節省"],hit:["Hit rate","命中率","命中率"],
-  burn:["Burn rate","消耗速率","消耗速率"],observed:["Observed","观察时长","觀察時間"],cooldown:["429 cooldown","429 冷却","429 冷卻"],
+  burn:["Burn rate","消耗速率","消耗速率"],observed:["Observed","观察时长","觀察時間"],cooldown:["Cooling down","冷却中","冷卻中"],
+  partialCooldown:["Partial cooldown","部分冷却","部分冷卻"],
+  cooldown429:["Rate limit (429)","限流 (429)","限流 (429)"],
+  cooldownQuota:["Quota exhausted","额度耗尽","額度耗盡"],
+  cooldownAuth:["Sign-in required","需重新登录","需重新登入"],
+  cooldownDisabled:["Upstream account disabled","上游账户已停用","上游帳戶已停用"],
+  cooldownTemporary:["Upstream failure","上游故障","上游故障"],
+  modelScope:["Model","模型","模型"],keyScope:["Key slot","密钥槽位","金鑰槽位"],
+  subscription:["Subscription OAuth","订阅 OAuth","訂閱 OAuth"],
+  apiKey:["API key","API 密钥","API 金鑰"],
+  keyConfigured:["Key configured","密钥已配置","金鑰已設定"],
+  keyMissing:["Key missing","未配置密钥","未設定金鑰"],
+  credentialsMissing:["Credentials missing","缺少凭据","缺少憑證"],
+  passthroughAuth:["Client credentials","透传客户端凭据","透傳用戶端憑證"],
+  gateCommands:["Show terminal commands","终端操作命令","終端操作指令"],
+  privacyGuard:["Privacy redaction","隐私脱敏","隱私脫敏"],
+  guardOn:["Enabled","已启用","已啟用"],guardOff:["Off","已关闭","已關閉"],
+  redacted:["redacted","次脱敏","次脫敏"],restored:["restored","次还原","次還原"],
   resets:["Resets in","重置倒计时","重置倒數"],left:["left","剩余","剩餘"],connected:["SSE connected","SSE 已连接","SSE 已連線"],reconnecting:["Reconnecting…","正在重连…","正在重連…"],
   light:["Light","亮色","淺色"],dark:["Dark","暗色","深色"],read:["Read","读取","讀取"],write:["Write","写入","寫入"],
   serving:["Serving","当前服务","目前服務"],disabled:["Disabled","已停用","已停用"],hybrid:["Hybrid · Sub → API","混合 · 订阅→API","混合 · 訂閱→API"],
@@ -309,6 +330,7 @@ const labels={
   safety:["Safety controls","安全控制","安全控制"],
   safetySub:["Live guard configuration","实时保护配置","即時保護設定"],
   gateState:["Pause gate","暂停开关","暫停開關"],
+  perTaskBytes:["input per task","每个任务的输入量","每個任務的輸入量"],
   loopGuard:["Loop guard","防循环","防迴圈"],
   requestBudget:["Per-task request cap","单任务请求上限","單任務請求上限"],
   maxAttempts:["Attempts per request","每请求尝试次数","每請求嘗試次數"],
@@ -324,6 +346,7 @@ const labels={
   dupOff:["Duplicate blocking off","已关闭重复拦截","已關閉重複攔截"],
   perTask:["requests per X-Magpie-Task-Id","次/每个 X-Magpie-Task-Id","次/每個 X-Magpie-Task-Id"],
   attemptsUnit:["attempts","次","次"],
+  oneAttempt:["attempt","次","次"],
   retriesUnit:["retries on connect failure","次连接失败重试","次連線失敗重試"],
   used:["used","已用","已用"],
   of:["of","/","/"],
@@ -483,26 +506,32 @@ function renderTraces(){
     return `<tr class="${isErr?"err":""}"><td class="mono">${fmtTime(r.time_unix_ms)}</td><td>${esc(str(r.client)||str(r.agent)||"Generic")}</td><td class="mono route-cell">${esc(route)}${str(r.account)?` <span class="muted">(${esc(str(r.account))})</span>`:""}</td><td class="mono">${esc(str(r.status)||"—")}</td><td class="mono">${fin(r.ttfb_ms)!=null?Math.round(fin(r.ttfb_ms))+"ms / ":""}${Math.round(num(r.duration_ms))}ms</td><td class="mono">${fmtTok(r.input_tokens)} / ${fmtTok(r.output_tokens)} / ${fmtTok(r.cache_read_tokens)}</td><td class="mono">${cost(r)}</td><td>${result}</td></tr>`;
   }).join(""):'<tr><td colspan="8" class="muted">'+t("noRequests")+'</td></tr>';
 }
-function providerCooldownUntil(name,now){
-  let until=0;
-  for(const cd of cooldowns){
-    if(cd.until_unix_ms>now&&(cd.provider===name||cd.key===name||String(cd.key||"").startsWith(name+"#"))){
-      if(cd.until_unix_ms>until)until=cd.until_unix_ms;
-    }
+function activeCooldowns(now){
+  return cooldowns.filter(cd=>num(cd.until_unix_ms)>now&&str(cd.provider));
+}
+function cooldownReason(cd){
+  switch(str(cd.reason)){
+    case "http_429": return t("cooldown429");
+    case "quota_exhausted": return t("cooldownQuota");
+    case "http_401": case "http_403": case "oauth_refresh_failed": return t("cooldownAuth");
+    case "account_disabled": return t("cooldownDisabled");
+    default: return t("cooldownTemporary");
   }
-  return until||null;
+}
+function cooldownSlot(cd){
+  return /#key(\d+\/\d+)$/.exec(str(cd.key))?.[1]||"";
 }
 function renderCooldowns(){
   const now=Date.now();
-  $("cooldowns").innerHTML=cooldowns.filter(cd=>cd.until_unix_ms>now).map(cd=>
-    `<div class="cooldown"><span>${t("cooldown")}</span><span class="mono" title="${esc(str(cd.key))}">${esc(str(cd.key)||str(cd.provider))}</span><time>${fmtSec(Math.ceil((cd.until_unix_ms-now)/1000))}</time></div>`
-  ).join("");
+  $("cooldowns").innerHTML=activeCooldowns(now).map(cd=>{
+    const scopes=[str(cd.model)?`${t("modelScope")}: ${str(cd.model)}`:"",cooldownSlot(cd)?`${t("keyScope")}: ${cooldownSlot(cd)}`:""].filter(Boolean);
+    return `<div class="cooldown"><strong class="mono">${esc(cd.provider)}</strong><span>${esc([cooldownReason(cd),...scopes].join(" · "))}</span><time>${fmtSec(Math.ceil((cd.until_unix_ms-now)/1000))}</time></div>`;
+  }).join("");
   let expired=false;
   for(const el of document.querySelectorAll(".prov-cd[data-until]")){
-    const rem=Math.ceil((Number(el.dataset.until)-now)/1000);
-    if(rem<=0){expired=true;break;}
-    const tm=el.querySelector("time");
-    if(tm)tm.textContent=fmtSec(rem);
+    const rem=Number(el.dataset.until)-now;
+    if(rem<=0)expired=true;
+    else{const tm=el.querySelector("time");if(tm)tm.textContent=fmtSec(Math.ceil(rem/1000));}
   }
   if(expired)renderStatusPanels();
 }
@@ -511,7 +540,7 @@ function oauthBadgeParts(p){
   const o=obj(p.oauth);
   const st=o.status||(o.configured?"valid":"missing");
   const stKey=str(st);
-  const stMap={valid:["ok",t("valid")],expiring_soon:["warn",t("expiring")],refresh_required:["warn",t("refreshReq")],expired:["err",t("expired")],missing:["err",t("disabled")]}[stKey]||["",stKey];
+  const stMap={valid:["ok",t("valid")],expiring_soon:["warn",t("expiring")],refresh_required:["warn",t("refreshReq")],expired:["err",t("expired")],missing:["err",t("credentialsMissing")]}[stKey]||["",stKey];
   const h=obj(o.refresh_health);
   const hState=h.state||(o.has_refresh_token?"ready":"manual");
   const errCode=str(h.last_error_code);
@@ -561,12 +590,16 @@ function renderSafety(st){
   const gate=["active","paused","open"].includes(obj(st).gate)?st.gate:null;
   const pos=v=>Math.max(0,Math.round(num(v)));
   const guard=pos(cfg.max_identical_requests),win=pos(cfg.duplicate_window_ms),budget=pos(cfg.max_task_requests),attempts=pos(cfg.max_attempts),retries=pos(cfg.retries);
+  const bytes=pos(cfg.max_task_input_bytes),privacy=obj(st.privacy);
+  const privacyKnown=typeof privacy.enabled==="boolean";
+  const privacyCounts=privacyKnown?`${pos(privacy.redacted_count)} ${t("redacted")} · ${pos(privacy.restored_count)} ${t("restored")}`:"";
   const gateRow=gate==="active"?["ok",t("active"),t("activeSub")]:gate==="paused"?["warn",t("paused"),t("blockedSub")]:gate==="open"?["err",t("open"),t("blockedSub")]:["",t("noGate"),t("noGateSub")];
   const rows=[
     [gateRow[0],t("gateState"),gateRow[1],gateRow[2]],
+    [privacy.enabled===true?"ok":"",t("privacyGuard"),privacyKnown?t(privacy.enabled?"guardOn":"guardOff"):t("unavailable"),privacyCounts],
     ["",t("loopGuard"),guard&&win?`≤ ${guard} ${t("identical")}`:t("dupOff"),guard&&win?`${t("within")} ${win>=1000?(win/1000)+"s":win+"ms"}`:""],
-    ["",t("requestBudget"),budget?String(budget):t("unavailable"),budget?t("perTask"):""],
-    ["",t("maxAttempts"),attempts?`${attempts} ${t("attemptsUnit")}`:t("unavailable"),`${retries} ${t("retriesUnit")}`]
+    ["",t("requestBudget"),budget?String(budget):t("unavailable"),[budget?t("perTask"):"",bytes?`${fmtBytes(bytes)} ${t("perTaskBytes")}`:""].filter(Boolean).join(" · ")],
+    ["",t("maxAttempts"),attempts?`${attempts} ${t(attempts===1?"oneAttempt":"attemptsUnit")}`:t("unavailable"),`${retries} ${t("retriesUnit")}`]
   ];
   $("safety-sub").textContent=t("safetySub");
   renderGateCmds(gate);
@@ -579,9 +612,19 @@ function renderExtensions(ext){
   $("extensions-card").classList.toggle("hidden",!hasExt);
   if(!hasExt)return;
   const enabledMcp=mcp.filter(s=>s.enabled).length;
-  $("ext-sub").textContent=`${enabledMcp}/${mcp.length} MCP · ${plugins.length} plugins`;
+  $("ext-sub").textContent=`${enabledMcp}/${mcp.length} MCP · ${plugins.length} ${t("extPlugins")} · ${routes.length} ${t("extRoutes")}`;
   if(mcp.length){
-    $("ext-toolbar").innerHTML=`<span class="small muted">${t("extMcp")}</span><div class="seg" id="ext-client-seg">${MCP_CLIENTS.map(([id,lbl])=>`<button type="button" data-ext-client="${id}" class="${extClient===id?"on":""}">${esc(id==="all"?t("all"):lbl)}</button>`).join("")}</div>`;
+    const toolbar=`<span class="small muted">${t("extMcp")}</span><div class="seg" id="ext-client-seg">${MCP_CLIENTS.map(([id,lbl])=>`<button type="button" data-ext-client="${id}" class="${extClient===id?"on":""}" aria-pressed="${extClient===id}">${esc(id==="all"?t("all"):lbl)}</button>`).join("")}</div>`;
+    const tools=$("ext-toolbar");
+    // Do not replace focused buttons on the status polling interval.
+    if(tools.dataset.rendered!==toolbar){
+      const focused=document.activeElement?.dataset?.extClient;
+      tools.innerHTML=toolbar;
+      tools.dataset.rendered=toolbar;
+      if(focused)for(const button of tools.querySelectorAll("button")){
+        if(button.dataset.extClient===focused)button.focus();
+      }
+    }
     $("mcp-list").innerHTML=mcp.map(s=>{
       const vis=extClient==="all"?s.enabled:(Array.isArray(s.visible_clients)?s.visible_clients:[]).includes(extClient);
       const scopeTags=s.all_clients?`<span class="tag">${t("extAllClients")}</span>`:(Array.isArray(s.clients)?s.clients:[]).map(str).filter(Boolean).map(c=>`<span class="tag ${extClient===c?"blue":""}">${esc(c)}</span>`).join("");
@@ -590,6 +633,7 @@ function renderExtensions(ext){
     }).join("");
   }else{
     $("ext-toolbar").innerHTML="";
+    delete $("ext-toolbar").dataset.rendered;
     $("mcp-list").innerHTML="";
   }
   const extra=[];
@@ -655,19 +699,25 @@ function renderStatusPanels(){
     const now=Date.now();
     const byProv=obj(quota.by_provider&&typeof quota.by_provider==="object"?quota.by_provider:obj(st.usage_ledger).by_provider);
     const pMap=new Map(providers.map(p=>[p.name,p]));
+    const active=activeCooldowns(now);
+    const providerBlocked=name=>active.some(cd=>cd.provider===name&&cd.key===name&&!cd.model);
     const hasCurrentProv=Boolean(st.current_provider);
     const fallbackMatches=!hasCurrentProv&&st.current_upstream
-      ?providers.filter(p=>p.enabled&&!providerCooldownUntil(p.name,now)&&p.base_url&&String(st.current_upstream).startsWith(p.base_url))
+      ?providers.filter(p=>p.enabled&&!providerBlocked(p.name)&&p.base_url&&st.current_upstream===p.base_url)
       :[];
     const fallbackName=fallbackMatches.length===1?fallbackMatches[0].name:null;
     $("pool-sub").textContent=`${providers.length} · ${t("filterFailover")}: ${Math.round(num(st.failover_count))}`;
     $("providers").innerHTML=providers.map(p=>{
       const u=obj(byProv[p.name]);
       const oa=oauthBadgeParts(p);
-      const cdUntil=p.enabled?providerCooldownUntil(p.name,now):null;
+      const cooling=p.enabled?active.filter(cd=>cd.provider===p.name):[];
+      const blocked=providerBlocked(p.name);
+      const cdUntil=cooling.length?Math.min(...cooling.map(cd=>num(cd.until_unix_ms))):0;
       const cdSec=cdUntil?Math.max(1,Math.ceil((cdUntil-now)/1000)):0;
+      const authLabel=oa?t("subscription"):p.auth==="passthrough"?t("passthroughAuth"):t("apiKey");
+      const apiHealth=p.auth==="api-key"?(p.api_key_configured?["ok",t("keyConfigured")]:["warn",t("keyMissing")]):null;
       const isServing=Boolean(p.enabled&&(hasCurrentProv?st.current_provider===p.name:fallbackName===p.name));
-      const dotCls=!p.enabled?"":cdUntil?"warn":oa?(oa.hState==="relogin_required"?"err":oa.hState==="degraded"?"warn":oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):p.api_key_configured?"ok":"warn";
+      const dotCls=!p.enabled?"":cdUntil?"warn":oa?(oa.hState==="relogin_required"?"err":oa.hState==="degraded"?"warn":oa.stCls==="ok"?"ok":oa.stCls==="warn"?"warn":"err"):apiHealth?.[0]||"";
       const healthTag=oa?(oa.hState==="relogin_required"?`<span class="tag err">${esc(t("relogin"))}</span>`:oa.hState==="degraded"?`<span class="tag warn">${esc(oa.hLabel)}</span>`:""):"";
       const totTok=tokOf(u);
       const meta=[];
@@ -680,12 +730,12 @@ function renderStatusPanels(){
         meta.push(`${t("total")} ${fmtTok(totTok)} (in ${fmtTok(u.input_tokens)} / out ${fmtTok(u.output_tokens)} / rd ${fmtTok(u.cache_read_tokens)}) · ${cost(u)}`);
       }
       const cmdHtml=oa&&oa.cmdHint?`<code class="prov-cmd">${esc(oa.cmdHint)}</code>`:"";
-      return `<div class="prov-item" data-provider="${esc(str(p.name))}"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(str(p.name))}</strong><span class="small muted mono">${esc(str(p.protocol))}</span>${oa?`<span class="tag">OAuth · ${esc(oa.kind)}</span>${oa.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>${healthTag}`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:`${cdUntil?`<span class="tag warn prov-cd" data-until="${cdUntil}">${t("cooldown")} <time>${fmtSec(cdSec)}</time></span>`:""}${isServing?`<span class="tag blue prov-serving">${t("serving")}</span>`:""}`}<span class="small muted mono push">${Math.round(num(u.requests))} req${num(u.status_429)||num(u.status_503)?` · <span class="tag err">${Math.round(num(u.status_429))}×429 ${Math.round(num(u.status_503))}×503</span>`:""}</span></div>${(meta.length||cmdHtml)?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}${cmdHtml}</div>`:""}</div>`;
+      return `<div class="prov-item" data-provider="${esc(str(p.name))}"><div class="prov-head"><span class="dot ${dotCls}"></span><strong class="mono">${esc(str(p.name))}</strong><span class="small muted mono">${esc(str(p.protocol))}</span><span class="tag">${esc(authLabel)}${oa?` · ${esc(oa.kind)}`:""}</span>${oa?.plan?`<span class="tag">${esc(oa.plan)}</span>`:""}${!p.enabled?`<span class="tag">${t("disabled")}</span>`:`${oa?`<span class="tag ${oa.stCls}">${esc(oa.stLabel)}</span>${healthTag}`:apiHealth?`<span class="tag ${apiHealth[0]}">${esc(apiHealth[1])}</span>`:""}${cdUntil?`<span class="tag warn prov-cd" data-until="${cdUntil}">${t(blocked?"cooldown":"partialCooldown")} · <time>${fmtSec(cdSec)}</time></span>`:""}${isServing?`<span class="tag blue prov-serving">${t("serving")}</span>`:""}`}<span class="small muted mono push">${Math.round(num(u.requests))} req${num(u.status_429)||num(u.status_503)?` · <span class="tag err">${Math.round(num(u.status_429))}×429 ${Math.round(num(u.status_503))}×503</span>`:""}</span></div>${(meta.length||cmdHtml)?`<div class="prov-meta mono">${meta.map(m=>`<span>${esc(m)}</span>`).join(" · ")}${cmdHtml}</div>`:""}</div>`;
     }).join("");
     $("groups").innerHTML=groups.map(g=>{
       const targets=arr(g.targets);
       const hasOAuth=targets.some(x=>pMap.get(x.provider)?.auth==="oauth");
-      const hasApi=targets.some(x=>pMap.get(x.provider)&&pMap.get(x.provider).auth!=="oauth");
+      const hasApi=targets.some(x=>pMap.get(x.provider)?.auth==="api-key");
       const hybrid=hasOAuth&&hasApi;
       const chain=targets.map((x,i)=>{
         const prov=pMap.get(x.provider);
@@ -695,7 +745,7 @@ function renderStatusPanels(){
         const nodeErr=isSub&&(oSt==="expired"||rhSt==="relogin_required");
         const nodeWarn=!nodeErr&&isSub&&rhSt==="degraded";
         const cls=nodeErr?"is-err":nodeWarn?"is-warn":i===0?"first":"";
-        return `${i>0?'<span class="muted">→</span>':""}<span class="node ${cls}">${hybrid?`<span class="tag ${isSub?"ok":""}">${isSub?"SUB":"API"}</span>`:""}${esc(str(x.spec)||[str(x.provider),str(x.model)].filter(Boolean).join("/"))}</span>`;
+        return `${i>0?'<span class="muted">→</span>':""}<span class="node ${cls}">${hybrid?`<span class="tag ${isSub?"ok":""}">${isSub?"SUB":prov?.auth==="api-key"?"API":"—"}</span>`:""}${esc(str(x.spec)||[str(x.provider),str(x.model)].filter(Boolean).join("/"))}</span>`;
       }).join("");
       return `<div class="group-item"><div class="prov-head"><strong class="mono">group/${esc(str(g.name))}</strong><span class="tag">${esc(str(g.strategy))}</span>${hybrid?`<span class="tag blue">${t("hybrid")}</span>`:""}</div><div class="chain">${chain}</div></div>`;
     }).join("");
