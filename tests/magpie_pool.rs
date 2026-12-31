@@ -5112,3 +5112,67 @@ async fn explicit_model_group_alias_does_not_change_plain_company_or_subscriptio
     );
     upstream.abort();
 }
+
+#[tokio::test]
+async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
+    let home = tempfile::tempdir().unwrap();
+    let mut servers = Vec::new();
+    for (name, model) in [("primaryqa", "first"), ("secondqa", "second")] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                "openai-responses",
+                "--base-url",
+                &addr,
+                "--api-key",
+                "synthetic",
+                "--models",
+                model,
+            ],
+            &[],
+        );
+        servers.push(tokio::spawn(async move {
+            let app = Router::new().fallback(move |req: Request| async move {
+                let path = req.uri().path().to_owned();
+                let body = axum::body::to_bytes(req.into_body(), 8192).await.unwrap();
+                let value: Value = serde_json::from_slice(&body).unwrap();
+                Json(json!({"selected":name,"routed_model":value["model"],"path":path,"input":value["input"]}))
+            });
+            axum::serve(listener,app).await.unwrap();
+        }));
+    }
+    let gw = RunningGateway::start(home.path(), &[], &[]).await;
+    let input = json!([{"type":"compaction","encrypted_content":"synthetic"}]);
+    for path in ["/v1/responses/compact", "/agent/codex/v1/responses/compact"] {
+        let resp = http_client()
+            .post(gw.url(path))
+            .json(&json!({"model":"secondqa/second","input":input}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let data: Value = resp.json().await.unwrap();
+        assert_eq!(data["routed_model"], "second");
+        assert_eq!(data["selected"], "secondqa");
+        assert_eq!(data["path"], "/v1/responses/compact");
+        assert_eq!(data["input"], input);
+    }
+    let resp = http_client()
+        .post(gw.url("/v1/responses/compact"))
+        .json(&json!({"model":"primaryqa/first","input":input}))
+        .send()
+        .await
+        .unwrap();
+    let data: Value = resp.json().await.unwrap();
+    assert_eq!(data["selected"], "primaryqa");
+    assert_eq!(data["routed_model"], "first");
+    for server in servers {
+        server.abort();
+    }
+}
