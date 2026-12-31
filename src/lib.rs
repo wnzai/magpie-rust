@@ -626,6 +626,14 @@ impl DuplicateTracker {
     }
 }
 
+// Small turns bypass admission even with a reduced per-upload limit.
+// Keep the 64 MiB floor independent of that limit, with room for two
+// maximum uploads when the operator explicitly allows larger requests.
+const BODY_ROOM_FREE: u64 = 1 << 20;
+fn body_room_bytes(limit: u64) -> u64 {
+    (2 * limit).max(64 << 20)
+}
+
 struct Gateway {
     body_room: tokio::sync::Semaphore,
     decoders: request_encoding::Decoders,
@@ -1155,7 +1163,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
-        body_room: tokio::sync::Semaphore::new(2 * config.max_request_bytes as usize),
+        body_room: tokio::sync::Semaphore::new(body_room_bytes(config.max_request_bytes) as usize),
         decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
         kimi_roles,
         shutdown: tokio_util::sync::CancellationToken::new(),
@@ -4235,7 +4243,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Reserve known identity lengths before polling the body. Only clients
     // waiting for 100 Continue can reliably avoid sending the upload. For
     // eager senders preserve validation errors before reporting contention.
-    let threshold = (limit / 32).clamp(1, 1024 * 1024);
     let busy_response = |bytes: u64| {
         if route != "/v1/messages/count_tokens"
             && let Some(task) = task_key.as_ref()
@@ -4248,10 +4255,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         {
             return failure(REJECTED, reason, count, cap, unit);
         }
-        request_busy(route, "request_body_busy", limit * 2)
+        request_busy(route, "request_body_busy", body_room_bytes(limit))
     };
     let mut body_permit = None;
-    if let Some(size) = declared.filter(|size| !zstd && *size >= threshold) {
+    if let Some(size) = declared.filter(|size| !zstd && *size >= BODY_ROOM_FREE) {
         body_permit = state.body_room.try_acquire_many(size as u32).ok();
         if body_permit.is_none()
             && parts
@@ -4311,15 +4318,15 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let estimate = body.len() as u64;
     // Compressed and chunked uploads need the actual decoded length.
     // Keep any reservation until the handler returns, including retries.
-    if body_permit.is_none() && estimate >= threshold {
+    if body_permit.is_none() && estimate >= BODY_ROOM_FREE {
         body_permit = state.body_room.try_acquire_many(estimate as u32).ok();
     }
-    let busy = estimate >= threshold && body_permit.is_none();
+    let busy = estimate >= BODY_ROOM_FREE && body_permit.is_none();
     let privacy_on = state.privacy_enabled(&reg_snap);
     if route == "/v1/messages/count_tokens" {
         let response = count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
         if busy && response.status().is_success() {
-            return request_busy(route, "request_body_busy", limit * 2);
+            return request_busy(route, "request_body_busy", body_room_bytes(limit));
         }
         return response;
     }

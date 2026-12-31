@@ -3104,6 +3104,8 @@ async fn zstd_responses_enforce_both_limits_before_forwarding() {
     upstream.abort();
 }
 
+const MIB: usize = 1 << 20;
+
 #[tokio::test]
 async fn decoded_body_budget_spares_short_turns_and_recovers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3116,8 +3118,8 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
             let arrive = arrive.clone();
             let gate = gate.clone();
             async move {
-                let bytes = to_bytes(request.into_body(), 4096).await.unwrap();
-                if bytes.len() >= 128 {
+                let bytes = to_bytes(request.into_body(), MIB).await.unwrap();
+                if bytes.len() >= MIB {
                     arrive.send(()).unwrap();
                     gate.acquire().await.unwrap().forget();
                 }
@@ -3130,9 +3132,7 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
         &url,
         &[
             "--max-task-input-bytes",
-            "1024",
-            "--max-request-bytes",
-            "4096",
+            "1048576",
             "--duplicate-window-ms",
             "0",
         ],
@@ -3158,8 +3158,8 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     let short = json!({"model":"qa","input":"hello"}).to_string();
     let mut held = Vec::new();
     for req in [
-        send(history.clone(), 4096, false),
-        send(images.clone(), 4096, true),
+        send(history.clone(), MIB, false),
+        send(images.clone(), MIB, true),
     ] {
         held.push(tokio::spawn(req.send()));
         assert!(
@@ -3172,7 +3172,7 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     for compressed in [false, true] {
         let res = send(short.clone(), 64, compressed).send().await.unwrap();
         assert_eq!(res.status(), 200);
-        let res = send(short.clone(), 1024, compressed)
+        let res = send(short.clone(), MIB, compressed)
             .header("x-magpie-task-id", "retry")
             .send()
             .await
@@ -3187,8 +3187,8 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     }
     for compressed in [false, true] {
         for (data, size, reason) in [
-            (String::from("{"), 256, "invalid_request_json"),
-            (history.clone(), 4096, "task_input_bytes_exceeded"),
+            (String::from("{"), MIB, "invalid_request_json"),
+            (history.clone(), MIB + 1, "task_input_bytes_exceeded"),
         ] {
             let res = send(data, size, compressed)
                 .header("x-magpie-task-id", "retry")
@@ -3202,13 +3202,13 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
             );
         }
     }
-    let (status, _) = expect_upload(gateway.address, 4096, "").await;
+    let (status, _) = expect_upload(gateway.address, MIB, "").await;
     assert_eq!(status, 503);
-    let (status, _) = expect_upload(gateway.address, 4096, "x-magpie-task-id: retry\r\n").await;
+    let (status, _) = expect_upload(gateway.address, MIB + 1, "x-magpie-task-id: retry\r\n").await;
     assert_eq!(status, 400);
     // Exhaust one identity's task with short turns while the room is full.
     for _ in 0..16 {
-        let res = send(short.clone(), 64, false)
+        let res = send(short.clone(), MIB / 16, false)
             .header("x-magpie-task-id", "shared")
             .send()
             .await
@@ -3219,7 +3219,7 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
         let res = http
             .post(gateway.url("/v1/responses"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(format!("{short:256}"))
+            .body(format!("{short:width$}", width = MIB))
             .bearer_auth(user)
             .header("x-magpie-task-id", "shared")
             .send()
@@ -3232,7 +3232,7 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     for task in held {
         assert_eq!(task.await.unwrap().unwrap().status(), 200);
     }
-    for (size, status) in [(1024, 200), (64, 400)] {
+    for (size, status) in [(MIB, 200), (64, 400)] {
         let res = send(short.clone(), size, true)
             .header("x-magpie-task-id", "retry")
             .send()
@@ -3241,10 +3241,13 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
         assert_eq!(res.status(), status);
     }
     assert_eq!(
-        send(history, 4096, false).send().await.unwrap().status(),
+        send(history, MIB, false).send().await.unwrap().status(),
         200
     );
-    assert_eq!(send(short, 4097, false).send().await.unwrap().status(), 400);
+    assert_eq!(
+        expect_upload(gateway.address, 32 * MIB + 1, "").await.0,
+        400
+    );
     upstream.abort();
 }
 
@@ -3275,17 +3278,17 @@ async fn expect_upload(
 
 #[tokio::test]
 async fn interrupted_upload_releases_declared_room() {
-    let gateway = Gateway::start(&["--max-request-bytes", "4096"]).await;
-    let (first, held) = expect_upload(gateway.address, 4096, "").await;
+    let gateway = Gateway::start(&[]).await;
+    let (first, held) = expect_upload(gateway.address, 32 * MIB, "").await;
     assert_eq!(first, 100);
-    let (second, aborted) = expect_upload(gateway.address, 4096, "").await;
+    let (second, aborted) = expect_upload(gateway.address, 32 * MIB, "").await;
     assert_eq!(second, 100);
-    assert_eq!(expect_upload(gateway.address, 4096, "").await.0, 503);
-    assert_eq!(expect_upload(gateway.address, 64, "").await.0, 100);
+    assert_eq!(expect_upload(gateway.address, 32 * MIB, "").await.0, 503);
+    assert_eq!(expect_upload(gateway.address, MIB - 1, "").await.0, 100);
     drop(aborted);
     timeout(Duration::from_secs(3), async {
         loop {
-            let (status, _) = expect_upload(gateway.address, 4096, "").await;
+            let (status, _) = expect_upload(gateway.address, 32 * MIB, "").await;
             if status == 100 {
                 break;
             }
@@ -3296,4 +3299,18 @@ async fn interrupted_upload_releases_declared_room() {
     .await
     .unwrap();
     drop(held);
+}
+
+#[tokio::test]
+async fn reduced_upload_limit_keeps_the_shared_floor() {
+    let gateway = Gateway::start(&["--max-request-bytes", "16777216"]).await;
+    // Header-only reservations exercise the floor without large allocations.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let (status, socket) = expect_upload(gateway.address, 16 * MIB, "").await;
+        assert_eq!(status, 100);
+        held.push(socket);
+    }
+    assert_eq!(expect_upload(gateway.address, MIB, "").await.0, 503);
+    assert_eq!(expect_upload(gateway.address, MIB - 1, "").await.0, 100);
 }
