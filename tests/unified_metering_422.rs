@@ -339,6 +339,21 @@ async fn claude_422_responses_cache_stream_restart_and_unpriced() {
         st["usage_ledger"]["by_group"]["claude-ha"]["input_tokens"],
         28000
     );
+    assert_eq!(
+        st["usage_ledger"]["by_model"]["native-model"]["input_tokens"],
+        28000
+    );
+    assert_eq!(
+        st["usage_ledger"]["by_group"]["claude-native"]["input_tokens"],
+        28000
+    );
+    let accounts = &st["usage_ledger"]["by_account"];
+    assert_eq!(accounts["claude-main"]["requests"], 1);
+    assert_eq!(accounts["claude-main"]["upstream_attempts"], 1);
+    assert_eq!(accounts["claude-main"]["input_tokens"], 0);
+    assert_eq!(accounts["claude-sub2"]["upstream_attempts"], 6);
+    assert_eq!(accounts["claude-sub2"]["input_tokens"], 84000);
+    assert_eq!(st["usage_ledger"]["totals"]["upstream_attempts"], 7);
     let q = quota(home.path());
     assert_eq!(q["totals"]["input_tokens"], 84000);
     assert_eq!(q["totals"]["cache_read_tokens"], 72000);
