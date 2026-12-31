@@ -288,10 +288,28 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u128, max_ms: u64) -> Option<u64>
     Some(diff.max(1))
 }
 
-/// In-memory per-account HTTP 429 `Retry-After` cooldown tracker.
+// Keep the last model-specific refusal briefly after expiry, without
+// exposing it as active or adding an unbounded history per account.
+const RATE_FORGET_MS: u128 = 30 * 60_000;
+const RATE_CAP_MS: u64 = 30 * 60_000;
+
+struct CooldownSlot {
+    status: CooldownStatus,
+    rate_step: u8,
+}
+
+impl CooldownSlot {
+    fn retain_at(&self, now: u128) -> bool {
+        self.status.until_unix_ms > now
+            || (self.rate_step > 0
+                && now.saturating_sub(self.status.until_unix_ms) < RATE_FORGET_MS)
+    }
+}
+
+/// Bounded account and model cooldowns. Expired history is evicted first.
 #[derive(Default)]
 pub struct CooldownStore {
-    entries: Mutex<BTreeMap<String, CooldownStatus>>,
+    entries: Mutex<BTreeMap<String, CooldownSlot>>,
 }
 
 impl CooldownStore {
@@ -318,35 +336,14 @@ impl CooldownStore {
         headers: &HeaderMap,
         now_ms: u128,
     ) -> Option<CooldownStatus> {
-        let raw = header_str(headers, &["retry-after"])?;
-        let dur_ms = parse_retry_after_ms(raw, now_ms, MAX_COOLDOWN_MS)?;
-        let until_unix_ms = now_ms.saturating_add(u128::from(dur_ms));
-        let retry_after_seconds = dur_ms.div_ceil(1_000).max(1);
-        let entry = CooldownStatus {
-            key: key.to_owned(),
-            provider: provider.to_owned(),
-            account: account.map(str::to_owned),
-            group: group.map(str::to_owned),
-            model: model.map(str::to_owned),
-            reason: "http_429".to_owned(),
-            retry_after_seconds,
-            remaining_seconds: retry_after_seconds,
-            until_unix_ms,
-            started_unix_ms: now_ms,
+        let vendor_ms = match header_str(headers, &["retry-after"]) {
+            Some(raw) => Some(parse_retry_after_ms(raw, now_ms, MAX_COOLDOWN_MS)?),
+            None if model.is_some() && !headers.contains_key("retry-after") => None,
+            None => return None,
         };
-        let mut map = self.entries.lock().expect("cooldown store poisoned");
-        map.retain(|_, v| v.until_unix_ms > now_ms);
-        if map.len() >= MAX_COOLDOWN_ENTRIES
-            && !map.contains_key(key)
-            && let Some(soonest) = map
-                .iter()
-                .min_by_key(|(_, v)| v.until_unix_ms)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&soonest);
-        }
-        map.insert(key.to_owned(), entry.clone());
-        Some(entry)
+        Some(self.record_at(
+            key, provider, account, group, model, "http_429", vendor_ms, now_ms,
+        ))
     }
 
     /// Cools `key` down for `dur_ms` (capped at [`MAX_COOLDOWN_SECS`]) after a
@@ -363,21 +360,62 @@ impl CooldownStore {
         reason: &str,
         dur_ms: u64,
     ) -> CooldownStatus {
-        let now_ms = now_unix_ms();
-        let dur_ms = dur_ms.clamp(1_000, MAX_COOLDOWN_MS);
-        let until_unix_ms = now_ms.saturating_add(u128::from(dur_ms));
+        self.record_at(
+            key,
+            provider,
+            account,
+            group,
+            model,
+            reason,
+            Some(dur_ms.clamp(1_000, MAX_COOLDOWN_MS)),
+            now_unix_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_at(
+        &self,
+        key: &str,
+        provider: &str,
+        account: Option<&str>,
+        group: Option<&str>,
+        model: Option<&str>,
+        reason: &str,
+        explicit_ms: Option<u64>,
+        now_ms: u128,
+    ) -> CooldownStatus {
         let mut map = self.entries.lock().expect("cooldown store poisoned");
-        map.retain(|_, v| v.until_unix_ms > now_ms);
-        if let Some(existing) = map.get(key)
-            && existing.until_unix_ms >= until_unix_ms
+        map.retain(|_, v| v.retain_at(now_ms));
+        let previous = map.get(key);
+        // As in Magpie rateRest, concurrent failures within one rest
+        // count once. Advance only after the model is eligible again.
+        let rate_step = if reason == "http_429" && model.is_some() {
+            previous.map_or(1, |slot| {
+                if slot.status.until_unix_ms > now_ms {
+                    slot.rate_step.max(1)
+                } else {
+                    (slot.rate_step + 1).min(6)
+                }
+            })
+        } else {
+            0
+        };
+        if let Some(slot) = previous
+            && let Some(active) = slot.status.with_remaining(now_ms)
+            && explicit_ms.is_none_or(|ms| now_ms.saturating_add(ms.into()) <= active.until_unix_ms)
         {
-            return existing.clone();
+            return active;
         }
+        // Keep explicit Retry-After semantics. Only infer a wait if the
+        // upstream identified the model but supplied no clock.
+        let dur_ms = explicit_ms
+            .unwrap_or_else(|| (60_000u64 << rate_step.saturating_sub(1)).min(RATE_CAP_MS));
+        let until_unix_ms = now_ms.saturating_add(u128::from(dur_ms));
         if map.len() >= MAX_COOLDOWN_ENTRIES
             && !map.contains_key(key)
             && let Some(soonest) = map
                 .iter()
-                .min_by_key(|(_, v)| v.until_unix_ms)
+                .min_by_key(|(_, v)| v.status.until_unix_ms)
                 .map(|(k, _)| k.clone())
         {
             map.remove(&soonest);
@@ -395,7 +433,13 @@ impl CooldownStore {
             until_unix_ms,
             started_unix_ms: now_ms,
         };
-        map.insert(key.to_owned(), entry.clone());
+        map.insert(
+            key.to_owned(),
+            CooldownSlot {
+                status: entry.clone(),
+                rate_step,
+            },
+        );
         entry
     }
 
@@ -405,12 +449,37 @@ impl CooldownStore {
 
     pub fn remaining_ms_at(&self, key: &str, now_ms: u128) -> Option<u64> {
         let mut map = self.entries.lock().expect("cooldown store poisoned");
-        let until = map.get(key)?.until_unix_ms;
+        let slot = map.get(key)?;
+        let until = slot.status.until_unix_ms;
         if until <= now_ms {
-            map.remove(key);
+            if !slot.retain_at(now_ms) {
+                map.remove(key);
+            }
             return None;
         }
         Some(until.saturating_sub(now_ms).min(u128::from(u64::MAX)) as u64)
+    }
+
+    // A later successful model turn resets its own streak. A delayed
+    // success must not cancel an active refusal from another request.
+    pub(crate) fn model_ready(
+        &self,
+        provider: &str,
+        model: &str,
+        slot: Option<(usize, usize)>,
+        now: u128,
+    ) {
+        let mut map = self.entries.lock().expect("cooldown store poisoned");
+        if map.is_empty() {
+            return;
+        }
+        let key = model_cooldown_key(provider, model, slot);
+        if map
+            .get(&key)
+            .is_some_and(|s| s.rate_step > 0 && s.status.until_unix_ms <= now)
+        {
+            map.remove(&key);
+        }
     }
 
     pub fn snapshot(&self) -> Vec<CooldownStatus> {
@@ -419,9 +488,9 @@ impl CooldownStore {
 
     pub fn snapshot_at(&self, now_ms: u128) -> Vec<CooldownStatus> {
         let mut map = self.entries.lock().expect("cooldown store poisoned");
-        map.retain(|_, v| v.until_unix_ms > now_ms);
+        map.retain(|_, v| v.retain_at(now_ms));
         map.values()
-            .filter_map(|v| v.with_remaining(now_ms))
+            .filter_map(|v| v.status.with_remaining(now_ms))
             .collect()
     }
 }
@@ -1321,6 +1390,132 @@ mod tests {
         assert_eq!(store.snapshot_at(reset - 1)[0].reset_in_seconds, Some(1));
         assert!(store.snapshot_at(reset).is_empty());
         assert!(store.windows.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_model_refusals_wait_longer_only_after_expiry() {
+        let store = CooldownStore::default();
+        let key = model_cooldown_key("pool", "a", Some((1, 2)));
+        let refuse = |now| {
+            store
+                .record_429_at(
+                    &key,
+                    "pool",
+                    None,
+                    Some("g"),
+                    Some("a"),
+                    &HeaderMap::new(),
+                    now,
+                )
+                .unwrap()
+        };
+        let mut now = 1_000_000;
+        for expected in [60, 120, 240, 480, 960, 1800, 1800] {
+            let wait = refuse(now);
+            assert_eq!(wait.retry_after_seconds, expected);
+            assert_eq!(refuse(now + 10_000).until_unix_ms, wait.until_unix_ms);
+            assert_eq!(store.remaining_ms_at("pool#key1/2", now), None);
+            assert_eq!(store.remaining_ms_at("pool/b#key1/2", now), None);
+            assert_eq!(store.remaining_ms_at("pool/a#key2/2", now), None);
+            now = wait.until_unix_ms;
+            assert_eq!(store.remaining_ms_at(&key, now), None);
+            assert!(store.snapshot_at(now).is_empty());
+            store.model_ready("pool", "a", Some((1, 2)), now - 1);
+            store.model_ready("pool", "b", Some((1, 2)), now);
+            store.model_ready("pool", "a", Some((2, 2)), now);
+        }
+        store.model_ready("pool", "a", Some((1, 2)), now);
+        assert_eq!(refuse(now + 1).retry_after_seconds, 60);
+        assert_eq!(
+            refuse(now + 60_001 + RATE_FORGET_MS).retry_after_seconds,
+            60
+        );
+    }
+
+    #[test]
+    fn concurrent_rate_limits_do_not_consume_multiple_steps() {
+        let store = CooldownStore::default();
+        let record = || {
+            store
+                .record_429_at(
+                    "pool/a",
+                    "pool",
+                    None,
+                    None,
+                    Some("a"),
+                    &HeaderMap::new(),
+                    1000,
+                )
+                .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let tasks: Vec<_> = (0..16).map(|_| scope.spawn(record)).collect();
+            for task in tasks {
+                assert_eq!(task.join().unwrap().until_unix_ms, 61_000);
+            }
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("360"));
+        let wait = store
+            .record_429_at("pool/a", "pool", None, None, Some("a"), &headers, 2000)
+            .unwrap();
+        assert_eq!(wait.retry_after_seconds, 360);
+        headers.insert("retry-after", HeaderValue::from_static("5"));
+        assert_eq!(
+            store
+                .record_429_at("pool/a", "pool", None, None, Some("a"), &headers, 3000)
+                .unwrap()
+                .until_unix_ms,
+            wait.until_unix_ms
+        );
+        assert_eq!(
+            store
+                .record_429_at(
+                    "pool/a",
+                    "pool",
+                    None,
+                    None,
+                    Some("a"),
+                    &HeaderMap::new(),
+                    wait.until_unix_ms
+                )
+                .unwrap()
+                .retry_after_seconds,
+            120
+        );
+        assert!(
+            store
+                .record_429_at("other", "other", None, None, None, &HeaderMap::new(), 2000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn expired_rate_streaks_are_bounded_and_evicted_before_live_entries() {
+        let store = CooldownStore::default();
+        let now = 1_000_000;
+        let mut h = HeaderMap::new();
+        h.insert("retry-after", HeaderValue::from_static("300"));
+        store
+            .record_429_at("live", "live", None, None, None, &h, now)
+            .unwrap();
+        for i in 0..MAX_COOLDOWN_ENTRIES + 20 {
+            store
+                .record_429_at(
+                    &format!("p/m{i}"),
+                    "p",
+                    None,
+                    None,
+                    Some("m"),
+                    &HeaderMap::new(),
+                    now,
+                )
+                .unwrap();
+        }
+        assert_eq!(store.snapshot_at(now + 60_000).len(), 1);
+        assert_eq!(store.entries.lock().unwrap().len(), MAX_COOLDOWN_ENTRIES);
+        assert!(store.snapshot_at(now + 60_000 + RATE_FORGET_MS).is_empty());
+        assert!(store.entries.lock().unwrap().is_empty());
     }
 
     #[test]
