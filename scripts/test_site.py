@@ -16,9 +16,9 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
-SITE_RELEASE_VERSION = "0.14.10"
+SITE_RELEASE_VERSION = "0.14.11"
 SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
-SITE_ANDROID_VC = "57"
+SITE_ANDROID_VC = "58"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
