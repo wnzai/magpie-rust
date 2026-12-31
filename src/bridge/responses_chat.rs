@@ -224,9 +224,16 @@ struct ChatResponsesEvents {
     model: String,
     item_id: String,
     text: String,
-    tool: Option<(String, String, String)>,
+    tools: std::collections::BTreeMap<usize, ToolState>,
     usage: Option<V>,
     finish: Option<String>,
+}
+#[derive(Default)]
+struct ToolState {
+    id: String,
+    name: String,
+    args: String,
+    added: bool,
 }
 impl ChatResponsesEvents {
     fn event(&mut self, typ: &str, mut body: V, out: &mut String) {
@@ -252,15 +259,19 @@ impl ChatResponsesEvents {
                 json!({"input_tokens":u["prompt_tokens"],"output_tokens":u["completion_tokens"]}),
             );
         }
-        let c = v.get("choices")?.as_array()?.first()?;
+        let choices = v.get("choices").and_then(V::as_array)?;
+        if choices.is_empty() {
+            return Some(String::new());
+        }
+        let c = choices.first()?;
         let d = c.get("delta")?;
         let mut out = String::new();
         if !self.created {
             self.id = v["id"].as_str()?.to_owned();
             self.model = v["model"].as_str()?.to_owned();
             self.item_id = format!("{}_message", self.id);
-            self.event("response.created",json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}),&mut out);
-            self.event("response.output_item.added",json!({"output_index":0,"item":{"type":"message","id":self.item_id,"role":"assistant","content":[]}}),&mut out);
+            self.event("response.created", json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}), &mut out);
+            self.event("response.output_item.added", json!({"output_index":0,"item":{"type":"message","id":self.item_id,"role":"assistant","content":[]}}), &mut out);
             self.created = true;
         }
         if let Some(t) = d
@@ -268,6 +279,9 @@ impl ChatResponsesEvents {
             .and_then(V::as_str)
             .filter(|s| !s.is_empty())
         {
+            if self.text.len() + t.len() > 4 * 1024 * 1024 {
+                return None;
+            }
             self.text.push_str(t);
             self.event(
                 "response.output_text.delta",
@@ -281,38 +295,80 @@ impl ChatResponsesEvents {
             .and_then(V::as_str)
             .filter(|s| !s.is_empty())
         {
+            let rid = format!("{}_reasoning", self.id);
+            self.event(
+                "response.output_item.added",
+                json!({"output_index":2,"item":{"type":"reasoning","id":rid,"summary":[]}}),
+                &mut out,
+            );
             self.event(
                 "response.reasoning_summary_text.delta",
-                json!({"output_index":0,"item_id":format!("{}_reasoning",self.id),"delta":r}),
+                json!({"output_index":2,"item_id":rid,"delta":r}),
                 &mut out,
             );
         }
         if let Some(calls) = d.get("tool_calls").and_then(V::as_array) {
             for call in calls {
-                let f = &call["function"];
-                let id = call["id"].as_str().unwrap_or("");
-                let name = f["name"].as_str().unwrap_or("");
-                if self.tool.is_none() {
-                    self.tool = Some((id.to_owned(), name.to_owned(), String::new()));
-                    self.event("response.output_item.added",json!({"output_index":1,"item":{"type":"function_call","id":id,"call_id":id,"name":name,"arguments":""}}),&mut out);
+                let idx = call
+                    .get("index")
+                    .and_then(V::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(())
+                    .ok()?;
+                if idx >= 128 {
+                    return None;
                 }
-                if let Some(a) = f["arguments"].as_str() {
-                    if let Some((_, _, args)) = &mut self.tool {
-                        args.push_str(a);
+                let f = &call["function"];
+                let tool = self.tools.entry(idx).or_default();
+                if let Some(id) = call.get("id").and_then(V::as_str).filter(|s| !s.is_empty()) {
+                    if !tool.id.is_empty() && tool.id != id {
+                        return None;
                     }
+                    tool.id.push_str(id);
+                }
+                if let Some(name) = f.get("name").and_then(V::as_str).filter(|s| !s.is_empty()) {
+                    if !tool.name.is_empty() && tool.name != name {
+                        return None;
+                    }
+                    tool.name.push_str(name);
+                }
+                let add = if !tool.added && !tool.id.is_empty() && !tool.name.is_empty() {
+                    tool.added = true;
+                    Some((tool.id.clone(), tool.name.clone()))
+                } else {
+                    None
+                };
+                let delta = if let Some(args) = f
+                    .get("arguments")
+                    .and_then(V::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if tool.args.len() + args.len() > 1024 * 1024 {
+                        return None;
+                    }
+                    tool.args.push_str(args);
+                    Some((tool.id.clone(), args.to_owned()))
+                } else {
+                    None
+                };
+                if let Some((id, name)) = add {
+                    self.event("response.output_item.added", json!({"output_index":idx+1,"item":{"type":"function_call","id":id,"call_id":id,"name":name,"arguments":""}}), &mut out);
+                }
+                if let Some((id, args)) = delta {
                     self.event(
                         "response.function_call_arguments.delta",
-                        json!({"output_index":1,"item_id":id,"delta":a}),
+                        json!({"output_index":idx+1,"item_id":id,"delta":args}),
                         &mut out,
                     );
                 }
             }
         }
-        if !c["finish_reason"].is_null() {
-            self.finish = Some(c["finish_reason"].as_str()?.to_owned());
-            if let Some(end) = self.finish() {
-                out.push_str(&end);
-            }
+        if let Some(reason) = c
+            .get("finish_reason")
+            .and_then(V::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.finish = Some(reason.to_owned());
         }
         Some(out)
     }
@@ -329,21 +385,33 @@ impl ChatResponsesEvents {
             );
         }
         self.event("response.output_item.done",json!({"output_index":0,"item":{"type":"message","id":self.item_id,"role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}}),&mut out);
-        if let Some((call_id, name, args)) = self.tool.take() {
+        if self.text.is_empty() && self.tools.is_empty() {
+            return None;
+        }
+        for (idx, tool) in std::mem::take(&mut self.tools) {
+            let call_id = tool.id;
+            let name = tool.name;
+            let args = tool.args;
             self.event(
                 "response.function_call_arguments.done",
-                json!({"output_index":1,"item_id":call_id,"arguments":args}),
+                json!({"output_index":idx+1,"item_id":call_id,"arguments":args}),
                 &mut out,
             );
-            let parsed: V = serde_json::from_str(&args).ok()?;
-            self.event("response.output_item.done", json!({"output_index":1,"item":{"type":"function_call","id":call_id,"call_id":call_id,"name":name,"arguments":parsed.to_string()}}), &mut out);
+            if serde_json::from_str::<V>(&args).is_err() {
+                return None;
+            }
+            self.event("response.output_item.done", json!({"output_index":idx+1,"item":{"type":"function_call","id":call_id,"call_id":call_id,"name":name,"arguments":args}}), &mut out);
         }
         let status = if self.finish.as_deref() == Some("length") {
             "incomplete"
         } else {
             "completed"
         };
-        let mut response = json!({"id":self.id,"object":"response","model":self.model,"status":status,"output":[]});
+        let mut output = Vec::new();
+        if !self.text.is_empty() {
+            output.push(json!({"type":"message","id":self.item_id,"role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}));
+        }
+        let mut response = json!({"id":self.id,"object":"response","model":self.model,"status":status,"output":output});
         if let Some(u) = self.usage.take() {
             response["usage"] = u;
         }
