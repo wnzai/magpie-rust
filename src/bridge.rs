@@ -745,7 +745,7 @@ fn messages_role<'a>(message: &'a V, output_config: Option<&V>) -> Result<&'a st
             || fields(local, "effort").is_none()
             || !matches!(
                 local["effort"].as_str(),
-                Some("low" | "medium" | "high" | "max")
+                Some("low" | "medium" | "high" | "xhigh" | "max")
             )
             || output_config.and_then(|root| root.get("effort")) != Some(&local["effort"]))
     {
@@ -6365,6 +6365,48 @@ mod tests {
                 .get("reasoning_effort")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn xhigh_inline_system_effort_survives_tool_continuation() {
+        let mut req = json!({
+            "model":"m","max_tokens":256,"thinking":{"type":"adaptive"},
+            "output_config":{"effort":"xhigh"},
+            "messages":[
+                {"role":"user","content":"start"},
+                {"role":"system","content":"rule","output_config":{"effort":"xhigh"}},
+                {"role":"assistant","content":[{"type":"tool_use","id":"id1","name":"lookup","input":{},"caller":{"type":"direct"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"id1","content":"done"}]}
+            ]
+        });
+        for stream in [true, false] {
+            req["stream"] = json!(stream);
+            let (raw, streamed) = request_from_value(req.clone()).unwrap();
+            assert_eq!(streamed, stream);
+            let chat: V = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(chat["reasoning_effort"], "xhigh");
+            assert_eq!(chat["messages"][1]["content"], "rule");
+            assert_eq!(chat["messages"][3]["tool_call_id"], "id1");
+            let (raw, streamed) = messages_to_responses_request_from_value(&req, None).unwrap();
+            assert_eq!(streamed, stream);
+            let resp: V = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(resp["reasoning"]["effort"], "xhigh");
+            assert_eq!(resp["input"][1]["role"], "system");
+            assert_eq!(resp["input"][3]["call_id"], "id1");
+        }
+        for root in [json!({"effort":"high"}), V::Null] {
+            req["output_config"] = root;
+            assert_eq!(
+                request_from_value(req.clone()).unwrap_err().0,
+                "unsupported_messages_field"
+            );
+            assert_eq!(
+                messages_to_responses_request_from_value(&req, None)
+                    .unwrap_err()
+                    .0,
+                "unsupported_messages_field"
+            );
+        }
     }
 
     #[test]

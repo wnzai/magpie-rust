@@ -685,3 +685,29 @@ fn rewire_workbuddy_across_address_families_preserves_late_edits() {
     let remaining: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(remaining, json!([custom]));
 }
+
+#[test]
+fn restoring_claude_warns_about_live_sessions_without_changing_the_original() {
+    let h = Home::new();
+    let file = h.path.join(".claude/settings.json");
+    let original = fs::read(&file).unwrap();
+    let notice = "restart the Claude Code process";
+    h.ok(&["claude", "demo/new"]);
+    let bound = fs::read(&file).unwrap();
+    assert!(h.ok(&["reset", "claude", "--dry-run"]).contains(notice));
+    assert_eq!(fs::read(&file).unwrap(), bound);
+    let data: serde_json::Value =
+        serde_json::from_str(&h.ok(&["reset", "claude", "--json"])).unwrap();
+    assert!(
+        data["client_notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains(notice))
+    );
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert!(!h.ok(&["reset", "claude"]).contains(notice));
+    h.ok(&["claude", "demo/new"]);
+    assert!(h.ok(&["disconnect", "claude"]).contains(notice));
+    assert_eq!(fs::read(&file).unwrap(), original);
+}
