@@ -565,3 +565,52 @@ fn rewire_keeps_edits_to_normal_codex_toml_and_opencode_jsonc() {
             .contains("// later comment")
     );
 }
+
+#[test]
+fn rewire_moves_both_workbuddy_catalogs_with_preview_and_preserves_custom_entries() {
+    let h = Home::new();
+    let workbuddy = h.path.join(".workbuddy/models.json");
+    let workbuddy_ai = h.path.join(".workbuddy-ai/models.json");
+    fs::create_dir_all(workbuddy.parent().unwrap()).unwrap();
+    fs::create_dir_all(workbuddy_ai.parent().unwrap()).unwrap();
+    fs::write(&workbuddy, r#"[{"id":"mine","url":"http://local/user"}]"#).unwrap();
+    fs::write(&workbuddy_ai, r#"{"models":[{"id":"mine-ai"}],"availableModels":[]}"#).unwrap();
+    h.ok(&["agent", "workbuddy", "connect", "--listen", OLD_LISTEN]);
+    h.ok(&["agent", "workbuddy-ai", "connect", "--listen", OLD_LISTEN]);
+    bind_at(&h, "claude", "demo/new", OLD_LISTEN);
+    let before = h.snapshot();
+    let mut preview_args = move_args().to_vec();
+    preview_args.push("--dry-run");
+    let preview: Value = serde_json::from_str(&h.ok(&preview_args)).unwrap();
+    assert!(preview["clients"].as_array().unwrap().iter().any(|v| v == "workbuddy"));
+    assert!(preview["clients"].as_array().unwrap().iter().any(|v| v == "workbuddy-ai"));
+    assert_eq!(h.snapshot(), before);
+    let moved: Value = serde_json::from_str(&h.ok(&move_args())).unwrap();
+    assert!(moved["clients"].as_array().unwrap().iter().any(|v| v == "claude"));
+    for path in [&workbuddy, &workbuddy_ai] {
+        let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let list = doc.as_array().or_else(|| doc["models"].as_array()).unwrap();
+        assert!(list.iter().any(|v| v["id"] == "mine" || v["id"] == "mine-ai"));
+        assert!(list.iter().filter_map(|v| v["url"].as_str()).any(|u| u.contains(NEW_LISTEN)));
+    }
+    h.ok(&["agent", "workbuddy", "disconnect"]);
+    h.ok(&["agent", "workbuddy-ai", "disconnect"]);
+    assert!(String::from_utf8(fs::read(&workbuddy).unwrap()).unwrap().contains("mine"));
+    assert!(String::from_utf8(fs::read(&workbuddy_ai).unwrap()).unwrap().contains("mine-ai"));
+}
+
+#[test]
+fn rewire_workbuddy_conflict_keeps_mixed_batch_unchanged() {
+    let h = Home::new();
+    let workbuddy = h.path.join(".workbuddy/models.json");
+    fs::create_dir_all(workbuddy.parent().unwrap()).unwrap();
+    fs::write(&workbuddy, "[]\n").unwrap();
+    h.ok(&["agent", "workbuddy", "connect", "--listen", OLD_LISTEN]);
+    bind_at(&h, "claude", "demo/new", OLD_LISTEN);
+    let mut doc: Value = serde_json::from_slice(&fs::read(&workbuddy).unwrap()).unwrap();
+    doc[0]["url"] = json!("http://127.0.0.1:1/changed");
+    fs::write(&workbuddy, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let before = h.snapshot();
+    assert!(!h.run(&move_args()).status.success());
+    assert_eq!(h.snapshot(), before);
+}
