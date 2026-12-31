@@ -470,3 +470,246 @@ fn discovery_checks_every_selected_row_before_writing() {
     );
     assert!(!path.exists());
 }
+
+fn jwt(payload: &Value) -> Value {
+    json!(format!(
+        "mock.{}.mock",
+        URL_SAFE_NO_PAD.encode(payload.to_string())
+    ))
+}
+
+fn workspace_login(plan: &str, label: &str) -> Value {
+    let mut data = login();
+    data[0]["user"] = json!(format!("private@example.invalid · {label}"));
+    data[0]["authPlan"] = json!("old-plan");
+    let tokens = &mut data[0]["auth"]["tokens"];
+    let mut payload = claims(tokens["access_token"].as_str().unwrap()).unwrap();
+    payload[AUTH]["chatgpt_plan_type"] = json!(plan);
+    tokens["access_token"] = jwt(&payload);
+    payload["email"] = json!("private@example.invalid");
+    tokens["id_token"] = jwt(&payload);
+    tokens["oauth_provenance"] =
+        json!({"client_id":CODEX_DEFAULT_CLIENT_ID,"issuer":"https://auth.openai.com"});
+    data
+}
+
+fn workspace_catalog() -> Value {
+    let mut data = discovery_catalog();
+    data["models"][0].as_object_mut().unwrap().extend(
+        json!({
+            "available_in_plans":["business","team","edu","enterprise"],
+            "allow_only_chatgpt_workspace_executor":false,
+            "allow_only_codex_cloud_agent_orchestrator":false,
+            "requires_sandboxed_review":false,
+            "guardian":null,"auto_review_model_override":null,"model_specialty":null,
+            "default_service_tier":"priority","supports_reasoning_summary_parameter":true,
+            "multi_agent_reasoning_effort":null,"multi_agent_version":null,"tool_mode":null,
+            "available_access_programs":null,"comp_hash":null
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    data
+}
+
+#[test]
+fn go_workspace_labels_and_empty_settings_preserve_scoped_import() {
+    let (_dir, path, mut args) = fixture();
+    let file = args.logins.clone().unwrap();
+    let settings = file.with_file_name("settings.json");
+    fs::write(&settings,r#"{"theme":"dark","visible":{},"hiddenModels":{},"pickedModels":{},"disabledModels":[],"ownModelsHidden":[],"picksJoin":[],"language":"en","colorblind":true,"accent":"blue"}"#).unwrap();
+    let get = |_: &Provider, _: &str| Ok(workspace_catalog().to_string().into_bytes());
+    for (plan, label) in [
+        ("business", "Business"),
+        ("edu", "Edu"),
+        ("enterprise", "Enterprise"),
+        ("team", "Team"),
+    ] {
+        fs::write(&file, workspace_login(plan, label).to_string()).unwrap();
+        assert_eq!(run(&args, &path, get).unwrap()["status"], "preview");
+        assert!(!path.exists());
+    }
+    args.apply = Some(
+        run(&args, &path, get).unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let applied = run(&args, &path, get).unwrap();
+    let reg = snapshot(&path).unwrap().0;
+    assert!(reg.permits_imported(NAME, "chosen"));
+    assert!(!reg.permits_imported(NAME, "other"));
+    let saved = fs::read_to_string(&path).unwrap();
+    for field in [
+        "id_token",
+        "refresh_token",
+        "oauth_provenance",
+        "available_in_plans",
+        "private@example.invalid",
+        "old-plan",
+    ] {
+        assert!(!saved.contains(field), "{field}");
+    }
+    args.undo = Some(applied["receipt"].as_str().unwrap().into());
+    run(&args, &path, |_, _| panic!()).unwrap();
+    assert!(snapshot(&path).unwrap().0.providers.is_empty());
+}
+
+#[test]
+fn display_and_id_token_cannot_supply_access_plan_or_override_identity() {
+    let (_dir, path, mut args) = fixture();
+    let file = args.logins.clone().unwrap();
+    let mut row = workspace_login("team", "Team");
+    row[0]["plan"] = json!("team");
+    row[0]["authPlan"] = json!("team");
+    row[0]["auth"]["tokens"]["access_token"] = login()[0]["auth"]["tokens"]["access_token"].clone();
+    fs::write(&file, row.to_string()).unwrap();
+    assert_eq!(
+        run(&args, &path, |_, _| Ok(workspace_catalog()
+            .to_string()
+            .into_bytes()))
+        .unwrap_err(),
+        BAD_CATALOG
+    );
+    for (key, value) in [
+        ("chatgpt_user_id", json!("other")),
+        ("chatgpt_account_id", json!("other")),
+        ("chatgpt_plan_type", json!("business")),
+        ("chatgpt_account_is_fedramp", json!(true)),
+    ] {
+        let mut row = workspace_login("team", "Team");
+        let id = &mut row[0]["auth"]["tokens"]["id_token"];
+        let mut payload = claims(id.as_str().unwrap()).unwrap();
+        payload[AUTH][key] = value;
+        *id = jwt(&payload);
+        fs::write(&file, row.to_string()).unwrap();
+        assert_eq!(run(&args, &path, |_, _| panic!()).unwrap_err(), SOURCE);
+    }
+    for label in ["Business", "Team (2)", "Team · renamed", "team"] {
+        fs::write(&file, workspace_login("team", label).to_string()).unwrap();
+        assert_eq!(run(&args, &path, |_, _| panic!()).unwrap_err(), SOURCE);
+    }
+    fs::write(&file, login().to_string()).unwrap();
+    let settings = file.with_file_name("settings.json");
+    args.apply = Some(
+        run(&args, &path, fetch).unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    for bad in [
+        json!({"pickedModels":{"codex":[]}}),
+        json!({"visible":{"codex":[]}}),
+        json!({"hiddenModels":{"codex":["chosen"]}}),
+        json!({"disabledModels":["*"]}),
+        json!({"future":{}}),
+        json!({"theme":{}}),
+    ] {
+        fs::write(&settings, bad.to_string()).unwrap();
+        assert_eq!(run(&args, &path, |_, _| panic!()).unwrap_err(), SOURCE);
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn provenance_and_expiry_are_strict_and_cannot_extend_access() {
+    let (_dir, path, args) = fixture();
+    let file = args.logins.as_ref().unwrap();
+    let mut data = workspace_login("business", "Business");
+    let tokens = &mut data[0]["auth"]["tokens"];
+    let exp = claims(tokens["access_token"].as_str().unwrap()).unwrap()["exp"]
+        .as_u64()
+        .unwrap();
+    for (raw, expected) in [
+        (exp + 1000, exp),
+        (exp - 60, exp - 60),
+        ((exp - 120) * 1000, exp - 120),
+    ] {
+        data[0]["auth"]["tokens"]["expires_at"] = json!(raw);
+        fs::write(file, data.to_string()).unwrap();
+        assert_eq!(
+            source(file)
+                .unwrap()
+                .0
+                .oauth
+                .unwrap()
+                .effective_expires_at(),
+            Some(expected)
+        );
+    }
+    for (key, value) in [
+        ("expires_at", json!(now_unix_s() - 1)),
+        ("expires_at", json!(0)),
+        ("expires_at", json!("unknown")),
+        ("expires_at", Value::Null),
+        (
+            "oauth_provenance",
+            json!({"issuer":"https://other.invalid","client_id":CODEX_DEFAULT_CLIENT_ID}),
+        ),
+        (
+            "oauth_provenance",
+            json!({"issuer":"https://auth.openai.com","client_id":"other"}),
+        ),
+        (
+            "oauth_provenance",
+            json!({"issuer":"https://auth.openai.com","client_id":CODEX_DEFAULT_CLIENT_ID,"scope":"custom"}),
+        ),
+        ("oauth_provenance", json!({})),
+    ] {
+        let mut row = data.clone();
+        row[0]["auth"]["tokens"][key] = value;
+        fs::write(file, row.to_string()).unwrap();
+        assert_eq!(run(&args, &path, |_, _| panic!()).unwrap_err(), SOURCE);
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn incompatible_catalog_restrictions_never_write() {
+    let (_dir, path, mut args) = fixture();
+    fs::write(
+        args.logins.as_ref().unwrap(),
+        workspace_login("team", "Team").to_string(),
+    )
+    .unwrap();
+    let preview = run(&args, &path, |_, _| {
+        Ok(workspace_catalog().to_string().into_bytes())
+    })
+    .unwrap();
+    for (key, value) in [
+        ("available_in_plans", json!(["business"])),
+        ("available_in_plans", json!([])),
+        ("available_in_plans", json!(["team", {}])),
+        ("available_in_plans", json!(["team", "future"])),
+        ("available_in_plans", Value::Null),
+        ("allow_only_chatgpt_workspace_executor", json!(true)),
+        ("allow_only_codex_cloud_agent_orchestrator", json!(true)),
+        ("requires_sandboxed_review", json!(true)),
+        ("guardian", json!({})),
+        ("auto_review_model_override", json!("other")),
+        ("model_specialty", json!("cyber")),
+        ("default_service_tier", json!("future")),
+        ("supports_reasoning_summary_parameter", json!("true")),
+        ("future_policy", Value::Null),
+        ("visibility", json!("hide")),
+        (
+            "available_access_programs",
+            json!({"cyber":["daybreak_blue"]}),
+        ),
+        ("supported_in_api", json!(false)),
+        ("minimal_client_version", json!("0.178.0")),
+    ] {
+        let mut data = workspace_catalog();
+        data["models"][0][key] = value;
+        for apply in [None, Some(preview["revision"].as_str().unwrap().into())] {
+            args.apply = apply;
+            assert_eq!(
+                run(&args, &path, |_, _| Ok(data.to_string().into_bytes())).unwrap_err(),
+                BAD_CATALOG,
+                "{key}"
+            );
+            assert!(!path.exists());
+        }
+    }
+}

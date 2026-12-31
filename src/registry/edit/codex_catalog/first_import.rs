@@ -31,6 +31,45 @@ fn claims(token: &str) -> Option<Value> {
     unique(&oauth::base64url_decode(payload)?)
 }
 
+// Go settings.Visible and PickedModels can restrict even when a named
+// agent's list is empty. Only accept maps with no agents at all.
+fn harmless_settings(doc: &Value) -> bool {
+    doc.as_object().is_some_and(|settings| {
+        settings.iter().all(|(key, v)| match key.as_str() {
+            "theme" | "accent" | "language" => v.is_string(),
+            "colorblind" => v.is_boolean(),
+            "visible" | "hiddenModels" | "pickedModels" => {
+                v.as_object().is_some_and(|m| m.is_empty())
+            }
+            "disabledModels" | "ownModelsHidden" | "picksJoin" => {
+                v.as_array().is_some_and(|a| a.is_empty())
+            }
+            _ => false,
+        })
+    })
+}
+
+fn official_provenance(v: &Value) -> bool {
+    only(v, &["issuer", "client_id"])
+        && v["issuer"] == "https://auth.openai.com"
+        && v["client_id"] == CODEX_DEFAULT_CLIENT_ID
+}
+
+// Mirror Go codexUser, without treating a label as an account or plan claim.
+fn matches_user(user: &Value, email: &str, plan: Option<&str>) -> bool {
+    if user == email {
+        return true;
+    }
+    let label = match plan {
+        Some("team") => "Team",
+        Some("business") => "Business",
+        Some("enterprise") => "Enterprise",
+        Some("edu") => "Edu",
+        _ => return false,
+    };
+    user.as_str() == Some(format!("{email} · {label}").as_str())
+}
+
 // Only accept an unambiguous export. An unsupported sibling document may
 // constrain this login even if the selected slug is listed by the vendor.
 fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
@@ -45,9 +84,14 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
             _ => return None,
         }
         let doc = unique(&fs::read(sibling).ok()?)?;
-        if doc != json!({})
-            && !(name == "providers.json" && (doc == json!([]) || doc == json!({"providers":[]})))
-        {
+        let safe = match name {
+            "settings.json" => harmless_settings(&doc),
+            "providers.json" => {
+                doc == json!({}) || doc == json!([]) || doc == json!({"providers":[]})
+            }
+            _ => false,
+        };
+        if !safe {
             return None;
         }
     }
@@ -65,6 +109,7 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
             "on",
             "auth",
             "plan",
+            "authPlan",
             "seen",
             "order",
             "renewed",
@@ -73,6 +118,7 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
         ],
     ) || entry["agent"] != "codex"
         || entry["on"] != true
+        || entry.get("authPlan").is_some_and(|v| !v.is_string())
     {
         return None;
     }
@@ -80,7 +126,13 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
     let tokens = &auth["tokens"];
     if !only(
         auth,
-        &["auth_mode", "OPENAI_API_KEY", "tokens", "last_refresh"],
+        &[
+            "auth_mode",
+            "OPENAI_API_KEY",
+            "tokens",
+            "last_refresh",
+            "oauth_provenance",
+        ],
     ) || !auth["OPENAI_API_KEY"].is_null()
         || auth.get("auth_mode").is_some_and(|v| v != "chatgpt")
         || !only(
@@ -91,6 +143,8 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
                 "id_token",
                 "refresh_token",
                 "client_id",
+                "expires_at",
+                "oauth_provenance",
             ],
         )
         || tokens
@@ -99,8 +153,32 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
     {
         return None;
     }
+    for doc in [auth, tokens] {
+        if doc
+            .get("oauth_provenance")
+            .is_some_and(|v| !official_provenance(v))
+        {
+            return None;
+        }
+    }
     let access = tokens["access_token"].as_str()?;
     let payload = claims(access)?;
+    let plan = payload[AUTH]
+        .get("chatgpt_plan_type")
+        .and_then(Value::as_str);
+    let mut expiry = payload["exp"].as_u64()?;
+    if expiry > 100_000_000_000 {
+        return None; // JWT exp is in seconds, never milliseconds.
+    }
+    if let Some(value) = tokens.get("expires_at") {
+        // Same epoch seconds/milliseconds convention as the OAuth parser.
+        let raw = value.as_u64()?;
+        expiry = expiry.min(if raw > 100_000_000_000 {
+            raw / 1000
+        } else {
+            raw
+        });
+    }
     let workspace = tokens["account_id"].as_str()?;
     let member = payload[AUTH]["chatgpt_user_id"].as_str()?;
     let email = payload["https://api.openai.com/profile"]["email"].as_str()?;
@@ -108,7 +186,7 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
         .iter()
         .any(|v| v.is_empty() || v.trim() != *v)
         || access.trim() != access
-        || payload["exp"].as_u64()? <= now_unix_s()
+        || expiry <= now_unix_s()
         || payload["client_id"] != CODEX_DEFAULT_CLIENT_ID
         || payload
             .get("iss")
@@ -118,16 +196,25 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
             .is_some_and(|v| v.as_u64().is_none_or(|t| t > now_unix_s()))
         || payload.get("email").is_some_and(|v| v != email)
         || payload[AUTH]["chatgpt_account_id"] != workspace
-        || entry["user"] != email
+        || payload[AUTH]
+            .get("chatgpt_account_is_fedramp")
+            .is_some_and(|v| v != false)
         || payload[AUTH].get("user_id").is_some_and(|id| id != member)
     {
         return None;
     }
+    let mut display_plan = plan.map(str::to_owned);
     if let Some(id) = tokens.get("id_token") {
         let id = claims(id.as_str()?)?;
         if id[AUTH]["chatgpt_account_id"] != workspace
             || id[AUTH]["chatgpt_user_id"] != member
             || id["email"] != email
+            || id[AUTH]
+                .get("chatgpt_account_is_fedramp")
+                .is_some_and(|v| v != false)
+            || id["https://api.openai.com/profile"]
+                .get("email")
+                .is_some_and(|v| v != email)
             || id[AUTH].get("user_id").is_some_and(|v| v != member)
             || id.get("aud").is_some_and(|v| v != CODEX_DEFAULT_CLIENT_ID)
             || id
@@ -136,10 +223,24 @@ fn source(path: &Path) -> Option<(Provider, [u8; 32])> {
         {
             return None;
         }
+        if let Some(value) = id[AUTH].get("chatgpt_plan_type") {
+            let id_plan = value.as_str()?;
+            if plan.is_some_and(|p| p != id_plan) {
+                return None;
+            }
+            display_plan = Some(id_plan.to_owned());
+        }
+    }
+    if !matches_user(&entry["user"], email, display_plan.as_deref()) {
+        return None;
     }
     // The official GET authenticates the token. Never retain an unverified
     // refresh credential, ID token, or the parser's default model list.
     let mut config = oauth::parse_codex_auth_value(auth).ok()?;
+    config.expires_at_unix_s = Some(expiry);
+    // Discard the parser's ID-token fallback and normalized labels. A
+    // plan-gated row needs the exact plan of the authenticated access token.
+    config.plan = plan.filter(|p| KNOWN_PLANS.contains(p)).map(str::to_owned);
     config.refresh_token = None;
     config.id_token = None;
     config.import_source = Some("magpie".into());
@@ -187,10 +288,70 @@ fn standard_access(value: &Value) -> bool {
         && (programs.is_empty() || programs.iter().any(|v| v == "standard"))
 }
 
-// Validate client options only. They do not configure tools, request
-// parameters, access programs, or capabilities on the imported provider.
-fn catalog_field(key: &str, value: &Value) -> bool {
+// Raw plan IDs in Codex 0.172.0 KnownPlan and its bundled catalog.
+// An unknown restriction, empty list or missing access claim fails closed.
+const KNOWN_PLANS: &[&str] = &[
+    "business",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "education",
+    "ent26",
+    "enterprise",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_trial",
+    "enterprise_cbp_usage_based",
+    "finserv",
+    "free",
+    "free_workspace",
+    "go",
+    "hc",
+    "hc_consumption",
+    "k12",
+    "law",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "quorum",
+    "rosalind_academic",
+    "sci",
+    "sci_plus",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "team",
+];
+
+fn permits_plan(value: &Value, plan: Option<&str>) -> bool {
+    value.as_array().is_some_and(|plans| {
+        plan.is_some_and(|p| plans.iter().any(|v| v == p))
+            && plans
+                .iter()
+                .all(|v| v.as_str().is_some_and(|s| KNOWN_PLANS.contains(&s)))
+    })
+}
+
+// Check eligibility and validate discovery metadata. Do not configure
+// tools, review policies, request parameters or access programs from it.
+fn catalog_field(key: &str, value: &Value, plan: Option<&str>) -> bool {
     match key {
+        "allow_only_chatgpt_workspace_executor"
+        | "allow_only_codex_cloud_agent_orchestrator"
+        | "requires_sandboxed_review" => value == false,
+        // No Guardian policy, review delegation or specialized execution.
+        "guardian" | "auto_review_model_override" | "model_specialty" => value.is_null(),
+        "available_in_plans" => permits_plan(value, plan),
+        "default_service_tier" => value.is_null() || value == "priority" || value == "default",
+        "supports_reasoning_summary_parameter" => value.is_boolean(),
+        "tool_mode"
+        | "multi_agent_version"
+        | "multi_agent_reasoning_effort"
+        | "comp_hash"
+        | "available_access_programs"
+            if value.is_null() =>
+        {
+            true
+        }
         "minimal_client_version" => value
             .as_str()
             .and_then(release)
@@ -272,6 +433,7 @@ fn select(p: &mut Provider, models: &[String], body: &[u8]) -> Option<()> {
     if !only(&catalog, &["models"]) || models.is_empty() {
         return None;
     }
+    let plan = p.oauth.as_ref()?.plan.as_deref();
     for model in models {
         if !listed.models.contains(model) || p.models.contains(model) {
             return None;
@@ -283,7 +445,7 @@ fn select(p: &mut Provider, models: &[String], body: &[u8]) -> Option<()> {
         if !row
             .as_object()?
             .iter()
-            .all(|(key, value)| catalog_field(key, value))
+            .all(|(key, value)| catalog_field(key, value, plan))
             || row
                 .get("input_modalities")
                 .is_some_and(|v| !v.as_array().is_some_and(|a| a.contains(&json!("text"))))

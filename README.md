@@ -158,7 +158,7 @@ magpie-rust import-magpie --undo RECEIPT
 
 Replace `MODEL` with one slug or a comma-separated selection. Preview and apply each send the saved access token and workspace ID to the official catalog. Apply requires the preview's `revision` and an unchanged source, registry and response. Only listed selections and recognized declared capabilities are saved. Undo uses the apply result's `receipt` offline and refuses any subsequent registry edit.
 
-This strict mode accepts one explicitly enabled Codex login with matching workspace, member and email, an unexpired official client token, and absent or empty settings and provider lists. Unknown restrictions, renamed identities, existing Codex accounts and alias collisions block import. No redirects, custom endpoints, refresh, overwrite or partial imports. Only the checked access token is retained, so access ends when it expires.
+This strict mode accepts one explicitly enabled Codex login with matching workspace, member and email, an unexpired official client token, and an absent or empty provider list. Settings may contain appearance and language preferences or empty model filters. Standard Go workspace labels (such as `email · Team`) must match token claims. Plan-restricted models require an exact access-token plan match. Models requiring a special executor, orchestrator or review policy are excluded. Unknown restrictions, renamed identities, existing Codex accounts and alias collisions block import. No redirects, custom endpoints, refresh, overwrite or partial imports. Only the checked access token is retained, so access ends when it expires.
 
 ### Try one client
 
