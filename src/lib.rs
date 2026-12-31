@@ -23,6 +23,7 @@ mod plugin;
 mod pricing;
 mod privacy;
 mod registry;
+mod request_encoding;
 mod resume;
 mod routes;
 mod service;
@@ -622,6 +623,7 @@ impl DuplicateTracker {
 }
 
 struct Gateway {
+    decoders: request_encoding::Decoders,
     kimi_roles: Option<kimi_desktop::Roles>,
     shutdown: tokio_util::sync::CancellationToken,
     middleware: Option<plugin::gateway::Binding>,
@@ -1137,6 +1139,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
         kimi_roles,
         shutdown: tokio_util::sync::CancellationToken::new(),
         middleware,
@@ -1343,6 +1346,9 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "invalid_bridge_json" => "the upstream returned a JSON response that could not be translated for this protocol (502 Bad Gateway).".to_owned(),
         "all_accounts_in_cooldown" => "all accounts in the routing group are cooling down after HTTP 429; retry after Retry-After.".to_owned(),
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
+        "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
+        "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
+        "request_decoder_busy" => "request decompression is busy. Retry later.".to_owned(),
         "request_body_error" => "the request body could not be read. Retry the request or check `magpie-rust status`.".to_owned(),
         "request_body_timeout" => format!(
             "the client stopped sending the request body for {limit}s (408 Request Timeout). Nothing was forwarded upstream; retry the request."
@@ -1479,6 +1485,9 @@ fn static_reason(reason: &str) -> &'static str {
         "invalid_bridge_json",
         "all_accounts_in_cooldown",
         "upstream_request_failed",
+        "unsupported_request_encoding",
+        "invalid_request_zstd",
+        "request_decoder_busy",
         "request_body_error",
         "request_body_timeout",
         "invalid_request_json",
@@ -1565,6 +1574,23 @@ async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Re
             task,
         );
     }
+    response
+}
+
+fn decoder_busy(route: &str, limit: u64) -> Response {
+    let mut response = body_failure(
+        route,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "request_decoder_busy",
+        0,
+        limit,
+    );
+    response
+        .headers_mut()
+        .insert("x-should-retry", HeaderValue::from_static("true"));
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
 
@@ -3941,7 +3967,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Register before body parsing, upstream I/O, or failover. The guard is
     // transferred to the response report for streaming lifetime ownership.
     let mut in_flight_guard = Some(state.in_flight.enter("routing", "Generic"));
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let raw_route = parts.uri.path();
     let (path_agent, route) = strip_agent_prefix(raw_route);
     let reg_snap = state.registry.snapshot();
@@ -4120,6 +4146,24 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     if let Some(size) = declared.filter(|size| *size > limit) {
         return body_failure(route, REJECTED, "request_bytes_exceeded", size, limit);
     }
+    let responses_upload =
+        parts.method == Method::POST && matches!(route, "/v1/responses" | RESPONSES_COMPACT);
+    let zstd = if responses_upload {
+        match request_encoding::is_zstd(&parts.headers) {
+            Ok(value) => value,
+            Err(_) => {
+                return body_failure(
+                    route,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported_request_encoding",
+                    0,
+                    limit,
+                );
+            }
+        }
+    } else {
+        false
+    };
     let body = match read_request_body(body, limit as usize).await {
         Ok(body) => body,
         Err(RequestBodyError::Limit) => {
@@ -4143,6 +4187,28 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 limit,
             );
         }
+    };
+    let body = if zstd {
+        use request_encoding::DecodeError;
+        let decoded = match state.decoders.decode(body).await {
+            Ok(bytes) => bytes,
+            Err(DecodeError::Limit) => {
+                return body_failure(route, REJECTED, "request_bytes_exceeded", limit + 1, limit);
+            }
+            Err(DecodeError::Busy) => return decoder_busy(route, limit),
+            Err(_) => return body_failure(route, REJECTED, "invalid_request_zstd", 0, limit),
+        };
+        for name in [
+            header::CONTENT_ENCODING,
+            header::CONTENT_LENGTH,
+            header::TRANSFER_ENCODING,
+            header::TRAILER,
+        ] {
+            parts.headers.remove(name);
+        }
+        decoded
+    } else {
+        body
     };
     let estimate = body.len() as u64;
     let privacy_on = state.privacy_enabled(&reg_snap);

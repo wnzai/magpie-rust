@@ -5142,7 +5142,7 @@ async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
                 let path = req.uri().path().to_owned();
                 let body = axum::body::to_bytes(req.into_body(), 8192).await.unwrap();
                 let value: Value = serde_json::from_slice(&body).unwrap();
-                Json(json!({"selected":name,"routed_model":value["model"],"path":path,"input":value["input"]}))
+                Json(json!({"selected":name,"routed_model":value["model"],"path":path,"input":value["input"],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}))
             });
             axum::serve(listener,app).await.unwrap();
         }));
@@ -5150,12 +5150,17 @@ async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
     let gw = RunningGateway::start(home.path(), &[], &[]).await;
     let input = json!([{"type":"compaction","encrypted_content":"synthetic"}]);
     for path in ["/v1/responses/compact", "/agent/codex/v1/responses/compact"] {
-        let resp = http_client()
-            .post(gw.url(path))
-            .json(&json!({"model":"secondqa/second","input":input}))
-            .send()
-            .await
-            .unwrap();
+        let payload = json!({"model":"secondqa/second","input":input});
+        let request = http_client().post(gw.url(path));
+        let request = if path.starts_with("/agent/") {
+            request
+                .header("content-encoding", "zstd")
+                .header("content-type", "application/json")
+                .body(zstd::bulk::compress(&serde_json::to_vec(&payload).unwrap(), 1).unwrap())
+        } else {
+            request.json(&payload)
+        };
+        let resp = request.send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let data: Value = resp.json().await.unwrap();
         assert_eq!(data["routed_model"], "second");
@@ -5172,7 +5177,145 @@ async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
     let data: Value = resp.json().await.unwrap();
     assert_eq!(data["selected"], "primaryqa");
     assert_eq!(data["routed_model"], "first");
+    let status: Value = http_client()
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let targets = &status["usage_ledger"]["by_target"];
+    assert_eq!(targets["secondqa/second"]["requests"], 2);
+    assert_eq!(targets["secondqa/second"]["input_tokens"], 24);
+    assert_eq!(targets["secondqa/second"]["output_tokens"], 6);
+    assert_eq!(targets["primaryqa/first"]["requests"], 1);
     for server in servers {
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn zstd_codex_bursts_preserve_plain_requests_and_bill_each_turn_once() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hits = calls.clone();
+    let server = tokio::spawn(async move {
+        let app=Router::new().fallback(move |req:Request| {
+            let hits=hits.clone();
+            async move {
+                assert!(!req.headers().contains_key("content-encoding"));
+                let body=to_bytes(req.into_body(),512*1024).await.unwrap();
+                let request:Value=serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["model"],"qa");
+                hits.fetch_add(1,Ordering::SeqCst);
+                Json(json!({"id":"resp_qa","object":"response","status":"completed","model":"qa","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "qa",
+            "--protocol",
+            "openai-responses",
+            "--base-url",
+            &base,
+            "--api-key",
+            "synthetic",
+            "--models",
+            "qa",
+        ],
+        &[],
+    );
+    let gw = RunningGateway::start(home.path(), &["--max-request-bytes", "524288"], &[]).await;
+    let http = http_client();
+    let url = gw.url("/v1/responses");
+    let mut expected = 0;
+    // Two large, poorly compressible frames nearly exhaust the shared
+    // wire budget. The precise number accepted depends on socket scheduling.
+    let mut seed = 505_u32;
+    let noise: String = (0..470_000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            char::from(b'A' + ((seed >> 24) % 26) as u8)
+        })
+        .collect();
+    let mut refused = 0;
+    for concurrency in [2, 4, 8, 16, 1] {
+        let start = Arc::new(tokio::sync::Barrier::new(concurrency + 1));
+        let mut batch = tokio::task::JoinSet::new();
+        for i in 0..=concurrency {
+            let size = if i == concurrency {
+                16
+            } else if i % 2 == 0 {
+                34600
+            } else {
+                413600
+            };
+            let content = if concurrency == 16 && i < concurrency {
+                noise.clone()
+            } else {
+                "x".repeat(size)
+            };
+            let body = json!({"model":"qa/qa","input":format!("{concurrency}-{i}-{content}")});
+            let req = http.post(&url).header("content-type", "application/json");
+            let req = if i == concurrency {
+                req.json(&body)
+            } else {
+                req.header("content-encoding", "zstd")
+                    .body(zstd::bulk::compress(&serde_json::to_vec(&body).unwrap(), 1).unwrap())
+            };
+            let barrier = start.clone();
+            batch.spawn(async move {
+                barrier.wait().await;
+                let response = req.send().await.unwrap();
+                if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    assert!(concurrency == 16 && i < concurrency);
+                    assert_eq!(response.headers()["x-should-retry"], "true");
+                    assert_eq!(response.headers()["retry-after"], "1");
+                    let rejected: Value = response.json().await.unwrap();
+                    assert_eq!(rejected["error"]["code"], "request_decoder_busy");
+                    return false;
+                }
+                assert_eq!(response.status(), StatusCode::OK);
+                response.bytes().await.unwrap();
+                true
+            });
+        }
+        while let Some(done) = batch.join_next().await {
+            if done.unwrap() {
+                expected += 1;
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), expected);
+    let status: Value = http
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let local = status["recent_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["reason"] == "request_decoder_busy")
+        .count();
+    assert_eq!(local, refused);
+    let totals = &status["usage_ledger"]["totals"];
+    assert_eq!(totals["upstream_attempts"], expected);
+    assert_eq!(totals["client_requests"], expected);
+    assert_eq!(totals["input_tokens"], expected * 2);
+    assert_eq!(totals["output_tokens"], expected);
+    server.abort();
 }

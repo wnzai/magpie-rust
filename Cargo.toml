@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 flate2 = "1"
+zstd = { version = "0.13", default-features = false }
 tar = { version = "0.4", default-features = false }
 fs2 = "0.4"
 getrandom = "0.4"

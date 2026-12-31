@@ -541,6 +541,7 @@ Every message below is what Magpie-Rust prints. Rejections reach the client as H
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | Port taken | Stop the other process or pass `--listen 127.0.0.1:<port>` (then update the client base URL) |
 | `drop the trailing /v1: clients already send /v1/... paths` | `--upstream` ended in `/v1` | Use the base URL it suggests |
 | stderr `upstream_unreachable` at start; client shows `502 Magpie-Rust: could not connect to the upstream ...` | Upstream down or wrong URL | Start the upstream or fix `--upstream`. Add `--retries 2 --max-attempts 3` to retry connection failures |
+| `503 request_decoder_busy` | At most two zstd decodes run at once. Running and waiting uploads together are limited to eight bodies and twice `--max-request-bytes` in compressed bytes. Waits expire after 500 ms. | Retry after one second. This local rejection makes no upstream attempt and consumes no tokens. |
 | `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Long conversation exceeded `--max-request-bytes` (32 MiB by default) | Raise `--max-request-bytes` (up to 64 MiB), or compact the conversation |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | Task budget used up | Start a new `X-Magpie-Task-Id`, or raise `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | The client sent the same body 4 times in 2 s, usually a retry loop | Investigate the loop. Raise `--max-identical-requests`, or set `--duplicate-window-ms 0` to disable |
@@ -573,7 +574,7 @@ Settings come from command-line flags first, then `MAGPIE_RUST_*` environment va
 | `--listen` | `MAGPIE_RUST_LISTEN` | `127.0.0.1:8787` |
 | `--upstream` | `MAGPIE_RUST_UPSTREAM` | required |
 | `--upstream-proxy` | `MAGPIE_RUST_UPSTREAM_PROXY` | `off` (direct; accepts `env`, `off`, or `http://` / `https://` proxy URL) |
-| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 33,554,432 (32 MiB) |
+| `--max-request-bytes` | `MAGPIE_RUST_MAX_REQUEST_BYTES` | 33,554,432 (32 MiB), enforced on both wire and decoded bytes for zstd Responses uploads |
 | `--max-task-requests` | `MAGPIE_RUST_MAX_TASK_REQUESTS` | 32 |
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 (8 MiB total for requests sharing an `X-Magpie-Task-Id`) |
 | `--duplicate-window-ms` | `MAGPIE_RUST_DUPLICATE_WINDOW_MS` | 2,000 (0 disables) |
