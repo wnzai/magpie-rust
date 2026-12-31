@@ -161,13 +161,7 @@ fn login_required() -> Response {
 fn workbuddy_queue_response() -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
-        Json(json!({
-            "error": {
-                "type": "rate_limit_error",
-                "code": "workbuddy_queue_waiting",
-                "message": "provider queue is busy; retry later"
-            }
-        })),
+        Json(crate::plugin::workbuddy_queue_error()),
     )
         .into_response()
 }

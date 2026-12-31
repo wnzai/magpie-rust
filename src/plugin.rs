@@ -668,6 +668,23 @@ pub(crate) fn validate_listener(
     Ok(())
 }
 
+pub(crate) fn workbuddy_queue_error() -> Value {
+    json!({"error":{
+        "type":"rate_limit_error",
+        "code":"workbuddy_queue_waiting",
+        "message":"provider queue is busy; retry later"
+    }})
+}
+
+// Recognize only the host's normalized envelope. Do not forward raw vendor text.
+pub(crate) fn is_workbuddy_queue(model: Option<&str>, body: &[u8]) -> bool {
+    matches!(
+        model.and_then(|id| id.split_once('/')),
+        Some(("workbuddy" | "workbuddy-ai", _))
+    ) && body.len() <= 512
+        && serde_json::from_slice::<Value>(body).is_ok_and(|v| v == workbuddy_queue_error())
+}
+
 pub(crate) fn filter_response(headers: &mut axum::http::HeaderMap) {
     headers.retain(|name, _| {
         matches!(
