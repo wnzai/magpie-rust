@@ -3,12 +3,66 @@ use axum::{
     body::Bytes,
     http::{HeaderMap, header},
 };
-use std::io::Read;
+use std::{io::Read, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
-// Never queue compressed bodies on the blocking pool without a permit.
-// Each job holds at most the configured wire and output limits plus an 8 MiB window.
-static DECODERS: Semaphore = Semaphore::const_new(2);
+// Count active jobs as well as waiters. Even a full queue retains at most
+// two maximum-size wire bodies in total. Only active jobs allocate windows
+// and output buffers. Never queue work on the blocking pool without a slot.
+const PARALLEL: usize = 2;
+const ADMISSION_LIMIT: usize = 8;
+const QUEUE_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub(crate) struct Decoders {
+    slots: Arc<Semaphore>,
+    admission: Arc<Semaphore>,
+    wire_bytes: Arc<Semaphore>,
+    limit: usize,
+}
+
+impl Decoders {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(PARALLEL)),
+            admission: Arc::new(Semaphore::new(ADMISSION_LIMIT)),
+            wire_bytes: Arc::new(Semaphore::new(PARALLEL * limit)),
+            limit,
+        }
+    }
+
+    pub(crate) async fn decode(&self, body: Bytes) -> Result<Bytes, DecodeError> {
+        if body.len() > self.limit {
+            return Err(DecodeError::Limit);
+        }
+        let admitted = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| DecodeError::Busy)?;
+        let bytes = self
+            .wire_bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(body.len()).map_err(|_| DecodeError::Limit)?)
+            .map_err(|_| DecodeError::Busy)?;
+        // Tokio drops the queued acquisition and both reservations on timeout
+        // or cancellation. Ordinary HTTP uploads never enter this queue.
+        let slot = tokio::time::timeout(QUEUE_TIMEOUT, self.slots.clone().acquire_owned())
+            .await
+            .map_err(|_| DecodeError::Busy)?
+            .map_err(|_| DecodeError::Busy)?;
+        let limit = self.limit;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            // A disconnected client cannot free a running worker's budget
+            // until the decoder stops at its next output chunk.
+            let _reservations = (admitted, bytes, slot);
+            decompress(&body, limit, &cancel)
+        })
+        .await
+        .map_err(|_| DecodeError::Busy)?
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum DecodeError {
@@ -36,18 +90,15 @@ pub(crate) fn is_zstd(headers: &HeaderMap) -> Result<bool, DecodeError> {
     }
 }
 
-pub(crate) async fn decode(body: Bytes, limit: usize) -> Result<Bytes, DecodeError> {
-    let permit = DECODERS.try_acquire().map_err(|_| DecodeError::Busy)?;
-    tokio::task::spawn_blocking(move || {
-        // Keep the permit in the job even if its HTTP client disconnects.
-        let _permit = permit;
-        decompress(&body, limit)
-    })
-    .await
-    .map_err(|_| DecodeError::Busy)?
-}
-
-fn decompress(input: &[u8], limit: usize) -> Result<Bytes, DecodeError> {
+fn decompress(
+    input: &[u8],
+    limit: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Bytes, DecodeError> {
+    // The blocking pool may only start this job after its client has left.
+    if cancel.is_cancelled() {
+        return Err(DecodeError::Busy);
+    }
     // HTTP zstd uses an 8 MiB maximum window (RFC 9659). Only accept one
     // complete standard frame so trailing garbage cannot be silently ignored.
     if !input.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes()) {
@@ -62,6 +113,9 @@ fn decompress(input: &[u8], limit: usize) -> Result<Bytes, DecodeError> {
     let mut out = Vec::new();
     let mut chunk = [0; 16384];
     loop {
+        if cancel.is_cancelled() {
+            return Err(DecodeError::Busy);
+        }
         let n = decoder.read(&mut chunk).map_err(|_| DecodeError::Invalid)?;
         if n == 0 {
             break;
@@ -80,6 +134,10 @@ fn decompress(input: &[u8], limit: usize) -> Result<Bytes, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decompress(input: &[u8], limit: usize) -> Result<Bytes, DecodeError> {
+        super::decompress(input, limit, &tokio_util::sync::CancellationToken::new())
+    }
 
     #[test]
     fn bounds_window_and_rejects_corrupt_checksums() {
@@ -106,12 +164,91 @@ mod tests {
         assert_eq!(decompress(&wire, data.len() - 1), Err(DecodeError::Limit));
     }
 
+    fn frame() -> Bytes {
+        zstd::bulk::compress(b"{}", 1).unwrap().into()
+    }
+
     #[tokio::test]
-    async fn saturation_refuses_work_without_queuing() {
-        let permits = DECODERS.try_acquire_many(2).unwrap();
-        assert_eq!(decode(Bytes::new(), 1024).await, Err(DecodeError::Busy));
-        drop(permits);
-        let frame = zstd::bulk::compress(b"{}", 1).unwrap();
-        assert_eq!(decode(frame.into(), 2).await.unwrap().as_ref(), b"{}");
+    async fn bursts_wait_instead_of_failing_when_both_slots_are_in_use() {
+        for count in [2, 4, 8] {
+            let pool = Decoders::new(1024);
+            let held = pool.slots.try_acquire_many(2).unwrap();
+            let mut burst = Box::pin(futures_util::future::join_all(
+                (0..count).map(|_| pool.decode(frame())),
+            ));
+            assert!(futures_util::poll!(&mut burst).is_pending());
+            assert_eq!(pool.admission.available_permits(), ADMISSION_LIMIT - count);
+            drop(held);
+            for result in burst.await {
+                assert_eq!(result.unwrap().as_ref(), b"{}");
+            }
+        }
+    }
+
+    #[test]
+    fn disconnected_job_stops_before_opening_a_frame() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            super::decompress(&frame(), 1024, &cancel),
+            Err(DecodeError::Busy)
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_limits_wire_bytes_and_releases_weight_on_cancel() {
+        let pool = Decoders::new(1024);
+        let held = pool.slots.try_acquire_many(2).unwrap();
+        let mut first = Box::pin(pool.decode(Bytes::from(vec![0; 1024])));
+        let mut second = Box::pin(pool.decode(Bytes::from(vec![0; 1024])));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(pool.wire_bytes.available_permits(), 0);
+        assert_eq!(pool.decode(frame()).await, Err(DecodeError::Busy));
+        drop(first);
+        drop(second);
+        assert_eq!(pool.wire_bytes.available_permits(), 2048);
+        assert_eq!(pool.admission.available_permits(), ADMISSION_LIMIT);
+        drop(held);
+        assert_eq!(pool.decode(frame()).await.unwrap().as_ref(), b"{}");
+    }
+
+    #[test]
+    fn overloaded_response_is_retryable_and_records_a_local_rejection() {
+        let response = crate::decoder_busy("/v1/responses", 1024);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(response.headers()["x-should-retry"], "true");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(
+            response
+                .extensions()
+                .get::<crate::status::Rejected>()
+                .unwrap()
+                .0,
+            "request_decoder_busy"
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_overload_is_bounded_and_expires_without_dispatch() {
+        let pool = Decoders::new(1024);
+        let held = pool.slots.try_acquire_many(2).unwrap();
+        let mut pending = Box::pin(futures_util::future::join_all(
+            (0..ADMISSION_LIMIT).map(|_| pool.decode(frame())),
+        ));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        for _ in 0..100 {
+            assert_eq!(pool.decode(frame()).await, Err(DecodeError::Busy));
+        }
+        for result in pending.await {
+            assert_eq!(result, Err(DecodeError::Busy));
+        }
+        assert_eq!(pool.admission.available_permits(), ADMISSION_LIMIT);
+        assert_eq!(pool.wire_bytes.available_permits(), 2048);
+        drop(held);
+        assert_eq!(pool.decode(frame()).await.unwrap().as_ref(), b"{}");
     }
 }

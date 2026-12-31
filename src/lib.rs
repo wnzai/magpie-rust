@@ -623,6 +623,7 @@ impl DuplicateTracker {
 }
 
 struct Gateway {
+    decoders: request_encoding::Decoders,
     kimi_roles: Option<kimi_desktop::Roles>,
     shutdown: tokio_util::sync::CancellationToken,
     middleware: Option<plugin::gateway::Binding>,
@@ -1138,6 +1139,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
         kimi_roles,
         shutdown: tokio_util::sync::CancellationToken::new(),
         middleware,
@@ -1572,6 +1574,23 @@ async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Re
             task,
         );
     }
+    response
+}
+
+fn decoder_busy(route: &str, limit: u64) -> Response {
+    let mut response = body_failure(
+        route,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "request_decoder_busy",
+        0,
+        limit,
+    );
+    response
+        .headers_mut()
+        .insert("x-should-retry", HeaderValue::from_static("true"));
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }
 
@@ -4171,20 +4190,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     };
     let body = if zstd {
         use request_encoding::DecodeError;
-        let decoded = match request_encoding::decode(body, limit as usize).await {
+        let decoded = match state.decoders.decode(body).await {
             Ok(bytes) => bytes,
             Err(DecodeError::Limit) => {
                 return body_failure(route, REJECTED, "request_bytes_exceeded", limit + 1, limit);
             }
-            Err(DecodeError::Busy) => {
-                return body_failure(
-                    route,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "request_decoder_busy",
-                    0,
-                    limit,
-                );
-            }
+            Err(DecodeError::Busy) => return decoder_busy(route, limit),
             Err(_) => return body_failure(route, REJECTED, "invalid_request_zstd", 0, limit),
         };
         for name in [

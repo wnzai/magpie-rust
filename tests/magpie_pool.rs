@@ -5194,3 +5194,128 @@ async fn compact_routes_prefixed_model_to_the_requested_responses_provider() {
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn zstd_codex_bursts_preserve_plain_requests_and_bill_each_turn_once() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hits = calls.clone();
+    let server = tokio::spawn(async move {
+        let app=Router::new().fallback(move |req:Request| {
+            let hits=hits.clone();
+            async move {
+                assert!(!req.headers().contains_key("content-encoding"));
+                let body=to_bytes(req.into_body(),512*1024).await.unwrap();
+                let request:Value=serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["model"],"qa");
+                hits.fetch_add(1,Ordering::SeqCst);
+                Json(json!({"id":"resp_qa","object":"response","status":"completed","model":"qa","output":[],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "qa",
+            "--protocol",
+            "openai-responses",
+            "--base-url",
+            &base,
+            "--api-key",
+            "synthetic",
+            "--models",
+            "qa",
+        ],
+        &[],
+    );
+    let gw = RunningGateway::start(home.path(), &["--max-request-bytes", "524288"], &[]).await;
+    let http = http_client();
+    let url = gw.url("/v1/responses");
+    let mut expected = 0;
+    // Two large, poorly compressible frames nearly exhaust the shared
+    // wire budget. The precise number accepted depends on socket scheduling.
+    let mut seed = 505_u32;
+    let noise: String = (0..470_000)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            char::from(b'A' + ((seed >> 24) % 26) as u8)
+        })
+        .collect();
+    let mut refused = 0;
+    for concurrency in [2, 4, 8, 16, 1] {
+        let start = Arc::new(tokio::sync::Barrier::new(concurrency + 1));
+        let mut batch = tokio::task::JoinSet::new();
+        for i in 0..=concurrency {
+            let size = if i == concurrency {
+                16
+            } else if i % 2 == 0 {
+                34600
+            } else {
+                413600
+            };
+            let content = if concurrency == 16 && i < concurrency {
+                noise.clone()
+            } else {
+                "x".repeat(size)
+            };
+            let body = json!({"model":"qa/qa","input":format!("{concurrency}-{i}-{content}")});
+            let req = http.post(&url).header("content-type", "application/json");
+            let req = if i == concurrency {
+                req.json(&body)
+            } else {
+                req.header("content-encoding", "zstd")
+                    .body(zstd::bulk::compress(&serde_json::to_vec(&body).unwrap(), 1).unwrap())
+            };
+            let barrier = start.clone();
+            batch.spawn(async move {
+                barrier.wait().await;
+                let response = req.send().await.unwrap();
+                if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                    assert!(concurrency == 16 && i < concurrency);
+                    assert_eq!(response.headers()["x-should-retry"], "true");
+                    assert_eq!(response.headers()["retry-after"], "1");
+                    let rejected: Value = response.json().await.unwrap();
+                    assert_eq!(rejected["error"]["code"], "request_decoder_busy");
+                    return false;
+                }
+                assert_eq!(response.status(), StatusCode::OK);
+                response.bytes().await.unwrap();
+                true
+            });
+        }
+        while let Some(done) = batch.join_next().await {
+            if done.unwrap() {
+                expected += 1;
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), expected);
+    let status: Value = http
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let local = status["recent_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["reason"] == "request_decoder_busy")
+        .count();
+    assert_eq!(local, refused);
+    let totals = &status["usage_ledger"]["totals"];
+    assert_eq!(totals["upstream_attempts"], expected);
+    assert_eq!(totals["client_requests"], expected);
+    assert_eq!(totals["input_tokens"], expected * 2);
+    assert_eq!(totals["output_tokens"], expected);
+    server.abort();
+}
