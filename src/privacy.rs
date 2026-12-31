@@ -392,9 +392,11 @@ impl PrivacyVault {
         if !self.has_entries() {
             return None;
         }
+        // Keep ordinary text out of the iterator and the vault lock.
+        let first = input.find('{')?;
         let mut output = None;
         let mut copied_through = 0;
-        for (start, end) in placeholders(input) {
+        for (start, end) in placeholders(input, first) {
             let inner = self.inner.read().expect("privacy vault poisoned");
             if let Some(orig) = inner.reverse.get(&input[start..end]) {
                 let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
@@ -538,9 +540,8 @@ pub(crate) fn push_json_escaped(out: &mut String, text: &str) {
 /// Only the last two braces of a run can open a placeholder. Consume the
 /// entire run once, then inspect at most MAX_PLACEHOLDER_LEN bytes. Slice
 /// only at ASCII delimiters, since the window can end inside a code point.
-fn placeholders(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+fn placeholders(text: &str, mut pos: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
     let bytes = text.as_bytes();
-    let mut pos = 0;
     std::iter::from_fn(move || {
         loop {
             let first = pos + text[pos..].find('{')?;
@@ -708,7 +709,7 @@ fn find_sensitive_spans(text: &str, literals: &[String], url_suffix_end: usize) 
 
     // Each detector visits candidates in source order. Restart the cursor
     // per pass so even dense placeholder ranges are visited only once per pass.
-    let placeholder_ranges: Vec<_> = placeholders(text).collect();
+    let placeholder_ranges: Vec<_> = placeholders(text, 0).collect();
     let placeholder_cursor = || {
         let mut ranges = placeholder_ranges.iter().copied().peekable();
         move |start: usize, end: usize| {
@@ -2315,7 +2316,7 @@ mod tests {
             }
         }
         assert_eq!(
-            placeholders(&format!("{{{{{}🙂}}}}", "x".repeat(29))).count(),
+            placeholders(&format!("{{{{{}🙂}}}}", "x".repeat(29)), 0).count(),
             0
         );
     }
