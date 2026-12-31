@@ -483,6 +483,9 @@ pub struct Group {
     pub classifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_sure: Option<f64>,
+    /// Bare Messages models allowed on this group's first provider when bound to an agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_models: Vec<String>,
     pub targets: Vec<GroupTarget>,
 }
 
@@ -567,6 +570,22 @@ impl Group {
         Some(preferred)
     }
 
+    fn messages_primary<'a>(
+        &'a self,
+        reg: &'a Registry,
+    ) -> Option<(&'a GroupTarget, &'a Provider)> {
+        if self.strategy != GroupStrategy::Failover
+            || self.classifier.is_some()
+            || !self.rules.is_empty()
+            || self.targets.iter().any(|target| target.provider == "group")
+        {
+            return None;
+        }
+        let target = self.targets.first()?;
+        let provider = reg.providers.get(&target.provider)?;
+        (provider.protocol == Protocol::Anthropic).then_some((target, provider))
+    }
+
     fn ceiling(&self) -> u8 {
         self.reserve_ceiling
             .filter(|n| (1..=100).contains(n))
@@ -615,6 +634,9 @@ pub struct Registry {
     pub schema_version: u32,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
+    /// Alternate request prefixes for existing providers. Aliases own no credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_routes: BTreeMap<String, crate::plugin::Route>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -647,6 +669,7 @@ impl Default for Registry {
         Self {
             schema_version: SCHEMA_VERSION,
             providers: BTreeMap::new(),
+            provider_aliases: BTreeMap::new(),
             plugin_routes: BTreeMap::new(),
             model_pickers: Default::default(),
             plugin_model_caps: BTreeMap::new(),
@@ -664,6 +687,70 @@ impl Default for Registry {
 }
 
 impl Registry {
+    /// An exact provider entry always wins, including a disabled one.
+    pub(crate) fn request_provider_name<'a>(&'a self, prefix: &'a str) -> Option<&'a str> {
+        if self.providers.contains_key(prefix) {
+            Some(prefix)
+        } else {
+            self.provider_aliases.get(prefix).map(|target| {
+                if target != "group" && self.providers.contains_key(target) {
+                    target.as_str()
+                } else {
+                    // Recognize a stale alias so it fails closed even with a wildcard binding.
+                    prefix
+                }
+            })
+        }
+    }
+
+    /// Exact menu IDs may opt into a same-model group behind an ordinary
+    /// account prefix. A real provider with that prefix still wins.
+    pub(crate) fn request_model_group<'a>(
+        &'a self,
+        id: &str,
+    ) -> Option<Result<&'a str, &'static str>> {
+        let (prefix, model) = id.split_once('/')?;
+        if self.providers.contains_key(prefix) {
+            return None;
+        }
+        let spec = self.provider_aliases.get(id)?;
+        Some(
+            self.validate_model_group(prefix, model, spec)
+                .map(|()| spec.as_str()),
+        )
+    }
+
+    fn validate_model_group(
+        &self,
+        prefix: &str,
+        model: &str,
+        spec: &str,
+    ) -> Result<(), &'static str> {
+        let invalid = "invalid_model_group_alias";
+        let group = spec
+            .strip_prefix("group/")
+            .and_then(|name| self.groups.get(name))
+            .ok_or(invalid)?;
+        let primary = self.provider_aliases.get(prefix).ok_or(invalid)?;
+        if group.strategy != GroupStrategy::Failover
+            || !group.rules.is_empty()
+            || group.classifier.is_some()
+            || group.targets.len() < 2
+            || group.targets[0].provider != *primary
+            || group.targets.iter().any(|target| {
+                target.provider == "group"
+                    || target.model != model
+                    || !self
+                        .providers
+                        .get(&target.provider)
+                        .is_some_and(|provider| provider.protocol == Protocol::OpenaiResponses)
+            })
+        {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+
     /// Highest-priority enabled provider (lowest `priority`, tie-broken by name).
     pub fn primary_provider(&self) -> Option<&Provider> {
         self.providers
@@ -1242,6 +1329,42 @@ impl RegistryStore {
             }));
         }
         Ok(None)
+    }
+
+    /// Change exactly the declared primary for an implicit Messages binding.
+    /// A disabled primary is absent from the plan, so its backup stays fixed.
+    pub(crate) fn select_agent_messages_model(
+        &self,
+        reg: &Registry,
+        spec: &str,
+        model: &str,
+        plan: &mut RoutePlan,
+    ) -> Result<(), &'static str> {
+        let Some(group) = spec
+            .strip_prefix("group/")
+            .and_then(|name| reg.groups.get(name))
+        else {
+            return Ok(());
+        };
+        if group.agent_models.is_empty() {
+            return Ok(());
+        }
+        let (target, provider) = group
+            .messages_primary(reg)
+            .ok_or("invalid_agent_model_group")?;
+        if !group.agent_models.iter().any(|allowed| allowed == model)
+            || !provider.models.iter().any(|listed| listed == model)
+        {
+            return Err("agent_model_not_allowed");
+        }
+        if let RouteNode::Group(group) = &mut plan.root
+            && let Some(RouteNode::Leaf(primary)) = group.members.first_mut()
+            && primary.provider.name == target.provider
+            && primary.model == target.model
+        {
+            primary.model = model.to_owned();
+        }
+        Ok(())
     }
 
     fn plan_group(
@@ -2066,6 +2189,7 @@ pub(crate) fn update_plugin_routes(
                 key.as_str(),
                 "schema_version"
                     | "providers"
+                    | "provider_aliases"
                     | "plugin_routes"
                     | "model_pickers"
                     | "plugin_model_caps"
@@ -2320,6 +2444,103 @@ pub enum ProviderCmd {
     },
     /// Remove a named provider.
     Remove { name: String },
+    /// Route alternate request prefixes to an existing provider account.
+    #[command(subcommand)]
+    Alias(ProviderAliasCmd),
+}
+
+#[derive(Subcommand)]
+pub enum ProviderAliasCmd {
+    /// Add an alternate prefix without creating an account.
+    Add { alias: String, provider: String },
+    /// Opt one qualified model into a Responses failover group with that exact model on every member.
+    Group { model: String, group: String },
+    /// List configured aliases.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an alternate prefix without changing its provider.
+    Remove { alias: String },
+}
+
+fn run_provider_alias(cmd: ProviderAliasCmd) -> Result<(), String> {
+    if let ProviderAliasCmd::List { json } = cmd {
+        let aliases = load()?.provider_aliases;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&aliases).map_err(|e| e.to_string())?
+            );
+        } else {
+            for (alias, provider) in aliases {
+                println!("{alias} -> {provider}");
+            }
+        }
+        return Ok(());
+    }
+
+    let path = registry_path().ok_or("cannot find a config directory")?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _guard = lock_registry_dir(dir, &path)?;
+    let (reg, mut document) = read_registry_document(&path)?;
+    let mut aliases = reg.provider_aliases.clone();
+    let pair = match cmd {
+        ProviderAliasCmd::Add { alias, provider } => {
+            validate_name("provider alias", &alias)?;
+            validate_name("provider", &provider)?;
+            if alias == "plugin" || alias == provider {
+                return Err(
+                    "provider alias must be a non-reserved name distinct from its provider".into(),
+                );
+            }
+            if !reg.providers.contains_key(&provider) {
+                return Err("alias target must be an existing provider, not another alias".into());
+            }
+            Some((alias, provider))
+        }
+        ProviderAliasCmd::Group { model, group } => {
+            let (prefix, suffix) = model.split_once('/').ok_or("use a qualified alias/model")?;
+            validate_name("provider alias", prefix)?;
+            if suffix.is_empty() || suffix.contains('/') || suffix == "*" {
+                return Err("use one explicit bare model after the alias prefix".into());
+            }
+            let name = group.strip_prefix("group/").unwrap_or(&group);
+            let spec = format!("group/{name}");
+            reg.validate_model_group(prefix, suffix, &spec).map_err(|_| {
+                "group alias requires a flat Responses failover group whose first provider is the prefix's ordinary alias target and whose members all use the exact requested model"
+            })?;
+            Some((model, spec))
+        }
+        ProviderAliasCmd::Remove { alias } => {
+            if aliases.remove(&alias).is_none() {
+                return Ok(());
+            }
+            None
+        }
+        ProviderAliasCmd::List { .. } => unreachable!(),
+    };
+    if let Some((alias, target)) = pair {
+        if let Some(existing) = aliases.get(&alias) {
+            return if existing == &target {
+                Ok(())
+            } else {
+                Err("alias already points to a different target; remove it before changing its target".into())
+            };
+        }
+        aliases.insert(alias, target);
+    }
+    // Preserve raw provider, OAuth, route and forward-compatible fields.
+    if aliases.is_empty() {
+        document.remove("provider_aliases");
+    } else {
+        document.insert(
+            "provider_aliases".into(),
+            serde_json::value::to_raw_value(&aliases).map_err(|e| e.to_string())?,
+        );
+    }
+    write_document(&path, &document)?;
+    Ok(())
 }
 
 #[derive(Args)]
@@ -2368,6 +2589,19 @@ pub struct ProviderAddArgs {
 pub enum GroupCmd {
     /// Add or update a named routing group with failover, round-robin, usage, or pace strategy.
     Add(GroupAddArgs),
+    /// Set or clear the bare Messages models allowed on a failover group's first provider.
+    AgentModels {
+        name: String,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        models: Vec<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     /// List configured routing groups.
     List {
         #[arg(long)]
@@ -2451,6 +2685,7 @@ pub struct SaveShortcutArgs {
 
 pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
     match cmd {
+        ProviderCmd::Alias(cmd) => run_provider_alias(cmd),
         ProviderCmd::Update(args) => edit::run(*args),
         ProviderCmd::Editor => edit::editor(),
         ProviderCmd::Add(args) => {
@@ -2693,8 +2928,64 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
     }
 }
 
+fn set_group_agent_models(name: &str, models: Vec<String>) -> Result<(), String> {
+    let path = registry_path().ok_or("cannot find a config directory")?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _guard = lock_registry_dir(dir, &path)?;
+    let (reg, mut document) = read_registry_document(&path)?;
+    let name = name.strip_prefix("group/").unwrap_or(name);
+    let group = reg.groups.get(name).ok_or("routing group not found")?;
+    if !models.is_empty() {
+        let (_, provider) = group.messages_primary(&reg).ok_or(
+            "agent models require a flat failover group with an Anthropic first provider and no classifier rules",
+        )?;
+        for model in &models {
+            if model.is_empty()
+                || model.contains('/')
+                || model == "*"
+                || !provider.models.contains(model)
+            {
+                return Err(
+                    "each agent model must be a bare model listed by the first provider".into(),
+                );
+            }
+        }
+    }
+
+    // Change only this group's allowlist, preserving raw provider data and group settings.
+    let mut groups: RegistryDocument = serde_json::from_str(
+        document
+            .get("groups")
+            .ok_or("routing group not found")?
+            .get(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut entry: RegistryDocument =
+        serde_json::from_str(groups.get(name).ok_or("routing group not found")?.get())
+            .map_err(|e| e.to_string())?;
+    if models.is_empty() {
+        entry.remove("agent_models");
+    } else {
+        entry.insert(
+            "agent_models".into(),
+            serde_json::value::to_raw_value(&models).map_err(|e| e.to_string())?,
+        );
+    }
+    groups.insert(
+        name.to_owned(),
+        serde_json::value::to_raw_value(&entry).map_err(|e| e.to_string())?,
+    );
+    document.insert(
+        "groups".into(),
+        serde_json::value::to_raw_value(&groups).map_err(|e| e.to_string())?,
+    );
+    write_document(&path, &document)?;
+    Ok(())
+}
+
 pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
     match cmd {
+        GroupCmd::AgentModels { name, models, .. } => set_group_agent_models(&name, models),
         GroupCmd::Add(args) => {
             validate_name("group", &args.name)?;
             let mut raw_models = args.models;
@@ -2777,6 +3068,7 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                     rules: Vec::new(),
                     classifier: None,
                     intent_sure: None,
+                    agent_models: Vec::new(),
                     targets,
                 };
                 reg.groups.insert(args.name.clone(), group);
@@ -3198,6 +3490,7 @@ mod tests {
                 rules: Vec::new(),
                 classifier: None,
                 intent_sure: None,
+                agent_models: Vec::new(),
                 strategy: GroupStrategy::RoundRobin,
                 targets: vec![
                     GroupTarget {
@@ -3363,6 +3656,7 @@ mod tests {
                 rules: Vec::new(),
                 classifier: None,
                 intent_sure: None,
+                agent_models: Vec::new(),
                 strategy: GroupStrategy::Pace,
                 targets: vec![
                     GroupTarget {
@@ -3384,6 +3678,7 @@ mod tests {
                 rules: Vec::new(),
                 classifier: None,
                 intent_sure: None,
+                agent_models: Vec::new(),
                 strategy: GroupStrategy::Usage,
                 targets: vec![
                     GroupTarget {
@@ -3815,6 +4110,7 @@ mod tests {
                 rules: Vec::new(),
                 classifier: None,
                 intent_sure: None,
+                agent_models: Vec::new(),
                 targets: vec![GroupTarget {
                     provider: "group".into(),
                     model: "b".into(),
@@ -3830,6 +4126,7 @@ mod tests {
                 rules: Vec::new(),
                 classifier: None,
                 intent_sure: None,
+                agent_models: Vec::new(),
                 targets: vec![GroupTarget {
                     provider: "group".into(),
                     model: "a".into(),
@@ -3888,6 +4185,7 @@ mod tests {
                 }],
                 classifier: Some("one/m1".into()),
                 intent_sure: None,
+                agent_models: Vec::new(),
                 targets: vec![
                     GroupTarget {
                         provider: "one".into(),
@@ -3954,6 +4252,7 @@ mod tests {
                 }],
                 classifier: Some("one/m1".into()),
                 intent_sure: None,
+                agent_models: Vec::new(),
                 targets: vec![
                     GroupTarget {
                         provider: "one".into(),
@@ -4034,6 +4333,7 @@ mod tests {
             rules: Vec::new(),
             classifier: None,
             intent_sure: None,
+            agent_models: Vec::new(),
             targets,
         };
         reg.groups.insert(

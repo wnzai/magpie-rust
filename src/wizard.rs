@@ -519,6 +519,7 @@ pub fn run_with_io(
                 rules: Vec::new(),
                 classifier: None,
                 intent_sure: None,
+                agent_models: Vec::new(),
                 targets,
             },
         );
@@ -596,6 +597,7 @@ pub fn run_with_io(
                     rules: Vec::new(),
                     classifier: None,
                     intent_sure: None,
+                    agent_models: Vec::new(),
                     targets,
                 },
             );

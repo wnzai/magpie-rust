@@ -1349,6 +1349,9 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "unsupported_content_encoding" => "the upstream returned an unsupported Content-Encoding that Magpie-Rust cannot decode (502 Bad Gateway).".to_owned(),
         "unknown_route_group" => "unknown routing group. Create it with `magpie-rust group add <name> --models ...` or inspect `magpie-rust group list`.".to_owned(),
         "unknown_provider" => "unknown provider prefix in model. Check configured providers with `magpie-rust provider list`, or add one with `magpie-rust provider add <name> ...`.".to_owned(),
+        "agent_model_not_allowed" => "The selected model is not allowed on the bound group's first provider.".to_owned(),
+        "invalid_model_group_alias" => "This model alias no longer points to a same-model Responses failover group.".to_owned(),
+        "invalid_agent_model_group" => "The bound group no longer has a valid first provider for its agent model allowlist.".to_owned(),
         "empty_route_group" => "routing group has no enabled provider targets. Check `magpie-rust group list` and `magpie-rust provider list`.".to_owned(),
         "provider_disabled" => "selected provider is disabled. Re-enable it with `magpie-rust provider add <name> ...`.".to_owned(),
         "missing_provider_credential" => "cross-protocol target provider has no API key configured. Run `magpie-rust provider add <name> --api-key-env <ENV>` or `magpie-rust setup`.".to_owned(),
@@ -1486,6 +1489,9 @@ fn static_reason(reason: &str) -> &'static str {
         "unknown_route_group",
         "unknown_provider",
         "empty_route_group",
+        "agent_model_not_allowed",
+        "invalid_agent_model_group",
+        "invalid_model_group_alias",
         "provider_disabled",
         "missing_provider_credential",
         "oauth_refresh_failed",
@@ -4581,13 +4587,27 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             && m.starts_with("group/")
         {
             Some(m.to_owned())
+        } else if let Some(mapped) =
+            normalized_model.and_then(|model| reg.request_model_group(model))
+        {
+            match mapped {
+                Ok(group) => Some(group.to_owned()),
+                Err(reason) => {
+                    log(route, REJECTED, estimate, 0, Some(reason));
+                    return failure(REJECTED, reason, 0, 0, "routes");
+                }
+            }
         } else if let Some(m) = normalized_model
             && let Some((prov, rest)) = m.split_once('/')
             && !prov.is_empty()
             && !rest.is_empty()
-            && reg.providers.contains_key(prov)
+            && let Some(provider) = reg.request_provider_name(prov)
         {
-            Some(m.to_owned())
+            Some(if provider == prov {
+                m.to_owned()
+            } else {
+                format!("{provider}/{rest}")
+            })
         } else if let Some(m) = normalized_model
             && let Some((prov, rest)) = m.split_once('/')
             && !prov.is_empty()
@@ -4686,7 +4706,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     log(route, REJECTED, estimate, 0, Some(reason));
                     return failure(REJECTED, reason, 0, 0, "routes");
                 }
-                Ok(Some(plan)) => {
+                Ok(Some(mut plan)) => {
+                    if route == "/v1/messages"
+                        && bound_agent_route.is_some_and(|bound| bound == &spec)
+                        && let Some(model) = request_model.as_deref()
+                        && !model.is_empty()
+                        && !model.contains('/')
+                        && let Err(reason) = state
+                            .registry
+                            .select_agent_messages_model(&reg_snap, &spec, model, &mut plan)
+                    {
+                        log(route, REJECTED, estimate, 0, Some(reason));
+                        return failure(REJECTED, reason, 0, 0, "routes");
+                    }
                     let is_group = plan.is_group;
                     // Resolving doesn't touch round-robin turns: candidates are
                     // prepared in preview order and a group allocates its turn
