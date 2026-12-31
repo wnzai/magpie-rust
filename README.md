@@ -321,9 +321,15 @@ passthrough are rejected before sending.
 The command sends one fixed, non-streaming request to the provider's configured
 native endpoint with a 16-token output cap. It uses the configured upstream proxy
 and respects the request guard, request size, timeout, and provider token budget.
-There are no retries, redirects, account switches, or cooldown updates. Successful
-usage and costs are recorded in the normal ledger. The command prints only status,
-slot, and metering, and exits nonzero on an unsuccessful test.
+There are no retries, redirects, account switches, or cooldown updates. The JSON
+reports HTTP reachability, completion, returned model verification, and upstream
+usage separately. Verification requires a completed answer and a model identifier
+that matches the request or a recognized alias. A wrong or missing identifier
+causes a nonzero exit. Reported input and output tokens are recorded even if
+verification fails. A reported total is preserved separately when the upstream
+omits the split. Costs require a confirmed model and a token breakdown. The
+command never prints the response body, credentials, or unrecognized model
+identifiers.
 
 Run this command while the gateway for that profile is stopped. The exclusive
 profile lock keeps a standalone test from bypassing a running gateway's in-memory

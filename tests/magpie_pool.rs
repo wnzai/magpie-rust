@@ -5358,7 +5358,12 @@ async fn provider_connection_test_pins_a_saved_slot_and_accounts_for_one_attempt
                     (
                         StatusCode::OK,
                         Json(json!({
-                            "output": [{"text":"fixture-private-output"}],
+                            "model": "fixture-model",
+                            "status": "completed",
+                            "output": [{
+                                "type": "message", "role": "assistant", "status": "completed",
+                                "content": [{"type": "output_text", "text": "fixture-private-output"}],
+                            }],
                             "usage": {"input_tokens": 12, "output_tokens": 4}
                         })),
                     )
@@ -5559,5 +5564,230 @@ async fn provider_connection_test_pins_a_saved_slot_and_accounts_for_one_attempt
     assert_eq!(quota["by_account"]["pool (key1/2)"]["requests"], 2);
     assert_eq!(quota["by_account"]["pool (key2/2)"]["requests"], 1);
     assert_eq!(quota["by_account"]["pool (key1/2)"]["errors"], 1);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_connection_test_distinguishes_completion_usage_and_model_identity() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let fixture = Arc::new(std::sync::Mutex::new((String::new(), Value::Null)));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().fallback({
+        let fixture = fixture.clone();
+        let hits = hits.clone();
+        move |request: Request| {
+            let fixture = fixture.clone();
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let (route, payload) = &*fixture.lock().unwrap();
+                assert_eq!(request.uri().path(), route);
+                Json(payload.clone())
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ledger = home.path().join(".config/magpie-rust/usage.jsonl");
+    let mut expected_hits = 0;
+
+    for (provider, model, snapshot, route, output_key, answer, non_answer, usage) in [
+        (
+            "anthropic",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
+            "/v1/messages",
+            "content",
+            json!({"type": "message", "role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "fixture-private-answer"}]}),
+            json!([{"type": "thinking", "thinking": "fixture-private-reasoning"}, {"type": "text", "text": " "}]),
+            json!({"input_tokens": 7, "output_tokens": 4, "cache_read_input_tokens": 3}),
+        ),
+        (
+            "openai",
+            "gpt-4o",
+            "gpt-4o-2024-08-06",
+            "/v1/chat/completions",
+            "choices",
+            json!({"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "fixture-private-answer"}}]}),
+            json!([{"finish_reason": "stop", "message": {"role": "assistant", "content": " ", "tool_calls": [{"type": "function"}]}}]),
+            json!({"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 3}}),
+        ),
+        (
+            "openai-responses",
+            "gpt-4.1",
+            "gpt-4.1-2025-04-14",
+            "/v1/responses",
+            "output",
+            json!({"status": "completed", "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "fixture-private-answer"}]}]}),
+            json!([{"type": "reasoning"}, {"type": "function_call"}, {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": " "}]}]),
+            json!({"input_tokens": 10, "output_tokens": 4, "input_tokens_details": {"cached_tokens": 3}}),
+        ),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                provider,
+                "--protocol",
+                provider,
+                "--base-url",
+                &url,
+                "--models",
+                model,
+                "--api-key",
+                "fixture-private-key",
+            ],
+            &[],
+        );
+        for priced_model in [model, snapshot] {
+            run_ok(
+                home.path(),
+                &[
+                    "price",
+                    "set",
+                    &format!("{provider}/{priced_model}"),
+                    "--input",
+                    "10",
+                    "--output",
+                    "20",
+                ],
+                &[],
+            );
+        }
+        for case in [
+            "exact",
+            "empty",
+            "non_answer",
+            "failed",
+            "incomplete",
+            "wrong",
+            "missing",
+            "alias",
+            "no_usage",
+            "partial_usage",
+            "total_only",
+        ] {
+            let mut response = answer.clone();
+            response["model"] = json!(model);
+            response["usage"] = usage.clone();
+            match case {
+                "empty" => response[output_key] = json!([]),
+                "non_answer" => response[output_key] = non_answer.clone(),
+                "failed" => response["status"] = json!("failed"),
+                "incomplete" => match provider {
+                    "anthropic" => response["stop_reason"] = json!("max_tokens"),
+                    "openai" => response["choices"][0]["finish_reason"] = json!("length"),
+                    _ => response["status"] = json!("incomplete"),
+                },
+                "wrong" => response["model"] = json!("fixture-private-other-model"),
+                "missing" => {
+                    response.as_object_mut().unwrap().remove("model");
+                }
+                "alias" => response["model"] = json!(format!("{provider}/{snapshot}")),
+                "no_usage" => {
+                    response.as_object_mut().unwrap().remove("usage");
+                }
+                "partial_usage" => response["usage"] = json!({"output_tokens": 4}),
+                "total_only" => response["usage"] = json!({"total_tokens": 14}),
+                _ => {}
+            }
+            *fixture.lock().unwrap() = (route.into(), response);
+            let output = run_bin(
+                magpie_bin(),
+                home.path(),
+                &[
+                    "provider",
+                    "test",
+                    provider,
+                    "--model",
+                    model,
+                    "--key-slot",
+                    "1",
+                ],
+                &[],
+            );
+            let label = format!("{provider} {case}");
+            let completed = !matches!(case, "empty" | "non_answer" | "failed" | "incomplete");
+            let verified = !matches!(case, "wrong" | "missing");
+            let complete_usage = !matches!(case, "no_usage" | "partial_usage" | "total_only");
+            let priced = verified && complete_usage;
+            let ok = completed && verified;
+            assert_eq!(output.status.success(), ok, "{label}");
+            for stream in [&output.stdout, &output.stderr] {
+                assert!(
+                    !String::from_utf8_lossy(stream).contains("fixture-private"),
+                    "{label}"
+                );
+            }
+            let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(data["ok"], ok, "{label}");
+            assert_eq!(data["connected"], true, "{label}");
+            assert_eq!(data["status"], 200, "{label}");
+            assert_eq!(data["completed"], completed, "{label}");
+            assert_eq!(data["usage_reported"], case != "no_usage", "{label}");
+            assert_eq!(data["usage_complete"], complete_usage, "{label}");
+            assert_eq!(data["model_verified"], verified, "{label}");
+            assert_eq!(
+                data["model_status"],
+                match case {
+                    "alias" => "recognized_alias",
+                    "wrong" => "mismatch",
+                    "missing" => "missing",
+                    _ => "exact",
+                },
+                "{label}"
+            );
+            assert_eq!(data["priced"], priced, "{label}");
+            assert_eq!(data["cost_usd"].is_number(), priced, "{label}");
+            let input = if complete_usage { 10 } else { 0 };
+            let output = if matches!(case, "no_usage" | "total_only") {
+                0
+            } else {
+                4
+            };
+            let cache_read = if complete_usage { 3 } else { 0 };
+            assert_eq!(data["input_tokens"], input, "{label}");
+            assert_eq!(data["output_tokens"], output, "{label}");
+            assert_eq!(data["cache_read_tokens"], cache_read, "{label}");
+            assert_eq!(data["usage_estimated"], false, "{label}");
+            let reported_total = (case == "total_only").then_some(14);
+            assert_eq!(
+                data["reported_total_tokens"],
+                json!(reported_total),
+                "{label}"
+            );
+
+            expected_hits += 1;
+            assert_eq!(hits.load(Ordering::Relaxed), expected_hits, "{label}");
+            let contents = fs::read_to_string(&ledger).unwrap();
+            let mut events = contents.lines();
+            let event: Value = serde_json::from_str(events.next_back().unwrap()).unwrap();
+            assert_eq!(events.count() + 1, expected_hits, "{label}");
+            assert_eq!(event["failed"], !ok, "{label}");
+            assert_eq!(event["model"], data["verified_model"], "{label}");
+            assert_eq!(event["request_model"], model, "{label}");
+            assert_eq!(event["input_tokens"], input, "{label}");
+            assert_eq!(event["output_tokens"], output, "{label}");
+            assert_eq!(event["cache_read_tokens"], cache_read, "{label}");
+            assert_eq!(event["estimated"], false, "{label}");
+            assert_eq!(
+                event["reported_total_tokens"],
+                json!(reported_total),
+                "{label}"
+            );
+            if verified && complete_usage {
+                assert_eq!(event["priced"], true, "{label}");
+                assert!(event["cost_usd"].as_f64().unwrap() > 0.0, "{label}");
+            } else if case != "no_usage" {
+                assert_eq!(event["priced"], false, "{label}");
+                assert_eq!(event["cost_usd"], 0.0, "{label}");
+            }
+        }
+    }
+    let quota: Value =
+        serde_json::from_str(&run_ok(home.path(), &["quota", "--offline", "--json"], &[])).unwrap();
+    assert_eq!(quota["totals"]["unpriced_requests"], 12);
     server.abort();
 }

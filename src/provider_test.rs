@@ -175,19 +175,14 @@ async fn probe(args: Args) -> Result<(), &'static str> {
         }
     }
 
-    let ctx = ledger::RecordContext {
+    let mut ctx = ledger::RecordContext {
         provider: args.provider,
         group: None,
         agent: "generic".into(),
         client: "Provider Test".into(),
         caller: None,
-        price: pricing::resolve_price_for_auth(
-            &registry.pricing_overrides,
-            &provider.name,
-            Some(&args.model),
-            false,
-        ),
-        model: Some(args.model.clone()),
+        price: None,
+        model: None,
         request_model: Some(args.model),
         account: slot_label.map(|(slot, total)| format!("key{slot}/{total}")),
         route: route.into(),
@@ -205,36 +200,64 @@ async fn probe(args: Args) -> Result<(), &'static str> {
         .body(prepared.body)
         .send()
         .await;
-    let (status, error, bytes, tokens) = match result {
+    let observation = match result {
         Ok(response) => observe(response, provider.protocol, timeout).await,
-        Err(error) if error.is_timeout() => (504, Some("upstream_timeout"), 0, Tokens::default()),
-        Err(_) => (502, Some("upstream_transport_error"), 0, Tokens::default()),
+        Err(error) if error.is_timeout() => Observation::transport(504, "upstream_timeout"),
+        Err(_) => Observation::transport(502, "upstream_transport_error"),
     };
-    let usage = ledger.record_completion_detailed(
+    let requested = ctx.request_model.as_deref().unwrap_or_default();
+    let (model_status, verified_model) = identify_model(
+        &registry,
+        &ctx.provider,
+        provider.protocol,
+        requested,
+        observation.model.as_deref(),
+    );
+    let verified = verified_model.is_some();
+    let tokens = observation.tokens;
+    let usage_reported = !tokens.is_empty();
+    let usage_complete = tokens.input().is_some() && tokens.output().is_some();
+    ctx.model = verified_model;
+    if usage_complete {
+        ctx.price = pricing::resolve_price(
+            &registry.pricing_overrides,
+            &ctx.provider,
+            ctx.model.as_deref(),
+        );
+    }
+    let over_limit = tokens.output().is_some_and(|count| count > OUTPUT_LIMIT);
+    let error = observation
+        .error
+        .or((!verified).then_some(if model_status == "mismatch" {
+            "upstream_model_mismatch"
+        } else {
+            "upstream_model_unconfirmed"
+        }))
+        .or(over_limit.then_some("upstream_output_limit_exceeded"));
+    let usage = ledger.record_probe_completion(
         &ctx,
-        status,
+        observation.status,
         error.is_some(),
-        bytes,
-        tokens.input(),
-        tokens.output(),
-        tokens.cache_read(),
-        tokens.cache_write(),
-        Some(start.elapsed().as_secs_f64() * 1000.0),
+        observation.bytes,
+        tokens,
+        start.elapsed().as_secs_f64() * 1000.0,
     );
     let persisted = ledger.flush().is_persisted();
-    let metered = error.is_none();
-    let over_limit = metered && tokens.output().is_some_and(|tokens| tokens > OUTPUT_LIMIT);
-    let error = error.or(over_limit.then_some("upstream_output_limit_exceeded"));
+    let priced = usage_complete && usage.priced && ctx.price.is_some();
+    let cost = (priced || (!usage_reported && !(200..300).contains(&observation.status)))
+        .then_some(usage.cost_usd);
     println!(
         "{}",
         json!({
-            "ok": error.is_none() && persisted, "status": status, "error": error, "attempts": 1,
-            "provider": ctx.provider, "model": ctx.model, "key_slot": slot,
+            "ok": error.is_none() && persisted, "status": observation.status, "error": error,
+            "attempts": 1, "connected": observation.connected, "completed": observation.completed,
+            "provider": ctx.provider, "model": ctx.request_model, "key_slot": slot,
+            "model_status": model_status, "model_verified": verified, "verified_model": ctx.model,
             "ledger_persisted": persisted, "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens, "cache_read_tokens": usage.cache_read_tokens,
-            "cache_write_tokens": usage.cache_write_tokens, "cost_usd": usage.cost_usd,
-            "priced": usage.priced,
-            "usage_estimated": metered && (tokens.input().is_none() || tokens.output().is_none()),
+            "cache_write_tokens": usage.cache_write_tokens, "cost_usd": cost,
+            "priced": priced, "usage_reported": usage_reported, "usage_complete": usage_complete,
+            "reported_total_tokens": tokens.total(), "usage_estimated": false,
         })
     );
     if !persisted {
@@ -269,51 +292,202 @@ fn request(protocol: Protocol, model: &str) -> (&'static str, Value) {
     }
 }
 
+struct Observation {
+    status: u16,
+    connected: bool,
+    completed: bool,
+    error: Option<&'static str>,
+    bytes: u64,
+    tokens: Tokens,
+    model: Option<String>,
+}
+
+impl Observation {
+    fn transport(status: u16, error: &'static str) -> Self {
+        Self {
+            status,
+            connected: false,
+            completed: false,
+            error: Some(error),
+            bytes: 0,
+            tokens: Tokens::default(),
+            model: None,
+        }
+    }
+}
+
 async fn observe(
     response: reqwest::Response,
     protocol: Protocol,
     timeout: Duration,
-) -> (u16, Option<&'static str>, u64, Tokens) {
+) -> Observation {
     let status = response.status();
-    let invalid = || {
-        (
-            status.as_u16(),
-            Some("invalid_upstream_response"),
-            0,
-            Tokens::default(),
-        )
-    };
+    let mut observed = Observation::transport(status.as_u16(), "invalid_upstream_response");
+    observed.connected = true;
     if !status.is_success() {
-        let reason = if status == StatusCode::TOO_MANY_REQUESTS {
+        observed.error = Some(if status == StatusCode::TOO_MANY_REQUESTS {
             "rate_limited"
         } else {
             "upstream_http_error"
-        };
-        return (status.as_u16(), Some(reason), 0, Tokens::default());
+        });
+        return observed;
     }
     if !is_json_media_type(&response_media_type(response.headers())) {
-        return invalid();
+        return observed;
     }
     let Ok(decoding) = decompress::prepare(&mut response.headers().clone(), false, false) else {
-        return invalid();
+        return observed;
     };
     let Ok((bytes, value)) =
         read_validated_json_body(response, decoding, RESPONSE_BYTES, timeout).await
     else {
-        return invalid();
+        return observed;
     };
-    let output = match protocol {
-        Protocol::Anthropic => &value["content"],
-        Protocol::Openai => &value["choices"],
-        Protocol::OpenaiResponses => &value["output"],
-    };
-    if !value["error"].is_null() || !output.is_array() {
-        return invalid();
+    observed.bytes = bytes.len() as u64;
+    observed.tokens = Tokens::from_json(&value);
+    observed.model = value["model"]
+        .as_str()
+        .filter(|model| !model.trim().is_empty())
+        .map(str::to_owned);
+    observed.error = completion_error(&value, protocol);
+    observed.completed = observed.error.is_none();
+    observed
+}
+
+fn completion_error(value: &Value, protocol: Protocol) -> Option<&'static str> {
+    if !value.is_object() || !value["error"].is_null() {
+        return Some("invalid_upstream_response");
     }
-    (
-        status.as_u16(),
-        None,
-        bytes.len() as u64,
-        Tokens::from_json(&value),
-    )
+    if !value["status"].is_null() && value["status"] != "completed" {
+        return Some("upstream_not_completed");
+    }
+    let present = match protocol {
+        Protocol::Anthropic => {
+            if !matches!(
+                value["stop_reason"].as_str(),
+                Some("end_turn" | "stop_sequence")
+            ) {
+                return Some("upstream_not_completed");
+            }
+            value["type"] == "message"
+                && value["role"] == "assistant"
+                && has_text_part(&value["content"], "text")
+        }
+        Protocol::Openai => {
+            let Some(choice) = value["choices"]
+                .as_array()
+                .and_then(|choices| choices.first())
+            else {
+                return Some("empty_upstream_output");
+            };
+            if choice["finish_reason"] != "stop" {
+                return Some("upstream_not_completed");
+            }
+            let message = &choice["message"];
+            message["role"] == "assistant"
+                && message["refusal"].is_null()
+                && (nonblank_text(&message["content"])
+                    || has_text_part(&message["content"], "text"))
+        }
+        Protocol::OpenaiResponses => {
+            if value["status"] != "completed" || !value["incomplete_details"].is_null() {
+                return Some("upstream_not_completed");
+            }
+            value["output"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["type"] == "message"
+                        && item["role"] == "assistant"
+                        && (item["status"].is_null() || item["status"] == "completed")
+                        && has_text_part(&item["content"], "output_text")
+                })
+            })
+        }
+    };
+    (!present).then_some("empty_upstream_output")
+}
+
+fn nonblank_text(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn has_text_part(value: &Value, kind: &str) -> bool {
+    value.as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part["type"] == kind && nonblank_text(&part["text"]))
+    })
+}
+
+fn identify_model(
+    registry: &registry::Registry,
+    provider: &str,
+    protocol: Protocol,
+    requested: &str,
+    returned: Option<&str>,
+) -> (&'static str, Option<String>) {
+    let Some(returned) = returned else {
+        return ("missing", None);
+    };
+    if requested == returned {
+        return ("exact", Some(requested.to_owned()));
+    }
+    // A known provider qualifier describes the same route, and is not part of
+    // the model name used in the provider's native request and pricing table.
+    let normalized = returned
+        .split_once('/')
+        .filter(|(prefix, _)| {
+            *prefix == provider
+                || (!registry.providers.contains_key(*prefix)
+                    && registry
+                        .provider_aliases
+                        .get(*prefix)
+                        .is_some_and(|name| name == provider))
+        })
+        .map_or(returned, |(_, model)| model);
+    if normalized == requested || dated_snapshot(protocol, requested, normalized) {
+        return ("recognized_alias", Some(normalized.to_owned()));
+    }
+    // A remote error or response may echo arbitrary data in its model field.
+    // Only verified identifiers are printed or assigned to a ledger model.
+    ("mismatch", None)
+}
+
+fn dated_snapshot(protocol: Protocol, requested: &str, returned: &str) -> bool {
+    let Some(date) = returned
+        .strip_prefix(requested)
+        .and_then(|suffix| suffix.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let (year, month, day) = match (protocol, date.as_bytes()) {
+        (Protocol::Anthropic, [year @ .., m1, m2, d1, d2])
+            if requested.starts_with("claude-") && year.len() == 4 =>
+        {
+            (year, [*m1, *m2], [*d1, *d2])
+        }
+        (Protocol::Openai | Protocol::OpenaiResponses, [year @ .., b'-', m1, m2, b'-', d1, d2])
+            if requested.starts_with("gpt-") && year.len() == 4 =>
+        {
+            (year, [*m1, *m2], [*d1, *d2])
+        }
+        _ => return false,
+    };
+    let number = |bytes: &[u8]| {
+        bytes.iter().try_fold(0, |n, byte| {
+            byte.is_ascii_digit()
+                .then(|| n * 10 + u32::from(byte - b'0'))
+        })
+    };
+    let (Some(year), Some(month), Some(day)) = (number(year), number(&month), number(&day)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year >= 2020 && (1..=max_day).contains(&day)
 }
