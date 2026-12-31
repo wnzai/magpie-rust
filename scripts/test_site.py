@@ -318,6 +318,14 @@ class SiteRegressionTests(unittest.TestCase):
         ):
             self.assertIn(url, self.html, f"missing community/release link: {url}")
 
+    def test_static_oauth_copy_requires_login_then_session_service(self) -> None:
+        self.assertNotIn("for local plugin sign-in", self.html)
+        for match in re.finditer(r"plugin host serve --oauth", self.html):
+            context = self.html[max(0, match.start() - 140):match.end() + 140]
+            self.assertRegex(context, r"saved session|stored session")
+        self.assertIn("plugin host login to complete login", self.html)
+        self.assertIn("only loads the saved session and starts", self.html)
+
     def test_release_cards_keep_historical_links_and_facts_aligned(self) -> None:
         self.assertIn('docs/releases/v0.14.12.md', self.html)
         self.assertIn('docs/releases/v0.14.9.md', self.html)
