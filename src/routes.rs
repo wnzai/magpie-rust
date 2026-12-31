@@ -187,6 +187,27 @@ pub async fn classify_for_failover_with_model(
         return (response, reason, false);
     }
     let (response, peeked) = peek_error_body(response, idle_timeout).await;
+    // A validation message may mention an exceeded context budget. An
+    // explicit parameter error takes precedence over allowance keywords.
+    if status == 422
+        && let Some(body) = peeked.as_deref()
+        && let Ok(value) = serde_json::from_slice::<Value>(body)
+        && [
+            &value["error"]["code"],
+            &value["error"]["type"],
+            &value["detail"]["code"],
+            &value["code"],
+        ]
+        .iter()
+        .any(|field| {
+            matches!(
+                field.as_str(),
+                Some("invalid_parameter" | "unsupported_parameter" | "context_length_exceeded")
+            )
+        })
+    {
+        return (response, None, false);
+    }
     let text = peeked.as_deref().map(error_text);
     let quota = text.as_deref().is_some_and(|text| {
         (text.contains("budget") || text.contains("quota"))

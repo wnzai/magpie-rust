@@ -174,9 +174,12 @@ enum Fault {
     ServerError,
     BadGateway,
     Overloaded,
+    Overloaded529,
     SlowHeaders,
     NotFound,
     BadRequest,
+    TooLarge,
+    StreamError,
 }
 
 impl Fault {
@@ -194,9 +197,12 @@ impl Fault {
             Fault::ServerError => "500",
             Fault::BadGateway => "502",
             Fault::Overloaded => "503",
+            Fault::Overloaded529 => "529",
             Fault::SlowHeaders => "slow_headers",
             Fault::NotFound => "404",
             Fault::BadRequest => "400",
+            Fault::TooLarge => "413",
+            Fault::StreamError => "stream_error",
         }
     }
 }
@@ -270,7 +276,7 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
         ),
         (Fault::Bad422, _) => (
             422,
-            json!({"error": {"code": "invalid_parameter", "message": "invalid input"}}),
+            json!({"error": {"code": "invalid_parameter", "message": "max_tokens exceeds the context budget"}}),
         ),
         (Fault::ServerError, _) => (500, json!({"error": {"message": "internal error"}})),
         (Fault::BadGateway, _) => (502, json!({"error": {"message": "bad gateway"}})),
@@ -279,11 +285,20 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
             json!({"error": {"message": "The server is overloaded", "code": "server_is_overloaded"}}),
         ),
         (Fault::NotFound, _) => (404, json!({"detail": "Not Found"})),
+        (Fault::Overloaded529, _) => (529, json!({"error": {"type": "overloaded_error"}})),
+        (Fault::TooLarge, _) => (413, json!({"error": {"type": "request_too_large"}})),
         (Fault::BadRequest, _) => (
             400,
             json!({"error": {"message": "Unsupported parameter: 'frobnicate'.", "type": "invalid_request_error", "param": "frobnicate", "code": "unsupported_parameter"}}),
         ),
-        (Fault::Ok | Fault::SlowHeaders | Fault::Budget422Stream | Fault::Bad422Stream, _) => {
+        (
+            Fault::Ok
+            | Fault::StreamError
+            | Fault::SlowHeaders
+            | Fault::Budget422Stream
+            | Fault::Bad422Stream,
+            _,
+        ) => {
             unreachable!()
         }
     };
@@ -451,6 +466,12 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
             let fault = *f.lock().unwrap();
             match fault {
                 Fault::Ok => success(&path, &body, "sub-ok", kind == Kind::Codex),
+                Fault::StreamError => (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"),
+                )
+                    .into_response(),
                 Fault::Budget422Stream => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     [(header::CONTENT_TYPE, "text/event-stream")],
@@ -935,6 +956,7 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
         (Fault::Bad422, false, ""),
         (Fault::Budget422Stream, true, "quota_exhausted"),
         (Fault::Bad422Stream, false, ""),
+        (Fault::StreamError, false, ""),
     ] {
         let home = tempfile::tempdir().unwrap();
         let primary = spawn_subscription(Kind::Claude).await;
@@ -973,9 +995,14 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
         );
         let gw = Gateway::start(home.path(), &[]).await;
         let before = backup_hits.load(Ordering::SeqCst);
-        let stream = matches!(fault, Fault::Budget422Stream | Fault::Bad422Stream);
+        let stream = matches!(
+            fault,
+            Fault::Budget422Stream | Fault::Bad422Stream | Fault::StreamError
+        );
         let first = send(&gw, Route::Chat, "group/quota-422", stream).await;
-        assert_eq!(first.status, if expect_backup { 200 } else { 422 });
+        if !matches!(fault, Fault::StreamError) {
+            assert_eq!(first.status, if expect_backup { 200 } else { 422 });
+        }
         if expect_backup {
             assert_eq!(first.provider, "backup-key");
         }
@@ -1015,6 +1042,7 @@ async fn subscription_5xx_and_header_timeouts_move_to_the_api_key_member() {
         Fault::ServerError,
         Fault::BadGateway,
         Fault::Overloaded,
+        Fault::Overloaded529,
         Fault::SlowHeaders,
         Fault::NotFound,
     ]);
@@ -1027,7 +1055,7 @@ async fn subscription_5xx_and_header_timeouts_move_to_the_api_key_member() {
 /// subscription member: another member would refuse it the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_bad_request_does_not_move() {
-    let cases = all_cases(&[Fault::BadRequest]);
+    let cases = all_cases(&[Fault::BadRequest, Fault::TooLarge]);
     let m = build_matrix(&cases, None).await;
     let mut failures = Vec::new();
     for case in &cases {
@@ -1040,7 +1068,12 @@ async fn a_client_bad_request_does_not_move() {
         }
         let before = m.backup_hits.load(Ordering::SeqCst);
         let out = send(&m.gw, route, &format!("group/{name}"), stream).await;
-        if out.status != 400 || m.backup_hits.load(Ordering::SeqCst) != before {
+        let expected = if matches!(fault, Fault::TooLarge) {
+            413
+        } else {
+            400
+        };
+        if out.status != expected || m.backup_hits.load(Ordering::SeqCst) != before {
             failures.push(format!(
                 "{name}: status={} provider={:?} reason={:?}",
                 out.status, out.provider, out.reason
