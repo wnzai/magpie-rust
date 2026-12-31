@@ -6014,7 +6014,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             share::now_unix_ms().saturating_sub(req_started.elapsed().as_millis()),
                         );
                     }
-                    let mut scoped_rate_rest = false;
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
                         // A 429 that refuses only this model's quota pool cools
                         // down provider+model, so the account's other models keep
@@ -6038,8 +6037,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             )
                             .await;
                             response = replayed;
-                            model_scoped =
-                                peeked.is_some_and(|b| routes::model_scoped_limit(&b, &cand_model));
+                            model_scoped = peeked.is_some_and(|body| {
+                                routes::model_scoped_limit(&body, &cand_model)
+                                    || (cand_oauth.as_ref().is_some_and(|o| {
+                                        o.config.provider == oauth::OAuthProviderKind::Claude
+                                    }) && routes::claude_model_rate(&body, response.headers()))
+                            });
                         }
                         let ck = if model_scoped {
                             observability::model_cooldown_key(
@@ -6059,7 +6062,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             response.headers(),
                         );
                         if let Some(cd) = recorded {
-                            scoped_rate_rest = model_scoped;
                             paths::write_stderr_line(json!({
                                 "event": "account_cooldown",
                                 "key": cd.key,
@@ -6069,6 +6071,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 "model": cd.model,
                                 "retry_after_seconds": cd.retry_after_seconds,
                             }));
+                        } else if subscription_failover {
+                            // Rest the subscription before filtering the current
+                            // plan. Otherwise the next sibling is tried once on
+                            // an account-wide refusal with no Retry-After.
+                            cool_subscription_member(
+                                &state,
+                                &cand_provider_name,
+                                cand_key_slot,
+                                cand_ctx.account.as_deref(),
+                                cand_group_name.as_deref(),
+                                "http_429",
+                            );
                         }
                     }
 
@@ -6190,7 +6204,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             // A second subscription write would widen a model
                             // cooldown to the whole account.
                             if subscription_failover
-                                && !scoped_rate_rest
+                                && status_code != 429
                                 && !(status_code == 422 && reason == "quota_exhausted")
                             {
                                 cool_subscription_member(

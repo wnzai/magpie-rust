@@ -1674,3 +1674,57 @@ async fn responses_backup_never_raises_the_messages_budget_or_replays_an_empty_t
     }
     assert_eq!(primary.hits.load(Ordering::SeqCst), expected.len());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_limit_without_retry_after_skips_siblings_on_the_first_request() {
+    let home = tempfile::tempdir().unwrap();
+    let sub = spawn_subscription(Kind::Claude).await;
+    *sub.fault.lock().unwrap() = Fault::UsageLimit;
+    let (backup, hits) = spawn_backup().await;
+    import_oauth(
+        home.path(),
+        Kind::Claude,
+        "sub",
+        &base_url_for(Kind::Claude, sub.addr),
+        &format!("http://{}/token", sub.addr),
+        now_s() + 3600,
+    );
+    let path = home.path().join(".config/magpie-rust/magpie.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["providers"]["sub"]["models"] = json!(["first", "sibling"]);
+    fs::write(path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "backup",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{backup}"),
+            "--api-key",
+            "fixture",
+            "--models",
+            "other",
+        ],
+    );
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "team",
+            "models=sub/first,sub/sibling,backup/other",
+            "routing=failover",
+        ],
+    );
+    let gw = Gateway::start(home.path(), &[]).await;
+    for stream in [false, true] {
+        let out = send(&gw, Route::Messages, "group/team", stream).await;
+        assert_eq!(out.status, 200);
+        assert_eq!(out.provider, "backup");
+        assert_eq!(sub.hits.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}

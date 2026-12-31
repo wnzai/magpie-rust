@@ -405,6 +405,36 @@ pub async fn peek_error_body(
     )
 }
 
+/// Claude subscriptions can return a plain rate_limit_error for a single
+/// model. Shared usage windows and balance failures still affect the account.
+/// This inference does not apply to API keys or other OAuth providers.
+pub(crate) fn claude_model_rate(body: &[u8], headers: &reqwest::header::HeaderMap) -> bool {
+    static SHARED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"5.?hour|five.?hour|session|weekly|7.?day|seven.?day|usage limit|your limit",
+            r"|organization|overage|extra usage|credit|balance|budget|billing|quota",
+            r"|account|monthly|daily|spend|usage_limit|insufficient|[57] ?(?:小时|天)",
+        ))
+        .expect("static regex")
+    });
+    if let Some(claim) = headers.get("anthropic-ratelimit-unified-representative-claim")
+        && ["five_hour", "seven_day", "overage", "session", "weekly"]
+            .iter()
+            .any(|v| claim.as_bytes().eq_ignore_ascii_case(v.as_bytes()))
+    {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = &value["error"];
+    error["type"] == "rate_limit_error"
+        && error["code"].is_null()
+        && error["message"]
+            .as_str()
+            .is_some_and(|v| !v.trim().is_empty() && !SHARED.is_match(&v.to_lowercase()))
+}
+
 /// Says a 429 refusal is about one model's quota pool rather than the whole
 /// provider account, so only that provider+model should cool down.
 ///
@@ -513,6 +543,42 @@ mod tests {
         assert!(!validation_error(
             br#"data: {"error":{"code":"budget_exceeded","message":"invalid_parameter"}}"#
         ));
+    }
+
+    #[test]
+    fn claude_rate_does_not_spread_to_siblings_or_split_a_shared_quota() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let refusal = |message: &str| {
+            serde_json::to_vec(&json!({"error":{"type":"rate_limit_error","message":message}}))
+                .unwrap()
+        };
+        let plain = refusal("Rate limited. Please retry later.");
+        assert!(claude_model_rate(&plain, &headers));
+        for message in [
+            "5-hour usage limit",
+            "seven day",
+            "Weekly",
+            "session",
+            "extra usage",
+            "organization",
+            "Insufficient credits",
+            "budget exceeded",
+            "Your limit",
+            "已达到 5 小时的使用上限",
+            "",
+        ] {
+            assert!(!claude_model_rate(&refusal(message), &headers), "{message}");
+        }
+        for body in [b"{}".as_slice(),br#"{"error":{"type":"overloaded_error","message":"Rate limited"}}"#,br#"{"error":{"type":"rate_limit_error","code":"usage_limit","message":"Rate limited"}}"#] {
+            assert!(!claude_model_rate(body,&headers));
+        }
+        for claim in ["five_hour", "SEVEN_DAY", "session", "overage", "weekly"] {
+            headers.insert(
+                "anthropic-ratelimit-unified-representative-claim",
+                claim.parse().unwrap(),
+            );
+            assert!(!claude_model_rate(&plain, &headers));
+        }
     }
 
     #[test]
