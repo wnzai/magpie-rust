@@ -16,9 +16,9 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
-SITE_RELEASE_VERSION = "0.14.12"
+SITE_RELEASE_VERSION = "0.14.13"
 SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
-SITE_ANDROID_VC = "59"
+SITE_ANDROID_VC = "60"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
@@ -230,18 +230,31 @@ class SiteRegressionTests(unittest.TestCase):
             for key, terms in (
                 ("mRowKeysDesc", ("provider update",)),
                 ("mRowMiddlewareDesc", ("block-patterns", "guard on rules.json")),
-                ("mRowProvPluginsDesc", ("Magpie", "Chat Completions", "SSE")),
+                ("mRowProvPluginsDesc", ("plugin host login", "plugin host serve --oauth", "SSE")),
             ):
                 for term in terms:
                     self.assertIn(term, strings[key], f"{lang}.{key}")
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
-            for term in ("Claude", "Codex", "MCP", "Linux ARM64"):
+            for term in ("Codex", "0.14.13"):
                 self.assertIn(term, strings["chg0130Body"], lang)
-            self.assertRegex(strings["chg0127Title"], r"v0\.14\.(?:9|11)")
-            self.assertRegex(strings["linkReleaseNotesPrev"], r"v0\.14\.(?:9|11)")
-            for term in ("live-gateways/", "SIGKILL", "opencode.jsonc", "SHA256SUMS.txt", "OAuth"):
+            self.assertIn("v0.14.9", strings["chg0127Title"])
+            self.assertIn("v0.14.9", strings["linkReleaseNotesPrev"])
+            migration_terms = {
+                "en": "bridge failures", "zh-CN": "桥接失败", "zh-TW": "橋接失敗",
+                "ja": "ブリッジ失敗", "ko": "브리지 실패", "es": "fallos del puente",
+                "de": "Bridge-Fehler", "fr": "échecs du pont",
+            }
+            quota_terms = {"de": "HTTP-422"}
+            for term in (migration_terms[lang], "32 MiB", quota_terms.get(lang, "HTTP 422"), {"de": "Claude-Codes"}.get(lang, "Claude Code")):
                 self.assertIn(term, strings["chg0127Body"], lang)
-            for term in ("v0.14.6", "7.78 MiB", "8,154,656 B", "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", "8,168,253 B"):
+            baseline_terms = {
+                "en": "local baseline", "zh-CN": "本地基线", "zh-TW": "本機基線",
+                "ja": "ローカル基準", "ko": "로컬 기준", "es": "Base local",
+                "de": "Lokale macOS-arm64-Basis", "fr": "Base locale",
+            }
+            nums = {"de": ("8.154.656 B", "8.168.253 B"), "fr": ("8,154,656 B", "8,168,253 B")}
+            cli_bytes, dmg_bytes = nums.get(lang, ("8,154,656 B", "8,168,253 B"))
+            for term in (baseline_terms[lang], "v0.14.13", "7.78 MiB", cli_bytes, "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", dmg_bytes):
                 self.assertIn(term, strings["verifiedDetail"], lang)
 
     def test_429_503_example_simulation_markers_and_reversible_scope(self) -> None:
@@ -304,6 +317,22 @@ class SiteRegressionTests(unittest.TestCase):
             "https://github.com/wnzai/magpie-rust/discussions",
         ):
             self.assertIn(url, self.html, f"missing community/release link: {url}")
+
+    def test_static_oauth_copy_requires_login_then_session_service(self) -> None:
+        self.assertNotIn("for local plugin sign-in", self.html)
+        for match in re.finditer(r"plugin host serve --oauth", self.html):
+            context = self.html[max(0, match.start() - 140):match.end() + 140]
+            self.assertRegex(context, r"saved session|stored session")
+        self.assertIn("plugin host login to complete login", self.html)
+        self.assertIn("only loads the saved session and starts", self.html)
+
+    def test_release_cards_keep_historical_links_and_facts_aligned(self) -> None:
+        self.assertIn('docs/releases/v0.14.12.md', self.html)
+        self.assertIn('docs/releases/v0.14.9.md', self.html)
+        self.assertIn('v0.14.9 (historical)', self.html)
+        self.assertIn('request-body limit to 32 MiB', self.html)
+        self.assertIn('HTTP 422 quota members', self.html)
+        self.assertNotIn('MCP routing fixes', self.html)
 
     def test_macos_signing_guidance_in_every_language(self) -> None:
         # Check the meaning of the localized warnings, including the target of
@@ -415,8 +444,7 @@ class SiteRegressionTests(unittest.TestCase):
             f"magpie-rust-android-{tag}-vc{SITE_ANDROID_VC}-release.apk",
         ):
             self.assertIn(f'releases/download/{tag}/{asset}', self.html)
-        self.assertNotIn("releases/download/v0.14.11/", self.html)
-        self.assertNotIn("releases/download/v0.14.11/", self.html)
+        self.assertNotIn("releases/download/v0.14.12/", self.html)
 
     def test_internal_anchors_and_assembled_assets_exist(self) -> None:
         ids = set(re.findall(r'\bid="([^"]+)"', self.html))
@@ -460,6 +488,16 @@ class SiteRegressionTests(unittest.TestCase):
         self.assertNotIn("#1D4ED8", self.html)
         self.assertNotIn("sheenPass", self.html)
         self.assertNotIn("bandSweep", self.html)
+
+    def test_language_and_os_switches_refresh_release_card_and_badge(self) -> None:
+        self.assertIn("renderOsSelection();", self.js)
+        self.assertIn("renderMcpQuickStart();", self.js)
+        self.assertIn("badge.textContent = `${label} · v0.14.13`;", self.js)
+        bodies = [self.translations[lang]["chg0130Body"] for lang in LANGS]
+        for body in bodies:
+            self.assertIn("0.14.13", body)
+            self.assertNotIn("Nested routing and optional intent classification", body)
+        self.assertEqual(len(set(bodies)), len(bodies), "release card body must remain translated per language")
 
     def test_detect_os_handles_mobile_ipados_desktop_and_unknown(self) -> None:
         m = re.search(r"function detectOs\([^\)]*\)\s*\{[\s\S]*?\n\}", self.js)
