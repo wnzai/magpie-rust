@@ -1585,10 +1585,7 @@ async fn logged_proxy(State(state): State<Arc<Gateway>>, request: Request) -> Re
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let client = observability::normalize_client(&agent, ua.as_deref()).to_owned();
-    let task = task::identify(request.headers())
-        .ok()
-        .flatten()
-        .map(|(_, id)| id);
+    let task = task::label(request.headers()).ok().flatten();
     let response = gate::forward(Arc::clone(&state), request).await;
     if response
         .extensions()
@@ -1646,7 +1643,7 @@ impl Gateway {
         &self,
         method: &Method,
         uri: &str,
-        headers: &HeaderMap,
+        caller_scope: &[u8; 32],
         body: &Bytes,
         task: Option<&[u8; 32]>,
     ) -> Option<[u8; 32]> {
@@ -1654,7 +1651,7 @@ impl Gateway {
             digest(&[
                 method.as_str().as_bytes(),
                 uri.as_bytes(),
-                &task::credentials(headers),
+                caller_scope,
                 task.map_or(&[][..], |key| key.as_slice()),
                 body.as_ref(),
             ])
@@ -4198,8 +4195,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         guard.set_client(&client_name);
     }
 
-    let task_key = match task::identify(&parts.headers) {
-        Ok(key) => key,
+    let caller_scope = task::caller_scope(&parts.headers, authenticated_caller.as_ref());
+    let task_key = match task::label(&parts.headers) {
+        Ok(label) => label.map(|id| task::scoped_id(&caller_scope, id)),
         Err(()) => {
             let reason = "invalid_task_id";
             log(route, REJECTED, 0, 0, Some(reason));
@@ -4494,7 +4492,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let duplicate_key = state.duplicate_key(
         &parts.method,
         path,
-        &parts.headers,
+        &caller_scope,
         &body,
         task_key.as_ref().map(|(key, _)| key),
     );
