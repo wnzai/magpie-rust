@@ -437,7 +437,6 @@ function renderByAccount(map,providers){
     const trustedSlot=keyFormat && Number(keyFormat[1])<=Number(keyFormat[2])
       ? t("keySlot")+" "+Number(keyFormat[1])+"/"+Number(keyFormat[2])
       : shortFormat ? t("keySlot")+" "+Number(shortFormat[1]) : null;
-    const label=provider?provider+" · "+(trustedSlot||t("unslottedAccount")):t("unslottedAccount");
     const tot=tokOf(b),pct=pctW(Math.round((tot/max)*100));
     const attempts=Math.round(fin(b.upstream_attempts)??num(b.requests));
     const failoverCount=Math.round(num(b.failovers));
@@ -445,7 +444,7 @@ function renderByAccount(map,providers){
     const reqs=Math.round(clientRequests==null?Math.max(0,attempts-failoverCount):clientRequests);
     const fo=failoverCount>0?` · ${failoverCount} fo`:"";
     const detail=`${reqs} req · ${attempts} ${t("attempts")} · ${t("inShort")} ${fmtTok(b.input_tokens)} / ${t("outShort")} ${fmtTok(b.output_tokens)} · ${t("cacheReadShort")} ${fmtTok(b.cache_read_tokens)} / ${t("cacheWriteShort")} ${fmtTok(b.cache_write_tokens)}${fo} · ${cost(b)}`;
-    return `<div class="bar-row account-row"><span class="account-label"><span class="account-provider">${esc(provider||"")}</span><span class="account-slot">${esc(trustedSlot||t("unslottedAccount"))}</span></span><div class="meter"><span style="width:${pct}%"></span></div><span class="mono small muted" title="${esc(detail)}">${esc(detail)}</span></div>`;
+    return `<div class="bar-row account-row"><span class="account-label"><span class="account-provider">${esc(provider||"")}</span><span class="account-slot">${esc(provider&&trustedSlot?trustedSlot:t("unslottedAccount"))}</span></span><div class="meter"><span style="width:${pct}%"></span></div><span class="mono small muted" title="${esc(detail)}">${esc(detail)}</span></div>`;
   }).join("");
 }
 function renderBudgets(list){
