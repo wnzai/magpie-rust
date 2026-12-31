@@ -16,9 +16,9 @@ INDEX_HTML = SITE_DIR / "index.html"
 LANGUAGES_JS = SITE_DIR / "languages.js"
 
 LANGS = ("en", "zh-CN", "zh-TW", "ja", "ko", "es", "de", "fr")
-SITE_RELEASE_VERSION = "0.14.13"
+SITE_RELEASE_VERSION = "0.14.14"
 SITE_RELEASE_TAG = f"v{SITE_RELEASE_VERSION}"
-SITE_ANDROID_VC = "60"
+SITE_ANDROID_VC = "61"
 SITE_ANDROID_APK = f"magpie-rust-android-{SITE_RELEASE_TAG}-vc{SITE_ANDROID_VC}-release.apk"
 
 
@@ -235,7 +235,7 @@ class SiteRegressionTests(unittest.TestCase):
                 for term in terms:
                     self.assertIn(term, strings[key], f"{lang}.{key}")
             self.assertIn(SITE_RELEASE_TAG, strings["chg0130Title"])
-            for term in ("Codex", "0.14.13"):
+            for term in (SITE_RELEASE_TAG,):
                 self.assertIn(term, strings["chg0130Body"], lang)
             self.assertIn("v0.14.9", strings["chg0127Title"])
             self.assertIn("v0.14.9", strings["linkReleaseNotesPrev"])
@@ -254,7 +254,7 @@ class SiteRegressionTests(unittest.TestCase):
             }
             nums = {"de": ("8.154.656 B", "8.168.253 B"), "fr": ("8,154,656 B", "8,168,253 B")}
             cli_bytes, dmg_bytes = nums.get(lang, ("8,154,656 B", "8,168,253 B"))
-            for term in (baseline_terms[lang], "v0.14.13", "7.78 MiB", cli_bytes, "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", dmg_bytes):
+            for term in (baseline_terms[lang], SITE_RELEASE_TAG, "7.78 MiB", cli_bytes, "5.4 MiB", "12.3 MiB", "+62 µs", "+78 µs", "7.79 MiB", dmg_bytes):
                 self.assertIn(term, strings["verifiedDetail"], lang)
 
     def test_429_503_example_simulation_markers_and_reversible_scope(self) -> None:
@@ -327,7 +327,7 @@ class SiteRegressionTests(unittest.TestCase):
         self.assertIn("only loads the saved session and starts", self.html)
 
     def test_release_cards_keep_historical_links_and_facts_aligned(self) -> None:
-        self.assertIn('docs/releases/v0.14.12.md', self.html)
+        self.assertIn(f"docs/releases/{PREVIOUS_TAG}.md", self.html)
         self.assertIn('docs/releases/v0.14.9.md', self.html)
         self.assertIn('v0.14.9 (historical)', self.html)
         self.assertIn('request-body limit to 32 MiB', self.html)
@@ -444,7 +444,7 @@ class SiteRegressionTests(unittest.TestCase):
             f"magpie-rust-android-{tag}-vc{SITE_ANDROID_VC}-release.apk",
         ):
             self.assertIn(f'releases/download/{tag}/{asset}', self.html)
-        self.assertNotIn("releases/download/v0.14.12/", self.html)
+        self.assertNotIn(f"releases/download/{PREVIOUS_TAG}/", self.html)
 
     def test_internal_anchors_and_assembled_assets_exist(self) -> None:
         ids = set(re.findall(r'\bid="([^"]+)"', self.html))
@@ -492,10 +492,10 @@ class SiteRegressionTests(unittest.TestCase):
     def test_language_and_os_switches_refresh_release_card_and_badge(self) -> None:
         self.assertIn("renderOsSelection();", self.js)
         self.assertIn("renderMcpQuickStart();", self.js)
-        self.assertIn("badge.textContent = `${label} · v0.14.13`;", self.js)
+        self.assertIn("badge.textContent = `${label} · v0.14.14`;", self.js)
         bodies = [self.translations[lang]["chg0130Body"] for lang in LANGS]
         for body in bodies:
-            self.assertIn("0.14.13", body)
+            self.assertIn("0.14.14", body)
             self.assertNotIn("Nested routing and optional intent classification", body)
         self.assertEqual(len(set(bodies)), len(bodies), "release card body must remain translated per language")
 
