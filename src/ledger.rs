@@ -447,7 +447,6 @@ pub struct UsageEvent {
 impl UsageEvent {
     fn is_unpriced_usage(&self) -> bool {
         !self.priced
-            && (self.failover || (200..300).contains(&self.status))
             && (self.input_tokens > 0
                 || self.output_tokens > 0
                 || self.reported_total_tokens.unwrap_or(0) > 0)
@@ -2005,9 +2004,8 @@ impl UsageLedger {
         )
     }
 
-    /// A probe can be billed even if it fails to confirm the requested model
-    /// or receive a complete answer. Keep reported usage and avoid estimates.
-    pub(crate) fn record_probe_completion(
+    /// Probes and final HTTP errors can be billed. Never estimate missing counters.
+    pub(crate) fn record_reported_completion(
         &self,
         ctx: &RecordContext,
         status: u16,
@@ -5205,9 +5203,55 @@ mod tests {
     }
 
     #[test]
+    fn final_error_requires_complete_bounded_protocol_usage() {
+        use crate::usage::{Chunk, Report, Tokens};
+        use axum::{body::Bytes, http::StatusCode};
+
+        let ledger = Arc::new(UsageLedger::open(None));
+        let json = br#"{"usage":{"input_tokens":11}}"#;
+        let mut oversized = json.to_vec();
+        oversized.resize(crate::routes::MAX_ERROR_PEEK_BYTES + 1, b' ');
+        for (body, length, eof, failed) in [
+            (&json[..], None, false, false), // pending stream dropped by the client
+            (json, Some(json.len() as u64 + 1), true, false),
+            (json, None, true, true),
+            (&oversized, None, true, false),
+            (br#"{"usage":{"input_tokens":11}}junk"#, None, true, false),
+            (br#"{"usage":{"prompt_tokens":11}}"#, None, true, false),
+            (br#"{"usage":{"total_tokens":11}}"#, None, true, false),
+        ] {
+            let ctx = test_ctx("anthropic", None, "claude", None, None, None);
+            let mut report = Report::new(
+                "/v1/messages",
+                StatusCode::TOO_MANY_REQUESTS,
+                None,
+                length,
+                true,
+            )
+            .with_usage_ledger(ledger.clone(), ctx, Tokens::default());
+            report.observe(&Chunk::from(Bytes::copy_from_slice(body)));
+            if eof {
+                report.eof();
+            }
+            if failed {
+                report.failed();
+            }
+        }
+        let totals = ledger.snapshot().totals;
+        assert_eq!(totals.requests, 7);
+        assert_eq!(totals.errors, 7);
+        assert_eq!(totals.total_tokens(), 0);
+        assert_eq!(totals.estimated_requests, 0);
+        assert_eq!(totals.cost_usd, 0.0);
+    }
+
+    #[test]
     fn failed_attempt_usage_charges_provider_and_caller_without_estimates() {
+        use crate::usage::{Chunk, Report};
+        use axum::{body::Bytes, http::StatusCode};
+
         let dir = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+        let ledger = Arc::new(UsageLedger::open(Some(dir.path().to_path_buf())));
         let ctx = test_ctx(
             "anthropic",
             Some("pool"),
@@ -5231,6 +5275,34 @@ mod tests {
         assert_eq!(
             ledger.caller_window_usage("alice", 0),
             (90003, totals.cost_usd)
+        );
+        // A final refusal after the failed attempt charges only its own usage.
+        let mut report = Report::new(
+            "/v1/messages",
+            StatusCode::TOO_MANY_REQUESTS,
+            None,
+            None,
+            true,
+        )
+        .with_usage_ledger(ledger.clone(), ctx, crate::usage::Tokens::default());
+        report.observe(&Chunk::from(Bytes::from_static(
+            br#"{"usage":{"input_tokens":11}}"#,
+        )));
+        report.eof();
+        drop(report);
+        let combined = ledger.snapshot().totals;
+        assert_eq!(
+            (combined.requests, combined.failovers, combined.errors),
+            (2, 1, 2)
+        );
+        assert_eq!(combined.estimated_requests, 0);
+        assert_eq!(combined.output_tokens, 0);
+        assert_eq!(combined.cache_write_tokens, 90000);
+        assert!(combined.cost_usd > totals.cost_usd);
+        assert_eq!(ledger.provider_window_usage("anthropic", 0), 90014);
+        assert_eq!(
+            ledger.caller_window_usage("alice", 0),
+            (90014, combined.cost_usd)
         );
     }
 

@@ -6808,3 +6808,127 @@ async fn group_prunes_cooled_keys_before_trying_the_next_model() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn concurrent_final_errors_and_success_stream_charge_each_attempt_once() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let gate = Arc::new(tokio::sync::Barrier::new(4));
+    let app = Router::new().fallback(move |Json(body): Json<Value>| {
+        let gate = gate.clone();
+        async move {
+            gate.wait().await;
+            match body["model"].as_str().unwrap() {
+                "ok" => ([("content-type", "text/event-stream")], concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":3}}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                )).into_response(),
+                "billed" => (StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after","3"), ("x-usage-input-tokens","11"), ("x-usage-output-tokens","1")],
+                    Json(json!({"error":"limited","usage":{"input_tokens":6,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}))).into_response(),
+                "bridge" => (StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({"error":"limited","usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":4}}}))).into_response(),
+                _ => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"limited"}))).into_response(),
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let models = ["ok", "billed", "bridge", "missing"];
+    for model in models {
+        let protocol = if model == "bridge" {
+            "openai-responses"
+        } else {
+            "anthropic"
+        };
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                model,
+                "--protocol",
+                protocol,
+                "--base-url",
+                &base,
+                "--api-key",
+                "fixture",
+                "--models",
+                model,
+            ],
+            &[],
+        );
+        run_ok(
+            home.path(),
+            &[
+                "group",
+                "add",
+                model,
+                &format!("models={model}/{model}"),
+                "routing=failover",
+            ],
+            &[],
+        );
+    }
+    let gateway = RunningGateway::start(home.path(), &[], &[]).await;
+    let http = http_client();
+    let requests = models.map(|model| {
+        let request = http.post(gateway.url("/v1/messages")).json(&json!({
+            "model":format!("group/{model}"),"stream":model == "ok","max_tokens":16,
+            "messages":[{"role":"user","content":model}]
+        }));
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                if model == "ok" { 200 } else { 429 },
+                "{model}"
+            );
+            if model == "billed" {
+                assert_eq!(response.headers()["retry-after"], "3");
+            }
+            let text = response.text().await.unwrap();
+            if model == "ok" {
+                assert!(text.contains("message_stop"));
+            } else if model == "billed" {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap()["error"],
+                    "limited"
+                );
+            }
+        }
+    });
+    timeout(
+        Duration::from_secs(10),
+        futures_util::future::join_all(requests),
+    )
+    .await
+    .unwrap();
+    let quota = http
+        .get(gateway.url("/api/quota"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let totals = &quota["totals"];
+    assert_eq!(totals["client_requests"], 4);
+    assert_eq!(totals["upstream_attempts"], 4);
+    assert_eq!(totals["failovers"], 0);
+    assert_eq!(totals["status_429"], 3);
+    assert_eq!(totals["success"], 1);
+    assert_eq!(totals["estimated_requests"], 0);
+    assert_eq!(totals["input_tokens"], 21);
+    assert_eq!(totals["output_tokens"], 3);
+    assert_eq!(totals["cache_read_tokens"], 7);
+    assert_eq!(totals["cache_write_tokens"], 2);
+    for (model, input) in models.into_iter().zip([3, 11, 7, 0]) {
+        assert_eq!(
+            quota["by_provider"][model]["input_tokens"], input,
+            "{model}"
+        );
+    }
+    server.abort();
+}

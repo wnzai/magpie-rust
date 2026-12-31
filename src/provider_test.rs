@@ -317,7 +317,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
             "upstream_model_unconfirmed"
         }))
         .or(over_limit.then_some("upstream_output_limit_exceeded"));
-    let usage = ledger.record_probe_completion(
+    let usage = ledger.record_reported_completion(
         &ctx,
         observation.status,
         error.is_some(),
