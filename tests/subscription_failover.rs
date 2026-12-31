@@ -902,7 +902,17 @@ async fn run_cases(m: &Matrix, cases: &[Case]) -> Vec<String> {
         }
         *up.fault.lock().unwrap() = Fault::Ok;
         let cooled = cooldown_keys(&m.gw).await;
-        let entry = cooled.iter().find(|(k, _)| *k == name);
+        let expected_key = if kind == Kind::Gemini && fault == Fault::UsageLimit {
+            if cooled.iter().any(|(k, _)| *k == name) {
+                failures.push(format!(
+                    "{name}: model limit also cooled the entire account"
+                ));
+            }
+            format!("{name}/{SUB_MODEL}")
+        } else {
+            name.clone()
+        };
+        let entry = cooled.iter().find(|(k, _)| *k == expected_key);
         let before = up.hits.load(Ordering::SeqCst);
         let again = send(&m.gw, route, &format!("group/{name}"), stream).await;
         let asked = up.hits.load(Ordering::SeqCst) - before;

@@ -2350,6 +2350,12 @@ async fn same_protocol_invalid_json_and_empty_body_rejected_locally_without_upst
 // 429 still cools down every model.
 #[tokio::test]
 async fn model_scoped_429_cools_only_that_model_and_account_wide_429_cools_all() {
+    for timed in [true, false] {
+        check_model_rest(timed).await;
+    }
+}
+
+async fn check_model_rest(timed: bool) {
     let home = tempfile::tempdir().unwrap();
     let pool_hits = Arc::new(Mutex::new(Vec::<String>::new()));
     let account_wide = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2364,7 +2370,9 @@ async fn model_scoped_429_cools_only_that_model_and_account_wide_429_cools_all()
                 let model = body["model"].as_str().unwrap_or_default().to_owned();
                 hits.lock().unwrap().push(model.clone());
                 let mut h = HeaderMap::new();
-                h.insert("retry-after", HeaderValue::from_static("60"));
+                if timed || wide.load(Ordering::SeqCst) {
+                    h.insert("retry-after", HeaderValue::from_static("60"));
+                }
                 if wide.load(Ordering::SeqCst) {
                     return (
                         StatusCode::TOO_MANY_REQUESTS,

@@ -6004,12 +6004,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     state
                         .rate_limits
                         .observe_headers(&obs_provider, response.headers());
+                    let mut scoped_rate_rest = false;
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
                         // A 429 that refuses only this model's quota pool cools
                         // down provider+model, so the account's other models keep
                         // serving (yetone/magpie#11935). The body is replayed.
                         let mut model_scoped = false;
-                        if response.headers().contains_key("retry-after")
+                        // A small JSON refusal may name just one model without
+                        // giving a retry time. Don't stall failover on a stream
+                        // or an unbounded body to discover that hint.
+                        let timed = response.headers().contains_key("retry-after");
+                        let small_json = is_group
+                            && response.content_length().is_some_and(|len| len <= 65536)
+                            && is_json_media_type(&response_media_type(response.headers()));
+                        if (timed || small_json)
                             && !cand_model.is_empty()
                             && !response_media_type(response.headers())
                                 .starts_with("text/event-stream")
@@ -6032,14 +6040,31 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         } else {
                             observability::cooldown_key(&obs_provider, cand_key_slot)
                         };
-                        if let Some(cd) = state.cooldowns.record_429(
+                        let recorded = state.cooldowns.record_429(
                             &ck,
                             &obs_provider,
                             cand_ctx.account.as_deref(),
                             cand_group_name.as_deref(),
                             model_scoped.then_some(cand_model.as_str()),
                             response.headers(),
-                        ) {
+                        );
+                        // Mirror Magpie's initial one-minute rest for a named
+                        // model. Never guess an account-wide limit here.
+                        let recorded = recorded.or_else(|| {
+                            (!timed && model_scoped).then(|| {
+                                state.cooldowns.record_failure(
+                                    &ck,
+                                    &obs_provider,
+                                    cand_ctx.account.as_deref(),
+                                    cand_group_name.as_deref(),
+                                    Some(&cand_model),
+                                    "http_429",
+                                    60_000,
+                                )
+                            })
+                        });
+                        if let Some(cd) = recorded {
+                            scoped_rate_rest = model_scoped;
                             paths::write_stderr_line(json!({
                                 "event": "account_cooldown",
                                 "key": cd.key,
@@ -6167,9 +6192,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             allow_5xx_replay
                         };
                         if can_failover {
-                            // The 422 quota path already recorded the correct scope.
-                            // A second subscription write would cool the whole account.
+                            // A second subscription write would widen a model
+                            // cooldown to the whole account.
                             if subscription_failover
+                                && !scoped_rate_rest
                                 && !(status_code == 422 && reason == "quota_exhausted")
                             {
                                 cool_subscription_member(
