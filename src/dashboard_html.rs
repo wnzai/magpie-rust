@@ -75,6 +75,9 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 .tag{display:inline-flex;align-items:center;padding:.1rem .44rem;border-radius:999px;font:600 .68rem var(--mono);background:var(--track);color:var(--muted);margin-right:.22rem;white-space:nowrap}
 .tag.ok{background:var(--ok-bg);color:var(--ok)}.tag.warn{background:var(--warn-bg);color:var(--warn)}.tag.err{background:var(--err-bg);color:var(--err)}.tag.blue{background:var(--blue-bg);color:var(--blue)}
 .bar-row>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.account-row>span:last-child{white-space:normal;overflow-wrap:anywhere;min-width:0}
+.account-label{display:flex;align-items:baseline;gap:.35rem;min-width:0;flex-wrap:wrap}.account-provider{min-width:0;overflow-wrap:anywhere}.account-slot{white-space:nowrap;flex:none;color:var(--text)}
+@media(max-width:768px){.account-row{grid-template-columns:minmax(0,1fr);gap:.26rem;margin:.72rem 0}.account-row>span:first-child,.account-row>span:last-child{max-width:none;white-space:normal;overflow-wrap:anywhere}.account-row .meter{grid-row:2;grid-column:1/-1}}
 .alerts,.alert,.kpi{min-width:0;overflow-wrap:anywhere}
 #cooldowns{display:flex;gap:.5rem;flex-wrap:wrap}
 #cooldowns:empty,#alerts:empty,#serving-pill:empty,#gate-pill:empty,#gate-banner:empty{display:none}
@@ -436,11 +439,13 @@ function renderByAccount(map,providers){
       : shortFormat ? t("keySlot")+" "+Number(shortFormat[1]) : null;
     const label=provider?provider+" · "+(trustedSlot||t("unslottedAccount")):t("unslottedAccount");
     const tot=tokOf(b),pct=pctW(Math.round((tot/max)*100));
-    const reqs=Math.round(fin(b.client_requests)??num(b.requests));
     const attempts=Math.round(fin(b.upstream_attempts)??num(b.requests));
-    const fo=num(b.failovers)>0?` · ${Math.round(num(b.failovers))} fo`:"";
+    const failoverCount=Math.round(num(b.failovers));
+    const clientRequests=fin(b.client_requests);
+    const reqs=Math.round(clientRequests==null?Math.max(0,attempts-failoverCount):clientRequests);
+    const fo=failoverCount>0?` · ${failoverCount} fo`:"";
     const detail=`${reqs} req · ${attempts} ${t("attempts")} · ${t("inShort")} ${fmtTok(b.input_tokens)} / ${t("outShort")} ${fmtTok(b.output_tokens)} · ${t("cacheReadShort")} ${fmtTok(b.cache_read_tokens)} / ${t("cacheWriteShort")} ${fmtTok(b.cache_write_tokens)}${fo} · ${cost(b)}`;
-    return `<div class="bar-row"><span title="${esc(label)}">${esc(label)}</span><div class="meter"><span style="width:${pct}%"></span></div><span class="mono small muted" title="${esc(detail)}">${esc(detail)}</span></div>`;
+    return `<div class="bar-row account-row"><span class="account-label"><span class="account-provider">${esc(provider||"")}</span><span class="account-slot">${esc(trustedSlot||t("unslottedAccount"))}</span></span><div class="meter"><span style="width:${pct}%"></span></div><span class="mono small muted" title="${esc(detail)}">${esc(detail)}</span></div>`;
   }).join("");
 }
 function renderBudgets(list){
