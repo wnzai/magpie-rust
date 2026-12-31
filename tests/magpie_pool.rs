@@ -225,7 +225,7 @@ async fn messages_to_responses_effort_follows_each_targets_catalog() {
             "chain",
             "primary/original,limited/shared,narrow/shared,unlisted/shared,last/shared",
         ),
-        ("blocked", "primary/original,narrow/shared,unlisted/shared"),
+        ("blocked", "primary/original,narrow/shared"),
     ] {
         run_ok(
             home.path(),
@@ -279,8 +279,6 @@ async fn messages_to_responses_effort_follows_each_targets_catalog() {
     for (model, effort, code) in [
         ("last/other", "max", "unsupported_messages_effort"),
         ("last/shared", "unknown", "unsupported_messages_effort"),
-        ("unlisted/shared", "xhigh", "unverified_messages_effort"),
-        ("unlisted/shared", "max", "unverified_messages_effort"),
     ] {
         let rejected = send(model, Some(effort), true, false).await.unwrap();
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
@@ -290,17 +288,27 @@ async fn messages_to_responses_effort_follows_each_targets_catalog() {
         );
         assert!(take_attempts().is_empty());
     }
+    for effort in ["xhigh", "max"] {
+        let accepted = send("unlisted/shared", Some(effort), true, false)
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(
+            take_attempts(),
+            [hit("/unlisted/v1/responses", "shared", Some(effort), false)]
+        );
+    }
 
     for (effort, adaptive, stream) in [("xhigh", true, true), ("max", false, false)] {
         let fallback = send("group/chain", Some(effort), adaptive, stream)
             .await
             .unwrap();
         assert_eq!(fallback.status(), StatusCode::OK);
-        assert_eq!(fallback.headers()["x-magpie-provider"], "last");
+        assert_eq!(fallback.headers()["x-magpie-provider"], "unlisted");
         assert_eq!(fallback.headers()["x-magpie-failover-reason"], "http_429");
         assert_eq!(
             fallback.headers()["x-magpie-skipped-targets"],
-            "narrow:unsupported_messages_effort,unlisted:unverified_messages_effort"
+            "narrow:unsupported_messages_effort"
         );
         if stream {
             assert!(
@@ -318,7 +326,7 @@ async fn messages_to_responses_effort_follows_each_targets_catalog() {
             [
                 hit("/primary/v1/messages", "original", Some(effort), stream),
                 hit("/limited/v1/responses", "shared", Some(effort), stream),
-                hit("/last/v1/responses", "shared", Some(effort), stream),
+                hit("/unlisted/v1/responses", "shared", Some(effort), stream),
             ]
         );
     }
@@ -329,7 +337,7 @@ async fn messages_to_responses_effort_follows_each_targets_catalog() {
     assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         blocked.headers()["x-magpie-failover-skipped"],
-        "backup_skipped:narrow:unsupported_messages_effort,unlisted:unverified_messages_effort"
+        "backup_skipped:narrow:unsupported_messages_effort"
     );
     assert_eq!(
         take_attempts(),
@@ -1934,7 +1942,7 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
                 assert!(matches!(
                     v["reasoning_effort"].as_str(),
                     Some("high" | "xhigh")
-                ));
+                ), "{v}");
                 assert!(v.get("thinking").is_none());
                 assert!(v.get("metadata").is_none());
                 assert!(v.get("context_management").is_none());

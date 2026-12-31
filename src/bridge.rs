@@ -1341,9 +1341,18 @@ fn messages_to_responses_effort<'a>(
 ) -> Result<Option<&'a str>, BridgeReject> {
     let explicit = anthropic_output_effort(request.get("output_config"))?
         .map(|effort| {
-            effort.as_str().filter(|s| !s.trim().is_empty()).ok_or((
+            let value = effort.as_str().filter(|s| !s.trim().is_empty()).ok_or((
                 "invalid_messages_request",
                 "output_config.effort must be a non-empty string",
+            ))?;
+            matches!(
+                value,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+            .then_some(value)
+            .ok_or((
+                "unsupported_messages_effort",
+                "OpenAI Responses does not define this reasoning effort level",
             ))
         })
         .transpose()?;
@@ -1366,7 +1375,13 @@ fn messages_to_responses_effort<'a>(
         )),
         // Keep the existing Responses bridge contract for models whose
         // catalog has no reasoning information.
-        None if matches!(effort, "low" | "medium" | "high") => Ok(Some(effort)),
+        None if matches!(
+            effort,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        ) =>
+        {
+            Ok(Some(effort))
+        }
         None => Err((
             "unverified_messages_effort",
             "Save a Responses model catalog that explicitly advertises this reasoning effort, or choose another target",
@@ -6201,7 +6216,7 @@ mod tests {
         let declared = crate::model_caps::ModelCaps::from_row(&json!({
             "supported_reasoning_levels": [
                 {"effort":"low"}, {"effort":"medium"}, {"effort":"high"},
-                {"effort":"xhigh"}, {"effort":"max"}, {"effort":"ultra"}
+                {"effort":"xhigh"}, {"effort":"max"}
             ]
         }))
         .unwrap();
@@ -6221,26 +6236,24 @@ mod tests {
                 if !thinking.is_null() {
                     request["thinking"] = thinking;
                 }
-                for effort in ["low", "medium", "high", "xhigh", "max", "ultra"] {
+                for effort in ["low", "medium", "high", "xhigh", "max"] {
                     request["output_config"] = json!({"effort":effort});
                     let expected = Some(json!({"effort": effort, "summary": "auto"}));
                     assert_eq!(
                         convert(request.clone(), Some(&declared)),
                         Ok(expected.clone())
                     );
-                    if matches!(effort, "low" | "medium" | "high") {
-                        assert_eq!(convert(request.clone(), None), Ok(expected));
-                    } else {
-                        assert_eq!(
-                            convert(request.clone(), None).unwrap_err().0,
-                            "unverified_messages_effort"
-                        );
-                    }
+                    assert_eq!(convert(request.clone(), None), Ok(expected));
                     assert_eq!(
                         convert(request.clone(), Some(&denied)).unwrap_err().0,
                         "unsupported_messages_effort"
                     );
                 }
+                request["output_config"] = json!({"effort":"ultra"});
+                assert_eq!(
+                    convert(request.clone(), Some(&declared)).unwrap_err().0,
+                    "unsupported_messages_effort"
+                );
                 request["output_config"] = json!({"effort":"unknown"});
                 assert_eq!(
                     convert(request.clone(), Some(&declared)).unwrap_err().0,
