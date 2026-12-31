@@ -2053,6 +2053,22 @@ impl<'de> de::Deserialize<'de> for ResponsesEventScan<'de> {
     }
 }
 
+/// Returns the payload of a frame containing only one data line. Keeping this
+/// common case out of the field iterator also avoids scanning large payloads
+/// byte by byte just to locate their final newline.
+fn single_data_line(fields: &[u8]) -> Option<&[u8]> {
+    let value = fields.strip_prefix(b"data:")?;
+    let end = value
+        .iter()
+        .rposition(|&b| !matches!(b, b'\r' | b'\n'))
+        .map_or(0, |i| i + 1);
+    let value = &value[..end];
+    if value.contains(&b'\r') || value.contains(&b'\n') {
+        return None;
+    }
+    Some(value.strip_prefix(b" ").unwrap_or(value))
+}
+
 fn finish_event(
     event: Bytes,
     mode: Mode,
@@ -2062,33 +2078,34 @@ fn finish_event(
     responses: &mut ResponsesState,
     report_error: &impl Fn(&'static str),
 ) -> io::Result<Chunk> {
-    // Fast path: avoid heap allocation when an SSE event carries a single `data:` line.
-    let mut data: Option<Cow<'_, [u8]>> = None;
-    let mut event_name = None;
     let fields = event.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&event);
-    for line in fields.split(|byte| matches!(byte, b'\r' | b'\n')) {
-        if let Some(value) = line.strip_prefix(b"event:") {
-            let trimmed = value.strip_prefix(b" ").unwrap_or(value);
-            match std::str::from_utf8(trimmed) {
-                Ok(name) => event_name = Some(name),
-                Err(_) => {
-                    let reason = if mode == Mode::Responses {
-                        "invalid_responses_sse"
-                    } else {
-                        "invalid_sse_utf8"
-                    };
-                    report_error(reason);
-                    return Err(io::Error::other(reason));
+    let mut event_name = None;
+    let mut data = single_data_line(fields).map(Cow::Borrowed);
+    if data.is_none() {
+        for line in fields.split(|byte| matches!(byte, b'\r' | b'\n')) {
+            if let Some(value) = line.strip_prefix(b"event:") {
+                let trimmed = value.strip_prefix(b" ").unwrap_or(value);
+                match std::str::from_utf8(trimmed) {
+                    Ok(name) => event_name = Some(name),
+                    Err(_) => {
+                        let reason = if mode == Mode::Responses {
+                            "invalid_responses_sse"
+                        } else {
+                            "invalid_sse_utf8"
+                        };
+                        report_error(reason);
+                        return Err(io::Error::other(reason));
+                    }
                 }
-            }
-        } else if let Some(value) = line.strip_prefix(b"data:") {
-            let trimmed = value.strip_prefix(b" ").unwrap_or(value);
-            match &mut data {
-                None => data = Some(Cow::Borrowed(trimmed)),
-                Some(existing) => {
-                    let buf = existing.to_mut();
-                    buf.push(b'\n');
-                    buf.extend_from_slice(trimmed);
+            } else if let Some(value) = line.strip_prefix(b"data:") {
+                let trimmed = value.strip_prefix(b" ").unwrap_or(value);
+                match &mut data {
+                    None => data = Some(Cow::Borrowed(trimmed)),
+                    Some(existing) => {
+                        let buf = existing.to_mut();
+                        buf.push(b'\n');
+                        buf.extend_from_slice(trimmed);
+                    }
                 }
             }
         }
