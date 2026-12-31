@@ -144,6 +144,82 @@ pub struct Recent {
     tx: broadcast::Sender<TraceEvent>,
 }
 
+#[derive(Default)]
+pub struct InFlightTracker {
+    active: Mutex<BTreeMap<u64, (String, String)>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+pub struct InFlightGuard {
+    tracker: Arc<InFlightTracker>,
+    id: u64,
+}
+
+impl InFlightGuard {
+    pub fn set_client(&self, client: &str) {
+        if let Some((_, current)) = self
+            .tracker
+            .active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .get_mut(&self.id)
+        {
+            *current = client.to_owned();
+        }
+    }
+
+    pub fn set_provider(&self, provider: &str) {
+        if let Some((current, _)) = self
+            .tracker
+            .active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .get_mut(&self.id)
+        {
+            *current = provider.to_owned();
+        }
+    }
+}
+
+impl InFlightTracker {
+    pub fn enter(self: &Arc<Self>, provider: &str, client: &str) -> InFlightGuard {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .insert(id, (provider.to_owned(), client.to_owned()));
+        InFlightGuard {
+            tracker: Arc::clone(self),
+            id,
+        }
+    }
+
+    pub fn snapshot(&self) -> (usize, Value) {
+        let active = self.active.lock().expect("in-flight tracker poisoned");
+        let mut providers = BTreeMap::<String, usize>::new();
+        let mut clients = BTreeMap::<String, usize>::new();
+        for (provider, client) in active.values() {
+            *providers.entry(provider.clone()).or_default() += 1;
+            *clients.entry(client.clone()).or_default() += 1;
+        }
+        let total = active.len();
+        (
+            total,
+            json!({"by_provider": providers, "by_client": clients}),
+        )
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.tracker
+            .active
+            .lock()
+            .expect("in-flight tracker poisoned")
+            .remove(&self.id);
+    }
+}
+
 struct TraceLog {
     // The response Report completes these on drop, including client disconnects.
     pending: BTreeMap<u64, TraceEntry>,
@@ -202,6 +278,30 @@ pub fn flags_for_rejection(reason: Option<&str>) -> Vec<String> {
 }
 
 impl Recent {
+    /// Number of requests that have started but have not published a terminal
+    /// trace yet. This includes streaming responses and remains accurate when
+    /// the client disconnects because the response report completes on drop.
+    #[allow(dead_code)]
+    pub fn in_flight(&self) -> usize {
+        self.log.lock().expect("request log poisoned").pending.len()
+    }
+
+    /// Counts pending requests by routed provider and normalized client. Keys
+    /// are display-safe names already present in trace metadata.
+    #[allow(dead_code)]
+    pub fn in_flight_breakdown(&self) -> Value {
+        let log = self.log.lock().expect("request log poisoned");
+        let mut providers = BTreeMap::<String, usize>::new();
+        let mut clients = BTreeMap::<String, usize>::new();
+        for entry in log.pending.values() {
+            *providers
+                .entry(entry.provider.as_deref().unwrap_or("unrouted").to_owned())
+                .or_default() += 1;
+            *clients.entry(entry.client.clone()).or_default() += 1;
+        }
+        json!({"by_provider": providers, "by_client": clients})
+    }
+
     /// Track a request until its response report is dropped, or publish a trace
     /// immediately when there is no response report (for example a rejection).
     pub fn push_trace(&self, start: TraceStart, broadcast_now: bool) -> u64 {
@@ -740,6 +840,7 @@ pub async fn handler(
     let config = &state.config;
     let now = crate::share::now_unix_ms();
     let (requests, latency) = state.requests.json();
+    let (in_flight, in_flight_breakdown) = state.in_flight.snapshot();
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
     let (mut usage_ledger, usage_windows, burn_rate) =
@@ -795,6 +896,8 @@ pub async fn handler(
         "latency": latency,
         "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes),
         "recent_requests": requests,
+        "in_flight": in_flight,
+        "in_flight_breakdown": in_flight_breakdown,
         "renew_idle":state.config.renew_idle,
         "providers": status_providers_live(&registry, Some(&state.oauth)),
         "groups": registry.groups_public_json(),
@@ -872,6 +975,7 @@ pub async fn quota_handler(
     };
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
+    let (in_flight, in_flight_breakdown) = state.in_flight.snapshot();
     let burn_rate = state
         .usage_ledger
         .burn_rate(&registry, &upstream_quotas, now);
@@ -908,6 +1012,8 @@ pub async fn quota_handler(
         "upstream_quotas": upstream_quotas,
         "rate_limits": rate_limits,
         "cooldowns": cooldowns,
+        "in_flight": in_flight,
+        "in_flight_breakdown": in_flight_breakdown,
         "slow_members": state.slow.snapshot(),
         "budgets": budgets,
         "oauth_providers": oauth_providers,
@@ -1457,6 +1563,51 @@ mod tests {
             },
             false,
         )
+    }
+
+    #[test]
+    fn in_flight_counts_pending_traces_and_returns_to_zero_on_completion() {
+        let recent = Recent::default();
+        assert_eq!(recent.in_flight(), 0);
+        let first = pending_trace(&recent);
+        let second = pending_trace(&recent);
+        assert_eq!(recent.in_flight(), 2);
+        finish(&recent, first);
+        assert_eq!(recent.in_flight(), 1);
+        finish(&recent, second);
+        assert_eq!(recent.in_flight(), 0);
+    }
+
+    #[test]
+    fn in_flight_breakdown_is_safe_and_tracks_provider_and_client() {
+        let recent = Recent::default();
+        let seq = recent.push_trace(
+            TraceStart {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                client: "Codex".into(),
+                agent: "codex".into(),
+                request_model: Some("model".into()),
+                provider: Some("provider-a".into()),
+                routed_model: Some("model".into()),
+                account: Some("acct".into()),
+                group: Some("group".into()),
+                status: 200,
+                ttfb_ms: 1.0,
+                reason: None,
+                task: None,
+                failover_from: None,
+                failover_reason: None,
+                flags: Vec::new(),
+            },
+            false,
+        );
+        let breakdown = recent.in_flight_breakdown();
+        assert_eq!(breakdown["by_provider"]["provider-a"], 1);
+        assert_eq!(breakdown["by_client"]["Codex"], 1);
+        assert!(!breakdown.to_string().contains("acct"));
+        finish(&recent, seq);
+        assert_eq!(recent.in_flight_breakdown()["by_provider"], json!({}));
     }
 
     fn finish(recent: &Recent, seq: u64) {

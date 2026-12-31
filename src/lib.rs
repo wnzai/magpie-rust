@@ -634,6 +634,7 @@ struct Gateway {
     tasks: Arc<task::Ledger>,
     recent: Mutex<DuplicateTracker>,
     requests: Arc<status::Recent>,
+    in_flight: Arc<status::InFlightTracker>,
     rate_limits: Arc<observability::RateLimitStore>,
     cooldowns: Arc<observability::CooldownStore>,
     slow: Arc<slow::Store>,
@@ -1161,6 +1162,7 @@ async fn serve(
         tasks: Arc::default(),
         recent: Mutex::new(DuplicateTracker::default()),
         requests: Arc::new(status::Recent::default()),
+        in_flight: Arc::new(status::InFlightTracker::default()),
         rate_limits: Arc::new(observability::RateLimitStore::default()),
         cooldowns: Arc::new(observability::CooldownStore::default()),
         history: Mutex::default(),
@@ -3911,6 +3913,9 @@ fn enter_route_groups(
 
 async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response {
     let req_started = Instant::now();
+    // Register before body parsing, upstream I/O, or failover. The guard is
+    // transferred to the response report for streaming lifetime ownership.
+    let mut in_flight_guard = Some(state.in_flight.enter("routing", "Generic"));
     let (parts, body) = request.into_parts();
     let raw_route = parts.uri.path();
     let (path_agent, route) = strip_agent_prefix(raw_route);
@@ -4052,6 +4057,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .map(str::to_owned);
     let client_name =
         observability::normalize_client(&resolved_agent, user_agent.as_deref()).to_owned();
+    if let Some(guard) = &in_flight_guard {
+        guard.set_client(&client_name);
+    }
 
     let task_key = match task::identify(&parts.headers) {
         Ok(key) => key,
@@ -5170,6 +5178,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if is_group {
                 tried_members.insert((cand_provider_name.clone(), cand_model.clone()));
                 group_members = tried_members.len();
+            }
+            if let Some(guard) = &in_flight_guard {
+                guard.set_provider(&cand_provider_name);
             }
             let req = state
                 .client
@@ -6499,6 +6510,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let next = next_usable.map(|(_, url)| url);
             attempts += 1;
             local_attempts += 1;
+            if let Some(guard) = &in_flight_guard {
+                guard.set_provider(&target.origin().ascii_serialization());
+            }
             // Re-evaluate every attempt, including bridge and fallback targets.
             let ua = direct_user_agent(&reg_snap, target, caller_ua.as_ref());
             req_headers.remove(header::USER_AGENT);
@@ -7256,6 +7270,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 },
                 false,
             );
+            if let Some(guard) = &in_flight_guard {
+                guard.set_provider(&ledger_ctx.provider);
+            }
             let mut report = usage::Report::new(
                 route,
                 status,
@@ -7264,6 +7281,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 false,
             )
             .with_started(req_started)
+            .with_inflight_guard(in_flight_guard.take())
             .with_trace(Arc::clone(&state.requests), trace_seq)
             .with_usage_ledger(
                 Arc::clone(&state.usage_ledger),
@@ -7551,6 +7569,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     },
                     false,
                 );
+                if let Some(guard) = &in_flight_guard {
+                    guard.set_provider(&ledger_ctx.provider);
+                }
                 let mut report = usage::Report::new(
                     route,
                     status,
@@ -7559,6 +7580,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     false,
                 )
                 .with_started(req_started)
+                .with_inflight_guard(in_flight_guard.take())
                 .with_trace(Arc::clone(&state.requests), trace_seq)
                 .with_usage_ledger(
                     Arc::clone(&state.usage_ledger),
@@ -7649,6 +7671,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     },
                     false,
                 );
+                if let Some(guard) = &in_flight_guard {
+                    guard.set_provider(&ledger_ctx.provider);
+                }
                 let mut report = usage::Report::new(
                     route,
                     status,
@@ -7657,6 +7682,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     inspect_json,
                 )
                 .with_started(req_started)
+                .with_inflight_guard(in_flight_guard.take())
                 .with_trace(Arc::clone(&state.requests), trace_seq)
                 .with_usage_ledger(
                     Arc::clone(&state.usage_ledger),

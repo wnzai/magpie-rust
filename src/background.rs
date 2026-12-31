@@ -2211,12 +2211,23 @@ pub fn run(
             } else {
                 (None, false)
             };
+            let live_status = status.clone();
             let mut data = status.unwrap_or_else(|| {
                 let pid_val = managed_fallback
                     .as_ref()
                     .map_or(Value::Null, |info| json!(info.pid));
                 json!({"pid":pid_val,"upstreams":[],"failover_count":0,"recent_requests":[],"cooldowns":[]})
             });
+            if let Some(live) = live_status.as_ref() {
+                data["in_flight"] = live.get("in_flight").cloned().unwrap_or_else(|| json!(0));
+                data["in_flight_breakdown"] = live
+                    .get("in_flight_breakdown")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"by_provider": {}, "by_client": {}}));
+            } else {
+                data["in_flight"] = json!(0);
+                data["in_flight_breakdown"] = json!({"by_provider": {}, "by_client": {}});
+            }
             if !running && let Some(reg) = &reg_for_share {
                 data["providers"] = json!(crate::status::status_providers(reg));
             }
@@ -2284,6 +2295,34 @@ pub fn run(
                 }
                 if let Some(notice) = data["stale_cleanup_notice"].as_str() {
                     println!("  · {notice}");
+                }
+                println!(
+                    "In-flight requests: {}",
+                    data["in_flight"].as_u64().unwrap_or(0)
+                );
+                if let Some(map) = data["in_flight_breakdown"]["by_provider"]
+                    .as_object()
+                    .filter(|m| !m.is_empty())
+                {
+                    println!(
+                        "  by provider: {}",
+                        map.iter()
+                            .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                if let Some(map) = data["in_flight_breakdown"]["by_client"]
+                    .as_object()
+                    .filter(|m| !m.is_empty())
+                {
+                    println!(
+                        "  by client: {}",
+                        map.iter()
+                            .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
                 }
                 println!("\nUpstreams:");
                 match data["upstreams"].as_array() {

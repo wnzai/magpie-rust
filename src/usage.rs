@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::{
     ledger::{RecordContext, UsageLedger},
     sessions::{PendingTurn, SessionStore},
-    status::{Recent, TraceCompletion},
+    status::{InFlightGuard, Recent, TraceCompletion},
     task::{Ledger, Ticket},
 };
 
@@ -276,6 +276,7 @@ pub struct Report {
     task: Option<(Arc<Ledger>, Ticket)>,
     usage_ledger: Option<(Arc<UsageLedger>, RecordContext)>,
     trace: Option<(Arc<Recent>, u64)>,
+    in_flight: Option<InFlightGuard>,
     session_capture: Option<(Arc<SessionStore>, PendingTurn)>,
     completed_response: Option<Value>,
     expected_bytes: Option<u64>,
@@ -301,6 +302,7 @@ impl Report {
             task,
             usage_ledger: None,
             trace: None,
+            in_flight: None,
             session_capture: None,
             completed_response: None,
             expected_bytes,
@@ -334,6 +336,11 @@ impl Report {
 
     pub fn with_trace(mut self, recent: Arc<Recent>, seq: u64) -> Self {
         self.trace = Some((recent, seq));
+        self
+    }
+
+    pub fn with_inflight_guard(mut self, guard: Option<InFlightGuard>) -> Self {
+        self.in_flight = guard;
         self
     }
 
