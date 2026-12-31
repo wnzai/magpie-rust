@@ -6380,3 +6380,108 @@ async fn provider_connection_test_distinguishes_completion_usage_and_model_ident
     assert_eq!(quota["totals"]["unpriced_requests"], 12);
     server.abort();
 }
+
+#[tokio::test]
+async fn claude_direct_tool_history_reaches_backup_during_primary_cooldown() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let primary = Arc::new(AtomicUsize::new(0));
+    let backup = Arc::new(AtomicUsize::new(0));
+    let (a, b) = (primary.clone(), backup.clone());
+    let app=Router::new().fallback(move |req:Request|{
+        let (a,b)=(a.clone(),b.clone());
+        async move {
+            if req.uri().path()=="/v1/messages" {
+                a.fetch_add(1,Ordering::SeqCst);
+                return (StatusCode::TOO_MANY_REQUESTS,[("retry-after","900")],Json(json!({"error":{"type":"rate_limit_error"}}))).into_response();
+            }
+            assert_eq!(req.uri().path(),"/v1/responses");
+            let body:Value=serde_json::from_slice(&to_bytes(req.into_body(),65536).await.unwrap()).unwrap();
+            assert_eq!(body["model"],"sol");
+            if b.fetch_add(1,Ordering::SeqCst)>0 {
+                let inputs=body["input"].as_array().unwrap();
+                let call=inputs.iter().find(|x|x["type"]=="function_call").unwrap();
+                assert_eq!(call["call_id"],"call_qa");
+                assert_eq!(call["name"],"lookup");
+                assert!(!call.to_string().contains("caller"));
+                assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),json!({"x":7}));
+                assert!(inputs.iter().any(|x|x["type"]=="function_call_output" && x["call_id"]=="call_qa"));
+            }
+            Json(json!({"id":"resp_qa","object":"response","status":"completed","model":"sol",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                "usage":{"input_tokens":3,"output_tokens":2}})).into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (name, proto, model) in [
+        ("first", "anthropic", "opus"),
+        ("second", "openai-responses", "sol"),
+    ] {
+        run_ok(
+            home.path(),
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                proto,
+                "--base-url",
+                &url,
+                "--api-key",
+                "fixture",
+                "--models",
+                model,
+            ],
+            &[],
+        );
+    }
+    run_ok(
+        home.path(),
+        &[
+            "group",
+            "add",
+            "mixed",
+            "models=first/opus,second/sol",
+            "routing=failover",
+        ],
+        &[],
+    );
+    let gw = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"], &[]).await;
+    let http = http_client();
+    let send = |body: &Value| {
+        http.post(gw.url("/v1/messages?beta=true"))
+            .json(body)
+            .send()
+    };
+    let mut body = json!({"model":"group/mixed","max_tokens":32,"messages":[{"role":"user","content":"check"}]});
+    let warm = send(&body).await.unwrap();
+    assert_eq!(warm.status(), 200);
+    warm.bytes().await.unwrap();
+    body["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"call_qa","name":"lookup","input":{"x":7},"caller":{"type":"direct"}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_qa","content":"ok"}]})
+    ]);
+    let resumed = send(&body).await.unwrap();
+    assert_eq!(resumed.status(), 200);
+    assert_eq!(resumed.headers()["x-magpie-provider"], "second");
+    assert_eq!(
+        resumed.json::<Value>().await.unwrap()["content"][0]["text"],
+        "ok"
+    );
+    body["messages"][1]["content"][0]["caller"] = json!({"type":"direct","extra":"private"});
+    let denied = send(&body).await.unwrap();
+    assert_eq!(denied.status(), 429);
+    assert!(denied.headers().contains_key("retry-after"));
+    let error = denied.json::<Value>().await.unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported_messages_content")
+    );
+    assert!(!error.to_string().contains("private"));
+    assert_eq!(primary.load(Ordering::SeqCst), 1);
+    assert_eq!(backup.load(Ordering::SeqCst), 2);
+    task.abort();
+}

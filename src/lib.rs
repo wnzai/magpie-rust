@@ -1384,7 +1384,7 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "upstream_json_too_large" => "the upstream JSON response exceeded the maximum inspectable size (502 Bad Gateway).".to_owned(),
         "plugin_redirect" => "the plugin gateway returned an HTTP redirect, which Magpie-Rust refuses (502 Bad Gateway).".to_owned(),
         "invalid_bridge_json" => "the upstream returned a JSON response that could not be translated for this protocol (502 Bad Gateway).".to_owned(),
-        "all_accounts_in_cooldown" => "all accounts in the routing group are cooling down after HTTP 429; retry after Retry-After.".to_owned(),
+        "all_accounts_in_cooldown" => "all eligible accounts are cooling down; retry after Retry-After.".to_owned(),
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
         "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
         "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
@@ -3669,11 +3669,17 @@ fn all_accounts_in_cooldown_response(
     group: Option<&str>,
     retry_after_secs: u64,
     skipped_targets: &[String],
+    preparation_failure: Option<&'static str>,
 ) -> Response {
     let scope = group.map_or_else(|| "the target pool".to_owned(), |g| format!("group '{g}'"));
-    let msg = format!(
-        "Magpie-Rust: all accounts in {scope} are cooling down after HTTP 429; retry after {retry_after_secs}s."
-    );
+    let msg = match preparation_failure {
+        Some(reason) => format!(
+            "Magpie-Rust: eligible accounts in {scope} are cooling down. Another target could not handle this request ({reason}). Retry after {retry_after_secs}s."
+        ),
+        None => format!(
+            "Magpie-Rust: all accounts in {scope} are cooling down; retry after {retry_after_secs}s."
+        ),
+    };
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         [("retry-after", retry_after_secs.to_string())],
@@ -4711,6 +4717,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // Check multi-provider / routing-group / agent-route dispatch first.
     // Match on path only so query parameters such as Claude Code's `?beta=true` are preserved.
     let mut pool_dispatch: Option<PoolDispatch> = None;
+    let mut preparation_failure = None;
     let bound_agent_route = explicit_agent
         .as_deref()
         .and_then(|agent| reg_snap.agent_routes.get(agent))
@@ -4987,6 +4994,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Ok(mut list) => prepared.append(&mut list),
                             Err(e) => {
                                 let (code, detail) = e.describe();
+                                preparation_failure.get_or_insert(code);
                                 paths::write_stderr_line(json!({
                                     "event": "candidate_skipped",
                                     "group": cand.group,
@@ -5184,6 +5192,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     first_group.as_deref(),
                     retry_after_secs,
                     &skipped_targets,
+                    preparation_failure,
                 );
             }
             prepared = ready;
