@@ -1,9 +1,8 @@
 use std::borrow::Cow;
 
 use super::{
-    API_KEY_PREFIXES, MAX_PLACEHOLDER_LEN, PrivacyVault, SecretKind, URL_SCHEMES,
-    could_be_placeholder_prefix, find_sensitive_spans, is_num_boundary_before,
-    is_token_start_boundary, is_word_boundary_before, push_json_escaped,
+    API_KEY_PREFIXES, PrivacyVault, SecretKind, URL_SCHEMES, find_sensitive_spans,
+    is_num_boundary_before, is_token_start_boundary, is_word_boundary_before, push_json_escaped,
     trailing_placeholder_prefix_len, url_delimiter, urls_in,
 };
 
@@ -329,11 +328,9 @@ impl TextPlan {
         // A complete placeholder cannot be split just because its last character
         // also starts a custom rule.
         if cutoff < text.len() && vault.has_entries() {
-            let lower = cutoff.saturating_sub(MAX_PLACEHOLDER_LEN);
-            if let Some((i, _)) = text.match_indices("{{").find(|(i, _)| {
-                *i >= lower && *i < cutoff && could_be_placeholder_prefix(&text[*i..cutoff])
-            }) {
-                cutoff = i;
+            let prefix = trailing_placeholder_prefix_len(&text[..cutoff]);
+            if prefix >= 2 {
+                cutoff -= prefix;
             }
         }
         let still_in_url_suffix = (in_url_suffix && cutoff <= suffix_end)
@@ -366,19 +363,16 @@ impl TextPlan {
         }
         if let Some(out) = &mut output {
             append(vault, out, &text[cursor..], restore);
-        } else if restore && vault.has_entries() && text.contains("{{") {
-            let (restored, changed) = vault.restore_text(text, false);
-            if changed {
-                output = Some(restored);
-            }
+        } else if restore {
+            return vault.restore_text_if_changed(text, false);
         }
         output
     }
 }
 
 fn append(vault: &PrivacyVault, out: &mut String, text: &str, restore: bool) {
-    if restore && vault.has_entries() && text.contains("{{") {
-        out.push_str(&vault.restore_text(text, false).0);
+    if restore && let Some(restored) = vault.restore_text_if_changed(text, false) {
+        out.push_str(&restored);
     } else {
         out.push_str(text);
     }

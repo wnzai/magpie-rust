@@ -776,7 +776,8 @@ fn doctor_reports_external_port_conflict_and_other_home_gateway() {
         "{out_ext}"
     );
     assert!(!out_ext.contains("✓ Gateway running"), "{out_ext}");
-    assert!(out_ext.contains("magpie-rust down"), "{out_ext}");
+    assert!(!out_ext.contains("magpie-rust down"), "{out_ext}");
+    assert!(out_ext.contains("magpie-rust up --listen"), "{out_ext}");
     let json_ext: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
     assert_eq!(json_ext["port_available"], false);
     assert_eq!(json_ext["gateway_running"], false);
@@ -1026,6 +1027,11 @@ fn up_surfaces_port_conflict_reason_in_stderr() {
         stderr.contains("already in use"),
         "expected port conflict reason directly in `up` stderr, got:\n{stderr}"
     );
+    assert!(
+        stderr.contains("external process") && stderr.contains("--listen"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("magpie-rust down"), "{stderr}");
     drop(blocker);
 }
 
@@ -3533,6 +3539,12 @@ fn up_rejects_external_service_and_other_home_gateway_without_claiming_or_stoppi
             .join(".config/magpie-rust/magpie-rust.pid")
             .exists()
     );
+    let err = String::from_utf8_lossy(&ext_out.stderr);
+    assert!(
+        err.contains("external process") && err.contains("--listen"),
+        "{err}"
+    );
+    assert!(!err.contains("another Magpie-Rust gateway"), "{err}");
     let _ = stop_tx.send(());
     let _ = ext_thread.join();
 
@@ -3581,6 +3593,11 @@ fn up_rejects_external_service_and_other_home_gateway_without_claiming_or_stoppi
             .join(".config/magpie-rust/magpie-rust.pid")
             .exists(),
         "second HOME must not create lease files on conflict"
+    );
+    let err = String::from_utf8_lossy(&up_b.stderr);
+    assert!(
+        err.contains("another Magpie-Rust gateway") && err.contains("--listen"),
+        "{err}"
     );
     // First HOME's gateway must remain healthy and untouched.
     let status_a = run_for(home_a.path(), &["status", "--json"]);
@@ -6961,11 +6978,29 @@ fn readonly_config_dir_doctor_warns_without_up_and_up_error_includes_path() {
         "up must fail on read-only config dir"
     );
     let up_ro_err = String::from_utf8_lossy(&up_ro.stderr);
+    assert!(up_ro_err.contains("MAGPIE_RUST_HOME"), "{up_ro_err}");
     assert!(
         up_ro_err.contains("cannot write ")
             && up_ro_err.contains(&magpie_dir_str)
             && (up_ro_err.contains("Permission denied") || up_ro_err.contains("os error 13")),
         "expected `cannot write <path>: Permission denied` in up stderr, got:\n{up_ro_err}"
+    );
+
+    // A writable parent alone does not make an existing config writable.
+    chmod_recursive(&magpie_dir, 0o755, 0o644);
+    let config = magpie_dir.join("magpie-rust.env");
+    fs::write(&config, "# read-only fixture\n").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+    let readonly = run_cmd(&["doctor", "--offline", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&readonly.stdout).unwrap();
+    assert_eq!(report["config_dir_writable"], false, "{report}");
+    assert_eq!(report["unwritable_paths"][0], config.display().to_string());
+    let save = run_cmd(&["init", "--force", "--upstream", "http://127.0.0.1:9"]);
+    let err = String::from_utf8_lossy(&save.stderr);
+    assert!(!save.status.success());
+    assert!(
+        err.contains("MAGPIE_RUST_HOME") && err.contains("magpie-rust.env"),
+        "{err}"
     );
 
     // 5. Sub-case: writable config dir, read-only live-gateways/ -> doctor flags live-gateways/

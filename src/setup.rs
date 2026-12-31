@@ -219,11 +219,10 @@ wire_api = \"responses\"
     }
     for (file, _) in &files {
         crate::paths::resolve_for_write(file)
-            .map_err(|err| format!("cannot write {}: {err}", file.display()))?;
+            .map_err(|err| crate::paths::display_io_error(&err, file))?;
     }
     for (file, text) in &files {
-        crate::clients::write(file, text.as_bytes(), !args.force)
-            .map_err(|err| format!("cannot write {}: {err}", file.display()))?;
+        crate::clients::write(file, text.as_bytes(), !args.force).map_err(|err| err.to_string())?;
     }
     // The setup examples are pasted into POSIX shells, including from a
     // bundled CLI whose app directory usually contains spaces.

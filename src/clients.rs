@@ -1813,26 +1813,26 @@ struct ConfigWritabilityIssue {
     fix: String,
 }
 
-fn format_permission_fix(paths: &[PathBuf], recursive: bool) -> String {
+fn format_permission_fix(paths: &[PathBuf]) -> String {
     #[cfg(unix)]
     {
-        let flag = if recursive { "-R u+w" } else { "u+w" };
         let joined = paths
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| format!("'{}'", p.display().to_string().replace('\'', "'\\''")))
             .collect::<Vec<_>>()
             .join(" ");
-        format!("Check permissions and restore write access: chmod {flag} {joined}")
+        format!("Check permissions and restore write access: chmod u+w {joined}")
     }
     #[cfg(not(unix))]
     {
-        let _ = recursive;
         let joined = paths
             .iter()
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        format!("Check permissions and restore write access on {joined}")
+        format!(
+            "Check permissions and restore write access on {joined} or select a writable MAGPIE_RUST_HOME"
+        )
     }
 }
 
@@ -1854,7 +1854,7 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
                 config_dir.display()
             ),
             paths: vec![config_dir.display().to_string()],
-            fix: format_permission_fix(&[config_dir.to_path_buf()], true),
+            fix: format_permission_fix(&[config_dir.to_path_buf()]),
         });
     }
     let live_dir = config_dir.join("live-gateways");
@@ -1867,12 +1867,15 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
                 live_dir.display()
             ),
             paths: vec![live_dir.display().to_string()],
-            fix: format_permission_fix(&[live_dir], true),
+            fix: format_permission_fix(&[live_dir]),
         });
     }
     let mut unwritable_paths: Vec<PathBuf> = Vec::new();
     let mut details: Vec<String> = Vec::new();
+    let registry_path = config_dir.join("magpie.json");
     let mut candidates: Vec<(&str, PathBuf)> = vec![
+        ("Config file", config_path.clone()),
+        ("Registry file", registry_path.clone()),
         ("Ledger file", config_dir.join("usage.jsonl")),
         ("Ledger file", config_dir.join("usage-state.json")),
         ("Ledger file", config_dir.join("usage.lock")),
@@ -1883,9 +1886,15 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
         }
     }
     for (label, path) in candidates {
-        if path.symlink_metadata().is_ok()
-            && let Err(err) = crate::paths::ensure_writable(&path)
-        {
+        if path.symlink_metadata().is_err() {
+            continue;
+        }
+        let writable = if path == config_path || path == registry_path {
+            crate::paths::resolve_for_write(&path).map(|_| ())
+        } else {
+            crate::paths::ensure_writable(&path)
+        };
+        if let Err(err) = writable {
             let err_str = err.to_string();
             let path_str = path.display().to_string();
             if err_str.contains(&path_str) {
@@ -1909,7 +1918,7 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
                     .join(", ")
             )
         };
-        let fix = format_permission_fix(&unwritable_paths, false);
+        let fix = format_permission_fix(&unwritable_paths);
         let paths = unwritable_paths
             .into_iter()
             .map(|p| p.display().to_string())
@@ -2446,14 +2455,10 @@ pub(crate) fn report_with(
             && config_dir_writable
             && !common_wired_port_available
         {
-            let alt_port = if addr.port() < u16::MAX {
-                addr.port() + 1
-            } else {
-                8788
-            };
-            report["fixes"].as_array_mut().unwrap().push(json!(format!(
-                "magpie-rust down  # or: magpie-rust up --listen 127.0.0.1:{alt_port}"
-            )));
+            report["fixes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(crate::background::port_hint(addr)));
         }
         struct DoctorTarget {
             provider: Option<String>,

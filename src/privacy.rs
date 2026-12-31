@@ -189,17 +189,6 @@ impl PrivacyVault {
         out.push_str(&placeholder);
     }
 
-    fn lookup(&self, placeholder: &str) -> Option<String> {
-        if !self.has_entries() {
-            return None;
-        }
-        let inner = self.inner.read().expect("privacy vault poisoned");
-        let val = inner.reverse.get(placeholder).cloned()?;
-        drop(inner);
-        self.restored_count.fetch_add(1, Ordering::Relaxed);
-        Some(val)
-    }
-
     pub fn has_entries(&self) -> bool {
         self.has_entries.load(Ordering::Acquire)
     }
@@ -393,6 +382,7 @@ impl PrivacyVault {
     /// Restores placeholders inside plain text. When `json_escape` is true, replacement
     /// text is escaped for safe splicing inside a JSON string literal (used for streamed
     /// tool-call `arguments` / `partial_json` fragments).
+    #[cfg(test)]
     pub fn restore_text(&self, input: &str, json_escape: bool) -> (String, bool) {
         self.restore_text_if_changed(input, json_escape)
             .map_or_else(|| (input.to_owned(), false), |out| (out, true))
@@ -404,27 +394,18 @@ impl PrivacyVault {
         }
         let mut output = None;
         let mut copied_through = 0;
-        let mut scan = input.find('{')?;
-        while let Some(rel) = input[scan..].find("{{") {
-            let start = scan + rel;
-            scan = start + 2;
-            if let Some(end_rel) = input[scan..].find("}}") {
-                let end = scan + end_rel + 2;
-                let candidate = &input[start..end];
-                if candidate.len() <= MAX_PLACEHOLDER_LEN
-                    && is_placeholder_syntax(candidate)
-                    && let Some(orig) = self.lookup(candidate)
-                {
-                    let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
-                    out.push_str(&input[copied_through..start]);
-                    if json_escape {
-                        push_json_escaped(out, &orig);
-                    } else {
-                        out.push_str(&orig);
-                    }
-                    copied_through = end;
-                    scan = end;
+        for (start, end) in placeholders(input) {
+            let inner = self.inner.read().expect("privacy vault poisoned");
+            if let Some(orig) = inner.reverse.get(&input[start..end]) {
+                let out = output.get_or_insert_with(|| String::with_capacity(input.len()));
+                out.push_str(&input[copied_through..start]);
+                if json_escape {
+                    push_json_escaped(out, orig);
+                } else {
+                    out.push_str(orig);
                 }
+                copied_through = end;
+                self.restored_count.fetch_add(1, Ordering::Relaxed);
             }
         }
         let mut out = output?;
@@ -554,6 +535,38 @@ pub(crate) fn push_json_escaped(out: &mut String, text: &str) {
     out.push_str(&text[start..]);
 }
 
+/// Only the last two braces of a run can open a placeholder. Consume the
+/// entire run once, then inspect at most MAX_PLACEHOLDER_LEN bytes. Slice
+/// only at ASCII delimiters, since the window can end inside a code point.
+fn placeholders(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let first = pos + text[pos..].find('{')?;
+            pos = first + 1;
+            while bytes.get(pos) == Some(&b'{') {
+                pos += 1;
+            }
+            if pos - first < 2 {
+                continue;
+            }
+            let start = pos - 2;
+            let limit = bytes.len().min(start + MAX_PLACEHOLDER_LEN);
+            if let Some(i) = bytes[pos..limit].iter().position(|&b| b == b'}') {
+                let end = pos + i + 2;
+                if end <= limit
+                    && bytes[end - 1] == b'}'
+                    && is_placeholder_syntax(&text[start..end])
+                {
+                    pos = end;
+                    return Some((start, end));
+                }
+            }
+        }
+    })
+}
+
 fn is_placeholder_syntax(s: &str) -> bool {
     let Some(inner) = s.strip_prefix("{{").and_then(|t| t.strip_suffix("}}")) else {
         return false;
@@ -628,16 +641,32 @@ fn could_be_placeholder_prefix(s: &str) -> bool {
 
 // ---------- Sensitive pattern scanners (zero external regex dependencies) ----------
 
-fn find_sensitive_spans(
-    text: &str,
-    literals: &[String],
-    url_suffix_end: usize,
-) -> Vec<(usize, usize, SecretKind)> {
+type Span = (usize, usize, SecretKind);
+
+/// Each priority pass appends a sorted run. Keep one cursor per earlier run
+/// so rejecting a candidate never requires revisiting all previous matches.
+fn overlap_cursor<const N: usize>(
+    mut runs: [std::ops::Range<usize>; N],
+) -> impl FnMut(&[Span], usize, usize) -> bool {
+    move |spans, start, end| {
+        runs.iter_mut().any(|run| {
+            while run.start < run.end && spans[run.start].1 <= start {
+                run.start += 1;
+            }
+            run.start < run.end && spans[run.start].0 < end
+        })
+    }
+}
+
+fn find_sensitive_spans(text: &str, literals: &[String], url_suffix_end: usize) -> Vec<Span> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let n = bytes.len();
 
     // 1. PEM private keys (highest priority, may span multiple lines).
+    // Successful searches consume their body. After the first missing footer,
+    // index remaining footer positions once to avoid repeated failed searches.
+    let mut last_footer: Option<HashMap<&str, usize>> = None;
     let mut pos = 0;
     while let Some(rel) = text[pos..].find("-----BEGIN ") {
         let start = pos + rel;
@@ -645,46 +674,55 @@ fn find_sensitive_spans(
         if let Some(header_end_rel) = text[after_begin..].find("-----") {
             let label = &text[after_begin..after_begin + header_end_rel];
             if label.ends_with("PRIVATE KEY") && label.len() <= 32 {
-                let end_marker = format!("-----END {label}-----");
                 let body_start = after_begin + header_end_rel + 5;
+                if last_footer
+                    .as_ref()
+                    .is_some_and(|ends| ends.get(label).is_none_or(|&last| last < body_start))
+                {
+                    pos = after_begin;
+                    continue;
+                }
+                let end_marker = format!("-----END {label}-----");
                 if let Some(end_rel) = text[body_start..].find(&end_marker) {
                     let end = body_start + end_rel + end_marker.len();
                     spans.push((start, end, SecretKind::PrivateKey));
                     pos = end;
                     continue;
                 }
+                let mut ends = HashMap::new();
+                for (offset, marker) in text[body_start..].match_indices("-----END ") {
+                    let footer = body_start + offset;
+                    let rest = &text[footer + marker.len()..];
+                    if let Some((kind, _)) = rest.split_once("-----")
+                        && kind.len() <= 32
+                        && kind.ends_with("PRIVATE KEY")
+                    {
+                        ends.insert(kind, footer);
+                    }
+                }
+                last_footer = Some(ends);
             }
         }
         pos = after_begin;
     }
 
-    // Helper: check if [start, end) overlaps any existing span or existing placeholder.
-    let overlaps = |spans: &[(usize, usize, SecretKind)], start: usize, end: usize| -> bool {
-        spans.iter().any(|&(s, e, _)| start < e && end > s)
-    };
-
-    // 2. Skip existing {{...}} placeholders by recording dummy ranges we check against.
-    let mut placeholder_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut p = 0;
-    while let Some(rel) = text[p..].find("{{") {
-        let s = p + rel;
-        if let Some(e_rel) = text[s + 2..].find("}}") {
-            let e = s + 2 + e_rel + 2;
-            if e - s <= MAX_PLACEHOLDER_LEN && is_placeholder_syntax(&text[s..e]) {
-                placeholder_ranges.push((s, e));
-                p = e;
-                continue;
+    // Each detector visits candidates in source order. Restart the cursor
+    // per pass so even dense placeholder ranges are visited only once per pass.
+    let placeholder_ranges: Vec<_> = placeholders(text).collect();
+    let placeholder_cursor = || {
+        let mut ranges = placeholder_ranges.iter().copied().peekable();
+        move |start: usize, end: usize| {
+            while ranges.peek().is_some_and(|&(_, e)| e <= start) {
+                ranges.next();
             }
+            ranges.peek().is_some_and(|&(s, _)| s < end)
         }
-        p = s + 2;
-    }
-    let in_placeholder = |start: usize, end: usize| -> bool {
-        placeholder_ranges
-            .iter()
-            .any(|&(s, e)| start < e && end > s)
     };
 
     // Match URL userinfo before tokens and emails so the entire credential is replaced.
+    let mut in_placeholder = placeholder_cursor();
+    let pem = 0..spans.len();
+    let mut overlaps = overlap_cursor([pem.clone()]);
     let mut urls = Vec::new();
     for url in urls_in(text) {
         if let Some(at) = url.userinfo_end
@@ -699,7 +737,9 @@ fn find_sensitive_spans(
     // 3. API keys & tokens (JWT, Bearer), dispatched by first ASCII trigger byte
     // so ordinary text skips prefix checks in a single branch. An accepted
     // match advances to its end, so peers in this pass cannot overlap.
-    let higher_priority = spans.len();
+    let mut in_placeholder = placeholder_cursor();
+    let userinfo = pem.end..spans.len();
+    let mut overlaps = overlap_cursor([pem.clone(), userinfo.clone()]);
     let mut i = 0;
     while i < n {
         match bytes[i] {
@@ -708,7 +748,7 @@ fn find_sensitive_spans(
                 if bytes[i..].starts_with(b"eyJ")
                     && is_token_start_boundary(bytes, i)
                     && let Some(end) = match_jwt(bytes, i)
-                    && !overlaps(&spans[..higher_priority], i, end)
+                    && !overlaps(&spans, i, end)
                     && !in_placeholder(i, end)
                 {
                     spans.push((i, end, SecretKind::Token));
@@ -722,7 +762,7 @@ fn find_sensitive_spans(
                     let tok_start = i + 7;
                     let tok_end = scan_token_chars(bytes, tok_start, true);
                     if tok_end - tok_start >= 20
-                        && !overlaps(&spans[..higher_priority], tok_start, tok_end)
+                        && !overlaps(&spans, tok_start, tok_end)
                         && !in_placeholder(tok_start, tok_end)
                     {
                         let tok_str = &text[tok_start..tok_end];
@@ -742,10 +782,7 @@ fn find_sensitive_spans(
             b'r' => {
                 if bytes[i..].starts_with(b"rt_") && is_token_start_boundary(bytes, i) {
                     let end = scan_token_chars(bytes, i, false);
-                    if end - i >= 20
-                        && !overlaps(&spans[..higher_priority], i, end)
-                        && !in_placeholder(i, end)
-                    {
+                    if end - i >= 20 && !overlaps(&spans, i, end) && !in_placeholder(i, end) {
                         spans.push((i, end, SecretKind::Token));
                         i = end;
                         continue;
@@ -753,7 +790,7 @@ fn find_sensitive_spans(
                 }
                 if is_token_start_boundary(bytes, i)
                     && let Some(end) = match_api_key(bytes, i)
-                    && !overlaps(&spans[..higher_priority], i, end)
+                    && !overlaps(&spans, i, end)
                     && !in_placeholder(i, end)
                 {
                     spans.push((i, end, SecretKind::ApiKey));
@@ -764,7 +801,7 @@ fn find_sensitive_spans(
             b's' | b'p' | b'g' | b'x' | b'h' | b'n' | b'S' | b'A' => {
                 if is_token_start_boundary(bytes, i)
                     && let Some(end) = match_api_key(bytes, i)
-                    && !overlaps(&spans[..higher_priority], i, end)
+                    && !overlaps(&spans, i, end)
                     && !in_placeholder(i, end)
                 {
                     spans.push((i, end, SecretKind::ApiKey));
@@ -778,15 +815,21 @@ fn find_sensitive_spans(
     }
 
     // 4. Email addresses.
+    let mut in_placeholder = placeholder_cursor();
+    let tokens = userinfo.end..spans.len();
+    let mut overlaps = overlap_cursor([pem.clone(), userinfo.clone(), tokens.clone()]);
+    let mut urls = urls.iter().peekable();
     let mut at_pos = 0;
     while let Some(rel) = text[at_pos..].find('@') {
         let at = at_pos + rel;
         at_pos = at + 1;
+        while urls.peek().is_some_and(|url| url.end <= at) {
+            urls.next();
+        }
         if at >= url_suffix_end
-            && !urls
-                .iter()
-                .any(|url| (url.authority.start..url.end).contains(&at))
+            && urls.peek().is_none_or(|url| at < url.authority.start)
             && let Some((start, end)) = match_email_at(bytes, at)
+            && (spans.len() == tokens.end || spans.last().unwrap().1 <= start)
             && !overlaps(&spans, start, end)
             && !in_placeholder(start, end)
         {
@@ -795,13 +838,15 @@ fn find_sensitive_spans(
     }
 
     // 5. Payment card numbers (Luhn + IIN prefix) and ID numbers (Chinese 18-digit GB 11643, US SSN).
-    let higher_priority = spans.len();
+    let mut in_placeholder = placeholder_cursor();
+    let emails = tokens.end..spans.len();
+    let mut overlaps = overlap_cursor([pem, userinfo, tokens, emails]);
     let mut j = 0;
     while j < n {
         if bytes[j].is_ascii_digit() && is_num_boundary_before(bytes, j) {
             // Try US SSN: NNN-NN-NNNN
             if let Some(end) = match_us_ssn(bytes, j)
-                && !overlaps(&spans[..higher_priority], j, end)
+                && !overlaps(&spans, j, end)
                 && !in_placeholder(j, end)
             {
                 spans.push((j, end, SecretKind::IdNumber));
@@ -810,7 +855,7 @@ fn find_sensitive_spans(
             }
             // Try Chinese 18-digit ID (GB 11643-1999)
             if let Some(end) = match_cn_id(bytes, j)
-                && !overlaps(&spans[..higher_priority], j, end)
+                && !overlaps(&spans, j, end)
                 && !in_placeholder(j, end)
             {
                 spans.push((j, end, SecretKind::IdNumber));
@@ -819,7 +864,7 @@ fn find_sensitive_spans(
             }
             // Try Luhn-validated payment card (13..=19 digits, optional single space/hyphen separators)
             if let Some(end) = match_payment_card(bytes, j)
-                && !overlaps(&spans[..higher_priority], j, end)
+                && !overlaps(&spans, j, end)
                 && !in_placeholder(j, end)
             {
                 spans.push((j, end, SecretKind::Card));
@@ -831,6 +876,7 @@ fn find_sensitive_spans(
     }
 
     for literal in literals {
+        let mut in_placeholder = placeholder_cursor();
         for (start, matched) in text.match_indices(literal) {
             let end = start + matched.len();
             if !in_placeholder(start, end) {
@@ -910,6 +956,8 @@ fn url_delimiter(c: char) -> bool {
 }
 
 fn urls_in(text: &str) -> impl Iterator<Item = UrlRegion> {
+    // Nested URLs in a query share the same delimiter.
+    let mut end = 0;
     text.match_indices("://").filter_map(move |(separator, _)| {
         let scheme_start = text.as_bytes()[..separator]
             .iter()
@@ -927,10 +975,11 @@ fn urls_in(text: &str) -> impl Iterator<Item = UrlRegion> {
             .find(|c| matches!(c, '/' | '?' | '#') || url_delimiter(c))
             .unwrap_or(remainder.len());
         let authority_end = authority_start + authority_len;
-        let suffix = &text[authority_end..];
-        let end = suffix
-            .find(url_delimiter)
-            .map_or(text.len(), |i| authority_end + i);
+        if authority_end > end {
+            end = text[authority_end..]
+                .find(url_delimiter)
+                .map_or(text.len(), |i| authority_end + i);
+        }
         // Tolerate unescaped @ inside userinfo by using the last @ in the authority.
         let userinfo_end = remainder[..authority_len]
             .rfind('@')
@@ -2245,6 +2294,131 @@ pub fn protect_sse_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_runs_preserve_nested_braces_and_utf8() {
+        let vault = PrivacyVault::with_literals(vec!["private".into(), "EMAIL".into()]);
+        let (ph, _) = vault.redact_text("a@example.org");
+        for n in [4096, 16384, 65536] {
+            let run = "{".repeat(n);
+            assert_eq!(vault.restore_text(&run, false), (run.clone(), false));
+            assert_eq!(vault.redact_text(&run), (run.clone(), 0));
+            assert_eq!(vault.redact_display(&run), run);
+            for prefix in ["", "{", "{{nested{", "{{placeholder}}🙂"] {
+                let input = format!("猫{run}{prefix}{ph}{run}🙂");
+                assert_eq!(vault.redact_text(&input), (input.clone(), 0));
+                assert_eq!(vault.redact_display(&input), input);
+                assert_eq!(
+                    vault.restore_text(&input, false),
+                    (input.replace(&ph, "a@example.org"), true)
+                );
+            }
+        }
+        assert_eq!(
+            placeholders(&format!("{{{{{}🙂}}}}", "x".repeat(29))).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn dense_ranges_keep_detector_priority_after_unclosed_pem() {
+        let vault = PrivacyVault::new();
+        let (ph, _) = vault.redact_text("known@example.org");
+        let broken = "-----BEGIN PRIVATE KEY-----\n".repeat(512);
+        let valid =
+            "-----BEGIN RSA PRIVATE KEY-----\ninside@example.org\n-----END RSA PRIVATE KEY-----";
+        let row = format!(
+            "{ph} https://user:pass@host/keep@example.org x@example.org sk-test-1234567890abcdef123456 4111-1111-1111-1111\n"
+        );
+        let input = format!("{broken}{valid}\n{}", row.repeat(256));
+        let (masked, count) = vault.redact_text(&input);
+        assert_eq!(count, 1 + 4 * 256);
+        assert_eq!(masked.matches("{{PRIVATE_KEY_").count(), 1);
+        assert_eq!(masked.matches("keep@example.org").count(), 256);
+        assert_eq!(masked.matches(&ph).count(), 256);
+        assert_eq!(
+            vault.restore_text(&masked, false).0,
+            input.replace(&ph, "known@example.org")
+        );
+    }
+
+    #[test]
+    fn unmatched_brace_scans_scale_linearly() {
+        use std::{hint::black_box, time::Instant};
+        let vault = PrivacyVault::new();
+        vault.redact_text("test@example.org");
+        for scan in [
+            PrivacyVault::redact_display as fn(&PrivacyVault, &str) -> String,
+            |v, s| v.restore_text(s, false).0,
+        ] {
+            let best = |n| {
+                let input = "{".repeat(n);
+                (0..5)
+                    .map(|_| {
+                        let start = Instant::now();
+                        black_box(scan(&vault, black_box(&input)));
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            // 16x input costs ~256x with repeated suffix searches. Take the
+            // fastest sample to discount preemption and allow 4x headroom.
+            let small = best(4096);
+            let large = best(65536);
+            assert!(large < small * 64, "{small:?} -> {large:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_every_wire_byte_split_matches_whole_stream() {
+        let vault = Arc::new(PrivacyVault::new());
+        let (ph, _) = vault.redact_text("test@example.org");
+        let mut wire = String::new();
+        for part in ["猫{{{", &ph[..6], &ph[6..], "🙂!"] {
+            let data = json!({"choices":[{"index":0,"delta":{"content":part}}]});
+            wire.push_str(&format!("data: {data}\r\n\r\n"));
+        }
+        wire.push_str("data: [DONE]\r\n\r\n");
+        let wire = Bytes::from(wire);
+        let restore = |parts: Vec<Bytes>| {
+            let vault = vault.clone();
+            async move {
+                let events = crate::sse::validated(
+                    futures_util::stream::iter(parts.into_iter().map(Ok)),
+                    crate::sse::Mode::Default,
+                    |_| {},
+                );
+                let stream = protect_sse_stream(Box::pin(events), vault);
+                futures_util::pin_mut!(stream);
+                let mut out = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    out.extend_from_slice(&chunk.unwrap().bytes);
+                }
+                String::from_utf8(out).unwrap()
+            }
+        };
+        let whole = restore(vec![wire.clone()]).await;
+        let content: String = SseFrames::new(&whole)
+            .filter_map(|frame| {
+                let (_, data) = parse_sse_event(frame)?;
+                let v: Value = serde_json::from_str(&data).ok()?;
+                Some(v["choices"][0]["delta"]["content"].as_str()?.to_owned())
+            })
+            .collect();
+        assert_eq!(content, "猫{{{test@example.org🙂!");
+        for i in 1..wire.len() {
+            assert_eq!(
+                restore(vec![wire.slice(..i), wire.slice(i..)]).await,
+                whole,
+                "split {i}"
+            );
+        }
+        assert_eq!(
+            restore((0..wire.len()).map(|i| wire.slice(i..i + 1)).collect()).await,
+            whole
+        );
+    }
 
     #[test]
     fn restore_text_without_braces_does_not_touch_vault() {

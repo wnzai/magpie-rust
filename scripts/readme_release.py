@@ -20,12 +20,24 @@ INSTALL_MODES = {
 }
 
 
+def without_installer_query(text):
+    # Match only a suffix on the installer path. Keep the shell pipeline,
+    # repository and tag visible to both the snapshot and promotion checks.
+    return re.sub(r"(/scripts/install\.sh)\?[A-Za-z0-9._~%=&+/-]+(?= \| sh )", r"\1", text)
+
+
 def check_installers(text, name, tag):
     # Count all script references, not just valid commands: a typo, missing tag
     # argument, or unpinned branch URL must not silently escape the check.
-    command = (rf"curl -fsSL {re.escape(RAW + tag)}/scripts/install\.sh"
+    text = without_installer_query(text)
+    # A substring of a broken command (e.g. <code>xcurl) is not executable.
+    prefix = {
+        "site/index.html": r"(?:<code>|^# or: )",
+        "site/languages.js": r'^\s*(?:script|desktop): "',
+    }.get(name, r"^(?:> )?")
+    command = (prefix + rf"curl -fsSL {re.escape(RAW + tag)}/scripts/install\.sh"
                rf" \| sh -s -- (--desktop )?{re.escape(tag)}(?=$|[\s`\"'<])")
-    modes = re.findall(command, text)
+    modes = re.findall(command, text, re.M)
     if sorted(modes) != list(INSTALL_MODES[name]) or text.count("scripts/install.sh") != len(modes):
         raise ValueError(f"expected CLI and Desktop installers pinned to {tag} "
                          "in both the script URL and the argument")
@@ -41,11 +53,15 @@ def check_tag(root, tag, code):
             if name in README_NAMES:
                 validate(text, tag, code)
             else:
+                if name == "site/index.html" and re.search(
+                        r"""(?<!["'])""" + re.escape(BASE + "download/"), text):
+                    raise ValueError("malformed download URL prefix")
                 downloads = re.findall(re.escape(BASE) + r"download/([^/\s]+)/", text)
                 apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
                 names = re.findall(re.escape(BASE) + r"download/[^/\s]+/([^\"'\s)]+)", text)
+                names = [asset.partition("?")[0] for asset in names]
                 if (set(downloads) != {tag} or names.count(apk) < 1
-                        or any(name.startswith("magpie-rust-android-") and name != apk
+                        or any("magpie-rust-android-" in name and name != apk
                                and name != apk + ".sha256" for name in names)):
                     raise ValueError(f"active downloads and Android filename must target {tag} vc{code}")
         except OSError as error:
@@ -57,6 +73,7 @@ def check_tag(root, tag, code):
 
 
 def validate(text, tag, code):
+    text = without_installer_query(text)
     apk = f"magpie-rust-android-{tag}-vc{code}-release.apk"
     assets = {
         apk, apk + ".sha256", "SHA256SUMS.txt",
@@ -79,6 +96,7 @@ def validate(text, tag, code):
     # Historical benchmark citations are independent of the download table.
     current = "\n".join(line for line in text.splitlines() if "yetone/magpie/releases/tag/" not in line)
     links = re.findall(re.escape(BASE) + r"(?:download|tag)/[^)\s]+", current)
+    links = [url.partition("?")[0] for url in links]
     commands = re.findall(r"sh -s -- (?:--desktop )?([^\s`]+)", text)
     scripts = re.findall(r"https://raw\.githubusercontent\.com/\S+/scripts/install\.sh", text)
     headings = re.findall(r"^### .*?(" + TAG + r")", text, re.M)

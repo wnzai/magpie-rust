@@ -1373,8 +1373,7 @@ impl LedgerFlusher {
                         "file": "usage.lock",
                         "path": self.lock_path.display().to_string(),
                         "lock_status": classified.as_str(),
-                        "error": crate::paths::storage_full_message(&err, None)
-                            .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                        "error": crate::paths::display_io_error(&err, &self.lock_path),
                     }));
                 }
                 return false;
@@ -1470,8 +1469,7 @@ impl LedgerFlusher {
                                     "event": "usage_ledger_write_failed",
                                     "file": "usage.jsonl",
                                     "path": self.jsonl_path.display().to_string(),
-                                    "error": crate::paths::storage_full_message(&err, None)
-                                        .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                                    "error": crate::paths::display_io_error(&err, &self.jsonl_path),
                                     "pending_events": pending_count,
                                 }));
                             }
@@ -1490,8 +1488,7 @@ impl LedgerFlusher {
                             "event": "usage_ledger_write_failed",
                             "file": "usage.jsonl",
                             "path": self.jsonl_path.display().to_string(),
-                            "error": crate::paths::storage_full_message(&err, None)
-                                .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                            "error": crate::paths::display_io_error(&err, &self.jsonl_path),
                             "pending_events": pending_count,
                         }));
                     }
@@ -1547,8 +1544,7 @@ impl LedgerFlusher {
                             "event": "usage_ledger_write_failed",
                             "file": "usage-state.json",
                             "path": self.state_path.display().to_string(),
-                            "error": crate::paths::storage_full_message(&err, None)
-                                .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                            "error": crate::paths::display_io_error(&err, &self.state_path),
                         }));
                     }
                 }

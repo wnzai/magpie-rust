@@ -4483,6 +4483,7 @@ async fn read_only_config_dir_forwards_logs_readable_error_and_recovers_after_ch
                     !err_msg.contains(".tmp"),
                     "ledger error must not expose tempfile path: {line}"
                 );
+                assert!(err_msg.contains("MAGPIE_RUST_HOME"), "{line}");
                 saw_ledger_warn = true;
                 break;
             }
@@ -4510,6 +4511,7 @@ async fn read_only_config_dir_forwards_logs_readable_error_and_recovers_after_ch
     );
     assert!(!add_ro.status.success());
     let add_err = String::from_utf8_lossy(&add_ro.stderr);
+    assert!(add_err.contains("MAGPIE_RUST_HOME"), "{add_err}");
     let prefix = format!("cannot write {}: ", magpie_json_path.display());
     let suffix = add_err
         .split_once(&prefix)

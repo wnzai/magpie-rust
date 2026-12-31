@@ -487,10 +487,11 @@ fn io_err_with_path(op: &str, path: &Path, err: io::Error) -> io::Error {
     }
     let msg = clean.to_string();
     let path_str = path.display().to_string();
+    let hint = crate::paths::permission_hint(&clean);
     if msg.contains(&path_str) {
-        clean
+        io::Error::new(clean.kind(), format!("{msg}{hint}"))
     } else {
-        io::Error::new(clean.kind(), format!("{op} {path_str}: {clean}"))
+        io::Error::new(clean.kind(), format!("{op} {path_str}: {clean}{hint}"))
     }
 }
 
@@ -1646,6 +1647,57 @@ pub fn is_active_gateway_listen(addr: SocketAddr) -> bool {
         .any(|active| normalize_probe_addr(active) == target)
 }
 
+pub(crate) fn port_hint(addr: SocketAddr) -> String {
+    let port = addr.port();
+    let alt = port.checked_add(1).unwrap_or(8788);
+    #[cfg(windows)]
+    let inspect = format!("netstat -ano | findstr :{port}");
+    #[cfg(not(windows))]
+    let inspect = format!("lsof -nP -iTCP:{port} -sTCP:LISTEN");
+    format!("Check the listener with `{inspect}` or try `magpie-rust up --listen 127.0.0.1:{alt}`.")
+}
+
+// A TCP connection, /healthz or a generic status JSON is not a gateway identity.
+// Never follow redirects or send credentials to the unknown listener.
+async fn magpie_hello(addr: SocketAddr) -> Option<()> {
+    let probe = normalize_probe_addr(addr);
+    if !probe.ip().is_loopback() {
+        return None;
+    }
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(500))
+        .build()
+        .ok()?;
+    let mut response = http
+        .get(format!("http://{probe}/api/hello"))
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > 4096 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let hello: Value = serde_json::from_slice(&body).ok()?;
+    (hello["name"] == "magpie" && hello["implementation"] == "magpie-rust").then_some(())
+}
+
+pub(crate) async fn port_conflict(addr: SocketAddr) -> String {
+    let owner = if magpie_hello(addr).await.is_some() {
+        "another Magpie-Rust gateway. Stop it from its own home or terminal."
+    } else {
+        "an external process. Could not verify a Magpie-Rust gateway."
+    };
+    format!("{addr} is already in use by {owner} {}", port_hint(addr))
+}
+
 fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
     if addr.ip().is_unspecified() {
         if addr.is_ipv6() {
@@ -2722,26 +2774,7 @@ pub fn run(
                     }
                     return Ok(());
                 }
-                let alt_port = if addr.port() < u16::MAX {
-                    addr.port() + 1
-                } else {
-                    8788
-                };
-                let is_magpie_instance = data
-                    .get("usage_ledger")
-                    .and_then(|u| u.get("state_path"))
-                    .is_some();
-                let msg = if is_magpie_instance {
-                    format!(
-                        "{addr} is already in use by another Magpie-Rust gateway (PID {}, not managed by this home's lease). Stop it in its own home/terminal, or start this home on another port with `magpie-rust up --listen 127.0.0.1:{alt_port}`.",
-                        data["pid"]
-                    )
-                } else {
-                    format!(
-                        "{addr} is already in use by an external service (not a Magpie-Rust instance managed by this home). Free the port or start on another port with `magpie-rust up --listen 127.0.0.1:{alt_port}`."
-                    )
-                };
-                return Err(msg.into());
+                return Err(rt.block_on(port_conflict(addr)).into());
             }
             if let Some(info) = rt.block_on(managed_gateway_info(addr, effective_share)) {
                 println!("Already running http://{addr} PID {}", info.pid);
