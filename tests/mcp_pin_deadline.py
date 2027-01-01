@@ -7,6 +7,9 @@ import time
 
 from mcp_hub import Client, TOOL_NAMES, VERSION, cancel_count, gone, hub, list_page, wait_for
 
+# Intel macOS runners can spend most of a second starting Python.
+# Extend the last page by the same amount so the shared deadline still fires.
+STARTUP_SLACK = 2 if sys.platform == "darwin" and os.uname().machine == "x86_64" else 0
 PHASES = ["initialize", "initialized", "list:first", "list:second"]
 
 
@@ -40,9 +43,9 @@ def backend(trace):
             else:
                 assert cursor == "tail", cursor
                 record("list:second")
-                # Initialization and listing each take less than one second.
-                # Together they take 1.25 seconds, even with no startup cost.
-                time.sleep(0.65)
+                # Each phase fits separately. Together they exceed the short
+                # budget by 0.25 seconds, even with no startup cost.
+                time.sleep(0.65 + STARTUP_SLACK)
                 result = {"tools": tools[1:]}
         try:
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
@@ -66,7 +69,7 @@ def exercise(binary):
         trace = root / "probe-trace"
         fixture = ["--client", "claude", "--", sys.executable, "-B", str(script),
                    "--backend", str(trace)]
-        cli("add", "short", "--timeout", "1", *fixture)
+        cli("add", "short", "--timeout", str(1 + STARTUP_SLACK), *fixture)
         config = root / "mcp.json"
         approval = root / "mcp.approved"
         before = config.read_bytes(), approval.read_bytes()
