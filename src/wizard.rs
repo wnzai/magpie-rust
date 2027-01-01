@@ -674,7 +674,21 @@ pub fn run_with_io(
         protocol.as_str()
     )
     .map_err(|e| e.to_string())?;
-    if !selected_agents.is_empty() {
+    let bind_target = shell_quote(&route_target);
+    if selected_agents.is_empty() {
+        writeln!(
+            out,
+            "No coding agent connected: only the provider and its route were saved. Claude Code, Codex, OpenCode and Gemini CLI still use their own endpoints, so budgets and failover do not apply to them yet."
+        )
+        .map_err(|e| e.to_string())?;
+    } else if args.no_wire {
+        writeln!(
+            out,
+            "Saved gateway routes for: {} (--no-wire: client config files were not changed, so these agents do not use the gateway yet)",
+            selected_agents.join(", ")
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
         writeln!(
             out,
             "Wired agents: {} (backups in .magpie-rust.bak)",
@@ -718,12 +732,30 @@ pub fn run_with_io(
     }
 
     // 5. Print 3 lines of "What you can do next"
-    let first_agent = selected_agents.first().map_or("claude", String::as_str);
     writeln!(out, "\nNext steps:").map_err(|e| e.to_string())?;
-    writeln!(
-        out,
-        "  1. Run `{first_agent}` directly — requests now route via http://{listen_addr} ({route_target})."
-    )
+    match selected_agents.first() {
+        None => writeln!(
+            out,
+            "  1. Connect a client to route it via http://{listen_addr} ({route_target}): `magpie-rust claude {bind_target}` (or `codex`, `opencode`, `gemini` in place of `claude`)."
+        ),
+        Some(_) if args.no_wire => writeln!(
+            out,
+            "  1. Point the client config at the gateway: {}.",
+            selected_agents
+                .iter()
+                .map(|a| format!("`magpie-rust {a} {bind_target}`"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        Some(first_agent) if args.no_up => writeln!(
+            out,
+            "  1. Start the gateway with `magpie-rust up`, then run `{first_agent}` — requests will route via http://{listen_addr} ({route_target})."
+        ),
+        Some(first_agent) => writeln!(
+            out,
+            "  1. Run `{first_agent}` directly — requests now route via http://{listen_addr} ({route_target})."
+        ),
+    }
     .map_err(|e| e.to_string())?;
     writeln!(
         out,
@@ -737,6 +769,18 @@ pub fn run_with_io(
     .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+/// Quotes a route target for a copy-paste POSIX shell command.
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '@'))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 fn looks_like_env_var_name(s: &str) -> bool {
@@ -1000,5 +1044,53 @@ mod tests {
         let reg = reg.unwrap();
         assert_eq!(reg.providers.len(), 2);
         assert_eq!(reg.providers["deepseek"].models, vec!["deepseek-chat"]);
+    }
+
+    #[test]
+    fn no_wire_with_agent_saves_route_but_does_not_claim_client_is_routed() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/magpie-rust/magpie-rust.env");
+        let prev_cfg = env::var_os("MAGPIE_RUST_CONFIG");
+        // SAFETY: serialized by ENV_LOCK across unit tests in this module.
+        unsafe { env::set_var("MAGPIE_RUST_CONFIG", &cfg) };
+
+        let input = "ollama\n\nclaude\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let res = run_with_io(
+            default_args(),
+            Some(home.path().to_path_buf()),
+            &mut reader,
+            &mut out,
+        );
+        let reg = registry::load();
+
+        match prev_cfg {
+            Some(v) => unsafe { env::set_var("MAGPIE_RUST_CONFIG", v) },
+            None => unsafe { env::remove_var("MAGPIE_RUST_CONFIG") },
+        }
+
+        let transcript = String::from_utf8(out).unwrap();
+        assert!(res.is_ok(), "setup failed: {res:?}\n{transcript}");
+        let reg = reg.unwrap();
+        let route = reg.agent_routes.get("claude").cloned().unwrap();
+        assert!(route.starts_with("ollama/"), "{route}");
+        assert!(!home.path().join(".claude").exists());
+        assert!(transcript.contains("--no-wire"), "{transcript}");
+        assert!(!transcript.contains("Wired agents"), "{transcript}");
+        assert!(!transcript.contains("requests now route"), "{transcript}");
+        assert!(
+            transcript.contains(&format!("`magpie-rust claude {route}`")),
+            "{transcript}"
+        );
+    }
+
+    #[test]
+    fn shell_quote_keeps_plain_targets_and_quotes_others() {
+        assert_eq!(shell_quote("group/my-pool"), "group/my-pool");
+        assert_eq!(shell_quote("p/gpt-4o:free"), "p/gpt-4o:free");
+        assert_eq!(shell_quote("p/a b"), "'p/a b'");
+        assert_eq!(shell_quote("p/it's"), "'p/it'\\''s'");
     }
 }
