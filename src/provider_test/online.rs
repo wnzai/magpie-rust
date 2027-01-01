@@ -156,21 +156,21 @@ pub(crate) async fn handler(
         let _guard = state
             .provider_test_lock
             .try_lock()
-            .map_err(|_| "connection test already active")?;
+            .map_err(|_| "connection test already active".to_owned())?;
         // Recheck the live registration after admission. A second gateway has
         // independent cooldowns and in-memory usage, so its profile is ambiguous.
         let (address, token) = tokio::task::spawn_blocking(ledger::online_test_endpoint)
             .await
             .ok()
             .flatten()
-            .ok_or(UNSUPPORTED)?;
+            .ok_or_else(|| UNSUPPORTED.to_owned())?;
         if address != state.listen
             || !crate::share::constant_time_eq(
                 &crate::share::hash_key(&token),
                 &state.local_control_token_hash,
             )
         {
-            return Err(UNSUPPORTED);
+            return Err(UNSUPPORTED.to_owned());
         }
         probe(args, Some(Arc::clone(&state))).await
     });

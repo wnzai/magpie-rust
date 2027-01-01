@@ -3364,6 +3364,7 @@ const PR2_MESSAGES = {
 
 const PRB_MESSAGES = {
   "en": {
+    "wizardIntro": "Pick a preset or enter a relay URL, paste your API key, and test & apply to Claude Code / Codex in one step.",
     "providerPresetCustomRelay": "Custom / Relay",
     "baseUrlAutoStripHint": "Trailing /v1 is stripped automatically.",
     "showApiKey": "Show API key",
@@ -3400,6 +3401,7 @@ const PRB_MESSAGES = {
     "wizardReadySaved": "Ready: {name} enabled."
   },
   "zh-CN": {
+    "wizardIntro": "选一个预设或填写中转站地址，粘贴 API Key 即可一键测通并应用到 Claude Code / Codex。",
     "providerPresetCustomRelay": "自定义 / 中转站",
     "baseUrlAutoStripHint": "末尾多余 /v1 会自动去除。",
     "showApiKey": "显示 API Key",
@@ -3436,6 +3438,7 @@ const PRB_MESSAGES = {
     "wizardReadySaved": "已就绪：{name} 已启用。"
   },
   "zh-TW": {
+    "wizardIntro": "選擇預設或輸入中轉站網址，貼上 API Key 即可一鍵測通並套用到 Claude Code / Codex。",
     "providerPresetCustomRelay": "自訂 / 中轉站",
     "baseUrlAutoStripHint": "結尾多餘的 /v1 會自動移除。",
     "showApiKey": "顯示 API Key",
@@ -3472,6 +3475,7 @@ const PRB_MESSAGES = {
     "wizardReadySaved": "已就緒：{name} 已啟用。"
   },
   "ja": {
+    "wizardIntro": "プリセットを選ぶか中継 URL を入力し、API キーを貼るだけで接続テストと Claude Code / Codex への適用まで完了します。",
     "providerPresetCustomRelay": "カスタム / 中継",
     "baseUrlAutoStripHint": "末尾の /v1 は自動で取り除かれます。",
     "showApiKey": "API キーを表示",
@@ -3508,6 +3512,7 @@ const PRB_MESSAGES = {
     "wizardReadySaved": "準備完了: {name} を有効化しました。"
   },
   "ko": {
+    "wizardIntro": "프리셋을 선택하거나 중계 URL을 입력하고 API 키를 붙여넣어 한 번에 테스트하고 Claude Code / Codex에 적용하세요.",
     "providerPresetCustomRelay": "사용자 지정 / 중계",
     "baseUrlAutoStripHint": "끝의 불필요한 /v1은 자동으로 제거됩니다.",
     "showApiKey": "API 키 표시",
@@ -3544,6 +3549,7 @@ const PRB_MESSAGES = {
     "wizardReadySaved": "준비 완료: {name} 활성화됨."
   },
   "es": {
+    "wizardIntro": "Elige un preajuste o una URL de relay, pega tu clave API y prueba y aplícalo a Claude Code / Codex en un paso.",
     "providerPresetCustomRelay": "Personalizado / Relay",
     "baseUrlAutoStripHint": "El /v1 final se elimina automáticamente.",
     "showApiKey": "Mostrar clave API",
@@ -3580,6 +3586,7 @@ const PRB_MESSAGES = {
     "wizardReadySaved": "Listo: {name} activado."
   },
   "de": {
+    "wizardIntro": "Vorlage wählen oder Relay-URL eingeben, API-Schlüssel einfügen und in einem Schritt testen & auf Claude Code / Codex anwenden.",
     "providerPresetCustomRelay": "Eigene / Relay",
     "baseUrlAutoStripHint": "Ein /v1 am Ende wird automatisch entfernt.",
     "showApiKey": "API-Schlüssel anzeigen",
@@ -3616,6 +3623,7 @@ const PRB_MESSAGES = {
     "wizardReadySaved": "Bereit: {name} aktiviert."
   },
   "fr": {
+    "wizardIntro": "Choisissez un préréglage ou saisissez une URL de relais, collez votre clé API et testez puis appliquez à Claude Code / Codex en une étape.",
     "providerPresetCustomRelay": "Personnalisé / Relais",
     "baseUrlAutoStripHint": "Le /v1 final est retiré automatiquement.",
     "showApiKey": "Afficher la clé API",

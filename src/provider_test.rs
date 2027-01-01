@@ -89,7 +89,9 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
         .build()
         .map_err(|_| "cannot initialize connection test")?;
     let report = if args.online {
-        runtime.block_on(online::request(args))
+        runtime
+            .block_on(online::request(args))
+            .map_err(str::to_owned)
     } else {
         runtime.block_on(probe(args, None))
     }?;
@@ -103,7 +105,7 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
     Ok(())
 }
 
-async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'static str> {
+async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, String> {
     let offline_config;
     let config = if let Some(state) = &gateway {
         &state.config
@@ -113,7 +115,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
                 command: Command::Serve(config),
                 ..
             }) => config,
-            _ => return Err("cannot load connection test limits"),
+            _ => return Err("cannot load connection test limits".into()),
         };
         &offline_config
     };
@@ -124,11 +126,11 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         .map_err(|_| "cannot load provider registry")?
         .map_err(|_| "cannot load provider registry")?;
     if config.require_key_local || registry.share.require_key_local {
-        return Err("connection test is unavailable when local caller keys are required");
+        return Err("connection test is unavailable when local caller keys are required".into());
     }
     let (provider, model) = registry.authorize_probe(&args.provider, args.model.as_deref())?;
     if provider.auth != AuthMode::ApiKey || provider.oauth.is_some() {
-        return Err("connection test requires unambiguous saved API key slots");
+        return Err("connection test requires unambiguous saved API key slots".into());
     }
     let has_env_ref = provider.api_key_env.is_some()
         || provider
@@ -142,7 +144,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
     // Multi-key pools containing env references can shift slot indices when an
     // env var is unset or changes; a single unambiguous env key is safe to probe.
     if has_env_ref && provider.configured_key_count() > 1 {
-        return Err("connection test requires unambiguous saved API key slots");
+        return Err("connection test requires unambiguous saved API key slots".into());
     }
     let keys = provider.resolve_api_keys();
     let total = keys.len();
@@ -154,12 +156,30 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         && slot == 1
     {
         None
+    } else if let Some(found) = keys.into_iter().nth(slot_idx) {
+        Some(found)
     } else {
-        Some(
-            keys.into_iter()
-                .nth(slot_idx)
-                .ok_or("requested API key slot is not configured")?,
-        )
+        if slot == 1 {
+            let missing_env = provider
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    provider.api_key.as_deref().and_then(|raw| {
+                        let trimmed = raw.trim();
+                        trimmed
+                            .strip_prefix("env:")
+                            .or_else(|| trimmed.strip_prefix('$'))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                });
+            if let Some(env_name) = missing_env {
+                return Err(format!("environment variable {env_name} is not set"));
+            }
+        }
+        return Err("requested API key slot is not configured".into());
     };
 
     let (route, payload) = request(provider.protocol, &model);
@@ -183,7 +203,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
             .reject(route, &headers, &body, &mut payload, false, &sessions)
             .is_some()
     {
-        return Err("connection test input rejected by the request guard");
+        return Err("connection test input rejected by the request guard".into());
     }
     if let Some(agent) =
         provider_user_agent(provider, None).map_err(|_| "cannot prepare provider request")?
@@ -218,7 +238,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
     }
     let input_bytes = prepared.body.len() as u64;
     if input_bytes > config.max_request_bytes || input_bytes > config.max_task_input_bytes {
-        return Err("connection test exceeds the configured request size limit");
+        return Err("connection test exceeds the configured request size limit".into());
     }
     let timeout = Duration::from_secs(config.upstream_timeout_secs.min(30));
     let _profile;
@@ -248,7 +268,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         (client, Arc::new(ledger))
     };
     if !flush(&ledger).await {
-        return Err("cannot verify usage ledger persistence");
+        return Err("cannot verify usage ledger persistence".into());
     }
     if let Some(limit) = provider.quota_limit.filter(|limit| *limit > 0) {
         let (start, _) = provider
@@ -260,7 +280,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
             .saturating_add(ledger::estimate_tokens(input_bytes))
             .saturating_add(OUTPUT_LIMIT);
         if projected > limit {
-            return Err("connection test exceeds the configured provider budget");
+            return Err("connection test exceeds the configured provider budget".into());
         }
     }
 
@@ -286,10 +306,9 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
     };
     let start = Instant::now();
     let result = client
-        .post(format!(
-            "{}{}",
-            prepared.target.as_str().trim_end_matches('/'),
-            prepared.path
+        .post(registry::join_upstream_url(
+            &prepared.target,
+            &prepared.path,
         ))
         .headers(prepared.headers)
         .body(prepared.body)

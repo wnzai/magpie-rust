@@ -2704,6 +2704,38 @@ pub(crate) fn normalize_upstream_url(input: &str) -> Result<Url, String> {
     upstream_url(url.as_str())
 }
 
+fn is_version_path_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].eq_ignore_ascii_case(&b'v')
+        && bytes[1].is_ascii_digit()
+        && bytes[2..].iter().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn base_has_versioned_api_path(base: &Url) -> bool {
+    let segs: Vec<&str> = base.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segs.last().is_some_and(|s| is_version_path_segment(s)) {
+        return true;
+    }
+    segs.len() >= 2
+        && segs[segs.len() - 1].eq_ignore_ascii_case("openai")
+        && is_version_path_segment(segs[segs.len() - 2])
+}
+
+/// Joins an upstream `base` URL with a gateway API `path` (such as
+/// `/v1/chat/completions` or `/v1/responses`), omitting the leading `/v1` when
+/// `base` already ends in a versioned API prefix like `/v1beta/openai`,
+/// `/api/paas/v4`, or `/api/v3`. Non-versioned prefixes (like Qwen's
+/// `/compatible-mode` or root URLs) retain `/v1/...`.
+pub(crate) fn join_upstream_url(base: &Url, path: &str) -> String {
+    let effective_path = if base_has_versioned_api_path(base) && path.starts_with("/v1/") {
+        &path[3..]
+    } else {
+        path
+    };
+    format!("{}{}", base.as_str().trim_end_matches('/'), effective_path)
+}
+
 pub fn validate_name(kind: &str, name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 64

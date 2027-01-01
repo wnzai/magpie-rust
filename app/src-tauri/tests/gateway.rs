@@ -1368,7 +1368,9 @@ fn desktop_provider_test_ipc_covers_success_failure_no_secret_leak_and_no_argv_l
     let cfg = dir.path().join("magpie-rust.env");
     let secret = "sk-desktop-probe-secret-never-leak-777";
 
-    // Mock OpenAI chat completions upstream that verifies Authorization header and echoes model.
+    // Mock OpenAI chat completions upstream that reads the full HTTP request + Content-Length
+    // body before replying (preventing Windows Winsock TCP RST), verifies Authorization,
+    // and intentionally reflects the plaintext key in 401/500 error bodies to test redaction.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mock_addr = listener.local_addr().unwrap();
     let mock_url_with_v1 = format!("http://{mock_addr}/v1");
@@ -1376,19 +1378,56 @@ fn desktop_provider_test_ipc_covers_success_failure_no_secret_leak_and_no_argv_l
         for stream in listener.incoming().flatten() {
             thread::spawn(move || {
                 let mut stream = stream;
-                let mut buffer = [0; 65536];
-                let n = stream.read(&mut buffer).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buffer[..n]);
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len: usize = 0;
+                loop {
+                    let n = match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
                 let authorized = req.contains(&format!("Bearer {secret}"));
+                let force_500 = req.contains("sk-force-500-reflect-777");
                 let (status_line, body) = if authorized {
                     (
                         "HTTP/1.1 200 OK",
-                        r#"{"id":"cmpl_1","object":"chat.completion","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+                        r#"{"id":"cmpl_1","object":"chat.completion","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#.to_owned(),
+                    )
+                } else if force_500 {
+                    (
+                        "HTTP/1.1 500 Internal Server Error",
+                        r#"{"error":{"message":"Upstream failure for sk-force-500-reflect-777"}}"#
+                            .to_owned(),
                     )
                 } else {
                     (
                         "HTTP/1.1 401 Unauthorized",
-                        r#"{"error":{"message":"invalid key sk-desktop-probe-secret-never-leak-777"}}"#,
+                        format!(
+                            r#"{{"error":{{"message":"invalid key sk-wrong-key-999 {secret}"}}}}"#
+                        ),
                     )
                 };
                 let _ = write!(
@@ -1396,6 +1435,8 @@ fn desktop_provider_test_ipc_covers_success_failure_no_secret_leak_and_no_argv_l
                     "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             });
         }
     });
@@ -1454,6 +1495,43 @@ fn desktop_provider_test_ipc_covers_success_failure_no_secret_leak_and_no_argv_l
     assert_eq!(fail_res["error"], "providerTestAuthError");
     assert!(!fail_res.to_string().contains(secret));
     assert!(!fail_res.to_string().contains("sk-wrong-key-999"));
+
+    // 2b) Upstream HTTP 500 reflecting plaintext key + unset api_key_env both redact cleanly.
+    gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "ds-500",
+            "base_url": format!("http://{mock_addr}"),
+            "api_key": "sk-force-500-reflect-777",
+        }),
+    )
+    .unwrap();
+    let err_500 =
+        gateway::provider_test(&binary, &cfg, &json!({ "name": "ds-500" }), false).unwrap();
+    assert_eq!(err_500["ok"], false);
+    assert_eq!(err_500["status"], 500);
+    assert_eq!(err_500["error"], "providerTestHttpError");
+    assert!(!err_500.to_string().contains("sk-force-500-reflect-777"));
+
+    gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "ds-unset-env",
+            "base_url": format!("http://{mock_addr}"),
+            "api_key_env": "UNSET_DESKTOP_TEST_ENV_VAR",
+        }),
+    )
+    .unwrap();
+    let err_env =
+        gateway::provider_test(&binary, &cfg, &json!({ "name": "ds-unset-env" }), false).unwrap();
+    assert_eq!(err_env["ok"], false);
+    assert_eq!(err_env["error"], "providerTestMissingKey");
 
     // 3) Reject secrets or extra fields in provider_test request (zero argv leak).
     let reject_key = gateway::provider_test(

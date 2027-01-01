@@ -430,6 +430,7 @@ fn map_provider_test_stderr(stderr: &str) -> &'static str {
     if lower.contains("not configured")
         || lower.contains("api key")
         || lower.contains("unambiguous")
+        || lower.contains("environment variable")
     {
         "providerTestMissingKey"
     } else if lower.contains("enabled provider") {
