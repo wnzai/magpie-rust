@@ -254,6 +254,82 @@ const RESPONSES_SSE_WITH_TOOLS: &[u8] = concat!(
 .as_bytes();
 
 #[tokio::test]
+async fn openai_cached_input_with_zero_write_ttls_is_billed_once() {
+    async fn chat(Json(body): Json<Value>) -> axum::response::Response {
+        let usage = json!({
+            "prompt_tokens":1_000_000, "completion_tokens":0,
+            "prompt_tokens_details":{"cached_tokens":500_000},
+            "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}
+        });
+        let response = json!({"model":"gpt-5","choices":[],"usage":usage});
+        if body["stream"] != true {
+            return Json(response).into_response();
+        }
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {finish}\r\n\r\ndata: {response}\r\n\r\ndata: [DONE]\r\n\r\n"),
+        )
+            .into_response()
+    }
+    let app = Router::new().route("/v1/chat/completions", post(chat));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let gw = TestGateway::start(
+        dir.path(),
+        &[
+            "--upstream",
+            &format!("http://{addr}"),
+            "--openai-api-key",
+            "sk-ci-openai",
+            "--duplicate-window-ms",
+            "0",
+        ],
+    )
+    .await;
+    let client = http_client();
+    for stream in [false, true] {
+        let body = json!({
+            "model":"gpt-5","stream":stream,"messages":[{"role":"user","content":"hello"}]
+        });
+        let response = client
+            .post(gw.url("/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(response.contains("[DONE]"), stream);
+    }
+    let status: Value = client
+        .get(gw.url("/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["usage_ledger"]["totals"]["requests"], 2);
+    let rows = fs::read_to_string(config_dir(dir.path()).join("usage.jsonl")).unwrap();
+    assert_eq!(rows.lines().count(), 2);
+    for line in rows.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["input_tokens"], 1_000_000);
+        assert_eq!(row["cache_read_tokens"], 500_000);
+        assert_eq!(row["cache_write_tokens"], 0);
+        assert_eq!(row["cost_usd"], 0.6875);
+    }
+}
+
+#[tokio::test]
 async fn anthropic_hourly_cache_json_and_fragmented_sse_agree() {
     async fn messages(Json(body): Json<Value>) -> axum::response::Response {
         let mut usage = json!({

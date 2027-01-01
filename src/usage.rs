@@ -67,14 +67,7 @@ impl RawUsage {
             .or_else(|| self.input_tokens_details.and_then(|d| d.cached_tokens));
         let cache_read = anthropic_cache_read.or(openai_cached);
 
-        let input = match (base_input, cache_write, anthropic_cache_read) {
-            (None, None, None) => None,
-            (b, c, r) => Some(
-                b.unwrap_or(0)
-                    .saturating_add(c.unwrap_or(0))
-                    .saturating_add(r.unwrap_or(0)),
-            ),
-        };
+        let input = normalized_input(base_input, cache_write, anthropic_cache_read);
         let output = self.output_tokens.or(self.completion_tokens);
         let total = self.total_tokens;
         let (input, output) = match (input, output, total) {
@@ -91,6 +84,8 @@ impl RawUsage {
             cache_write_5m,
             cache_write_1h,
             base_input,
+            anthropic_cache_read,
+            header_input: None,
             reported_write: self.cache_creation_input_tokens,
         }
     }
@@ -121,6 +116,7 @@ impl RawGeminiUsage {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct Tokens {
     input: Option<u64>,
     output: Option<u64>,
@@ -129,9 +125,25 @@ pub struct Tokens {
     cache_write: Option<u64>,
     // Preserve independent cumulative counters across partial message_delta updates.
     base_input: Option<u64>,
+    anthropic_cache_read: Option<u64>,
+    header_input: Option<u64>,
     reported_write: Option<u64>,
     cache_write_5m: Option<u64>,
     cache_write_1h: Option<u64>,
+}
+
+// Only Anthropic reports reads outside the base. OpenAI cached_tokens are
+// already included in prompt_tokens / input_tokens.
+fn normalized_input(
+    base: Option<u64>,
+    writes: Option<u64>,
+    anthropic_reads: Option<u64>,
+) -> Option<u64> {
+    base.or(writes).or(anthropic_reads).map(|_| {
+        base.unwrap_or(0)
+            .saturating_add(writes.unwrap_or(0))
+            .saturating_add(anthropic_reads.unwrap_or(0))
+    })
 }
 
 fn write_total(reported: Option<u64>, short: Option<u64>, hour: Option<u64>) -> Option<u64> {
@@ -235,9 +247,15 @@ impl Tokens {
     }
 
     pub(crate) fn update(&mut self, newer: Self) {
+        if self.is_empty() {
+            *self = newer;
+            return;
+        }
         // Anthropic reports uncached input separately. Merge the raw counters
         // before normalizing so a delta containing only a TTL keeps the base.
         self.base_input = newer.base_input.or(self.base_input);
+        self.anthropic_cache_read = newer.anthropic_cache_read.or(self.anthropic_cache_read);
+        self.header_input = newer.header_input.or(self.header_input);
         self.reported_write = newer.reported_write.or(self.reported_write);
         self.cache_write_5m = newer.cache_write_5m.or(self.cache_write_5m);
         self.cache_write_1h = newer.cache_write_1h.or(self.cache_write_1h);
@@ -248,12 +266,12 @@ impl Tokens {
                 self.cache_write_5m,
                 self.cache_write_1h,
             );
-            self.input = Some(
-                self.base_input
-                    .unwrap_or(0)
-                    .saturating_add(self.cache_read.unwrap_or(0))
-                    .saturating_add(self.cache_write.unwrap_or(0)),
-            );
+            // A header is an inclusive total, not a base to add TTLs to.
+            self.input = if self.base_input.is_none() && self.header_input.is_some() {
+                self.header_input
+            } else {
+                normalized_input(self.base_input, self.cache_write, self.anthropic_cache_read)
+            };
         } else {
             self.input = newer.input.or(self.input);
             self.cache_write = newer.cache_write.or(self.cache_write);
@@ -305,8 +323,10 @@ impl Tokens {
                     .and_then(|s| s.trim().parse::<u64>().ok())
             })
         };
+        let input = header_u64(&["x-usage-input-tokens", "x-ratelimit-tokens-input"]);
         Self {
-            input: header_u64(&["x-usage-input-tokens", "x-ratelimit-tokens-input"]),
+            input,
+            header_input: input,
             output: header_u64(&["x-usage-output-tokens", "x-ratelimit-tokens-output"]),
             total: header_u64(&["x-usage-total-tokens"]),
             cache_read: header_u64(&["x-usage-cache-read-tokens"]),
@@ -902,6 +922,57 @@ impl Drop for Report {
 mod tests {
     use super::Tokens;
     use serde_json::json;
+
+    fn assert_update_identity(tokens: Tokens) {
+        let mut merged = Tokens::default();
+        merged.update(tokens);
+        assert_eq!(merged, tokens);
+    }
+
+    #[test]
+    fn cache_update_distinguishes_inclusive_and_additive_reads() {
+        let zero = json!({"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0});
+        for usage in [
+            json!({"prompt_tokens":1_000_000,"prompt_tokens_details":{"cached_tokens":500_000}}),
+            json!({"input_tokens":1_000_000,"input_tokens_details":{"cached_tokens":500_000}}),
+        ] {
+            let mut body = json!({"usage":usage});
+            let mut split = Tokens::from_json(&body);
+            assert_update_identity(split);
+            body["usage"]["cache_creation"] = zero.clone();
+            let mixed = Tokens::from_json(&body);
+            assert_update_identity(mixed);
+            split.update(Tokens::from_json(&json!({"usage":{"cache_creation":zero}})));
+            assert_eq!(split, mixed);
+            assert_eq!(split.input(), Some(1_000_000));
+        }
+        let mut claude =
+            Tokens::from_json(&json!({"usage":{"input_tokens":10,"cache_read_input_tokens":7}}));
+        assert_update_identity(claude);
+        claude.update(Tokens::from_json(
+            &json!({"usage":{"cache_creation":{"ephemeral_1h_input_tokens":30}}}),
+        ));
+        assert_eq!(claude.input(), Some(47));
+        assert_update_identity(claude);
+    }
+
+    #[test]
+    fn cache_update_preserves_header_input_until_body_reports_base() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-usage-input-tokens", "100".parse().unwrap());
+        let mut tokens = Tokens::from_headers(&headers);
+        assert_update_identity(tokens);
+        for hour in [0, 30] {
+            tokens.update(Tokens::from_json(
+                &json!({"usage":{"cache_creation":{"ephemeral_1h_input_tokens":hour}}}),
+            ));
+            assert_eq!(tokens.input(), Some(100));
+            assert_eq!(tokens.cache_write(), Some(hour));
+            assert_update_identity(tokens);
+        }
+        tokens.update(Tokens::from_json(&json!({"usage":{"input_tokens":10}})));
+        assert_eq!(tokens.input(), Some(40));
+    }
 
     #[test]
     fn cache_creation_normalizes_once_and_saturates() {
