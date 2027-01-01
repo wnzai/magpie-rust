@@ -5,6 +5,13 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.15] - 2027-01-01
+
+### Fixed
+
+- Preserve leading and trailing TOML comments when binding or switching Codex models, including the managed endpoint and provider fields. Disconnect still restores the original bytes.
+- See the [release notes](docs/releases/v0.14.15.md) for routing, usage and upgrade details.
+
 ## [0.14.11] - 2026-12-31
 
 ### Added

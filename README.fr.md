@@ -121,7 +121,7 @@ Connectez six clients MCP sans Bun. Installez Bun séparément pour exécuter de
 
 </details>
 
-Mise à jour, contrôle du registre et retour arrière : [notes de version v0.14.14](docs/releases/v0.14.14.md).
+Mise à jour, contrôle du registre et retour arrière : [notes de version v0.14.15](docs/releases/v0.14.15.md).
 
 Après une mise à jour, status, doctor et up signalent une ancienne passerelle encore active. Redémarrez-la avec `magpie-rust down && magpie-rust up`. Sous Homebrew 7, exécutez `brew trust wnzai/tap` avant l’installation.
 
@@ -575,7 +575,7 @@ Claude Code, Codex et OpenCode interprètent `429` comme une limitation temporai
 
 | Document | Contenu |
 | --- | --- |
-| [Notes de version (`v0.14.14`)](docs/releases/v0.14.14.md) | Routeur/Hub MCP natif, `--on-demand`/`pin`/`probe`, `mcp-client` + OpenWork, Desktop Extensions, hôte Bun optionnel, contrôles de registre et retour arrière |
+| [Notes de version (`v0.14.15`)](docs/releases/v0.14.15.md) | Routeur/Hub MCP natif, `--on-demand`/`pin`/`probe`, `mcp-client` + OpenWork, Desktop Extensions, hôte Bun optionnel, contrôles de registre et retour arrière |
 | [Journal des changements (`CHANGELOG`)](CHANGELOG.md) | Historique complet version par version |
 | [Guide de migration](docs/migration.md) | Modes d’exécution, comparaison (`v0.14.11` vs `yetone/magpie v0.1.7847`), tests locaux, retour arrière et taille de la CLI |
 | [Routage MCP et Hub](docs/mcp.md) | Routeur stdio, politiques par client, `--probe`, `pin`, [Hub loopback](docs/mcp-hub.md) et [découverte à la demande](docs/mcp-on-demand.md) |

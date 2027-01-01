@@ -198,6 +198,9 @@ fn patch(
     addr: SocketAddr,
     target: Option<&str>,
 ) -> io::Result<Vec<u8>> {
+    if matches!(name, "codex" | "codex-profile") {
+        return patch_codex(name, original, addr, target, true);
+    }
     let installed = serialized_patch(name, original, addr, target)?;
     if matches!(name, "claude" | "gemini" | "opencode")
         && let Some(bytes) = original.filter(|b| !b.iter().all(u8::is_ascii_whitespace))
@@ -206,6 +209,88 @@ fn patch(
             .map_err(io::Error::other);
     }
     Ok(installed)
+}
+
+// Older markers hash a rendering that replaced values and the entire
+// standard provider table. Reproduce it only when verifying legacy wiring.
+fn patch_codex(
+    name: &str,
+    original: Option<&[u8]>,
+    addr: SocketAddr,
+    target: Option<&str>,
+    preserve_decor: bool,
+) -> io::Result<Vec<u8>> {
+    use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
+    let raw = std::str::from_utf8(original.unwrap_or_default())
+        .map_err(|_| io::Error::other("expected UTF-8 TOML"))?;
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|_| io::Error::other("invalid Codex TOML"))?;
+    let set = |table: &mut dyn TableLike, key: &str, mut value: Value| {
+        if let Some(slot) = table.get_mut(key) {
+            if preserve_decor && let Some(old) = slot.as_value() {
+                *value.decor_mut() = old.decor().clone();
+            }
+            *slot = Item::Value(value);
+        } else {
+            table.insert(key, Item::Value(value));
+        }
+    };
+    let base = format!("http://{addr}");
+    if name == "codex-profile" || target.is_some() {
+        if let Some(m) = target.filter(|m| !m.ends_with("/*")) {
+            set(doc.as_table_mut(), "model", m.into());
+        }
+        set(doc.as_table_mut(), "model_provider", "magpie-rust".into());
+        if !doc.contains_key("model_providers") {
+            let mut mp = Table::new();
+            mp.set_implicit(true);
+            doc["model_providers"] = Item::Table(mp);
+        }
+        let standard = doc["model_providers"].is_table();
+        let providers = doc["model_providers"]
+            .as_table_like_mut()
+            .ok_or_else(|| io::Error::other("Codex model_providers must be a table"))?;
+        let fields = [
+            ("name", Value::from("Magpie-Rust")),
+            ("base_url", format!("{base}/v1").into()),
+            ("wire_api", "responses".into()),
+            ("requires_openai_auth", false.into()),
+        ];
+        if !providers.contains_key("magpie-rust") || (standard && !preserve_decor) {
+            providers.insert("magpie-rust", Item::Table(Table::new()));
+        }
+        let entry = providers
+            .get_mut("magpie-rust")
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| io::Error::other("Codex model_providers.magpie-rust must be a table"))?;
+        if standard {
+            // Keep the old field allowlist: never activate unrelated credentials
+            // or headers from a previous provider at the new endpoint.
+            let extra: Vec<_> = entry
+                .iter()
+                .filter(|(key, _)| !fields.iter().any(|(k, _)| k == key))
+                .map(|(key, _)| key.to_owned())
+                .collect();
+            for key in extra {
+                entry.remove(&key);
+            }
+        }
+        for (key, value) in fields {
+            set(entry, key, value);
+        }
+    } else {
+        set(
+            doc.as_table_mut(),
+            "openai_base_url",
+            format!("{base}/v1").into(),
+        );
+    }
+    let out = apply_line_endings(
+        format!("# Magpie-Rust managed endpoint\n{doc}"),
+        raw.contains("\r\n"),
+    );
+    Ok(out.into_bytes())
 }
 
 // Retain the old representation to verify markers from earlier installations.
@@ -217,53 +302,7 @@ fn serialized_patch(
 ) -> io::Result<Vec<u8>> {
     let base = format!("http://{addr}");
     if matches!(name, "codex" | "codex-profile") {
-        let raw = std::str::from_utf8(original.unwrap_or_default())
-            .map_err(|_| io::Error::other("expected UTF-8 TOML"))?;
-        let crlf = raw.contains("\r\n");
-        let mut doc = raw
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| io::Error::other("invalid Codex TOML"))?;
-        if name == "codex-profile" || target.is_some() {
-            if let Some(m) = target.filter(|m| !m.ends_with("/*")) {
-                doc["model"] = toml_edit::value(m);
-            }
-            doc["model_provider"] = toml_edit::value("magpie-rust");
-            if !doc.contains_key("model_providers") {
-                let mut mp = toml_edit::Table::new();
-                mp.set_implicit(true);
-                doc["model_providers"] = toml_edit::Item::Table(mp);
-            }
-            if !doc["model_providers"].is_table_like() {
-                return Err(io::Error::other("Codex model_providers must be a table"));
-            }
-            if let Some(mp_table) = doc["model_providers"].as_table_mut() {
-                let mut entry = toml_edit::Table::new();
-                entry["name"] = toml_edit::value("Magpie-Rust");
-                entry["base_url"] = toml_edit::value(format!("{base}/v1"));
-                entry["wire_api"] = toml_edit::value("responses");
-                entry["requires_openai_auth"] = toml_edit::value(false);
-                mp_table.insert("magpie-rust", toml_edit::Item::Table(entry));
-            } else {
-                if doc["model_providers"]
-                    .get("magpie-rust")
-                    .is_some_and(|item| !item.is_table_like())
-                {
-                    return Err(io::Error::other(
-                        "Codex model_providers.magpie-rust must be a table",
-                    ));
-                }
-                doc["model_providers"]["magpie-rust"]["name"] = toml_edit::value("Magpie-Rust");
-                doc["model_providers"]["magpie-rust"]["base_url"] =
-                    toml_edit::value(format!("{base}/v1"));
-                doc["model_providers"]["magpie-rust"]["wire_api"] = toml_edit::value("responses");
-                doc["model_providers"]["magpie-rust"]["requires_openai_auth"] =
-                    toml_edit::value(false);
-            }
-        } else {
-            doc["openai_base_url"] = toml_edit::value(format!("{base}/v1"));
-        }
-        let out = apply_line_endings(format!("# Magpie-Rust managed endpoint\n{doc}"), crlf);
-        return Ok(out.into_bytes());
+        return patch_codex(name, original, addr, target, false);
     }
     if name == "gemini-env" {
         let raw = std::str::from_utf8(original.unwrap_or_default())

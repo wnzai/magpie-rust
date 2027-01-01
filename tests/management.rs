@@ -43,6 +43,91 @@ fn run(home: &tempfile::TempDir, args: &[&str], ok: bool) -> String {
 }
 
 #[test]
+fn codex_binding_preserves_managed_comments_through_rebind_and_disconnect() {
+    for extra in [
+        "",
+        concat!(
+            "# choose provider\nmodel_provider = 'openai'  # endpoint note\n",
+            "# provider settings\n[model_providers.magpie-rust] # header\n",
+            "# label\nname = 'old' # name\n",
+            "base_url = 'https://old.invalid' # URL\n",
+            "wire_api = 'chat' # wire\nrequires_openai_auth = true # auth\n",
+            "env_key = 'OLD_PROVIDER_KEY'\n",
+            "[profiles.other]\nmodel = 'other' # profile\n",
+        ),
+        "model_providers = { magpie-rust = { name = 'old' } } # inline\n",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".codex/config.toml");
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let original =
+            format!("# choose model\nmodel  =  'old'  # model note\n{extra}").replace('\n', "\r\n");
+        fs::write(&path, &original).unwrap();
+        run(
+            &home,
+            &["provider", "add", "ollama", "--models", "one,two"],
+            true,
+        );
+        for target in ["ollama/one", "ollama/two"] {
+            run(&home, &["codex", target], true);
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.replace("\r\n", "").contains(['\r', '\n']));
+            assert!(
+                text.contains(&format!(
+                    "# choose model\r\nmodel  =  \"{target}\"  # model note\r\n"
+                )),
+                "{text}"
+            );
+            let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(doc["model_provider"].as_str(), Some("magpie-rust"));
+            let provider = &doc["model_providers"]["magpie-rust"];
+            assert_eq!(provider["name"].as_str(), Some("Magpie-Rust"));
+            assert_eq!(provider["wire_api"].as_str(), Some("responses"));
+            assert_eq!(provider["requires_openai_auth"].as_bool(), Some(false));
+            assert!(
+                provider["base_url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("http://127.0.0.1:")
+            );
+            assert!(provider.get("env_key").is_none());
+            if extra.starts_with('#') {
+                for line in [
+                    "# choose provider\r\nmodel_provider = \"magpie-rust\"  # endpoint note",
+                    "# provider settings\r\n[model_providers.magpie-rust] # header",
+                    "# label\r\nname = \"Magpie-Rust\" # name",
+                    "/v1\" # URL",
+                    "wire_api = \"responses\" # wire",
+                    "requires_openai_auth = false # auth",
+                    "[profiles.other]\r\nmodel = 'other' # profile",
+                ] {
+                    assert!(text.contains(line), "{line:?} missing in {text}");
+                }
+            } else if !extra.is_empty() {
+                assert!(text.contains("} # inline\r\n"), "{text}");
+            }
+        }
+        run(&home, &["disconnect", "all"], true);
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    }
+}
+
+#[test]
+fn codex_plain_connect_preserves_endpoint_comments() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".codex/config.toml");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let original = b"# proxy\r\nopenai_base_url = 'https://old.invalid' # previous\r\n";
+    fs::write(&path, original).unwrap();
+    run(&home, &["connect", "codex"], true);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# proxy\r\nopenai_base_url = \"http://127.0.0.1:"));
+    assert!(text.ends_with("/v1\" # previous\r\n"));
+    run(&home, &["disconnect", "codex"], true);
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
 fn custom_profile_roundtrip() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join(".codex/config.toml");
