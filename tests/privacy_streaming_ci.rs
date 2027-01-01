@@ -355,6 +355,15 @@ async fn mock(State(state): State<Arc<MockState>>, req: Request) -> Response {
         payload.push_str("data: [DONE]\n\n");
         return sse(payload, &[4096]);
     }
+    if text.contains("truncated-pem") {
+        // The upstream must see neither the key payload nor a swallowed question.
+        assert!(!text.contains(TRUNCATED_PEM_LINE), "{text}");
+        assert!(text.contains(PEM_DISCUSSION), "{text}");
+        let start = text.find("{{PRIVATE_KEY_").unwrap();
+        let end = text[start..].find("}}").unwrap() + start + 2;
+        let payload = format!("echo {}", &text[start..end]);
+        return sse(wire(protocol, &payload, None, 0, false), &[1, 3, 7]);
+    }
     if text.contains("url-matrix") {
         for &(scheme, userinfo, host) in URLS {
             assert!(!text.contains(userinfo), "{text}");
@@ -598,6 +607,28 @@ async fn credential_urls_preserve_structure_and_round_trip() {
     let (scheme, userinfo, host) = URLS[3];
     assert_eq!(deltas(&response).0, format!("{scheme}{userinfo}@{host}"));
     assert_eq!(hits.hits.load(Ordering::Relaxed), 1);
+}
+
+const TRUNCATED_PEM_LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrun26Fixture/";
+const PEM_DISCUSSION: &str = "-----BEGIN PRIVATE KEY----- is only the header, keep this";
+
+#[tokio::test]
+async fn truncated_private_key_is_hidden_upstream_and_restored_downstream() {
+    let (gateway, client, hits) = setup().await;
+    let key = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{}",
+        [TRUNCATED_PEM_LINE; 3].join("\n")
+    );
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        let prompt = format!("truncated-pem {PEM_DISCUSSION}\n{key}");
+        let raw = post_stream(&client, &gateway.url(path), request(path, &prompt))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(deltas(&raw).0, format!("echo {key}"), "{path}");
+    }
+    assert_eq!(hits.hits.load(Ordering::Relaxed), 2);
 }
 
 const PATHS: &[&str] = &[

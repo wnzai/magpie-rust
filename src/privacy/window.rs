@@ -96,7 +96,7 @@ pub(super) fn may_rewrite(vault: &PrivacyVault, text: &str) -> bool {
                 && bytes[i + 2].is_ascii_digit()
         }
         _ => credential_prefix(bytes, i, false),
-    }) || vault.literals.iter().any(|literal| text.contains(literal))
+    }) || vault.literals.contains_any(text)
 }
 
 /// The start of the earliest candidate whose classification still depends on another fragment.
@@ -240,16 +240,7 @@ fn pending(
         }
     }
 
-    for literal in &vault.literals {
-        let lower = len.saturating_sub(literal.len() - 1);
-        for i in lower..start {
-            if literal.as_bytes().starts_with(&bytes[i..]) {
-                start = i;
-                break;
-            }
-        }
-    }
-    start
+    vault.literals.pending_start(bytes, start)
 }
 
 /// Returns a partial header or a PEM whose full header has arrived but footer is missing.

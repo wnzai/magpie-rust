@@ -29,6 +29,9 @@ use sha2::{Digest, Sha256};
 
 use crate::usage::Chunk;
 
+#[cfg(test)]
+mod bench;
+mod literals;
 mod window;
 
 use window::{DeltaWindow, may_rewrite, pending_start, rewrite_complete};
@@ -92,7 +95,7 @@ pub struct PrivacyVault {
     restored_count: AtomicU64,
     by_kind: [AtomicU64; 6],
     inner: RwLock<VaultInner>,
-    literals: Vec<String>,
+    literals: literals::LiteralSet,
 }
 
 pub fn parse_literal(input: &str) -> Result<String, &'static str> {
@@ -134,7 +137,7 @@ impl PrivacyVault {
             restored_count: AtomicU64::new(0),
             by_kind: std::array::from_fn(|_| AtomicU64::new(0)),
             inner: RwLock::new(VaultInner::default()),
-            literals,
+            literals: literals::LiteralSet::new(literals),
         }
     }
 
@@ -659,7 +662,11 @@ fn overlap_cursor<const N: usize>(
     }
 }
 
-fn find_sensitive_spans(text: &str, literals: &[String], url_suffix_end: usize) -> Vec<Span> {
+fn find_sensitive_spans(
+    text: &str,
+    literals: &literals::LiteralSet,
+    url_suffix_end: usize,
+) -> Vec<Span> {
     let mut spans = Vec::new();
     let bytes = text.as_bytes();
     let n = bytes.len();
@@ -676,32 +683,38 @@ fn find_sensitive_spans(text: &str, literals: &[String], url_suffix_end: usize) 
             let label = &text[after_begin..after_begin + header_end_rel];
             if label.ends_with("PRIVATE KEY") && label.len() <= 32 {
                 let body_start = after_begin + header_end_rel + 5;
-                if last_footer
+                let footer_missing = last_footer
                     .as_ref()
-                    .is_some_and(|ends| ends.get(label).is_none_or(|&last| last < body_start))
-                {
-                    pos = after_begin;
-                    continue;
+                    .is_some_and(|ends| ends.get(label).is_none_or(|&last| last < body_start));
+                if !footer_missing {
+                    let end_marker = format!("-----END {label}-----");
+                    if let Some(end_rel) = text[body_start..].find(&end_marker) {
+                        let end = body_start + end_rel + end_marker.len();
+                        spans.push((start, end, SecretKind::PrivateKey));
+                        pos = end;
+                        continue;
+                    }
+                    let mut ends = HashMap::new();
+                    for (offset, marker) in text[body_start..].match_indices("-----END ") {
+                        let footer = body_start + offset;
+                        let rest = &text[footer + marker.len()..];
+                        if let Some((kind, _)) = rest.split_once("-----")
+                            && kind.len() <= 32
+                            && kind.ends_with("PRIVATE KEY")
+                        {
+                            ends.insert(kind, footer);
+                        }
+                    }
+                    last_footer = Some(ends);
                 }
-                let end_marker = format!("-----END {label}-----");
-                if let Some(end_rel) = text[body_start..].find(&end_marker) {
-                    let end = body_start + end_rel + end_marker.len();
+                // A truncated paste still leaks key material unless the header's
+                // own payload is hidden. Only that payload is covered, so the
+                // conversation after it is scanned as usual.
+                if let Some(end) = unclosed_pem_payload_end(bytes, body_start) {
                     spans.push((start, end, SecretKind::PrivateKey));
                     pos = end;
                     continue;
                 }
-                let mut ends = HashMap::new();
-                for (offset, marker) in text[body_start..].match_indices("-----END ") {
-                    let footer = body_start + offset;
-                    let rest = &text[footer + marker.len()..];
-                    if let Some((kind, _)) = rest.split_once("-----")
-                        && kind.len() <= 32
-                        && kind.ends_with("PRIVATE KEY")
-                    {
-                        ends.insert(kind, footer);
-                    }
-                }
-                last_footer = Some(ends);
             }
         }
         pos = after_begin;
@@ -890,14 +903,15 @@ fn find_sensitive_spans(text: &str, literals: &[String], url_suffix_end: usize) 
         j += 1;
     }
 
-    for literal in literals {
-        let mut in_placeholder = placeholder_cursor();
-        for (start, matched) in text.match_indices(literal) {
-            let end = start + matched.len();
-            if !in_placeholder(start, end) {
+    if !literals.is_empty() {
+        // Matches arrive in no particular order, so test placeholders by
+        // binary search instead of a forward-only cursor.
+        literals.for_each_match(text, |start, end| {
+            let next = placeholder_ranges.partition_point(|&(_, e)| e <= start);
+            if placeholder_ranges.get(next).is_none_or(|&(s, _)| s >= end) {
                 spans.push((start, end, SecretKind::Token));
             }
-        }
+        });
     }
     spans.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
     let mut write = 0;
@@ -912,6 +926,109 @@ fn find_sensitive_spans(text: &str, literals: &[String], url_suffix_end: usize) 
     }
     spans.truncate(write);
     spans
+}
+
+/// Base64 characters a PEM payload needs before a block without footer is
+/// treated as a key. One full PEM line is 64 characters, and ordinary prose or
+/// code after a bare header stops at its first space or punctuation.
+const UNCLOSED_PEM_MIN_PAYLOAD: usize = 64;
+
+fn pem_base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+/// Length of one line break after a PEM line: a real `\n`, `\r\n`, or `\r`,
+/// or the same sequence written as JSON escapes (`\\n`, or `\\\\n` when
+/// escaped twice) because a key was pasted from a string literal.
+fn pem_line_break(bytes: &[u8], i: usize) -> usize {
+    let rest = &bytes[i..];
+    for sep in [
+        &b"\r\n"[..],
+        b"\n",
+        b"\r",
+        b"\\\\r\\\\n",
+        b"\\\\n",
+        b"\\\\r",
+        b"\\r\\n",
+        b"\\n",
+        b"\\r",
+    ] {
+        if rest.starts_with(sep) {
+            return sep.len();
+        }
+    }
+    0
+}
+
+/// Longest RFC 1421 header line (`Proc-Type:` or `DEK-Info:`) accepted before
+/// the payload of a legacy encrypted key.
+const PEM_HEADER_LINE_MAX: usize = 128;
+
+/// End of the base64 payload that follows a PEM private-key header whose footer
+/// never arrives, or `None` when the body does not look like key material.
+///
+/// The payload is a series of base64 runs separated by single line breaks, each
+/// optionally indented. It stops at the first other byte and never contains
+/// `-`, so payload scans for distinct headers read disjoint bytes. Header lines
+/// are capped in count and length, which keeps the whole pass linear.
+fn unclosed_pem_payload_end(bytes: &[u8], body_start: usize) -> Option<usize> {
+    let n = bytes.len();
+    let mut i = body_start;
+    let mut end = body_start;
+    let (mut chars, mut upper, mut lower, mut other) = (0usize, false, false, false);
+    let mut headers = 0;
+    let mut blank_seen = false;
+    let mut width = 0;
+    loop {
+        let sep = pem_line_break(bytes, i);
+        i += sep;
+        while i < n && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let rest = &bytes[i..];
+        if chars == 0
+            && !blank_seen
+            && headers < 2
+            && (rest.starts_with(b"Proc-Type:") || rest.starts_with(b"DEK-Info:"))
+        {
+            let limit = n.min(i + PEM_HEADER_LINE_MAX);
+            i += bytes[i..limit]
+                .iter()
+                .position(|&b| matches!(b, b'\n' | b'\r' | b'\\'))?;
+            headers += 1;
+            continue;
+        }
+        let line = i;
+        while i < n && pem_base64_byte(bytes[i]) {
+            let b = bytes[i];
+            upper |= b.is_ascii_uppercase();
+            lower |= b.is_ascii_lowercase();
+            other |= !b.is_ascii_alphabetic();
+            i += 1;
+        }
+        if i == line {
+            // One blank line separates encapsulated headers from the payload.
+            if sep == 0 || chars > 0 || headers == 0 || blank_seen {
+                break;
+            }
+            blank_seen = true;
+            continue;
+        }
+        let sep = pem_line_break(bytes, i);
+        // Key lines end at a line break, the end of the text, or a closing
+        // quote. A run ending at other punctuation is a word of prose.
+        if sep == 0 && i < n && !matches!(bytes[i], b'"' | b'\'' | b'`' | b'-') {
+            break;
+        }
+        chars += i - line;
+        end = i;
+        // Encoders wrap at a fixed width, so only the last line is short.
+        if sep == 0 || i - line < width {
+            break;
+        }
+        width = i - line;
+    }
+    (chars >= UNCLOSED_PEM_MIN_PAYLOAD && upper && lower && other).then_some(end)
 }
 
 const URL_SCHEMES: &[&str] = &[
@@ -2691,6 +2808,244 @@ mod tests {
             parsed["pem"].as_str().unwrap(),
             "-----BEGIN PRIVATE KEY-----\nLINE1\nLINE2\n-----END PRIVATE KEY-----"
         );
+    }
+
+    /// Synthetic key-shaped payload: 64-character base64 lines, no real key.
+    fn fake_pem_payload(lines: usize, sep: &str) -> String {
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrun26Fixture/";
+        assert_eq!(line.len(), 64);
+        vec![line; lines].join(sep)
+    }
+
+    #[test]
+    fn truncated_private_key_payloads_are_redacted_without_footer() {
+        let vault = PrivacyVault::new();
+        for label in [
+            "RSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+        ] {
+            for sep in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n"] {
+                let payload = fake_pem_payload(3, sep);
+                let key = format!("-----BEGIN {label}-----{sep}{payload}");
+                let input = format!("please debug:\n{key}{sep}thanks, ops@example.org");
+                let (masked, count) = vault.redact_text(&input);
+                assert_eq!(count, 2, "{label} {sep:?}: {masked}");
+                assert!(
+                    !masked.contains("run26Fixture"),
+                    "{label} {sep:?}: {masked}"
+                );
+                assert!(
+                    masked.starts_with("please debug:\n{{PRIVATE_KEY_"),
+                    "{masked}"
+                );
+                // Only the key is hidden. The rest of the message is still scanned.
+                assert!(
+                    masked.contains(&format!("}}}}{sep}thanks, {{{{EMAIL_")),
+                    "{masked}"
+                );
+                assert_eq!(vault.restore_text(&masked, false), (input, true));
+            }
+        }
+
+        // A key truncated mid-line and a legacy encrypted key with RFC 1421 headers.
+        let cut = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}",
+            &fake_pem_payload(2, "\n")[..100]
+        );
+        let legacy = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n{}",
+            fake_pem_payload(2, "\n")
+        );
+        let before_prose = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\nMIIE\nhello\nworld",
+            fake_pem_payload(2, "\n")
+        );
+        let (masked, _) = vault.redact_text(&before_prose);
+        assert!(masked.ends_with("}}\nhello\nworld"), "{masked}");
+        for input in [cut, legacy] {
+            let (masked, count) = vault.redact_text(&input);
+            assert_eq!(count, 1, "{masked}");
+            assert!(
+                masked.starts_with("{{PRIVATE_KEY_") && masked.ends_with("}}"),
+                "{masked}"
+            );
+            assert_eq!(vault.restore_text(&masked, false).0, input);
+        }
+
+        // Request bodies hide keys inside message text and unparsable tool arguments.
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}", fake_pem_payload(2, "\n"));
+        let escaped = key.replace('\n', "\\n");
+        let body = json!({"messages":[{"role":"user","content":key}],
+            "tools":[{"function":{"arguments":format!("{{\"pem\":\"{escaped}")}}]});
+        let (masked, count) = vault.redact_request_json(&Bytes::from(body.to_string()));
+        assert_eq!(count, 2);
+        assert!(!String::from_utf8_lossy(&masked).contains("run26Fixture"));
+    }
+
+    #[test]
+    fn truncated_key_after_a_bare_header_is_still_redacted() {
+        let vault = PrivacyVault::new();
+        let input = format!(
+            "-----BEGIN PRIVATE KEY----- is only the header, keep this\n-----BEGIN OPENSSH PRIVATE KEY-----\n{}",
+            fake_pem_payload(3, "\n")
+        );
+        let (masked, count) = vault.redact_text(&input);
+        assert_eq!(count, 1, "{masked}");
+        assert!(
+            masked.starts_with(
+                "-----BEGIN PRIVATE KEY----- is only the header, keep this\n{{PRIVATE_KEY_"
+            ),
+            "{masked}"
+        );
+    }
+
+    #[test]
+    fn bare_pem_headers_in_discussion_are_left_alone() {
+        let vault = PrivacyVault::new();
+        for input in [
+            "A PKCS#8 file starts with -----BEGIN PRIVATE KEY----- and ends with the footer.",
+            "-----BEGIN PRIVATE KEY-----\nMIIE...\nsnip",
+            "-----BEGIN RSA PRIVATE KEY-----\nThe payload that follows is base64 encoded DER.",
+            "```\n-----BEGIN OPENSSH PRIVATE KEY-----\n```\nwhy does ssh-keygen reject this?",
+            "{\"pem_header\": \"-----BEGIN EC PRIVATE KEY-----\", \"footer\": null}",
+            "-----BEGIN PRIVATE KEY-----\nconst privateKeyPemHeaderConstantName = loadFromEnvironment();",
+            "-----BEGIN PRIVATE KEY-----\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "-----BEGIN CERTIFICATE-----\nMIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBaMQswCQYDVQQGEwJJRTESMBAGA1UEChMJQmFsdGltb3Jl",
+            "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0",
+        ] {
+            assert_eq!(vault.redact_text(input), (input.to_owned(), 0), "{input}");
+        }
+    }
+
+    #[test]
+    fn unclosed_pem_scans_scale_linearly() {
+        use std::{hint::black_box, time::Instant};
+        let vault = PrivacyVault::new();
+        let payload = fake_pem_payload(1, "");
+        let shapes: [fn(usize, &str) -> String; 3] = [
+            |n, _| "-----BEGIN PRIVATE KEY-----\n".repeat(n / 28),
+            |n, p| format!("-----BEGIN RSA PRIVATE KEY-----\n{}\n", &p[..60]).repeat(n / 93),
+            |n, _| "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: ".repeat(n / 43),
+        ];
+        for shape in shapes {
+            let best = |n| {
+                let input = shape(n, &payload);
+                (0..5)
+                    .map(|_| {
+                        let start = Instant::now();
+                        black_box(vault.redact_display(black_box(&input)));
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let small = best(4096);
+            let large = best(65536);
+            assert!(large < small * 64, "{small:?} -> {large:?}");
+        }
+        // Truncated keys are each hidden in a run of many.
+        let many = format!("-----BEGIN PRIVATE KEY-----\n{payload}\n").repeat(512);
+        let (masked, count) = vault.redact_text(&many);
+        assert_eq!(count, 512);
+        assert!(!masked.contains("run26Fixture"));
+    }
+
+    #[test]
+    fn literal_sets_match_the_same_spans_as_per_literal_search() {
+        let mut literals: Vec<String> = (0..64).map(|i| format!("acct-{i:03}")).collect();
+        literals.extend([
+            "acct-0".into(),
+            "内部域名.corp".into(),
+            "域名".into(),
+            "🧪tok".into(),
+        ]);
+        let text = "acct-001 acct-0 acct-06 acct-063x 内部域名.corp 域名 🧪tok acct-999";
+        let indexed = PrivacyVault::with_literals(literals.clone());
+        for literal in &literals {
+            assert!(!indexed.redact_display(literal).contains(literal.as_str()));
+        }
+        let (masked, count) = indexed.redact_text(text);
+        // `acct-06` is no rule, so only its `acct-0` prefix is hidden.
+        assert_eq!(count, 7, "{masked}");
+        assert!(masked.contains("}}6 "), "{masked}");
+        assert!(masked.ends_with(" acct-999"), "{masked}");
+        for hidden in ["acct-001", "acct-063", "内部域名", "🧪tok"] {
+            assert!(!masked.contains(hidden), "{masked}");
+        }
+        assert_eq!(
+            indexed.restore_text(&masked, false),
+            (text.to_owned(), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_sets_survive_every_stream_split() {
+        let literals: Vec<String> = (0..32)
+            .map(|i| format!("run26-{i:02}-秘密"))
+            .chain(["run26-1".into(), "秘密🧪".into()])
+            .collect();
+        let vault = Arc::new(PrivacyVault::with_literals(literals));
+        let text = "x run26-07-秘密 run26-1 秘密🧪 run26-3 秘密 y";
+        let expected = text
+            .replace("run26-07-秘密", "{{TOKEN_REDACTED}}")
+            .replace("run26-1", "{{TOKEN_REDACTED}}")
+            .replace("秘密🧪", "{{TOKEN_REDACTED}}");
+        let boundaries: Vec<usize> = (1..text.len())
+            .filter(|&i| text.is_char_boundary(i))
+            .collect();
+        for &cut in &boundaries {
+            let mut restorer = SseRestorer::new(Arc::clone(&vault));
+            let mut wire = String::new();
+            for part in [&text[..cut], &text[cut..]] {
+                let ev = format!(
+                    "event: content_block_delta\ndata: {}\n\n",
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":part}})
+                );
+                let out = restorer.process_chunk(&Bytes::from(ev)).unwrap();
+                wire.push_str(std::str::from_utf8(&out).unwrap());
+            }
+            let stop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+            let out = restorer.process_chunk(&Bytes::from(stop)).unwrap();
+            wire.push_str(std::str::from_utf8(&out).unwrap());
+            let mut joined = String::new();
+            for ev in SseFrames::new(&wire) {
+                if let Some((_, data)) = parse_sse_event(ev)
+                    && let Ok(v) = serde_json::from_str::<Value>(&data)
+                    && let Some(t) = v["delta"]["text"].as_str()
+                {
+                    joined.push_str(t);
+                }
+            }
+            assert_eq!(joined, expected, "split at {cut}");
+        }
+    }
+
+    #[test]
+    fn literal_rule_count_does_not_multiply_scan_cost() {
+        use std::{hint::black_box, time::Instant};
+        let rules = |k: usize| {
+            PrivacyVault::with_literals((0..k).map(|i| format!("tenant-{i:04}.internal")).collect())
+        };
+        // Shared-prefix input: every position begins a partial match.
+        let input = "tenant-00 tenant-0 tenant-".repeat(65536 / 26);
+        let best = |vault: &PrivacyVault| {
+            (0..5)
+                .map(|_| {
+                    let start = Instant::now();
+                    black_box(vault.redact_display(black_box(&input)));
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (few, many) = (rules(16), rules(512));
+        let small = best(&few);
+        let large = best(&many);
+        // Per-literal search costs ~32x here. Allow 8x headroom for noise.
+        assert!(large < small * 8, "{small:?} -> {large:?}");
     }
 
     #[test]
