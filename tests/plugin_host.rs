@@ -1189,3 +1189,107 @@ done
     assert_eq!(payload["has_home"], false);
     assert_eq!(payload["path"], gui_path);
 }
+
+fn interactive_add(home: &Path, path: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .arg("--home")
+        .arg(home)
+        .args(["plugin", "add"])
+        .arg(path)
+        .args(["--trust", "--json"]);
+    command
+}
+
+#[test]
+fn add_trust_refuses_pipes_and_dry_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let out = interactive_add(home, home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let error = error["error"].as_str().unwrap();
+    assert!(
+        error.contains("interactive terminal")
+            && error.contains("--sha256")
+            && error.contains("plugin host enable")
+    );
+    assert!(
+        !interactive_add(home, home)
+            .arg("--dry-run")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(cli(home, &["list"], true)["plugins"], json!([]));
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn add_trust_terminal_requires_explicit_approval() {
+    use std::{io::Read, os::fd::FromRawFd, ptr};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let path = home.join("fixture");
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("package.json"),r#"{"name":"@magpie-community/opencode-demo-auth","version":"1.0.0","magpie":{"permissions":["usage:day"]}}"#).unwrap();
+    fs::write(path.join("index.js"), "throw Error('never run')").unwrap();
+    let reviewed = cli(home, &["inspect", path.to_str().unwrap()], true);
+    let digest = reviewed["sha256"].as_str().unwrap();
+    let terminal = |input: &[u8]| {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty writes two descriptors on success. Each is owned
+        // by exactly one File, and optional name and settings are omitted.
+        let (mut master, slave) = unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                0
+            );
+            (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+        };
+        master.write_all(input).unwrap();
+        let out = interactive_add(home, &path)
+            .stdin(slave.try_clone().unwrap())
+            .stderr(slave)
+            .output()
+            .unwrap();
+        let mut buf = [0; 4096];
+        let n = master.read(&mut buf).unwrap();
+        let prompt = String::from_utf8_lossy(&buf[..n]);
+        assert!(out.status.success(), "{prompt}");
+        for expected in [
+            "demo-auth",
+            "1.0.0",
+            "index.js",
+            "Files 2",
+            "usage:day",
+            "Limitations",
+            digest,
+            "as demo? [y/N]",
+        ] {
+            assert!(prompt.contains(expected), "{prompt}");
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    for answer in [b"n\n".as_slice(), b"\x04", b"nope\n"] {
+        assert_eq!(terminal(answer)["action"], "local_review");
+        assert_eq!(cli(home, &["list"], true)["plugins"], json!([]));
+    }
+    assert_eq!(terminal(b"y\n")["action"], "trusted_enabled");
+    let list = cli(home, &["list"], true);
+    assert_eq!(list["plugins"][0]["status"], "enabled");
+    assert_eq!(list["plugins"][0]["approval"]["sha256"], digest);
+}

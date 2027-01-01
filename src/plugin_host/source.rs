@@ -401,8 +401,10 @@ pub(super) fn review(path: &Path, middleware_entry: bool) -> Result<(Value, Valu
         describe(&mut report, &tree.package, None);
         return Ok((report, tree.package));
     }
+    let file_count = tree.files.len();
     let (approval, manifest, source) = approve(root, tree, middleware_entry)?;
     let mut report = json!(approval);
+    report["file_count"] = json!(file_count);
     describe(&mut report, &manifest, Some((&approval.entry, source)));
     Ok((report, manifest))
 }

@@ -3,10 +3,16 @@ use super::{Result, source, state_path, unpack};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, fs, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, IsTerminal, Write},
+    path::Path,
+    time::Duration,
+};
 const DIST: &str = "https://raw.githubusercontent.com/magpie-community/plugins/dist";
 const INDEX_LIMIT: usize = 32 * 1024 * 1024;
-const INVALID: &str = "expected an npm package name with optional exact version or latest, or an explicit local path (./package)";
+const INVALID: &str = "expected a community short name, npm:pkg, @scope/pkg, github:owner/repo[#ref], GitHub repository URL or ./package";
 const BAD_INDEX: &str = "invalid plugin catalog entry";
 const TRANSPORT: &str = "cannot download plugin metadata or archive";
 
@@ -104,6 +110,10 @@ fn spec(input: &str) -> Result<(&str, &str)> {
     Ok((name, v))
 }
 async fn fetch(client: &Client, url: &str, max: usize) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    let url = tests::LOOPBACK
+        .try_with(|base| format!("{base}/{}", url.strip_prefix("https://").unwrap()))
+        .unwrap_or_else(|_| url.to_owned());
     let mut r = client.get(url).send().await.map_err(|_| TRANSPORT)?;
     if r.status().as_u16() == 404 {
         return Err("plugin package or version not found");
@@ -186,8 +196,180 @@ fn explicit_local(path: &Path) -> bool {
         )
 }
 
-pub(in crate::plugin) async fn run(input: &str, pin: Option<&str>, dry: bool) -> Result<Value> {
-    acquire(input, pin, dry, &mut None).await
+const UNKNOWN: &str = "unknown community plugin; use npm:<name> explicitly for npm";
+const BAD_GITHUB: &str =
+    "expected github:owner/repo[#ref] or https://github.com/owner/repo[/tree/ref]";
+
+fn short_name(package: &str) -> &str {
+    let bare = package.rsplit('/').next().unwrap_or_default();
+    let name = ["middleware-", "opencode-", "tools-", "page-", "agent-"]
+        .iter()
+        .find_map(|prefix| bare.strip_prefix(prefix).filter(|s| !s.is_empty()))
+        .unwrap_or(bare);
+    name.strip_suffix("-auth").unwrap_or(name)
+}
+
+fn lookup<'a>(index: &'a Index, input: &str) -> Result<&'a str> {
+    if index.version != 1 {
+        return Err(BAD_INDEX);
+    }
+    let mut exact = Vec::new();
+    let mut suffix = Vec::new();
+    let ending = format!("-{}", input.to_ascii_lowercase());
+    for key in index.packages.keys() {
+        let Some(bare) = key.strip_prefix("@magpie-community/") else {
+            continue;
+        };
+        if !component(bare) || key.len() > 214 {
+            continue;
+        }
+        let short = short_name(key);
+        if short.eq_ignore_ascii_case(input) || bare.eq_ignore_ascii_case(input) {
+            exact.push(key.as_str());
+        } else if short.ends_with(&ending) {
+            suffix.push(key.as_str());
+        }
+    }
+    match if exact.is_empty() { suffix } else { exact }.as_slice() {
+        [key] => Ok(*key),
+        [] => Err(UNKNOWN),
+        _ => Err("ambiguous community plugin; use the full @magpie-community/ package name"),
+    }
+}
+
+fn github_url(input: &str) -> Result<String> {
+    // Validate raw segments before any URL parser can normalize traversal.
+    let (owner, name, reference) = if let Some(rest) = input.strip_prefix("github:") {
+        let (repo, reference) = rest.split_once('#').unwrap_or((rest, "HEAD"));
+        let (owner, name) = repo.split_once('/').ok_or(BAD_GITHUB)?;
+        (owner, name, reference)
+    } else {
+        let rest = input
+            .strip_prefix("https://github.com/")
+            .ok_or(BAD_GITHUB)?;
+        let (owner, tail) = rest.split_once('/').ok_or(BAD_GITHUB)?;
+        let (name, reference) = tail.split_once("/tree/").unwrap_or((tail, "HEAD"));
+        (owner, name, reference)
+    };
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    if !valid(owner)
+        || owner.len() > 39
+        || owner.contains(['.', '_'])
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || !valid(name)
+        || name.len() > 100
+        || reference.len() > 255
+        || !reference.split('/').all(valid)
+    {
+        return Err(BAD_GITHUB);
+    }
+    Ok(format!(
+        "https://codeload.github.com/{owner}/{name}/tar.gz/{reference}"
+    ))
+}
+
+fn github_redirect(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "codeload.github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+            )
+        )
+}
+
+pub(in crate::plugin) async fn run(
+    input: &str,
+    pin: Option<&str>,
+    dry: bool,
+    trust: bool,
+) -> std::result::Result<Value, String> {
+    if trust && !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        return Err("--trust requires an interactive terminal. Review the digest, then run magpie-rust plugin host trust --name NAME --sha256 <SHA256> && magpie-rust plugin host enable --name NAME".into());
+    }
+    let mut result = acquire(input, pin, dry, &mut None)
+        .await
+        .map_err(|e| explain(input, e))?;
+    if trust {
+        confirm(&mut result)?;
+    }
+    Ok(result)
+}
+
+fn explain(input: &str, error: &str) -> String {
+    if error == UNKNOWN {
+        format!("unknown community plugin; to install from npm explicitly use npm:{input}")
+    } else {
+        error.into()
+    }
+}
+
+fn confirm(result: &mut Value) -> Result<()> {
+    let r = &result["source"];
+    let sha = r["sha256"].as_str().ok_or(BAD_INDEX)?;
+    if let Some(message) = result["resolution"].as_str() {
+        eprintln!("{message}");
+    }
+    let candidate = short_name(r["package"].as_str().unwrap_or_default());
+    let name = if super::valid_name(candidate) {
+        candidate.to_owned()
+    } else {
+        format!("plugin-{}", &sha[..12])
+    };
+    eprintln!(
+        "Package {} version {}\nEntry {}  Files {}\nPermissions {}\nLimitations {}\nSHA-256 {sha}",
+        r["package"],
+        r["version"],
+        r["entry"],
+        r["file_count"],
+        r["manifest"]["permissions"],
+        r["limitations"]
+    );
+    if !r["entry"].is_string() {
+        return Err("no executable entry; kept for review only");
+    }
+    eprint!(
+        "Bun runs with your OS privileges, including file, network and subprocess access. Trust and enable as {name}? [y/N] "
+    );
+    io::stderr()
+        .flush()
+        .map_err(|_| "cannot show trust prompt")?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|_| "cannot read trust confirmation")?;
+    if answer.ends_with('\n') && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    {
+        let command = super::Command::Trust {
+            plugin: super::Named { name },
+            path: if result["action"] == "local_review" {
+                Some(r["path"].as_str().ok_or(BAD_INDEX)?.into())
+            } else {
+                None
+            },
+            sha256: sha.to_owned(),
+            middleware_entry: false,
+        };
+        result["registration"] = super::edit_registry(&state_path()?, command, true)?;
+        result["action"] = json!("trusted_enabled");
+        result["next"] = json!("Approved and enabled. No plugin code was executed.");
+    }
+    Ok(())
 }
 
 async fn acquire(
@@ -209,14 +391,45 @@ async fn acquire(
             json!({"action":"local_review","executed":false,"source":report,"next":next,"compatibility":compatibility}),
         );
     }
-    let (name, version) = spec(input)?;
+    let github = input.starts_with("github:") || input.starts_with("https://");
+    let redirects = if github {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() <= 5 && github_redirect(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })
+    } else {
+        reqwest::redirect::Policy::none()
+    };
     let client = Client::builder()
         .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(redirects)
         .user_agent(concat!("magpie-rust/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| TRANSPORT)?;
-    let is_community = name.starts_with("@magpie-community/");
+    let store = state_path()?.with_file_name("plugin-packages");
+    if github {
+        if pin.is_some() {
+            return Err("--integrity is only for registry packages");
+        }
+        let url = github_url(input)?;
+        let bytes = fetch(&client, &url, source::LIMIT).await?;
+        let mut result = install_bytes(&store, None, bytes, dry, "github")?;
+        result["url"] = json!(url);
+        return Ok(result);
+    }
+    let explicit_npm = input.strip_prefix("npm:");
+    let bare = explicit_npm.is_none() && !input.contains('/');
+    let normalized = if bare {
+        let (name, suffix) = input.split_at(input.find('@').unwrap_or(input.len()));
+        format!("{}{suffix}", name.to_ascii_lowercase())
+    } else {
+        explicit_npm.unwrap_or(input).to_owned()
+    };
+    let (mut name, version) = spec(&normalized)?;
+    let is_community = bare || (explicit_npm.is_none() && name.starts_with("@magpie-community/"));
     #[cfg(test)]
     let test_dist = std::env::var("MAGPIE_TEST_PAGE_DIST").ok();
     #[cfg(test)]
@@ -241,11 +454,11 @@ async fn acquire(
                     .and_then(|raw| serde_json::from_slice(&raw).map_err(|_| BAD_INDEX)),
             );
         }
-        let (version, file, integrity) = resolve(
-            index.as_ref().ok_or(BAD_INDEX)?.as_ref().map_err(|e| *e)?,
-            name,
-            version,
-        )?;
+        let catalog = index.as_ref().ok_or(BAD_INDEX)?.as_ref().map_err(|e| *e)?;
+        if bare {
+            name = lookup(catalog, name)?;
+        }
+        let (version, file, integrity) = resolve(catalog, name, version)?;
         (version, format!("{dist}/{file}"), integrity)
     } else {
         npm(
@@ -263,30 +476,30 @@ async fn acquire(
         return Err("plugin integrity pin differs from catalog");
     }
     let bytes = fetch(&client, &url, source::LIMIT).await?;
-    install_bytes(
-        &state_path()?.with_file_name("plugin-packages"),
-        name,
-        &version,
-        &integrity,
+    let mut result = install_bytes(
+        &store,
+        Some((name, &version, &integrity)),
         bytes,
         dry,
-        is_community,
-    )
+        if is_community {
+            "magpie-community"
+        } else {
+            "npm"
+        },
+    )?;
+    if bare {
+        result["resolution"] = json!(format!("Resolved community plugin {name}"));
+    }
+    Ok(result)
 }
 
 fn install_bytes(
     store: &Path,
-    name: &str,
-    version: &str,
-    integrity: &str,
+    catalog: Option<(&str, &str, &str)>,
     bytes: Vec<u8>,
     dry: bool,
-    is_community: bool,
+    registry: &str,
 ) -> Result<Value> {
-    let tmp = tempfile::tempdir().map_err(|_| "cannot stage archive")?;
-    let archive = tmp.path().join("plugin.tgz");
-    fs::write(&archive, bytes).map_err(|_| "cannot stage archive")?;
-
     let stage = if dry {
         tempfile::tempdir()
     } else {
@@ -298,11 +511,18 @@ fn install_bytes(
     }
     .map_err(|_| "cannot stage plugin package")?;
     let folder = stage.path().join("package");
-    let mut result = unpack::run(&archive, integrity, &folder)?;
+    let mut result = if let Some((name, version, integrity)) = catalog {
+        let archive = stage.path().join("plugin.tgz");
+        fs::write(&archive, bytes).map_err(|_| "cannot stage archive")?;
+        let result = unpack::run(&archive, integrity, &folder)?;
+        if result["source"]["package"] != name || result["source"]["version"] != version {
+            return Err("archive name or version differs from catalog");
+        }
+        result
+    } else {
+        unpack::github(&bytes, &folder)?
+    };
     let source = &mut result["source"];
-    if source["package"] != name || source["version"] != version {
-        return Err("archive name or version differs from catalog");
-    }
     let dest = store.join(source["sha256"].as_str().ok_or(BAD_INDEX)?);
     if !dry && unpack::publish(&folder, &dest).is_err() {
         let existing = source::inspect_report(&dest, false)?;
@@ -316,11 +536,7 @@ fn install_bytes(
     } else {
         "installed_for_review"
     });
-    result["registry"] = json!(if is_community {
-        "magpie-community"
-    } else {
-        "npm"
-    });
+    result["registry"] = json!(registry);
     let (compatibility, next) = guidance(
         &result["source"],
         if dry {
@@ -346,8 +562,9 @@ fn snapshot_next(report: &Value, status: &str, stage: Stage) -> String {
             (Some(name), Some(version))
                 if spec(name) == Ok((name, "latest")) && version_ok(version) =>
             {
+                let prefix = if name.starts_with('@') { "" } else { "npm:" };
                 format!(
-                    "{state} Export requires a registry installation. After reviewing the source, run magpie-rust plugin add {name}@{version} --json and verify that source.sha256 matches {digest} before exporting."
+                    "{state} Export requires a registry installation. After reviewing the source, run magpie-rust plugin add {prefix}{name}@{version} --json and verify that source.sha256 matches {digest} before exporting."
                 )
             }
             _ => format!(
@@ -464,7 +681,7 @@ pub(in crate::plugin) async fn check(inputs: &[String]) -> Result<Value> {
             }
             Err(message) => {
                 failed += 1;
-                items.push(json!({"position":i+1,"status":"error","next":message}));
+                items.push(json!({"position":i+1,"status":"error","next":explain(input,message)}));
             }
         }
     }
@@ -500,6 +717,225 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha512};
+
+    tokio::task_local! {pub(super) static LOOPBACK: String;}
+
+    fn fixture(top: &str, package: &str, extra: Option<(&str, u8)>) -> Vec<u8> {
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let manifest =
+            json!({"name":package,"version":"1.0.0","scripts":{"install":"exit 1"}}).to_string();
+        let mut append = |name: &str, kind: u8, data: &str| {
+            let mut header = tar::Header::new_ustar();
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_entry_type(tar::EntryType::new(kind));
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append(&header, data.as_bytes()).unwrap();
+        };
+        if top != "package" {
+            append(
+                "pax_global_header",
+                b'g',
+                &format!("52 comment={}\n", "a".repeat(40)),
+            );
+        }
+        append(&format!("{top}/package.json"), b'0', &manifest);
+        append(&format!("{top}/index.js"), b'0', "throw Error('never run')");
+        if let Some((name, kind)) = extra {
+            append(name, kind, "");
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn github_refuses_unsafe_sources_and_archives() {
+        assert_eq!(
+            github_url("https://github.com/owner/tree/tree/release/v1").unwrap(),
+            "https://codeload.github.com/owner/tree/tar.gz/release/v1"
+        );
+        for bad in [
+            "github:../evil",
+            "github:a/b#../x",
+            "github:a/b#",
+            "github:a/b#main?x",
+            "github:a/b#x#y",
+            "github:a/b#x y",
+            "github:a/b#x\ny",
+            "https://github.com/evil/../x",
+            "https://github.com/a/b/tree/%2e%2e",
+            "https://github.com.evil.com/a/b",
+            "https://user@github.com/a/b",
+            "https://github.com/a/b#ref",
+            "http://github.com/a/b",
+            "file:///a/b",
+            "javascript:alert(1)",
+        ] {
+            assert!(github_url(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "http://github.com/a",
+            "https://127.0.0.1/a",
+            "https://10.0.0.1/a",
+            "https://github.com.evil.com/a",
+            "https://user@github.com/a",
+            "https://github.com:444/a",
+        ] {
+            assert!(!github_redirect(&Url::parse(bad).unwrap()));
+        }
+        for host in [
+            "github.com",
+            "codeload.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ] {
+            assert!(github_redirect(
+                &Url::parse(&format!("https://{host}/a")).unwrap()
+            ));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        for bad in [
+            ("../escape", b'0'),
+            ("repo/../escape", b'0'),
+            ("/absolute", b'0'),
+            ("other/file", b'0'),
+            ("repo/link", b'2'),
+            ("repo/hard", b'1'),
+            ("repo/bunfig.toml", b'0'),
+            ("repo/pax", b'x'),
+        ] {
+            assert!(
+                unpack::github(&fixture("repo", "demo", Some(bad)), &dest).is_err(),
+                "{bad:?}"
+            );
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_registry_and_github() {
+        use axum::{
+            Router,
+            http::Uri,
+            response::{IntoResponse, Redirect},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut routes = HashMap::new();
+        let mut index = json!({"version":1,"packages":{}});
+        let sri = |bytes: &[u8]| format!("sha512-{}", STANDARD.encode(Sha512::digest(bytes)));
+        let names = ["workbuddy", "doubao-work", "kimi-work", "trae", "zen-free"];
+        let dist = DIST.strip_prefix("https://").unwrap();
+        for name in names {
+            let package = format!("@magpie-community/opencode-{name}-auth");
+            let bytes = fixture("package", &package, None);
+            let file = format!("tgz/{name}.tgz");
+            index["packages"][&package] = json!({"latest":"1.0.0","versions":{"1.0.0":{"file":file,"integrity":sri(&bytes)}}});
+            routes.insert(format!("/{dist}/{file}"), bytes);
+        }
+        routes.insert(
+            format!("/{dist}/index.json"),
+            index.to_string().into_bytes(),
+        );
+        let npm = fixture("package", "random-npm-lib", None);
+        let registry = "registry.npmjs.org/random-npm-lib";
+        let tarball = format!("{registry}/-/test.tgz");
+        routes.insert(format!("/{registry}/latest"),json!({"name":"random-npm-lib","version":"1.0.0","dist":{"tarball":format!("https://{tarball}"),"integrity":sri(&npm)}}).to_string().into_bytes());
+        routes.insert(format!("/{tarball}"), npm);
+        let github = "/codeload.github.com/owner/repo/tar.gz";
+        for reference in ["HEAD", "v1.0.0", "main"] {
+            routes.insert(
+                format!("{github}/{reference}"),
+                fixture(&format!("repo-{reference}"), "demo", None),
+            );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = hits.clone();
+        let routes = Arc::new(routes);
+        let base_for_redirect = base.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            let path = uri.path();
+            if path.starts_with("/registry.npmjs.org/") {
+                requests.fetch_add(1, Ordering::SeqCst);
+            }
+            let response = if path.ends_with("/local") {
+                Redirect::temporary(&format!("{base_for_redirect}/registry.npmjs.org/forbidden"))
+                    .into_response()
+            } else if path.ends_with("/external") {
+                Redirect::temporary("https://example.invalid/").into_response()
+            } else {
+                routes.get(path).unwrap().clone().into_response()
+            };
+            async move { response }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        LOOPBACK
+            .scope(base, async {
+                let mut index = None;
+                for name in names {
+                    let result = acquire(name, None, true, &mut index).await.unwrap();
+                    assert_eq!(
+                        result["source"]["package"],
+                        format!("@magpie-community/opencode-{name}-auth")
+                    );
+                    assert_eq!(result["registry"], "magpie-community");
+                }
+                assert!(
+                    acquire("TRAe", Some("bad"), true, &mut index)
+                        .await
+                        .unwrap_err()
+                        .contains("pin")
+                );
+                assert!(
+                    acquire("work", None, true, &mut index)
+                        .await
+                        .unwrap_err()
+                        .contains("ambiguous")
+                );
+                assert_eq!(
+                    acquire("FREE", None, true, &mut index).await.unwrap()["source"]["package"],
+                    "@magpie-community/opencode-zen-free-auth"
+                );
+                let error = run("random-npm-lib", None, true, false).await.unwrap_err();
+                assert!(error.contains("npm:random-npm-lib"));
+                assert_eq!(hits.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    run("npm:random-npm-lib", None, true, false).await.unwrap()["registry"],
+                    "npm"
+                );
+                assert_eq!(hits.load(Ordering::SeqCst), 2);
+                let forms = [
+                    "github:owner/repo",
+                    "github:owner/repo#v1.0.0",
+                    "https://github.com/owner/repo",
+                    "https://github.com/owner/repo/tree/main",
+                ];
+                let checked = check(&forms.map(String::from)).await.unwrap();
+                assert_eq!(checked["failed"], 0);
+                let digest = &checked["items"][0]["sha256"];
+                assert_eq!(digest.as_str().unwrap().len(), 64);
+                for form in forms {
+                    let result = run(form, None, true, false).await.unwrap();
+                    assert_eq!(&result["source"]["sha256"], digest);
+                    assert_eq!(result["registry"], "github");
+                }
+                for reference in ["local", "external"] {
+                    assert!(
+                        run(&format!("github:owner/repo#{reference}"), None, true, false)
+                            .await
+                            .is_err()
+                    );
+                }
+                assert_eq!(hits.load(Ordering::SeqCst), 2);
+            })
+            .await;
+        server.abort();
+    }
 
     #[test]
     #[ignore = "invoked by the loopback registry acceptance script"]
@@ -661,7 +1097,13 @@ mod tests {
         let bytes = tar.into_inner().unwrap().finish().unwrap();
         let digest = format!("sha512-{}", STANDARD.encode(Sha512::digest(&bytes)));
         let install = |name: &str, dry| {
-            install_bytes(&store, name, "1.0.0", &digest, bytes.clone(), dry, true)
+            install_bytes(
+                &store,
+                Some((name, "1.0.0", &digest)),
+                bytes.clone(),
+                dry,
+                "magpie-community",
+            )
         };
         let plan = install("pkg", true).unwrap();
         assert!(!store.exists());

@@ -102,7 +102,7 @@ fn unpack_distinguishes_main_entries_offline_pages_and_unsupported_services() {
         );
         let next = result["next"].as_str().unwrap();
         assert_eq!(
-            next.contains("plugin add offline@1.0.0"),
+            next.contains("plugin add npm:offline@1.0.0"),
             status == "offline_page"
         );
         assert!(!next.contains("plugin host page"));
@@ -134,7 +134,7 @@ fn unpack_distinguishes_main_entries_offline_pages_and_unsupported_services() {
         let local_next = local["next"].as_str().unwrap();
         assert_eq!(local_next.contains("page service is unsupported"), service);
         if status == "offline_page" {
-            assert!(local_next.contains("plugin add offline@1.0.0"));
+            assert!(local_next.contains("plugin add npm:offline@1.0.0"));
             assert!(!local_next.contains("plugin host page"));
         }
         let export = ["host", "page", "--sha256", sha, "--output", &output];

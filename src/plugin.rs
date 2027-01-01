@@ -64,12 +64,15 @@ enum PluginCmd {
     /// Install a package for review, or register an original gateway model.
     #[command(visible_alias = "install")]
     Add {
-        /// Community or npm package (optionally @version), or an existing local path.
+        /// Community short name, @scope/pkg, npm:pkg, github:owner/repo[#ref], GitHub URL or ./path.
         #[arg(conflicts_with_all = ["gateway","model","key_env"])]
         package: Option<String>,
         /// Pin a trusted sha512 integrity value for the downloaded package.
         #[arg(long, requires = "package")]
         integrity: Option<String>,
+        /// Review the digest in a terminal and confirm to trust and enable.
+        #[arg(long, requires = "package", conflicts_with = "dry_run")]
+        trust: bool,
         #[arg(long, required_unless_present = "package", requires = "model")]
         gateway: Option<String>,
         #[arg(long, requires = "gateway")]
@@ -522,15 +525,6 @@ async fn execute(command: PluginCmd, home: Option<&Path>) -> Result<Value, &'sta
     if let PluginCmd::Host(host) = command {
         return plugin_host::run(host).await;
     }
-    if let PluginCmd::Add {
-        package: Some(spec),
-        integrity,
-        dry_run,
-        ..
-    } = command
-    {
-        return plugin_host::install::run(&spec, integrity.as_deref(), dry_run).await;
-    }
     if let PluginCmd::List { dir } = command {
         return inspect(home, dir);
     }
@@ -639,6 +633,21 @@ pub(crate) fn run(args: PluginArgs, home: Option<PathBuf>) -> ExitCode {
         .build()
         .map_err(|_| "cannot start plugin command".to_owned())
         .and_then(|runtime| {
+            if let PluginCmd::Add {
+                package: Some(spec),
+                integrity,
+                dry_run,
+                trust,
+                ..
+            } = &args.command
+            {
+                return runtime.block_on(plugin_host::install::run(
+                    spec,
+                    integrity.as_deref(),
+                    *dry_run,
+                    *trust,
+                ));
+            }
             runtime.block_on(plugin_host::bun::command(execute(
                 args.command,
                 home.as_deref(),
