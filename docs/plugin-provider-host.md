@@ -13,7 +13,7 @@ magpie-rust plugin host enable --name sample
 magpie-rust plugin host serve --name sample --provider demo --listen 127.0.0.1:3430
 ~~~
 
-The daemon reports its gateway origin on stderr after validating the catalog. In another terminal, use the same configuration root to register a route.
+The daemon reports its gateway origin on stderr before the first authenticated catalog or generation request. In another terminal, use the same configuration root to register a route.
 
 ~~~sh
 magpie-rust plugin discover --gateway http://127.0.0.1:3430
@@ -33,21 +33,34 @@ magpie-rust plugin host serve --name sample --provider demo --listen 127.0.0.1:3
 magpie-rust plugin add --gateway http://127.0.0.1:3430 --model demo/echo --key-env MAGPIE_PLUGIN_LOCAL_KEY
 ~~~
 
-The gateway variable follows the bridge's sk-magpie- or local- format. The upstream variable must be a separate MAGPIE_PLUGIN_*_KEY with a nonempty printable ASCII value. The host sends it through a private worker input pipe. The plugin can read the supplied value and decide where to send it. Caller headers and the gateway key are excluded from plugin requests. To rotate either variable, restart the corresponding process.
+The gateway variable follows the bridge's sk-magpie- or local- format. The upstream variable must be a separate MAGPIE_PLUGIN_*_KEY with a nonempty printable ASCII value. The host sends it through a private worker input pipe. The plugin can read the supplied value and decide where to send it. The gateway bearer, cookies and client API keys stay local. See the caller metadata allowlist below. To rotate either variable, restart the corresponding process.
+
+## Provider options
+
+~~~sh
+magpie-rust plugin host configure --name sample --provider-option demo.freeOnly=true --provider-option demo.limit=5
+magpie-rust plugin host configure --name sample --unset-provider-option demo.limit
+~~~
+
+The last dot separates provider ID and option key. Values parse as JSON when possible. Use `'demo.label="true"'` to store a literal string. Assignments preserve other settings. Removals run last. `--clear` resets only MCP tool settings. Provider settings live in the approved plugin's private registry entry (0600 on Unix). Updating or rolling back the plugin clears them. Keep secrets out of command arguments and shell history. The plugin can read and disclose its own options.
+
+Factories receive `magpie.option(provider, key)` (missing keys return `undefined`) and `magpie.options(provider)` (a read-only copy). `account()` returns `"default"`. The proxy comes from explicitly allowed proxy environment variables. The reporting methods are no-ops and card actions are disabled. The next request after an option change loads a fresh worker. Active streams can finish on the previous worker.
 
 ## Supported hooks
 
 Models using `@ai-sdk/anthropic` default to `messages`. POST to `/v1/messages` with a qualified model ID and a messages array. The adapter appends `/messages` to the configured base (typically ending in `/v1`) or accepts a complete matching endpoint. It preserves tool blocks, JSON message content and SSE events. It defaults to `anthropic-version: 2023-06-01` and uses the supplied upstream key as `x-api-key` unless the plugin supplies authorization or an API key header. The loopback daemon requires the same bearer authentication as Chat.
 
-The catalog accepts @ai-sdk/anthropic, @ai-sdk/openai-compatible, @ai-sdk/openai and models without an SDK declaration. A model's provider.npm or api.npm takes precedence over the provider's npm. An explicit `protocol` field always wins. Without it, `@ai-sdk/openai` follows the upstream convention and defaults to native Responses, while `@ai-sdk/openai-compatible` and models without an SDK default to Chat. A Chat request to a Responses model, or a Responses request to a Chat model, is rejected before the loader or upstream fetch. For mixed catalogs, /v1/models reports the excluded count in diagnostic. Startup fails if all declared models use unsupported SDKs.
+The catalog accepts @ai-sdk/anthropic, @ai-sdk/openai-compatible, @ai-sdk/openai and models without an SDK declaration. A model's provider.npm or api.npm takes precedence over the provider's npm. An explicit `protocol` field always wins. Without it, `@ai-sdk/openai` follows the upstream convention and defaults to native Responses, while `@ai-sdk/openai-compatible` and models without an SDK default to Chat. A Chat request to a Responses model, or a Responses request to a Chat model, is rejected before the loader or upstream fetch. For mixed catalogs, /v1/models reports the excluded count in diagnostic. Discovery fails if all declared models use unsupported SDKs.
 
 The adapter runs config and provider.models with the selected provider's configuration. A model's ID can override its catalog key in the upstream request. A declared API base such as http://127.0.0.1:9000/v1 receives the protocol endpoint under that base. A base that already ends in /chat/completions or /responses is used as-is for the matching protocol and rejected for the other protocol. With an explicitly supplied API key the adapter calls auth.loader with getAuth returning an API account. The loader can supply baseURL, headers, apiKey and fetch. Anonymous use skips the loader. Built-in fetch refuses redirects. A plugin's custom fetch controls its own network behavior.
 
-Each request rechecks approval and runs a new Bun process. Check `protocols` in `plugin discover` or `magpie_protocol` in `GET /v1/models` before sending a request. Use `POST /v1/chat/completions` with `messages` for `chat`, or `POST /v1/responses` with `input` for `responses`. The same paths work via the main gateway with a registered `plugin/demo/model` ID. The daemon returns JSON with a Chat choices array or a Responses object, or streams text/event-stream through a single-use authenticated loopback connection. It suppresses worker diagnostics and upstream error bodies. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
+For Chat, Responses and Messages the host applies SDK defaults, loader headers, allowed caller headers and then `chat.headers(input, output)` in that order. Names are case-insensitive. Allowed caller headers are `x-magpie-session-id`, `x-magpie-caller-agent`, `x-magpie-caller-name`, `x-magpie-caller-via`, `x-request-id`, `anthropic-beta` and `openai-beta`. They can reach the upstream. Hooks receive session, caller, model and provider context and may write `output.headers` or return headers. The host ignores invalid framing and routing headers and discards a failed hook's output.
 
-The host terminates and waits for the direct Bun worker on timeout. A disconnected HTTP client releases the response body and signals the worker supervisor to terminate and reap the process. MCP waits for cleanup before reporting timeout. The supervisor sweeps the Unix process group or closes a Windows job on worker exit or cancellation. Processes outside that group or job can survive. This does not restrict filesystem or network access.
+Each request rechecks approval. Bun starts lazily and the supervisor retires idle workers. Check `protocols` in `plugin discover` or `magpie_protocol` in `GET /v1/models` before sending a request. Use `POST /v1/chat/completions` with `messages` for `chat`, or `POST /v1/responses` with `input` for `responses`. The same paths work via the main gateway with a registered `plugin/demo/model` ID. The daemon returns JSON with a Chat choices array or a Responses object, or streams text/event-stream over a flow-controlled pipe. It suppresses worker diagnostics and upstream error bodies. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
 
-The supported subset excludes interactive plugin prompts, multi-account selection, provider migration, usage, check-ins, model catalog downloads, SDK protocol conversion and chat.headers. Gateway middleware and magpie.hooks require their own request and response lifecycle. Plugins that depend on those APIs or an authenticated desktop application need another integration.
+Timeouts and disconnects cancel the individual request. MCP waits for cleanup before reporting timeout. The supervisor sweeps the Unix process group or closes a Windows job on worker exit. Processes outside that group or job can survive. This does not restrict filesystem or network access.
+
+The supported subset excludes interactive plugin prompts, multi-account selection, provider migration, usage, check-ins, model catalog downloads and SDK protocol conversion. Gateway middleware and magpie.hooks require their own request and response lifecycle. Plugins that depend on those APIs or an authenticated desktop application need another integration.
 
 ## Verification
 

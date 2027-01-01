@@ -21,3 +21,86 @@ pub(super) fn read(path: &Path) -> Result<Map<String, Value>> {
     }
     serde_json::from_slice(&data).map_err(|_| INVALID)
 }
+
+pub(super) type Providers = std::collections::BTreeMap<String, Map<String, Value>>;
+
+const BAD_OPTION: &str = "expected provider.key with a valid provider and non-empty key without whitespace or control characters";
+
+fn option_path(path: &str) -> Result<(&str, &str)> {
+    let (provider, key) = path.rsplit_once('.').ok_or(BAD_OPTION)?;
+    if !super::super::safe_name(provider)
+        || key.is_empty()
+        || key.len() > 128
+        || key
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '=')
+    {
+        return Err(BAD_OPTION);
+    }
+    Ok((provider, key))
+}
+
+pub(super) fn update(options: &mut Providers, set: Vec<String>, unset: Vec<String>) -> Result<()> {
+    for item in set {
+        let (path, raw) = item.split_once('=').ok_or("expected provider.key=value")?;
+        let (provider, key) = option_path(path)?;
+        if raw.chars().any(char::is_control) {
+            return Err("control characters in provider option");
+        }
+        let value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()));
+        options
+            .entry(provider.into())
+            .or_default()
+            .insert(key.into(), value);
+    }
+    for path in unset {
+        let (provider, key) = option_path(&path)?;
+        if let Some(values) = options.get_mut(provider) {
+            values.remove(key);
+            if values.is_empty() {
+                options.remove(provider);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_options_preserve_json_types_and_scope() {
+        let mut options = Providers::new();
+        update(
+            &mut options,
+            [
+                "foo.bar.enabled=false",
+                "foo.bar.count=2.5",
+                r#"foo.bar.label="true""#,
+                "foo.bar.empty=null",
+                "other.enabled=true",
+            ]
+            .map(String::from)
+            .into(),
+            vec!["other.enabled".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            json!(options),
+            json!({"foo.bar":{"enabled":false,"count":2.5,"label":"true","empty":null}})
+        );
+        for path in [
+            "",
+            "missing",
+            ".key",
+            "foo.",
+            "foo. ",
+            "foo.key\r",
+            "foo.key=secret",
+        ] {
+            assert!(option_path(path).is_err());
+        }
+    }
+}

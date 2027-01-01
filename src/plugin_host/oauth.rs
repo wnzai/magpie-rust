@@ -190,7 +190,7 @@ pub(super) async fn login(args: Login) -> Result<Value> {
         .await
         .map_err(|_| STORAGE)?;
     let token = crate::share::generate_caller_key().map_err(|_| STORAGE)?;
-    let request = json!({"profile":profile_name,"alias":name,"provider":provider,"login":args.method,"port":listener.local_addr().map_err(|_|STORAGE)?.port(),"token":token});
+    let request = json!({"providerOptions":registered.provider_options,"profile":profile_name,"alias":name,"provider":provider,"login":args.method,"port":listener.local_addr().map_err(|_|STORAGE)?.port(),"token":token});
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let mut child = worker::start(&registered.approval, request, deadline).await?;
     let prompt = async {

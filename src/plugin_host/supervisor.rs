@@ -54,7 +54,12 @@ impl From<&Runtime> for SupervisorConfig {
 
 #[derive(Default)]
 pub(super) struct PluginSupervisor {
-    slots: Mutex<HashMap<String, Arc<Mutex<Slot>>>>,
+    slots: Mutex<HashMap<String, WorkerSlot>>,
+}
+
+struct WorkerSlot {
+    options_digest: [u8; 32],
+    state: Arc<Mutex<Slot>>,
 }
 
 #[derive(Default)]
@@ -71,7 +76,7 @@ enum Slot {
 
 impl PluginSupervisor {
     pub(super) fn invalidate(&self, name: &str) {
-        if let Some(slot) = self.slots.lock().unwrap().remove(name) {
+        if let Some(WorkerSlot { state: slot, .. }) = self.slots.lock().unwrap().remove(name) {
             // Existing calls keep their Arc until their response drains.
             let previous = std::mem::replace(&mut *slot.lock().unwrap(), Slot::Invalidated);
             if let Slot::Starting(_, task) = previous {
@@ -80,8 +85,21 @@ impl PluginSupervisor {
         }
     }
 
-    fn slot(&self, name: &str, config: &SupervisorConfig) -> Arc<Mutex<Slot>> {
+    fn slot(
+        &self,
+        name: &str,
+        config: &SupervisorConfig,
+        options_digest: [u8; 32],
+    ) -> Arc<Mutex<Slot>> {
         let mut slots = self.slots.lock().unwrap();
+        // Detach the whole slot (including an in-progress startup). Existing
+        // requests retain their snapshot and can finish streaming.
+        if slots
+            .get(name)
+            .is_some_and(|s| s.options_digest != options_digest)
+        {
+            slots.remove(name);
+        }
         slots
             .entry(name.to_owned())
             .or_insert_with(|| {
@@ -101,8 +119,12 @@ impl PluginSupervisor {
                         }
                     }
                 });
-                slot
+                WorkerSlot {
+                    options_digest,
+                    state: slot,
+                }
             })
+            .state
             .clone()
     }
 
@@ -115,7 +137,10 @@ impl PluginSupervisor {
     ) -> Result<Call> {
         let config = SupervisorConfig::from(&registration.runtime);
         let profile = super::oauth::profile(params)?;
-        let slot = self.slot(name, &config);
+        let digest = crate::share::hash_key(
+            &serde_json::to_string(&registration.provider_options).map_err(|_| FAILED)?,
+        );
+        let slot = self.slot(name, &config, digest);
         let mut waiting = {
             let mut state = slot.lock().unwrap();
             match &*state {
@@ -243,7 +268,10 @@ impl Instance {
             pending,
             nonce.clone(),
         ));
-        let mut init = instance.call("init", &json!({"nonce":nonce,"oauth":oauth}))?;
+        let mut init = instance.call(
+            "init",
+            &json!({"nonce":nonce,"oauth":oauth,"providerOptions":registration.provider_options}),
+        )?;
         if init.receive().await? != true {
             return Err(FAILED);
         }
