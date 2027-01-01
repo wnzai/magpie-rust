@@ -355,6 +355,57 @@ async fn mock(State(state): State<Arc<MockState>>, req: Request) -> Response {
         payload.push_str("data: [DONE]\n\n");
         return sse(payload, &[4096]);
     }
+    if text.contains("pem-boundary-") {
+        let body: Value = serde_json::from_str(text).unwrap();
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        let (case, masked) = content.split_once('\n').unwrap();
+        assert!(!masked.contains(TRUNCATED_PEM_LINE));
+        let count = masked.matches("{{PRIVATE_KEY_").count();
+        match case {
+            "pem-boundary-path" => {
+                assert_eq!(count, 1);
+                assert!(masked.ends_with("}}\nThanks"));
+            }
+            "pem-boundary-plain" | "pem-boundary-fields" | "pem-boundary-footer" => {
+                let mut fields: Value = serde_json::from_str(masked).unwrap();
+                while let Some(inner) = fields.as_str() {
+                    fields = serde_json::from_str(inner).unwrap();
+                }
+                assert_eq!(fields["role"], "user");
+                assert_eq!(count, if case == "pem-boundary-fields" { 2 } else { 1 });
+                assert!(
+                    fields["first"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("{{PRIVATE_KEY_")
+                );
+                let second = fields["second"].as_str().unwrap();
+                match case {
+                    "pem-boundary-fields" => assert!(second.starts_with("{{PRIVATE_KEY_")),
+                    "pem-boundary-footer" => assert!(second.starts_with("-----END ")),
+                    _ => assert_eq!(second, "plain"),
+                }
+            }
+            "pem-boundary-prose" => {
+                assert_eq!(count, 2);
+                assert!(masked.contains("}}\nThanks\n{{PRIVATE_KEY_"));
+            }
+            _ => panic!("unexpected case"),
+        }
+        return sse(wire(protocol, masked, None, 0, false), &[1, 3, 7]);
+    }
+    if text.contains("truncated-pem") {
+        // The upstream must see neither the key payload nor a swallowed question.
+        assert!(!text.contains(TRUNCATED_PEM_LINE), "{text}");
+        assert!(text.contains(PEM_DISCUSSION), "{text}");
+        let body: Value = serde_json::from_str(text).unwrap();
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        let start = content.find("{{PRIVATE_KEY_").unwrap();
+        // Echo the placeholder and everything after it, so the test sees
+        // whether text typed after the key reached the upstream intact.
+        let payload = format!("echo {}", &content[start..]);
+        return sse(wire(protocol, &payload, None, 0, false), &[1, 3, 7]);
+    }
     if text.contains("url-matrix") {
         for &(scheme, userinfo, host) in URLS {
             assert!(!text.contains(userinfo), "{text}");
@@ -380,7 +431,9 @@ async fn mock(State(state): State<Arc<MockState>>, req: Request) -> Response {
         canaries()
     };
     if truncated {
-        text.push_str(" ordinary\n-----BEGIN PRIVATE KEY-----\nRUN11_PARTIAL_KEY_MATERIAL");
+        text.push_str(" ordinary\n-----BEGIN PRIVATE KEY-----\n");
+        text.push_str(TRUNCATED_PEM_LINE);
+        text.push_str("\nRUN11PARTIALkeyMATERIAL0");
     }
     let tool = (!truncated).then_some(TOOL);
     let pattern: &[usize] = match split {
@@ -600,6 +653,111 @@ async fn credential_urls_preserve_structure_and_round_trip() {
     assert_eq!(hits.hits.load(Ordering::Relaxed), 1);
 }
 
+const TRUNCATED_PEM_LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrun26Fixture/";
+const PEM_DISCUSSION: &str = "-----BEGIN PRIVATE KEY----- is only the header, keep this";
+
+#[tokio::test]
+async fn pem_boundaries_survive_upstream_redaction_and_streamed_echo() {
+    let (gateway, client, hits) = setup().await;
+    let open = format!("-----BEGIN PRIVATE KEY-----\n{TRUNCATED_PEM_LINE}");
+    let closed = format!("{open}\n-----END PRIVATE KEY-----");
+    let mut cases = vec![("prose", format!("{open}\nThanks\n{closed}"))];
+    for sep in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n", "\\\\r\\\\n"] {
+        for path in [r"C:\dummy", r"C:\a\b\n_dir", r"C:\report", r"C:\dummy\"] {
+            cases.push(("path", format!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----{sep}Comment: {path}{sep}{sep}{TRUNCATED_PEM_LINE}\nThanks"
+            )));
+        }
+    }
+    for (label, headers) in [
+        ("PRIVATE KEY", ""),
+        ("EC PRIVATE KEY", ""),
+        ("PGP PRIVATE KEY BLOCK", "\n"),
+        (
+            "PGP PRIVATE KEY BLOCK",
+            "Comment: C:\\a\\b\\n_dir\nComment: C:\\report\nComment: C:\\dummy\\\n\n",
+        ),
+    ] {
+        for sep in ["\r", "\n", "\r\n"] {
+            let open = format!("-----BEGIN {label}-----\n{headers}{TRUNCATED_PEM_LINE}")
+                .replace('\n', sep);
+            cases.push(("path", format!("{open}\nThanks")));
+            let footer = format!("-----END {label}-----");
+            let closed = format!("{open}{sep}{footer}");
+            for (case, second) in [
+                ("plain", "plain"),
+                ("fields", closed.as_str()),
+                ("footer", footer.as_str()),
+            ] {
+                let mut input = json!({"first":open,"role":"user","second":second}).to_string();
+                for _ in 0..4 {
+                    cases.push((case, input.clone()));
+                    input = serde_json::to_string(&input).unwrap();
+                }
+            }
+        }
+    }
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        for (case, input) in &cases {
+            let prompt = format!("pem-boundary-{case}\n{input}");
+            let raw = post_stream(&client, &gateway.url(path), request(path, &prompt))
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(deltas(&raw).0, *input, "{path} {case}");
+        }
+    }
+    assert_eq!(hits.hits.load(Ordering::Relaxed), 2 * cases.len());
+}
+
+#[tokio::test]
+async fn truncated_private_key_is_hidden_upstream_and_restored_downstream() {
+    let (gateway, client, hits) = setup().await;
+    let lines = [TRUNCATED_PEM_LINE; 3].join("\n");
+    let cases = [
+        (format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{lines}"), ""),
+        (
+            format!("-----BEGIN EC PRIVATE KEY-----\n{TRUNCATED_PEM_LINE}"),
+            " ",
+        ),
+        (
+            format!("-----BEGIN EC PRIVATE KEY-----\n{lines}"),
+            "\nThanks",
+        ),
+        (
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{lines}"),
+            "...\nOK\n",
+        ),
+        (
+            format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: run26\n\n{lines}\n=Ab3x"),
+            "\nThanks",
+        ),
+        (
+            format!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{lines}\n-----END PGP PRIVATE KEY BLOCK-----"
+            ),
+            " done",
+        ),
+    ];
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        for (key, tail) in &cases {
+            let prompt = format!("truncated-pem {PEM_DISCUSSION}\n{key}{tail}");
+            let raw = post_stream(&client, &gateway.url(path), request(path, &prompt))
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(
+                deltas(&raw).0,
+                format!("echo {key}{tail}"),
+                "{path} {tail:?}"
+            );
+        }
+    }
+    assert_eq!(hits.hits.load(Ordering::Relaxed), 2 * cases.len());
+}
+
 const PATHS: &[&str] = &[
     "/v1/chat/completions",
     "/v1/messages",
@@ -617,7 +775,8 @@ fn assert_private(raw: &str) {
     assert!(!raw.contains(URL_USERINFO));
     assert!(!raw.contains("args\\u0040canary"));
     assert!(!raw.contains("run11Args123456789012345"));
-    assert!(!raw.contains("RUN11_PARTIAL_KEY_MATERIAL"));
+    assert!(!raw.contains("RUN11PARTIALkeyMATERIAL0"));
+    assert!(!raw.contains(TRUNCATED_PEM_LINE));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

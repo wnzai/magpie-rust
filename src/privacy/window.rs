@@ -2,14 +2,12 @@ use std::borrow::Cow;
 
 use super::{
     API_KEY_PREFIXES, PrivacyVault, SecretKind, URL_SCHEMES, find_sensitive_spans,
-    is_num_boundary_before, is_token_start_boundary, is_word_boundary_before, push_json_escaped,
-    trailing_placeholder_prefix_len, url_delimiter, urls_in,
+    is_num_boundary_before, is_private_key_label, is_token_start_boundary, is_word_boundary_before,
+    push_json_escaped, trailing_placeholder_prefix_len, url_delimiter, urls_in,
 };
 
 pub(super) const MAX_PENDING_BYTES: usize = 16 * 1024;
 const PEM_BEGIN: &str = "-----BEGIN ";
-const PEM_END: &str = "-----END ";
-const PRIVATE_KEY: &str = "PRIVATE KEY";
 const EXTRA_TOKEN_PREFIXES: &[&[u8]] = &[b"rt_", b"AKIA", b"ASIA", b"AIza", b"eyJ"];
 
 fn token_byte(b: u8) -> bool {
@@ -96,7 +94,7 @@ pub(super) fn may_rewrite(vault: &PrivacyVault, text: &str) -> bool {
                 && bytes[i + 2].is_ascii_digit()
         }
         _ => credential_prefix(bytes, i, false),
-    }) || vault.literals.iter().any(|literal| text.contains(literal))
+    }) || vault.literals.contains_any(text)
 }
 
 /// The start of the earliest candidate whose classification still depends on another fragment.
@@ -240,16 +238,7 @@ fn pending(
         }
     }
 
-    for literal in &vault.literals {
-        let lower = len.saturating_sub(literal.len() - 1);
-        for i in lower..start {
-            if literal.as_bytes().starts_with(&bytes[i..]) {
-                start = i;
-                break;
-            }
-        }
-    }
-    start
+    vault.literals.pending_start(bytes, start)
 }
 
 /// Returns a partial header or a PEM whose full header has arrived but footer is missing.
@@ -261,11 +250,10 @@ fn unfinished_pem(text: &str) -> Option<(usize, Option<SecretKind>)> {
         let rest = &text[label_start..];
         if let Some(header_end) = rest.find("-----") {
             let label = &rest[..header_end];
-            if label.len() <= 32 && label.ends_with(PRIVATE_KEY) {
+            if is_private_key_label(label) {
                 let body_start = label_start + header_end + 5;
-                let footer = format!("{PEM_END}{label}-----");
-                if let Some(end) = text[body_start..].find(&footer) {
-                    offset = body_start + end + footer.len();
+                if let Some(end) = super::pem_block_end(text, body_start, label) {
+                    offset = end;
                     continue;
                 }
                 return Some((begin, Some(SecretKind::PrivateKey)));
@@ -307,19 +295,22 @@ impl TextPlan {
         } else {
             pending(vault, text, suffix_end, last_url.as_ref())
         };
-        let unfinished = unfinished_pem(text).filter(|(_, kind)| kind.is_some());
-        // A single PEM can contain email-, card-, or token-like text in its body.
-        let scan_end = unfinished.map_or(text.len(), |(i, _)| i);
-        let mut spans = if may_rewrite(vault, &text[..scan_end]) {
+        // A single PEM can contain email-, card-, or token-like text in its body,
+        // so nothing after an unfinished private-key header is scanned until the
+        // footer arrives. The last fragment decides an unclosed block with the
+        // same payload rules that redact request text.
+        let scan_end = if final_fragment {
+            text.len()
+        } else {
+            unfinished_pem(text)
+                .filter(|(_, kind)| kind.is_some())
+                .map_or(text.len(), |(i, _)| i)
+        };
+        let spans = if may_rewrite(vault, &text[..scan_end]) {
             find_sensitive_spans(&text[..scan_end], &vault.literals, suffix_end)
         } else {
             Vec::new()
         };
-        if let Some((begin, Some(kind))) = unfinished
-            && final_fragment
-        {
-            spans.push((begin, text.len(), kind));
-        }
         for &(start, end, _) in spans.iter().rev() {
             if start < cutoff && cutoff < end {
                 cutoff = start;
