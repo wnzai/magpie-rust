@@ -5,7 +5,7 @@
 //! status endpoints, CLI listings, or stderr logs.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -2000,11 +2000,7 @@ pub(crate) fn renewal_lock_path(path: &Path, owner: &str) -> PathBuf {
 // Called only after the registry commit and before releasing the writer lock.
 // No new subscription lease can open until removal finishes. Never unlink
 // the read-only fallback (the registry itself) or an unrelated sidecar.
-pub(crate) fn retire_subscription_lease(
-    path: &Path,
-    (file, owner): (fs::File, String),
-    reg: &Registry,
-) {
+fn retire_subscription_lease(path: &Path, (file, owner): (fs::File, String), reg: &Registry) {
     if reg.providers.iter().any(|(name, p)| {
         p.oauth
             .as_ref()
@@ -2012,7 +2008,44 @@ pub(crate) fn retire_subscription_lease(
     }) {
         return;
     }
-    let lock = renewal_lock_path(path, &owner);
+    remove_locked_sidecar(path, &owner, file);
+}
+
+fn subscription_owners(reg: &Registry) -> BTreeSet<String> {
+    reg.providers
+        .iter()
+        .filter_map(|(name, p)| p.oauth.as_ref().map(|cfg| cfg.refresh_owner(name)))
+        .collect()
+}
+
+// The registry writer lock excludes new lease selection. An exchange that
+// started before the edit may still hold its lease and need this writer lock
+// to finish, so never wait here. Open existing sidecars only, without the
+// registry-file fallback used for read-only renewal.
+fn retire_removed_subscriptions(path: &Path, before: BTreeSet<String>, reg: &Registry) {
+    if before.is_empty() {
+        return;
+    }
+    let active = subscription_owners(reg);
+    for owner in before.difference(&active) {
+        let lock = renewal_lock_path(path, owner);
+        if reject_non_regular_lock_path(&lock).is_err() {
+            continue;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        apply_no_follow(&mut opts);
+        if let Ok(file) = opts.open(&lock)
+            && fs2::FileExt::try_lock_exclusive(&file).is_ok()
+        {
+            remove_locked_sidecar(path, owner, file);
+        }
+    }
+}
+
+fn remove_locked_sidecar(path: &Path, owner: &str, file: fs::File) {
+    let lock = renewal_lock_path(path, owner);
     if verify_opened_lock_file(&lock, &file).is_err()
         || reject_non_regular_lock_path(&lock).is_err()
     {
@@ -2098,23 +2131,30 @@ pub fn update_at<T, F>(path: &Path, mutate: F) -> Result<T, String>
 where
     F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
 {
-    update_at_after_save(path, mutate, |_| {})
+    update_at_with_lease(path, mutate, None)
 }
 
-pub(crate) fn update_at_after_save<T>(
+pub(crate) fn update_at_with_lease<T>(
     path: &Path,
     mutate: impl FnOnce(&mut Registry) -> Result<(bool, T), String>,
-    after_save: impl FnOnce(&Registry),
+    lease: Option<(fs::File, String)>,
 ) -> Result<T, String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, path)?;
     let (_, mut reg) = load_with_stamp_unlocked(path)?;
     crate::paths::preflight_atomic_write(path)
         .map_err(|e| crate::paths::display_io_error(&e, path))?;
+    // Rotation changes one grant and already holds its exclusive lease.
+    // Other edits can replace several grants in the same transaction.
+    let before = lease.is_none().then(|| subscription_owners(&reg));
     let (dirty, out) = mutate(&mut reg)?;
     if dirty {
         save_to_path(path, &reg)?;
-        after_save(&reg);
+        if let Some(lease) = lease {
+            retire_subscription_lease(path, lease, &reg);
+        } else if let Some(before) = before {
+            retire_removed_subscriptions(path, before, &reg);
+        }
     }
     Ok(out)
 }
@@ -2445,7 +2485,12 @@ pub fn save(reg: &Registry) -> Result<PathBuf, String> {
     )?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, &path)?;
-    save_to_path(&path, reg)
+    let before = load_with_stamp_unlocked(&path)
+        .map(|(_, previous)| subscription_owners(&previous))
+        .unwrap_or_default();
+    let saved = save_to_path(&path, reg)?;
+    retire_removed_subscriptions(&path, before, reg);
+    Ok(saved)
 }
 
 pub fn save_to_path(path: &Path, reg: &Registry) -> Result<PathBuf, String> {

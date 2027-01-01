@@ -1076,6 +1076,61 @@ fn readmes_document_subscription_import_and_storage() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relogin_after_invalid_grant_and_provider_removal_leave_no_old_locks() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("login.json");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|| async {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_grant"})),
+        )
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let locks = || {
+        fs::read_dir(home.path().join(".config/magpie-rust"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("oauth-") && name.ends_with(".lock")
+            })
+            .count()
+    };
+    for n in 0..=5 {
+        fs::write(
+            &source,
+            json!({"tokens":{"access_token":"expired","refresh_token":format!("synthetic-{n}")}})
+                .to_string(),
+        )
+        .unwrap();
+        run_ok(
+            home.path(),
+            &[
+                "auth",
+                "import",
+                "codex",
+                "--name",
+                "alias-a",
+                "--from",
+                source.to_str().unwrap(),
+                "--token-url",
+                &url,
+            ],
+        );
+        assert_eq!(locks(), 0);
+        let out = run_bin(home.path(), &["auth", "refresh", "alias-a"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_grant"));
+        assert_eq!(locks(), 1);
+    }
+    run_ok(home.path(), &["provider", "remove", "alias-a"]);
+    assert_eq!(locks(), 0);
+    server.abort();
+}
+
 #[tokio::test]
 async fn oauth_401_non_invalid_grant_refresh_failure_marks_relogin_required() {
     let home = tempfile::tempdir().unwrap();

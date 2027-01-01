@@ -2415,7 +2415,7 @@ fn persist_refreshed_oauth_checked(
     updated: &OAuthConfig,
     lease: Option<(fs::File, String)>,
 ) -> Result<HashMap<String, OAuthConfig>, String> {
-    registry::update_at_after_save(
+    registry::update_at_with_lease(
         registry_path,
         |reg| {
             aliases.retain(|name, before| {
@@ -2435,11 +2435,7 @@ fn persist_refreshed_oauth_checked(
             });
             Ok((!aliases.is_empty(), aliases))
         },
-        |reg| {
-            if let Some(lease) = lease {
-                registry::retire_subscription_lease(registry_path, lease, reg);
-            }
-        },
+        lease,
     )
 }
 
@@ -3595,6 +3591,70 @@ mod tests {
             Ok((true, ()))
         })
         .unwrap();
+    }
+
+    #[test]
+    fn reimport_and_removal_retire_only_unused_idle_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let grant = |n: usize| expired_grant("http://localhost/token", &n.to_string());
+        let lock_path = |n| registry::renewal_lock_path(&path, &grant(n).refresh_owner("a"));
+        save_grants(&path, &[("a", &grant(5)), ("b", &grant(5))]);
+        drop(
+            registry::try_subscription_lease(&path, "a")
+                .unwrap()
+                .unwrap(),
+        );
+        save_grants(&path, &[("a", &grant(6))]);
+        assert!(lock_path(5).exists(), "b still references the grant");
+        let busy = registry::try_subscription_lease(&path, "a")
+            .unwrap()
+            .unwrap();
+        registry::update_at(&path, |reg| {
+            reg.providers.remove("a");
+            reg.providers.remove("b");
+            Ok((true, ()))
+        })
+        .unwrap();
+        assert!(!lock_path(5).exists());
+        assert!(
+            lock_path(6).exists(),
+            "in-flight lease must survive deletion"
+        );
+        let probe = registry::open_renewal_lock(&path, &busy.1).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        drop((probe, busy));
+    }
+
+    #[test]
+    fn failed_registry_save_keeps_removed_grant_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let cfg = expired_grant("http://localhost/token", "one");
+        save_grants(&path, &[("a", &cfg)]);
+        drop(
+            registry::try_subscription_lease(&path, "a")
+                .unwrap()
+                .unwrap(),
+        );
+        let lock = registry::renewal_lock_path(&path, &cfg.refresh_owner("a"));
+        // Fail after mutation and preflight, even when running as root.
+        let backup = tmp.path().join("backup");
+        let result = registry::update_at(&path, |reg| {
+            reg.providers.remove("a");
+            fs::rename(&path, &backup).unwrap();
+            fs::create_dir(&path).unwrap();
+            Ok((true, ()))
+        });
+        assert!(result.is_err());
+        assert!(lock.exists());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, &path).unwrap();
+        assert!(
+            registry::try_subscription_lease(&path, "a")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
