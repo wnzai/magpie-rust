@@ -1271,6 +1271,9 @@ fn is_billing_field_name(key: &str) -> bool {
 }
 
 fn is_billing_line(line: &str) -> bool {
+    if line.contains(['\n', '\r']) {
+        return false;
+    }
     let Some(rest) = line.strip_prefix(BILLING_PREFIX) else {
         return false;
     };
@@ -1295,59 +1298,45 @@ fn is_billing_line(line: &str) -> bool {
     has_billing_field
 }
 
-/// `text` without a billing line at its start; `text` itself otherwise.
-fn cut_billing_line(text: &str) -> &str {
+/// If `text`'s first physical line is a Claude Code billing header, returns
+/// the remainder after that first line (without its leading line breaks);
+/// otherwise `None`.
+fn strip_first_billing_line(text: &str) -> Option<&str> {
     if !text.starts_with(BILLING_PREFIX) {
-        return text;
+        return None;
     }
-    let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
-    if is_billing_line(line.trim_end_matches('\r')) {
-        rest.trim_start_matches(['\r', '\n'])
+    let (first_line, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
+    if is_billing_line(first_line) {
+        Some(rest.trim_start_matches(['\r', '\n']))
     } else {
-        text
+        None
     }
 }
 
 /// An Anthropic `system` value without Claude Code's leading billing line:
-/// leading text blocks that are billing lines alone are left out, and a
-/// billing line at the start of a system string or of the first non-billing
-/// text block is cut from it. Non-leading blocks and lines with unknown
-/// fields are never touched. None when nothing changes, so the caller keeps
-/// the value it has.
+/// checks only the first physical line of `system` (a string or `blocks[0]`)
+/// and strips it at most once. If stripping leaves `blocks[0]` empty, that
+/// block is omitted; otherwise the remaining text of `blocks[0]` is kept as
+/// is, and `blocks[1..]` are never inspected or modified. Returns `None`
+/// when nothing changes, so the caller keeps the value it has.
 pub(crate) fn system_without_billing_line(system: &V) -> Option<V> {
     match system {
-        V::String(text) => {
-            let cut = cut_billing_line(text);
-            (cut.len() != text.len()).then(|| V::String(cut.to_owned()))
-        }
+        V::String(text) => strip_first_billing_line(text).map(|rest| V::String(rest.to_owned())),
         V::Array(blocks) => {
-            let mut changed = false;
-            let mut leading = true;
+            let first = blocks.first()?;
+            let text = (first.get("type").and_then(V::as_str) == Some("text"))
+                .then(|| first.get("text").and_then(V::as_str))
+                .flatten()?;
+            let rest = strip_first_billing_line(text)?;
             let mut out = Vec::with_capacity(blocks.len());
-            for block in blocks {
-                let text = leading
-                    .then(|| {
-                        (block.get("type").and_then(V::as_str) == Some("text"))
-                            .then(|| block.get("text").and_then(V::as_str))
-                            .flatten()
-                    })
-                    .flatten();
-                match text {
-                    Some(text) if is_billing_line(text.trim_end()) => changed = true,
-                    Some(text) if cut_billing_line(text).len() != text.len() => {
-                        let mut kept = block.clone();
-                        kept["text"] = V::String(cut_billing_line(text).to_owned());
-                        out.push(kept);
-                        changed = true;
-                        leading = false;
-                    }
-                    _ => {
-                        out.push(block.clone());
-                        leading = false;
-                    }
-                }
+            if !rest.is_empty() {
+                let mut kept = first.clone();
+                kept["text"] = V::String(rest.to_owned());
+                out.push(kept);
             }
-            changed.then_some(V::Array(out))
+            out.extend_from_slice(&blocks[1..]);
+            Some(V::Array(out))
         }
         _ => None,
     }
@@ -1563,16 +1552,10 @@ fn apply_anthropic_effort(
     if effort == "none" {
         return Ok(());
     }
-    let catalog_refuses = |level: &str| {
-        target_caps.is_some_and(|caps| {
-            caps.supports_effort(effort) == Some(false)
-                && (level == effort || caps.supports_effort(level) == Some(false))
-        })
-    };
     match claude_thinking(model) {
         Some(ClaudeThinking::Adaptive(levels)) => {
             let level = if effort == "minimal" { "low" } else { effort };
-            if catalog_refuses(level) {
+            if target_caps.and_then(|caps| caps.supports_effort(level)) == Some(false) {
                 return Err((
                     UNSUPPORTED_EFFORT,
                     "the target model's catalog does not list this reasoning effort (or says the model does not reason); choose a level its catalog lists",
@@ -1586,7 +1569,7 @@ fn apply_anthropic_effort(
             Ok(())
         }
         Some(ClaudeThinking::Budget) | None => {
-            if catalog_refuses(effort) {
+            if target_caps.and_then(|caps| caps.supports_effort(effort)) == Some(false) {
                 return Err((
                     UNSUPPORTED_EFFORT,
                     "the target model's catalog does not list this reasoning effort (or says the model does not reason); choose a level its catalog lists",
@@ -3498,36 +3481,37 @@ fn mark_prompt_cache(out: &mut serde_json::Map<String, V>) {
     {
         tool.insert("cache_control".into(), mark());
     }
-    let Some(last) = out
-        .get_mut("messages")
-        .and_then(V::as_array_mut)
-        .and_then(|messages| messages.last_mut())
-    else {
+    let Some(messages) = out.get_mut("messages").and_then(V::as_array_mut) else {
         return;
     };
-    if let Some(text) = last.get("content").and_then(V::as_str)
-        && !text.trim().is_empty()
-    {
-        let text = text.to_owned();
-        last["content"] = json!([{"type": "text", "text": text}]);
-    }
-    if let Some(block) = last
-        .get_mut("content")
-        .and_then(V::as_array_mut)
-        .and_then(|blocks| {
-            blocks.iter_mut().rev().find(|b| {
-                !matches!(
-                    b.get("type").and_then(V::as_str),
-                    Some("thinking" | "redacted_thinking")
-                ) && !(b.get("type").and_then(V::as_str) == Some("text")
-                    && b.get("text")
-                        .and_then(V::as_str)
-                        .is_some_and(|s| s.trim().is_empty()))
+    for msg in messages.iter_mut().rev() {
+        if let Some(text) = msg.get("content").and_then(V::as_str) {
+            if !text.trim().is_empty() {
+                let text = text.to_owned();
+                msg["content"] = json!([{"type": "text", "text": text, "cache_control": mark()}]);
+                break;
+            }
+            continue;
+        }
+        if let Some(block) = msg
+            .get_mut("content")
+            .and_then(V::as_array_mut)
+            .and_then(|blocks| {
+                blocks.iter_mut().rev().find(|b| {
+                    !matches!(
+                        b.get("type").and_then(V::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    ) && !(b.get("type").and_then(V::as_str) == Some("text")
+                        && b.get("text")
+                            .and_then(V::as_str)
+                            .is_some_and(|s| s.trim().is_empty()))
+                })
             })
-        })
-        .and_then(V::as_object_mut)
-    {
-        block.insert("cache_control".into(), mark());
+            .and_then(V::as_object_mut)
+        {
+            block.insert("cache_control".into(), mark());
+            break;
+        }
     }
 }
 
@@ -8007,6 +7991,35 @@ mod tests {
                 .0,
             UNSUPPORTED_EFFORT
         );
+        // A `minimal`-only catalog advertises no adaptive Anthropic levels, so
+        // `minimal` and `low` are both refused consistently with `/v1/models`.
+        let minimal_only: crate::model_caps::ModelCaps =
+            serde_json::from_value(json!({"levels": ["minimal"]})).unwrap();
+        for effort in ["minimal", "low", "high"] {
+            let resp = json!({"model":"claude-opus-5-5","input":"x","reasoning":{"effort":effort}});
+            assert_eq!(
+                responses_request_with_sessions_and_caps(&resp, None, Some(&minimal_only))
+                    .unwrap_err()
+                    .0,
+                UNSUPPORTED_EFFORT,
+                "responses {effort}"
+            );
+            let chat = json!({"model":"claude-opus-5-5","messages":[{"role":"user","content":"x"}],"reasoning_effort":effort});
+            assert_eq!(
+                chat_request_from_value_with_caps(&chat, Some(&minimal_only))
+                    .unwrap_err()
+                    .0,
+                UNSUPPORTED_EFFORT,
+                "chat {effort}"
+            );
+        }
+        // Malformed suffixes never fall back to adaptive major-only versions.
+        for model in ["opus-5.5x", "claude-opus-5-5abc", "claude-opus-4-7abc"] {
+            let body = responses_effort(model, "xhigh", Some(32768)).unwrap();
+            assert_eq!(body["thinking"]["type"], "enabled", "{model}");
+            assert_eq!(body["thinking"]["budget_tokens"], 16384, "{model}");
+            assert!(body.get("output_config").is_none(), "{model}");
+        }
     }
 
     /// Everything Anthropic caches before the last message: tools, system
@@ -8207,6 +8220,50 @@ mod tests {
                 "string bogus={bogus}"
             );
         }
+
+        // Only the first physical line of block 0 is stripped, at most once.
+        let h = "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=abc12;";
+        let e = "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=keep2;";
+        for (blocks, expected) in [
+            (
+                json!([
+                    {"type":"text","text":h},
+                    {"type":"text","text":e},
+                    {"type":"text","text":"Translate the preceding line."}
+                ]),
+                format!("{e}\n\nTranslate the preceding line."),
+            ),
+            (
+                json!([
+                    {"type":"text","text":h},
+                    {"type":"text","text":format!("{e}\nTranslate the preceding line.")}
+                ]),
+                format!("{e}\nTranslate the preceding line."),
+            ),
+            (
+                json!([
+                    {"type":"text","text":format!("{h}\ncc_workload=KEEP;")},
+                    {"type":"text","text":"end"}
+                ]),
+                "cc_workload=KEEP;\n\nend".to_owned(),
+            ),
+        ] {
+            let messages = json!({
+                "model":"deepseek-flash","max_tokens":64,
+                "system":blocks,
+                "messages":[{"role":"user","content":"hi"}]
+            });
+            let (chat, _) = request_from_value(messages.clone()).unwrap();
+            let chat: V = serde_json::from_slice(&chat).unwrap();
+            assert_eq!(
+                chat["messages"][0],
+                json!({"role":"system","content":expected}),
+                "chat"
+            );
+            let (resp, _) = messages_to_responses_request_from_value(&messages, None).unwrap();
+            let resp: V = serde_json::from_slice(&resp).unwrap();
+            assert_eq!(resp["instructions"], expected, "responses");
+        }
     }
 
     #[test]
@@ -8242,6 +8299,60 @@ mod tests {
         assert_eq!(blocks[0]["cache_control"], json!({"type":"ephemeral"}));
         assert!(blocks[1].get("cache_control").is_none());
 
+        // Cross-message fallback (Chat): trailing whitespace assistant falls back to user / tool_result.
+        let chat_fallback_user = json!({
+            "model":"claude-opus-5-5","max_tokens":64,
+            "messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":"   \n\t"}
+            ]
+        });
+        let (bytes, _, _) = chat_request_from_value(&chat_fallback_user).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 1);
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
+        assert!(
+            body["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+
+        let chat_fallback_tool = json!({
+            "model":"claude-opus-5-5","max_tokens":64,
+            "messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"t","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"t","content":"done"},
+                {"role":"assistant","content":"   \n\t"}
+            ]
+        });
+        let (bytes, _, _) = chat_request_from_value(&chat_fallback_tool).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 1);
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
+        assert!(
+            body["messages"][3]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+
+        let chat_all_ws = json!({
+            "model":"claude-opus-5-5","max_tokens":64,
+            "messages":[
+                {"role":"user","content":"   \n\t"},
+                {"role":"assistant","content":" \n "}
+            ]
+        });
+        let (bytes, _, _) = chat_request_from_value(&chat_all_ws).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 0);
+
         // Responses -> Messages: whitespace-only input text gets no cache_control.
         let resp_ws_str = json!({
             "model":"claude-opus-5-5",
@@ -8258,6 +8369,49 @@ mod tests {
         let (bytes, _) = responses_request(&resp_ws_arr.to_string().into()).unwrap();
         let body: V = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body.to_string().matches("cache_control").count(), 0);
+
+        // Cross-message fallback (Responses): trailing whitespace assistant falls back to user / tool_result.
+        let resp_fallback_user = json!({
+            "model":"claude-opus-5-5",
+            "input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"   \n\t"}]}
+            ]
+        });
+        let (bytes, _) = responses_request(&resp_fallback_user.to_string().into()).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 1);
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
+        assert!(
+            body["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+
+        let resp_fallback_tool = json!({
+            "model":"claude-opus-5-5",
+            "input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+                {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c1","output":"done"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"   \n\t"}]}
+            ]
+        });
+        let (bytes, _) = responses_request(&resp_fallback_tool.to_string().into()).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 1);
+        assert_eq!(
+            body["messages"][2]["content"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
+        assert!(
+            body["messages"][3]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
     }
 }
 

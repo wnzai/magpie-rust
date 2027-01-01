@@ -459,6 +459,57 @@ async fn ordinary_billing_header_examples_stay_intact_across_bridges() {
             assert_eq!(body["instructions"], "You are Claude Code.");
         }
     }
+
+    // Only the first physical line of block 0 is stripped, at most once.
+    let h = "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=abc12;";
+    let e = "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=keep2;";
+    for (blocks, expected) in [
+        (
+            json!([
+                {"type":"text","text":h},
+                {"type":"text","text":e},
+                {"type":"text","text":"Translate the preceding line."}
+            ]),
+            format!("{e}\n\nTranslate the preceding line."),
+        ),
+        (
+            json!([
+                {"type":"text","text":h},
+                {"type":"text","text":format!("{e}\nTranslate the preceding line.")}
+            ]),
+            format!("{e}\nTranslate the preceding line."),
+        ),
+        (
+            json!([
+                {"type":"text","text":format!("{h}\ncc_workload=KEEP;")},
+                {"type":"text","text":"end"}
+            ]),
+            "cc_workload=KEEP;\n\nend".to_owned(),
+        ),
+    ] {
+        for (model, log) in [("chat/gpt-4o", &chat_log), ("oai/glm-5.4", &resp_log)] {
+            let res = client
+                .post(format!("http://{}/v1/messages", gw.addr))
+                .json(&json!({
+                    "model": model,
+                    "max_tokens": 32,
+                    "system": blocks,
+                    "messages":[{"role":"user","content":"hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "model={model}");
+            let seen = take(log);
+            assert_eq!(seen.len(), 1);
+            let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+            if model.starts_with("chat/") {
+                assert_eq!(body["messages"][0]["content"], expected);
+            } else {
+                assert_eq!(body["instructions"], expected);
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -479,9 +530,18 @@ async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
                 "claude-opus-5-5":{"reasoning":false}
             }},
         "ant2":{"name":"ant2","protocol":"anthropic","base_url":ant,"api_key":"sk-synthetic",
-            "models":["notclaude-4-7-sonnet","magnum-opus-5-5","claude-opus-5-5"],
+            "models":[
+                "notclaude-4-7-sonnet",
+                "magnum-opus-5-5",
+                "opus-5.5x",
+                "claude-opus-5-5abc",
+                "claude-opus-4-7abc",
+                "claude-opus-5-5",
+                "claude-sonnet-4-7"
+            ],
             "model_caps":{
-                "claude-opus-5-5":{"levels":["low","high"]}
+                "claude-opus-5-5":{"levels":["low","high"]},
+                "claude-sonnet-4-7":{"levels":["minimal"]}
             }}
     },"groups":{},"agent_routes":{}}));
     let client = reqwest::Client::new();
@@ -532,8 +592,33 @@ async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
     assert_eq!(refused.status(), 400);
     assert_eq!(take(&ant_log).len(), 1);
 
-    // Without model_caps, lookalikes are NOT treated as adaptive Claude (they use budget_tokens).
-    for model in ["ant2/notclaude-4-7-sonnet", "ant2/magnum-opus-5-5"] {
+    // `minimal`-only catalog on an adaptive Claude advertises no levels and refuses `minimal`/`low`.
+    for effort in ["minimal", "low"] {
+        let resp = client
+            .post(format!("http://{}/v1/responses", gw.addr))
+            .json(&json!({"model":"ant2/claude-sonnet-4-7","input":"hi","reasoning":{"effort":effort}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "responses minimal-only {effort}");
+        let chat = client
+            .post(format!("http://{}/v1/chat/completions", gw.addr))
+            .json(&json!({"model":"ant2/claude-sonnet-4-7","max_tokens":128,"reasoning_effort":effort,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), 400, "chat minimal-only {effort}");
+    }
+    assert!(take(&ant_log).is_empty());
+
+    // Without model_caps, lookalikes and malformed version suffixes are NOT treated as adaptive Claude.
+    for model in [
+        "ant2/notclaude-4-7-sonnet",
+        "ant2/magnum-opus-5-5",
+        "ant2/opus-5.5x",
+        "ant2/claude-opus-5-5abc",
+        "ant2/claude-opus-4-7abc",
+    ] {
         let ok = client
             .post(format!("http://{}/v1/responses", gw.addr))
             .json(&json!({"model":model,"input":"hi","reasoning":{"effort":"xhigh"},"max_output_tokens":32768}))
@@ -544,9 +629,9 @@ async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
         let seen = take(&ant_log);
         assert_eq!(seen.len(), 1);
         let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["thinking"]["budget_tokens"], 16384);
-        assert!(body.get("output_config").is_none());
+        assert_eq!(body["thinking"]["type"], "enabled", "{model}");
+        assert_eq!(body["thinking"]["budget_tokens"], 16384, "{model}");
+        assert!(body.get("output_config").is_none(), "{model}");
     }
 
     // `/v1/models` reflects explicit denials, narrower levels, and never advertises 5 levels for lookalikes.
@@ -575,7 +660,17 @@ async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
         row("ant2/claude-opus-5-5")["reasoning_levels"],
         json!(["low", "high"])
     );
-    for id in ["ant2/notclaude-4-7-sonnet", "ant2/magnum-opus-5-5"] {
+    let min_only = row("ant2/claude-sonnet-4-7");
+    assert!(min_only.get("reasoning").is_none());
+    assert!(min_only.get("reasoning_levels").is_none());
+    assert!(min_only.get("supported_reasoning_levels").is_none());
+    for id in [
+        "ant2/notclaude-4-7-sonnet",
+        "ant2/magnum-opus-5-5",
+        "ant2/opus-5.5x",
+        "ant2/claude-opus-5-5abc",
+        "ant2/claude-opus-4-7abc",
+    ] {
         assert!(row(id).get("reasoning_levels").is_none(), "{id}");
     }
 }
@@ -695,4 +790,63 @@ async fn whitespace_only_text_blocks_are_not_marked_with_cache_control() {
             0
         );
     }
+
+    // Trailing whitespace assistant message falls back to prior non-whitespace message / tool_result.
+    let chat_fallback = client
+        .post(format!("http://{}/v1/chat/completions", gw.addr))
+        .json(&json!({
+            "model":"ant/claude-opus-5-5","max_tokens":32,
+            "messages":[
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"done"},
+                {"role":"assistant","content":"   \n\t"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_fallback.status(), 200);
+    let seen = take(&ant_log);
+    assert_eq!(seen.len(), 1);
+    let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+    assert_eq!(body.to_string().matches("cache_control").count(), 1);
+    assert_eq!(
+        body["messages"][2]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+    assert!(
+        body["messages"][3]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+
+    let resp_fallback = client
+        .post(format!("http://{}/v1/responses", gw.addr))
+        .json(&json!({
+            "model":"ant/claude-opus-5-5",
+            "input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+                {"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c1","output":"done"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"   \n\t"}]}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_fallback.status(), 200);
+    let seen = take(&ant_log);
+    assert_eq!(seen.len(), 1);
+    let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+    assert_eq!(body.to_string().matches("cache_control").count(), 1);
+    assert_eq!(
+        body["messages"][2]["content"][0]["cache_control"],
+        json!({"type":"ephemeral"})
+    );
+    assert!(
+        body["messages"][3]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
 }

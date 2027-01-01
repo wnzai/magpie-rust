@@ -257,34 +257,126 @@ pub(crate) enum ClaudeThinking {
 /// `anthropic.claude-sonnet-4-6-v1:0`, `claude-sonnet-4-6@20260101`,
 /// `claude-opus-5-5-20260401`, or the older `claude-3-7-sonnet`. None for a
 /// name that is not read as a Claude.
+fn take_digits(s: &str) -> (&str, &str) {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    s.split_at(n)
+}
+
+fn is_version_boundary(rest: &str) -> bool {
+    match rest.as_bytes().first() {
+        None => true,
+        Some(b) => matches!(b, b'-' | b'@' | b':' | b'[' | b'_'),
+    }
+}
+
+fn strip_bedrock_prefix(segment: &str) -> (bool, &str) {
+    if let Some(rest) = segment.strip_prefix("anthropic.") {
+        return (true, rest);
+    }
+    for geo in ["us.", "eu.", "ap.", "apac.", "au.", "jp.", "ca.", "global."] {
+        if let Some(after_geo) = segment.strip_prefix(geo)
+            && let Some(rest) = after_geo.strip_prefix("anthropic.")
+        {
+            return (true, rest);
+        }
+    }
+    (false, segment)
+}
+
+fn parse_modern_version(s: &str) -> Option<(u32, u32)> {
+    let (maj_str, rest) = take_digits(s);
+    if maj_str.is_empty() || maj_str.len() > 2 {
+        return None;
+    }
+    let major: u32 = maj_str.parse().ok()?;
+    if rest.is_empty() {
+        return Some((major, 0));
+    }
+    match rest.as_bytes()[0] {
+        b'.' => {
+            let (min_str, after) = take_digits(&rest[1..]);
+            if min_str.is_empty() || min_str.len() > 2 || !is_version_boundary(after) {
+                return None;
+            }
+            let minor: u32 = min_str.parse().ok()?;
+            Some((major, minor))
+        }
+        b'-' => {
+            let after_dash = &rest[1..];
+            let (num, after_num) = take_digits(after_dash);
+            if num.is_empty() {
+                return (!after_dash.is_empty()).then_some((major, 0));
+            }
+            if !is_version_boundary(after_num) {
+                return None;
+            }
+            if num.len() <= 2 {
+                let minor: u32 = num.parse().ok()?;
+                Some((major, minor))
+            } else if num.len() == 8 {
+                Some((major, 0))
+            } else {
+                None
+            }
+        }
+        b'@' | b':' | b'[' | b'_' => Some((major, 0)),
+        _ => None,
+    }
+}
+
+fn parse_legacy_version(s: &str) -> Option<(u32, u32)> {
+    let (maj_str, rest) = take_digits(s);
+    if maj_str.len() != 1 {
+        return None;
+    }
+    let major: u32 = maj_str.parse().ok()?;
+    let (minor, after_ver) = match rest.as_bytes().first() {
+        Some(b'-' | b'.') => {
+            let after_sep = &rest[1..];
+            let (min_str, after_min) = take_digits(after_sep);
+            if min_str.len() == 1 && after_min.starts_with('-') {
+                (min_str.parse().ok()?, &after_min[1..])
+            } else if rest.as_bytes()[0] == b'-' && min_str.is_empty() {
+                (0, after_sep)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    for family in ["opus", "sonnet", "haiku"] {
+        if let Some(after_family) = after_ver.strip_prefix(family)
+            && is_version_boundary(after_family)
+        {
+            return Some((major, minor));
+        }
+    }
+    None
+}
+
 pub(crate) fn claude_version(model: &str) -> Option<(u32, u32)> {
-    static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"^(?:",
-            r"(?:(?:(?:us|eu|ap|apac|au|jp|ca|global)\.)?anthropic\.)?claude-(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9a-z]|$)",
-            r"|",
-            r"(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9a-z]|$)",
-            r"|",
-            r"(?:(?:(?:us|eu|ap|apac|au|jp|ca|global)\.)?anthropic\.)?claude-(\d)(?:[-.](\d))?-(?:opus|sonnet|haiku)(?:[^0-9a-z]|$)",
-            r")",
-        ))
-        .expect("static Claude model pattern")
-    });
     let lower = model.to_ascii_lowercase();
     if lower.starts_with('/') || lower.contains("//") {
         return None;
     }
     let segment = lower.rsplit('/').next()?;
-    let caps = LINE.captures(segment)?;
-    let (major, minor) = match (caps.get(1), caps.get(3), caps.get(5)) {
-        (Some(major), _, _) => (major, caps.get(2)),
-        (None, Some(major), _) => (major, caps.get(4)),
-        (None, None, Some(major)) => (major, caps.get(6)),
-        (None, None, None) => return None,
-    };
-    let major = major.as_str().parse().ok()?;
-    let minor = minor.map_or(Some(0), |m| m.as_str().parse().ok())?;
-    Some((major, minor))
+    let (has_bedrock, after_bedrock) = strip_bedrock_prefix(segment);
+    if let Some(rest) = after_bedrock.strip_prefix("claude-") {
+        for family in ["opus-", "sonnet-", "haiku-", "fable-", "mythos-"] {
+            if let Some(ver) = rest.strip_prefix(family) {
+                return parse_modern_version(ver);
+            }
+        }
+        return parse_legacy_version(rest);
+    }
+    if !has_bedrock {
+        for family in ["opus-", "sonnet-", "haiku-", "fable-", "mythos-"] {
+            if let Some(ver) = segment.strip_prefix(family) {
+                return parse_modern_version(ver);
+            }
+        }
+    }
+    None
 }
 
 /// How the Claude named by `model` takes reasoning, from Anthropic's model
@@ -335,9 +427,7 @@ pub(crate) fn publish_adaptive_claude_efforts(
                 if let Some(obj) = row.as_object_mut() {
                     obj.remove("reasoning_levels");
                     obj.remove("supported_reasoning_levels");
-                    if caps.reasoning.is_none() {
-                        obj.remove("reasoning");
-                    }
+                    obj.remove("reasoning");
                 }
             } else {
                 publish_efforts(row, &allowed);
@@ -393,6 +483,13 @@ mod tests {
             "/claude-opus-5-5",
             "vendor//claude-opus-5-5",
             "claude-3-7-sonnetish",
+            "opus-5.5x",
+            "claude-opus-5-5abc",
+            "claude-opus-4-7abc",
+            "opus-5x",
+            "claude-opus-5.5.1",
+            "claude-sonnet-4-20260101abc",
+            "claude-opus-4-123",
         ] {
             assert_eq!(claude_thinking(model), None, "{model}");
         }
@@ -450,6 +547,19 @@ mod tests {
         publish_adaptive_claude_efforts(&mut only_ultra_row, &CLAUDE_EFFORTS, Some(&only_ultra));
         assert!(only_ultra_row.get("reasoning").is_none());
         assert!(only_ultra_row.get("reasoning_levels").is_none());
+
+        for spec in [
+            json!({"levels": ["minimal"]}),
+            json!({"levels": ["minimal"], "reasoning": true}),
+        ] {
+            let mut row = json!({"id": "ant/claude-opus-5-5"});
+            let caps: ModelCaps = serde_json::from_value(spec).unwrap();
+            caps.publish(&mut row);
+            publish_adaptive_claude_efforts(&mut row, &CLAUDE_EFFORTS, Some(&caps));
+            assert!(row.get("reasoning").is_none());
+            assert!(row.get("reasoning_levels").is_none());
+            assert!(row.get("supported_reasoning_levels").is_none());
+        }
     }
 
     #[test]
