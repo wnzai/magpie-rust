@@ -1165,4 +1165,98 @@ fn provider_create_atomic_fault_regressions_against_real_cli() {
         assert_eq!(ro_err, "providerWriteError");
         assert!(!ro_dir.join("magpie.json").exists());
     }
+
+    // 5) Malformed IPC types and >64 models are rejected with providerInvalid and ZERO disk writes.
+    let neg_dir = tempfile::tempdir().unwrap();
+    let neg_cfg = neg_dir.path().join("magpie-rust.env");
+    let neg_reg = neg_dir.path().join("magpie.json");
+
+    let bad_key_type = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-key-num",
+            "api_key": 123,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_key_type, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "api_key: 123 must produce zero disk writes"
+    );
+
+    let bad_env_type = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-env-bool",
+            "api_key_env": true,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_env_type, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "api_key_env: true must produce zero disk writes"
+    );
+
+    let models_65: Vec<String> = (0..65).map(|i| format!("m-{i}")).collect();
+    let too_many_models = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "too-many-models",
+            "api_key": "sk-valid-key",
+            "models": models_65,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(too_many_models, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "65 models must be rejected with zero disk writes"
+    );
+
+    let bad_model_elem = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-model-elem",
+            "api_key": "sk-valid-key",
+            "models": ["deepseek-v4", 42],
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_model_elem, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "non-string model element must produce zero disk writes"
+    );
+
+    let bad_models_type = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-models-str",
+            "api_key": "sk-valid-key",
+            "models": "deepseek-v4",
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_models_type, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "non-array models must produce zero disk writes"
+    );
 }

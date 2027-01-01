@@ -614,11 +614,23 @@ fn handle_at(path: &Path, request: Request) -> Result<Value> {
     }
 }
 
+const MAX_EDITOR_STDIN_BYTES: usize = 256 * 1024;
+
+fn read_editor_request<R: Read>(reader: R) -> Result<Request> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_EDITOR_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| Error::Invalid)?;
+    if buf.len() > MAX_EDITOR_STDIN_BYTES {
+        return Err(Error::Invalid);
+    }
+    serde_json::from_slice(&buf).map_err(|_| Error::Invalid)
+}
+
 /// Desktop sidecar protocol. Credentials travel over stdin, never argv.
 pub fn editor() -> std::result::Result<(), String> {
-    let response = serde_json::from_reader(io::stdin().lock())
-        .map_err(|_| Error::Invalid)
-        .and_then(handle);
+    let response = read_editor_request(io::stdin().lock()).and_then(handle);
     match response {
         Ok(value) => println!("{value}"),
         Err(err) => println!("{}", json!({"error": err.code()})),
@@ -631,6 +643,15 @@ pub(super) fn editor_for_test(path: &Path, request: Value) -> Value {
     let response = serde_json::from_value::<Request>(request)
         .map_err(|_| Error::Invalid)
         .and_then(|req| handle_at(path, req));
+    match response {
+        Ok(value) => value,
+        Err(err) => json!({"error": err.code()}),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn editor_bytes_for_test(path: &Path, raw: &[u8]) -> Value {
+    let response = read_editor_request(raw).and_then(|req| handle_at(path, req));
     match response {
         Ok(value) => value,
         Err(err) => json!({"error": err.code()}),

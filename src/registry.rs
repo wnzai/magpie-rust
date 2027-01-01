@@ -4733,5 +4733,11 @@ mod tests {
                 "failed write must not leave behind a partial magpie.json"
             );
         }
+
+        // 5) Oversized stdin payload (>256 KiB) is rejected with providerInvalid without touching disk.
+        let oversized = vec![b' '; 256 * 1024 + 16];
+        let over_res = edit::editor_bytes_for_test(&path, &oversized);
+        assert_eq!(over_res["error"], "providerInvalid");
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw_before);
     }
 }
