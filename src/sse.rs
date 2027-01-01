@@ -66,7 +66,7 @@ impl PartialEvent {
 /// Zero-DOM JSON deserializer that retains serde_json::Value's strict scalar validation.
 /// Unlike serde::de::IgnoredAny, this forces strings and numbers through serde_json's
 /// normal decoding paths, rejecting unpaired UTF-16 surrogates and non-finite floats.
-pub(crate) struct StrictIgnored;
+struct StrictIgnored;
 
 impl<'de> de::Deserialize<'de> for StrictIgnored {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

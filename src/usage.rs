@@ -495,14 +495,33 @@ pub struct Report {
 // `inspect_content_delta` runs for every streamed chunk. Building a
 // `serde_json::Value` for each `data:` payload allocated a map entry and a
 // string for every field only to read a few string lengths. This scanner
-// reads the same fields in place. Any shape where it could disagree with
-// `content_chars_from_value` (repeated keys, Anthropic `message` objects,
-// Responses and Gemini bodies) sets `dom` and the caller falls back to the
-// DOM path. One runtime-dispatched visitor keeps the release binary small.
+// computes `content_chars_from_value` for every shape it handles (Chat,
+// Anthropic events and `message` objects, Responses events and bodies,
+// Gemini `candidates`) in one pass over the bytes:
+//
+// - Every member is resolved last-wins, like `serde_json::Map`, so repeated
+//   keys give the same answer without a DOM.
+// - `input` / `functionCall` lengths are those of `serde_json::to_string` on
+//   the parsed value, counted without allocating the string.
+// - Strings and numbers go through serde_json's normal strict decoding.
+//
+// Two rare cases abort the scan at once and let the DOM path parse the
+// payload: serde_json's private RawValue marker key, which the DOM parser
+// treats specially, and `input` / `functionCall` objects wider than
+// `MAX_SER_KEYS`.
+// One runtime-dispatched visitor keeps the release binary small.
+
+use std::{borrow::Cow, cell::Cell};
 
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
-use crate::sse::{Key, StrictIgnored};
+use crate::sse::Key;
+
+/// Map key serde_json's `Value` parser reinterprets (feature `raw_value`).
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// Objects inside `input` / `functionCall` with more keys than this abort to the DOM path.
+const MAX_SER_KEYS: usize = 64;
 
 /// Where a JSON value sits, which decides which members are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -510,6 +529,8 @@ enum Ctx {
     Top,
     /// Top-level `type` string.
     Type,
+    /// Top-level `object` string.
+    ObjTag,
     /// String leaf whose byte length is counted.
     Str,
     Choices,
@@ -522,6 +543,21 @@ enum Ctx {
     Function,
     /// Top-level `delta`: a string (Responses) or an object (Anthropic).
     BlockDelta,
+    /// Top-level `content` of an Anthropic `message`.
+    MsgContent,
+    MsgBlock,
+    /// Top-level `output` of a Responses body.
+    Output,
+    OutItem,
+    TextParts,
+    TextPart,
+    Candidates,
+    Cand,
+    CandContent,
+    GemParts,
+    GemPart,
+    /// Any value whose compact serialized length is counted.
+    Ser,
     Skip,
 }
 
@@ -557,14 +593,16 @@ fn classify(ty: &str) -> Class {
     }
 }
 
-/// Member slot (for duplicate detection) and context of a known key.
-fn child(ctx: Ctx, key: &str) -> Option<(u32, Ctx)> {
+/// Member slot and context of a key `content_chars_from_value` reads.
+fn child(ctx: Ctx, key: &str) -> Option<(usize, Ctx)> {
     Some(match (ctx, key) {
         (Ctx::Top, "choices") => (0, Ctx::Choices),
         (Ctx::Top, "type") => (1, Ctx::Type),
         (Ctx::Top, "delta") => (2, Ctx::BlockDelta),
-        (Ctx::Top, "object") => (3, Ctx::Skip),
-        (Ctx::Top, "candidates") => (4, Ctx::Skip),
+        (Ctx::Top, "content") => (3, Ctx::MsgContent),
+        (Ctx::Top, "object") => (4, Ctx::ObjTag),
+        (Ctx::Top, "output") => (5, Ctx::Output),
+        (Ctx::Top, "candidates") => (6, Ctx::Candidates),
         (Ctx::Choice, "delta") => (0, Ctx::ChatObj),
         (Ctx::Choice, "message") => (1, Ctx::ChatObj),
         (Ctx::ChatObj, "content") => (0, Ctx::Str),
@@ -579,172 +617,336 @@ fn child(ctx: Ctx, key: &str) -> Option<(u32, Ctx)> {
         (Ctx::BlockDelta, "text") => (0, Ctx::Str),
         (Ctx::BlockDelta, "thinking") => (1, Ctx::Str),
         (Ctx::BlockDelta, "partial_json") => (2, Ctx::Str),
+        (Ctx::MsgBlock, "text") => (0, Ctx::Str),
+        (Ctx::MsgBlock, "thinking") => (1, Ctx::Str),
+        (Ctx::MsgBlock, "input") => (2, Ctx::Ser),
+        (Ctx::OutItem, "content") => (0, Ctx::TextParts),
+        (Ctx::OutItem, "arguments") => (1, Ctx::Str),
+        (Ctx::TextPart, "text") => (0, Ctx::Str),
+        (Ctx::Cand, "content") => (0, Ctx::CandContent),
+        (Ctx::CandContent, "parts") => (0, Ctx::GemParts),
+        (Ctx::GemPart, "text") => (0, Ctx::Str),
+        (Ctx::GemPart, "functionCall") => (1, Ctx::Ser),
         _ => return None,
     })
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Other,
+    Null,
+    Str,
+    Array,
+    Object,
+}
+
 /// Summary of one scanned value. Field meaning depends on its `Ctx`.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Node {
-    object: bool,
-    array: bool,
-    str_len: Option<usize>,
-    /// Summed content bytes for this value.
+    kind: Kind,
+    str_len: usize,
+    /// Content bytes counted for this value.
     chars: usize,
     /// ChatObj: `function_call` bytes, counted only for `delta`.
     fc: usize,
-    /// Choice: `delta` object total. Top: `choices` array total.
+    /// Choice: `delta` object total. Top: the final answer.
     first: Option<usize>,
-    /// Choice: `message` object total. Top: object `delta` total.
+    /// Choice: `message` object total.
     second: Option<usize>,
     class: Class,
-    /// Top: an `object` or `candidates` member is present.
-    other: bool,
-    /// The scan cannot match the DOM path exactly.
-    dom: bool,
+    /// ObjTag: the string is `"response"`.
+    response: bool,
+    /// Ser: `serde_json::to_string(value).len()`.
+    ser: usize,
 }
 
 impl Node {
-    fn absorb(&mut self, ctx: Ctx, slot: u32, n: Node) {
-        self.dom |= n.dom;
-        match ctx {
-            Ctx::Top => match slot {
-                0 => self.first = n.array.then_some(n.chars),
-                1 => self.class = n.class,
-                2 => {
-                    self.str_len = n.str_len;
-                    self.second = n.object.then_some(n.chars);
+    fn of(kind: Kind) -> Self {
+        Self {
+            kind,
+            ..Self::default()
+        }
+    }
+
+    fn array_chars(self) -> Option<usize> {
+        (self.kind == Kind::Array).then_some(self.chars)
+    }
+}
+
+/// Top-level members, each resolved last-wins.
+#[derive(Default)]
+struct TopAcc {
+    choices: Option<usize>,
+    class: Class,
+    delta_str: Option<usize>,
+    delta_obj: Option<usize>,
+    content: Option<usize>,
+    response: bool,
+    output: Option<usize>,
+    candidates: Option<usize>,
+}
+
+impl TopAcc {
+    fn set(&mut self, slot: usize, n: Node) {
+        match slot {
+            0 => self.choices = n.array_chars(),
+            1 => {
+                self.class = if n.kind == Kind::Str {
+                    n.class
+                } else {
+                    Class::None
                 }
-                _ => self.other = true,
-            },
-            Ctx::Choice if slot == 0 => self.first = n.object.then(|| n.chars.saturating_add(n.fc)),
-            Ctx::Choice => self.second = n.object.then_some(n.chars),
-            Ctx::ChatObj if slot == 5 => self.fc = if n.object { n.chars } else { 0 },
-            Ctx::ChatObj if slot == 4 => self.chars = self.chars.saturating_add(n.chars),
-            Ctx::ToolCall => self.chars = if n.object { n.chars } else { 0 },
-            _ => self.chars = self.chars.saturating_add(n.str_len.unwrap_or(0)),
+            }
+            2 => {
+                self.delta_str = (n.kind == Kind::Str).then_some(n.str_len);
+                self.delta_obj = (n.kind == Kind::Object).then_some(n.chars);
+            }
+            3 => self.content = n.array_chars(),
+            4 => self.response = n.kind == Kind::Str && n.response,
+            5 => self.output = n.array_chars(),
+            _ => self.candidates = n.array_chars(),
+        }
+    }
+
+    /// Same decision order as `content_chars_from_value`.
+    fn result(&self) -> Option<usize> {
+        if self.choices.is_some() {
+            return self.choices;
+        }
+        match self.class {
+            Class::BlockDelta => return Some(self.delta_obj.unwrap_or(0)),
+            Class::Meta | Class::ResponsesOther => return Some(0),
+            Class::ResponsesDelta => return Some(self.delta_str.unwrap_or(0)),
+            Class::Message if self.content.is_some() => return self.content,
+            _ => {}
+        }
+        if self.response {
+            return Some(self.output.unwrap_or(0));
+        }
+        self.candidates
+    }
+}
+
+/// Bytes a value would take in `serde_json::to_string`, without the string.
+fn ser_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+#[derive(Clone, Copy)]
+struct Seed<'a> {
+    ctx: Ctx,
+    abort: &'a Cell<bool>,
+}
+
+impl<'a> Seed<'a> {
+    fn at(self, ctx: Ctx) -> Seed<'a> {
+        Seed { ctx, ..self }
+    }
+
+    fn abort<E: de::Error>(self) -> E {
+        self.abort.set(true);
+        E::custom("content scan needs the DOM path")
+    }
+
+    fn number<T: serde::Serialize>(self, v: T) -> Node {
+        Node {
+            ser: if self.ctx == Ctx::Ser { ser_len(&v) } else { 0 },
+            ..Node::default()
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct Seed(Ctx);
-
-impl<'de> DeserializeSeed<'de> for Seed {
+impl<'de> DeserializeSeed<'de> for Seed<'_> {
     type Value = Node;
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for Seed {
+impl<'de> Visitor<'de> for Seed<'_> {
     type Value = Node;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("any JSON value")
     }
     fn visit_unit<E>(self) -> Result<Node, E> {
-        Ok(Node::default())
+        Ok(Node {
+            ser: 4,
+            ..Node::of(Kind::Null)
+        })
     }
-    fn visit_bool<E>(self, _: bool) -> Result<Node, E> {
-        Ok(Node::default())
+    fn visit_bool<E>(self, v: bool) -> Result<Node, E> {
+        Ok(Node {
+            ser: if v { 4 } else { 5 },
+            ..Node::default()
+        })
     }
-    fn visit_i64<E>(self, _: i64) -> Result<Node, E> {
-        Ok(Node::default())
+    fn visit_i64<E>(self, v: i64) -> Result<Node, E> {
+        Ok(self.number(v))
     }
-    fn visit_u64<E>(self, _: u64) -> Result<Node, E> {
-        Ok(Node::default())
+    fn visit_u64<E>(self, v: u64) -> Result<Node, E> {
+        Ok(self.number(v))
     }
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Node, E> {
         if v.is_finite() {
-            Ok(Node::default())
+            Ok(self.number(v))
         } else {
             Err(E::custom("non-finite JSON number"))
         }
     }
     fn visit_str<E>(self, v: &str) -> Result<Node, E> {
-        Ok(Node {
-            str_len: Some(v.len()),
-            class: if self.0 == Ctx::Type {
-                classify(v)
-            } else {
-                Class::None
-            },
-            ..Node::default()
-        })
+        let mut n = Node {
+            str_len: v.len(),
+            ..Node::of(Kind::Str)
+        };
+        match self.ctx {
+            Ctx::Type => n.class = classify(v),
+            Ctx::ObjTag => n.response = v == "response",
+            Ctx::Ser => n.ser = ser_len(v),
+            _ => {}
+        }
+        Ok(n)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
-        let mut out = Node {
-            array: true,
-            ..Node::default()
-        };
-        let element = match self.0 {
+        let mut out = Node::of(Kind::Array);
+        let element = match self.ctx {
             Ctx::Choices => Ctx::Choice,
             Ctx::ToolCalls => Ctx::ToolCall,
-            _ => {
-                while seq.next_element::<StrictIgnored>()?.is_some() {}
-                return Ok(out);
-            }
+            Ctx::MsgContent => Ctx::MsgBlock,
+            Ctx::Output => Ctx::OutItem,
+            Ctx::TextParts => Ctx::TextPart,
+            Ctx::Candidates => Ctx::Cand,
+            Ctx::GemParts => Ctx::GemPart,
+            Ctx::Ser => Ctx::Ser,
+            _ => Ctx::Skip,
         };
-        while let Some(n) = seq.next_element_seed(Seed(element))? {
-            out.dom |= n.dom;
-            let chars = if element == Ctx::Choice {
-                n.first.or(n.second).unwrap_or(0)
-            } else {
-                n.chars
+        let mut count = 0usize;
+        while let Some(n) = seq.next_element_seed(self.at(element))? {
+            let chars = match element {
+                Ctx::Choice => n.first.or(n.second).unwrap_or(0),
+                _ => n.chars,
             };
             out.chars = out.chars.saturating_add(chars);
+            out.ser = out.ser.saturating_add(n.ser);
+            count += 1;
+        }
+        if self.ctx == Ctx::Ser {
+            out.ser = out.ser.saturating_add(2 + count.saturating_sub(1));
         }
         Ok(out)
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
-        let mut out = Node {
-            object: true,
-            ..Node::default()
-        };
-        let mut seen = 0u32;
+        let mut out = Node::of(Kind::Object);
+        if self.ctx == Ctx::Ser {
+            return self.ser_map(map);
+        }
+        let mut top = TopAcc::default();
+        // Per-slot contributions, overwritten on repeated keys (last wins).
+        let mut vals = [0usize; 6];
         while let Some(key) = map.next_key::<Key<'de>>()? {
-            match child(self.0, key.as_ref()) {
-                Some((slot, ctx)) => {
-                    out.dom |= seen & (1 << slot) != 0;
-                    seen |= 1 << slot;
-                    let n = map.next_value_seed(Seed(ctx))?;
-                    out.absorb(self.0, slot, n);
+            let key = key.as_ref();
+            if key == RAW_VALUE_TOKEN {
+                return Err(self.abort());
+            }
+            let Some((slot, ctx)) = child(self.ctx, key) else {
+                map.next_value_seed(self.at(Ctx::Skip))?;
+                continue;
+            };
+            let n = map.next_value_seed(self.at(ctx))?;
+            match self.ctx {
+                Ctx::Top => top.set(slot, n),
+                Ctx::Choice if slot == 0 => {
+                    out.first = (n.kind == Kind::Object).then(|| n.chars.saturating_add(n.fc))
                 }
-                None => {
-                    map.next_value::<StrictIgnored>()?;
+                Ctx::Choice => out.second = (n.kind == Kind::Object).then_some(n.chars),
+                _ => {
+                    vals[slot] = match ctx {
+                        Ctx::Str => {
+                            if n.kind == Kind::Str {
+                                n.str_len
+                            } else {
+                                0
+                            }
+                        }
+                        // `input: null` is skipped; `functionCall: null` counts.
+                        Ctx::Ser if self.ctx == Ctx::MsgBlock && n.kind == Kind::Null => 0,
+                        Ctx::Ser => n.ser,
+                        _ => n.chars,
+                    }
                 }
             }
         }
+        match self.ctx {
+            Ctx::Top => out.first = top.result(),
+            Ctx::ChatObj => {
+                out.chars = vals[..5].iter().fold(0, |a, &b| a.saturating_add(b));
+                out.fc = vals[5];
+            }
+            _ => out.chars = vals.iter().fold(0, |a, &b| a.saturating_add(b)),
+        }
         Ok(out)
+    }
+}
+
+impl Seed<'_> {
+    /// Compact serialized length of an object; repeated keys keep the last value.
+    fn ser_map<'de, A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
+        let mut entries: Vec<(Cow<'de, str>, usize)> = Vec::new();
+        while let Some(key) = map.next_key::<Key<'de>>()? {
+            if key.as_ref() == RAW_VALUE_TOKEN {
+                return Err(self.abort());
+            }
+            // Repeated-key lookup is linear; wide objects are cheaper as a DOM.
+            if entries.len() >= MAX_SER_KEYS {
+                return Err(self.abort());
+            }
+            let value = map.next_value_seed(self.at(Ctx::Ser))?.ser;
+            let len = ser_len(key.as_ref())
+                .saturating_add(1)
+                .saturating_add(value);
+            match entries.iter_mut().find(|(k, _)| *k == key.0) {
+                Some(entry) => entry.1 = len,
+                None => entries.push((key.0, len)),
+            }
+        }
+        let body = entries.iter().fold(0usize, |a, e| a.saturating_add(e.1));
+        Ok(Node {
+            ser: body.saturating_add(2 + entries.len().saturating_sub(1)),
+            ..Node::of(Kind::Object)
+        })
     }
 }
 
 /// `Err(())` when the payload is not valid JSON (the DOM parse would fail);
 /// otherwise exactly `content_chars_from_value(&serde_json::from_str(payload)?)`.
 fn payload_content_chars(payload: &str) -> Result<Option<usize>, ()> {
-    let mut de = serde_json::Deserializer::from_slice(payload.as_bytes());
-    let top = Seed(Ctx::Top).deserialize(&mut de).map_err(|_| ())?;
-    de.end().map_err(|_| ())?;
-    let chars = if top.dom {
-        None
-    } else if !top.object {
-        Some(None)
-    } else if let Some(chars) = top.first {
-        Some(Some(chars))
-    } else {
-        match top.class {
-            Class::BlockDelta => Some(Some(top.second.unwrap_or(0))),
-            Class::Meta | Class::ResponsesOther => Some(Some(0)),
-            Class::ResponsesDelta => Some(Some(top.str_len.unwrap_or(0))),
-            Class::Message => None,
-            Class::None | Class::Other => (!top.other).then_some(None),
-        }
-    };
-    match chars {
-        Some(chars) => Ok(chars),
-        None => serde_json::from_str::<Value>(payload)
+    let abort = Cell::new(false);
+    let mut de = serde_json::Deserializer::from_str(payload);
+    let scanned = Seed {
+        ctx: Ctx::Top,
+        abort: &abort,
+    }
+    .deserialize(&mut de)
+    .and_then(|n| de.end().map(|()| n));
+    match scanned {
+        Ok(n) if n.kind == Kind::Object => Ok(n.first),
+        Ok(_) => Ok(None),
+        Err(_) if abort.get() => serde_json::from_str::<Value>(payload)
             .map(|v| content_chars_from_value(&v))
             .map_err(|_| ()),
+        Err(_) => Err(()),
     }
 }
 
@@ -1503,6 +1705,56 @@ mod tests {
             r#"{"choices":[],"n":1e999}"#,
             r#"{"choices":[]} trailing"#,
             r#"{"choices":[{"delta":{"content":"a"}}],}"#,
+            // Anthropic `message` objects (non-streaming bodies).
+            r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"héllo"},{"type":"thinking","thinking":"plan","signature":"s"},{"type":"tool_use","id":"t","name":"f","input":{"city":"Kyōto","n":[1,-2.5,1e3,true,null],"o":{}}}],"usage":{"input_tokens":1}}"#,
+            r#"{"content":[{"text":"key order first"}],"type":"message"}"#,
+            r#"{"type":"message","content":[]}"#,
+            r#"{"type":"message","content":"str"}"#,
+            r#"{"type":"message"}"#,
+            r#"{"type":"message","content":[{"input":null},{"input":"s\"\u0001é😀"},{"input":[]},{"input":{}},{"input":0.1},{"input":-0},{"input":12345678901234567890},{"input":-9223372036854775808}]}"#,
+            r#"{"type":"message","content":[{"input":{"a":1,"a":{"b":[2,3]}}}]}"#,
+            r#"{"type":"message","content":[{"input":{"a":1,"b":2,"a":3}}]}"#,
+            r#"{"type":"message","content":[{"text":1,"thinking":["x"]},7,"s",null,[{"text":"nested"}]]}"#,
+            r#"{"type":"message","content":[{"text":"a","text":"bbb"}]}"#,
+            r#"{"type":"message","content":[{"text":"a"}],"content":[{"text":"bbbb"}]}"#,
+            r#"{"type":"message","content":[{"text":"a"}],"content":"later string"}"#,
+            r#"{"type":"message","content":[{"text":"a"}],"object":"response","output":[{"arguments":"xyz"}]}"#,
+            r#"{"type":"message","content":"s","object":"response","output":[{"arguments":"xyz"}]}"#,
+            r#"{"type":"message","content":[{"text":"a"}],"choices":[]}"#,
+            r#"{"type":"message","type":"ping","content":[{"text":"a"}]}"#,
+            r#"{"type":"ping","type":"message","content":[{"text":"a"}]}"#,
+            // Responses bodies.
+            r#"{"object":"response","output":[{"type":"message","content":[{"type":"output_text","text":"done"},{"text":5}]},{"type":"function_call","arguments":"{\"q\":1}"},3,{"content":"x"}]}"#,
+            r#"{"output":[{"arguments":"ab"}],"object":"response"}"#,
+            r#"{"object":"response"}"#,
+            r#"{"object":"response","output":{}}"#,
+            r#"{"object":"response","object":"chat.completion","output":[{"arguments":"ab"}]}"#,
+            r#"{"object":"chat.completion","object":"response","output":[{"arguments":"ab"}]}"#,
+            r#"{"object":"response","output":[{"arguments":"a"}],"output":[{"arguments":"bbbb"}]}"#,
+            r#"{"object":"response","candidates":[{"content":{"parts":[{"text":"gem"}]}}]}"#,
+            r#"{"object":5,"candidates":[{"content":{"parts":[{"text":"gem"}]}}]}"#,
+            // Gemini candidates.
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"gem"},{"functionCall":{"name":"f","args":{"x":[1,2,{"y":"é"}]}}},{"functionCall":null},{"functionCall":"s"},{"functionCall":1.5},{"text":null}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3}}"#,
+            r#"{"candidates":[]}"#,
+            r#"{"candidates":{"content":{}}}"#,
+            r#"{"candidates":[{"content":[]},{"content":{"parts":{}}},{},1]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"a"}],"parts":[{"text":"bbb"}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"a"}]},"content":{"parts":[]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"a":1},"functionCall":{"bb":22}}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}],"candidates":"gone"}"#,
+            // Repeated keys followed by invalid JSON must still be rejected.
+            r#"{"choices":[],"choices":[{"delta":{"content":"late"}}],"x":"#,
+            r#"{"choices":[],"choices":[]} trailing"#,
+            r#"{"content":"a","content":"b","bad":"\ud800"}"#,
+            r#"{"type":"message","type":"message","n":1e999}"#,
+            r#"{"candidates":[],"candidates":[],"x":[1,]}"#,
+            r#"{"type":"message","content":[{"input":{"a":1,"a":2,"z":1e999}}]}"#,
+            // serde_json's private RawValue marker key takes the DOM path.
+            r#"{"$serde_json::private::RawValue":"{\"choices\":[{\"delta\":{\"content\":\"abc\"}}]}"}"#,
+            r#"{"$serde_json::private::RawValue":"not json"}"#,
+            r#"{"a":1,"$serde_json::private::RawValue":"[1]"}"#,
+            r#"{"type":"message","content":[{"input":{"$serde_json::private::RawValue":"[1, 2]"}}]}"#,
+            r#"{"choices":[{"delta":{"$serde_json::private::RawValue":"{}"}}]}"#,
         ];
         for payload in cases {
             let dom = serde_json::from_str::<serde_json::Value>(payload)
@@ -1510,41 +1762,255 @@ mod tests {
                 .map_err(|_| ());
             assert_eq!(payload_content_chars(payload), dom, "payload: {payload}");
         }
+        let wide = format!(
+            r#"{{"type":"message","content":[{{"input":{{{}}}}}]}}"#,
+            (0..100)
+                .map(|i| format!(r#""k{i}":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let big = format!(
+            r#"{{"type":"message","content":[{{"type":"text","text":"{}"}}]}}"#,
+            "8 KiB text ".repeat(745)
+        );
+        for payload in [wide.as_str(), big.as_str()] {
+            let dom = serde_json::from_str::<serde_json::Value>(payload)
+                .map(|v| content_chars_from_value(&v))
+                .map_err(|_| ());
+            assert_eq!(payload_content_chars(payload), dom, "payload: {payload}");
+        }
     }
 
-    /// Release micro-benchmark of the per-chunk content scan versus the DOM parse it replaced:
+    /// Seeded random JSON over the keys the scanner reads, with repeated keys,
+    /// shuffled order, mixed types and corrupted tails, checked against the DOM.
+    #[test]
+    fn zero_dom_content_scan_matches_dom_path_on_random_shapes() {
+        use super::{content_chars_from_value, payload_content_chars};
+        const KEYS: &[&str] = &[
+            "choices",
+            "type",
+            "delta",
+            "content",
+            "object",
+            "output",
+            "candidates",
+            "message",
+            "text",
+            "thinking",
+            "input",
+            "parts",
+            "functionCall",
+            "arguments",
+            "name",
+            "function",
+            "tool_calls",
+            "function_call",
+            "reasoning",
+            "reasoning_content",
+            "refusal",
+            "partial_json",
+            "x",
+        ];
+        const STRS: &[&str] = &[
+            "message",
+            "response",
+            "content_block_delta",
+            "ping",
+            "response.output_text.delta",
+            "response.created",
+            "chat.completion",
+            "",
+            "é😀",
+            "a\\\"b",
+            "\\u00e9",
+        ];
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+        }
+        /// Protocol-shaped fragments so most payloads reach the counting paths.
+        const SHAPES: &[&str] = &[
+            r#"[{"delta":{"content":"ab","tool_calls":[{"function":{"name":"n","arguments":"{}"}}],"function_call":{"name":"f"}}}]"#,
+            r#"[{"message":{"content":"abc","reasoning":"r","tool_calls":[{"function":{"arguments":"xy"}}]}}]"#,
+            r#"[{"type":"text","text":"hé"},{"type":"tool_use","input":{"a":[1,2.5,"s"],"b":null}}]"#,
+            r#"[{"content":[{"text":"out"}],"arguments":"ar"}]"#,
+            r#"[{"content":{"parts":[{"text":"g"},{"functionCall":{"name":"f","args":{"k":true}}}]}}]"#,
+            r#"{"text":"tx","thinking":"th","partial_json":"{"}"#,
+        ];
+        fn value(r: &mut Rng, depth: usize, out: &mut String) {
+            if r.next(3) == 0 {
+                out.push_str(SHAPES[r.next(SHAPES.len())]);
+                return;
+            }
+            match if depth > 4 { r.next(4) } else { r.next(7) } {
+                0 => out.push_str(["null", "true", "false"][r.next(3)]),
+                1 => out
+                    .push_str(["0", "-1", "2.5", "1e3", "18446744073709551615", "-0.0"][r.next(6)]),
+                2 | 3 => {
+                    out.push('"');
+                    out.push_str(STRS[r.next(STRS.len())]);
+                    out.push('"');
+                }
+                4 => {
+                    out.push('[');
+                    for i in 0..r.next(4) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        value(r, depth + 1, out);
+                    }
+                    out.push(']');
+                }
+                _ => {
+                    out.push('{');
+                    for i in 0..r.next(5) {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push('"');
+                        out.push_str(KEYS[r.next(KEYS.len())]);
+                        out.push_str("\":");
+                        value(r, depth + 1, out);
+                    }
+                    out.push('}');
+                }
+            }
+        }
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut checked = 0;
+        // invalid, unrecognized, zero, positive
+        let mut dist = [0usize; 4];
+        for _ in 0..40_000 {
+            let mut s = String::from("{");
+            for i in 0..1 + rng.next(6) {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push('"');
+                let key = rng.next(7);
+                s.push_str(KEYS[key]);
+                s.push_str("\":");
+                // Pair each top-level key with a value of its usual shape most of the time.
+                match (key, rng.next(3)) {
+                    (0, 0 | 1) => s.push_str(SHAPES[rng.next(2)]),
+                    (1, 0 | 1) => {
+                        let ty = [
+                            "\"message\"",
+                            "\"content_block_delta\"",
+                            "\"response.output_text.delta\"",
+                        ];
+                        s.push_str(ty[rng.next(ty.len())]);
+                    }
+                    (2, 0 | 1) => s.push_str(["\"dd\"", SHAPES[5]][rng.next(2)]),
+                    (3, 0 | 1) => s.push_str(SHAPES[2]),
+                    (4, 0 | 1) => s.push_str("\"response\""),
+                    (5, 0 | 1) => s.push_str(SHAPES[3]),
+                    (6, 0 | 1) => s.push_str(SHAPES[4]),
+                    _ => value(&mut rng, 0, &mut s),
+                }
+            }
+            s.push('}');
+            match rng.next(12) {
+                0 => {
+                    let mut cut = rng.next(s.len());
+                    while !s.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    s.truncate(cut);
+                }
+                1 => s.push_str(" x"),
+                2 => s.insert_str(s.len() - 1, r#","z":1e999"#),
+                3 => s.insert_str(s.len() - 1, r#","z":"\ud800""#),
+                _ => {}
+            }
+            let dom = serde_json::from_str::<serde_json::Value>(&s)
+                .map(|v| content_chars_from_value(&v))
+                .map_err(|_| ());
+            assert_eq!(payload_content_chars(&s), dom, "payload: {s}");
+            match dom {
+                Err(()) => dist[0] += 1,
+                Ok(None) => dist[1] += 1,
+                Ok(Some(0)) => dist[2] += 1,
+                Ok(Some(_)) => dist[3] += 1,
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 40_000);
+        println!("CONTENT_SCAN_RANDOM invalid/none/zero/positive = {dist:?}");
+        assert!(dist.iter().all(|&n| n > 2_000), "{dist:?}");
+    }
+
+    /// Release micro-benchmark of `inspect_content_delta` on SSE frames versus the
+    /// DOM-per-payload version it replaced (kept here as `dom_inspect`):
     /// `cargo test --release --lib usage::tests::content_scan_microbench -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn content_scan_microbench() {
-        use super::{content_chars_from_value, payload_content_chars};
+        use super::{Chunk, content_chars_from_value, inspect_content_delta};
+        use axum::body::Bytes;
         use std::time::Instant;
-        let frames = [
-            r#"{"id":"chatcmpl-bench","object":"chat.completion.chunk","created":1,"model":"gpt-bench","choices":[{"index":0,"delta":{"content":"token chunk text "},"finish_reason":null}]}"#,
-            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"token chunk text "}}"#,
-            r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"token chunk text ","sequence_number":7}"#,
+
+        /// origin/main `inspect_content_delta` for SSE frames: one DOM per `data:` line.
+        fn dom_inspect(bytes: &[u8]) -> (bool, u64) {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let mut total = 0usize;
+            for line in text.lines() {
+                let Some(rest) = line.trim_start().strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = rest.trim();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+                    total += content_chars_from_value(&v).unwrap_or(payload.len());
+                }
+            }
+            (total > 0, (total as u64).div_ceil(4).max(1))
+        }
+
+        let big = "8 KiB message text ".repeat(432);
+        let frames: Vec<(&str, String)> = vec![
+            ("chat_content", r#"{"id":"chatcmpl-bench","object":"chat.completion.chunk","created":1,"model":"gpt-bench","choices":[{"index":0,"delta":{"content":"token chunk text "},"finish_reason":null}]}"#.into()),
+            ("anthropic_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"token chunk text "}}"#.into()),
+            ("responses_delta", r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"token chunk text ","sequence_number":7}"#.into()),
+            ("message", r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-bench","content":[{"type":"text","text":"token chunk text "},{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"city":"Kyoto","days":3}}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":7}}"#.into()),
+            ("message_8k", format!(r#"{{"id":"msg_2","type":"message","role":"assistant","model":"claude-bench","content":[{{"type":"text","text":"{big}"}}],"stop_reason":"end_turn","usage":{{"input_tokens":12,"output_tokens":7}}}}"#)),
+            ("candidates", r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"token chunk text "},{"functionCall":{"name":"lookup","args":{"city":"Kyoto"}}}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":7},"modelVersion":"gemini-bench"}"#.into()),
+            ("duplicate_keys", r#"{"id":"chatcmpl-bench","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"first ","content":"token chunk text "},"finish_reason":null}],"choices":[{"index":0,"delta":{"content":"token chunk text "}}],"model":"gpt-bench"}"#.into()),
         ];
-        const N: usize = 300_000;
-        for frame in frames {
-            let mut sink = 0usize;
-            let t = Instant::now();
-            for _ in 0..N {
-                let v: serde_json::Value =
-                    serde_json::from_str(std::hint::black_box(frame)).unwrap();
-                sink += content_chars_from_value(&v).unwrap();
+        const N: usize = 100_000;
+        const ROUNDS: usize = 5;
+        for (name, payload) in &frames {
+            let chunk = Chunk::from(Bytes::from(format!("data: {payload}\n\n")));
+            assert_eq!(
+                inspect_content_delta(&chunk),
+                dom_inspect(&chunk.bytes),
+                "{name}"
+            );
+            let (mut dom, mut scan) = (Vec::new(), Vec::new());
+            let mut sink = 0u64;
+            for _ in 0..ROUNDS {
+                let t = Instant::now();
+                for _ in 0..N {
+                    sink += dom_inspect(std::hint::black_box(&chunk.bytes)).1;
+                }
+                dom.push(t.elapsed().as_nanos() as f64 / N as f64);
+                let t = Instant::now();
+                for _ in 0..N {
+                    sink += inspect_content_delta(std::hint::black_box(&chunk)).1;
+                }
+                scan.push(t.elapsed().as_nanos() as f64 / N as f64);
             }
-            let dom = t.elapsed().as_nanos() as f64 / N as f64;
-            let t = Instant::now();
-            for _ in 0..N {
-                sink += payload_content_chars(std::hint::black_box(frame))
-                    .unwrap()
-                    .unwrap();
-            }
-            let scan = t.elapsed().as_nanos() as f64 / N as f64;
+            dom.sort_by(f64::total_cmp);
+            scan.sort_by(f64::total_cmp);
+            let (dom, scan) = (dom[ROUNDS / 2], scan[ROUNDS / 2]);
             println!(
-                "CONTENT_SCAN bytes={} dom_ns={dom:.1} scan_ns={scan:.1} speedup={:.2}x sink={sink}",
-                frame.len(),
-                dom / scan
+                "CONTENT_SCAN {name:<16} bytes={:>5} dom_ns={dom:>7.1} scan_ns={scan:>7.1} delta={:+.1}% sink={sink}",
+                chunk.bytes.len(),
+                (scan - dom) / dom * 100.0
             );
         }
     }
