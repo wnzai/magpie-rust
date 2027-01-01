@@ -256,7 +256,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         ttfb_ms: None,
     };
     let _in_flight = if let Some(state) = &gateway {
-        online::admit(state, &registry, &ctx, slot_label)?;
+        online::admit(state, &registry, &ctx, prepared.credential)?;
         Some(state.in_flight.enter(&ctx.provider, &ctx.client))
     } else {
         None
@@ -281,7 +281,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         None => Observation::transport(503, "gateway_blocked"),
         Some(Ok(response)) => {
             if let Some(state) = &gateway {
-                online::observe_limits(state, &ctx, slot_label, &response);
+                online::observe_limits(state, &ctx, prepared.credential, &response);
             }
             observe(response, provider.protocol, timeout).await
         }
