@@ -2007,6 +2007,35 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
     Ok(())
 }
 
+fn enabled_providers_by_priority(
+    reg: &crate::registry::Registry,
+) -> Vec<&crate::registry::Provider> {
+    let mut enabled: Vec<&crate::registry::Provider> =
+        reg.providers.values().filter(|p| p.enabled).collect();
+    enabled.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    enabled
+}
+
+/// `provider/model` of the highest-priority enabled provider, as suggested by
+/// `doctor` (and `status`) when no client is connected.
+pub(crate) fn first_bind_target(reg: &crate::registry::Registry) -> Option<String> {
+    enabled_providers_by_priority(reg)
+        .first()
+        .map(|p| match p.models.first() {
+            Some(model) => format!("{}/{model}", p.name),
+            None => format!("{}/<model>", p.name),
+        })
+}
+
+/// One-line bind hint shared by `doctor` and `status`.
+pub(crate) fn bind_hint(target: &str) -> String {
+    format!("magpie-rust claude {target}  # or codex / opencode / gemini")
+}
+
 pub fn report(
     home: Option<PathBuf>,
     action: Option<(Client, bool)>,
@@ -2574,20 +2603,8 @@ pub(crate) fn report_with(
         let mut missing_env_vars: Vec<String> = Vec::new();
         let mut first_target_hint: Option<String> = None;
         if !preview && let Ok(reg) = &registry_result {
-            let mut enabled: Vec<&crate::registry::Provider> =
-                reg.providers.values().filter(|p| p.enabled).collect();
-            enabled.sort_by(|a, b| {
-                a.priority
-                    .cmp(&b.priority)
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            for p in enabled {
-                if first_target_hint.is_none() {
-                    first_target_hint = Some(match p.models.first() {
-                        Some(model) => format!("{}/{model}", p.name),
-                        None => format!("{}/<model>", p.name),
-                    });
-                }
+            first_target_hint = first_bind_target(reg);
+            for p in enabled_providers_by_priority(reg) {
                 let api_key_env_info = if p.auth == crate::registry::AuthMode::ApiKey {
                     p.api_key_env
                         .as_deref()
@@ -2690,9 +2707,10 @@ pub(crate) fn report_with(
             push_mismatch_fixes(&mut report);
             if !any_client_connected && mismatched_clients.is_empty() {
                 let target_hint = first_target_hint.as_deref().unwrap_or("<provider/model>");
-                report["fixes"].as_array_mut().unwrap().push(json!(format!(
-                    "magpie-rust claude {target_hint}  # or codex / opencode / gemini"
-                )));
+                report["fixes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(bind_hint(target_hint)));
             }
             if managed_pid.is_none() && config_dir_writable {
                 if let Some(common_addr) = common_nondefault_wired {

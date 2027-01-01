@@ -2827,6 +2827,15 @@ pub fn run(
                     println!(
                         "  Hint: re-bind mismatched client(s) to http://{addr} (e.g. `MAGPIE_RUST_LISTEN={addr} magpie-rust claude <provider/model>`) or restart the gateway on their port."
                     );
+                } else if let Some(target) =
+                    reg_for_share.as_ref().and_then(clients::first_bind_target)
+                    && data["clients"]
+                        .as_object()
+                        .is_some_and(|c| !c.values().any(|v| v.as_bool() == Some(true)))
+                {
+                    // Same one-line next step `doctor` gives when a provider exists
+                    // but no client is connected. Text output only; JSON is unchanged.
+                    println!("  Next: {}", clients::bind_hint(&target));
                 }
             }
         }

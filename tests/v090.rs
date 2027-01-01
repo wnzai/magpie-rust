@@ -1018,10 +1018,38 @@ async fn pricing_builtin_override_and_usage_routing_strategy() {
 /// Runs the interactive wizard for a custom loopback OpenAI provider, answering the agent
 /// prompt with `agents`, and returns (stdout, agent_routes, whether `.claude` was created).
 async fn interactive_setup_agent_answer(agents: &str) -> (String, Value, bool) {
+    let r = interactive_setup(agents, None).await;
+    (r.stdout, r.routes, r.claude_dir)
+}
+
+struct SetupRun {
+    stdout: String,
+    routes: Value,
+    claude_dir: bool,
+    status: String,
+    doctor_json: Value,
+}
+
+/// Runs interactive setup; `detected` puts a fake executable of that name on PATH
+/// so the wizard sees exactly that client as installed. After setup it also
+/// captures `status --offline` text and `doctor --json --offline` in the same HOME.
+async fn interactive_setup(agents: &str, detected: Option<&str>) -> SetupRun {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();
-    // No coding agent on PATH, so the prompt default does not depend on the host.
+    // Only what the test puts here is on PATH, so the prompt default does not
+    // depend on the host.
     let empty_path = tempfile::tempdir().unwrap();
+    if let Some(name) = detected {
+        let exe = empty_path.path().join(name);
+        std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        std::fs::rename(&exe, exe.with_extension("cmd")).unwrap();
+    }
     let mock_app = Router::new().route(
         "/v1/chat/completions",
         post(move |Json(body): Json<Value>| async move {
@@ -1072,6 +1100,9 @@ async fn interactive_setup_agent_answer(agents: &str) -> (String, Value, bool) {
         .write_all(answers.as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
+    let status_env = [("MAGPIE_RUST_LISTEN", listen_str.as_str())];
+    let status = run_cli(home.path(), &["status", "--offline"], &status_env);
+    let doctor = run_cli(home.path(), &["doctor", "--json", "--offline"], &status_env);
     let _ = run_cli(
         home.path(),
         &["down"],
@@ -1094,7 +1125,13 @@ async fn interactive_setup_agent_answer(agents: &str) -> (String, Value, bool) {
         .get("agent_routes")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    (stdout, routes, home.path().join(".claude").exists())
+    SetupRun {
+        stdout,
+        routes,
+        claude_dir: home.path().join(".claude").exists(),
+        status: String::from_utf8_lossy(&status.stdout).into_owned(),
+        doctor_json: serde_json::from_slice(&doctor.stdout).unwrap_or(Value::Null),
+    }
 }
 
 fn assert_nothing_connected(stdout: &str, routes: &Value, claude_dir: bool) {
@@ -1133,30 +1170,69 @@ async fn setup_wizard_agents_blank_list_says_nothing_is_connected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setup_wizard_agents_empty_input_takes_shown_default_and_wires_it() {
-    // With no agent detected the prompt shows `[claude]`; Enter accepts it and
-    // the summary must match the route that was actually saved.
-    let (stdout, routes, claude_dir) = interactive_setup_agent_answer("").await;
+async fn setup_wizard_agents_empty_input_with_nothing_detected_connects_nothing() {
+    // No client is installed: the prompt must default to `none`, so Enter writes
+    // no client file and no route, and the summary takes the `none` branch.
+    let r = interactive_setup("", None).await;
     assert!(
-        stdout.contains(
-            "Agents to wire (comma-separated: claude,codex,opencode,gemini,all,none) [claude]"
+        r.stdout.contains(
+            "Agents to wire (comma-separated: claude,codex,opencode,gemini,all,none) [none]"
         ),
-        "stdout:\n{stdout}"
+        "stdout:\n{}",
+        r.stdout
+    );
+    assert_nothing_connected(&r.stdout, &r.routes, r.claude_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_wizard_agents_empty_input_keeps_detected_client_as_default() {
+    // A detected client stays the default, and Enter wires exactly that client.
+    let r = interactive_setup("", Some("codex")).await;
+    assert!(
+        r.stdout.contains(
+            "Agents to wire (comma-separated: claude,codex,opencode,gemini,all,none) [codex]"
+        ),
+        "stdout:\n{}",
+        r.stdout
     );
     assert_eq!(
-        routes,
-        json!({"claude": "localqa/gpt-4o"}),
-        "stdout:\n{stdout}"
+        r.routes,
+        json!({"codex": "localqa/gpt-4o"}),
+        "stdout:\n{}",
+        r.stdout
     );
-    assert!(claude_dir, "stdout:\n{stdout}");
-    assert!(stdout.contains("Wired agents: claude"), "stdout:\n{stdout}");
+    assert!(!r.claude_dir, "stdout:\n{}", r.stdout);
     assert!(
-        stdout.contains("Run `claude` directly — requests now route via"),
-        "stdout:\n{stdout}"
+        r.stdout.contains("Wired agents: codex"),
+        "stdout:\n{}",
+        r.stdout
     );
     assert!(
-        !stdout.contains("No coding agent connected"),
-        "stdout:\n{stdout}"
+        r.stdout
+            .contains("Run `codex` directly — requests now route via"),
+        "stdout:\n{}",
+        r.stdout
+    );
+    assert!(
+        !r.status.contains("Next: magpie-rust"),
+        "a connected client needs no bind hint:\n{}",
+        r.status
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_after_setup_none_gives_the_same_bind_hint_as_doctor() {
+    let r = interactive_setup("none", None).await;
+    let hint = "magpie-rust claude localqa/gpt-4o  # or codex / opencode / gemini";
+    let fixes = r.doctor_json["fixes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(fixes.iter().any(|f| f == hint), "doctor fixes: {fixes:?}");
+    assert!(
+        r.status.contains(&format!("  Next: {hint}")),
+        "status must print doctor's bind hint:\n{}",
+        r.status
     );
 }
 
