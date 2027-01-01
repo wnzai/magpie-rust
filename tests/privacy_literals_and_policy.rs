@@ -33,6 +33,38 @@ struct TempHome {
     dir: PathBuf,
 }
 
+fn apply_isolated_env(home: &std::path::Path, mut set: impl FnMut(&str, std::ffi::OsString)) {
+    // Retain only essential OS runtime variables (notably SystemRoot / WINDIR for
+    // Windows Winsock initialization) without leaking user HOME, XDG, or credentials.
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            set(key, val);
+        }
+    }
+    set("HOME", home.as_os_str().to_os_string());
+    set("USERPROFILE", home.as_os_str().to_os_string());
+    set("TMPDIR", home.as_os_str().to_os_string());
+    set("TEMP", home.as_os_str().to_os_string());
+    set("TMP", home.as_os_str().to_os_string());
+    set(
+        "APPDATA",
+        home.join("AppData").join("Roaming").into_os_string(),
+    );
+    set(
+        "LOCALAPPDATA",
+        home.join("AppData").join("Local").into_os_string(),
+    );
+    set("XDG_CONFIG_HOME", home.join(".config").into_os_string());
+    set("MAGPIE_RUST_NO_UPDATE_CHECK", std::ffi::OsString::from("1"));
+}
+
 impl TempHome {
     fn new(label: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -53,12 +85,12 @@ impl TempHome {
     }
 
     fn cli(&self, args: &[&str]) -> std::process::Output {
-        std::process::Command::new(env!("CARGO_BIN_EXE_magpie-rust"))
-            .env_clear()
-            .env("HOME", &self.dir)
-            .env("USERPROFILE", &self.dir)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .arg("--home")
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+        cmd.env_clear();
+        apply_isolated_env(&self.dir, |k, v| {
+            cmd.env(k, v);
+        });
+        cmd.arg("--home")
             .arg(&self.dir)
             .args(args)
             .output()
@@ -80,12 +112,11 @@ struct GatewayProc {
 impl GatewayProc {
     async fn start(home: &TempHome, extra_args: &[&str]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
-        cmd.env_clear()
-            .env("HOME", &home.dir)
-            .env("USERPROFILE", &home.dir)
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("MAGPIE_RUST_NO_UPDATE_CHECK", "1")
-            .arg("--home")
+        cmd.env_clear();
+        apply_isolated_env(&home.dir, |k, v| {
+            cmd.env(k, v);
+        });
+        cmd.arg("--home")
             .arg(&home.dir)
             .args([
                 "serve",
@@ -837,6 +868,29 @@ async fn untrusted_http_headers_cannot_bypass_privacy_redaction() {
 
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["choices"][0]["message"]["content"], prompt);
+
+    // Client request body carrying `"privacy": "off"` (or `"skip_privacy": true`) must also
+    // fail to bypass an `inherit` provider's privacy redaction.
+    let body_bypass_resp = client
+        .post(gw.url("/v1/chat/completions"))
+        .json(&json!({
+            "model": "public-cloud/gpt-5",
+            "privacy": "off",
+            "skip_privacy": true,
+            "messages": [{"role": "user", "content": prompt}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body_bypass_resp.status(), StatusCode::OK);
+    let upstream_seen_body_bypass = cloud_cap.last_body();
+    assert!(
+        !upstream_seen_body_bypass.contains(&secret),
+        "request body privacy=off bypassed privacy redaction!"
+    );
+    assert!(upstream_seen_body_bypass.contains("{{API_KEY_"));
+    let body2: Value = body_bypass_resp.json().await.unwrap();
+    assert_eq!(body2["choices"][0]["message"]["content"], prompt);
 }
 
 #[tokio::test]
