@@ -14,7 +14,7 @@ fn fixture(_mode: &str) -> (TempDir, std::path::PathBuf) {
         r#"#!/bin/sh
 case "$AGY_MODE" in
   valid) printf '%s' '{"command":{"name":"usage","data":{"groups":[]}}}' ;;
-  large) python3 -c 'print("x"*1100000)' ;;
+  large) dd if=/dev/zero bs=65536 count=17 2>/dev/null; exec sleep 10 ;;
   inherit) (sleep 10) & exit 0 ;;
   *) exit 1 ;;
 esac
@@ -82,7 +82,8 @@ fn fake_agy_large_output_and_inherited_stdout_are_bounded() {
         "large",
     );
     assert!(ok);
-    assert!(out.contains("unsupported_schema"));
+    assert!(out.contains("unsupported_schema"), "{out}");
+    assert!(out.contains("output exceeds the supported size"), "{out}");
     assert!(out.contains("\"requests\": 0"));
     let (root, agy) = fixture("inherit");
     let started = Instant::now();

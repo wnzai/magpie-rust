@@ -227,6 +227,22 @@ pub fn fetch() -> Report {
         let _ = tx.send((result, bytes));
     });
     let started = Instant::now();
+    // The reader can prove overflow before the producer exits. A producer
+    // may stay alive even after its pipe closes, so reap it immediately then.
+    let remaining = TIMEOUT.saturating_sub(started.elapsed());
+    let Ok((read_result, bytes)) = rx.recv_timeout(remaining) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Report::message(Status::Timeout, "agy usage timed out after 5 seconds");
+    };
+    if bytes.len() as u64 > MAX_OUTPUT_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Report::message(
+            Status::UnsupportedSchema,
+            "agy usage output exceeds the supported size",
+        );
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -243,18 +259,6 @@ pub fn fetch() -> Report {
             }
         }
     };
-    let remaining = TIMEOUT.saturating_sub(started.elapsed());
-    let Ok((read_result, bytes)) = rx.recv_timeout(remaining) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Report::message(Status::Timeout, "agy usage timed out after 5 seconds");
-    };
-    if bytes.len() as u64 > MAX_OUTPUT_BYTES {
-        return Report::message(
-            Status::UnsupportedSchema,
-            "agy usage output exceeds the supported size",
-        );
-    }
     if !status.success() {
         return Report::message(
             Status::Unavailable,
