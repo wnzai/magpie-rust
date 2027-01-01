@@ -1744,4 +1744,28 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
     }
     app.stop();
   });
+
+  it("keeps live silent status in a dedicated fixed-height slot outside .live-row-head", async () => {
+    const activeMock = structuredClone(runningMock);
+    const now = Date.now();
+    activeMock.status.in_flight_requests[0].started_unix_ms = now - 500;
+    const { app, root } = await mount(activeMock, ["ja"]);
+    const firstRow = root.querySelector('[data-testid="live-row"]');
+    expect(firstRow.querySelector(".live-row-head [data-testid='live-silent']")).toBeNull();
+    expect(firstRow.querySelector(".live-pulse-bar [data-testid='live-active']").textContent).toContain("出力中");
+    app.stop();
+
+    // After >3s silence, status updates in-place inside .live-pulse-bar without adding nodes to .live-row-head
+    const silentMock = structuredClone(runningMock);
+    silentMock.status.in_flight_requests = [{
+      ...silentMock.status.in_flight_requests[0],
+      started_unix_ms: now - 5000,
+      bytes_out: 0,
+    }];
+    const { app: sApp, root: sRoot } = await mount(silentMock, ["ja"]);
+    const sRow = sRoot.querySelector('[data-testid="live-row"]');
+    expect(sRow.querySelector(".live-row-head [data-testid='live-silent']")).toBeNull();
+    expect(sRow.querySelector(".live-pulse-bar [data-testid='live-silent']").textContent).toContain("無応答");
+    sApp.stop();
+  });
 });

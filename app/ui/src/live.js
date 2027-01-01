@@ -239,19 +239,21 @@ export function renderLiveCard(entries, { t, escape, now = Date.now(), lastReque
             `<span class="muted" data-testid="live-waiting">${escape(t("liveWaitingFirstToken"))}</span>`,
             `<span class="mono muted">${escape(`${elapsedS.toFixed(1)} s`)}</span>`,
           ].join('<span class="sep">·</span>');
-      const silentNote = isSilent
-        ? `<span class="tag amber" data-testid="live-silent">${escape(t("liveSilent", { s: silentS }))}</span>`
-        : "";
+      const statusSlot = isSilent
+        ? `<span class="tag amber live-status-slot" data-testid="live-silent">${escape(t("liveSilent", { s: silentS }))}</span>`
+        : `<span class="tag ok live-status-slot" data-testid="live-active">${escape(t("liveStreaming"))}</span>`;
       return `<div class="live-row ${isSilent ? "is-silent" : ""}" data-testid="live-row" data-inflight-id="${escape(e.id)}">
         <div class="live-row-head">
           <span class="live-dot ${isSilent ? "silent" : ""}" aria-hidden="true"></span>
           <strong>${escape(e.client)}</strong>
           <span class="muted">→</span>
           ${routeChain}
-          ${silentNote}
         </div>
         <div class="live-row-meta">
-          ${renderSparkline(e.history, isSilent)}
+          <div class="live-pulse-bar">
+            ${renderSparkline(e.history, isSilent)}
+            ${statusSlot}
+          </div>
           <div class="live-metrics">${metrics}</div>
         </div>
       </div>`;

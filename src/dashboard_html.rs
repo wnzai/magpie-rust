@@ -78,7 +78,9 @@ main{max-width:78rem;margin:0 auto;padding:1rem 1.4rem 2.4rem;display:grid;grid-
 .live-row{display:grid;gap:.32rem;padding:.62rem 0;border-bottom:1px solid var(--line)}
 .live-row:last-child{border-bottom:0;padding-bottom:0}
 .live-row-head{display:flex;align-items:center;flex-wrap:wrap;gap:.38rem .5rem;font-size:.84rem}
-.live-row-meta{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem .7rem;padding-left:1.1rem;font-size:.76rem;color:var(--text-2);font-variant-numeric:tabular-nums}
+.live-row-meta{display:grid;grid-template-columns:11.5rem minmax(0,1fr);align-items:center;gap:.35rem .6rem;padding-left:1.1rem;font-size:.76rem;color:var(--text-2);font-variant-numeric:tabular-nums}
+.live-pulse-bar{display:inline-flex;align-items:center;gap:.45rem;height:22px;min-width:0;white-space:nowrap}
+.live-status-slot{display:inline-flex;align-items:center;height:20px;line-height:1;white-space:nowrap;flex:none;margin-right:0}
 .live-metrics{display:flex;align-items:center;flex-wrap:wrap;gap:.3rem .45rem;font-variant-numeric:tabular-nums}
 .live-metrics .sep{color:var(--text-3)}
 .live-dot{position:relative;width:8px;height:8px;border-radius:50%;background:var(--live);flex:none;animation:live-pulse 1.2s ease-out infinite}
@@ -234,6 +236,7 @@ td.route-cell,td:last-child{white-space:normal;overflow-wrap:anywhere;max-width:
 footer{max-width:78rem;margin:0 auto;padding:.4rem 1.4rem 2rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.4rem .8rem;font-size:.74rem;color:var(--text-3);border-top:1px solid var(--line)}
 
 @media(max-width:768px){
+  .live-row-meta{grid-template-columns:minmax(0,1fr);gap:.26rem;padding-left:0}
   .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .agent-row{grid-template-columns:minmax(0,1fr);gap:.32rem}
   .account-row{grid-template-columns:minmax(0,1fr);gap:.26rem;margin:.65rem 0}
@@ -473,6 +476,7 @@ const labels={
   liveTransferred:["Sent","已回传","已回傳","受信済"],
   liveTtft:["TTFT","首字","首字","TTFT"],
   liveWaitingFirstToken:["Waiting for first token…","等待首字…","等待首字…","最初のトークン待機中…"],
+  liveStreaming:["Streaming","正在回传","正在回傳","出力中"],
   liveSilent:["Silent","静默","靜默","無応答"],
   liveIdleEmpty:["Waiting for requests… Set your Agent base URL to this gateway.","等待请求… 将 Agent 的基地址指向当前网关即可开始。","等待請求… 將 Agent 的基底位址指向目前閘道即可開始。","リクエスト待機中… Agent のベース URL をこのゲートウェイに向けてください。"],
   liveIdleRecent:["Waiting for requests… Latest","等待请求… 最近一次","等待請求… 最近一次","待機中… 直近"],
@@ -791,13 +795,15 @@ function renderLivePulse(){
         `<span class="muted" data-testid="live-waiting">${esc(t("liveWaitingFirstToken"))}</span>`,
         `<span class="mono muted">${esc(elapsedS.toFixed(1)+" s")}</span>`
       ].join('<span class="sep">·</span>');
+      const statusSlot=isSilent
+        ?`<span class="tag warn live-status-slot" data-testid="live-silent">${esc(t("liveSilent"))} ${silentS} s</span>`
+        :`<span class="tag ok live-status-slot" data-testid="live-active">${esc(t("liveStreaming"))}</span>`;
       return `<div class="live-row ${isSilent?"is-silent":""}" data-testid="live-row" data-inflight-id="${esc(e.id)}">
         <div class="live-row-head">
           <span class="live-dot ${isSilent?"silent":""}" aria-hidden="true"></span>
           <strong>${esc(e.client)}</strong><span class="muted">→</span>${routeHtml}
-          ${isSilent?`<span class="tag warn" data-testid="live-silent">${esc(t("liveSilent"))} ${silentS} s</span>`:""}
         </div>
-        <div class="live-row-meta">${sparkSvg(e.history,isSilent)}<div class="live-metrics">${parts}</div></div>
+        <div class="live-row-meta"><div class="live-pulse-bar">${sparkSvg(e.history,isSilent)}${statusSlot}</div><div class="live-metrics">${parts}</div></div>
       </div>`;
     }).join("")}</div>`;
     return;
