@@ -946,17 +946,29 @@ fn pem_base64_byte(b: u8) -> bool {
 #[derive(Clone, Copy)]
 struct PemLines {
     slashes: usize,
+    escaped_cr_only: bool,
 }
 
 impl PemLines {
     fn new(first: &[u8]) -> Self {
         let slashes = first.iter().take(9).take_while(|&&b| b == b'\\').count();
+        let k = match slashes {
+            1 | 2 | 4 | 8 => slashes,
+            _ => 0,
+        };
+        // Only opt into standalone escaped CR at the BEGIN line. Otherwise
+        // a metadata path such as C:\report would end the line early.
+        let escaped_cr_only =
+            k > 0 && first.get(k) == Some(&b'r') && !Self::escaped_lf(&first[k + 1..], k);
         Self {
-            slashes: match slashes {
-                1 | 2 | 4 | 8 => slashes,
-                _ => 0,
-            },
+            slashes: k,
+            escaped_cr_only,
         }
+    }
+
+    fn escaped_lf(rest: &[u8], k: usize) -> bool {
+        rest.strip_prefix(&[b'\\'; 8][..k])
+            .is_some_and(|s| s.starts_with(b"n"))
     }
 
     fn break_len(self, rest: &[u8]) -> usize {
@@ -972,15 +984,12 @@ impl PemLines {
         let Some(after) = rest.strip_prefix(prefix) else {
             return 0;
         };
+        if self.escaped_cr_only {
+            return if after.starts_with(b"r") { k + 1 } else { 0 };
+        }
         match after {
             [b'n', ..] => k + 1,
-            [b'r', tail @ ..]
-                if tail
-                    .strip_prefix(prefix)
-                    .is_some_and(|s| s.starts_with(b"n")) =>
-            {
-                2 * (k + 1)
-            }
+            [b'r', tail @ ..] if Self::escaped_lf(tail, k) => 2 * (k + 1),
             _ => 0,
         }
     }
@@ -1008,7 +1017,7 @@ impl PemLines {
                     let len = self.break_len(&bytes[at..]);
                     // A hand-joined path may end in a bare backslash before
                     // CRLF. Its matching LF still identifies the full separator.
-                    if len > 0 && ((m - k).is_multiple_of(2 * k) || bytes[i] == b'r') {
+                    if len > 0 && ((m - k).is_multiple_of(2 * k) || len == 2 * (k + 1)) {
                         return Some(at);
                     }
                 }
@@ -3206,17 +3215,23 @@ mod tests {
         let vault = PrivacyVault::new();
         for (label, headers) in [
             ("EC PRIVATE KEY", ""),
+            ("PGP PRIVATE KEY BLOCK", "\n"),
             (
                 "PGP PRIVATE KEY BLOCK",
                 "Comment: C:\\a\\b\\n_dir\nComment: C:\\report\nComment: C:\\dummy\\\n\n",
             ),
         ] {
-            for sep in ["\n", "\r\n"] {
+            for sep in ["\r", "\n", "\r\n"] {
                 let open = format!(
                     "-----BEGIN {label}-----\n{headers}{}",
                     fake_pem_payload(2, "\n")
                 )
                 .replace('\n', sep);
+                assert_request_and_stream_agree(&open, true);
+                let (masked, count) = vault.redact_text(&open);
+                assert_eq!(count, 1);
+                assert!(!masked.contains("run26Fixture"));
+                assert_eq!(vault.restore_text(&masked, false).0, open);
                 let footer = format!("-----END {label}-----");
                 let closed = format!("{open}{sep}{footer}");
                 for second in ["plain", &closed, &footer] {
@@ -3226,7 +3241,7 @@ mod tests {
                         assert_eq!(
                             count,
                             if second == closed { 2 } else { 1 },
-                            "{label} {depth}"
+                            "{label} {sep:?} {depth}"
                         );
                         assert!(!masked.contains("run26Fixture"));
                         let mut decoded = masked.clone();

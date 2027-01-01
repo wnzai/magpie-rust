@@ -672,14 +672,16 @@ async fn pem_boundaries_survive_upstream_redaction_and_streamed_echo() {
     for (label, headers) in [
         ("PRIVATE KEY", ""),
         ("EC PRIVATE KEY", ""),
+        ("PGP PRIVATE KEY BLOCK", "\n"),
         (
             "PGP PRIVATE KEY BLOCK",
             "Comment: C:\\a\\b\\n_dir\nComment: C:\\report\nComment: C:\\dummy\\\n\n",
         ),
     ] {
-        for sep in ["\n", "\r\n"] {
+        for sep in ["\r", "\n", "\r\n"] {
             let open = format!("-----BEGIN {label}-----\n{headers}{TRUNCATED_PEM_LINE}")
                 .replace('\n', sep);
+            cases.push(("path", format!("{open}\nThanks")));
             let footer = format!("-----END {label}-----");
             let closed = format!("{open}{sep}{footer}");
             for (case, second) in [
