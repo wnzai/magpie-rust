@@ -234,7 +234,7 @@ pub async fn classify_for_failover_with_model(
     // An explicit parameter error always stays with the client; loose
     // context-window wording also stays unless an explicit structured quota
     // code says the account's allowance ran out ("Reduce context length ...").
-    if matches!(status, 400 | 409 | 422)
+    if matches!(status, 400 | 402 | 409 | 422)
         && (peeked.as_deref().is_some_and(validation_error)
             || (!has_quota_code && text.as_deref().is_some_and(context_overflow)))
     {
@@ -256,14 +256,7 @@ pub async fn classify_for_failover_with_model(
                 .any(|w| text.contains(w))
         });
     let payment_402 = status == 402
-        && (has_billing_code
-            || (subscription
-                && text.as_deref().is_some_and(|t| {
-                    t.contains("payment required")
-                        || t.contains("subscription has expired")
-                        || t.contains("subscription expired")
-                        || t.contains("billing")
-                })));
+        && (has_billing_code || (subscription && text.as_deref().is_some_and(billing_words)));
     let result =
         if quota || payment_402 || subscription && text.as_deref().is_some_and(plan_exhausted) {
             Some("quota_exhausted")
@@ -311,6 +304,23 @@ pub fn plan_exhausted(text: &str) -> bool {
         "hit your usage limit",
     ];
     WORDS.iter().any(|w| text.contains(w))
+}
+
+/// A 402's words that say the account must pay: "payment required", an
+/// expired subscription, a billing problem or limit. `billing` alone is not
+/// enough: a field such as `billing_address` is named by a parameter error.
+fn billing_words(text: &str) -> bool {
+    static BILLING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\bpayment (?:is )?required\b|\bsubscription (?:has )?expired\b",
+            r"|\b(?:billing|payment)s? (?:is |was |has )?(?:required|failed|declined|overdue|past due",
+            r"|issue|problem|error|hold|suspended|limit reached)\b",
+            r"|\bbilling (?:hard |soft )?limit\b|\bupdate your (?:billing|payment)\b",
+            r"|\boutstanding (?:balance|invoice)\b",
+        ))
+        .expect("static regex")
+    });
+    BILLING.is_match(text)
 }
 
 /// Unified view of one JSON error envelope across `error`, `detail`
@@ -403,12 +413,23 @@ fn extract_error_fields(value: &Value) -> ErrorFields<'_> {
 /// account-quota codes even when prefixed with `content_policy_` or
 /// `moderation_`.
 fn is_service_fault_code(lower: &str) -> bool {
-    lower.ends_with("_unavailable")
-        || lower.ends_with("_timeout")
-        || lower.ends_with("_timed_out")
-        || lower.ends_with("_service_error")
-        || lower.ends_with("_internal_error")
-        || lower.ends_with("_overloaded")
+    const FAULT_WORDS: [&str; 14] = [
+        "unavailable",
+        "timeout",
+        "timed_out",
+        "backend_failure",
+        "backend_error",
+        "service_error",
+        "service_failure",
+        "system_error",
+        "internal_error",
+        "gateway_error",
+        "upstream_error",
+        "overload",
+        "failed_to_respond",
+        "temporarily_failed",
+    ];
+    FAULT_WORDS.iter().any(|w| lower.contains(w))
         || lower.contains("_service_")
         || matches!(
             lower,
@@ -601,7 +622,7 @@ fn refusal_code(code: &str) -> bool {
         || lower.contains("payment")
         || lower.contains("account")
         || lower.contains("organization")
-        || lower.contains("rate_limit")
+        || rate_limit_code(&lower)
     {
         return false;
     }
@@ -772,14 +793,23 @@ fn is_no_charge_disclaimer(sentence: &str) -> bool {
     !CAUSAL_OR_FAULT.is_match(sentence) && NO_CHARGE.is_match(sentence)
 }
 
-/// Removes standalone no-charge disclaimer sentences so both account-ruling
-/// and content-refusal classifiers read the exact same cleaned sentences.
+/// Removes no-charge disclaimer clauses so both account-ruling and
+/// content-refusal classifiers read the exact same cleaned sentences. Only
+/// the disclaimer clause goes: "Claude safeguards flagged this message, no
+/// credits were charged to your account" keeps its refusal, and a clause
+/// giving a cause ("because your account was suspended") is never one.
 fn cleaned_sentences(message: &str) -> Vec<String> {
     let lower = message.trim().to_lowercase();
     split_sentences(&lower)
         .into_iter()
-        .filter(|s| !is_no_charge_disclaimer(s))
-        .map(str::to_owned)
+        .filter_map(|sentence| {
+            let kept: Vec<&str> = sentence
+                .split([',', '，', '、'])
+                .map(str::trim)
+                .filter(|clause| !clause.is_empty() && !is_no_charge_disclaimer(clause))
+                .collect();
+            (!kept.is_empty()).then(|| kept.join(", "))
+        })
         .collect()
 }
 
@@ -901,26 +931,127 @@ fn gemini_blocked(value: &Value) -> bool {
 
 const MAX_REFUSAL_DEPTH: u8 = 4;
 
-/// Folds one more verdict in: an explicit account ruling wins outright.
-fn fold_verdict(verdict: &mut Option<bool>, next: Option<bool>) -> bool {
-    match next {
-        Some(false) => {
-            *verdict = Some(false);
-            true
+/// Generic relay wrapper codes: they say a relay carried an error, not what
+/// went wrong, so the wrapped error decides.
+fn wrapper_code(lower: &str) -> bool {
+    matches!(
+        lower,
+        "upstream_error" | "bad_gateway" | "gateway_error" | "relay" | "proxy_error"
+    )
+}
+
+/// Explicit rate-limit codes and types: the member is busy, whatever the
+/// message goes on to quote.
+fn rate_limit_code(lower: &str) -> bool {
+    lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || lower.contains("rate-limit")
+        || lower.contains("too_many_requests")
+        || lower.contains("throttl")
+        || lower == "resource_exhausted"
+}
+
+/// A code that rules on the member rather than the request: account,
+/// organization, quota, credit, billing or payment, a rate limit, or an
+/// outage of the vendor's own service (`moderation_backend_failure`).
+fn member_code(code: &str) -> bool {
+    let lower = code.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && (account_code(&lower)
+            || rate_limit_code(&lower)
+            || (is_service_fault_code(&lower) && !wrapper_code(&lower)))
+}
+
+/// A sentence saying the vendor's own service failed, not that it refused
+/// the content ("Moderation backend unavailable", "service timed out").
+fn service_fault_sentences(sentences: &[String]) -> bool {
+    static FAULT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:service|backend|server|system|moderation|classifier|filter)s? ",
+            r"(?:is |was |are |has |have )?(?:temporarily |currently )?",
+            r"(?:unavailable|down|overloaded|timed out|failed to respond|not responding)\b",
+        ))
+        .expect("static regex")
+    });
+    sentences.iter().any(|s| FAULT.is_match(s))
+}
+
+/// What a whole bounded error tree says, gathered before any decision so
+/// that which layer wraps which never changes the verdict.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Signals {
+    /// The member is at fault or unavailable: account, organization,
+    /// quota, billing, rate limit or the vendor's service failing.
+    member: bool,
+    /// An explicit parameter or request-size error.
+    param: bool,
+    /// The vendor's safety filter refused the request's content.
+    refusal: bool,
+}
+
+/// Collects signals from a value and every layer under it: `error`,
+/// `detail`, `response`, `cause` and JSON objects a message carries as
+/// text, up to `MAX_REFUSAL_DEPTH` levels and 16 array items or 8
+/// embedded objects per level.
+fn collect_signals(value: &Value, depth: u8, out: &mut Signals) {
+    if depth > MAX_REFUSAL_DEPTH {
+        return;
+    }
+    if let Value::Array(items) = value {
+        for item in items.iter().take(16) {
+            collect_signals(item, depth + 1, out);
         }
-        Some(true) => {
-            *verdict = Some(true);
-            false
-        }
-        None => false,
+        return;
+    }
+    if !value.is_object() {
+        return;
+    }
+    let fields = extract_error_fields(value);
+    let cleaned: Vec<Vec<String>> = fields
+        .messages
+        .iter()
+        .map(|m| cleaned_sentences(m))
+        .collect();
+    if fields.all_codes().any(member_code)
+        || cleaned
+            .iter()
+            .any(|s| account_ruling_sentences(s) || service_fault_sentences(s))
+    {
+        out.member = true;
+    }
+    if fields.has_typed_param
+        || fields
+            .all_codes()
+            .any(|c| is_param_error_code(&c.trim().to_ascii_lowercase()))
+        || (!fields.all_codes().any(quota_code)
+            && fields
+                .messages
+                .iter()
+                .any(|m| param_constraint_message(&m.to_lowercase())))
+    {
+        out.param = true;
+    }
+    let has_invalid_prompt = fields.all_codes().any(|c| c == "invalid_prompt");
+    if fields.all_codes().any(refusal_code)
+        || gemini_blocked(value)
+        || cleaned
+            .iter()
+            .any(|s| (has_invalid_prompt && flagged_words(s)) || refusal_sentences(s))
+    {
+        out.refusal = true;
+    }
+    for cause in &fields.causes {
+        collect_signals(cause, depth + 1, out);
+    }
+    for message in &fields.messages {
+        collect_embedded(message, depth, out);
     }
 }
 
 /// The JSON objects a relay carries in an error message's text, each read
 /// from its own `{` to its own end, so words after it (`[trace 7]`) don't
 /// hide it.
-fn embedded_verdict(message: &str, depth: u8) -> Option<bool> {
-    let mut verdict = None;
+fn collect_embedded(message: &str, depth: u8, out: &mut Signals) {
     let mut from = 0;
     for _ in 0..8 {
         let Some(at) = message.get(from..).and_then(|rest| rest.find('{')) else {
@@ -930,85 +1061,33 @@ fn embedded_verdict(message: &str, depth: u8) -> Option<bool> {
         let mut values = serde_json::Deserializer::from_str(&message[at..]).into_iter::<Value>();
         match values.next() {
             Some(Ok(inner)) if inner.is_object() => {
-                if fold_verdict(&mut verdict, refusal_verdict(&inner, depth + 1)) {
-                    return verdict;
-                }
+                collect_signals(&inner, depth + 1, out);
                 from = at + values.byte_offset().max(1);
             }
             _ => from = at + 1,
         }
     }
-    verdict
 }
 
-/// What one error value says: `Some(true)` the vendor's filter refused the
-/// request's content, `Some(false)` an explicit account, quota, billing or
-/// entity-suspension ruling applies to the member instead, `None` neither.
-fn refusal_verdict(value: &Value, depth: u8) -> Option<bool> {
-    if depth > MAX_REFUSAL_DEPTH {
-        return None;
+/// Signals of a bounded error body: the body itself or each SSE error frame.
+fn body_signals(body: &[u8]) -> Signals {
+    let mut out = Signals::default();
+    for value in error_values(body) {
+        collect_signals(&value, 0, &mut out);
     }
-    if let Value::Array(items) = value {
-        let mut verdict = None;
-        for item in items.iter().take(16) {
-            if fold_verdict(&mut verdict, refusal_verdict(item, depth + 1)) {
-                break;
-            }
-        }
-        return verdict;
-    }
-    if !value.is_object() {
-        return None;
-    }
-    let fields = extract_error_fields(value);
-    // Hard invariant: explicit account/quota/billing codes and account-level
-    // suspension/entity-review messages ALWAYS outrank any content-refusal
-    // wording (e.g. "account was suspended for content_policy_violation").
-    if fields.all_codes().any(account_code) {
-        return Some(false);
-    }
-    let cleaned_msgs: Vec<Vec<String>> = fields
-        .messages
-        .iter()
-        .map(|m| cleaned_sentences(m))
-        .collect();
-    if cleaned_msgs.iter().any(|s| account_ruling_sentences(s)) {
-        return Some(false);
-    }
-    if fields.all_codes().any(refusal_code) || gemini_blocked(value) {
-        return Some(true);
-    }
-    let mut verdict = None;
-    // A relay's error may nest the vendor's as its `cause`.
-    for cause in &fields.causes {
-        if fold_verdict(&mut verdict, refusal_verdict(cause, depth + 1)) {
-            return verdict;
-        }
-    }
-    let has_invalid_prompt = fields.all_codes().any(|c| c == "invalid_prompt");
-    for (raw, cleaned) in fields.messages.iter().zip(cleaned_msgs.iter()) {
-        // A relay may carry the vendor's error object as its message's text.
-        if fold_verdict(&mut verdict, embedded_verdict(raw, depth)) {
-            return verdict;
-        }
-        if verdict.is_none()
-            && ((has_invalid_prompt && flagged_words(cleaned)) || refusal_sentences(cleaned))
-        {
-            verdict = Some(true);
-        }
-    }
-    verdict
+    out
 }
 
-/// The vendor's safety filter refused the request's content, read from a
-/// bounded error object's code, type, nested cause, Gemini block reason or
-/// own message (yetone/magpie `policyRefusal`): not the account at fault,
-/// so no member fails over or rests for it, and the client gets the
-/// vendor's answer as is.
+/// The vendor's safety filter refused the request's content (yetone/magpie
+/// `policyRefusal`): not the account at fault, so no member fails over or
+/// rests for it, and the client gets the vendor's answer as is.
+///
+/// One priority order decides, whichever layer says what: a member signal
+/// (account, quota, billing, rate limit, service outage) first, then an
+/// explicit parameter error, and only then a content refusal.
 pub fn content_refusal(body: &[u8]) -> bool {
-    error_values(body)
-        .iter()
-        .any(|v| refusal_verdict(v, 0) == Some(true))
+    let signals = body_signals(body);
+    signals.refusal && !signals.member && !signals.param
 }
 
 /// Lowercased error words of a small JSON (or plain-text) error body,
@@ -1032,6 +1111,11 @@ pub fn error_text(buf: &[u8]) -> String {
 }
 
 pub(crate) const MAX_ERROR_PEEK_BYTES: usize = 64 * 1024;
+
+/// How long a 429's bounded body may take to arrive before the gateway
+/// decides from its status alone. The gateway reads it once and decides
+/// cooldown and failover from that one reading.
+pub(crate) const RATE_LIMIT_PROBE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Reads up to 64 KiB of a bounded, non-streaming error body and returns a
 /// response that replays the same bytes. The body is `Some` only when it
@@ -1058,10 +1142,12 @@ pub async fn peek_error_body(
         Some(crate::decompress::MAX_ERROR_DECOMPRESSED_BYTES),
     ));
     // A 429 already tells us to try the next eligible target. Its body
-    // only refines cooldown scope. Bound that extra wait independently of
-    // the idle timeout on a body we may still have to forward intact.
+    // refines cooldown scope and may say the content was refused, which
+    // keeps the request off every member. Bound that extra wait
+    // independently of the idle timeout on a body we may still have to
+    // forward intact; a body still arriving after it is read as a plain 429.
     let idle_timeout = if rate_limited {
-        idle_timeout.min(std::time::Duration::from_millis(250))
+        idle_timeout.min(RATE_LIMIT_PROBE)
     } else {
         idle_timeout
     };
@@ -2239,5 +2325,161 @@ mod tests {
             assert_eq!(reason, Some(want), "{status} {body}");
             assert_eq!(bytes, body.as_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn qa_pr294_r4_one_priority_order_decides_every_layer() {
+        let cases: [(u16, &str, Option<&str>); 22] = [
+            // 237/243, 238/244: a rate limit quoting an old policy error moves.
+            (
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests. Previous error: content_policy_violation."}}"#,
+                Some("http_429"),
+            ),
+            (
+                429,
+                r#"{"error":{"type":"rate_limit_error","message":"Monthly quota exhausted. Last error: content_policy_violation."}}"#,
+                Some("http_429"),
+            ),
+            (
+                429,
+                r#"{"error":{"code":"too_many_requests","message":"content_policy_violation earlier"}}"#,
+                Some("http_429"),
+            ),
+            (
+                429,
+                r#"{"error":{"code":"throttled","message":"Your request was rejected by the safety system."}}"#,
+                Some("http_429"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"Previous error: content_policy_violation."}}"#,
+                Some("http_502"),
+            ),
+            // 246, 247: 402 parameter errors stay; `billing_address` is a field.
+            (
+                402,
+                r#"{"error":{"type":"invalid_request_error","param":"thinking.budget_tokens","code":"invalid_budget_tokens","message":"Thinking budget exceeded max_tokens."}}"#,
+                None,
+            ),
+            (
+                402,
+                r#"{"detail":{"code":"invalid_parameter","message":"billing_address must be a string"}}"#,
+                None,
+            ),
+            (
+                402,
+                r#"{"error":{"message":"billing_address must be a string"}}"#,
+                None,
+            ),
+            // 245, 248: real 402 billing still moves.
+            (
+                402,
+                r#"{"error":{"code":"payment_required","message":"Subscription expired."}}"#,
+                Some("quota_exhausted"),
+            ),
+            (
+                402,
+                r#"{"response":{"error":{"code":"insufficient_credits","message":"Payment required."}}}"#,
+                Some("quota_exhausted"),
+            ),
+            (
+                402,
+                r#"{"error":{"message":"Billing issue: payment failed."}}"#,
+                Some("quota_exhausted"),
+            ),
+            // 254/260: an account ruling under an outer refusal wins.
+            (
+                429,
+                r#"{"error":{"code":"content_policy_violation","cause":{"error":{"code":"account_disabled","message":"Your account has been suspended."}}}}"#,
+                Some("http_429"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"content_policy_violation","cause":{"error":{"code":"account_disabled","message":"Your account has been suspended."}}}}"#,
+                Some("http_502"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"relay","message":"upstream: {\"error\":{\"code\":\"content_filter\",\"cause\":{\"code\":\"insufficient_quota\"}}}"}}"#,
+                Some("http_502"),
+            ),
+            // 252/258: a refusal nested alone still stays.
+            (
+                429,
+                r#"{"detail":{"cause":{"error":{"code":"content_policy_violation","message":"Your request was rejected by the safety system."}}}}"#,
+                None,
+            ),
+            // 255/261: the no-charge clause goes, the refusal before it stays.
+            (
+                429,
+                r#"{"error":{"message":"Claude safeguards flagged this message, no credits were charged to your account."}}"#,
+                None,
+            ),
+            (
+                502,
+                r#"{"error":{"message":"Claude safeguards flagged this message, no credits were charged to your account."}}"#,
+                None,
+            ),
+            (
+                502,
+                r#"{"error":{"message":"No credits were charged, because your account was suspended for content_policy_violation."}}"#,
+                Some("http_502"),
+            ),
+            // 257/263: a moderation outage is the vendor's, not the content's.
+            (
+                429,
+                r#"{"error":{"code":"moderation_backend_failure","message":"Moderation backend unavailable. Try later."}}"#,
+                Some("http_429"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"moderation_backend_failure","message":"Moderation backend unavailable. Try later."}}"#,
+                Some("http_502"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"content_filter_service_error","message":"x"}}"#,
+                Some("http_502"),
+            ),
+            (
+                502,
+                r#"{"error":{"message":"Your request was rejected by the safety system. The moderation service is temporarily unavailable."}}"#,
+                Some("http_502"),
+            ),
+        ];
+        for (status, body, want) in cases {
+            for subscription in [true, false] {
+                if status == 402 && !subscription && want == Some("quota_exhausted") {
+                    continue;
+                }
+                let (reason, bytes) =
+                    classified(status, "application/json", body, subscription).await;
+                assert_eq!(reason, want, "{status} {body} subscription={subscription}");
+                assert_eq!(bytes, body.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn disclaimer_clauses_go_but_their_sentence_stays() {
+        assert_eq!(
+            cleaned_sentences(
+                "Claude safeguards flagged this message, no credits were charged to your account."
+            ),
+            ["claude safeguards flagged this message"]
+        );
+        // The cause clause is kept and still rules on the account.
+        let caused =
+            cleaned_sentences("No credits were charged, because your account was suspended.");
+        assert_eq!(caused, ["because your account was suspended"]);
+        assert!(account_ruling_sentences(&caused));
+        assert!(cleaned_sentences("No credits were charged to your account.").is_empty());
+        assert!(billing_words("payment required"));
+        assert!(!billing_words("billing_address must be a string"));
+        assert!(member_code("moderation_backend_failure"));
+        assert!(!refusal_code("moderation_backend_failure"));
+        assert!(!member_code("upstream_error"));
+        assert!(rate_limit_code("rate_limit_exceeded"));
     }
 }

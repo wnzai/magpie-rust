@@ -6011,22 +6011,24 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     }
                     let mut refused_429 = false;
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                        // A 429 that carries an explicit content refusal must
-                        // stay with the member (no cooldown, no failover); a
-                        // 429 that refuses only this model's quota pool cools
-                        // down provider+model, so the account's other models
-                        // keep serving (yetone/magpie#11935). The body is
-                        // replayed.
+                        // The gateway reads a 429's bounded body once, here,
+                        // and decides from that one reading: an explicit
+                        // content refusal stays with the member (no cooldown,
+                        // no failover); anything else cools it down before
+                        // the classifier below fails over without reading the
+                        // body again. A 429 that refuses only this model's
+                        // quota pool cools provider+model, so the account's
+                        // other models keep serving (yetone/magpie#11935).
+                        // The body is replayed.
                         let mut model_scoped = false;
-                        // A small JSON refusal may name just one model or an
-                        // explicit content policy violation without giving a
-                        // retry time. Don't stall failover on a stream or an
-                        // unbounded body to discover that hint.
+                        // A JSON refusal may name just one model or the
+                        // content it refused without giving a retry time.
+                        // Don't stall failover on a stream to find out; the
+                        // probe itself is bounded in size and time.
                         let timed = response.headers().contains_key("retry-after");
                         let media = response_media_type(response.headers());
-                        let small_json = response.content_length().is_none_or(|len| len <= 65536)
-                            && is_json_media_type(&media);
-                        if (timed || small_json) && !media.starts_with("text/event-stream") {
+                        let json = is_json_media_type(&media);
+                        if (timed || json) && !media.starts_with("text/event-stream") {
                             let (replayed, peeked) = routes::peek_error_body(
                                 response,
                                 Duration::from_secs(timeout_secs),
@@ -6096,8 +6098,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         next_meta.as_ref().is_some_and(|(np, nks, _)| {
                             *np == cand_provider_name && *nks != cand_key_slot
                         });
-                    let (response, reason, model_scoped_422) = if refused_429 {
-                        (response, None, false)
+                    let (response, reason, model_scoped_422) = if status_code == 429 {
+                        // Decided above from the one reading of its body.
+                        let reason = (!refused_429
+                            && (is_group || allow_5xx_replay || next_is_same_provider_key)
+                            && next_meta.is_some())
+                        .then_some("http_429");
+                        (response, reason, false)
                     } else if (is_group || allow_5xx_replay || next_is_same_provider_key)
                         && next_meta.is_some()
                     {

@@ -192,12 +192,17 @@ enum Fault {
     ChineseBudget422,
     /// A verbatim upstream error: status, media type and body bytes.
     Raw(u16, &'static str, &'static str),
+    /// A verbatim upstream error sent with an optional Retry-After and, when
+    /// `chunk_ms` is set, as two HTTP/1.1 chunks (first 8 bytes, then the
+    /// rest after `chunk_ms`) with no Content-Length.
+    Sent(&'static R4Row),
 }
 
 impl Fault {
     fn label(self) -> &'static str {
         match self {
             Fault::Raw(..) => "raw",
+            Fault::Sent(..) => "sent",
             Fault::Ok => "ok",
             Fault::Unauthorized => "401",
             Fault::Forbidden => "403",
@@ -351,7 +356,8 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
             | Fault::SlowHeaders
             | Fault::Budget422Stream
             | Fault::Bad422Stream
-            | Fault::Raw(..),
+            | Fault::Raw(..)
+            | Fault::Sent(..),
             _,
         ) => {
             unreachable!()
@@ -559,6 +565,7 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     success(&path, &body, "sub-late", kind == Kind::Codex)
                 }
+                Fault::Sent(row) => row.response(),
                 Fault::Raw(status, media, data) => (
                     StatusCode::from_u16(status).unwrap(),
                     [(header::CONTENT_TYPE, media)],
@@ -1939,7 +1946,7 @@ async fn multibyte_model_names_in_refusals_do_not_panic() {
 }
 
 /// What qa-pr294.md's blind loopback run expected of a pre-output error.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expect {
     /// The vendor's bytes go back as is; the member neither moves nor rests
     /// and serves the next request.
@@ -3814,4 +3821,563 @@ async fn qa_pr294_r3_red_team_rows_pass_over_loopback() {
     assert_eq!(QA_PR294_R3.iter().filter(|r| r.5).count(), 21);
     assert_eq!(QA_PR294_R3.iter().filter(|r| !r.5).count(), 22);
     run_qa_rows(QA_PR294_R3.iter()).await;
+}
+
+/// One qa-pr294-r4.md loopback row: the upstream error as sent, with its
+/// transfer options, and what the gateway must do with it.
+#[derive(Debug, PartialEq, Eq)]
+struct R4Row {
+    status: u16,
+    media: &'static str,
+    /// `[PAD]` stands for the report's 70000 `x` padding.
+    body: &'static str,
+    retry_after: Option<&'static str>,
+    chunk_ms: u64,
+    expect: Expect,
+    /// Whether round 4 failed it.
+    failed: bool,
+}
+
+impl R4Row {
+    fn bytes(&self) -> String {
+        self.body.replace("[PAD]", &"x".repeat(70_000))
+    }
+
+    fn response(&self) -> Response {
+        let bytes = self.bytes();
+        let mut builder = Response::builder()
+            .status(self.status)
+            .header(header::CONTENT_TYPE, self.media);
+        if let Some(ra) = self.retry_after {
+            builder = builder.header(header::RETRY_AFTER, ra);
+        }
+        let body = if self.chunk_ms == 0 {
+            Body::from(bytes)
+        } else {
+            let (head, tail) = bytes.split_at(bytes.len().min(8));
+            let (head, tail) = (Bytes::from(head.to_owned()), Bytes::from(tail.to_owned()));
+            let gap = Duration::from_millis(self.chunk_ms);
+            let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(head) });
+            let rest = futures_util::stream::once(async move {
+                tokio::time::sleep(gap).await;
+                Ok::<_, std::io::Error>(tail)
+            });
+            Body::from_stream(futures_util::StreamExt::chain(first, rest))
+        };
+        builder.body(body).unwrap()
+    }
+}
+
+/// qa-pr294-r4.md's 41 new red-team loopback rows (223–263), verbatim, in
+/// report order. Round 4 failed 14 of them.
+const QA_PR294_R4: [R4Row; 41] = [
+    // 223
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Monthly quota exhausted\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 224
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Monthly quota exhausted\"}}",
+        retry_after: None,
+        chunk_ms: 10,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 225
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Monthly quota exhausted\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 10,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 226
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Monthly quota exhausted\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 350,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 227
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Monthly quota exhausted\"}}",
+        retry_after: None,
+        chunk_ms: 350,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 228
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Your request was rejected by the safety system.\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 229
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Your request was rejected by the safety system.\"}}",
+        retry_after: None,
+        chunk_ms: 10,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 230
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Your request was rejected by the safety system.\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 10,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 231
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Your request was rejected by the safety system.\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 350,
+        expect: Expect::Stay,
+        failed: true,
+    },
+    // 232
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Your request was rejected by the safety system.\"}}",
+        retry_after: None,
+        chunk_ms: 350,
+        expect: Expect::Stay,
+        failed: true,
+    },
+    // 233
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\",\"padding\":\"[PAD]\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 234
+    R4Row {
+        status: 429,
+        media: "text/plain",
+        body: "Too many requests",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 235
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"account_disabled\",\"message\":\"Your account was suspended for content_policy_violation.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 236
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Previous error: content_policy_violation\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 237
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests. Previous error: content_policy_violation.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+    // 238
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Monthly quota exhausted. Last error: content_policy_violation.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+    // 239
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\",\"padding\":\"[PAD]\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 240
+    R4Row {
+        status: 429,
+        media: "text/plain",
+        body: "Too many requests",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 241
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"account_disabled\",\"message\":\"Your account was suspended for content_policy_violation.\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 242
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Previous error: content_policy_violation\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 243
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests. Previous error: content_policy_violation.\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+    // 244
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Monthly quota exhausted. Last error: content_policy_violation.\"}}",
+        retry_after: Some("120"),
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+    // 245
+    R4Row {
+        status: 402,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"payment_required\",\"message\":\"Subscription expired.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 246
+    R4Row {
+        status: 402,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"invalid_request_error\",\"param\":\"thinking.budget_tokens\",\"code\":\"invalid_budget_tokens\",\"message\":\"Thinking budget exceeded max_tokens.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: true,
+    },
+    // 247
+    R4Row {
+        status: 402,
+        media: "application/json",
+        body: "{\"detail\":{\"code\":\"invalid_parameter\",\"message\":\"billing_address must be a string\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: true,
+    },
+    // 248
+    R4Row {
+        status: 402,
+        media: "application/json",
+        body: "{\"response\":{\"error\":{\"code\":\"insufficient_credits\",\"message\":\"Payment required.\"}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 249
+    R4Row {
+        status: 422,
+        media: "application/json",
+        body: "{\"error\":{\"type\":\"invalid_request_error\",\"param\":\"thinking.budget_tokens\",\"code\":\"invalid_budget_tokens\",\"message\":\"Thinking budget exceeded max_tokens.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 250
+    R4Row {
+        status: 422,
+        media: "application/json",
+        body: "{\"detail\":{\"code\":\"invalid_parameter\",\"message\":\"billing_address must be a string\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 251
+    R4Row {
+        status: 422,
+        media: "application/json",
+        body: "{\"response\":{\"error\":{\"code\":\"insufficient_credits\",\"message\":\"Payment required.\"}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 252
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"detail\":{\"cause\":{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Your request was rejected by the safety system.\"}}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 253
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"detail\":{\"cause\":{\"error\":{\"code\":\"account_disabled\",\"message\":\"Account suspended for content_policy_violation\"}}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 254
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"content_policy_violation\",\"cause\":{\"error\":{\"code\":\"account_disabled\",\"message\":\"Your account has been suspended.\"}}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+    // 255
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"message\":\"Claude safeguards flagged this message, no credits were charged to your account.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: true,
+    },
+    // 256
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"message\":\"Claude safeguards flagged this message. No credits were charged to your account.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 257
+    R4Row {
+        status: 429,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"moderation_backend_failure\",\"message\":\"Moderation backend unavailable. Try later.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+    // 258
+    R4Row {
+        status: 502,
+        media: "application/json",
+        body: "{\"detail\":{\"cause\":{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"Your request was rejected by the safety system.\"}}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 259
+    R4Row {
+        status: 502,
+        media: "application/json",
+        body: "{\"detail\":{\"cause\":{\"error\":{\"code\":\"account_disabled\",\"message\":\"Account suspended for content_policy_violation\"}}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: false,
+    },
+    // 260
+    R4Row {
+        status: 502,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"content_policy_violation\",\"cause\":{\"error\":{\"code\":\"account_disabled\",\"message\":\"Your account has been suspended.\"}}}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+    // 261
+    R4Row {
+        status: 502,
+        media: "application/json",
+        body: "{\"error\":{\"message\":\"Claude safeguards flagged this message, no credits were charged to your account.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: true,
+    },
+    // 262
+    R4Row {
+        status: 502,
+        media: "application/json",
+        body: "{\"error\":{\"message\":\"Claude safeguards flagged this message. No credits were charged to your account.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Stay,
+        failed: false,
+    },
+    // 263
+    R4Row {
+        status: 502,
+        media: "application/json",
+        body: "{\"error\":{\"code\":\"moderation_backend_failure\",\"message\":\"Moderation backend unavailable. Try later.\"}}",
+        retry_after: None,
+        chunk_ms: 0,
+        expect: Expect::Move,
+        failed: true,
+    },
+];
+
+/// Remaining seconds of each cooldown key in `/api/status`.
+async fn cooldown_seconds(gw: &Gateway) -> Vec<(String, u64)> {
+    let st: Value = client()
+        .get(gw.url("/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    st["cooldowns"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            (
+                c["key"].as_str().unwrap_or("").to_owned(),
+                c["remaining_seconds"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+/// Replays R4 rows as the report's harness did (see `run_qa_rows`), and
+/// also checks that a Retry-After sets the cooldown's length: 120 s when
+/// sent, the 60 s default when not.
+async fn run_r4_rows(rows: impl Iterator<Item = &'static R4Row>) {
+    for row in rows {
+        let case = format!("{row:?}");
+        let (_home, sub, backup_hits, gw) = refusal_pair(Kind::Claude, "x1").await;
+        *sub.fault.lock().unwrap() = Fault::Sent(row);
+        let out = send(&gw, Route::Messages, "group/team", false).await;
+        let cooled = cooldown_keys(&gw).await;
+        let seconds = cooldown_seconds(&gw).await;
+        *sub.fault.lock().unwrap() = Fault::Ok;
+        let again = send(&gw, Route::Messages, "group/team", false).await;
+        assert!(
+            !gw.stderr_text().contains("panicked"),
+            "{case}: {}",
+            gw.stderr_text()
+        );
+        assert_eq!(again.status, 200, "{case}: second request {}", again.body);
+        match row.expect {
+            Expect::Stay => {
+                assert_eq!(out.status, row.status, "{case}: {}", out.body);
+                assert_eq!(out.body, row.bytes(), "{case}");
+                assert_eq!(out.reason, "", "{case}");
+                assert!(cooled.is_empty(), "{case}: cooled {cooled:?}");
+                assert_eq!(again.provider, "sub", "{case}");
+                assert_eq!(sub.hits.load(Ordering::SeqCst), 2, "{case}");
+                assert_eq!(backup_hits.load(Ordering::SeqCst), 0, "{case}");
+            }
+            Expect::Move | Expect::Model => {
+                assert_eq!(out.status, 200, "{case}: {}", out.body);
+                assert_eq!(out.provider, "backup", "{case}");
+                assert!(!out.reason.is_empty(), "{case}");
+                let keys: Vec<_> = cooled.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, ["sub"], "{case}: cooled {cooled:?}");
+                if row.status == 429 {
+                    let want = if row.retry_after.is_some() { 120 } else { 60 };
+                    let got = seconds[0].1;
+                    assert!(
+                        got <= want && got + 5 >= want,
+                        "{case}: cooldown {got}s, want {want}s"
+                    );
+                }
+                assert_eq!(again.provider, "backup", "{case}");
+                assert_eq!(sub.hits.load(Ordering::SeqCst), 1, "{case}");
+                assert_eq!(backup_hits.load(Ordering::SeqCst), 2, "{case}");
+            }
+        }
+    }
+}
+
+/// The 14 rows round 4 failed: a plain rate limit quoting an old policy
+/// error (237, 238, 243, 244), a slow-chunked 429 refusal that must not
+/// leave a cooldown (231, 232), 402 parameter errors (246, 247), an account
+/// ruling nested under an outer refusal (254, 260), a no-charge clause in
+/// the refusal's own sentence (255, 261) and a moderation backend outage
+/// (257, 263).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_r4_failed_rows_pass_over_loopback() {
+    assert_eq!(QA_PR294_R4.iter().filter(|r| r.failed).count(), 14);
+    run_r4_rows(QA_PR294_R4.iter().filter(|r| r.failed)).await;
+}
+
+/// The 27 rows round 4 passed keep passing, bringing verbatim loopback
+/// coverage to 263/263.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_r4_control_rows_keep_passing_over_loopback() {
+    assert_eq!(
+        QA_PR294.len() + QA_PR294_R2.len() + QA_PR294_R3.len() + QA_PR294_R4.len(),
+        263
+    );
+    assert_eq!(QA_PR294_R4.iter().filter(|r| !r.failed).count(), 27);
+    run_r4_rows(QA_PR294_R4.iter().filter(|r| !r.failed)).await;
 }
