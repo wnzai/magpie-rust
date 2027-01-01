@@ -371,7 +371,9 @@ fn cli_has_mcp_add_plugin(binary: &std::path::Path) -> bool {
     std::process::Command::new(binary)
         .args(["mcp", "add", "--help"])
         .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("--plugin"))
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("--plugin")
+        })
 }
 
 #[test]
@@ -618,7 +620,13 @@ for line in sys.stdin:
     .unwrap();
     std::fs::write(plugin_dir.join("index.mjs"), "export default {};\n").unwrap();
 
-    let inspect_out = run_cli(&["plugin", "host", "inspect", plugin_dir.to_str().unwrap(), "--json"]);
+    let inspect_out = run_cli(&[
+        "plugin",
+        "host",
+        "inspect",
+        plugin_dir.to_str().unwrap(),
+        "--json",
+    ]);
     let inspect_doc: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
     let sha = inspect_doc["sha256"].as_str().unwrap();
     run_cli(&[
@@ -637,15 +645,26 @@ for line in sys.stdin:
     let plugin = &snap["plugin_host"]["plugins"][0];
     assert_eq!(plugin["name"], "pathpkg");
     assert_eq!(plugin["status"], "disabled");
-    assert!(plugin["package"].is_null(), "path-shaped package name must be stripped: {plugin}");
+    assert!(
+        plugin["package"].is_null(),
+        "path-shaped package name must be stripped: {plugin}"
+    );
     assert_eq!(plugin["version"], "1.0.0");
     assert_eq!(plugin["entry"], "index.mjs");
     assert!(!snap.to_string().contains("FAKE_PRIVATE_PATH"));
 
     // Modify plugin after approval; snapshot reports changed and enable returns extPluginChanged.
-    std::fs::write(plugin_dir.join("index.mjs"), "export default { changed: true };\n").unwrap();
-    let after_change = extensions::handle(&binary, &config, &json!({"action": "snapshot"})).unwrap();
-    assert_eq!(after_change["plugin_host"]["plugins"][0]["status"], "changed");
+    std::fs::write(
+        plugin_dir.join("index.mjs"),
+        "export default { changed: true };\n",
+    )
+    .unwrap();
+    let after_change =
+        extensions::handle(&binary, &config, &json!({"action": "snapshot"})).unwrap();
+    assert_eq!(
+        after_change["plugin_host"]["plugins"][0]["status"],
+        "changed"
+    );
     assert_eq!(
         extensions::handle(
             &binary,
@@ -668,7 +687,13 @@ for line in sys.stdin:
         .unwrap();
         std::fs::write(calc_dir.join("index.mjs"), "export default {};\n").unwrap();
 
-        let insp = run_cli(&["plugin", "host", "inspect", calc_dir.to_str().unwrap(), "--json"]);
+        let insp = run_cli(&[
+            "plugin",
+            "host",
+            "inspect",
+            calc_dir.to_str().unwrap(),
+            "--json",
+        ]);
         let insp_doc: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
         let calc_sha = insp_doc["sha256"].as_str().unwrap();
         run_cli(&[
@@ -682,7 +707,9 @@ for line in sys.stdin:
             calc_sha,
         ]);
         run_cli(&["plugin", "host", "enable", "--name", "calc"]);
-        run_cli(&["mcp", "add", "math", "--plugin", "calc", "--client", "codex"]);
+        run_cli(&[
+            "mcp", "add", "math", "--plugin", "calc", "--client", "codex",
+        ]);
 
         // 1) plugin_disabled
         run_cli(&["plugin", "host", "disable", "--name", "calc"]);
@@ -695,7 +722,11 @@ for line in sys.stdin:
         assert_eq!(disabled_probe["results"][0]["state"], "error");
         assert_eq!(disabled_probe["results"][0]["detail"], "plugin_disabled");
         assert!(!disabled_probe.to_string().contains("\"hint\""));
-        assert!(!disabled_probe.to_string().contains(&home.display().to_string()));
+        assert!(
+            !disabled_probe
+                .to_string()
+                .contains(&home.display().to_string())
+        );
 
         // 2) plugin_changed
         run_cli(&["plugin", "host", "enable", "--name", "calc"]);
@@ -719,10 +750,7 @@ for line in sys.stdin:
         )
         .unwrap();
         assert_eq!(unreg_probe["results"][0]["state"], "error");
-        assert_eq!(
-            unreg_probe["results"][0]["detail"],
-            "plugin_unregistered"
-        );
+        assert_eq!(unreg_probe["results"][0]["detail"], "plugin_unregistered");
         assert!(!unreg_probe.to_string().contains("\"hint\""));
     }
 }
@@ -804,12 +832,18 @@ esac
     assert_eq!(snap["plugin_host"]["supported"], true);
     assert_eq!(snap["plugin_host"]["plugins"].as_array().unwrap().len(), 2);
     assert_eq!(snap["plugin_host"]["plugins"][0]["package"], "@acme/calc");
-    assert_eq!(snap["plugin_host"]["plugins"][0]["digest_prefix"], "0123456789ab");
+    assert_eq!(
+        snap["plugin_host"]["plugins"][0]["digest_prefix"],
+        "0123456789ab"
+    );
     assert_eq!(snap["plugin_host"]["plugins"][0]["entry"], "index.ts");
     assert_eq!(snap["plugin_host"]["plugins"][1]["status"], "changed");
     assert!(snap["plugin_host"]["plugins"][1]["package"].is_null());
     assert!(snap["plugin_host"]["plugins"][1]["version"].is_null());
-    assert_eq!(snap["plugin_routes"]["routes"][0]["model"], "plugin/demo/chat");
+    assert_eq!(
+        snap["plugin_routes"]["routes"][0]["model"],
+        "plugin/demo/chat"
+    );
     assert!(!snap.to_string().contains("/Users/private"));
     assert!(!snap.to_string().contains("FAKE_PRIVATE_PATH"));
 
@@ -938,5 +972,342 @@ esac
         )
         .unwrap_err(),
         "extUnsupported"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_create_never_passes_api_key_in_argv() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("magpie-rust.env");
+    let argv_log = dir.path().join("argv.log");
+    let stdin_log = dir.path().join("stdin.log");
+    let fake_bin = dir.path().join("magpie-rust-fake");
+    let secret = "sk-argv-leak-canary-987654";
+
+    std::fs::write(
+        &fake_bin,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {argv}
+if [ "$1" = "provider" ] && [ "$2" = "editor" ]; then
+  body=$(cat)
+  printf '%s\n' "$body" >> {stdin}
+  case "$body" in
+    *'"action":"create"'*)
+      echo '{{"ok":true,"name":"ds-canary","created":true,"restart":false}}'
+      exit 0
+      ;;
+  esac
+fi
+echo "unexpected invocation: $*" >&2
+exit 2
+"#,
+            argv = argv_log.display(),
+            stdin = stdin_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = gateway::provider_editor(
+        &fake_bin,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "ds-canary",
+            "api_key": secret,
+        }),
+    )
+    .unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["name"], "ds-canary");
+
+    let argv_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        argv_lines,
+        vec!["provider editor".to_owned()],
+        "atomic create must invoke exactly one `provider editor` subprocess (never add/update/remove): {argv_lines:?}"
+    );
+    let argv_contents = argv_lines.join("\n");
+    assert!(
+        !argv_contents.contains(secret),
+        "secret API key leaked into argv: {argv_contents}"
+    );
+    assert!(
+        !argv_contents.contains("--api-key"),
+        "inline --api-key flag must not appear in argv: {argv_contents}"
+    );
+
+    let stdin_contents = std::fs::read_to_string(&stdin_log).unwrap();
+    assert!(
+        stdin_contents.contains("\"action\":\"create\"") && stdin_contents.contains(secret),
+        "inline API key must be delivered over single atomic stdin JSON create: {stdin_contents}"
+    );
+}
+
+#[test]
+fn provider_create_atomic_fault_regressions_against_real_cli() {
+    let Some(binary) = binary() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("magpie-rust.env");
+    let secret = "sk-real-cli-inline-key-42";
+
+    // 1) Normal atomic create persists record + key (0600 on Unix) and read never echoes secret.
+    let created = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "ds-inline",
+            "api_key": secret,
+            "models": ["deepseek-v4"],
+        }),
+    )
+    .unwrap();
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["name"], "ds-inline");
+
+    let read = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "read",
+            "name": "ds-inline",
+        }),
+    )
+    .unwrap();
+    assert_eq!(read["name"], "ds-inline");
+    assert_eq!(read["uses_env"], false);
+    assert!(!read.to_string().contains(secret));
+
+    let registry_path = dir.path().join("magpie.json");
+    let registry_before = std::fs::read_to_string(&registry_path).unwrap();
+    assert!(
+        registry_before.contains(secret),
+        "expected inline API key persisted to magpie.json via atomic stdin create"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&registry_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "magpie.json must be 0600");
+    }
+
+    // 2) Duplicate existing provider name MUST fail with providerExists AND preserve original untouched.
+    let dup_err = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "openai",
+            "name": "ds-inline",
+            "api_key": "sk-duplicate-overwrite-attempt",
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(dup_err, "providerExists");
+    let registry_after_dup = std::fs::read_to_string(&registry_path).unwrap();
+    assert_eq!(
+        registry_after_dup, registry_before,
+        "duplicate create must keep original provider config and key 100% intact"
+    );
+
+    // 3) Invalid request before write leaves 0 partial records.
+    let bad_err = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "name": "half-baked",
+            "base_url": "file:///etc/passwd",
+            "api_key": "sk-never-written",
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_err, "providerInvalid");
+    let registry_after_bad = std::fs::read_to_string(&registry_path).unwrap();
+    assert!(!registry_after_bad.contains("half-baked"));
+    assert_eq!(registry_after_bad, registry_before);
+
+    // 4) Read-only directory write failure leaves 0 partial files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = dir.path().join("readonly-dir");
+        std::fs::create_dir(&ro_dir).unwrap();
+        let ro_cfg = ro_dir.join("magpie-rust.env");
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_err = gateway::provider_editor(
+            &binary,
+            &ro_cfg,
+            &json!({
+                "action": "create",
+                "preset": "deepseek",
+                "name": "ro-ds",
+                "api_key": "sk-ro-fail",
+            }),
+        )
+        .unwrap_err();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ro_err, "providerWriteError");
+        assert!(!ro_dir.join("magpie.json").exists());
+    }
+
+    // 5) Malformed IPC types and >64 models are rejected with providerInvalid and ZERO disk writes.
+    let neg_dir = tempfile::tempdir().unwrap();
+    let neg_cfg = neg_dir.path().join("magpie-rust.env");
+    let neg_reg = neg_dir.path().join("magpie.json");
+
+    let bad_key_type = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-key-num",
+            "api_key": 123,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_key_type, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "api_key: 123 must produce zero disk writes"
+    );
+
+    let bad_env_type = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-env-bool",
+            "api_key_env": true,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_env_type, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "api_key_env: true must produce zero disk writes"
+    );
+
+    let models_65: Vec<String> = (0..65).map(|i| format!("m-{i}")).collect();
+    let too_many_models = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "too-many-models",
+            "api_key": "sk-valid-key",
+            "models": models_65,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(too_many_models, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "65 models must be rejected with zero disk writes"
+    );
+
+    let bad_model_elem = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-model-elem",
+            "api_key": "sk-valid-key",
+            "models": ["deepseek-v4", 42],
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_model_elem, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "non-string model element must produce zero disk writes"
+    );
+
+    let bad_models_type = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "bad-models-str",
+            "api_key": "sk-valid-key",
+            "models": "deepseek-v4",
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_models_type, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "non-array models must produce zero disk writes"
+    );
+
+    // 6) 1 MiB valid JSON `create` returns providerInvalid (never BrokenPipe/providerUnavailable) with zero disk writes.
+    let huge_key = format!("sk-{}", "a".repeat(1024 * 1024));
+    let huge_create = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "huge-payload",
+            "api_key": huge_key,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(huge_create, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "1 MiB create payload must be rejected with zero disk writes"
+    );
+
+    // 7) `import_magpie` and `list` reject unknown extra fields with providerInvalid and zero disk writes.
+    let bad_import = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "import_magpie",
+            "dry_run": true,
+            "extra": 1,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_import, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "import_magpie with extra field must produce zero disk writes"
+    );
+
+    let bad_list = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "list",
+            "extra": 1,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_list, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "list with extra field must produce zero disk writes"
     );
 }

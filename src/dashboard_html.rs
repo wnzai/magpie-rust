@@ -250,15 +250,19 @@ footer{max-width:78rem;margin:0 auto;padding:.4rem 1.4rem 2rem;display:flex;flex
   .account-row .meter{grid-row:2;grid-column:1/-1}
 }
 @media(max-width:600px){
-  header{position:static;padding:.52rem .75rem;gap:.35rem .5rem}
-  .brand{font-size:.88rem}
+  header{position:static;padding:.46rem .75rem;gap:.32rem .42rem}
+  .brand{font-size:.86rem}
+  #serving-pill{display:none}
   #win-seg{order:3;width:100%;justify-content:space-between;border-radius:14px}
   #win-seg button{flex:1;padding:.18rem .35rem;font-size:.72rem}
   .seg{border-radius:14px}
+  #usage-dim-seg,#ext-client-seg{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+  #usage-dim-seg button,#ext-client-seg button{flex:0 0 auto}
   #trace-filter{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
   #trace-filter button{padding-inline:.25rem}
   .card-tools{min-width:0;max-width:100%}
-  .right{margin-left:auto;gap:.28rem}
+  .right{margin-left:auto;gap:.24rem}
+  .right .btn,.right .lang-select{padding:.18rem .52rem;font-size:.72rem}
   main{padding:.65rem .75rem 1.5rem;gap:.7rem}
   .card,.live-card{padding:.8rem .85rem}
   .step-bar{padding:.48rem .7rem;font-size:.74rem;gap:.3rem .65rem}
@@ -268,6 +272,23 @@ footer{max-width:78rem;margin:0 auto;padding:.4rem 1.4rem 2rem;display:flex;flex
   .bar-row .meter{grid-row:3;grid-column:1/-1}
   .cmd-row{grid-template-columns:minmax(0,1fr) auto}.cmd-row .cmd{grid-column:1/-1;grid-row:2}
   .push{margin-left:0}
+  #trace-card .scroll{overflow-x:visible}
+  #trace-card table,#trace-card tbody{display:grid;gap:.45rem;width:100%}
+  #trace-card thead{display:none}
+  #trace-card tbody tr.trace-row{display:flex;flex-wrap:wrap;gap:.2rem .4rem;align-items:center;padding:.46rem .6rem;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface);line-height:1.3}
+  #trace-card tbody tr.trace-row.err{border-left:3px solid var(--err)}
+  #trace-card tbody tr.trace-row.shield{border-left:3px solid var(--line-strong)}
+  #trace-card tbody tr.trace-row td{border:0;padding:0;min-width:0;max-width:100%;white-space:normal;box-shadow:none!important}
+  #trace-card tbody tr.trace-row td:nth-child(1){order:1;flex:0 0 auto;font-size:.7rem;color:var(--text-2);white-space:nowrap}
+  #trace-card tbody tr.trace-row td:nth-child(2){order:2;flex:0 1 auto;font-weight:600;font-size:.74rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #trace-card tbody tr.trace-row td:nth-child(8){order:3;margin-left:auto;flex:0 1 auto;font-size:.68rem;display:flex;flex-wrap:wrap;gap:.16rem;justify-content:flex-end}
+  #trace-card tbody tr.trace-row td:nth-child(8) .tag{margin-right:0;font-size:.64rem;padding:.05rem .36rem}
+  #trace-card tbody tr.trace-row td:nth-child(3){order:4;flex:1 1 55%;font-size:.71rem;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #trace-card tbody tr.trace-row td:nth-child(6){order:5;flex:0 0 auto;font-size:.68rem;color:var(--text-2);white-space:nowrap}
+  #trace-card tbody tr.trace-row td:nth-child(5){order:6;flex:0 0 auto;font-size:.68rem;color:var(--text-3);white-space:nowrap}
+  #trace-card tbody tr.trace-row td:nth-child(4),#trace-card tbody tr.trace-row td:nth-child(7){display:none}
+  #trace-card tbody tr.detail-row{display:block;padding:.45rem .65rem;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--surface)}
+  #trace-card tbody tr.detail-row td{display:block;border:0;padding:0;min-width:0;max-width:none}
   footer{padding:.5rem .75rem 1.5rem}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after,.live-dot,.live-dot::after{transition:none!important;animation:none!important;animation-name:none!important}}
@@ -545,6 +566,8 @@ const labels={
   extHidden:["Hidden","隐藏","隱藏","非表示"],
   extEnabled:["Enabled","已启用","已啟用","有効"],
   extDisabled:["Disabled","已停用","已停用","無効"],
+  pluginIdle:["Idle 0 MB","休眠 0 MB","休眠 0 MB","休止 0 MB"],
+  pluginRunning:["Running","运行中","執行中","稼働中"],
   extKeyReq:["Key required","需密钥","需金鑰","キー必須"],
   tasks:["Task budgets","单任务预算进度","單任務預算進度","タスク予算進捗"],
   windows:["Upstream quotas & rate limits","上游配额与限流","上游額度與限流","上流クォータ・制限"],
@@ -1195,7 +1218,15 @@ function renderExtensions(ext){
   }
   const extra=[];
   if(plugins.length){
-    extra.push(`<div class="ext-sub">${t("extPlugins")}</div><div class="ext-list">${plugins.map(p=>`<div class="ext-item"><div class="prov-head"><span class="dot ${p.status==="enabled"?"ok":""}"></span><strong class="mono">${esc(str(p.name))}</strong><span class="tag ${p.status==="enabled"?"ok":""}">${t(p.status==="enabled"?"extEnabled":"extDisabled")}</span>${str(p.package)?`<span class="small muted mono">${esc(str(p.package))}${str(p.version)?"@"+esc(str(p.version)):""}</span>`:""}</div></div>`).join("")}</div>`);
+    extra.push(`<div class="ext-sub">${t("extPlugins")}</div><div class="ext-list">${plugins.map(p=>{
+      const rt=obj(p.runtime);
+      const isRun=rt.state==="running";
+      const mb=isRun?Math.max(1,Math.round(num(rt.rss_bytes)/1048576)):0;
+      const rtTag=isRun
+        ?`<span class="tag ok" data-testid="plugin-runtime">● ${esc(t("pluginRunning"))} ${mb} MB</span>`
+        :`<span class="tag" data-testid="plugin-runtime">○ ${esc(t("pluginIdle"))}</span>`;
+      return `<div class="ext-item"><div class="prov-head"><span class="dot ${p.status==="enabled"?"ok":""}"></span><strong class="mono">${esc(str(p.name))}</strong><span class="tag ${p.status==="enabled"?"ok":""}">${t(p.status==="enabled"?"extEnabled":"extDisabled")}</span>${rtTag}${str(p.package)?`<span class="small muted mono">${esc(str(p.package))}${str(p.version)?"@"+esc(str(p.version)):""}</span>`:""}</div></div>`;
+    }).join("")}</div>`);
   }
   if(routes.length){
     extra.push(`<div class="ext-sub">${t("extRoutes")}</div><div class="ext-list">${routes.map(r=>`<div class="ext-item"><div class="prov-head"><strong class="mono">${esc(str(r.model))}</strong><span class="small muted mono">${esc(str(r.gateway))}</span>${r.key_required?`<span class="tag">${t("extKeyReq")}</span>`:""}</div></div>`).join("")}</div>`);
