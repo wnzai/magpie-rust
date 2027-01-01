@@ -840,6 +840,9 @@ pub(crate) fn prepare(
         headers,
         streaming,
         include_usage,
+        apply_privacy: false,
+        privacy_redacted: false,
+        redacted_count: 0,
     })
 }
 

@@ -746,6 +746,7 @@ pub fn provider_from_oauth(
         magpie_user_agent: false,
         user_agent: None,
         quota_groups: Vec::new(),
+        privacy: crate::registry::ProviderPrivacy::Inherit,
     })
 }
 
@@ -2577,6 +2578,7 @@ fn merge_updated_oauth_provider(
     incoming.quota_limit = prev.quota_limit;
     incoming.quota_reset = prev.quota_reset;
     incoming.quota_groups = prev.quota_groups.clone();
+    incoming.privacy = prev.privacy;
     if let (Some(prev_oa), Some(new_oa)) = (prev.oauth.as_ref(), incoming.oauth.as_mut()) {
         if !token_url_override
             && prev_oa.token_url.is_some()

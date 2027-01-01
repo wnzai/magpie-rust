@@ -152,6 +152,33 @@ impl QuotaGroup {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderPrivacy {
+    /// Inherit the global gateway privacy setting (default).
+    #[default]
+    Inherit,
+    /// Skip privacy redaction and restoration when dispatching to this trusted provider.
+    Off,
+}
+
+impl ProviderPrivacy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Inherit
+    }
+
+    pub fn skips_redaction(self) -> bool {
+        self == Self::Off
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub name: String,
@@ -190,6 +217,9 @@ pub struct Provider {
     /// Optional upstream quota/balance probes (e.g. imported from original Magpie `quotaGroups`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_groups: Vec<QuotaGroup>,
+    /// Per-provider privacy policy (`inherit` follows global privacy; `off` exempts a trusted provider).
+    #[serde(default, skip_serializing_if = "ProviderPrivacy::is_default")]
+    pub privacy: ProviderPrivacy,
 }
 
 fn resolve_key_spec(raw: &str) -> Option<String> {
@@ -338,6 +368,7 @@ impl Provider {
             "quota_limit": self.quota_limit,
             "quota_reset": self.quota_reset.map(QuotaReset::as_str),
             "magpie_user_agent": self.magpie_user_agent,
+            "privacy": self.privacy.as_str(),
             "quota_groups": self.quota_groups.iter().map(QuotaGroup::public_json).collect::<Vec<_>>(),
         });
         if let Some(o) = oauth_pub {
@@ -3029,6 +3060,9 @@ pub struct ProviderAddArgs {
     /// Quota reset cadence for `routing=pace` (`daily`, `weekly`, or `monthly`).
     #[arg(long, value_enum)]
     pub quota_reset: Option<QuotaReset>,
+    /// Per-provider privacy policy (`inherit` follows global privacy; `off` skips redaction for a trusted provider).
+    #[arg(long, value_enum)]
+    pub privacy: Option<ProviderPrivacy>,
 }
 
 #[derive(Subcommand)]
@@ -3260,6 +3294,12 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
                         .get(&args.name)
                         .and_then(|p| p.user_agent.clone()),
                     quota_groups: existing_quota_groups,
+                    privacy: args.privacy.unwrap_or_else(|| {
+                        reg.providers
+                            .get(&args.name)
+                            .map(|p| p.privacy)
+                            .unwrap_or_default()
+                    }),
                 };
                 let summary = provider.public_json();
                 reg.providers.insert(args.name.clone(), provider);
@@ -3329,8 +3369,13 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
                         ""
                     }
                 );
+                let privacy_suffix = if p["privacy"].as_str() == Some("off") {
+                    " [privacy:off]"
+                } else {
+                    ""
+                };
                 println!(
-                    "{:<16} {:<16} {:<36} {:<18} {:<5} {:<4} {}",
+                    "{:<16} {:<16} {:<36} {:<18} {:<5} {:<4} {}{}",
                     p["name"].as_str().unwrap_or_default(),
                     p["protocol"].as_str().unwrap_or_default(),
                     p["base_url"].as_str().unwrap_or_default(),
@@ -3338,6 +3383,7 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
                     p["priority"].as_u64().unwrap_or(100),
                     p["weight"].as_u64().unwrap_or(1),
                     if models.is_empty() { "-" } else { &models },
+                    privacy_suffix,
                 );
             }
             Ok(())
@@ -3642,6 +3688,7 @@ pub fn bind_agent(
                         magpie_user_agent: false,
                         user_agent: None,
                         quota_groups: Vec::new(),
+                        privacy: ProviderPrivacy::Inherit,
                     });
                 reg.agent_routes.insert(agent.to_owned(), spec.clone());
                 Ok(())
@@ -3933,6 +3980,7 @@ mod tests {
                 magpie_user_agent: false,
                 user_agent: None,
                 quota_groups: Vec::new(),
+                privacy: ProviderPrivacy::Inherit,
             },
         );
         reg.providers.insert(
@@ -3956,6 +4004,7 @@ mod tests {
                 magpie_user_agent: false,
                 user_agent: None,
                 quota_groups: Vec::new(),
+                privacy: ProviderPrivacy::Inherit,
             },
         );
         reg.groups.insert(
@@ -4023,6 +4072,7 @@ mod tests {
             magpie_user_agent: false,
             user_agent: None,
             quota_groups: Vec::new(),
+            privacy: ProviderPrivacy::Inherit,
         };
         let pub_json = p.public_json();
         assert!(!pub_json.to_string().contains("sk-super-secret-value"));
@@ -4099,6 +4149,7 @@ mod tests {
                 magpie_user_agent: false,
                 user_agent: None,
                 quota_groups: Vec::new(),
+                privacy: ProviderPrivacy::Inherit,
             },
         );
         reg.providers.insert(
@@ -4122,6 +4173,7 @@ mod tests {
                 magpie_user_agent: false,
                 user_agent: None,
                 quota_groups: Vec::new(),
+                privacy: ProviderPrivacy::Inherit,
             },
         );
         reg.groups.insert(
@@ -4385,6 +4437,7 @@ mod tests {
                         magpie_user_agent: false,
                         user_agent: None,
                         quota_groups: Vec::new(),
+                        privacy: ProviderPrivacy::Inherit,
                     },
                 );
                 Ok((true, ()))
@@ -4641,6 +4694,7 @@ mod tests {
                     quota_limit: None,
                     quota_reset: None,
                     quota_groups: Vec::new(),
+                    privacy: ProviderPrivacy::Inherit,
                 },
             );
         }
@@ -4708,6 +4762,7 @@ mod tests {
                     quota_limit: None,
                     quota_reset: None,
                     quota_groups: Vec::new(),
+                    privacy: ProviderPrivacy::Inherit,
                 },
             );
         }
@@ -4787,6 +4842,7 @@ mod tests {
             quota_limit: None,
             quota_reset: None,
             quota_groups: Vec::new(),
+            privacy: ProviderPrivacy::Inherit,
         }
     }
 

@@ -546,6 +546,7 @@ fn parse_magpie_providers(
             enabled,
             quota_limit: None,
             quota_reset: None,
+            privacy: crate::registry::ProviderPrivacy::Inherit,
             magpie_user_agent: obj
                 .get("magpieUserAgent")
                 .and_then(Value::as_bool)

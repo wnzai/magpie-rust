@@ -123,6 +123,17 @@ pub struct PendingTurn {
     access: HistoryAccess,
 }
 
+impl PendingTurn {
+    pub fn redact_with(&mut self, vault: &crate::privacy::PrivacyVault) {
+        for item in &mut self.input_items {
+            let mut value = (*item.value).clone();
+            if vault.redact_request_value(&mut value) > 0 {
+                *item = Item::from(value);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredResponse {
     #[serde(skip)]

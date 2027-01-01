@@ -419,6 +419,7 @@ pub fn run_with_io(
         magpie_user_agent: false,
         user_agent: None,
         quota_groups: Vec::new(),
+        privacy: crate::registry::ProviderPrivacy::Inherit,
     };
     reg.providers.insert(provider_name.clone(), provider);
     let primary_spec = format!("{provider_name}/{model}");
