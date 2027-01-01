@@ -47,9 +47,9 @@
   --green-solid: #0F6B4A;
   --green-bg: #EDF8F3;
   --green-line: rgba(15, 107, 74, .32);
-  --amber: #C2410C;
-  --amber-bg: #F8FAFC;
-  --amber-line: rgba(194, 65, 12, .34);
+  --amber: #9A3412;
+  --amber-bg: #FFFFFF;
+  --amber-line: rgba(154, 52, 18, .36);
   --red: #A81D24;
   --red-solid: #B91C1C;
   --red-bg: #FDF1F2;
@@ -92,7 +92,7 @@
     --amber-bg: rgba(251, 191, 36, .12);
     --amber-line: rgba(251, 191, 36, .34);
     --red: #FCA5A5;
-    --red-solid: #DC2626;
+    --red-solid: #B91C1C;
     --red-bg: rgba(239, 68, 68, .14);
     --red-line: rgba(248, 113, 113, .40);
     --dot: rgba(255, 255, 255, .06);
@@ -131,7 +131,7 @@
   --amber-bg: rgba(251, 191, 36, .12);
   --amber-line: rgba(251, 191, 36, .34);
   --red: #FCA5A5;
-  --red-solid: #DC2626;
+  --red-solid: #B91C1C;
   --red-bg: rgba(239, 68, 68, .14);
   --red-line: rgba(248, 113, 113, .40);
   --dot: rgba(255, 255, 255, .06);
@@ -162,8 +162,10 @@ body {
 a { color: var(--text); text-decoration-color: var(--line2); text-underline-offset: .22em; }
 a:hover { text-decoration-color: var(--text); }
 :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; border-radius: 6px; }
+.cmp-scroll:focus-visible { outline-offset: -2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 code, pre { font-family: var(--mono); font-size: .86em; }
-:not(pre) > code { background: var(--soft2); border-radius: 5px; padding: .08em .38em; overflow-wrap: anywhere; }
+:not(pre) > code { background: var(--soft2); color: var(--text); border-radius: 5px; padding: .08em .38em; overflow-wrap: anywhere; }
 pre { background: var(--soft); border: 1px solid var(--line); border-radius: 12px; padding: .95rem 1.05rem; overflow-x: auto; margin: .5rem 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.66; }
 .skip { position: absolute; left: -999px; top: .5rem; background: var(--ink); color: var(--ink-text); padding: .6rem 1rem; z-index: 30; font-weight: 600; text-decoration: none; border-radius: 999px; }
 .skip:focus { left: .5rem; }
@@ -239,15 +241,15 @@ select { font: 500 .8rem var(--sans); color: var(--text); background: var(--pane
 
 /* Install bar */
 .install-bar {
-  display: flex; align-items: center; gap: .5rem .6rem;
-  width: 100%; max-width: 36rem; padding: .46rem .46rem .46rem .88rem;
+  display: flex; align-items: center; gap: .45rem;
+  width: 100%; max-width: 36rem; padding: .42rem .42rem .42rem .78rem;
   background: var(--soft); border: 1px solid var(--line); border-radius: 12px;
   transition: border-color .18s;
 }
 .install-bar[hidden] { display: none; }
 .install-bar:hover { border-color: var(--line2); }
 .install-bar .prompt { font-family: var(--mono); color: var(--muted); font-weight: 700; flex: none; align-self: flex-start; line-height: 1.48; }
-.install-bar code { flex: 1 1 12rem; min-width: 0; background: none; padding: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font-size: .78rem; line-height: 1.48; color: var(--text); }
+.install-bar code { flex: 1 1 12rem; min-width: 0; background: none; padding: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font-size: .74rem; line-height: 1.48; color: var(--text); }
 .copy-btn {
   position: relative; z-index: 1; appearance: none; border: 0; background: var(--ink); color: var(--ink-text);
   font: 600 .79rem var(--sans); border-radius: 8px; min-height: 2.15rem; padding: 0 .92rem;
@@ -284,8 +286,8 @@ select { font: 500 .8rem var(--sans); color: var(--text); background: var(--pane
 
 /* INTERACTIVE STAGE: Mac Console + Phone Kill-Switch */
 .stage {
-  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 13.2rem;
-  gap: .95rem; align-items: center; padding: 1.05rem; border-radius: 20px;
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 12.6rem;
+  gap: .9rem; align-items: center; padding: 1.05rem; border-radius: 20px;
   border: 1px solid var(--line); background-color: var(--soft);
   background-image: radial-gradient(var(--dot) 1px, transparent 1px); background-size: 16px 16px;
   box-shadow: var(--shadow); transition: border-color .25s ease;
@@ -360,10 +362,10 @@ select { font: 500 .8rem var(--sans); color: var(--text); background: var(--pane
 .c-label { white-space: nowrap; display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin: 0 0 .3rem; font: 600 .67rem var(--sans); color: var(--muted); }
 .c-label .mono { font-weight: 500; }
 .agents { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .34rem; }
-.agent { appearance: none; display: flex; white-space: nowrap; align-items: center; justify-content: space-between; gap: .35rem; padding: .34rem .5rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; font: 560 .73rem var(--sans); text-align: left; min-width: 0; transition: border-color .15s; }
+.agent { appearance: none; display: flex; white-space: nowrap; align-items: center; justify-content: space-between; gap: .28rem; padding: .34rem .44rem; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; font: 560 .72rem var(--sans); text-align: left; min-width: 0; transition: border-color .15s; }
 .agent:hover { border-color: var(--line2); }
 .agent span { flex: none; }
-.agent code { background: var(--soft2) !important; color: var(--text2); font-size: .66rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent code { background: var(--soft2) !important; color: var(--text2); font-size: .63rem; padding: .06em .3em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agent.hot { border-color: var(--text2); }
 
 .duo { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: .5rem; }
@@ -398,7 +400,7 @@ select { font: 500 .8rem var(--sans); color: var(--text); background: var(--pane
 .c-actions .btn { min-height: 1.95rem; padding: .24rem .68rem; font-size: .73rem; border-radius: 8px; }
 
 /* PHONE KILL-SWITCH */
-.phone { justify-self: center; width: 13.2rem; padding: .44rem; border-radius: 2.3rem; background: #14171D; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14), var(--shadow); }
+.phone { justify-self: center; width: 12.6rem; padding: .44rem; border-radius: 2.3rem; background: #14171D; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .14), var(--shadow); }
 .phone-screen { position: relative; border-radius: 1.95rem; background: var(--panel); color: var(--text); padding: 2.35rem .8rem .9rem; display: grid; justify-items: center; gap: .4rem; min-height: 28.4rem; overflow: hidden; }
 .island { position: absolute; top: .48rem; left: 50%; transform: translateX(-50%); width: 5rem; height: 1.32rem; border-radius: 999px; background: #000; transition: width .28s ease; }
 .island.alert { width: 6.2rem; }
@@ -440,6 +442,8 @@ h3 { font-size: 1.02rem; margin: 0 0 .38rem; letter-spacing: -.016em; font-weigh
   padding: 1.15rem 1.25rem; display: flex; flex-direction: column; gap: .45rem;
 }
 .change-meta { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.change-meta a { font-size: .8rem; font-weight: 600; color: var(--text2); text-decoration: none; white-space: nowrap; }
+.change-meta a:hover { color: var(--text); text-decoration: underline; }
 .change-tag { font: 700 .7rem var(--mono); letter-spacing: .04em; text-transform: uppercase; color: var(--text2); background: var(--soft2); border-radius: 6px; padding: .12rem .46rem; }
 .change-card h2, .change-card h3 { font-size: 1rem; margin: .1rem 0 0; }
 .change-card p { margin: 0; color: var(--muted); font-size: .88rem; line-height: 1.55; }
@@ -457,7 +461,7 @@ h3 { font-size: 1.02rem; margin: 0 0 .38rem; letter-spacing: -.016em; font-weigh
   padding: .16rem .52rem; border-radius: 6px;
 }
 .scope-pill.ok { background: var(--green-bg); color: var(--green); }
-.scope-pill.partial { background: var(--amber-bg); color: var(--amber); }
+.scope-pill.partial { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-line); }
 .scope-pill.keep { background: var(--soft2); color: var(--text2); border: 1px solid var(--line); }
 .scope-card h3 { margin: .15rem 0 0; font-size: .98rem; }
 .scope-card p { margin: 0; font-size: .87rem; color: var(--muted); line-height: 1.55; }
@@ -487,7 +491,7 @@ h3 { font-size: 1.02rem; margin: 0 0 .38rem; letter-spacing: -.016em; font-weigh
 .cmp-table code { overflow-wrap: break-word; }
 .status-chip { display: inline-flex; align-items: center; gap: .3rem; font: 650 .74rem var(--mono); padding: .16rem .52rem; border-radius: 6px; }
 .status-chip.aligned { background: var(--green-bg); color: var(--green); }
-.status-chip.partial { background: var(--amber-bg); color: var(--amber); }
+.status-chip.partial { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-line); }
 .status-chip.missing { background: var(--soft2); color: var(--text2); border: 1px solid var(--line); }
 
 /* BENTO */
@@ -504,7 +508,7 @@ h3 { font-size: 1.02rem; margin: 0 0 .38rem; letter-spacing: -.016em; font-weigh
 .bento-tag { display: inline-block; font: 700 .68rem var(--mono); letter-spacing: .05em; text-transform: uppercase; color: var(--muted); margin-bottom: .45rem; }
 .bento-card h3 { font-size: 1.12rem; margin: 0 0 .48rem; letter-spacing: -.022em; }
 .bento-card p { margin: 0; color: var(--muted); font-size: .9rem; line-height: 1.58; }
-.bento-code { margin: .82rem 0 0; padding: .74rem .88rem; font-size: .78rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); }
+.bento-code { margin: .82rem 0 0; padding: .74rem .88rem; font-size: .75rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); }
 .ext-head-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; margin-top: .78rem; }
 .ext-path { font: 600 .75rem var(--mono); color: var(--text2); background: var(--soft2); border: 1px solid var(--line); border-radius: 7px; padding: .22rem .55rem; overflow-wrap: anywhere; }
 .ext-callout { margin-top: .68rem; padding: .66rem .82rem; border-radius: 10px; background: var(--soft); border: 1px solid var(--line2); font-size: .84rem; color: var(--text2); line-height: 1.54; }
@@ -539,7 +543,7 @@ h3 { font-size: 1.02rem; margin: 0 0 .38rem; letter-spacing: -.016em; font-weigh
 .oauth-name { font: 700 .78rem var(--mono); color: var(--text); }
 .oauth-pill { font: 650 .67rem var(--mono); padding: .1rem .46rem; border-radius: 6px; background: var(--soft2); color: var(--muted); }
 .oauth-pill.ok { background: var(--green-bg); color: var(--green); }
-.oauth-pill.amber { background: var(--amber-bg); color: var(--amber); }
+.oauth-pill.amber { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-line); }
 .oauth-pill.err { background: var(--red-bg); color: var(--red); }
 .oauth-meta { margin-left: auto; font: 500 .71rem var(--mono); color: var(--muted); }
 .hybrid-chain { display: flex; flex-wrap: wrap; align-items: center; gap: .38rem; margin: .8rem 0 .2rem; }
@@ -664,34 +668,43 @@ footer a:hover { color: var(--text); }
   header.top nav { order: 3; width: 100%; }
 }
 @media (max-width: 600px) {
-  .c-actions .btn, .copy-btn, .ext-step .copy-btn, .pill-btn, .mode-btn,
-  .star-btn, .agent, .seg { min-height: 44px; }
+  .btn, .c-actions .btn, .copy-btn, .ext-step .copy-btn, .pill-btn, .mode-btn,
+  .star-btn, .agent, .seg, .scene, .ext-details summary { min-height: 44px; }
   .agents, .profiles { gap: .5rem; }
   .seg { min-width: 0; overflow-wrap: anywhere; }
+  .scene { padding: .48rem .72rem; font-size: .74rem; }
+  header nav { gap: .06rem .28rem; }
+  header nav a { display: inline-flex; align-items: center; min-height: 40px; min-width: 36px; justify-content: center; padding: .2rem .34rem; border-radius: 8px; }
 }
 @media (max-width: 36rem) {
   .wrap, .wrap-wide { width: 100%; max-width: 100%; padding-inline: 1rem; }
-  .top-inner { padding-block: .5rem; gap: .38rem .55rem; }
-  header nav { gap: .12rem .7rem; }
-  header nav a { font-size: .8rem; padding: .16rem 0; }
+  .top-inner { padding-block: .44rem; gap: .3rem .5rem; }
+  header nav { gap: .04rem .22rem; }
+  header nav a { font-size: .79rem; padding: .16rem .3rem; }
   .top-actions { margin-left: 0; width: 100%; justify-content: flex-start; flex-wrap: wrap; }
   .hero { padding-top: 1rem; }
   .notice-bar { padding: .46rem .65rem; font-size: .77rem; }
   .install-bar, .upgrade-bar { flex-wrap: wrap; align-items: flex-start; }
   .install-bar .copy-btn, .upgrade-bar .copy-btn { margin-left: auto; }
   .duo, .agents, .dl-grid { grid-template-columns: minmax(0, 1fr); }
+  .agent { flex-wrap: wrap; row-gap: .22rem; }
+  .agent code { font-size: .64rem; max-width: 100%; }
   .cta-row .btn { width: 100%; }
   .stage { padding: .62rem; border-radius: 16px; }
+  .win-bar { flex-wrap: wrap; gap: .28rem .42rem; padding: .48rem .6rem; }
+  .win-bar .dots { display: none; }
+  .win-title { text-align: left; flex: 1 1 auto; min-width: 0; white-space: normal; overflow: visible; text-overflow: clip; }
   .win-body { padding: .58rem; }
+  .c-label { flex-wrap: wrap; white-space: normal; row-gap: .14rem; }
   .c-actions .btn { flex: 1 1 auto; }
   section.block { padding-block: 2.2rem; }
   pre { font-size: .76rem; padding: .78rem .88rem; white-space: pre; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .bento-card { padding: 1.08rem 1rem; }
   .oauth-meta { margin-left: 0; width: 100%; }
-  .c-log { height: 8.8rem; overflow-y: auto; }
+  .c-log { height: auto; min-height: 3.4rem; max-height: 9.2rem; overflow-y: auto; }
   .c-log li { grid-template-columns: 2.55rem minmax(0, 1fr); }
   .c-log .detail { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
-  .phone { width: 100%; max-width: 15.2rem; }
+  .phone { width: 100%; max-width: 15.6rem; }
   .cmp-table { min-width: 40rem; font-size: .83rem; }
   .cmp-table th, .cmp-table td { padding: .62rem .72rem; }
   .cmp-table th:first-child, .cmp-table td:first-child { width: 8rem; min-width: 8rem; max-width: 8.75rem; }
@@ -702,7 +715,7 @@ footer a:hover { color: var(--text); }
 <header class="top">
   <div class="wrap-wide top-inner">
     <a class="brand" href="./"><img data-themed-light="mark.svg" data-themed-dark="mark-dark.svg" src="mark.svg" width="26" height="26" alt=""><span>Magpie-Rust</span><span class="brand-ver">v0.14.15</span></a>
-    <nav>
+    <nav aria-label="Primary navigation">
       <a href="#live-demo"><span data-i18n="navDemo">Demo</span></a>
       <a href="#compare"><span data-i18n="navCompare">Migration</span></a>
       <a href="#mcp-plugins"><span data-i18n="navExtensions">Plugins &amp; MCP</span></a>
@@ -718,7 +731,7 @@ footer a:hover { color: var(--text); }
         <span data-i18n="starCta">Star</span>
         <span class="star-count" data-gh-stars hidden></span>
       </a>
-      <button type="button" class="theme-btn" id="theme" aria-label="Toggle dark mode"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
+      <button type="button" class="theme-btn" id="theme" aria-label="Toggle dark mode" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
       <select id="language" aria-label="Language">
         <option value="en" lang="en">English</option>
         <option value="zh-CN" lang="zh-CN">简体中文</option>
@@ -908,8 +921,10 @@ footer a:hover { color: var(--text); }
             <a href="https://github.com/wnzai/magpie-rust/releases/tag/v0.14.15" target="_blank" rel="noopener"><span data-i18n="linkReleaseNotes">v0.14.15 Release Notes</span> ↗</a>
           </div>
           <h2 data-i18n="chg0130Title">What changed in v0.14.15</h2>
-          <p><a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.14.14.md"><span data-i18n="linkPreviousReleaseNotes">v0.14.14 Release Notes</span></a></p>
           <p data-i18n-rich="chg0130Body">Status remains readable when the configuration disk is full. The gateway rejects unrouted models locally and keeps explicitly configured upstream passthrough available.</p>
+          <div class="change-links">
+            <a href="https://github.com/wnzai/magpie-rust/blob/main/docs/releases/v0.14.14.md"><span data-i18n="linkPreviousReleaseNotes">v0.14.14 Release Notes</span> ↗</a>
+          </div>
         </article>
 
         <article class="change-card">
@@ -1411,8 +1426,8 @@ magpie-rust group add team-pool models=plan-a/claude-opus-5-5,plan-b/claude-opus
     </div>
     <div class="mode-switch-wrap">
       <div class="mode-switch" role="tablist" aria-label="Device setup">
-        <button class="mode-btn" id="tab-phone" role="tab" aria-selected="false" aria-controls="panel-phone" data-mode="phone"><span data-i18n="tabPhone">Phone · Pair</span></button>
-        <button class="mode-btn" id="tab-desktop" role="tab" aria-selected="true" aria-controls="panel-desktop" data-mode="desktop"><span data-i18n="tabDesktop">Desktop · Install</span></button>
+        <button class="mode-btn" id="tab-phone" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-phone" data-mode="phone"><span data-i18n="tabPhone">Phone · Pair</span></button>
+        <button class="mode-btn" id="tab-desktop" role="tab" tabindex="0" aria-selected="true" aria-controls="panel-desktop" data-mode="desktop"><span data-i18n="tabDesktop">Desktop · Install</span></button>
       </div>
     </div>
     <div class="onboard-card" id="panel-phone" role="tabpanel" aria-labelledby="tab-phone" hidden>
@@ -1735,6 +1750,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
   <p><a href="https://github.com/wnzai/magpie-rust">GitHub</a> · <a class="readme" href="https://github.com/wnzai/magpie-rust/blob/main/README.md">README</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/CHANGELOG.md">CHANGELOG</a> · <a href="https://github.com/wnzai/magpie-rust/issues">Issues</a> · <a href="https://github.com/wnzai/magpie-rust/pulls">PRs</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/CONTRIBUTING.md">Contributing</a> · <a href="https://github.com/wnzai/magpie-rust/blob/main/LICENSE">MIT</a> · <a href="https://github.com/yetone/magpie">Upstream Magpie</a> · <a href="https://github.com/wnzai/unrattle">UnRattle</a> · <a href="https://github.com/wnzai/curtain">Curtain</a> · <a href="https://github.com/wnzai/parachute">Parachute</a> · <a href="https://github.com/wnzai/portaplug">PortaPlug</a></p>
   <p><span data-i18n="footer">Independent open-source project; not affiliated with or endorsed by yetone/magpie. No external fonts, trackers, or third-party scripts (optional GitHub API call for live star count).</span></p>
 </footer>
+<span id="copy-live-status" class="sr-only" role="status" aria-live="polite"></span>
 <script src="languages.js"></script>
 </body>
 </html>
