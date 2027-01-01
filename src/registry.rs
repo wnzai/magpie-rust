@@ -759,23 +759,45 @@ impl Registry {
     pub(crate) fn authorize_probe(
         &self,
         name: &str,
-        model: &str,
-    ) -> Result<&Provider, &'static str> {
+        requested_model: Option<&str>,
+    ) -> Result<(&Provider, String), &'static str> {
         let provider = self
             .providers
             .get(name)
             .filter(|p| p.enabled)
             .ok_or("connection test requires an enabled provider ID")?;
-        if model.trim().is_empty()
-            || model.contains('*')
-            || !provider.models.iter().any(|listed| listed == model)
-            || !self.permits_imported(name, model)
-        {
+        let requested = requested_model.map(str::trim).filter(|m| !m.is_empty());
+        let model = match requested {
+            Some(m) => {
+                if m.contains('*') {
+                    return Err("connection test requires a concrete model ID without wildcards");
+                }
+                if !provider.models.is_empty() && !provider.models.iter().any(|listed| listed == m)
+                {
+                    return Err(
+                        "connection test requires a model explicitly listed by the provider and permitted for this account",
+                    );
+                }
+                m.to_owned()
+            }
+            None => {
+                if let Some(first) = provider.models.first().filter(|m| !m.trim().is_empty()) {
+                    first.trim().to_owned()
+                } else if let Some(spec) = preset_spec(name) {
+                    spec.default_model.to_owned()
+                } else {
+                    return Err(
+                        "connection test requires --model <model> or a configured model on this provider",
+                    );
+                }
+            }
+        };
+        if model.contains('*') || !self.permits_imported(name, &model) {
             return Err(
                 "connection test requires a model explicitly listed by the provider and permitted for this account",
             );
         }
-        Ok(provider)
+        Ok((provider, model))
     }
 
     pub(crate) fn ambiguous_import(&self, model: &str) -> bool {
@@ -2533,21 +2555,153 @@ fn write_registry_bytes(path: &Path, data: &[u8]) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PresetSpec {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub protocol: Protocol,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
+    pub default_env: Option<&'static str>,
+}
+
+/// Curated zero-promo built-in provider presets (strictly <= 12).
+pub const PRESETS: &[PresetSpec] = &[
+    PresetSpec {
+        name: "anthropic",
+        label: "Anthropic (Claude)",
+        protocol: Protocol::Anthropic,
+        base_url: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-6",
+        default_env: Some("ANTHROPIC_API_KEY"),
+    },
+    PresetSpec {
+        name: "openai",
+        label: "OpenAI (GPT)",
+        protocol: Protocol::Openai,
+        base_url: "https://api.openai.com",
+        default_model: "gpt-5.5",
+        default_env: Some("OPENAI_API_KEY"),
+    },
+    PresetSpec {
+        name: "deepseek",
+        label: "DeepSeek",
+        protocol: Protocol::Openai,
+        base_url: "https://api.deepseek.com",
+        default_model: "deepseek-chat",
+        default_env: Some("DEEPSEEK_API_KEY"),
+    },
+    PresetSpec {
+        name: "gemini",
+        label: "Google Gemini",
+        protocol: Protocol::Openai,
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-pro",
+        default_env: Some("GEMINI_API_KEY"),
+    },
+    PresetSpec {
+        name: "openrouter",
+        label: "OpenRouter",
+        protocol: Protocol::Openai,
+        base_url: "https://openrouter.ai/api",
+        default_model: "anthropic/claude-sonnet-4-6",
+        default_env: Some("OPENROUTER_API_KEY"),
+    },
+    PresetSpec {
+        name: "kimi",
+        label: "Moonshot Kimi",
+        protocol: Protocol::Openai,
+        base_url: "https://api.moonshot.cn",
+        default_model: "kimi-k2.5",
+        default_env: Some("MOONSHOT_API_KEY"),
+    },
+    PresetSpec {
+        name: "glm",
+        label: "Zhipu GLM",
+        protocol: Protocol::Openai,
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        default_model: "glm-5",
+        default_env: Some("ZHIPU_API_KEY"),
+    },
+    PresetSpec {
+        name: "minimax",
+        label: "MiniMax",
+        protocol: Protocol::Openai,
+        base_url: "https://api.minimaxi.com",
+        default_model: "MiniMax-M1",
+        default_env: Some("MINIMAX_API_KEY"),
+    },
+    PresetSpec {
+        name: "qwen",
+        label: "Qwen (Alibaba DashScope)",
+        protocol: Protocol::Openai,
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode",
+        default_model: "qwen-plus",
+        default_env: Some("DASHSCOPE_API_KEY"),
+    },
+    PresetSpec {
+        name: "siliconflow",
+        label: "SiliconFlow",
+        protocol: Protocol::Openai,
+        base_url: "https://api.siliconflow.cn",
+        default_model: "deepseek-ai/DeepSeek-V3",
+        default_env: Some("SILICONFLOW_API_KEY"),
+    },
+    PresetSpec {
+        name: "volcengine",
+        label: "Volcengine Ark",
+        protocol: Protocol::Openai,
+        base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        default_model: "doubao-1-5-pro-32k",
+        default_env: Some("ARK_API_KEY"),
+    },
+    PresetSpec {
+        name: "ollama",
+        label: "Ollama (local, no API key)",
+        protocol: Protocol::Openai,
+        base_url: "http://127.0.0.1:11434",
+        default_model: "qwen3-coder",
+        default_env: None,
+    },
+];
+
+pub fn preset_spec(name: &str) -> Option<&'static PresetSpec> {
+    PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+}
+
+#[allow(dead_code)]
 pub fn preset(name: &str) -> Option<(Protocol, &'static str)> {
-    match name {
-        "anthropic" => Some((Protocol::Anthropic, "https://api.anthropic.com")),
-        "openai" => Some((Protocol::Openai, "https://api.openai.com")),
-        "gemini" => Some((
-            Protocol::Openai,
-            "https://generativelanguage.googleapis.com/v1beta/openai",
-        )),
-        "openrouter" => Some((Protocol::Openai, "https://openrouter.ai/api")),
-        "deepseek" => Some((Protocol::Openai, "https://api.deepseek.com")),
-        "kimi" => Some((Protocol::Openai, "https://api.moonshot.cn")),
-        "glm" => Some((Protocol::Openai, "https://open.bigmodel.cn/api/paas/v4")),
-        "ollama" => Some((Protocol::Openai, "http://127.0.0.1:11434")),
-        _ => None,
+    preset_spec(name).map(|p| (p.protocol, p.base_url))
+}
+
+/// Parses and validates an upstream base URL, automatically stripping any
+/// redundant trailing `/v1` or `/v1/` segment (e.g. `https://relay.example.com/v1`
+/// -> `https://relay.example.com`) while preserving versioned non-`/v1` paths
+/// such as `/api/paas/v4`, `/api/v3`, and `/v1beta/openai`.
+pub(crate) fn normalize_upstream_url(input: &str) -> Result<Url, String> {
+    let trimmed = input.trim();
+    let mut url = Url::parse(trimmed).map_err(|err| err.to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return upstream_url(trimmed);
     }
+    let orig_trimmed = url.path().trim_end_matches('/');
+    let mut path = orig_trimmed.to_owned();
+    while path.len() >= 3 && path[path.len() - 3..].eq_ignore_ascii_case("/v1") {
+        path.truncate(path.len() - 3);
+        while path.ends_with('/') {
+            path.pop();
+        }
+    }
+    if path != orig_trimmed {
+        url.set_path(&path);
+    }
+    upstream_url(url.as_str())
 }
 
 pub fn validate_name(kind: &str, name: &str) -> Result<(), String> {
@@ -2805,13 +2959,13 @@ fn run_provider_alias(cmd: ProviderAliasCmd) -> Result<(), String> {
 
 #[derive(Args)]
 pub struct ProviderAddArgs {
-    /// Provider name (presets: anthropic, openai, gemini, openrouter, deepseek, kimi, glm, ollama; or any custom name).
+    /// Provider name (presets: anthropic, openai, deepseek, gemini, openrouter, kimi, glm, minimax, qwen, siliconflow, volcengine, ollama; or any custom name).
     pub name: String,
     /// API protocol (defaults from preset, or openai for custom providers).
     #[arg(long, value_enum)]
     pub protocol: Option<Protocol>,
-    /// Upstream base URL without trailing /v1 (defaults from preset when known).
-    #[arg(long, value_parser = upstream_url)]
+    /// Upstream base URL (trailing /v1 is stripped automatically; defaults from preset when known).
+    #[arg(long, value_parser = normalize_upstream_url)]
     pub base_url: Option<Url>,
     /// Authentication mode (`api-key` or `passthrough` to forward the client's own header to its same-protocol official endpoint).
     #[arg(long, value_enum, default_value_t = AuthMode::ApiKey)]
@@ -2953,15 +3107,15 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
         ProviderCmd::Add(args) => {
             let args = *args;
             validate_name("provider", &args.name)?;
-            let preset_defaults = preset(&args.name);
+            let preset_defaults = preset_spec(&args.name);
             let protocol = args
                 .protocol
-                .or_else(|| preset_defaults.map(|(p, _)| p))
+                .or_else(|| preset_defaults.map(|p| p.protocol))
                 .unwrap_or(Protocol::Openai);
             let base_url = match args.base_url {
                 Some(u) => u.as_str().trim_end_matches('/').to_owned(),
                 None => preset_defaults
-                    .map(|(_, url)| url.to_owned())
+                    .map(|p| p.base_url.to_owned())
                     .ok_or_else(|| {
                         format!(
                             "provider '{}' is not a built-in preset; pass --base-url <URL>",
@@ -3023,12 +3177,17 @@ pub fn run_provider(cmd: ProviderCmd) -> Result<(), String> {
                         .into(),
                 );
             }
-            let models: Vec<String> = args
+            let mut models: Vec<String> = args
                 .models
                 .into_iter()
                 .map(|m| m.trim().to_owned())
                 .filter(|m| !m.is_empty())
                 .collect();
+            if models.is_empty()
+                && let Some(spec) = preset_defaults
+            {
+                models.push(spec.default_model.to_owned());
+            }
             let (_, summary) = update(|reg| {
                 let existing_quota_groups = reg
                     .providers
@@ -3476,18 +3635,40 @@ pub fn bind_agent(
         );
         return Ok(());
     }
-    let (_, uses_passthrough) = update_with_client_wiring(
+    let (_, (resolved_target, uses_passthrough)) = update_with_client_wiring(
         |reg| {
-            reg.validate_target_spec(agent, target)?;
-            let uses_passthrough = reg.target_uses_passthrough(target);
-            reg.agent_routes.insert(agent.to_owned(), target.to_owned());
-            Ok(uses_passthrough)
+            let trimmed = target.trim();
+            let resolved = if !trimmed.contains('/') {
+                if let Some(p) = reg.providers.get(trimmed) {
+                    if let Some(first) = p.models.first().filter(|m| !m.trim().is_empty()) {
+                        format!("{trimmed}/{}", first.trim())
+                    } else if let Some(spec) = preset_spec(trimmed) {
+                        format!("{trimmed}/{}", spec.default_model)
+                    } else {
+                        return Err(format!(
+                            "provider '{trimmed}' has no default model configured; pass {trimmed}/<model>"
+                        ));
+                    }
+                } else {
+                    trimmed.to_owned()
+                }
+            } else {
+                trimmed.to_owned()
+            };
+            reg.validate_target_spec(agent, &resolved)?;
+            let uses_passthrough = reg.target_uses_passthrough(&resolved);
+            reg.agent_routes.insert(agent.to_owned(), resolved.clone());
+            Ok((resolved, uses_passthrough))
         },
-        |&uses_passthrough, routes| {
+        |(resolved, uses_passthrough), routes| {
             if no_wire {
                 Ok(None)
             } else {
-                let wire_target = if uses_passthrough { None } else { Some(target) };
+                let wire_target = if *uses_passthrough {
+                    None
+                } else {
+                    Some(resolved.as_str())
+                };
                 crate::clients::wire_batch_with_rollback(
                     home,
                     &[(agent, wire_target)],
@@ -3500,7 +3681,7 @@ pub fn bind_agent(
     println!(
         "Bound agent '{}' -> '{}'{}",
         agent,
-        target,
+        resolved_target,
         match (no_wire, uses_passthrough) {
             (true, false) => " (gateway route only)",
             (true, true) => " (passthrough gateway route only)",

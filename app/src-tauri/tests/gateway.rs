@@ -288,6 +288,8 @@ fn desktop_recognizes_cli_setup_magpie_json_and_running_managed_gateway() {
             "openai",
             "--base-url",
             &upstream,
+            "--api-key",
+            "sk-localmock-test-key",
             "--model",
             "gpt-5.5",
             "--agent",
@@ -1356,5 +1358,178 @@ fn bind_nested_models_and_plugin_slots() {
             gateway::validate_bind_agent("codex", target).is_err(),
             "{target}"
         );
+    }
+}
+
+#[test]
+fn desktop_provider_test_ipc_covers_success_failure_no_secret_leak_and_no_argv_leak() {
+    let Some(binary) = binary() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("magpie-rust.env");
+    let secret = "sk-desktop-probe-secret-never-leak-777";
+
+    // Mock OpenAI chat completions upstream that verifies Authorization header and echoes model.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_url_with_v1 = format!("http://{mock_addr}/v1");
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut stream = stream;
+                let mut buffer = [0; 65536];
+                let n = stream.read(&mut buffer).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buffer[..n]);
+                let authorized = req.contains(&format!("Bearer {secret}"));
+                let (status_line, body) = if authorized {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"id":"cmpl_1","object":"chat.completion","model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 401 Unauthorized",
+                        r#"{"error":{"message":"invalid key sk-desktop-probe-secret-never-leak-777"}}"#,
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+
+    // Create provider with trailing /v1 -> must be auto-stripped cleanly.
+    let created = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "ds-live",
+            "base_url": mock_url_with_v1,
+            "api_key": secret,
+        }),
+    )
+    .unwrap();
+    assert_eq!(created["ok"], true);
+    let read_back = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({ "action": "read", "name": "ds-live" }),
+    )
+    .unwrap();
+    assert_eq!(read_back["base_url"], format!("http://{mock_addr}"));
+    assert_eq!(read_back["models"], json!(["deepseek-chat"]));
+
+    // 1) Success path: returns ok=true, status=200, latency_ms, model, zero secret leak.
+    let ok_res =
+        gateway::provider_test(&binary, &cfg, &json!({ "name": "ds-live" }), false).unwrap();
+    assert_eq!(ok_res["ok"], true, "unexpected ok_res: {ok_res}");
+    assert_eq!(ok_res["status"], 200);
+    assert_eq!(ok_res["provider"], "ds-live");
+    assert_eq!(ok_res["model"], "deepseek-chat");
+    assert!(ok_res["latency_ms"].is_u64());
+    assert!(ok_res["error"].is_null());
+    assert!(!ok_res.to_string().contains(secret));
+
+    // 2) Auth failure path (401): returns ok=false, status=401, redacted error code, zero secret leak.
+    gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "ds-bad",
+            "base_url": format!("http://{mock_addr}/v1/"),
+            "api_key": "sk-wrong-key-999",
+        }),
+    )
+    .unwrap();
+    let fail_res =
+        gateway::provider_test(&binary, &cfg, &json!({ "name": "ds-bad" }), false).unwrap();
+    assert_eq!(fail_res["ok"], false);
+    assert_eq!(fail_res["status"], 401);
+    assert_eq!(fail_res["error"], "providerTestAuthError");
+    assert!(!fail_res.to_string().contains(secret));
+    assert!(!fail_res.to_string().contains("sk-wrong-key-999"));
+
+    // 3) Reject secrets or extra fields in provider_test request (zero argv leak).
+    let reject_key = gateway::provider_test(
+        &binary,
+        &cfg,
+        &json!({ "name": "ds-live", "api_key": secret }),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(reject_key, "providerInvalid");
+
+    let reject_flag =
+        gateway::provider_test(&binary, &cfg, &json!({ "name": "--evil" }), false).unwrap_err();
+    assert_eq!(reject_flag, "providerInvalid");
+
+    // 4) Verify argv built by helper never includes any key and matches safe allowlist.
+    let (pname, pmodel, argv) = gateway::build_provider_test_args(
+        &json!({ "name": "ds-live", "model": "deepseek-chat" }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(pname, "ds-live");
+    assert_eq!(pmodel.as_deref(), Some("deepseek-chat"));
+    assert_eq!(
+        argv,
+        vec![
+            "provider",
+            "test",
+            "ds-live",
+            "--json",
+            "--model",
+            "deepseek-chat",
+            "--online",
+        ]
+    );
+    assert!(!argv.join(" ").contains(secret));
+
+    // 5) Verify fixed Gemini/GLM URLs and 4 domestic presets normalize properly without stripping /v4 or /v1beta/openai.
+    assert_eq!(
+        gateway::normalize_base_url("https://relay.example.com/v1"),
+        "https://relay.example.com"
+    );
+    assert_eq!(
+        gateway::normalize_base_url("https://relay.example.com/openai/v1/"),
+        "https://relay.example.com/openai"
+    );
+    assert_eq!(
+        gateway::normalize_base_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+        "https://generativelanguage.googleapis.com/v1beta/openai"
+    );
+    assert_eq!(
+        gateway::normalize_base_url("https://open.bigmodel.cn/api/paas/v4"),
+        "https://open.bigmodel.cn/api/paas/v4"
+    );
+    assert_eq!(
+        gateway::normalize_base_url("https://ark.cn-beijing.volces.com/api/v3"),
+        "https://ark.cn-beijing.volces.com/api/v3"
+    );
+    for (preset_id, expected_url) in [
+        (
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ),
+        ("glm", "https://open.bigmodel.cn/api/paas/v4"),
+        ("minimax", "https://api.minimaxi.com"),
+        ("qwen", "https://dashscope.aliyuncs.com/compatible-mode"),
+        ("siliconflow", "https://api.siliconflow.cn"),
+        ("volcengine", "https://ark.cn-beijing.volces.com/api/v3"),
+    ] {
+        let req = gateway::build_create_provider_request(&json!({
+            "action": "create",
+            "preset": preset_id,
+            "name": preset_id,
+            "api_key": "sk-preset-check",
+        }))
+        .unwrap();
+        assert_eq!(req["base_url"], expected_url, "preset={preset_id}");
     }
 }

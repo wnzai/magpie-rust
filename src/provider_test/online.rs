@@ -68,17 +68,18 @@ pub(super) async fn request(args: Args) -> Result<Report, &'static str> {
         serde_json::from_value(value).map_err(|_| "invalid local gateway response")?;
     if report.attempts != 1
         || report.provider != args.provider
-        || report.model != args.model
+        || report.model.is_empty()
+        || args.model.as_deref().is_some_and(|m| report.model != m)
         || report.key_slot != args.key_slot as usize
         || !matches!(
             report.model_status.as_str(),
             "exact" | "recognized_alias" | "missing" | "mismatch"
         )
         || report.verified_model.as_deref().is_some_and(|model| {
-            model != args.model
+            model != report.model
                 && ![registry::Protocol::Anthropic, registry::Protocol::Openai]
                     .iter()
-                    .any(|protocol| super::dated_snapshot(*protocol, &args.model, model))
+                    .any(|protocol| super::dated_snapshot(*protocol, &report.model, model))
         })
         || !matches!(
             report.error.as_deref(),

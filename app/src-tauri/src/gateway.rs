@@ -130,15 +130,45 @@ fn provider_editor_stdin(
 fn preset_defaults(preset: &str) -> Option<(&'static str, &'static str)> {
     match preset {
         "anthropic" => Some(("anthropic", "https://api.anthropic.com")),
-        "openai" => Some(("openai-responses", "https://api.openai.com")),
-        "gemini" => Some(("openai", "https://generativelanguage.googleapis.com")),
-        "openrouter" => Some(("openai", "https://openrouter.ai/api")),
+        "openai" => Some(("openai", "https://api.openai.com")),
         "deepseek" => Some(("openai", "https://api.deepseek.com")),
+        "gemini" => Some((
+            "openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        )),
+        "openrouter" => Some(("openai", "https://openrouter.ai/api")),
         "kimi" => Some(("openai", "https://api.moonshot.cn")),
-        "glm" => Some(("openai", "https://open.bigmodel.cn/api/paas")),
+        "glm" => Some(("openai", "https://open.bigmodel.cn/api/paas/v4")),
+        "minimax" => Some(("openai", "https://api.minimaxi.com")),
+        "qwen" => Some(("openai", "https://dashscope.aliyuncs.com/compatible-mode")),
+        "siliconflow" => Some(("openai", "https://api.siliconflow.cn")),
+        "volcengine" => Some(("openai", "https://ark.cn-beijing.volces.com/api/v3")),
         "ollama" => Some(("openai", "http://127.0.0.1:11434")),
         _ => None,
     }
+}
+
+/// Strips redundant trailing `/v1` (or `/v1/`) path segments from a base URL
+/// while preserving non-`/v1` versioned paths such as `/api/paas/v4`,
+/// `/api/v3`, and `/v1beta/openai`.
+pub fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.to_owned();
+    };
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let Some(path_rel) = after_scheme.find('/') else {
+        return trimmed.to_owned();
+    };
+    let origin = &trimmed[..scheme_end + 3 + path_rel];
+    let mut path = after_scheme[path_rel..].trim_end_matches('/').to_owned();
+    while path.len() >= 3 && path[path.len() - 3..].eq_ignore_ascii_case("/v1") {
+        path.truncate(path.len() - 3);
+        while path.ends_with('/') {
+            path.pop();
+        }
+    }
+    format!("{origin}{path}")
 }
 
 fn valid_provider_name(name: &str) -> bool {
@@ -219,16 +249,17 @@ pub fn build_create_provider_request(
     if !matches!(protocol, "anthropic" | "openai" | "openai-responses") {
         return Err("providerInvalid".into());
     }
-    let base_url = optional_trimmed_str(obj, "base_url")?
+    let raw_base_url = optional_trimmed_str(obj, "base_url")?
         .or_else(|| defaults.map(|(_, u)| u))
         .ok_or_else(|| "providerInvalid".to_owned())?;
-    if !(base_url.starts_with("https://") || base_url.starts_with("http://"))
-        || base_url
+    if !(raw_base_url.starts_with("https://") || raw_base_url.starts_with("http://"))
+        || raw_base_url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
     {
         return Err("providerInvalid".into());
     }
+    let base_url = normalize_base_url(raw_base_url);
     let api_key = optional_trimmed_str(obj, "api_key")?;
     let api_key_env = optional_trimmed_str(obj, "api_key_env")?;
     if api_key.is_some() && api_key_env.is_some() {
@@ -298,6 +329,209 @@ fn create_provider(
 ) -> Result<serde_json::Value, String> {
     let payload = build_create_provider_request(request)?;
     provider_editor_stdin(binary, config, &payload)
+}
+
+fn valid_model_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && !s.contains('*')
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+}
+
+/// Validates a `provider_test` IPC request and builds safe CLI arguments for
+/// `magpie-rust provider test <name> --json`. Secrets are never accepted or placed in argv.
+pub fn build_provider_test_args(
+    request: &serde_json::Value,
+    online: bool,
+) -> Result<(String, Option<String>, Vec<String>), String> {
+    let obj = request
+        .as_object()
+        .ok_or_else(|| "providerInvalid".to_owned())?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "name" | "model" | "key_slot") {
+            return Err("providerInvalid".into());
+        }
+    }
+    let name = match obj.get("name") {
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if valid_provider_name(trimmed) {
+                trimmed.to_owned()
+            } else {
+                return Err("providerInvalid".into());
+            }
+        }
+        _ => return Err("providerInvalid".into()),
+    };
+    let model = match optional_trimmed_str(obj, "model")? {
+        Some(m) if valid_model_id(m) => Some(m.to_owned()),
+        Some(_) => return Err("providerInvalid".into()),
+        None => None,
+    };
+    let key_slot = match obj.get("key_slot") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .filter(|&v| (1..=64).contains(&v))
+                .ok_or_else(|| "providerInvalid".to_owned())?;
+            Some(v as u32)
+        }
+        Some(_) => return Err("providerInvalid".into()),
+    };
+    let mut args = vec![
+        "provider".to_owned(),
+        "test".to_owned(),
+        name.clone(),
+        "--json".to_owned(),
+    ];
+    if let Some(ref m) = model {
+        args.push("--model".to_owned());
+        args.push(m.clone());
+    }
+    if let Some(slot) = key_slot {
+        args.push("--key-slot".to_owned());
+        args.push(slot.to_string());
+    }
+    if online {
+        args.push("--online".to_owned());
+    }
+    Ok((name, model, args))
+}
+
+fn map_provider_test_error(report_error: Option<&str>, status: u16) -> &'static str {
+    if matches!(status, 401 | 403) {
+        return "providerTestAuthError";
+    }
+    match report_error {
+        Some("rate_limited") => "providerTestRateLimited",
+        Some("upstream_timeout") => "providerTestTimeout",
+        Some("upstream_transport_error") => "providerTestUnreachable",
+        Some("upstream_model_mismatch" | "upstream_model_unconfirmed") => {
+            "providerTestModelMismatch"
+        }
+        Some("empty_upstream_output" | "upstream_not_completed" | "invalid_upstream_response") => {
+            "providerTestBadResponse"
+        }
+        Some("gateway_blocked") => "providerTestBlocked",
+        Some("upstream_http_error") => "providerTestHttpError",
+        _ if status == 429 => "providerTestRateLimited",
+        _ if status == 504 => "providerTestTimeout",
+        _ if status == 502 => "providerTestUnreachable",
+        _ => "providerTestFailed",
+    }
+}
+
+fn map_provider_test_stderr(stderr: &str) -> &'static str {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("not configured")
+        || lower.contains("api key")
+        || lower.contains("unambiguous")
+    {
+        "providerTestMissingKey"
+    } else if lower.contains("enabled provider") {
+        "providerTestDisabled"
+    } else if lower.contains("model") {
+        "providerTestMissingModel"
+    } else if lower.contains("cooling down") || lower.contains("rate limited") {
+        "providerTestRateLimited"
+    } else if lower.contains("already active") {
+        "providerTestBusy"
+    } else if lower.contains("inactive gateway") {
+        "providerTestGatewayRunning"
+    } else if lower.contains("budget") {
+        "providerTestBudgetExceeded"
+    } else if lower.contains("gateway policy")
+        || lower.contains("caller keys")
+        || lower.contains("unsupported")
+    {
+        "providerTestPolicyBlocked"
+    } else {
+        "providerTestFailed"
+    }
+}
+
+/// Redacts `magpie-rust provider test --json` output so only safe status, latency_ms,
+/// provider/model identifiers, and mapped error codes cross the Tauri IPC boundary.
+pub fn redact_provider_test_output(
+    provider: &str,
+    requested_model: Option<&str>,
+    stdout: &[u8],
+    stderr: &[u8],
+    success: bool,
+) -> serde_json::Value {
+    if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(stdout)
+        && doc.is_object()
+        && doc.get("ok").and_then(serde_json::Value::as_bool).is_some()
+    {
+        let ok = success && doc["ok"].as_bool().unwrap_or(false);
+        let status = doc["status"].as_u64().unwrap_or(0).min(999) as u16;
+        let latency_ms = doc["latency_ms"].as_u64().unwrap_or(0);
+        let model = doc["model"]
+            .as_str()
+            .filter(|s| valid_model_id(s))
+            .map(str::to_owned)
+            .or_else(|| requested_model.map(str::to_owned))
+            .unwrap_or_default();
+        let verified_model = doc["verified_model"]
+            .as_str()
+            .filter(|s| valid_model_id(s))
+            .map(str::to_owned);
+        let error = if ok {
+            None
+        } else {
+            Some(map_provider_test_error(doc["error"].as_str(), status))
+        };
+        return serde_json::json!({
+            "ok": ok,
+            "status": status,
+            "latency_ms": latency_ms,
+            "provider": provider,
+            "model": model,
+            "verified_model": verified_model,
+            "error": error,
+        });
+    }
+    let err_code = map_provider_test_stderr(&String::from_utf8_lossy(stderr));
+    serde_json::json!({
+        "ok": false,
+        "status": 0,
+        "latency_ms": 0,
+        "provider": provider,
+        "model": requested_model.unwrap_or_default(),
+        "verified_model": serde_json::Value::Null,
+        "error": err_code,
+    })
+}
+
+/// Runs `magpie-rust provider test <name> --json` (with `--online` when the gateway is
+/// running) and returns a strictly redacted latency/status/model summary.
+pub fn provider_test(
+    binary: &Path,
+    config: &Path,
+    request: &serde_json::Value,
+    online: bool,
+) -> Result<serde_json::Value, String> {
+    let (name, model, args) = build_provider_test_args(request, online)?;
+    let output = command(binary)
+        .env_remove("MAGPIE_RUST_HOME")
+        .env("MAGPIE_RUST_CONFIG", config)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|_| "providerUnavailable".to_owned())?;
+    Ok(redact_provider_test_output(
+        &name,
+        model.as_deref(),
+        &output.stdout,
+        &output.stderr,
+        output.status.success(),
+    ))
 }
 
 /// Redacts `magpie-rust import-magpie --json` output so no secrets or host paths cross IPC.
