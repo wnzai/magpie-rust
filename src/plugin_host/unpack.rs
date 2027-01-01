@@ -45,7 +45,11 @@ fn verified_tar(path: &Path, integrity: &str) -> Result<Vec<u8>> {
     if Sha512::digest(&compressed)[..] != expected {
         return Err("archive does not match --integrity");
     }
-    let mut gzip = GzDecoder::new(compressed.as_slice());
+    decompress(&compressed)
+}
+
+fn decompress(compressed: &[u8]) -> Result<Vec<u8>> {
+    let mut gzip = GzDecoder::new(compressed);
     let mut tar = Vec::new();
     gzip.by_ref()
         .take(TAR_LIMIT as u64 + 1)
@@ -87,24 +91,12 @@ pub(super) fn valid_component(part: &str) -> bool {
     })
 }
 
-fn relative(name: &[u8], directory: bool) -> Result<&str> {
-    let path = std::str::from_utf8(name).map_err(|_| BAD_PATH)?;
-    let path = if directory {
-        path.strip_suffix('/').unwrap_or(path)
+fn extract(bytes: &[u8], root: &Path, github: bool) -> Result<(Vec<String>, usize)> {
+    let mut prefix = if github {
+        None
     } else {
-        path
+        Some(String::from("package"))
     };
-    if directory && path == "package" {
-        return Ok("");
-    }
-    let path = path.strip_prefix("package/").ok_or(BAD_PATH)?;
-    if path.split('/').count() > source::MAX_DEPTH || !path.split('/').all(valid_component) {
-        return Err(BAD_PATH);
-    }
-    Ok(path)
-}
-
-fn extract(bytes: &[u8], root: &Path) -> Result<(Vec<String>, usize)> {
     let mut archive = tar::Archive::new(bytes);
     let mut seen = BTreeSet::new();
     let mut directories = BTreeSet::new();
@@ -116,18 +108,10 @@ fn extract(bytes: &[u8], root: &Path) -> Result<(Vec<String>, usize)> {
         let entry = item.map_err(|_| INVALID)?;
         let header = entry.header();
         let kind = header.entry_type();
-        if !(kind.is_file() || kind.is_dir()) || header.as_old().linkname.iter().any(|b| *b != 0) {
-            return Err("only regular files and directories are allowed");
-        }
         // Reject names with hidden bytes after a NUL in a fixed-width field.
         let hidden = |field: &[u8]| field.iter().skip_while(|b| **b != 0).any(|b| *b != 0);
         if hidden(&header.as_old().name) || header.as_ustar().is_some_and(|h| hidden(&h.prefix)) {
             return Err(BAD_PATH);
-        }
-        let name = header.path_bytes();
-        let path = relative(&name, kind.is_dir())?;
-        if !seen.insert(path.to_owned()) {
-            return Err(DUPLICATE);
         }
         let size = usize::try_from(entry.size()).map_err(|_| TOO_LARGE)?;
         if size > source::LIMIT - total || (kind.is_dir() && size != 0) {
@@ -143,6 +127,45 @@ fn extract(bytes: &[u8], root: &Path) -> Result<(Vec<String>, usize)> {
             .any(|b| *b != 0)
         {
             return Err(INVALID);
+        }
+        // GitHub's git archive starts with a global PAX commit comment.
+        // Accept only that record, never path, size or link overrides.
+        if github
+            && entry.raw_header_position() == 0
+            && kind.is_pax_global_extensions()
+            && header.path_bytes().as_ref() == b"pax_global_header"
+            && data
+                .strip_prefix(b"52 comment=")
+                .and_then(|v| v.strip_suffix(b"\n"))
+                .is_some_and(|v| v.len() == 40 && v.iter().all(u8::is_ascii_hexdigit))
+        {
+            continue;
+        }
+        if !(kind.is_file() || kind.is_dir()) || header.as_old().linkname.iter().any(|b| *b != 0) {
+            return Err("only regular files and directories are allowed");
+        }
+        let name = header.path_bytes();
+        let name = std::str::from_utf8(&name).map_err(|_| BAD_PATH)?;
+        let name = if kind.is_dir() {
+            name.strip_suffix('/').unwrap_or(name)
+        } else {
+            name
+        };
+        let (top, path) = match name.split_once('/') {
+            Some((top, path)) if !path.is_empty() => (top, path),
+            None if kind.is_dir() => (name, ""),
+            _ => return Err(BAD_PATH),
+        };
+        if !valid_component(top)
+            || top != prefix.get_or_insert_with(|| top.to_owned())
+            || (!path.is_empty()
+                && (path.split('/').count() > source::MAX_DEPTH
+                    || !path.split('/').all(valid_component)))
+        {
+            return Err(BAD_PATH);
+        }
+        if !seen.insert(path.to_owned()) {
+            return Err(DUPLICATE);
         }
         let target = root.join(path);
         let parent = if kind.is_dir() {
@@ -242,8 +265,18 @@ fn destination(dir: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> {
+    unpack(verified_tar(archive, integrity)?, Some(integrity), dir)
+}
+
+pub(super) fn github(compressed: &[u8], dir: &Path) -> Result<Value> {
+    if compressed.len() > source::LIMIT {
+        return Err(TOO_LARGE);
+    }
+    unpack(decompress(compressed)?, None, dir)
+}
+
+fn unpack(bytes: Vec<u8>, integrity: Option<&str>, dir: &Path) -> Result<Value> {
     let dest = destination(dir)?;
-    let bytes = verified_tar(archive, integrity)?;
     let mut builder = tempfile::Builder::new();
     // Keep the temporary name distinct even if the caller chose a staging-like name.
     let prefix = if dest
@@ -266,7 +299,7 @@ pub(super) fn run(archive: &Path, integrity: &str, dir: &Path) -> Result<Value> 
     let mut stage = builder
         .tempdir_in(dest.parent().ok_or(OUTPUT)?)
         .map_err(|_| OUTPUT)?;
-    let (files, size) = extract(&bytes, stage.path())?;
+    let (files, size) = extract(&bytes, stage.path(), integrity.is_none())?;
     let (mut source_report, manifest) = source::review(stage.path(), false)?;
     if ![&source_report["package"], &source_report["version"]]
         .iter()

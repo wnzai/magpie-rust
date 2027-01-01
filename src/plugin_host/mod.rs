@@ -347,6 +347,10 @@ fn load(path: &Path) -> Result<Registry> {
 }
 
 fn edit(path: &Path, command: Command) -> Result<Value> {
+    edit_registry(path, command, false)
+}
+
+fn edit_registry(path: &Path, command: Command, enable_on_trust: bool) -> Result<Value> {
     if let Command::Update { accept: None, .. } | Command::Rollback { accept: None, .. } = &command
     {
         return upgrade::plan(&mut load(path)?, command);
@@ -377,6 +381,11 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
         } => {
             if !valid_name(&plugin.name) {
                 return Err("expected 1–24 letters, digits, underscores or hyphens for --name");
+            }
+            if enable_on_trust && entries.contains_key(&plugin.name) {
+                return Err(
+                    "plugin name already registered; use plugin host update to switch versions",
+                );
             }
             let source_path = match source_path {
                 Some(path) => path,
@@ -411,14 +420,14 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
                     provider_options: BTreeMap::new(),
                     runtime: Runtime::default(),
                     approval,
-                    enabled: false,
+                    enabled: enable_on_trust,
                     generation: generation()?,
                     previous: None,
                     tool_options: None,
                     skills: None,
                 },
             );
-            json!({"name":plugin.name,"action":"trusted_disabled"})
+            json!({"name":plugin.name,"action":if enable_on_trust {"trusted_enabled"} else {"trusted_disabled"}})
         }
         Command::Configure {
             plugin,
