@@ -28,9 +28,34 @@ const MIB: usize = 1 << 20;
 
 fn isolated(dir: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
-    c.env_clear()
-        .env("HOME", dir)
-        .env("MAGPIE_RUST_CONFIG", dir.join("magpie-rust.env"))
+    c.env_clear();
+    // Winsock needs the system directory even for loopback-only tests.
+    #[cfg(windows)]
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            c.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+    ] {
+        c.env(key, dir);
+    }
+    c.env("MAGPIE_RUST_CONFIG", dir.join("magpie-rust.env"))
         .kill_on_drop(true);
     c
 }
@@ -60,7 +85,8 @@ async fn launch(dir: &Path, base: &str) -> (Child, String) {
         .unwrap()
         .unwrap()
         .unwrap();
-    let event: Value = serde_json::from_str(&line).unwrap();
+    let event: Value = serde_json::from_str(&line)
+        .unwrap_or_else(|err| panic!("gateway startup: {err}: {line:?}"));
     assert_eq!(event["event"], "listening", "{line}");
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     (child, event["address"].as_str().unwrap().into())
@@ -193,6 +219,33 @@ async fn incremental_chunked_and_zstd_leave_short_turns_and_return_every_permit(
     let (first, one) = reserve(&addr, 32 * MIB).await;
     let (second, two) = reserve(&addr, 32 * MIB).await;
     assert_eq!((first, second), (100, 100));
+    // Exercise both early rejection by Content-Length and growth failure
+    // after the client has already started sending a chunked body.
+    let eager = Bytes::from(payload(2 * MIB));
+    for i in 0..12 {
+        let body = if i < 10 {
+            reqwest::Body::from(eager.clone())
+        } else {
+            let chunk = eager.slice(..65536);
+            reqwest::Body::wrap_stream(stream::iter(
+                (0..32).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+            ))
+        };
+        let response = upload(&http, &addr)
+            .version(reqwest::Version::HTTP_11)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["retry-after"], "1");
+        assert_eq!(response.headers()["x-should-retry"], "true");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["reason"],
+            "request_body_busy"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 9);
     drop((one, two));
     let chunks = payload(10 * MIB)
         .chunks(65536)
@@ -250,6 +303,7 @@ async fn failovers_capture_ready_usage_once_and_replay_old_rows() {
                     "data: {\"usage\":{\"output_tokens\":99}}"
                 ))
             }
+            "empty" => Body::empty(),
             "oversize" => Body::from(" ".repeat(70 * 1024)),
             "unreported" => {
                 status = StatusCode::from_u16(529).unwrap();
@@ -262,6 +316,15 @@ async fn failovers_capture_ready_usage_once_and_replay_old_rows() {
             _ => unreachable!(),
         };
         let mut res = (status, [(header::CONTENT_TYPE, media)], body).into_response();
+        if kind == "empty" {
+            for key in [
+                "content-length",
+                "x-usage-input-tokens",
+                "x-usage-output-tokens",
+            ] {
+                res.headers_mut().insert(key, "0".parse().unwrap());
+            }
+        }
         if matches!(kind, "sse" | "oversize") {
             res.headers_mut()
                 .insert("x-usage-input-tokens", "11".parse().unwrap());
@@ -277,6 +340,7 @@ async fn failovers_capture_ready_usage_once_and_replay_old_rows() {
         ("oversize", 11, 0, true, false),
         ("unreported", 0, 0, false, false),
         ("zero", 0, 0, true, true),
+        ("empty", 0, 0, true, true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut child, addr) = launch(dir.path(), &base).await;
@@ -314,7 +378,20 @@ async fn failovers_capture_ready_usage_once_and_replay_old_rows() {
         assert_eq!(first["input_tokens"], input, "{kind} {first}");
         assert_eq!(first["output_tokens"], output, "{kind} {first}");
         assert_eq!(first["usage_reported"], reported);
-        assert_eq!(first["usage_complete"], complete);
+        assert_eq!(first["usage_complete"], complete, "{kind}: {first}");
+        let reason = match kind {
+            "slow" => Some("error_body_probe_timeout"),
+            "sse" => Some("truncated_stream"),
+            "oversize" => Some("error_body_too_large"),
+            "unreported" => Some("unreported_by_upstream"),
+            _ => None,
+        };
+        assert_eq!(
+            first.get("usage_unknown_reason"),
+            reason.map(Value::from).as_ref(),
+            "{kind}"
+        );
+        assert!(rows[1].get("usage_unknown_reason").is_none());
         if kind == "sse" {
             assert_eq!(first["observed_usage"]["input_tokens"], 11);
             assert_eq!(first["observed_usage"]["output_tokens"], 5);
@@ -324,7 +401,10 @@ async fn failovers_capture_ready_usage_once_and_replay_old_rows() {
         assert_eq!(totals["requests"], 2);
         assert_eq!(totals["failovers"], 1);
         assert_eq!(totals["failed_usage_unknown"], u64::from(!complete));
-        assert_eq!(totals["failed_usage_zero"], u64::from(kind == "zero"));
+        assert_eq!(
+            totals["failed_usage_zero"],
+            u64::from(matches!(kind, "zero" | "empty"))
+        );
         if kind == "zero" {
             let legacy = tempfile::tempdir().unwrap();
             let mut old = first.clone();

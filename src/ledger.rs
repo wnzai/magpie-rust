@@ -456,6 +456,8 @@ macro_rules! usage_event_fields {
         #[derive(Deserialize)]
         struct LedgerRow {
             #[serde(default)]
+            usage_unknown_reason: Option<String>,
+            #[serde(default)]
             observed_usage: Option<ObservedUsage>,
             #[serde(default)]
             usage_reported: bool,
@@ -469,6 +471,7 @@ macro_rules! usage_event_fields {
         impl From<LedgerRow> for LedgerEvent {
             fn from(row: LedgerRow) -> Self {
                 Self {
+                    usage_unknown_reason: row.usage_unknown_reason,
                     observed_usage: row.observed_usage,
                     usage_reported: row.usage_reported,
                     usage_complete: row.usage_complete,
@@ -535,6 +538,8 @@ fn is_zero(value: &u64) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "LedgerRow")]
 pub(crate) struct LedgerEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_unknown_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     observed_usage: Option<ObservedUsage>,
     usage_reported: bool,
@@ -2278,6 +2283,16 @@ impl UsageLedger {
         let usage_reported = !tokens.is_empty();
         let usage_complete = keep_reported && tokens.usage_complete();
         self.record_event(LedgerEvent {
+            usage_unknown_reason: (!completed_ok && !usage_complete).then(|| {
+                tokens
+                    .unknown_reason
+                    .unwrap_or(if usage_reported {
+                        "partial_usage"
+                    } else {
+                        "unreported_by_upstream"
+                    })
+                    .to_owned()
+            }),
             observed_usage: (usage_reported && !usage_complete).then(|| ObservedUsage {
                 input_tokens: tokens.input(),
                 output_tokens: tokens.output(),
@@ -5501,6 +5516,10 @@ mod tests {
         let state = ledger.lock_synced(false);
         let event = state.window_events.since(0).next().unwrap();
         assert!(event.usage_reported && !event.usage_complete);
+        assert_eq!(
+            event.usage_unknown_reason.as_deref(),
+            Some("truncated_stream")
+        );
         let observed = event.observed_usage.as_ref().unwrap();
         assert_eq!(
             (observed.input_tokens, observed.output_tokens),

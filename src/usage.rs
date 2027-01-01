@@ -85,7 +85,7 @@ impl RawUsage {
             cache_write_1h,
             base_input,
             anthropic_cache_read,
-            incomplete: false,
+            unknown_reason: None,
             header_input: None,
             reported_write: self.cache_creation_input_tokens,
         }
@@ -119,7 +119,7 @@ impl RawGeminiUsage {
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct Tokens {
-    incomplete: bool,
+    pub(crate) unknown_reason: Option<&'static str>,
     input: Option<u64>,
     output: Option<u64>,
     total: Option<u64>,
@@ -161,13 +161,17 @@ impl Tokens {
         self
     }
 
-    pub(crate) fn incomplete(mut self) -> Self {
-        self.incomplete = true;
+    pub(crate) fn incomplete(self) -> Self {
+        self.incomplete_because("unreadable_error_body")
+    }
+
+    pub(crate) fn incomplete_because(mut self, reason: &'static str) -> Self {
+        self.unknown_reason = Some(reason);
         self
     }
 
     pub(crate) fn usage_complete(self) -> bool {
-        !self.incomplete
+        self.unknown_reason.is_none()
             && ((self.input.is_some() && self.output.is_some())
                 || (self.total == Some(0)
                     && self.input.unwrap_or(0) == 0
@@ -883,7 +887,11 @@ impl Drop for Report {
                     self.status.as_u16(),
                     !complete,
                     self.output_bytes,
-                    self.tokens,
+                    if complete {
+                        self.tokens
+                    } else {
+                        self.tokens.incomplete_because("truncated_stream")
+                    },
                     Some(duration_ms),
                 )
             }

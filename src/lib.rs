@@ -1855,16 +1855,30 @@ enum RequestBodyError {
     Timeout,
 }
 
+/// Closing HTTP/1 with unread upload data can reset the socket before the
+/// client sees our 503. Discard frames without retaining them. Bound both
+/// bytes and wall time, even for an endless trickle of chunked input.
+async fn drain_rejected_upload(mut stream: axum::body::BodyDataStream, mut remaining: usize) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            let Some(left) = remaining.checked_sub(chunk.len()) else {
+                break;
+            };
+            remaining = left;
+        }
+    })
+    .await;
+}
+
 /// Reads the request body within `limit`. `http_server` wraps every body in a
 /// per-frame idle timer, so a client that advertises a larger body and then
 /// stalls gets a 408 and is disconnected, while a slow upload that keeps
 /// making progress still finishes.
 async fn read_request_body(
-    body: Body,
+    stream: &mut axum::body::BodyDataStream,
     limit: usize,
     room: &mut BodyRoomGuard,
 ) -> Result<Bytes, RequestBodyError> {
-    let mut stream = body.into_data_stream();
     let mut out = decompress::Segments::default();
     while let Some(frame) = stream.next().await {
         let chunk = frame.map_err(|err| {
@@ -1882,7 +1896,7 @@ async fn read_request_body(
             return Err(RequestBodyError::Busy(size));
         }
         // A length hint alone cannot rule out a late error or another frame.
-        if out.is_empty() && http_body::Body::is_end_stream(&stream) {
+        if out.is_empty() && http_body::Body::is_end_stream(stream) {
             return Ok(chunk);
         }
         out.extend(&chunk);
@@ -1895,9 +1909,13 @@ async fn read_request_body(
 async fn single_frame_reuses_storage_and_checks_trailing_frames() {
     let frame = Bytes::from(vec![42; 4096]);
     let mut room = BodyRoomGuard::new(Arc::new(tokio::sync::Semaphore::new(0)), None);
-    let received = read_request_body(Body::from(frame.clone()), frame.len(), &mut room)
-        .await
-        .unwrap();
+    let received = read_request_body(
+        &mut Body::from(frame.clone()).into_data_stream(),
+        frame.len(),
+        &mut room,
+    )
+    .await
+    .unwrap();
     assert_eq!(received.as_ptr(), frame.as_ptr());
     assert_eq!(received, frame);
 
@@ -1907,7 +1925,7 @@ async fn single_frame_reuses_storage_and_checks_trailing_frames() {
     ];
     let body = Body::from_stream(futures_util::stream::iter(frames));
     assert!(matches!(
-        read_request_body(body, frame.len(), &mut room).await,
+        read_request_body(&mut body.into_data_stream(), frame.len(), &mut room).await,
         Err(RequestBodyError::Read)
     ));
 }
@@ -4207,30 +4225,45 @@ fn failed_attempt_usage(mut response: reqwest::Response, path: &str) -> usage::T
         return tokens;
     }
     let mut bytes = Vec::new();
-    let complete = loop {
+    // A replayed empty peek is a frame, not an error. Also cap empty
+    // frames so a pathological always-ready stream cannot spin forever.
+    let mut empty_frames = 0;
+    let reason = loop {
         match response.chunk().now_or_never() {
-            Some(Ok(None)) => break true,
-            Some(Ok(Some(chunk))) if !chunk.is_empty() => {
+            Some(Ok(None)) => break None,
+            Some(Ok(Some(chunk))) if chunk.is_empty() => {
+                empty_frames += 1;
+                if empty_frames > 64 {
+                    break Some("unreadable_error_body");
+                }
+                continue;
+            }
+            Some(Ok(Some(chunk))) => {
                 let take = chunk.len().min(routes::MAX_ERROR_PEEK_BYTES - bytes.len());
                 bytes.extend_from_slice(&chunk[..take]);
                 if take != chunk.len() {
-                    break false;
+                    break Some("error_body_too_large");
                 }
             }
-            _ => break false,
+            // The decoder's idle timer and the outer peek deadline race.
+            // Both outcomes describe the same unfinished JSON probe.
+            Some(Err(err)) if err.is_timeout() => break Some("error_body_probe_timeout"),
+            Some(Err(_)) => break Some("unreadable_error_body"),
+            None => break Some("error_body_probe_timeout"),
         }
     };
     if sse {
-        if !tokens.observe_failed_sse(path, &bytes) {
-            return tokens.incomplete();
+        if !tokens.observe_failed_sse(path, &bytes) && reason != Some("error_body_too_large") {
+            return tokens.incomplete_because("truncated_stream");
         }
-    } else if complete && let Some(body) = usage::Tokens::from_failed_json(path, &bytes) {
+    } else if reason.is_none()
+        && let Some(body) = usage::Tokens::from_failed_json(path, &bytes)
+    {
         tokens.update(body);
     }
-    if complete {
-        tokens
-    } else {
-        tokens.incomplete()
+    match reason {
+        Some(reason) => tokens.incomplete_because(reason),
+        None => tokens,
     }
 }
 
@@ -5002,12 +5035,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
         }
         if body_permit.is_none() && (expects_continue || size > BODY_ROOM_FREE) {
+            if !expects_continue {
+                drain_rejected_upload(body.into_data_stream(), size as usize).await;
+            }
             return busy_response(size);
         }
     }
     let mut room = BodyRoomGuard::new(state.body_room.clone(), body_permit);
-    let body = match read_request_body(body, limit as usize, &mut room).await {
-        Err(RequestBodyError::Busy(size)) => return busy_response(size as u64),
+    let mut stream = body.into_data_stream();
+    let body = match read_request_body(&mut stream, limit as usize, &mut room).await {
+        Err(RequestBodyError::Busy(size)) => {
+            drop(room);
+            drain_rejected_upload(stream, limit as usize - size).await;
+            return busy_response(size as u64);
+        }
         Ok(body) => body,
         Err(RequestBodyError::Limit) => {
             return body_failure(
