@@ -7,9 +7,9 @@ import time
 
 from mcp_hub import Client, TOOL_NAMES, VERSION, cancel_count, gone, hub, list_page, wait_for
 
-# Intel macOS runners can spend most of a second starting Python.
+# Both Intel and Apple Silicon runners can spend over 400 ms starting Python.
 # Extend the last page by the same amount so the shared deadline still fires.
-STARTUP_SLACK = 2 if sys.platform == "darwin" and os.uname().machine == "x86_64" else 0
+STARTUP_SLACK = 2 if sys.platform == "darwin" else 0
 PHASES = ["initialize", "initialized", "list:first", "list:second"]
 
 
