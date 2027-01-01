@@ -191,6 +191,25 @@ pub async fn classify_for_failover_with_model(
                 .to_ascii_lowercase()
                 .starts_with("text/event-stream")
         });
+    let is_json = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            let media = v.split(';').next().unwrap_or_default().trim();
+            media == "application/json" || media.ends_with("+json")
+        });
+    // A relay may wrap the vendor's content refusal in a 5xx JSON error
+    // (yetone/magpie#10216). Read that bounded body only to keep such a
+    // refusal off every other member; any other 5xx keeps its reason.
+    if status >= 500 && is_json {
+        let (response, peeked) = peek_error_body(response, idle_timeout).await;
+        if peeked.as_deref().is_some_and(content_refusal) {
+            return (response, None, false);
+        }
+        return (response, reason, false);
+    }
     // A few upstreams encode pre-output budget refusals as a 422 SSE frame.
     // Inspect that bounded body like a JSON 422, while preserving normal SSE
     // responses and ordinary validation errors byte-for-byte.
@@ -199,15 +218,25 @@ pub async fn classify_for_failover_with_model(
         return (response, reason, false);
     }
     let (response, peeked) = peek_error_body(response, idle_timeout).await;
+    let text = peeked.as_deref().map(error_text);
+    // The vendor's account ruling is about the member, never the content.
+    if subscription && text.as_deref().is_some_and(account_disabled) {
+        return (response, Some("account_disabled"), false);
+    }
+    // The vendor's safety filter refused what the request says: every
+    // member would be refused it alike, so nobody fails over or rests.
+    if peeked.as_deref().is_some_and(content_refusal) {
+        return (response, None, false);
+    }
     // A validation message may mention an exceeded context budget. An
-    // explicit parameter error takes precedence over allowance keywords.
-    if status == 422
-        && let Some(body) = peeked.as_deref()
-        && validation_error(body)
+    // explicit parameter or context-window error takes precedence over
+    // allowance keywords at any request-error status.
+    if matches!(status, 400 | 409 | 422)
+        && (peeked.as_deref().is_some_and(validation_error)
+            || text.as_deref().is_some_and(context_overflow))
     {
         return (response, None, false);
     }
-    let text = peeked.as_deref().map(error_text);
     let quota = text.as_deref().is_some_and(|text| {
         (text.contains("budget") || text.contains("quota"))
             && [
@@ -222,9 +251,7 @@ pub async fn classify_for_failover_with_model(
             .iter()
             .any(|w| text.contains(w))
     });
-    let result = if subscription && text.as_deref().is_some_and(account_disabled) {
-        Some("account_disabled")
-    } else if quota || subscription && text.as_deref().is_some_and(plan_exhausted) {
+    let result = if quota || subscription && text.as_deref().is_some_and(plan_exhausted) {
         Some("quota_exhausted")
     } else if subscription && status == 403 {
         Some("http_403")
@@ -296,20 +323,151 @@ fn parameter_error(value: &Value) -> bool {
     })
 }
 
-// Only inspect a completed, bounded probe. Do not consume the replay stream.
-fn validation_error(body: &[u8]) -> bool {
+/// The JSON values of a bounded error body: the body itself, or each `data:`
+/// frame of an error event stream.
+fn error_values(body: &[u8]) -> Vec<Value> {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        return parameter_error(&value);
+        return vec![value];
     }
     let Ok(text) = std::str::from_utf8(body) else {
-        return false;
+        return Vec::new();
     };
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    normalized.split("\n\n").any(|frame| {
-        crate::bridge::extract_sse_data(frame.as_bytes())
-            .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-            .is_some_and(|value| parameter_error(&value))
-    })
+    normalized
+        .split("\n\n")
+        .filter_map(|frame| {
+            crate::bridge::extract_sse_data(frame.as_bytes())
+                .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+        })
+        .collect()
+}
+
+// Only inspect a completed, bounded probe. Do not consume the replay stream.
+fn validation_error(body: &[u8]) -> bool {
+    error_values(body).iter().any(parameter_error)
+}
+
+/// A request past the model's context window, said in words. Checked before
+/// allowance keywords, as "context budget exceeded" is about the request's
+/// size, not the account's plan (yetone/magpie `streamStatus`, #1944).
+fn context_overflow(text: &str) -> bool {
+    const WORDS: [&str; 9] = [
+        "context_length_exceeded",
+        "context length",
+        "context window",
+        "context budget",
+        "maximum context",
+        "context limit",
+        "prompt is too long",
+        "input is too long",
+        "too many tokens in the prompt",
+    ];
+    WORDS.iter().any(|w| text.contains(w))
+}
+
+/// Codes and types a vendor's safety filter refuses a request's content
+/// with, after yetone/magpie's `filterReasons` (fallback.go): Factory's
+/// `content_policy_rejected`, OpenAI's `content_policy_violation` and
+/// `moderation_blocked`, Azure's `content_filter`, Gemini's block reasons,
+/// DashScope's `DataInspectionFailed`, InternLM's and StepFun's filters.
+const REFUSAL_CODES: [&str; 22] = [
+    "refusal",
+    "safety_refusal",
+    "safeguards",
+    "content_filter",
+    "content-filter",
+    "content_filtered",
+    "content_policy_violation",
+    "content_policy_rejected",
+    "moderation_blocked",
+    "content_check_rejected",
+    "content_check_error",
+    "censorship_blocked",
+    "sensitive",
+    "data_inspection_failed",
+    "DataInspectionFailed",
+    "SAFETY",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+    "RECITATION",
+    "responsible_ai_policy_violation",
+];
+
+fn refusal_code(code: &str) -> bool {
+    let code = code.trim();
+    if REFUSAL_CODES.contains(&code) || code.ends_with("SensitiveContentDetected") {
+        return true;
+    }
+    // OpenAI's `cyber_policy`, `bio_policy`: a single lowercase word and
+    // `_policy`, as yetone/magpie's `policyCode`.
+    code.strip_suffix("_policy")
+        .is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// Anthropic's safeguards/AUP refusal and content filtering, and OpenAI's
+/// "rejected by the safety system", read only from the error's own message.
+fn refusal_message(message: &str) -> bool {
+    let m = message.trim().to_lowercase();
+    if m.contains("account") || m.contains("organization") || m.contains("api key") {
+        return false;
+    }
+    m.contains("safeguards flagged this message")
+        || m.contains("anthropic.com/legal/aup")
+        || m.contains("request was refused by anthropic")
+        || m.trim_end_matches('.')
+            .ends_with("output blocked by content filtering policy")
+        || m.contains("rejected by the safety system")
+        || m.contains("rejected as a result of our safety system")
+        || m.contains("content_policy_violation")
+        || m.contains("content_policy_rejected")
+}
+
+fn refusal_value(value: &Value, depth: u8) -> bool {
+    let error = match &value["error"] {
+        Value::Object(_) => &value["error"],
+        _ => value,
+    };
+    let codes = [
+        &error["code"],
+        &error["type"],
+        &error["status"],
+        &value["code"],
+        &value["type"],
+        &value["detail"]["code"],
+    ];
+    if codes.iter().filter_map(|v| v.as_str()).any(refusal_code) {
+        return true;
+    }
+    let Some(message) = error["message"]
+        .as_str()
+        .or(value["message"].as_str())
+        .or(value["error"].as_str())
+        .or(value["detail"].as_str())
+    else {
+        return false;
+    };
+    // A relay may carry the vendor's error object as its message's text.
+    if depth < 2
+        && let Some(inner) = message.find('{').and_then(|at| {
+            serde_json::from_str::<Value>(&message[at..])
+                .ok()
+                .filter(Value::is_object)
+        })
+        && refusal_value(&inner, depth + 1)
+    {
+        return true;
+    }
+    refusal_message(message)
+}
+
+/// The vendor's safety filter refused the request's content, read from a
+/// bounded error object's code, type or own message (yetone/magpie
+/// `policyRefusal`): not the account at fault, so no member fails over or
+/// rests for it, and the client gets the vendor's answer as is.
+pub fn content_refusal(body: &[u8]) -> bool {
+    error_values(body).iter().any(|v| refusal_value(v, 0))
 }
 
 /// Lowercased error words of a small JSON (or plain-text) error body.
@@ -473,14 +631,17 @@ pub fn model_scoped_limit(body: &[u8], model: &str) -> bool {
 /// or `:` still ends the id.
 fn names_model(text: &str, name: &str) -> bool {
     let id_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
-    let bytes = text.as_bytes();
     let Some(first) = name.chars().next() else {
         return false;
     };
+    let bytes = text.as_bytes();
     let mut from = 0;
-    while let Some(off) = text[from..].find(name) {
+    while let Some(off) = text.get(from..).and_then(|rest| rest.find(name)) {
         let start = from + off;
         let end = start + name.len();
+        // Step past the match's first character, not its first byte, so
+        // the next search starts on a UTF-8 boundary and overlapping ids
+        // still match.
         from = start + first.len_utf8();
         if start > 0 && (id_byte(bytes[start - 1]) || bytes[start - 1] == b'/') {
             continue;
@@ -618,6 +779,202 @@ mod tests {
             b"Too Many Requests",
         ] {
             assert!(!model_scoped_limit(body, "gpt-4o"), "{}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
+    fn names_model_steps_by_char_and_never_splits_utf8() {
+        // Each of these panicked on a byte step inside a multibyte char.
+        assert!(!names_model("rate for 模型-mini", "模型"));
+        assert!(names_model("rate for 模型: retry", "模型"));
+        assert!(names_model("模型模型 限流 模型", "模型"));
+        // Id boundaries are ASCII id bytes only: unspaced CJK wording
+        // around the id still names it.
+        assert!(names_model("限流模型", "模型"));
+        assert!(names_model("模型限流", "模型"));
+        assert!(names_model("限流：模型。", "模型"));
+        // Overlap: the first hit is a prefix, the later one is whole.
+        assert!(names_model("gpt-4o-mini and gpt-4o.", "gpt-4o"));
+        assert!(!names_model("aaa", "aa"));
+        assert!(names_model("模型-mini, then 模型 again", "模型"));
+        assert!(names_model("limit for 通义千问-max", "通义千问-max"));
+        assert!(!names_model(
+            "limit for 通义千问-max-latest",
+            "通义千问-max"
+        ));
+        assert!(!names_model("", "模型"));
+        assert!(!names_model("模型", ""));
+    }
+
+    #[test]
+    fn model_scoped_limit_handles_multibyte_ids_in_429_and_422_bodies() {
+        let scoped = |message: &str, model: &str| {
+            model_scoped_limit(
+                json!({"error":{"message":message}}).to_string().as_bytes(),
+                model,
+            )
+        };
+        assert!(!scoped("rate for 模型-mini", "模型"));
+        assert!(scoped("rate limit reached for 模型, retry", "模型"));
+        assert!(scoped(
+            "budget exceeded for 模型-mini (模型 pool)",
+            "provider/模型"
+        ));
+        assert!(scoped("rate limit for qwen-max.", "dashscope/qwen-max"));
+        assert!(!scoped(
+            "rate limit for qwen-max-latest",
+            "dashscope/qwen-max"
+        ));
+        assert!(scoped("限流（glm-5）", "glm-5"));
+        assert!(!scoped("限流 glm-5x", "glm-5"));
+        assert!(!scoped("限流 /glm-5", "glm-5"));
+        assert!(scoped("Rate limit reached for gpt-4o:", "gpt-4o"));
+        assert!(!scoped("全部账号限流", "gpt-4o"));
+    }
+
+    #[test]
+    fn content_refusals_are_read_from_the_error_object() {
+        for body in [
+            json!({"error":{"code":"content_policy_rejected","message":"Your request violates our usage policy."}}),
+            json!({"error":{"type":"invalid_request_error","code":"content_policy_violation","message":"x"}}),
+            json!({"error":{"code":"safety_refusal"}}),
+            json!({"error":{"code":"cyber_policy","message":"flagged"}}),
+            json!({"error":{"code":"moderation_blocked"}}),
+            json!({"error":{"status":"PROHIBITED_CONTENT","message":"blocked"}}),
+            json!({"code":"DataInspectionFailed","message":"Input data may contain inappropriate content."}),
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"API Error: Claude's safeguards flagged this message (https://www.anthropic.com/legal/aup)"}}),
+            json!({"error":{"type":"invalid_request_error","message":"Output blocked by content filtering policy"}}),
+            // A relay's 502 wrapping the vendor's object in its message.
+            json!({"error":{"type":"upstream_error","message":"upstream said: {\"error\":{\"code\":\"content_policy_rejected\",\"message\":\"no\"}}"}}),
+        ] {
+            assert!(content_refusal(body.to_string().as_bytes()), "{body}");
+        }
+        assert!(content_refusal(
+            b"event: error\ndata: {\"error\":{\"code\":\"content_filter\"}}\n\n"
+        ));
+        for body in [
+            json!({"error":{"code":"account_disabled","message":"account disabled"}}),
+            json!({"error":{"code":"organization_disabled","message":"This organization has been disabled."}}),
+            json!({"error":{"type":"permission_error","message":"OAuth token does not have access"}}),
+            json!({"error":{"code":"quota_exhausted","message":"budget exceeded"}}),
+            json!({"error":{"code":"no_policy","message":"x"}})
+                .to_string()
+                .replace("no_policy", "access_denied")
+                .parse()
+                .unwrap(),
+            json!({"error":{"message":"Your account was suspended for content_policy_violation"}}),
+            json!({"error":{"code":"context_length_exceeded","message":"context budget exceeded"}}),
+        ] {
+            assert!(!content_refusal(body.to_string().as_bytes()), "{body}");
+        }
+        assert!(!content_refusal(b"Bad Gateway"));
+        // An echoed prompt is not the vendor's code.
+        assert!(!content_refusal(
+            json!({"error":{"message":"bad field","input":"content_policy_rejected"}})
+                .to_string()
+                .as_bytes()
+        ));
+    }
+
+    #[test]
+    fn context_words_outrank_budget_keywords() {
+        assert!(context_overflow(&error_text(
+            br#"{"error":{"code":"context_length_exceeded","message":"context budget exceeded"}}"#
+        )));
+        assert!(context_overflow("context budget exceeded"));
+        assert!(!context_overflow("monthly budget exceeded"));
+        assert!(!context_overflow("quota exhausted"));
+    }
+
+    async fn classified(
+        status: u16,
+        content_type: &str,
+        body: &str,
+        subscription: bool,
+    ) -> (Option<&'static str>, Vec<u8>) {
+        let response: Response = axum::http::Response::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .body(reqwest::Body::from(body.to_owned()))
+            .unwrap()
+            .into();
+        let (response, reason, _) = classify_for_failover_with_model(
+            response,
+            subscription,
+            std::time::Duration::from_secs(2),
+            Some("模型"),
+        )
+        .await;
+        (reason, response.bytes().await.unwrap().to_vec())
+    }
+
+    #[tokio::test]
+    async fn refusals_and_request_errors_do_not_fail_over_but_accounts_do() {
+        let json = "application/json";
+        let refusal = r#"{"error":{"code":"content_policy_rejected","message":"no"}}"#;
+        let wrapped = r#"{"error":{"type":"upstream_error","message":"Anthropic: API Error: Claude's safeguards flagged this message (https://www.anthropic.com/legal/aup)"}}"#;
+        let context =
+            r#"{"error":{"code":"context_length_exceeded","message":"context budget exceeded"}}"#;
+        let param = r#"{"error":{"type":"invalid_request_error","param":"max_tokens","message":"budget exceeded"}}"#;
+        for (status, body) in [
+            (403, refusal),
+            (502, refusal),
+            (502, wrapped),
+            (500, refusal),
+            (400, refusal),
+            (400, context),
+            (409, context),
+            (422, context),
+            (400, param),
+        ] {
+            for subscription in [true, false] {
+                let (reason, bytes) = classified(status, json, body, subscription).await;
+                assert_eq!(reason, None, "{status} {body} {subscription}");
+                assert_eq!(bytes, body.as_bytes(), "replayed byte-for-byte");
+            }
+        }
+        for (status, body, want) in [
+            (
+                403,
+                r#"{"error":{"code":"account_disabled","message":"This organization has been disabled."}}"#,
+                "account_disabled",
+            ),
+            (
+                403,
+                r#"{"error":{"type":"permission_error","message":"forbidden"}}"#,
+                "http_403",
+            ),
+            (
+                403,
+                r#"{"error":{"code":"organization_disabled"}}"#,
+                "http_403",
+            ),
+            (
+                403,
+                r#"{"error":{"message":"quota exhausted"}}"#,
+                "quota_exhausted",
+            ),
+            (
+                400,
+                r#"{"error":{"message":"monthly budget exceeded"}}"#,
+                "quota_exhausted",
+            ),
+            (
+                422,
+                r#"{"error":{"code":"quota_exhausted","message":"budget exceeded for 模型-mini"}}"#,
+                "quota_exhausted",
+            ),
+            (502, r#"{"error":{"message":"bad gateway"}}"#, "http_502"),
+            (503, "<html>unavailable</html>", "http_503"),
+        ] {
+            let ct = if body.starts_with('{') {
+                json
+            } else {
+                "text/html"
+            };
+            let (reason, bytes) = classified(status, ct, body, true).await;
+            assert_eq!(reason, Some(want), "{status} {body}");
+            assert_eq!(bytes, body.as_bytes());
         }
     }
 }

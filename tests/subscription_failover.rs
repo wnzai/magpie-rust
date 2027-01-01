@@ -183,6 +183,13 @@ enum Fault {
     ToolCut,
     Param422,
     Param422Stream,
+    PolicyRefusal403,
+    WrappedRefusal502,
+    AccountDisabled403,
+    Context400,
+    Context409,
+    ChineseRate429,
+    ChineseBudget422,
 }
 
 impl Fault {
@@ -209,6 +216,13 @@ impl Fault {
             Fault::Param422 => "param_422",
             Fault::Param422Stream => "param_422_stream",
             Fault::StreamError => "stream_error",
+            Fault::PolicyRefusal403 => "policy_403",
+            Fault::WrappedRefusal502 => "wrapped_refusal_502",
+            Fault::AccountDisabled403 => "account_disabled_403",
+            Fault::Context400 => "context_400",
+            Fault::Context409 => "context_409",
+            Fault::ChineseRate429 => "chinese_429",
+            Fault::ChineseBudget422 => "chinese_422",
         }
     }
 }
@@ -283,6 +297,34 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
         (Fault::Bad422, _) => (
             422,
             json!({"error": {"code": "context_length_exceeded", "message": "context budget exceeded"}}),
+        ),
+        (Fault::PolicyRefusal403, _) => (
+            403,
+            json!({"error": {"code": "content_policy_rejected", "message": "Your request was flagged by our usage policy check."}}),
+        ),
+        (Fault::WrappedRefusal502, _) => (
+            502,
+            json!({"error": {"type": "upstream_error", "message": "upstream said: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"API Error: Claude's safeguards flagged this message (https://www.anthropic.com/legal/aup)\"}}"}}),
+        ),
+        (Fault::AccountDisabled403, _) => (
+            403,
+            json!({"error": {"code": "account_disabled", "message": "This account has been disabled."}}),
+        ),
+        (Fault::Context400, _) => (
+            400,
+            json!({"error": {"code": "context_length_exceeded", "message": "context budget exceeded"}}),
+        ),
+        (Fault::Context409, _) => (
+            409,
+            json!({"error": {"code": "context_length_exceeded", "message": "context budget exceeded"}}),
+        ),
+        (Fault::ChineseRate429, _) => (
+            429,
+            json!({"error": {"type": "rate_limit_error", "message": "rate for 模型-mini"}}),
+        ),
+        (Fault::ChineseBudget422, _) => (
+            422,
+            json!({"error": {"code": "budget_exceeded", "message": "budget exceeded for 模型-mini"}}),
         ),
         (Fault::ServerError, _) => (500, json!({"error": {"message": "internal error"}})),
         (Fault::BadGateway, _) => (502, json!({"error": {"message": "bad gateway"}})),
@@ -1727,4 +1769,161 @@ async fn account_limit_without_retry_after_skips_siblings_on_the_first_request()
         assert_eq!(sub.hits.load(Ordering::SeqCst), 1);
     }
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+/// One subscription member `sub` serving `model` in front of an API-key
+/// member, in a fresh temporary home.
+async fn refusal_pair(
+    kind: Kind,
+    model: &str,
+) -> (tempfile::TempDir, MockUpstream, Arc<AtomicUsize>, Gateway) {
+    let home = tempfile::tempdir().unwrap();
+    let sub = spawn_subscription(kind).await;
+    import_oauth(
+        home.path(),
+        kind,
+        "sub",
+        &base_url_for(kind, sub.addr),
+        "http://127.0.0.1:1/token",
+        now_s() + 7200,
+    );
+    let (backup, backup_hits) = spawn_backup().await;
+    run_ok(
+        home.path(),
+        &[
+            "provider",
+            "add",
+            "backup",
+            "--protocol",
+            "anthropic",
+            "--base-url",
+            &format!("http://{backup}"),
+            "--api-key",
+            "sk-test",
+            "--models",
+            "other",
+        ],
+    );
+    let cfg_path = home.path().join(".config/magpie-rust/magpie.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    cfg["providers"]["sub"]["models"] = json!([model]);
+    cfg["groups"]["team"] = json!({
+        "name": "team", "strategy": "failover",
+        "targets": [
+            {"provider": "sub", "model": model},
+            {"provider": "backup", "model": "other"}
+        ]
+    });
+    fs::write(cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let gw = Gateway::start(home.path(), &[]).await;
+    (home, sub, backup_hits, gw)
+}
+
+/// A vendor's content refusal (a 403 `content_policy_rejected`, or a 502
+/// wrapping Anthropic's safeguards refusal) and a request past the context
+/// window (400/409/422 `context_length_exceeded` saying "context budget
+/// exceeded") are the request's, not the account's: the client gets the
+/// vendor's answer, the API-key member is never asked, the subscription is
+/// not cooled and serves the next request. A disabled account still moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn content_refusals_and_context_overflow_stay_with_the_subscription() {
+    for kind in [Kind::Claude, Kind::Codex] {
+        for route in [Route::Messages, Route::Responses] {
+            for stream in [false, true] {
+                for fault in [
+                    Fault::PolicyRefusal403,
+                    Fault::WrappedRefusal502,
+                    Fault::Context400,
+                    Fault::Context409,
+                    Fault::Bad422,
+                ] {
+                    let case = format!("{kind:?}-{route:?}-{stream}-{}", fault.label());
+                    let (_home, sub, backup_hits, gw) = refusal_pair(kind, SUB_MODEL).await;
+                    *sub.fault.lock().unwrap() = fault;
+                    let out = send(&gw, route, "group/team", stream).await;
+                    let expected = fault_response(kind, fault);
+                    let status = expected.status().as_u16();
+                    let bytes = axum::body::to_bytes(expected.into_body(), 65536)
+                        .await
+                        .unwrap();
+                    assert_eq!(out.status, status, "{case}: {}", out.body);
+                    // A translated route sends the gateway's own safe error
+                    // summary; a native one replays the vendor's bytes.
+                    let native = matches!(
+                        (kind, route),
+                        (Kind::Claude, Route::Messages) | (Kind::Codex, Route::Responses)
+                    );
+                    if native {
+                        assert_eq!(out.body.as_bytes(), bytes.as_ref(), "{case}");
+                    }
+                    assert_eq!(out.reason, "", "{case}");
+                    assert_eq!(sub.hits.load(Ordering::SeqCst), 1, "{case}");
+                    assert_eq!(backup_hits.load(Ordering::SeqCst), 0, "{case}");
+                    let cooled = cooldown_keys(&gw).await;
+                    assert!(cooled.is_empty(), "{case}: cooled {cooled:?}");
+                    *sub.fault.lock().unwrap() = Fault::Ok;
+                    let again = send(&gw, route, "group/team", stream).await;
+                    assert_eq!(again.status, 200, "{case}");
+                    assert_eq!(again.provider, "sub", "{case}");
+                    assert_eq!(sub.hits.load(Ordering::SeqCst), 2, "{case}");
+                    assert_eq!(backup_hits.load(Ordering::SeqCst), 0, "{case}");
+                }
+            }
+        }
+    }
+    // A disabled account (and a plain permission 403) still moves and rests.
+    for fault in [Fault::AccountDisabled403, Fault::Forbidden] {
+        let (_home, sub, backup_hits, gw) = refusal_pair(Kind::Claude, SUB_MODEL).await;
+        *sub.fault.lock().unwrap() = fault;
+        let out = send(&gw, Route::Messages, "group/team", false).await;
+        assert_eq!(out.status, 200, "{fault:?}: {}", out.body);
+        assert_eq!(out.provider, "backup", "{fault:?}");
+        assert!(!out.reason.is_empty(), "{fault:?}");
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+        let cooled = cooldown_keys(&gw).await;
+        assert!(
+            cooled.iter().any(|(k, _)| k == "sub"),
+            "{fault:?}: {cooled:?}"
+        );
+        *sub.fault.lock().unwrap() = Fault::Ok;
+        let again = send(&gw, Route::Messages, "group/team", false).await;
+        assert_eq!(again.provider, "backup", "{fault:?}");
+        assert_eq!(sub.hits.load(Ordering::SeqCst), 1, "{fault:?}");
+    }
+}
+
+/// A refusal naming a longer id that starts with a multibyte model name
+/// (`rate for 模型-mini` for model `模型`) must not panic the request task:
+/// the 429 and the budget 422 still move to the API-key member and cool
+/// the subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multibyte_model_names_in_refusals_do_not_panic() {
+    for fault in [Fault::ChineseRate429, Fault::ChineseBudget422] {
+        for stream in [false, true] {
+            let (_home, sub, backup_hits, gw) = refusal_pair(Kind::Claude, "模型").await;
+            *sub.fault.lock().unwrap() = fault;
+            let out = send(&gw, Route::Messages, "group/team", stream).await;
+            assert_eq!(out.status, 200, "{fault:?}: {}", out.body);
+            assert_eq!(out.provider, "backup", "{fault:?}");
+            assert_eq!(sub.hits.load(Ordering::SeqCst), 1);
+            assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+            let cooled = cooldown_keys(&gw).await;
+            // Claude's plain rate_limit_error rests only the model
+            // (claude_model_rate); the budget 422 rests the account.
+            let want = if fault == Fault::ChineseRate429 {
+                "sub/模型"
+            } else {
+                "sub"
+            };
+            assert!(
+                cooled.iter().any(|(k, _)| k == want),
+                "{fault:?}: {want} cooldown expected, got {cooled:?}"
+            );
+            assert!(
+                !gw.stderr_text().contains("panicked"),
+                "{fault:?}: {}",
+                gw.stderr_text()
+            );
+        }
+    }
 }
