@@ -62,11 +62,25 @@ pub(super) struct PluginSupervisor {
 enum Slot {
     #[default]
     Sleeping,
-    Starting(watch::Receiver<Option<Result<Arc<Instance>>>>),
+    Invalidated,
+    Starting(
+        watch::Receiver<Option<Result<Arc<Instance>>>>,
+        tokio::task::AbortHandle,
+    ),
     Running(Arc<Instance>),
 }
 
 impl PluginSupervisor {
+    pub(super) fn invalidate(&self, name: &str) {
+        if let Some(slot) = self.slots.lock().unwrap().remove(name) {
+            // Existing calls keep their Arc until their response drains.
+            let previous = std::mem::replace(&mut *slot.lock().unwrap(), Slot::Invalidated);
+            if let Slot::Starting(_, task) = previous {
+                task.abort();
+            }
+        }
+    }
+
     fn slot(&self, name: &str, config: &SupervisorConfig) -> Arc<Mutex<Slot>> {
         let mut slots = self.slots.lock().unwrap();
         slots
@@ -111,28 +125,32 @@ impl PluginSupervisor {
                 {
                     return instance.call(method, params);
                 }
-                Slot::Starting(rx) => rx.clone(),
+                Slot::Invalidated => return Err(FAILED),
+                Slot::Starting(rx, _) => rx.clone(),
                 _ => {
                     let (tx, rx) = watch::channel(None);
-                    *state = Slot::Starting(rx.clone());
                     let slot = slot.clone();
                     let registration = registration.clone();
                     let name = name.to_owned();
                     let profile = profile.clone();
                     // Startup belongs to the slot, not the first HTTP client.
-                    tokio::spawn(async move {
+                    let task = tokio::spawn(async move {
                         let limit = config.start_timeout;
                         let start = Instance::start(&name, registration, profile, config);
                         let result = timeout(limit, start)
                             .await
                             .unwrap_or(Err("Bun plugin timed out"));
                         let mut state = slot.lock().unwrap();
+                        if !matches!(*state, Slot::Starting(..)) {
+                            return;
+                        }
                         *state = match &result {
                             Ok(instance) => Slot::Running(instance.clone()),
                             Err(_) => Slot::Sleeping,
                         };
                         tx.send_replace(Some(result));
                     });
+                    *state = Slot::Starting(rx.clone(), task.abort_handle());
                     rx
                 }
             }
@@ -141,6 +159,10 @@ impl PluginSupervisor {
         let instance = waiting.borrow().clone().ok_or(FAILED)??;
         if instance.oauth_profile != profile {
             return Err(super::oauth::LOGIN);
+        }
+        let state = slot.lock().unwrap();
+        if !matches!(&*state, Slot::Running(current) if Arc::ptr_eq(current, &instance)) {
+            return Err(FAILED);
         }
         instance.call(method, params)
     }
@@ -178,7 +200,7 @@ fn private_profile(name: &str) -> Result<PathBuf> {
 
 #[derive(Default)]
 struct Pending {
-    calls: HashMap<u64, mpsc::Sender<Value>>,
+    calls: HashMap<u64, Option<mpsc::Sender<Value>>>,
     idle_since: Option<Instant>,
     closed: bool,
 }
@@ -264,13 +286,13 @@ impl Instance {
 
     fn call(self: &Arc<Self>, method: &str, params: &Value) -> Result<Call> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(2);
         {
             let mut pending = self.pending.lock().unwrap();
             if pending.closed {
                 return Err(FAILED);
             }
-            pending.calls.insert(id, tx);
+            pending.calls.insert(id, Some(tx));
         }
         let call = Call {
             instance: self.clone(),
@@ -325,31 +347,63 @@ impl Call {
     }
 }
 
-async fn read_frames(stdout: ChildStdout, pending: &Mutex<Pending>, nonce: &str) {
+async fn read_frames(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    pending: &Mutex<Pending>,
+    nonce: &str,
+) {
     let mut reader = BufReader::new(stdout);
+    let prefix = format!("{{\"nonce\":\"{nonce}\",\"id\":");
     let mut line = Vec::new();
     loop {
         line.clear();
         let mut limited = (&mut reader).take(super::super::LIMIT as u64 + 1024);
-        if !matches!(limited.read_until(b'\n', &mut line).await, Ok(n) if n > 0)
-            || !line.ends_with(b"\n")
-        {
+        if !matches!(limited.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
             break;
         }
-        let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
-        if frame["nonce"] != nonce {
-            continue;
-        }
-        let Some(id) = frame["id"].as_u64() else {
-            break;
-        };
-        if let Some(tx) = pending.lock().unwrap().calls.get(&id) {
-            // No slow consumer can block another request on the same pipe.
-            if tx.try_send(frame).is_err() {
-                break;
+        let oversized = !line.ends_with(b"\n");
+        if oversized {
+            while let Ok(buf) = reader.fill_buf().await {
+                if buf.is_empty() {
+                    break;
+                }
+                let end = buf.iter().position(|&b| b == b'\n');
+                let consumed = end.map_or(buf.len(), |i| i + 1);
+                reader.consume(consumed);
+                if end.is_some() {
+                    break;
+                }
             }
+        }
+        // On Windows a native writer may share fd 1. Recover the authenticated
+        // prefix even after a partial line, without buffering unlimited noise.
+        let Some(start) = line
+            .windows(prefix.len())
+            .position(|w| w == prefix.as_bytes())
+        else {
+            continue;
+        };
+        let bytes = &line[start..];
+        let digits = bytes[prefix.len()..]
+            .split(|b| *b == b',')
+            .next()
+            .unwrap_or_default();
+        let Ok(id) = serde_json::from_slice::<u64>(digits) else {
+            continue;
+        };
+        let frame = if oversized {
+            Value::Null
+        } else {
+            serde_json::from_slice(bytes).unwrap_or(Value::Null)
+        };
+        let mut pending = pending.lock().unwrap();
+        if let Some(channel) = pending.calls.get_mut(&id)
+            && let Some(tx) = channel
+            && tx.try_send(frame).is_err()
+        {
+            // A broken sender can fail only its own call. Keep the guard
+            // registered until the body drops, even when its channel closes.
+            *channel = None;
         }
     }
 }
@@ -466,5 +520,68 @@ mod tests {
     #[test]
     fn kernel_reports_process_residency() {
         assert!(rss(std::process::id()).is_some_and(|size| size > 0));
+    }
+
+    #[tokio::test]
+    async fn frame_errors_and_backpressure_are_per_call() {
+        let pending = Mutex::new(Pending::default());
+        let register = |id| {
+            let (tx, rx) = mpsc::channel(2);
+            pending.lock().unwrap().calls.insert(id, Some(tx));
+            rx
+        };
+        let mut stalled = register(1);
+        let mut oversized = register(2);
+        let mut healthy = register(3);
+        let mut input = vec![b'x'; 6 << 20];
+        input.extend_from_slice(b"\n{\"nonce\":\"n\",\"id\":null,\"error\":{}}\n");
+        for _ in 0..3 {
+            input.extend_from_slice(b"{\"nonce\":\"n\",\"id\":1,\"result\":1}\n");
+        }
+        input.extend_from_slice(b"{\"nonce\":\"n\",\"id\":2,\"result\":\"");
+        input.extend(std::iter::repeat_n(b'x', 6 << 20));
+        input.extend_from_slice(b"\"}\nnative-partial{\"nonce\":\"n\",\"id\":3,\"result\":42}\n");
+        read_frames(input.as_slice(), &pending, "n").await;
+        assert!(stalled.is_closed());
+        assert_eq!(stalled.try_recv().unwrap()["result"], 1);
+        assert!(oversized.try_recv().unwrap().is_null());
+        assert_eq!(healthy.try_recv().unwrap()["result"], 42);
+    }
+
+    #[test]
+    fn reserved_names_are_case_insensitive() {
+        for name in [
+            "",
+            "A-B",
+            "_=",
+            "1A",
+            "é",
+            "Ld_A",
+            "DYLD_A",
+            "bun_config_a",
+            "NODE_A",
+            "SSL_CERT_FILE",
+            "curl_ca_bundle",
+            "DENO_A",
+            "pythonpath",
+            "rustflags",
+            "cargo_home",
+            "Path",
+            "Home",
+            "UserProfile",
+            "xdg_config_home",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "tmpdir",
+            "Temp",
+            "TMP",
+            "magpie_key",
+        ] {
+            let runtime = Runtime {
+                env_allow: vec![name.into()],
+                ..Default::default()
+            };
+            assert!(runtime.validate().is_err(), "{name}");
+        }
     }
 }

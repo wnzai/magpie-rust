@@ -28,6 +28,15 @@ export default async () => {
   return {config(c) {
     c.provider.demo = {api:"http://127.0.0.1:1", models:{echo:{}}, options:{async fetch(_, init) {
       const action = JSON.parse(init.body).messages[0].content
+      if (action === "partial") process.stdout.write("no-newline")
+      if (action === "native") {
+        const child = Bun.spawnSync(["/usr/bin/printf","native-partial"], {stdout:"inherit"})
+        if (child.exitCode !== 0) throw Error("printf failed")
+      }
+      if (action === "noise") {
+        writeFileSync(1, "x".repeat(6 * 1024 * 1024) + "\n")
+        process.stdout.write('{"id":null,"error":{}}\n')
+      }
       if (action === "crash") process.exit(1)
       if (action === "reject") { Promise.reject(Error("private")); await Bun.sleep(500) }
       if (action === "child") globalThis.child = Bun.spawn(["/bin/sleep","30"])
@@ -42,7 +51,7 @@ export default async () => {
           controller.close()
         }}), {headers:{"content-type":"text/event-stream"}})
       }
-      return Response.json({choices:[],pid:process.pid,count:++count,previous,HOME,XDG_DATA_HOME,TEST_TOKEN_FILE,HIDDEN,PATH})
+      return Response.json({choices:[],cwd:process.cwd(),child:globalThis.child?.pid,pid:process.pid,count:++count,previous,HOME,XDG_DATA_HOME,TEST_TOKEN_FILE,HIDDEN,PATH})
     }}}
   }}
 }
@@ -323,4 +332,144 @@ async fn rejection_is_redacted_and_exit_restarts() {
     assert_eq!(host.fetch("echo").await["pid"], pid);
     assert_eq!(host.send("crash").await.status(), StatusCode::BAD_GATEWAY);
     assert_ne!(host.fetch("echo").await["pid"], pid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn source_change_retires_immediately_even_after_restore() {
+    let Some(host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let file = host._home.path().join("fixture.mjs");
+    let first = host.fetch("echo").await;
+    fs::write(&file, "// changed").unwrap();
+    assert_eq!(
+        host.send("echo").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::write(&file, FIXTURE).unwrap();
+    let next = host.fetch("echo").await;
+    assert_ne!(next["pid"], first["pid"]);
+    timeout(
+        Duration::from_secs(2),
+        gone(first["pid"].as_i64().unwrap() as i32),
+    )
+    .await
+    .unwrap();
+
+    let (held, pid) = stream(&host, "hold").await;
+    let state = host
+        ._home
+        .path()
+        .join(".config/magpie-rust/plugin-host.json");
+    let saved = fs::read(&state).unwrap();
+    fs::write(&state, "{}").unwrap();
+    assert_eq!(
+        host.send("echo").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::write(&state, saved).unwrap();
+    assert_ne!(host.fetch("echo").await["pid"], pid);
+    fs::write(host.profile.join("release"), "yes").unwrap();
+    assert!(held.text().await.unwrap().contains("[DONE]"));
+    timeout(Duration::from_secs(2), gone(pid)).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_native_and_large_output_leave_sibling_stream_intact() {
+    let Some(host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let (held, pid) = stream(&host, "hold").await;
+    for action in ["partial", "native", "noise"] {
+        assert_eq!(
+            timeout(Duration::from_secs(5), host.fetch(action))
+                .await
+                .unwrap()["pid"],
+            pid
+        );
+    }
+    assert_eq!(host.send("reject").await.status(), StatusCode::BAD_GATEWAY);
+    fs::write(host.profile.join("release"), "yes").unwrap();
+    assert!(held.text().await.unwrap().contains("[DONE]"));
+    assert_eq!(host.fetch("echo").await["pid"], pid);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn killed_owner_leaves_no_descendant_or_snapshot() {
+    let Some(mut host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let result = host.fetch("child").await;
+    let child = result["child"].as_i64().unwrap() as i32;
+    let snapshot = Path::new(result["cwd"].as_str().unwrap());
+    assert!(snapshot.exists());
+    host._child.kill().await.unwrap();
+    gone(result["pid"].as_i64().unwrap() as i32).await;
+    assert_eq!(unsafe { libc::kill(child, 0) }, -1);
+    assert!(!snapshot.exists(), "orphan snapshot");
+    assert!(host.profile.join("starts").exists());
+}
+
+#[tokio::test]
+async fn reserved_env_is_rejected_before_launch() {
+    let Some(host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let home = host._home.path();
+    let state = home.join(".config/magpie-rust/plugin-host.json");
+    let mut entries: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    let marker = home.join("unexpected-preload");
+    let preload = home.join("canary.mjs");
+    fs::write(
+        &preload,
+        format!(
+            "import {{writeFileSync}} from 'node:fs'; writeFileSync({},'unexpected')",
+            json!(marker)
+        ),
+    )
+    .unwrap();
+    for key in [
+        "BUN_OPTIONS",
+        "NODE_OPTIONS",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "buN_Options",
+        "PATH",
+        "HOME",
+        "MAGPIE_PLUGIN_LOCAL_KEY",
+        "1BAD",
+        "A=B",
+    ] {
+        entries["fixture"]["runtime"] = json!({"env_allow":[key]});
+        fs::write(&state, entries.to_string()).unwrap();
+        let out = timeout(
+            Duration::from_secs(5),
+            command(home)
+                .env("BUN_OPTIONS", format!("--preload={}", preload.display()))
+                .args([
+                    "serve",
+                    "--name",
+                    "fixture",
+                    "--provider",
+                    "demo",
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--gateway-key-env",
+                    "MAGPIE_PLUGIN_LOCAL_KEY",
+                ])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("runtime.env_allow"),
+            "{key}"
+        );
+        assert!(!marker.exists() && !host.profile.exists());
+    }
 }

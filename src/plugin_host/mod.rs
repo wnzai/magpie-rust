@@ -213,7 +213,52 @@ struct Runtime {
     inherit_path: bool,
 }
 
+const BAD_ENV: &str = "invalid or reserved plugin runtime.env_allow variable";
+
 impl Runtime {
+    // Check even absent variables. A later restart must not silently enable a
+    // runtime preload, change the trust store or expose host control settings.
+    fn validate(&self) -> Result<()> {
+        for key in &self.env_allow {
+            let name = key.to_ascii_uppercase();
+            let reserved = [
+                "LD_",
+                "DYLD_",
+                "BUN_",
+                "NODE_",
+                "SSL_CERT_",
+                "DENO_",
+                "PYTHON",
+                "RUST",
+                "CARGO",
+                "MAGPIE_",
+            ];
+            if !matches!(name.as_bytes().first(), Some(b'A'..=b'Z' | b'_'))
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || reserved.iter().any(|prefix| name.starts_with(prefix))
+                || matches!(
+                    name.as_str(),
+                    "CURL_CA_BUNDLE"
+                        | "PATH"
+                        | "HOME"
+                        | "USERPROFILE"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_DATA_HOME"
+                        | "XDG_CACHE_HOME"
+                        | "TMPDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "SYSTEMROOT"
+                        | "COMSPEC"
+                        | "PATHEXT"
+                )
+            {
+                return Err(BAD_ENV);
+            }
+        }
+        Ok(())
+    }
+
     fn is_default(&self) -> bool {
         self == &Self::default()
     }
@@ -262,7 +307,11 @@ fn load(path: &Path) -> Result<Registry> {
         _ => return Err(BAD_STATE),
     }
     let bytes = fs::read(path).map_err(|_| BAD_STATE)?;
-    serde_json::from_slice(&bytes).map_err(|_| BAD_STATE)
+    let entries: Registry = serde_json::from_slice(&bytes).map_err(|_| BAD_STATE)?;
+    for entry in entries.values() {
+        entry.runtime.validate()?;
+    }
+    Ok(entries)
 }
 
 fn edit(path: &Path, command: Command) -> Result<Value> {

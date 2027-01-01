@@ -69,6 +69,8 @@ fn busy(status: StatusCode) -> Response {
     (status, [(header::RETRY_AFTER, "1")], Json(json!({"error":{"message":"Provider busy, retry later","code":"provider_busy","retryable":true}}))).into_response()
 }
 
+const INVALIDATED: &str = "plugin approval invalidated";
+
 struct Host {
     supervisor: PluginSupervisor,
     capacity: Capacity,
@@ -87,11 +89,18 @@ impl Host {
             .is_some_and(|key| constant_time_eq(&hash_key(key), &self.gateway_hash))
     }
 
-    fn request(&self) -> Result<Value> {
+    fn validate(&self) -> Result<()> {
         if registration(&self.options.plugin.name)? != self.registration {
             return Err("plugin approval changed, restart the provider host");
         }
-        self.registration.approval.check(None)?;
+        self.registration.approval.check(None)
+    }
+
+    fn request(&self) -> Result<Value> {
+        self.validate().map_err(|_| {
+            self.supervisor.invalidate(&self.options.plugin.name);
+            INVALIDATED
+        })?;
         let mut request = json!({"provider":self.options.provider,"timeout":self.options.timeout,"key":self.api_key});
         if self.options.oauth {
             request["alias"] = json!(self.options.plugin.name);
@@ -196,6 +205,7 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
         Err(status) => return busy(status),
     };
     match host.catalog().await {
+        Err(INVALIDATED) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(data) => Json(data).into_response(),
         Err(super::oauth::LOGIN) => login_required(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),

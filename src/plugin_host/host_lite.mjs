@@ -1,15 +1,26 @@
+import { rmSync, writeSync } from "node:fs"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { createInterface } from "node:readline"
 import { load, provider } from "./provider.mjs"
 
-// Reserve stdout for RPC. The nonce also distinguishes native stdout noise.
+// Unix uses a private pipe. On Windows, delimit every frame on both sides
+// and reserve stdout before loading any plugin code.
+const root = process.cwd()
+const snapshot = root === process.env.TMPDIR && root !== process.env.HOME &&
+  import.meta.dir === root && import.meta.file === "worker.mjs"
 const write = process.stdout.write.bind(process.stdout)
+process.stdout.write = process.stderr.write.bind(process.stderr)
 console.log = console.info = console.debug = () => {}
 const context = new AsyncLocalStorage()
 const calls = new Map()
 let nonce, hooks
 function send(id, message) {
-  write(JSON.stringify({ nonce, id, ...message }) + "\n")
+  const line = JSON.stringify({ nonce, id, ...message }) + "\n"
+  if (process.platform === "win32") return write("\n" + line)
+  const bytes = Buffer.from(line)
+  for (let offset = 0; offset < bytes.length;) {
+    offset += writeSync(3, bytes, offset, bytes.length - offset)
+  }
 }
 
 const client = { auth: { async set({ path, body }) {
@@ -31,7 +42,7 @@ function cancel(call, code) {
 process.on("unhandledRejection", () => {
   const call = context.getStore()
   if (call) cancel(call, "unhandled_rejection")
-  else send(null, { error: { code: "unhandled_rejection" } })
+  // Detached rejections have no recipient. Never broadcast them to other calls.
 })
 
 // One credit buys at most 16 KiB. Never read ahead while Rust is blocked
@@ -79,7 +90,17 @@ async function dispatch(call, method) {
 }
 
 const input = createInterface({ input: process.stdin, crlfDelay: Infinity })
-input.on("close", () => process.exit(0))
+input.on("close", () => {
+  // EOF without shutdown means the Rust owner disappeared. Its TempDir
+  // destructor cannot run. Only remove the launch snapshot, never HOME.
+  if (snapshot) try { rmSync(root, { recursive: true, force: true }) } catch {}
+  // Each Unix host_lite is its own group leader. This also covers children
+  // launched by native code outside Bun's --no-orphans tracking.
+  if (process.platform !== "win32") {
+    try { process.kill(-process.pid, "SIGKILL") } catch {}
+  }
+  process.exit(0)
+})
 input.on("line", line => {
   const { id, method, params } = JSON.parse(line)
   if (method === "shutdown") process.exit(0)

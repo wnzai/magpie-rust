@@ -619,13 +619,21 @@ pub(super) fn spawn_process(
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
     if let Some(runtime) = runtime {
+        runtime.validate()?;
+        #[cfg(unix)]
+        // SAFETY: after fork only async-signal-safe dup2 calls are made.
+        // Preserve the piped stdout as fd 3 and redirect fd 1 to null stderr
+        // before Bun or any native dependency can write to it.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::dup2(1, 3) < 0 || libc::dup2(2, 1) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         for key in &runtime.env_allow {
-            if key.is_empty() || key.contains(['=', '\0']) {
-                return Err("invalid plugin environment variable name");
-            }
-            if !key.eq_ignore_ascii_case("PATH")
-                && let Some(value) = std::env::var_os(key)
-            {
+            if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
         }
@@ -645,9 +653,11 @@ pub(super) fn spawn_process(
         .env("XDG_CONFIG_HOME", home)
         .env("XDG_DATA_HOME", home)
         .current_dir(&root)
-        .args(["run", "--no-install", "--no-env-file"])
-        .arg(script)
-        .arg(package.join(entry));
+        .args(["run", "--no-install", "--no-env-file"]);
+    if runtime.is_some() {
+        command.arg("--no-orphans");
+    }
+    command.arg(script).arg(package.join(entry));
     if let Some(input) = input {
         let path = root.join("request.json");
         fs::write(&path, input).map_err(|_| IO)?;
