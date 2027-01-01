@@ -40,12 +40,14 @@ The first read migrates the old single credential to version 2 at the same path,
 
 ## Provider settings and runtime environment
 
+For example, a local registration named `sample` can expose the provider ID `workbuddy`.
+
 ~~~sh
-magpie-rust plugin host configure --name workbuddy --provider-option workbuddy.timeout=30
-magpie-rust plugin host configure --name workbuddy --unset-provider-option workbuddy.timeout
-magpie-rust plugin host configure --name workbuddy \
+magpie-rust plugin host configure --name sample --provider-option workbuddy.timeout=30
+magpie-rust plugin host configure --name sample --unset-provider-option workbuddy.timeout
+magpie-rust plugin host configure --name sample \
   --env-allow WORKBUDDY_TURING_SHIM_DIR --env-allow MAGPIE_WORKBUDDY_DEVICE_TOKEN
-magpie-rust plugin host configure --name workbuddy \
+magpie-rust plugin host configure --name sample \
   --unset-env-allow MAGPIE_WORKBUDDY_DEVICE_TOKEN --inherit-path false
 ~~~
 
