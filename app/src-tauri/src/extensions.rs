@@ -812,6 +812,27 @@ pub enum PluginSource {
     PackageSpec(String),
 }
 
+impl PluginSource {
+    fn remote_spec(&self) -> Result<String, String> {
+        match self {
+            Self::GitHub {
+                owner,
+                repo,
+                git_ref,
+            } => {
+                let mut url = format!("https://github.com/{owner}/{repo}");
+                if let Some(reference) = git_ref {
+                    url.push_str("/tree/");
+                    url.push_str(reference);
+                }
+                Ok(url)
+            }
+            Self::PackageSpec(spec) => Ok(spec.clone()),
+            _ => Err("extInvalidSource".into()),
+        }
+    }
+}
+
 fn valid_github_ident(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
@@ -931,31 +952,22 @@ pub fn parse_plugin_source(raw: &str) -> Result<PluginSource, String> {
         if rest.contains(['?', '#', '@', '\\', '%']) {
             return Err("extInvalidSource".into());
         }
-        let cleaned = rest.trim_end_matches('/');
-        let parts: Vec<&str> = cleaned.split('/').collect();
-        if parts.len() == 2 {
-            let owner = parts[0];
-            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
-            if valid_github_ident(owner) && valid_github_ident(repo) {
-                return Ok(PluginSource::GitHub {
-                    owner: owner.to_owned(),
-                    repo: repo.to_owned(),
-                    git_ref: None,
-                });
-            }
-            return Err("extInvalidSource".into());
-        }
-        if parts.len() >= 4 && parts[2] == "tree" {
-            let owner = parts[0];
-            let repo = parts[1];
-            let git_ref = parts[3..].join("/");
-            if valid_github_ident(owner) && valid_github_ident(repo) && valid_github_ref(&git_ref) {
-                return Ok(PluginSource::GitHub {
-                    owner: owner.to_owned(),
-                    repo: repo.to_owned(),
-                    git_ref: Some(git_ref),
-                });
-            }
+        let cleaned = rest.strip_suffix('/').unwrap_or(rest);
+        let (owner, tail) = cleaned.split_once('/').ok_or("extInvalidSource")?;
+        let (repo, git_ref) = tail
+            .split_once("/tree/")
+            .map_or((tail, None), |(repo, r)| (repo, Some(r)));
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        if valid_github_ident(owner)
+            && valid_github_ident(repo)
+            && !repo.ends_with(".git")
+            && git_ref.is_none_or(valid_github_ref)
+        {
+            return Ok(PluginSource::GitHub {
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                git_ref: git_ref.map(str::to_owned),
+            });
         }
         return Err("extInvalidSource".into());
     }
@@ -1214,7 +1226,7 @@ pub fn plugin_check(binary: &Path, config: &Path, source_raw: &str) -> Result<Va
     let target_arg: String;
     let source_kind = match &parsed {
         PluginSource::GitHub { .. } => {
-            target_arg = source_raw.trim().to_owned();
+            target_arg = parsed.remote_spec()?;
             _tmp_guard = None;
             "github"
         }
@@ -1374,8 +1386,12 @@ pub fn plugin_trust(
                     ],
                 )?
             }
-            PluginSource::PackageSpec(_) | PluginSource::GitHub { .. } => {
-                let add_out = run_cli(binary, config, &["plugin", "add", "--json", "--", raw])?;
+            remote @ (PluginSource::PackageSpec(_) | PluginSource::GitHub { .. }) => {
+                let add_out = run_cli(
+                    binary,
+                    config,
+                    &["plugin", "add", "--json", "--", &remote.remote_spec()?],
+                )?;
                 if !add_out.status.success() {
                     return Err(map_cli_error(&add_out.stderr));
                 }
@@ -1437,6 +1453,17 @@ pub fn plugin_trust(
         "action": "trusted_disabled",
         "status": "disabled",
     }))
+}
+
+fn valid_option_value(value: &Value) -> bool {
+    match value {
+        Value::String(s) => !s.chars().any(char::is_control),
+        Value::Array(items) => items.iter().all(valid_option_value),
+        Value::Object(map) => map.iter().all(|(key, v)| {
+            !key.starts_with('-') && !key.chars().any(char::is_control) && valid_option_value(v)
+        }),
+        _ => true,
+    }
 }
 
 fn valid_provider_id(s: &str) -> bool {
@@ -1661,6 +1688,9 @@ pub fn plugin_configure(
     let Some(map) = options.as_object() else {
         return Err("extInvalidRequest".into());
     };
+    if !valid_option_value(options) {
+        return Err("extInvalidRequest".into());
+    }
     let name_flag = format!("--name={name}");
     let output = if let Some(provider) = provider {
         if !valid_provider_id(provider) || (map.is_empty() && unset.is_empty()) {
@@ -1675,6 +1705,7 @@ pub fn plugin_configure(
         ];
         let valid_key = |key: &str| {
             !key.is_empty()
+                && !key.starts_with('-')
                 && !key.contains(['.', '='])
                 && !key.chars().any(|c| c.is_whitespace() || c.is_control())
         };

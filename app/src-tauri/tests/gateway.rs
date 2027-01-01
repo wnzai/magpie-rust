@@ -1691,6 +1691,23 @@ fn desktop_provider_options_private_login_and_import() {
         )
     };
     configure(json!({"freeOnly":true,"limit":5}), json!([]));
+    let registry = config.with_file_name("plugin-host.json");
+    let before = std::fs::read(&registry).unwrap();
+    for (provider, options, unset) in [
+        ("zen", json!({"color":"\u{1b}[31m"}), json!([])),
+        ("zen", json!({"nested":[{"value":["\n"]}]}), json!([])),
+        ("zen", json!({"nested":{"bad\u{7f}":true}}), json!([])),
+        ("--flag", json!({"limit":5}), json!([])),
+        ("zen", json!({"--flag":true}), json!([])),
+        ("zen", json!({}), json!(["-flag"])),
+    ] {
+        let request = json!({"action":"plugin_configure","name":"zen-free","provider":provider,"options":options,"unset":unset});
+        assert_eq!(
+            extensions::handle(&binary, &config, &request).unwrap_err(),
+            "extInvalidRequest"
+        );
+        assert_eq!(std::fs::read(&registry).unwrap(), before);
+    }
     let entry = || {
         let state: serde_json::Value = serde_json::from_slice(
             &std::fs::read(config.with_file_name("plugin-host.json")).unwrap(),
@@ -1795,19 +1812,31 @@ case "$*" in
  *) exit 1 ;;
 esac"#)).unwrap();
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for source in [
-        "zen-free",
-        "workbuddy",
-        "trae",
-        "doubao-work",
-        "github:owner/repo#ref",
-        "https://github.com/owner/repo",
+    let url = "https://github.com/owner/repo";
+    for (source, expected) in [
+        ("zen-free", "zen-free"),
+        ("workbuddy", "workbuddy"),
+        ("trae", "trae"),
+        ("doubao-work", "doubao-work"),
+        (
+            "github:owner/repo#ref",
+            "https://github.com/owner/repo/tree/ref",
+        ),
+        (
+            "github:owner/repo.git#feature/v1",
+            "https://github.com/owner/repo/tree/feature/v1",
+        ),
+        (url, url),
+        ("https://github.com/owner/repo/", url),
+        ("https://github.com/owner/repo.git", url),
+        ("github:owner/repo.git", url),
     ] {
+        std::fs::write(shim.with_extension("log"), "").unwrap();
         let preview = extensions::plugin_check(&shim, &cfg, source).unwrap();
         assert_eq!(preview["sha256"], digest);
         extensions::plugin_trust(&shim, &cfg, "demo", &digest, Some(source)).unwrap();
         let log = std::fs::read_to_string(shim.with_extension("log")).unwrap();
-        assert!(log.contains(&format!("plugin add --dry-run --json -- {source}\nplugin add --json -- {source}\nplugin host trust --json --name=demo --sha256={digest}")));
+        assert!(log.contains(&format!("plugin add --dry-run --json -- {expected}\nplugin add --json -- {expected}\nplugin host trust --json --name=demo --sha256={digest}")));
     }
     assert_eq!(
         extensions::plugin_trust(&shim, &cfg, "demo", &"b".repeat(64), Some("zen-free"))

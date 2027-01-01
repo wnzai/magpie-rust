@@ -241,16 +241,19 @@ fn github_url(input: &str) -> Result<String> {
     // Validate raw segments before any URL parser can normalize traversal.
     let (owner, name, reference) = if let Some(rest) = input.strip_prefix("github:") {
         let (repo, reference) = rest.split_once('#').unwrap_or((rest, "HEAD"));
+        let repo = repo.strip_suffix('/').unwrap_or(repo);
         let (owner, name) = repo.split_once('/').ok_or(BAD_GITHUB)?;
         (owner, name, reference)
     } else {
         let rest = input
             .strip_prefix("https://github.com/")
             .ok_or(BAD_GITHUB)?;
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
         let (owner, tail) = rest.split_once('/').ok_or(BAD_GITHUB)?;
         let (name, reference) = tail.split_once("/tree/").unwrap_or((tail, "HEAD"));
         (owner, name, reference)
     };
+    let name = name.strip_suffix(".git").unwrap_or(name);
     let valid = |s: &str| {
         !s.is_empty()
             && !s.starts_with('.')
@@ -265,6 +268,7 @@ fn github_url(input: &str) -> Result<String> {
         || owner.starts_with('-')
         || owner.ends_with('-')
         || !valid(name)
+        || name.ends_with(".git")
         || name.len() > 100
         || reference.len() > 255
         || !reference.split('/').all(valid)
@@ -756,6 +760,10 @@ mod tests {
         );
         for bad in [
             "github:../evil",
+            "github:a/.git",
+            "https://github.com/a/../repo.git/",
+            "https://github.com.evil.com/a/repo.git/",
+            "https://github.com/a/b//",
             "github:a/b#../x",
             "github:a/b#",
             "github:a/b#main?x",
@@ -912,6 +920,10 @@ mod tests {
                 let forms = [
                     "github:owner/repo",
                     "github:owner/repo#v1.0.0",
+                    "github:owner/repo.git",
+                    "https://github.com/owner/repo/",
+                    "https://github.com/owner/repo.git",
+                    "https://github.com/owner/repo.git/",
                     "https://github.com/owner/repo",
                     "https://github.com/owner/repo/tree/main",
                 ];

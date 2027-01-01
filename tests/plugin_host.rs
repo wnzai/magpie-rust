@@ -1295,3 +1295,63 @@ fn add_trust_terminal_requires_explicit_approval() {
     assert_eq!(list["plugins"][0]["status"], "enabled");
     assert_eq!(list["plugins"][0]["approval"]["sha256"], digest);
 }
+
+#[test]
+fn configure_rejects_decoded_controls_and_flag_names_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let source = home.join("demo.mjs");
+    fs::write(&source, "export default () => ({})").unwrap();
+    let path = source.to_str().unwrap();
+    let report = cli(home, &["inspect", path], true);
+    cli(
+        home,
+        &[
+            "trust",
+            "--name",
+            "demo",
+            path,
+            "--sha256",
+            report["sha256"].as_str().unwrap(),
+        ],
+        true,
+    );
+    let registry = home.join(".config/magpie-rust/plugin-host.json");
+    let before = fs::read(&registry).unwrap();
+    for flag in [
+        r#"--provider-option=demo.color="\u001b[31m""#,
+        r#"--provider-option=demo.data=[{"nested":["\n"]}]"#,
+        r#"--provider-option=demo.data={"bad\u007f":true}"#,
+        "--provider-option=--flag.key=true",
+        "--provider-option=demo.--flag=true",
+        "--unset-provider-option=-flag.key",
+        "--unset-provider-option=demo.-flag",
+    ] {
+        cli(
+            home,
+            &[
+                "configure",
+                "--name",
+                "demo",
+                "--provider-option=demo.first=true",
+                flag,
+            ],
+            false,
+        );
+        assert_eq!(fs::read(&registry).unwrap(), before, "{flag}");
+    }
+    let file = home.join("tools.json");
+    fs::write(&file, r#"{"nested":[{"\u001b":true}]}"#).unwrap();
+    cli(
+        home,
+        &[
+            "configure",
+            "--name",
+            "demo",
+            "--file",
+            file.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(fs::read(registry).unwrap(), before);
+}
