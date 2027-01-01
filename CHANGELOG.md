@@ -5,6 +5,12 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.18] - 2027-01-02
+
+### Fixed
+
+- If you pick no coding agent in `magpie-rust setup` (for example `none`), setup now says that only the provider was saved and no client is connected yet, and prints the command to connect one, such as `magpie-rust claude <provider/model>`. Before, it told you to run `claude` directly as if its requests already went through the gateway. With `--no-wire` it no longer lists agents as wired, and with `--no-up` it asks you to start the gateway first. Picking an agent shows the same message as before.
+
 ## [0.14.17] - 2027-01-01
 
 ### Fixed
