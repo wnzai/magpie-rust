@@ -27,6 +27,15 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
         upstreams: doc.upstreams ?? state.status?.upstreams ?? [],
       };
     },
+    bind_agent: ({ agent, target }) => {
+      if (!["claude", "codex", "opencode", "gemini"].includes(agent)) throw new Error("invalid agent name");
+      if (typeof target !== "string" || !target.trim()) throw new Error("invalid agent target");
+      if (state.status) {
+        state.status.agent_routes ??= {};
+        state.status.agent_routes[agent] = target;
+      }
+      return { ok: true, agent, target };
+    },
     save_settings: ({ settings, routes }) => {
       state.setup.routes = routes;
       state.setup.upstream = routes.upstream;

@@ -328,6 +328,242 @@ pub struct Report {
     failed: bool,
 }
 
+/// Extracts real content delta character count from a parsed LLM response/SSE JSON object.
+/// Returns `Some(chars)` when the JSON matches a known LLM protocol shape (`Some(0)` for
+/// metadata-only frames such as OpenAI `delta: {"role":"assistant"}`, Anthropic
+/// `message_start`/`content_block_start`/`ping`, or Responses lifecycle events),
+/// or `None` for unrecognized JSON shapes.
+fn content_chars_from_value(val: &Value) -> Option<usize> {
+    let obj = val.as_object()?;
+
+    // 1. OpenAI Chat Completions (streaming `choices[].delta` or non-streaming `choices[].message`)
+    if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
+        let mut chars = 0usize;
+        for choice in choices {
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                for key in ["content", "reasoning_content", "reasoning", "refusal"] {
+                    if let Some(s) = delta.get(key).and_then(Value::as_str) {
+                        chars = chars.saturating_add(s.len());
+                    }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                            for key in ["name", "arguments"] {
+                                if let Some(s) = func.get(key).and_then(Value::as_str) {
+                                    chars = chars.saturating_add(s.len());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(func) = delta.get("function_call").and_then(Value::as_object) {
+                    for key in ["name", "arguments"] {
+                        if let Some(s) = func.get(key).and_then(Value::as_str) {
+                            chars = chars.saturating_add(s.len());
+                        }
+                    }
+                }
+            } else if let Some(msg) = choice.get("message").and_then(Value::as_object) {
+                for key in ["content", "reasoning_content", "reasoning", "refusal"] {
+                    if let Some(s) = msg.get(key).and_then(Value::as_str) {
+                        chars = chars.saturating_add(s.len());
+                    }
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                            for key in ["name", "arguments"] {
+                                if let Some(s) = func.get(key).and_then(Value::as_str) {
+                                    chars = chars.saturating_add(s.len());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some(chars);
+    }
+
+    // 2. Typed SSE events (Anthropic Messages & OpenAI Responses)
+    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+        match ty {
+            "content_block_delta" => {
+                let mut chars = 0usize;
+                if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
+                    for key in ["text", "thinking", "partial_json"] {
+                        if let Some(s) = delta.get(key).and_then(Value::as_str) {
+                            chars = chars.saturating_add(s.len());
+                        }
+                    }
+                }
+                return Some(chars);
+            }
+            "message_start"
+            | "content_block_start"
+            | "content_block_stop"
+            | "message_delta"
+            | "message_stop"
+            | "ping" => return Some(0),
+            "response.output_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.refusal.delta" => {
+                let chars = obj.get("delta").and_then(Value::as_str).map_or(0, str::len);
+                return Some(chars);
+            }
+            t if t.starts_with("response.") => return Some(0),
+            "message" => {
+                if let Some(content) = obj.get("content").and_then(Value::as_array) {
+                    let mut chars = 0usize;
+                    for block in content {
+                        for key in ["text", "thinking"] {
+                            if let Some(s) = block.get(key).and_then(Value::as_str) {
+                                chars = chars.saturating_add(s.len());
+                            }
+                        }
+                        if let Some(input) = block.get("input")
+                            && !input.is_null()
+                            && let Ok(s) = serde_json::to_string(input)
+                        {
+                            chars = chars.saturating_add(s.len());
+                        }
+                    }
+                    return Some(chars);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Non-streaming OpenAI Responses object (`object: "response"`)
+    if obj.get("object").and_then(Value::as_str) == Some("response") {
+        let mut chars = 0usize;
+        if let Some(output) = obj.get("output").and_then(Value::as_array) {
+            for item in output {
+                if let Some(content) = item.get("content").and_then(Value::as_array) {
+                    for part in content {
+                        if let Some(s) = part.get("text").and_then(Value::as_str) {
+                            chars = chars.saturating_add(s.len());
+                        }
+                    }
+                }
+                if let Some(s) = item.get("arguments").and_then(Value::as_str) {
+                    chars = chars.saturating_add(s.len());
+                }
+            }
+        }
+        return Some(chars);
+    }
+
+    // 4. Gemini (`candidates[].content.parts[]`)
+    if let Some(candidates) = obj.get("candidates").and_then(Value::as_array) {
+        let mut chars = 0usize;
+        for cand in candidates {
+            if let Some(parts) = cand
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    if let Some(s) = part.get("text").and_then(Value::as_str) {
+                        chars = chars.saturating_add(s.len());
+                    }
+                    if let Some(fc) = part.get("functionCall")
+                        && let Ok(s) = serde_json::to_string(fc)
+                    {
+                        chars = chars.saturating_add(s.len());
+                    }
+                }
+            }
+        }
+        return Some(chars);
+    }
+
+    None
+}
+
+/// Inspects a response chunk and returns `(has_content_delta, estimated_tokens_delta)`.
+/// Metadata-only SSE frames (e.g. `delta: {"role":"assistant"}`, `message_start`, `ping`,
+/// `[DONE]`, SSE comments) return `(false, 0)` so TTFT and TPS are never falsely triggered.
+pub(crate) fn inspect_content_delta(chunk: &Chunk) -> (bool, u64) {
+    if chunk.bytes.is_empty() && chunk.parsed.is_none() {
+        return (false, 0);
+    }
+    if let Some(parsed) = chunk.parsed.as_ref()
+        && let Some(chars) = content_chars_from_value(parsed)
+    {
+        return if chars > 0 {
+            (true, (chars as u64).div_ceil(4).max(1))
+        } else {
+            (false, 0)
+        };
+    }
+
+    if let Ok(text) = std::str::from_utf8(&chunk.bytes) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return (false, 0);
+        }
+        // Check SSE framing (`data:`, `event:`, `:comment`, `id:`, `retry:`)
+        let looks_like_sse = trimmed.lines().any(|line| {
+            let l = line.trim_start();
+            l.starts_with("data:")
+                || l.starts_with("event:")
+                || l.starts_with(':')
+                || l.starts_with("id:")
+                || l.starts_with("retry:")
+        });
+        if looks_like_sse {
+            let mut total_chars = 0usize;
+            let mut saw_unrecognized_data = false;
+            for line in text.lines() {
+                let Some(rest) = line.trim_start().strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = rest.trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    if let Some(chars) = content_chars_from_value(&val) {
+                        total_chars = total_chars.saturating_add(chars);
+                    } else {
+                        saw_unrecognized_data = true;
+                        total_chars = total_chars.saturating_add(payload.len());
+                    }
+                }
+            }
+            if total_chars > 0 {
+                return (true, (total_chars as u64).div_ceil(4).max(1));
+            }
+            if !saw_unrecognized_data {
+                return (false, 0);
+            }
+        }
+        // Direct non-streaming JSON body
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(chars) = content_chars_from_value(&val)
+        {
+            return if chars > 0 {
+                (true, (chars as u64).div_ceil(4).max(1))
+            } else {
+                (false, 0)
+            };
+        }
+    }
+
+    let len = chunk.bytes.len() as u64;
+    if len == 0 {
+        (false, 0)
+    } else {
+        (true, (len / 4).max(1))
+    }
+}
+
 impl Report {
     pub fn new(
         route: &str,
@@ -391,9 +627,23 @@ impl Report {
     }
 
     pub fn observe(&mut self, chunk: &Chunk) {
-        self.output_bytes = self.output_bytes.saturating_add(chunk.bytes.len() as u64);
+        let chunk_bytes = chunk.bytes.len() as u64;
+        self.output_bytes = self.output_bytes.saturating_add(chunk_bytes);
         if self.status.is_success() {
             self.tokens.update(chunk.tokens);
+        }
+        if let Some(guard) = &self.in_flight
+            && chunk_bytes > 0
+        {
+            let (has_content, est_delta) = inspect_content_delta(chunk);
+            let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+            guard.record_output(
+                chunk_bytes,
+                self.tokens.output(),
+                est_delta,
+                has_content,
+                elapsed_ms,
+            );
         }
         if let Some(resp) = &chunk.completed_response {
             self.completed_response = Some(resp.clone());
@@ -664,5 +914,61 @@ mod tests {
         assert_eq!(gem.input(), Some(500));
         assert_eq!(gem.output(), Some(60));
         assert_eq!(gem.cache_read(), Some(400));
+    }
+
+    #[test]
+    fn metadata_only_sse_frames_do_not_trigger_content_delta_or_est_tokens() {
+        use super::{Chunk, inspect_content_delta};
+        use axum::body::Bytes;
+
+        // OpenAI role-only first chunk
+        let role_json = json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}}]
+        });
+        let role_sse = format!("data: {role_json}\n\n");
+        assert_eq!(
+            inspect_content_delta(&Chunk::from(Bytes::from(role_sse.clone()))),
+            (false, 0)
+        );
+        assert_eq!(
+            inspect_content_delta(&Chunk {
+                bytes: Bytes::from(role_sse),
+                tokens: Tokens::default(),
+                completed_response: None,
+                parsed: Some(role_json),
+            }),
+            (false, 0)
+        );
+
+        // Anthropic message_start / content_block_start / ping
+        for ev in [
+            json!({"type": "message_start", "message": {"id": "m1", "usage": {"input_tokens": 50, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "ping"}),
+            json!({"type": "response.created", "response": {"id": "r1"}}),
+        ] {
+            let wire = format!("data: {ev}\n\n");
+            assert_eq!(
+                inspect_content_delta(&Chunk::from(Bytes::from(wire))),
+                (false, 0),
+                "metadata frame should not count as content: {ev}"
+            );
+        }
+
+        // Real content deltas MUST trigger has_content = true and positive est tokens
+        for ev in [
+            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "Hello world!"}}]}),
+            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"reasoning_content": "Let me think..."}}]}),
+            json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"name": "read_file", "arguments": "{\"p\":\"a\"}"}}]}}]}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Answer"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Plan"}}),
+            json!({"type": "response.output_text.delta", "delta": "Streamed text"}),
+        ] {
+            let wire = format!("data: {ev}\n\n");
+            let (has, est) = inspect_content_delta(&Chunk::from(Bytes::from(wire)));
+            assert!(has && est > 0, "real content frame should count: {ev}");
+        }
     }
 }

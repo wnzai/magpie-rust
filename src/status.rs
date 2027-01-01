@@ -13,11 +13,14 @@
 //! Never exposes API keys, OAuth tokens, request/response bodies, or sensitive domains.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     convert::Infallible,
     io::{self, Write},
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -59,6 +62,8 @@ pub struct TraceRecorded;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceEntry {
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inflight_id: Option<u64>,
     pub time_unix_ms: u128,
     pub method: String,
     pub path: String,
@@ -115,6 +120,7 @@ impl TraceEntry {
 }
 
 pub struct TraceStart {
+    pub inflight_id: Option<u64>,
     pub method: String,
     pub path: String,
     pub client: String,
@@ -150,69 +156,248 @@ pub struct Recent {
     tx: broadcast::Sender<TraceEvent>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InFlightEntry {
+    pub id: u64,
+    pub started_unix_ms: u64,
+    pub client: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub stream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<f64>,
+    pub bytes_out: u64,
+    pub output_tokens: u64,
+    pub est_output_tokens: u64,
+}
+
+struct InFlightMeta {
+    client: String,
+    provider: String,
+    agent: Option<String>,
+    request_model: Option<String>,
+    routed_model: Option<String>,
+    group: Option<String>,
+}
+
+struct InFlightState {
+    id: u64,
+    started_unix_ms: u64,
+    meta: Mutex<InFlightMeta>,
+    stream: AtomicBool,
+    /// First output byte latency in microseconds (0 = unset).
+    ttfb_us: AtomicU64,
+    bytes_out: AtomicU64,
+    output_tokens: AtomicU64,
+    est_output_tokens: AtomicU64,
+}
+
+impl InFlightState {
+    fn to_entry(&self, privacy: Option<&crate::privacy::PrivacyVault>) -> InFlightEntry {
+        let meta = self.meta.lock().expect("in-flight meta poisoned");
+        let ttfb_us = self.ttfb_us.load(Ordering::Relaxed);
+        let ttfb_ms = (ttfb_us > 0).then(|| round3(ttfb_us as f64 / 1000.0));
+        let request_model = meta
+            .request_model
+            .as_deref()
+            .map(|m| privacy.map_or_else(|| m.to_owned(), |v| v.redact_display(m)));
+        let routed_model = meta
+            .routed_model
+            .as_deref()
+            .map(|m| privacy.map_or_else(|| m.to_owned(), |v| v.redact_display(m)));
+        InFlightEntry {
+            id: self.id,
+            started_unix_ms: self.started_unix_ms,
+            client: meta.client.clone(),
+            provider: meta.provider.clone(),
+            agent: meta.agent.clone(),
+            request_model,
+            routed_model,
+            group: meta.group.clone(),
+            stream: self.stream.load(Ordering::Relaxed),
+            ttfb_ms,
+            bytes_out: self.bytes_out.load(Ordering::Relaxed),
+            output_tokens: self.output_tokens.load(Ordering::Relaxed),
+            est_output_tokens: self.est_output_tokens.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub struct InFlightTracker {
-    active: Mutex<BTreeMap<u64, (String, String)>>,
-    next: std::sync::atomic::AtomicU64,
+    active: Mutex<BTreeMap<u64, Arc<InFlightState>>>,
+    next: AtomicU64,
+    live_tx: broadcast::Sender<InFlightEntry>,
+}
+
+impl Default for InFlightTracker {
+    fn default() -> Self {
+        let (live_tx, _) = broadcast::channel(128);
+        Self {
+            active: Mutex::new(BTreeMap::new()),
+            next: AtomicU64::new(1),
+            live_tx,
+        }
+    }
 }
 
 pub struct InFlightGuard {
     tracker: Arc<InFlightTracker>,
+    state: Arc<InFlightState>,
     id: u64,
 }
 
 impl InFlightGuard {
-    pub fn set_client(&self, client: &str) {
-        if let Some((_, current)) = self
-            .tracker
-            .active
-            .lock()
-            .expect("in-flight tracker poisoned")
-            .get_mut(&self.id)
-        {
-            *current = client.to_owned();
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn set_client_agent(&self, client: &str, agent: &str) {
+        let mut meta = self.state.meta.lock().expect("in-flight meta poisoned");
+        meta.client = client.to_owned();
+        if !agent.is_empty() {
+            meta.agent = Some(agent.to_owned());
         }
     }
 
     pub fn set_provider(&self, provider: &str) {
-        if let Some((current, _)) = self
-            .tracker
-            .active
-            .lock()
-            .expect("in-flight tracker poisoned")
-            .get_mut(&self.id)
+        let mut meta = self.state.meta.lock().expect("in-flight meta poisoned");
+        meta.provider = provider.to_owned();
+    }
+
+    pub fn set_route(
+        &self,
+        request_model: Option<&str>,
+        routed_model: Option<&str>,
+        group: Option<&str>,
+        stream: Option<bool>,
+    ) {
         {
-            *current = provider.to_owned();
+            let mut meta = self.state.meta.lock().expect("in-flight meta poisoned");
+            if let Some(rm) = request_model {
+                meta.request_model = Some(rm.to_owned());
+            }
+            if let Some(m) = routed_model {
+                meta.routed_model = Some(m.to_owned());
+            }
+            if let Some(g) = group {
+                meta.group = Some(g.to_owned());
+            }
+        }
+        if let Some(s) = stream {
+            self.state.stream.store(s, Ordering::Relaxed);
+        }
+    }
+
+    /// Lock-free hot-path update called on every observed response chunk.
+    /// `ttfb_ms` and `est_output_tokens` only advance on actual content deltas,
+    /// never on metadata-only frames (e.g. `delta: {"role":"assistant"}`, `message_start`, `ping`).
+    pub fn record_output(
+        &self,
+        bytes: u64,
+        output_tokens: Option<u64>,
+        est_tokens_delta: u64,
+        has_content: bool,
+        elapsed_ms: f64,
+    ) {
+        if bytes > 0 {
+            self.state.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if has_content {
+            let us = (elapsed_ms.max(0.001) * 1000.0).round() as u64;
+            let _ = self.state.ttfb_us.compare_exchange(
+                0,
+                us.max(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            if est_tokens_delta > 0 {
+                self.state
+                    .est_output_tokens
+                    .fetch_add(est_tokens_delta, Ordering::Relaxed);
+            }
+        }
+        // Only surface upstream output_tokens once real content has started (avoids
+        // Anthropic `message_start` reporting dummy `output_tokens: 1` before first text delta).
+        if (has_content || self.state.ttfb_us.load(Ordering::Relaxed) > 0)
+            && let Some(tok) = output_tokens
+            && tok > 0
+        {
+            self.state.output_tokens.fetch_max(tok, Ordering::Relaxed);
         }
     }
 }
 
 impl InFlightTracker {
     pub fn enter(self: &Arc<Self>, provider: &str, client: &str) -> InFlightGuard {
-        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let started_unix_ms = now_ms().min(u128::from(u64::MAX)) as u64;
+        let state = Arc::new(InFlightState {
+            id,
+            started_unix_ms,
+            meta: Mutex::new(InFlightMeta {
+                client: client.to_owned(),
+                provider: provider.to_owned(),
+                agent: None,
+                request_model: None,
+                routed_model: None,
+                group: None,
+            }),
+            stream: AtomicBool::new(false),
+            ttfb_us: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            output_tokens: AtomicU64::new(0),
+            est_output_tokens: AtomicU64::new(0),
+        });
         self.active
             .lock()
             .expect("in-flight tracker poisoned")
-            .insert(id, (provider.to_owned(), client.to_owned()));
+            .insert(id, Arc::clone(&state));
+        if self.live_tx.receiver_count() > 0 {
+            let _ = self.live_tx.send(state.to_entry(None));
+        }
         InFlightGuard {
             tracker: Arc::clone(self),
+            state,
             id,
         }
+    }
+
+    pub fn subscribe_live(&self) -> broadcast::Receiver<InFlightEntry> {
+        self.live_tx.subscribe()
     }
 
     pub fn snapshot(&self) -> (usize, Value) {
         let active = self.active.lock().expect("in-flight tracker poisoned");
         let mut providers = BTreeMap::<String, usize>::new();
         let mut clients = BTreeMap::<String, usize>::new();
-        for (provider, client) in active.values() {
-            *providers.entry(provider.clone()).or_default() += 1;
-            *clients.entry(client.clone()).or_default() += 1;
+        for entry in active.values() {
+            let meta = entry.meta.lock().expect("in-flight meta poisoned");
+            *providers.entry(meta.provider.clone()).or_default() += 1;
+            *clients.entry(meta.client.clone()).or_default() += 1;
         }
         let total = active.len();
         (
             total,
             json!({"by_provider": providers, "by_client": clients}),
         )
+    }
+
+    pub fn snapshot_entries(
+        &self,
+        privacy: Option<&crate::privacy::PrivacyVault>,
+    ) -> Vec<InFlightEntry> {
+        let active = self.active.lock().expect("in-flight tracker poisoned");
+        active
+            .values()
+            .map(|entry| entry.to_entry(privacy))
+            .collect()
     }
 }
 
@@ -314,6 +499,7 @@ impl Recent {
         let ttfb = round3(start.ttfb_ms);
         let mut entry = TraceEntry {
             seq: 0,
+            inflight_id: start.inflight_id,
             time_unix_ms: now_ms(),
             method: start.method,
             path: start.path,
@@ -407,6 +593,7 @@ impl Recent {
         let flags = flags_for_rejection(reason);
         self.push_trace(
             TraceStart {
+                inflight_id: None,
                 method: method.to_owned(),
                 path: path.to_owned(),
                 client: client.to_owned(),
@@ -863,6 +1050,11 @@ pub async fn handler(
         }
     }
     let (in_flight, in_flight_breakdown) = state.in_flight.snapshot();
+    let in_flight_requests = state.in_flight.snapshot_entries(privacy);
+    let process = match crate::process_stats::rss_bytes() {
+        Some(rss_bytes) => json!({ "pid": std::process::id(), "rss_bytes": rss_bytes }),
+        None => json!({ "pid": std::process::id() }),
+    };
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
     let (mut usage_ledger, usage_windows, burn_rate) =
@@ -894,6 +1086,7 @@ pub async fn handler(
     let body = json!({
         "ledger_storage": storage,
         "pid": std::process::id(),
+        "process": process,
         "upstreams": upstreams,
         "current_upstream": history.current,
         "current_provider": history.current_provider,
@@ -922,6 +1115,7 @@ pub async fn handler(
         "recent_requests": requests,
         "in_flight": in_flight,
         "in_flight_breakdown": in_flight_breakdown,
+        "in_flight_requests": in_flight_requests,
         "renew_idle":state.config.renew_idle,
         "providers": status_providers_live(&registry, Some(&state.oauth)),
         "groups": registry.groups_public_json(),
@@ -1002,7 +1196,11 @@ pub async fn quota_handler(
     };
     let rate_limits = state.rate_limits.snapshot();
     let cooldowns = state.cooldowns.snapshot();
+    let privacy = state
+        .privacy_enabled(&registry)
+        .then_some(state.privacy.as_ref());
     let (in_flight, in_flight_breakdown) = state.in_flight.snapshot();
+    let in_flight_requests = state.in_flight.snapshot_entries(privacy);
     let burn_rate = state
         .usage_ledger
         .burn_rate(&registry, &upstream_quotas, now);
@@ -1041,6 +1239,7 @@ pub async fn quota_handler(
         "cooldowns": cooldowns,
         "in_flight": in_flight,
         "in_flight_breakdown": in_flight_breakdown,
+        "in_flight_requests": in_flight_requests,
         "slow_members": state.slow.snapshot(),
         "budgets": budgets,
         "oauth_providers": oauth_providers,
@@ -1056,6 +1255,11 @@ pub struct EventsQuery {
     pub errors_only: Option<bool>,
     pub stream: Option<bool>,
     pub follow: Option<bool>,
+    pub live: Option<String>,
+}
+
+fn live_query_enabled(live: Option<&str>) -> bool {
+    live.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 pub async fn recent_handler(
@@ -1134,6 +1338,18 @@ pub async fn events_handler(
         errors_only,
     );
     let shutdown = state.shutdown.clone();
+    let live_mode = live_query_enabled(query.live.as_deref());
+    if live_mode {
+        let stream = sse_live_stream(subscription, errors_only, Arc::clone(&state))
+            .take_until(async move { shutdown.cancelled().await });
+        return Sse::new(stream)
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(Duration::from_secs(15))
+                    .text("keep-alive"),
+            )
+            .into_response();
+    }
     let stream = sse_trace_stream(subscription, errors_only, Some(Arc::clone(&state)))
         .take_until(async move { shutdown.cancelled().await });
     Sse::new(stream)
@@ -1143,6 +1359,206 @@ pub async fn events_handler(
                 .text("keep-alive"),
         )
         .into_response()
+}
+
+fn format_start_event(entry: &InFlightEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "client": entry.client,
+        "agent": entry.agent,
+        "request_model": entry.request_model,
+        "provider": entry.provider,
+        "routed_model": entry.routed_model,
+        "group": entry.group,
+        "stream": entry.stream,
+        "started_unix_ms": entry.started_unix_ms,
+    })
+}
+
+fn format_progress_event(entry: &InFlightEntry, now: u64) -> Value {
+    let elapsed_ms = now.saturating_sub(entry.started_unix_ms);
+    let toks = if entry.output_tokens > 0 {
+        entry.output_tokens
+    } else {
+        entry.est_output_tokens
+    };
+    let elapsed_s = elapsed_ms as f64 / 1000.0;
+    let tps = if entry.ttfb_ms.is_some() && elapsed_s > 0.05 && toks > 0 {
+        ((toks as f64 / elapsed_s) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    json!({
+        "id": entry.id,
+        "client": entry.client,
+        "agent": entry.agent,
+        "request_model": entry.request_model,
+        "provider": entry.provider,
+        "routed_model": entry.routed_model,
+        "group": entry.group,
+        "stream": entry.stream,
+        "started_unix_ms": entry.started_unix_ms,
+        "bytes_out": entry.bytes_out,
+        "output_tokens": entry.output_tokens,
+        "est_output_tokens": entry.est_output_tokens,
+        "elapsed_ms": elapsed_ms,
+        "ttfb_ms": entry.ttfb_ms,
+        "tps": tps,
+    })
+}
+
+#[derive(PartialEq)]
+struct ProgressKey {
+    client: String,
+    provider: String,
+    agent: Option<String>,
+    request_model: Option<String>,
+    routed_model: Option<String>,
+    group: Option<String>,
+    stream: bool,
+    bytes_out: u64,
+    output_tokens: u64,
+    est_output_tokens: u64,
+    ttfb_bits: Option<u64>,
+}
+
+impl From<&InFlightEntry> for ProgressKey {
+    fn from(e: &InFlightEntry) -> Self {
+        Self {
+            client: e.client.clone(),
+            provider: e.provider.clone(),
+            agent: e.agent.clone(),
+            request_model: e.request_model.clone(),
+            routed_model: e.routed_model.clone(),
+            group: e.group.clone(),
+            stream: e.stream,
+            bytes_out: e.bytes_out,
+            output_tokens: e.output_tokens,
+            est_output_tokens: e.est_output_tokens,
+            ttfb_bits: e.ttfb_ms.map(f64::to_bits),
+        }
+    }
+}
+
+fn sse_live_stream(
+    subscription: TraceSubscription,
+    errors_only: bool,
+    state: Arc<Gateway>,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
+    async_stream::stream! {
+        let TraceSubscription { replay, mut live, mut after } = subscription;
+        let mut live_start = state.in_flight.subscribe_live();
+        let mut announced: HashSet<u64> = HashSet::new();
+        let mut last_sent: HashMap<u64, ProgressKey> = HashMap::new();
+
+        // 1. Replay completed traces first.
+        for mut event in replay {
+            if event.id <= after || (errors_only && !event.trace.is_error()) {
+                continue;
+            }
+            if state.privacy_enabled(&state.registry.snapshot()) {
+                event.trace.redact_for_display(&state.privacy);
+            }
+            if let Ok(data) = serde_json::to_string(&event.trace) {
+                after = event.id;
+                yield Ok(Event::default().event("request").id(event.id.to_string()).data(data));
+            }
+        }
+
+        // 2. Emit currently in-flight requests so the live pulse appears immediately.
+        {
+            let reg = state.registry.snapshot();
+            let privacy = state.privacy_enabled(&reg).then_some(state.privacy.as_ref());
+            let entries = state.in_flight.snapshot_entries(privacy);
+            let now = now_ms().min(u128::from(u64::MAX)) as u64;
+            for entry in entries {
+                announced.insert(entry.id);
+                last_sent.insert(entry.id, ProgressKey::from(&entry));
+                if let Ok(data) = serde_json::to_string(&format_start_event(&entry)) {
+                    yield Ok(Event::default().event("start").data(data));
+                }
+                if let Ok(data) = serde_json::to_string(&format_progress_event(&entry, now)) {
+                    yield Ok(Event::default().event("progress").data(data));
+                }
+            }
+        }
+
+        // 3. Multiplex completions, new starts, and 250 ms throttled progress diffs.
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                res = live.recv() => {
+                    match res {
+                        Ok(mut event) => {
+                            if let Some(id) = event.trace.inflight_id {
+                                announced.remove(&id);
+                                last_sent.remove(&id);
+                            }
+                            if event.id <= after || (errors_only && !event.trace.is_error()) {
+                                continue;
+                            }
+                            if state.privacy_enabled(&state.registry.snapshot()) {
+                                event.trace.redact_for_display(&state.privacy);
+                            }
+                            if let Ok(data) = serde_json::to_string(&event.trace) {
+                                after = event.id;
+                                yield Ok(Event::default().event("request").id(event.id.to_string()).data(data));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                res = live_start.recv() => {
+                    match res {
+                        Ok(mut entry) => {
+                            if announced.insert(entry.id) {
+                                if state.privacy_enabled(&state.registry.snapshot()) {
+                                    if let Some(rm) = entry.request_model.as_deref() {
+                                        entry.request_model = Some(state.privacy.redact_display(rm));
+                                    }
+                                    if let Some(m) = entry.routed_model.as_deref() {
+                                        entry.routed_model = Some(state.privacy.redact_display(m));
+                                    }
+                                }
+                                last_sent.insert(entry.id, ProgressKey::from(&entry));
+                                if let Ok(data) = serde_json::to_string(&format_start_event(&entry)) {
+                                    yield Ok(Event::default().event("start").data(data));
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => {}
+                    }
+                }
+                _ = ticker.tick() => {
+                    let reg = state.registry.snapshot();
+                    let privacy = state.privacy_enabled(&reg).then_some(state.privacy.as_ref());
+                    let entries = state.in_flight.snapshot_entries(privacy);
+                    let active_ids: HashSet<u64> = entries.iter().map(|e| e.id).collect();
+                    announced.retain(|id| active_ids.contains(id));
+                    last_sent.retain(|id, _| active_ids.contains(id));
+                    let now = now_ms().min(u128::from(u64::MAX)) as u64;
+                    for entry in entries {
+                        if announced.insert(entry.id)
+                            && let Ok(data) = serde_json::to_string(&format_start_event(&entry))
+                        {
+                            yield Ok(Event::default().event("start").data(data));
+                        }
+                        let key = ProgressKey::from(&entry);
+                        let changed = last_sent.get(&entry.id) != Some(&key);
+                        if changed {
+                            last_sent.insert(entry.id, key);
+                            if let Ok(data) = serde_json::to_string(&format_progress_event(&entry, now)) {
+                                yield Ok(Event::default().event("progress").data(data));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn sse_trace_stream(
@@ -1170,6 +1586,8 @@ fn sse_trace_stream(
             {
                 event.trace.redact_for_display(&gw.privacy);
             }
+            // Legacy SSE (`live=0` or omitted) stays byte-for-byte compatible with origin/main.
+            event.trace.inflight_id = None;
             if let Ok(data) = serde_json::to_string(&event.trace) {
                 after = event.id;
                 yield Ok(Event::default().event("request").id(event.id.to_string()).data(data));
@@ -1532,6 +1950,7 @@ mod tests {
         for i in 0..215u64 {
             let seq = recent.push_trace(
                 TraceStart {
+                    inflight_id: None,
                     method: "POST".into(),
                     path: "/v1/messages".into(),
                     client: "Claude Code".into(),
@@ -1587,6 +2006,7 @@ mod tests {
     fn pending_trace(recent: &Recent) -> u64 {
         recent.push_trace(
             TraceStart {
+                inflight_id: None,
                 method: "POST".into(),
                 path: "/v1/messages".into(),
                 client: "claude".into(),
@@ -1626,6 +2046,7 @@ mod tests {
         let recent = Recent::default();
         let seq = recent.push_trace(
             TraceStart {
+                inflight_id: None,
                 method: "POST".into(),
                 path: "/v1/chat/completions".into(),
                 client: "Codex".into(),
@@ -1651,6 +2072,69 @@ mod tests {
         assert!(!breakdown.to_string().contains("acct"));
         finish(&recent, seq);
         assert_eq!(recent.in_flight_breakdown()["by_provider"], json!({}));
+
+        // InFlightTracker live entries: bytes_out/tokens grow monotonically and clear on drop,
+        // and privacy redaction applies to request_model while keeping fields display-safe.
+        let tracker = Arc::new(InFlightTracker::default());
+        let guard = tracker.enter("routing", "Generic");
+        guard.set_client_agent("Claude Code", "claude");
+        guard.set_provider("anthropic-main");
+        guard.set_route(
+            Some("claude-opus-5-5"),
+            Some("claude-opus-5-5"),
+            Some("opus-pool"),
+            Some(true),
+        );
+        // Metadata-only frame (has_content = false) records bytes_out only: no TTFT, no tokens.
+        guard.record_output(113, Some(1), 0, false, 1.4);
+        let meta_only = tracker.snapshot_entries(None);
+        assert_eq!(meta_only.len(), 1);
+        assert_eq!(meta_only[0].bytes_out, 113);
+        assert_eq!(meta_only[0].est_output_tokens, 0);
+        assert_eq!(meta_only[0].output_tokens, 0);
+        assert_eq!(meta_only[0].ttfb_ms, None);
+
+        // First real content delta locks TTFT and begins counting tokens.
+        guard.record_output(120, None, 30, true, 1850.5);
+        let first = tracker.snapshot_entries(None);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, guard.id());
+        assert_eq!(first[0].bytes_out, 233);
+        assert_eq!(first[0].est_output_tokens, 30);
+        assert_eq!(first[0].output_tokens, 0);
+        assert_eq!(first[0].ttfb_ms, Some(1850.5));
+        assert_eq!(first[0].group.as_deref(), Some("opus-pool"));
+        assert!(first[0].stream);
+
+        guard.record_output(240, Some(95), 60, true, 2100.0);
+        let second = tracker.snapshot_entries(None);
+        assert_eq!(second[0].bytes_out, 473);
+        assert_eq!(second[0].est_output_tokens, 90);
+        assert_eq!(second[0].output_tokens, 95);
+        // TTFB stays locked to the first content chunk.
+        assert_eq!(second[0].ttfb_ms, Some(1850.5));
+
+        let vault = crate::privacy::PrivacyVault::new();
+        let _ = vault.redact_display("secret@example.com");
+        let guard_priv = tracker.enter("openai", "Codex");
+        guard_priv.set_route(Some("user secret@example.com"), None, None, Some(false));
+        let redacted = tracker.snapshot_entries(Some(&vault));
+        let entry = redacted.iter().find(|e| e.id == guard_priv.id()).unwrap();
+        assert!(
+            !entry
+                .request_model
+                .as_deref()
+                .unwrap_or_default()
+                .contains("secret@example.com")
+        );
+        drop(guard_priv);
+        drop(guard);
+        assert!(tracker.snapshot_entries(None).is_empty());
+        assert!(!live_query_enabled(None));
+        assert!(!live_query_enabled(Some("0")));
+        assert!(!live_query_enabled(Some("false")));
+        assert!(live_query_enabled(Some("1")));
+        assert!(live_query_enabled(Some("true")));
     }
 
     fn finish(recent: &Recent, seq: u64) {
@@ -1765,6 +2249,49 @@ mod tests {
         assert_eq!(
             read_trace_events(subscription).await,
             [(205, fast), (206, slow)]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_stream_omits_inflight_id_for_byte_compatibility() {
+        let recent = Recent::default();
+        let seq = recent.push_trace(
+            TraceStart {
+                inflight_id: Some(77),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                client: "Claude Code".into(),
+                agent: "claude".into(),
+                request_model: Some("claude-opus-5-5".into()),
+                provider: Some("anthropic".into()),
+                routed_model: Some("claude-opus-5-5".into()),
+                account: None,
+                group: None,
+                status: 200,
+                ttfb_ms: 12.0,
+                reason: None,
+                task: None,
+                failover_from: None,
+                failover_reason: None,
+                flags: Vec::new(),
+            },
+            false,
+        );
+        finish(&recent, seq);
+        let subscription = recent.subscribe(20, 0, None, false);
+        drop(recent);
+        let body = Sse::new(sse_trace_stream(subscription, false, None))
+            .into_response()
+            .into_body();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            !wire.contains("inflight_id"),
+            "legacy SSE must omit inflight_id: {wire}"
+        );
+        assert!(
+            wire.contains("data: {\"seq\":1,\"time_unix_ms\":"),
+            "legacy SSE payload order must match origin/main: {wire}"
         );
     }
 }

@@ -506,6 +506,71 @@ pub fn set_update_pref(
     serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())
 }
 
+/// Validates and binds an allowlisted Agent (`claude`/`codex`/`opencode`/`gemini`) to a
+/// direct provider/model target, a `group/<name>` routing group, or `passthrough`.
+/// Delegates to `magpie-rust <agent> <target>` so the CLI's lossless config writers are reused.
+pub fn validate_bind_agent(agent: &str, target: &str) -> Result<(), String> {
+    if !matches!(agent, "claude" | "codex" | "opencode" | "gemini") {
+        return Err("invalid agent name".into());
+    }
+    if target.is_empty()
+        || target.len() > 160
+        || target.starts_with('-')
+        || target.contains("..")
+        || target.chars().any(char::is_whitespace)
+    {
+        return Err("invalid agent target".into());
+    }
+    if target == "passthrough" {
+        return Ok(());
+    }
+    let rest = target.strip_prefix("group/").unwrap_or(target);
+    let is_seg1 = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let is_seg2 = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    };
+    if let Some(group_name) = target.strip_prefix("group/") {
+        if !is_seg1(group_name) {
+            return Err("invalid group target".into());
+        }
+        return Ok(());
+    }
+    match rest.split_once('/') {
+        Some((prov, model)) if is_seg1(prov) && is_seg2(model) => Ok(()),
+        None if is_seg1(rest) => Ok(()),
+        _ => Err("invalid agent target".into()),
+    }
+}
+
+pub fn bind_agent(
+    binary: &Path,
+    config: &Path,
+    home: Option<&Path>,
+    agent: &str,
+    target: &str,
+) -> Result<serde_json::Value, String> {
+    validate_bind_agent(agent, target)?;
+    let mut cmd = command(binary);
+    cmd.env("MAGPIE_RUST_CONFIG", config);
+    if let Some(home) = home {
+        cmd.arg("--home").arg(home);
+    }
+    cmd.args([agent, target]);
+    let output = cmd.output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(clean(&String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(serde_json::json!({ "ok": true, "agent": agent, "target": target }))
+}
+
 /// Validates and opens an official Magpie-Rust GitHub Release page in the OS browser.
 pub fn open_release_url(url: &str) -> Result<(), String> {
     const PREFIX: &str = "https://github.com/wnzai/magpie-rust/releases";
@@ -524,5 +589,29 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!("could not open browser (exit {s})")),
         Err(e) => Err(format!("could not open browser: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod bind_agent_tests {
+    use super::validate_bind_agent;
+
+    #[test]
+    fn validates_agent_allowlist_and_target_patterns() {
+        for agent in ["claude", "codex", "opencode", "gemini"] {
+            assert!(validate_bind_agent(agent, "group/opus-pool").is_ok());
+            assert!(validate_bind_agent(agent, "openai/gpt-5.5").is_ok());
+            assert!(validate_bind_agent(agent, "anthropic/claude-opus-5-5").is_ok());
+            assert!(validate_bind_agent(agent, "ollama/qwen3:32b").is_ok());
+            assert!(validate_bind_agent(agent, "deepseek").is_ok());
+            assert!(validate_bind_agent(agent, "passthrough").is_ok());
+        }
+        assert!(validate_bind_agent("cursor", "group/opus-pool").is_err());
+        assert!(validate_bind_agent("../claude", "group/opus-pool").is_err());
+        assert!(validate_bind_agent("claude", "--help").is_err());
+        assert!(validate_bind_agent("claude", "group/../evil").is_err());
+        assert!(validate_bind_agent("claude", "group/a/b").is_err());
+        assert!(validate_bind_agent("claude", "openai/gpt 5").is_err());
+        assert!(validate_bind_agent("claude", "").is_err());
     }
 }

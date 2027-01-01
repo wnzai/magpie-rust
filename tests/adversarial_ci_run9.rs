@@ -1456,18 +1456,41 @@ async fn dashboard_api_and_site_smoke_check_theme_tokens_and_zero_banned_palette
     assert!(quota_json["budgets"].is_array());
     assert!(quota_json["oauth_providers"].is_array());
 
-    // 3. Website (`site/index.html`) & Desktop CSS (`app/ui/src/style.css`) palette checks
+    // 3. Website (`site/index.html`) & Desktop CSS (`app/ui/src/tokens.css` + `app/ui/src/style.css`) palette checks
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for rel in ["site/index.html", "app/ui/src/style.css"] {
-        let content = fs::read_to_string(manifest_dir.join(rel))
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+    let site_html = fs::read_to_string(manifest_dir.join("site/index.html"))
+        .expect("failed to read site/index.html");
+    let tokens_css = fs::read_to_string(manifest_dir.join("app/ui/src/tokens.css"))
+        .expect("failed to read app/ui/src/tokens.css");
+    let style_css = fs::read_to_string(manifest_dir.join("app/ui/src/style.css"))
+        .expect("failed to read app/ui/src/style.css");
+    assert!(
+        style_css.contains("./tokens.css"),
+        "app/ui/src/style.css must import ./tokens.css"
+    );
+    let desktop_css_combined = format!("{tokens_css}\n{style_css}");
+
+    for (label, content) in [
+        ("site/index.html", site_html.as_str()),
+        (
+            "app/ui/src/tokens.css + app/ui/src/style.css",
+            desktop_css_combined.as_str(),
+        ),
+    ] {
         let upper = content.to_ascii_uppercase();
         for required in ["#FFFFFF", "#F8FAFC", "#E5E7EB", "#0A0A0A", "#0B0B0E"] {
             assert!(
                 upper.contains(required),
-                "{rel} missing unified Apple-clean palette token {required}"
+                "{label} missing unified Apple-clean palette token {required}"
             );
         }
+    }
+    for (rel, content) in [
+        ("site/index.html", site_html.as_str()),
+        ("app/ui/src/tokens.css", tokens_css.as_str()),
+        ("app/ui/src/style.css", style_css.as_str()),
+    ] {
+        let upper = content.to_ascii_uppercase();
         for banned in BANNED_HEXES {
             assert!(
                 !upper.contains(banned),

@@ -22,6 +22,7 @@ mod paths;
 mod plugin;
 mod pricing;
 mod privacy;
+mod process_stats;
 mod provider_test;
 mod registry;
 mod request_encoding;
@@ -3985,6 +3986,7 @@ fn record_upstream_body_failure(
     }
     state.requests.push_trace(
         status::TraceStart {
+            inflight_id: None,
             method: method.as_str().to_owned(),
             path: public_path(route).to_owned(),
             client: ledger_ctx.client.clone(),
@@ -4435,7 +4437,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let client_name =
         observability::normalize_client(&resolved_agent, user_agent.as_deref()).to_owned();
     if let Some(guard) = &in_flight_guard {
-        guard.set_client(&client_name);
+        guard.set_client_agent(&client_name, &resolved_agent);
     }
 
     let caller_scope = task::caller_scope(&parts.headers, authenticated_caller.as_ref());
@@ -5754,6 +5756,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             if let Some(guard) = &in_flight_guard {
                 guard.set_provider(&cand_provider_name);
+                guard.set_route(
+                    request_model.as_deref(),
+                    Some(&cand_model),
+                    cand_group_name.as_deref(),
+                    None,
+                );
             }
             let req = state
                 .client
@@ -7887,6 +7895,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             let trace_seq = state.requests.push_trace(
                 status::TraceStart {
+                    inflight_id: in_flight_guard.as_ref().map(|g| g.id()),
                     method: parts.method.as_str().to_owned(),
                     path: public_path(route).to_owned(),
                     client: ledger_ctx.client.clone(),
@@ -7908,6 +7917,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             );
             if let Some(guard) = &in_flight_guard {
                 guard.set_provider(&ledger_ctx.provider);
+                guard.set_route(
+                    ledger_ctx.request_model.as_deref(),
+                    ledger_ctx.model.as_deref(),
+                    ledger_ctx.group.as_deref(),
+                    Some(false),
+                );
             }
             let mut report = usage::Report::new(
                 route,
@@ -8231,6 +8246,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 let trace_seq = state.requests.push_trace(
                     status::TraceStart {
+                        inflight_id: in_flight_guard.as_ref().map(|g| g.id()),
                         method: parts.method.as_str().to_owned(),
                         path: public_path(route).to_owned(),
                         client: ledger_ctx.client.clone(),
@@ -8252,6 +8268,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 );
                 if let Some(guard) = &in_flight_guard {
                     guard.set_provider(&ledger_ctx.provider);
+                    guard.set_route(
+                        ledger_ctx.request_model.as_deref(),
+                        ledger_ctx.model.as_deref(),
+                        ledger_ctx.group.as_deref(),
+                        Some(false),
+                    );
                 }
                 let mut report = usage::Report::new(
                     route,
@@ -8344,6 +8366,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 let trace_seq = state.requests.push_trace(
                     status::TraceStart {
+                        inflight_id: in_flight_guard.as_ref().map(|g| g.id()),
                         method: parts.method.as_str().to_owned(),
                         path: public_path(route).to_owned(),
                         client: ledger_ctx.client.clone(),
@@ -8365,6 +8388,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 );
                 if let Some(guard) = &in_flight_guard {
                     guard.set_provider(&ledger_ctx.provider);
+                    guard.set_route(
+                        ledger_ctx.request_model.as_deref(),
+                        ledger_ctx.model.as_deref(),
+                        ledger_ctx.group.as_deref(),
+                        Some(is_sse),
+                    );
                 }
                 let mut report = usage::Report::new(
                     route,

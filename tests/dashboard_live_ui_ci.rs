@@ -196,3 +196,187 @@ async fn dashboard_tracks_live_requests() {
     gateway.kill().await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn sse_legacy_omits_inflight_id_and_metadata_only_chunk_does_not_trigger_ttfb() {
+    use axum::body::Body;
+    use axum::http::header;
+    use futures_util::StreamExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let role_sent = Arc::new(Notify::new());
+    let release_content = Arc::new(Notify::new());
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = upstream.local_addr().unwrap();
+
+    let role_sent_clone = role_sent.clone();
+    let release_content_clone = release_content.clone();
+    let route = post(move || {
+        let role_sent = role_sent_clone.clone();
+        let release_content = release_content_clone.clone();
+        async move {
+            let stream = async_stream::stream! {
+                let role_frame = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(role_frame.as_bytes()));
+                role_sent.notify_one();
+                release_content.notified().await;
+                let content_frame = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello real content\"}}]}\n\n";
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(content_frame.as_bytes()));
+                let done_frame = "data: [DONE]\n\n";
+                yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(done_frame.as_bytes()));
+            };
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream),
+            )
+        }
+    });
+    let app = Router::new().route("/v1/chat/completions", route);
+    let server = tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    for key in std::env::vars_os().map(|(name, _)| name) {
+        if key.to_string_lossy().starts_with("MAGPIE_") {
+            cmd.env_remove(key);
+        }
+    }
+    let mut gateway = cmd
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .arg("--home")
+        .arg(home.path())
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            &format!("http://{up_addr}"),
+            "--openai-api-key",
+            "sk-test",
+        ])
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(gateway.stderr.take().unwrap()).lines();
+    let address = timeout(Duration::from_secs(15), async {
+        while let Some(line) = lines.next_line().await.expect("stderr") {
+            if let Ok(event) = serde_json::from_str::<Value>(&line)
+                && event["event"] == "listening"
+            {
+                return event["address"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap();
+            }
+        }
+        panic!("gateway exited before listening");
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{address}");
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+
+    // Start legacy SSE (omitted live) and explicit live=0 SSE before sending request.
+    let legacy_default = client
+        .get(format!("{base}/api/events?stream=true"))
+        .send()
+        .await
+        .unwrap();
+    let legacy_zero = client
+        .get(format!("{base}/api/events?stream=true&live=0"))
+        .send()
+        .await
+        .unwrap();
+    let mut s_default = legacy_default.bytes_stream();
+    let mut s_zero = legacy_zero.bytes_stream();
+
+    // Launch streaming request that pauses after the role-only metadata frame.
+    let req_task = tokio::spawn({
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .header("content-type", "application/json")
+                .header("user-agent", "Codex")
+                .json(&json!({"model": "gpt-5.5", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap();
+            let _ = resp.bytes().await.unwrap();
+        }
+    });
+
+    timeout(Duration::from_secs(5), role_sent.notified())
+        .await
+        .unwrap();
+    // Wait briefly so the gateway observes the role-only SSE chunk.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let st_during_meta: Value = client
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inflight = st_during_meta["in_flight_requests"].as_array().unwrap();
+    assert_eq!(inflight.len(), 1);
+    assert!(
+        inflight[0]["bytes_out"].as_u64().unwrap_or(0) > 0,
+        "expected bytes_out > 0 after role frame: {}",
+        inflight[0]
+    );
+    assert_eq!(
+        inflight[0]["est_output_tokens"], 0,
+        "metadata-only frame must not produce est_output_tokens: {}",
+        inflight[0]
+    );
+    assert!(
+        inflight[0]["ttfb_ms"].is_null(),
+        "metadata-only frame must not lock ttfb_ms: {}",
+        inflight[0]
+    );
+
+    release_content.notify_one();
+    req_task.await.unwrap();
+
+    // Read the first SSE event from both legacy streams and verify no `inflight_id` appears.
+    let first_default = timeout(Duration::from_secs(5), s_default.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_zero = timeout(Duration::from_secs(5), s_zero.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let wire_default = String::from_utf8_lossy(&first_default);
+    let wire_zero = String::from_utf8_lossy(&first_zero);
+    assert!(wire_default.contains("event: request"));
+    assert!(
+        !wire_default.contains("inflight_id"),
+        "default SSE must omit inflight_id: {wire_default}"
+    );
+    assert!(
+        !wire_zero.contains("inflight_id"),
+        "live=0 SSE must omit inflight_id: {wire_zero}"
+    );
+    assert_eq!(
+        wire_default, wire_zero,
+        "default SSE and live=0 SSE must be byte-for-byte identical"
+    );
+
+    gateway.kill().await.unwrap();
+    server.abort();
+}
