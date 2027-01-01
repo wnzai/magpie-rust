@@ -923,7 +923,8 @@ impl Seed<'_> {
     /// Compact serialized length of an object; repeated keys keep the last value,
     /// as `serde_json::Map` does, so the result equals `to_string(&Value).len()`.
     fn ser_map<'de, A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
-        // Each entry stores `"key":value` bytes. `body` tracks their sum.
+        // Each entry stores the `"key":value` byte length; `body` is their sum.
+        // Keys stay borrowed from the payload unless they contain escapes.
         let mut small: Vec<(Cow<'de, str>, usize)> = Vec::new();
         let mut large: Option<HashMap<Cow<'de, str>, usize>> = None;
         let mut body = 0usize;
