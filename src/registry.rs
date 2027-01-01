@@ -890,7 +890,9 @@ impl Registry {
             if agent == "gemini" {
                 return Err("plugin routes do not support Gemini generateContent".into());
             }
-            return if crate::plugin::models(self).any(|m| m == id) {
+            return if trimmed == spec
+                && (crate::plugin::models(self).any(|m| m == id) || crate::plugin::bindable(id))
+            {
                 Ok(())
             } else {
                 Err("unknown plugin model. Check plugin routes before binding".into())

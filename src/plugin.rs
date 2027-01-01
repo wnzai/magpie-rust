@@ -4,7 +4,7 @@ mod plugin_host;
 use crate::{Gateway, PreparedCandidate, registry, share};
 use axum::body::Bytes;
 use clap::{Args, FromArgMatches, Subcommand};
-pub(crate) use plugin_host::direct::{Direct, available, direct_id};
+pub(crate) use plugin_host::direct::{Direct, available, bindable, direct_id};
 pub(crate) use plugin_host::{agent, check_mcp_plugin, gateway};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -798,71 +798,27 @@ pub(crate) fn prepare(
     } else {
         return None;
     };
-    use crate::bridge::{self, Mode};
-    // A bare catalog ID is not evidence of a particular wire protocol.
-    // Only translate explicit pairs and keep the host's dedicated Bearer key.
-    let value = || crate::prepare_value_with_model(body, parsed_json.as_deref(), model, false);
-    let caps = reg.plugin_model_caps.get(model);
-    let (path, mode, body, streaming, include_usage) = match (route, protocol) {
-        ("/v1/messages", Some("chat")) => {
-            let (translated, stream) = bridge::request_from_value_with_caps(value()?, caps).ok()?;
-            (
-                "/v1/chat/completions",
-                Some(Mode::MessagesToChat),
-                translated,
-                stream,
-                false,
-            )
-        }
-        ("/v1/messages", Some("responses")) => {
-            let (translated, stream) =
-                bridge::messages_to_responses_request_from_value(&value()?, caps).ok()?;
-            (
-                "/v1/responses",
-                Some(Mode::MessagesToResponses),
-                translated,
-                stream,
-                false,
-            )
-        }
-        ("/v1/chat/completions", Some("messages")) => {
-            let (translated, stream, usage) = bridge::chat_request_from_value(&value()?).ok()?;
-            (
-                "/v1/messages",
-                Some(Mode::ChatToMessages),
-                translated,
-                stream,
-                usage,
-            )
-        }
-        ("/v1/responses", Some("chat")) => {
-            let converted = bridge::responses_chat::responses_to_chat_request(&value()?).ok()?;
-            let stream = converted["stream"] == true;
-            (
-                "/v1/chat/completions",
-                Some(Mode::ResponsesToChat),
-                serde_json::to_vec(&converted).ok()?.into(),
-                stream,
-                false,
-            )
-        }
-        ("/v1/responses", Some("messages")) => {
-            // The local session store has no caller namespace.
-            let sessions = caller.is_none().then_some(history);
-            let (translated, stream) =
-                bridge::responses_request_with_sessions_from_value(&value()?, sessions).ok()?;
-            (
-                "/v1/messages",
-                Some(Mode::ResponsesToMessages),
-                translated,
-                stream,
-                false,
-            )
-        }
-        _ => (
+    // The local session store has no caller namespace.
+    let translated = translate(
+        route,
+        protocol,
+        || crate::prepare_value_with_model(body, parsed_json.as_deref(), model, false),
+        reg.plugin_model_caps.get(model),
+        caller.is_none().then_some(history),
+    )
+    .ok()?;
+    let (path, mode, body, streaming, include_usage) = match translated {
+        Some((path, mode, body, stream, usage)) => (path, Some(mode), body, stream, usage),
+        None => (
             route,
             None,
-            crate::rewrite_model_from(body, parsed_json, raw_idx, model, true)?,
+            crate::rewrite_model_from(
+                body,
+                parsed_json,
+                raw_idx,
+                model,
+                target.scheme() != "magpie-plugin" || route == "/v1/chat/completions",
+            )?,
             false,
             false,
         ),
@@ -884,4 +840,75 @@ pub(crate) fn prepare(
         streaming,
         include_usage,
     })
+}
+
+// Both saved gateway routes and in-process plugins use the same wire conversions.
+type Translation = (&'static str, crate::bridge::Mode, Bytes, bool, bool);
+
+fn translate(
+    route: &str,
+    protocol: Option<&str>,
+    input: impl FnOnce() -> Option<Value>,
+    caps: Option<&crate::model_caps::ModelCaps>,
+    sessions: Option<&mut crate::sessions::HistoryReader<'_>>,
+) -> Result<Option<Translation>, crate::bridge::BridgeReject> {
+    use crate::bridge::{self, Mode};
+    let invalid = ("invalid_request", "invalid plugin request");
+    let value = || input().ok_or(invalid);
+    Ok(Some(match (route, protocol) {
+        ("/v1/messages", Some("chat")) => {
+            let (translated, stream) = bridge::request_from_value_with_caps(value()?, caps)?;
+            (
+                "/v1/chat/completions",
+                Mode::MessagesToChat,
+                translated,
+                stream,
+                false,
+            )
+        }
+        ("/v1/messages", Some("responses")) => {
+            let (translated, stream) =
+                bridge::messages_to_responses_request_from_value(&value()?, caps)?;
+            (
+                "/v1/responses",
+                Mode::MessagesToResponses,
+                translated,
+                stream,
+                false,
+            )
+        }
+        ("/v1/chat/completions", Some("messages")) => {
+            let (translated, stream, usage) = bridge::chat_request_from_value(&value()?)?;
+            (
+                "/v1/messages",
+                Mode::ChatToMessages,
+                translated,
+                stream,
+                usage,
+            )
+        }
+        ("/v1/responses", Some("chat")) => {
+            let converted = bridge::responses_chat::responses_to_chat_request(&value()?)?;
+            let stream = converted["stream"] == true;
+            (
+                "/v1/chat/completions",
+                Mode::ResponsesToChat,
+                serde_json::to_vec(&converted).map_err(|_| invalid)?.into(),
+                stream,
+                false,
+            )
+        }
+        ("/v1/responses", Some("messages")) => {
+            let (translated, stream) =
+                bridge::responses_request_with_sessions_from_value(&value()?, sessions)?;
+            (
+                "/v1/messages",
+                Mode::ResponsesToMessages,
+                translated,
+                stream,
+                false,
+            )
+        }
+        _ => return Ok(None),
+    }))
 }

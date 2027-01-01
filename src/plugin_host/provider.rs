@@ -183,10 +183,16 @@ impl Host {
     }
 }
 
-pub(super) fn login_required() -> Response {
+pub(super) fn login_required(name: &str, provider: &str) -> Response {
+    let mut message = format!(
+        "Plugin '{name}' requires sign-in. Run: magpie-rust plugin host login --name {name}"
+    );
+    if !provider.is_empty() {
+        message.push_str(&format!(" --provider {provider}"));
+    }
     (
         StatusCode::UNAUTHORIZED,
-        Json(json!({"error":{"message":super::oauth::LOGIN}})),
+        Json(json!({"error":{"message":message,"code":"plugin_login_required","type":"authentication_error"}})),
     )
         .into_response()
 }
@@ -217,7 +223,9 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
     match host.catalog().await {
         Err(INVALIDATED) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(data) => Json(data).into_response(),
-        Err(super::oauth::LOGIN) => login_required(),
+        Err(super::oauth::LOGIN) => {
+            login_required(&host.options.plugin.name, &host.options.provider)
+        }
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
@@ -282,9 +290,11 @@ async fn generate(
         Err(status) => return busy(status),
     };
     let stream = body["stream"] == true;
-    let (current, request) = match host.request() {
+    let (current, mut request) = match host.request() {
         Ok(request) => request,
-        Err(super::oauth::LOGIN) => return login_required(),
+        Err(super::oauth::LOGIN) => {
+            return login_required(&host.options.plugin.name, &host.options.provider);
+        }
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let call = ProviderCall {
@@ -294,7 +304,14 @@ async fn generate(
         permit,
         deadline: Instant::now() + Duration::from_secs(host.options.timeout),
     };
-    call.generate(request, &headers, body, protocol, stream)
+    let refreshed = match call.renew(&mut request).await {
+        Ok(done) => done,
+        Err(super::oauth::LOGIN) => {
+            return login_required(&host.options.plugin.name, &host.options.provider);
+        }
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    call.generate(request, &headers, body, protocol, stream, refreshed)
         .await
 }
 
@@ -314,6 +331,7 @@ impl ProviderCall<'_> {
         body: Value,
         protocol: Protocol,
         stream: bool,
+        refreshed: bool,
     ) -> Response {
         // Forward only caller metadata. Gateway credentials, cookies, forwarding
         // headers and client API keys must never reach a plugin or its upstream.
@@ -337,15 +355,26 @@ impl ProviderCall<'_> {
             Protocol::Responses => "responses",
             Protocol::Messages => "messages",
         }] = body;
-        match self.forward(request, stream, protocol).await {
+        let name = self.name;
+        let provider = request["provider"].as_str().unwrap_or_default().to_owned();
+        match self.forward(request, stream, protocol, refreshed).await {
             Ok(response) => response,
-            Err(super::oauth::LOGIN) => login_required(),
+            Err(super::oauth::LOGIN) => login_required(name, &provider),
             Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
             Err(_) => StatusCode::BAD_GATEWAY.into_response(),
         }
     }
 
-    async fn fetch(&self, request: &mut Value) -> Result<(Call, Value, u64)> {
+    pub(super) async fn renew(&self, request: &mut Value) -> Result<bool> {
+        timeout_at(
+            self.deadline - Duration::from_millis(50),
+            super::oauth::renew(self.supervisor, self.name, self.current, request, false),
+        )
+        .await
+        .map_err(|_| FAILED)?
+    }
+
+    async fn fetch(&self, request: &mut Value, refreshed: bool) -> Result<(Call, Value, u64)> {
         let Self {
             supervisor,
             name,
@@ -355,12 +384,6 @@ impl ProviderCall<'_> {
         // Return a redacted 502 for a stalled renewal before the outer
         // gateway header deadline turns the entire attempt into a 504.
         let renew_deadline = self.deadline - Duration::from_millis(50);
-        let refreshed = timeout_at(
-            renew_deadline,
-            super::oauth::renew(supervisor, name, current, request, false),
-        )
-        .await
-        .map_err(|_| FAILED)??;
         loop {
             let mut call = supervisor.call(name, current, "fetch", request).await?;
             let mut reply = call.receive().await?;
@@ -370,10 +393,14 @@ impl ProviderCall<'_> {
             let head = reply["head"].take();
             let status = head["status"].as_u64().ok_or(FAILED)?;
             super::oauth::update(request, &head["updatedAuth"])?;
-            if status != 401 || !request["session"].is_object() {
+            if status != 401 {
                 return Ok((call, head, status));
             }
-            if request["retried"] == true || refreshed || registration(name)? != **current {
+            if !request["session"].is_object()
+                || request["retried"] == true
+                || refreshed
+                || registration(name)? != **current
+            {
                 return Err(super::oauth::LOGIN);
             }
             drop(call);
@@ -396,10 +423,11 @@ impl ProviderCall<'_> {
         mut request: Value,
         stream: bool,
         protocol: Protocol,
+        refreshed: bool,
     ) -> Result<Response> {
         let deadline = self.deadline;
         timeout_at(deadline, async {
-            let (mut call, head, status) = self.fetch(&mut request).await?;
+            let (mut call, head, status) = self.fetch(&mut request, refreshed).await?;
             let permit = self.permit;
             let request = &request;
             if (400..=599).contains(&status) {
