@@ -14,6 +14,8 @@
 //!    - Cross-protocol SSE translation (Messages<->Chat, Responses<->Messages)
 //!    - Privacy-enabled SSE redaction + streaming restoration
 //!    - Mixed JSON + SSE (Run 28): half non-streaming Chat JSON, half streaming SSE
+//!    - Fallback shapes (Run 28): Chat SSE whose frames carry Anthropic `message`
+//!      (small and 8 KiB), Gemini `candidates` and repeated keys
 //! 3. Concurrent `/api/status` polling during load, peak gateway RSS (MiB),
 //!    and exact usage-ledger accounting verification (`requests`, `input_tokens`,
 //!    `output_tokens`, `disk_synced`, `dropped_events`).
@@ -142,6 +144,8 @@ struct MockPayloads {
     messages_chunks: Vec<Bytes>,
     responses_chunks: Vec<Bytes>,
     chat_json: Bytes,
+    /// Chat SSE streams whose content frames use message / candidates / repeated-key shapes.
+    shape_chunks: [Vec<Bytes>; 4],
     chat_events_per_req: usize,
     messages_events_per_req: usize,
     responses_events_per_req: usize,
@@ -234,9 +238,25 @@ impl MockPayloads {
             "json payload text ".repeat(DELTA_CHUNKS),
             INPUT_TOKENS_PER_REQ + OUTPUT_TOKENS_PER_REQ
         ));
+        let big = "8 KiB message text ".repeat(432);
+        let shape_frames = [
+            "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"chunk payload text \"},{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"lookup\",\"input\":{\"city\":\"Kyoto\",\"days\":3}}]}".to_owned(),
+            format!("{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{big}\"}}]}}"),
+            "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"chunk payload text \"},{\"functionCall\":{\"name\":\"lookup\",\"args\":{\"city\":\"Kyoto\"}}}]},\"index\":0}]}".to_owned(),
+            "{\"id\":\"chatcmpl_bench\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first \",\"content\":\"chunk payload text \"},\"finish_reason\":null}],\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk payload text \"},\"finish_reason\":null}],\"model\":\"gpt-4o\"}".to_owned(),
+        ];
+        let shape_chunks = shape_frames.map(|frame| {
+            let mut chunks = chat_chunks.clone();
+            let frame = Bytes::from(format!("data: {frame}\n\n"));
+            for chunk in &mut chunks[1..=DELTA_CHUNKS] {
+                *chunk = frame.clone();
+            }
+            chunks
+        });
         Self {
             chat_chunks,
             chat_json,
+            shape_chunks,
             messages_chunks,
             responses_chunks,
             chat_events_per_req,
@@ -288,6 +308,15 @@ async fn start_mock_upstream(payloads: Arc<MockPayloads>) -> SocketAddr {
                             "data: {{\"id\":\"chatcmpl_bench\",\"object\":\"chat.completion.chunk\",\"created\":1735000000,\"model\":\"gpt-4o\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{b} ok\"}},\"finish_reason\":null}}]}}\n\n"
                         ));
                         return sse_response(chunks);
+                    }
+                    if let Some(i) = body
+                        .windows(12)
+                        .position(|w| w.starts_with(b"bench-shape-"))
+                        .and_then(|i| body.get(i + 12))
+                        .and_then(|b| b.checked_sub(b'0'))
+                        .filter(|&b| b < 4)
+                    {
+                        return sse_response(p.shape_chunks[i as usize].clone());
                     }
                     if !body.windows(14).any(|w| w == b"\"stream\":true") {
                         return (
@@ -433,6 +462,7 @@ enum ScenarioKind {
     BridgeMixed,
     PrivacyMixed,
     JsonSseMixed,
+    FallbackShapes,
 }
 
 impl ScenarioKind {
@@ -443,6 +473,7 @@ impl ScenarioKind {
             Self::BridgeMixed => "bridge_sse_mixed",
             Self::PrivacyMixed => "privacy_sse_mixed",
             Self::JsonSseMixed => "json_sse_mixed",
+            Self::FallbackShapes => "fallback_shapes_sse",
         }
     }
 }
@@ -572,6 +603,17 @@ fn build_request(
                 None,
             ),
         },
+        ScenarioKind::FallbackShapes => (
+            "/v1/chat/completions",
+            json!({
+                "model": "gpt-4o",
+                "stream": true,
+                "messages": [{"role": "user", "content": format!("bench-shape-{} {idx}", idx % 4)}]
+            })
+            .to_string(),
+            payloads.chat_events_per_req,
+            None,
+        ),
         ScenarioKind::JsonSseMixed => match idx % 4 {
             0 | 2 => (
                 "/v1/chat/completions",
@@ -956,6 +998,8 @@ async fn hotpath_release_benchmark() {
         (ScenarioKind::PrivacyMixed, 100usize, 2400usize),
         (ScenarioKind::JsonSseMixed, 50usize, 1500usize),
         (ScenarioKind::JsonSseMixed, 100usize, 2400usize),
+        (ScenarioKind::FallbackShapes, 50usize, 1500usize),
+        (ScenarioKind::FallbackShapes, 100usize, 2400usize),
     ];
     let scale: usize = std::env::var("MAGPIE_BENCH_SCALE")
         .ok()
