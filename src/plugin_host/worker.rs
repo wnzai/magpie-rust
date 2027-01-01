@@ -38,6 +38,14 @@ pub(super) struct ProcessTree {
 
 impl ProcessTree {
     #[cfg(unix)]
+    pub(super) fn terminate(&self) {
+        // SAFETY: only signal the group created for this worker.
+        unsafe {
+            libc::kill(-self.pgid, libc::SIGTERM);
+        }
+    }
+
+    #[cfg(unix)]
     pub(super) fn after_spawn(child: &tokio::process::Child) -> Result<Self> {
         let pid = child.id().ok_or(IO)? as libc::pid_t;
         // A successful spawn with process_group(0) already guarantees setpgid.
@@ -542,7 +550,62 @@ fn spawn_script_with_bun(
     stream: bool,
     profile: Option<&std::path::Path>,
 ) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
-    let temp = tempfile::tempdir().map_err(|_| IO)?;
+    let Spawned {
+        mut child,
+        tree,
+        temp,
+        _lease: _,
+    } = spawn_process(bun, approval, program, input, stream, profile, None)?;
+    let stdin = child.stdin.take().ok_or(IO)?;
+    let stdout = child.stdout.take();
+    // Keep ownership of the process and snapshot even if the HTTP request
+    // or its response body is dropped. Closing the sender also cancels.
+    let (cancel, cancelled) = oneshot::channel();
+    let done = tokio::spawn(async move {
+        let status = tokio::select! {
+            status = child.wait() => { drop(tree); status },
+            _ = cancelled => {
+                drop(tree);
+                let _ = child.start_kill();
+                child.wait().await
+            }
+        }
+        .map_err(|_| "cannot wait for Bun plugin")?;
+        Ok((status, temp))
+    });
+    Ok((
+        Worker {
+            cancel: Some(cancel),
+            done,
+        },
+        stdin,
+        stdout,
+    ))
+}
+
+pub(super) struct Spawned {
+    pub child: tokio::process::Child,
+    pub tree: ProcessTree,
+    // Retain the lease through child exit, close it before TempDir cleanup.
+    _lease: Option<fs::File>,
+    pub temp: tempfile::TempDir,
+}
+
+pub(super) fn spawn_process(
+    bun: PathBuf,
+    approval: &Approval,
+    program: &str,
+    input: Option<&str>,
+    stream: bool,
+    profile: Option<&std::path::Path>,
+    runtime: Option<&super::Runtime>,
+) -> Result<Spawned> {
+    let (temp, lease) = if runtime.is_some() {
+        let (temp, lease) = super::snapshots::create()?;
+        (temp, Some(lease))
+    } else {
+        (tempfile::tempdir().map_err(|_| IO)?, None)
+    };
     let root = temp.path().canonicalize().map_err(|_| IO)?;
     let package = root.join("package");
     approval.check(Some(&package))?;
@@ -563,6 +626,31 @@ fn spawn_script_with_bun(
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
+    if let Some(runtime) = runtime {
+        runtime.validate()?;
+        #[cfg(unix)]
+        // SAFETY: after fork only async-signal-safe dup2 calls are made.
+        // Preserve the piped stdout as fd 3 and redirect fd 1 to null stderr
+        // before Bun or any native dependency can write to it.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::dup2(1, 3) < 0 || libc::dup2(2, 1) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        for key in &runtime.env_allow {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        if runtime.inherit_path
+            && let Some(path) = std::env::var_os("PATH")
+        {
+            command.env("PATH", path);
+        }
+    }
     let home = profile.unwrap_or(&root);
     command
         .env("HOME", home)
@@ -571,10 +659,13 @@ fn spawn_script_with_bun(
         .env("TEMP", &root)
         .env("TMP", &root)
         .env("XDG_CONFIG_HOME", home)
+        .env("XDG_DATA_HOME", home)
         .current_dir(&root)
-        .args(["run", "--no-install", "--no-env-file"])
-        .arg(script)
-        .arg(package.join(entry));
+        .args(["run", "--no-install", "--no-env-file"]);
+    if runtime.is_some() {
+        command.arg("--no-orphans");
+    }
+    command.arg(script).arg(package.join(entry));
     if let Some(input) = input {
         let path = root.join("request.json");
         fs::write(&path, input).map_err(|_| IO)?;
@@ -601,31 +692,12 @@ fn spawn_script_with_bun(
             return Err(err);
         }
     };
-    let stdin = child.stdin.take().ok_or(IO)?;
-    let stdout = child.stdout.take();
-    // Keep ownership of the process and snapshot even if the HTTP request
-    // or its response body is dropped. Closing the sender also cancels.
-    let (cancel, cancelled) = oneshot::channel();
-    let done = tokio::spawn(async move {
-        let status = tokio::select! {
-            status = child.wait() => { drop(tree); status },
-            _ = cancelled => {
-                drop(tree);
-                let _ = child.start_kill();
-                child.wait().await
-            }
-        }
-        .map_err(|_| "cannot wait for Bun plugin")?;
-        Ok((status, temp))
-    });
-    Ok((
-        Worker {
-            cancel: Some(cancel),
-            done,
-        },
-        stdin,
-        stdout,
-    ))
+    Ok(Spawned {
+        child,
+        tree,
+        _lease: lease,
+        temp,
+    })
 }
 
 pub(super) async fn invoke_script(
@@ -1050,10 +1122,13 @@ mod tests {
             );
         }
 
-        // 11. World-writable /tmp ancestor rejected when root_stop is "/".
+        // 11. World-writable ancestor rejected when root_stop is "/".
         {
-            let tmp = tempfile::tempdir_in("/tmp").unwrap();
-            let root = tmp.path().canonicalize().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let shared = tmp.path().canonicalize().unwrap().join("shared");
+            fs::create_dir(&shared).unwrap();
+            fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+            let root = shared.join("user");
             write_exec(&root.join("home/.bun/bin/bun"), 0o755);
             let mut cfg = fallback_in(&root);
             cfg.root_stop = PathBuf::from("/");

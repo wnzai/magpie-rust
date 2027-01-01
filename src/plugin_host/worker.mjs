@@ -1,6 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs"
-import { pathToFileURL } from "node:url"
-import { provider } from "./provider.mjs"
+import { load } from "./provider.mjs"
 import { createConnection } from "node:net"
 import { once } from "node:events"
 import { createInterface } from "node:readline"
@@ -83,21 +82,6 @@ function parse(args, input, spec) {
   // JSON Schema plugins own their full validation. Reject missing required fields here.
   if (spec.required?.some(k => !Object.hasOwn(input, k))) throw Error("missing argument")
   return input
-}
-
-async function load(entry, directory, options, client) {
-  const mod = await import(pathToFileURL(entry).href)
-  const d = mod.default
-  const exports = record(d) && ("server" in d || "id" in d || "tui" in d) ? [d] : Object.values(mod)
-  const factories = new Set(exports.map(value => typeof value === "function" ? value : value?.server))
-  const hooks = []
-  for (const init of factories) {
-    if (typeof init === "function") {
-      const input = { ...(client ? { client } : {}), directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
-      hooks.push(await (options === undefined ? init(input) : init(input, structuredClone(options))))
-    }
-  }
-  return hooks
 }
 
 // Keep the MCP result envelope separate from an ordinary JSON return value.
@@ -243,13 +227,7 @@ try {
   const output = request.reuse ? await reuse(hooks, request, directory)
     : request.login !== undefined ? await login(hooks, request)
     : request.authMethods ? authMethods(hooks)
-    : request.provider ? await provider(hooks, request) : await tools(hooks, request, directory)
-  if (output?.loginRequired && request.port) {
-    const socket = createConnection({ host: "127.0.0.1", port: request.port })
-    await once(socket, "connect")
-    socket.end(request.token + "\n" + JSON.stringify({ status: 401 }) + "\n")
-    await once(socket, "finish")
-  }
+    : await tools(hooks, request, directory)
   if (output) writeFileSync(outputPath, JSON.stringify(output))
   process.exit(0)
 } catch {

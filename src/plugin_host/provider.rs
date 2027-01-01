@@ -1,4 +1,8 @@
-use super::{Approval, Named, Registration, Result, registration, worker};
+use super::{
+    Named, Registration, Result, registration,
+    supervisor::{Call, FAILED, PluginSupervisor},
+    worker,
+};
 use crate::share::{constant_time_eq, hash_key};
 use axum::{
     Json, Router,
@@ -12,7 +16,6 @@ use clap::Args;
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, timeout_at},
 };
@@ -66,7 +69,10 @@ fn busy(status: StatusCode) -> Response {
     (status, [(header::RETRY_AFTER, "1")], Json(json!({"error":{"message":"Provider busy, retry later","code":"provider_busy","retryable":true}}))).into_response()
 }
 
+const INVALIDATED: &str = "plugin approval invalidated";
+
 struct Host {
+    supervisor: PluginSupervisor,
     capacity: Capacity,
     options: Options,
     registration: Registration,
@@ -83,10 +89,18 @@ impl Host {
             .is_some_and(|key| constant_time_eq(&hash_key(key), &self.gateway_hash))
     }
 
-    fn request(&self) -> Result<Value> {
+    fn validate(&self) -> Result<()> {
         if registration(&self.options.plugin.name)? != self.registration {
             return Err("plugin approval changed, restart the provider host");
         }
+        self.registration.approval.check(None)
+    }
+
+    fn request(&self) -> Result<Value> {
+        self.validate().map_err(|_| {
+            self.supervisor.invalidate(&self.options.plugin.name);
+            INVALIDATED
+        })?;
         let mut request = json!({"provider":self.options.provider,"timeout":self.options.timeout,"key":self.api_key});
         if self.options.oauth {
             request["alias"] = json!(self.options.plugin.name);
@@ -101,12 +115,21 @@ impl Host {
 
     async fn catalog(&self) -> Result<Value> {
         let request = self.request()?;
-        let data = worker::invoke(
-            &self.registration.approval,
-            request.clone(),
-            self.options.timeout,
-        )
-        .await?;
+        let deadline = Instant::now() + Duration::from_secs(self.options.timeout);
+        let data = timeout_at(deadline, async {
+            self.supervisor
+                .call(
+                    &self.options.plugin.name,
+                    &self.registration,
+                    "providers",
+                    &request,
+                )
+                .await?
+                .receive()
+                .await
+        })
+        .await
+        .map_err(|_| "Bun plugin timed out")??;
         if data["loginRequired"] == true {
             return Err(super::oauth::LOGIN);
         }
@@ -182,6 +205,7 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
         Err(status) => return busy(status),
     };
     match host.catalog().await {
+        Err(INVALIDATED) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(data) => Json(data).into_response(),
         Err(super::oauth::LOGIN) => login_required(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
@@ -259,16 +283,7 @@ async fn generate(
         Protocol::Messages => "messages",
     }] = body;
     let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
-    match forward(
-        &host.registration.approval,
-        request,
-        stream,
-        protocol,
-        permit,
-        deadline,
-    )
-    .await
-    {
+    match forward(&host, request, stream, protocol, permit, deadline).await {
         Ok(response) => response,
         Err(super::oauth::LOGIN) => login_required(),
         Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
@@ -276,160 +291,90 @@ async fn generate(
     }
 }
 
-const FAILED: &str = "provider worker failed";
-
 async fn forward(
-    approval: &Approval,
-    mut request: Value,
+    host: &Host,
+    request: Value,
     stream: bool,
     protocol: Protocol,
     permit: Option<OwnedSemaphorePermit>,
     deadline: Instant,
 ) -> Result<Response> {
-    // Bun and native dependencies may write directly to stdout. Use a
-    // single-use authenticated channel instead of mixing logs with HTTP bytes.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|_| FAILED)?;
-    let token = crate::share::generate_caller_key().map_err(|_| FAILED)?;
-    request["port"] = json!(listener.local_addr().map_err(|_| FAILED)?.port());
-    request["token"] = json!(token);
-    let mut worker = worker::start(approval, request.clone(), deadline).await?;
-    let result = timeout_at(
-        deadline,
-        read_response(&mut worker, listener, &token, stream, protocol, &request),
-    )
-    .await;
-    match result {
-        Ok(Ok(Reply::Stream(reader))) => Ok(stream_response(worker, reader, deadline, permit)),
-        Ok(Ok(Reply::Complete(response))) => {
-            worker.stop().await;
-            Ok(response)
+    timeout_at(deadline, async {
+        let mut call = host
+            .supervisor
+            .call(
+                &host.options.plugin.name,
+                &host.registration,
+                "fetch",
+                &request,
+            )
+            .await?;
+        let reply = call.receive().await?;
+        if reply["loginRequired"] == true {
+            return Err(super::oauth::LOGIN);
         }
-        Ok(Err(error)) => {
-            worker.stop().await;
-            Err(error)
+        let head = &reply["head"];
+        let request = &request;
+        super::oauth::update(request, &head["updatedAuth"])?;
+        let status = head["status"].as_u64().ok_or(FAILED)?;
+        if status == 401 && request["session"].is_object() {
+            return Err(super::oauth::LOGIN);
         }
-        Err(_) => {
-            worker.stop().await;
-            Err("Bun plugin timed out")
-        }
-    }
-}
-
-type Reader = BufReader<tokio::net::TcpStream>;
-enum Reply {
-    Complete(Response),
-    Stream(Reader),
-}
-
-async fn read_response(
-    worker: &mut worker::Worker,
-    listener: tokio::net::TcpListener,
-    token: &str,
-    stream: bool,
-    protocol: Protocol,
-    request: &Value,
-) -> Result<Reply> {
-    let socket = tokio::select! {
-        biased;
-        connection = listener.accept() => connection.map_err(|_|FAILED)?.0,
-        _ = worker.wait() => return Err(FAILED),
-    };
-    drop(listener);
-    let mut reader = BufReader::new(socket);
-    let mut presented = vec![0; token.len() + 1];
-    reader
-        .read_exact(&mut presented)
-        .await
-        .map_err(|_| FAILED)?;
-    if presented.pop() != Some(b'\n')
-        || !constant_time_eq(
-            &hash_key(token),
-            &hash_key(std::str::from_utf8(&presented).map_err(|_| FAILED)?),
-        )
-    {
-        return Err(FAILED);
-    }
-    let mut line = Vec::new();
-    (&mut reader)
-        .take(if request["session"].is_object() {
-            1024 * 1024
-        } else {
-            1024
-        })
-        .read_until(b'\n', &mut line)
-        .await
-        .map_err(|_| FAILED)?;
-    let head: Value = serde_json::from_slice(&line).map_err(|_| FAILED)?;
-    super::oauth::update(request, &head["updatedAuth"])?;
-    let status = head["status"].as_u64().ok_or(FAILED)?;
-    if status == 401 && request["session"].is_object() {
-        return Err(super::oauth::LOGIN);
-    }
-    if (400..=599).contains(&status) {
-        if status == 429 && head["queueWaiting"] == true && trusted_workbuddy_provider(request) {
-            return Ok(Reply::Complete(workbuddy_queue_response()));
-        }
-        return Ok(Reply::Complete(
-            StatusCode::from_u16(status as u16)
+        if (400..=599).contains(&status) {
+            if status == 429 && head["queueWaiting"] == true && trusted_workbuddy_provider(request)
+            {
+                return Ok(workbuddy_queue_response());
+            }
+            return Ok(StatusCode::from_u16(status as u16)
                 .map_err(|_| FAILED)?
-                .into_response(),
-        ));
-    }
-    let mime = if stream {
-        "text/event-stream"
-    } else {
-        "application/json"
-    };
-    if status != 200 || head["type"] != mime {
-        return Err(FAILED);
-    }
-    if !stream {
-        let mut data = Vec::new();
-        reader
-            .take(super::super::LIMIT as u64 + 1)
-            .read_to_end(&mut data)
-            .await
-            .map_err(|_| FAILED)?;
-        if data.len() > super::super::LIMIT || !worker.wait().await?.0.success() {
-            return Err(FAILED);
+                .into_response());
         }
-        let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
-        let valid = match protocol {
-            Protocol::Chat => value["choices"].is_array(),
-            Protocol::Responses => value["object"] == "response",
-            Protocol::Messages => value["type"] == "message" && value["content"].is_array(),
+        let mime = if stream {
+            "text/event-stream"
+        } else {
+            "application/json"
         };
-        if !valid {
+        if status != 200 || head["type"] != mime {
             return Err(FAILED);
         }
-        return Ok(Reply::Complete(Json(value).into_response()));
-    }
-    Ok(Reply::Stream(reader))
+        if !stream {
+            let mut data = Vec::new();
+            while let Some(chunk) = call.chunk().await? {
+                if data.len() + chunk.len() > super::super::LIMIT {
+                    return Err(FAILED);
+                }
+                data.extend(chunk);
+            }
+            let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
+            let valid = match protocol {
+                Protocol::Chat => value["choices"].is_array(),
+                Protocol::Responses => value["object"] == "response",
+                Protocol::Messages => value["type"] == "message" && value["content"].is_array(),
+            };
+            if !valid {
+                return Err(FAILED);
+            }
+            return Ok(Json(value).into_response());
+        }
+        Ok(stream_response(call, deadline, permit))
+    })
+    .await
+    .map_err(|_| "Bun plugin timed out")?
 }
 
 fn stream_response(
-    mut worker: worker::Worker,
-    mut reader: Reader,
+    mut call: Call,
     deadline: Instant,
     permit: Option<OwnedSemaphorePermit>,
 ) -> Response {
-    // Dropping the body on disconnect signals the supervising task.
     let chunks = async_stream::stream! {
         let _permit = permit;
-        let mut buffer = vec![0;16*1024];
         loop {
-            match timeout_at(deadline,reader.read(&mut buffer)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(count)) => yield Ok(Bytes::copy_from_slice(&buffer[..count])),
-                _ => { worker.stop().await; drop(_permit); yield Err(io::Error::other(FAILED)); return; }
+            match timeout_at(deadline,call.chunk()).await {
+                Ok(Ok(None)) => break,
+                Ok(Ok(Some(chunk))) => yield Ok(Bytes::from(chunk)),
+                _ => { drop(call); drop(_permit); yield Err(io::Error::other(FAILED)); return; }
             }
-        }
-        if !matches!(timeout_at(deadline,worker.wait()).await,Ok(Ok((status,_))) if status.success()) {
-            worker.stop().await;
-            drop(_permit);
-            yield Err(io::Error::other(FAILED));
         }
     };
     (
@@ -480,7 +425,9 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
     if report["sha256"] != approval.sha256 {
         return Err("plugin source changed, review it again");
     }
+    super::snapshots::recover()?;
     let host = Arc::new(Host {
+        supervisor: PluginSupervisor::default(),
         capacity: Capacity::from_manifest(&manifest),
         options,
         registration,
@@ -493,7 +440,7 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
     let addr = listener
         .local_addr()
         .map_err(|_| "cannot read local provider address")?;
-    host.catalog().await?;
+    // Authentication and request validation must precede the first Bun launch.
     let app = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))

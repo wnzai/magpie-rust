@@ -20,6 +20,7 @@ fn command(home: &Path) -> Command {
     let bun = std::env::var_os("MAGPIE_TEST_BUN").unwrap();
     cmd.env_clear()
         .env("HOME", home)
+        .env("TMPDIR", home)
         .env("PATH", Path::new(&bun).parent().unwrap())
         .env("MAGPIE_PLUGIN_LOCAL_KEY", "sk-magpie-gateway-test")
         .env("MAGPIE_PLUGIN_API_KEY", "fake-upstream-key")
@@ -202,6 +203,7 @@ async fn provider_host_through_existing_plugin_routes() {
               }
               if (url !== "http://127.0.0.1:1/v1/chat/completions" || (body.model !== "upstream-echo" && body.model !== "upstream-chatfull")) throw Error("bad Chat request")
               console.log("noise")
+              init.signal.addEventListener("abort", () => appendFileSync(MARKER+".aborts", "1"))
               if (body.messages[0].content === "hang") await Bun.sleep(10000)
               if (body.messages[0].content === "fail") return new Response(key,{status:401})
               if (body.stream) {
@@ -365,33 +367,29 @@ async fn provider_host_through_existing_plugin_routes() {
     );
     #[cfg(unix)]
     {
-        let gone = || async {
-            let pid = fs::read_to_string(&marker).unwrap();
-            for _ in 0..25 {
-                let out = Command::new("/bin/ps")
-                    .args(["-p", &pid, "-o", "state="])
-                    .output()
-                    .await
-                    .unwrap();
-                if out.stdout.is_empty() {
-                    return;
+        let aborted = |count| async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fs::metadata(home.join("worker.pid.aborts")).map_or(0, |m| m.len()) < count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            panic!("worker {pid} remained after cancellation");
+            })
+            .await
+            .expect("worker did not receive abort");
         };
         let mut response = direct("demo/echo", "stall", true).await.unwrap();
         assert!(response.chunk().await.unwrap().is_some());
+        let pid = fs::read_to_string(&marker).unwrap();
         drop(response);
-        gone().await;
+        aborted(1).await;
         let response = direct("demo/echo", "stall", true).await.unwrap();
         assert!(response.bytes().await.is_err());
-        gone().await;
+        aborted(2).await;
         assert_eq!(
             direct("demo/echo", "hang", false).await.unwrap().status(),
             StatusCode::GATEWAY_TIMEOUT
         );
-        gone().await;
+        aborted(3).await;
+        assert_eq!(fs::read_to_string(&marker).unwrap(), pid);
     }
     cli(
         home,

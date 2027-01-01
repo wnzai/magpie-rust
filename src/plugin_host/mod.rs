@@ -16,7 +16,9 @@ mod queue;
 mod session;
 mod skill_events;
 mod skills;
+mod snapshots;
 mod source;
+mod supervisor;
 mod unpack;
 mod upgrade;
 mod worker;
@@ -196,9 +198,78 @@ struct Approval {
     sha256: String,
 }
 
+/// Only trusted provider code receives these variables, including any secrets
+/// they contain. This is environment hygiene, not an OS sandbox. PATH needs
+/// separate consent because it also controls executable resolution.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct Runtime {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_rss_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    env_allow: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    inherit_path: bool,
+}
+
+const BAD_ENV: &str = "invalid or reserved plugin runtime.env_allow variable";
+
+impl Runtime {
+    // Check even absent variables. A later restart must not silently enable a
+    // runtime preload, change the trust store or expose host control settings.
+    fn validate(&self) -> Result<()> {
+        for key in &self.env_allow {
+            let name = key.to_ascii_uppercase();
+            let reserved = [
+                "LD_",
+                "DYLD_",
+                "BUN_",
+                "NODE_",
+                "SSL_CERT_",
+                "DENO_",
+                "PYTHON",
+                "RUST",
+                "CARGO",
+                "MAGPIE_",
+            ];
+            if !matches!(name.as_bytes().first(), Some(b'A'..=b'Z' | b'_'))
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || reserved.iter().any(|prefix| name.starts_with(prefix))
+                || matches!(
+                    name.as_str(),
+                    "CURL_CA_BUNDLE"
+                        | "PATH"
+                        | "HOME"
+                        | "USERPROFILE"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_DATA_HOME"
+                        | "XDG_CACHE_HOME"
+                        | "TMPDIR"
+                        | "TEMP"
+                        | "TMP"
+                        | "SYSTEMROOT"
+                        | "COMSPEC"
+                        | "PATHEXT"
+                )
+            {
+                return Err(BAD_ENV);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
+    #[serde(default, skip_serializing_if = "Runtime::is_default")]
+    runtime: Runtime,
     approval: Approval,
     enabled: bool,
     #[serde(default)]
@@ -217,6 +288,29 @@ fn generation() -> Result<Option<u64>> {
 
 type Registry = BTreeMap<String, Registration>;
 const BAD_STATE: &str = "cannot safely access plugin-host.json";
+
+fn private_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(err) = builder.create(dir)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(BAD_STATE);
+    }
+    if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Err(BAD_STATE);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| BAD_STATE)?;
+    }
+    Ok(())
+}
 
 fn state_path() -> Result<PathBuf> {
     let config = paths::config_path().ok_or(BAD_STATE)?;
@@ -237,7 +331,11 @@ fn load(path: &Path) -> Result<Registry> {
         _ => return Err(BAD_STATE),
     }
     let bytes = fs::read(path).map_err(|_| BAD_STATE)?;
-    serde_json::from_slice(&bytes).map_err(|_| BAD_STATE)
+    let entries: Registry = serde_json::from_slice(&bytes).map_err(|_| BAD_STATE)?;
+    for entry in entries.values() {
+        entry.runtime.validate()?;
+    }
+    Ok(entries)
 }
 
 fn edit(path: &Path, command: Command) -> Result<Value> {
@@ -302,6 +400,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             entries.insert(
                 plugin.name.clone(),
                 Registration {
+                    runtime: Runtime::default(),
                     approval,
                     enabled: false,
                     generation: generation()?,
