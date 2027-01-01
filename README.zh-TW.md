@@ -30,7 +30,7 @@
 
 [![Stars](https://img.shields.io/github/stars/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust) [![Release](https://img.shields.io/github/v/release/wnzai/magpie-rust?style=flat-square&labelColor=24292f&color=2563eb)](https://github.com/wnzai/magpie-rust/releases/latest) [![CI](https://img.shields.io/github/actions/workflow/status/wnzai/magpie-rust/ci.yml?style=flat-square&labelColor=24292f&color=16825d)](https://github.com/wnzai/magpie-rust/actions/workflows/ci.yml) [![Downloads](https://img.shields.io/github/downloads/wnzai/magpie-rust/total?style=flat-square&labelColor=24292f&color=485567)](https://github.com/wnzai/magpie-rust/releases) [![License MIT](https://img.shields.io/badge/license-MIT-0B0B0E?style=flat-square&labelColor=24292f)](LICENSE)
 
-**[▶ 模擬一次 429](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-android-v0.14.17-vc64-release.apk)**
+**[▶ 模擬一次 429](https://wnzai.github.io/magpie-rust/?lang=zh-TW#live-demo)** · **[🌐 官網](https://wnzai.github.io/magpie-rust/?lang=zh-TW)** · **[macOS](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-macos-arm64.dmg)** · **[Windows](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-windows-x64.msi)** · **[Linux](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-linux-x64.AppImage)** · **[Android](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-android-v0.14.18-vc65-release.apk)**
 
 **[用 Calc 試跑 MCP](docs/calc-quickstart.md) · [首次使用與系統警告](docs/first-run.md#中文)**
 
@@ -42,7 +42,7 @@ brew trust wnzai/tap &&
 ```
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.17/scripts/install.sh | sh -s -- v0.14.17
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.18/scripts/install.sh | sh -s -- v0.14.18
 ```
 
 ```sh
@@ -191,7 +191,7 @@ cargo test --locked --test magpie_pool group_5xx_failover_requires_idempotency_o
 Windows x64 可下載 CLI ZIP 或桌面版 MSI，安裝前請核對雜湊值。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.17/scripts/install.sh | sh -s -- v0.14.17
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.18/scripts/install.sh | sh -s -- v0.14.18
 ```
 
 ```sh
@@ -213,25 +213,25 @@ magpie-rust up && magpie-rust doctor && magpie-rust quota
 
 </details>
 
-[發行說明](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.17) · [開放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [開放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [參與貢獻](CONTRIBUTING.md) · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
+[發行說明](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.18) · [開放的 Issue](https://github.com/wnzai/magpie-rust/issues) · [開放的 PR](https://github.com/wnzai/magpie-rust/pulls) · [參與貢獻](CONTRIBUTING.md) · **[⭐ 點個 Star](https://github.com/wnzai/magpie-rust)**
 
 ### 🤖 或者，讓 AI Agent 替你裝
 
 > 從 github.com/wnzai/magpie-rust 安裝 magpie-rust（透過 `brew trust wnzai/tap && brew install wnzai/tap/magpie-rust` 或驗證 checksum 的安裝腳本），用 `magpie-rust provider add` 新增我的 Provider，建立一個故障轉移組，用 `magpie-rust claude group/<name>` 綁定我的 Agent，執行 `magpie-rust up` 和 `magpie-rust doctor`，最後在不產生付費請求的前提下顯示 `magpie-rust quota`。
 
-### 下載（v0.14.17）
+### 下載（v0.14.18）
 
 | macOS | Windows | Linux | Android 熔斷端 |
 | :---: | :---: | :---: | :---: |
-| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-android-v0.14.17-vc64-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-android-v0.14.17-vc64-release.apk.sha256) |
-| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-linux-x86_64.tar.gz) · [CLI ARM64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/magpie-rust-linux-arm64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.17/SHA256SUMS.txt) |
+| [`.dmg` arm64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-macos-arm64.dmg) | [`.msi`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-windows-x64.msi) · [`.exe`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-windows-x64.exe) | [`.AppImage`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-linux-x64.AppImage) · [`.deb`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-desktop-linux-x64.deb) | [`.apk`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-android-v0.14.18-vc65-release.apk) · [`.sha256`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-android-v0.14.18-vc65-release.apk.sha256) |
+| [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-macos-arm64.tar.gz) · [CLI x86_64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-macos-x86_64.tar.gz) | [CLI `.zip`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-windows-x86_64.zip) | [CLI `.tar.gz`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-linux-x86_64.tar.gz) · [CLI ARM64](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/magpie-rust-linux-arm64.tar.gz) | [`SHA256SUMS.txt`](https://github.com/wnzai/magpie-rust/releases/download/v0.14.18/SHA256SUMS.txt) |
 
 > [!IMPORTANT]
 > **macOS 桌面版** · 在 macOS 上，先對照同版本的 `SHA256SUMS.txt` 核對 DMG 的 SHA-256。DMG 未簽署。掛載後，對其中的 `.app` 執行 `codesign --verify --deep --strict`。應用程式和兩個執行檔僅有 ad-hoc 臨時簽章，未使用 Apple Developer ID 簽署，也未經 Apple 公證。臨時簽章無法證明開發者身分，也無法保證 Gatekeeper 允許啟動。
 >
 > 腳本會在掛載前對照 `SHA256SUMS.txt` 核對 DMG，並保留現有設定。詳見 [macOS 驗證步驟](docs/deployment.md#macos-desktop-dmg)。
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.17/scripts/install.sh | sh -s -- --desktop v0.14.17
+> curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.18/scripts/install.sh | sh -s -- --desktop v0.14.18
 > ```
 
 > [!TIP]
@@ -292,7 +292,7 @@ cargo build --release --locked
 Linux x86_64 和 macOS arm64 可以安裝 [GitHub Release](https://github.com/wnzai/magpie-rust/releases) 預編譯版本，腳本會驗證 `.sha256` 後裝到 `~/.local/bin`：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.17/scripts/install.sh | sh -s -- v0.14.17  # 指定版本
+curl -fsSL https://raw.githubusercontent.com/wnzai/magpie-rust/v0.14.18/scripts/install.sh | sh -s -- v0.14.18  # 指定版本
 ```
 
 如果提示 `~/.local/bin` 不在 `PATH` 中，按提示執行那行 `export PATH=...`。
@@ -334,7 +334,7 @@ Magpie-Rust 桌面版（`app/`，Tauri 2）包裝同一個 `magpie-rust` 執行�
 
 <sub>Magpie-Rust 桌面版 v0.12.3 真實介面（以模擬狀態資料渲染，並非真實付費呼叫）：可逆的用戶端接線、容錯移轉紀錄、依任務預算與本機攔截的請求。</sub>
 
-[Magpie-Rust Desktop v0.14.17](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.17) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
+[Magpie-Rust Desktop v0.14.18](https://github.com/wnzai/magpie-rust/releases/tag/v0.14.18) · macOS arm64 (`.dmg`) · Windows x64 (`.msi`, `.exe`) · Linux x64 (`.AppImage`, `.deb`)
 
 詳見 [macOS 驗證步驟](docs/deployment.md#macos-desktop-dmg)。 Windows 安裝檔未簽署，SmartScreen 可能會顯示警告。本機建置：
 
