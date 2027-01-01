@@ -5,6 +5,14 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.17] - 2027-01-01
+
+### Fixed
+
+- If your port is busy, Magpie checks that it can bind to another port before suggesting it. The command keeps your original subcommand and quotes the address so you can paste it into zsh.
+- If a request contains invalid UTF-8 or broken JSON, the error tells you what to fix before trying again.
+- If JSON goes deeper than the existing 127-level limit on `/v1/responses`, the error now tells you the limit. Messages and Chat still pass deeply nested requests through unchanged.
+
 ## [0.14.16] - 2027-01-01
 
 ### Fixed
