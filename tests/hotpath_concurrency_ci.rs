@@ -253,6 +253,177 @@ const RESPONSES_SSE_WITH_TOOLS: &[u8] = concat!(
 )
 .as_bytes();
 
+#[tokio::test]
+async fn openai_cached_input_with_zero_write_ttls_is_billed_once() {
+    async fn chat(Json(body): Json<Value>) -> axum::response::Response {
+        let usage = json!({
+            "prompt_tokens":1_000_000, "completion_tokens":0,
+            "prompt_tokens_details":{"cached_tokens":500_000},
+            "cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}
+        });
+        let response = json!({"model":"gpt-5","choices":[],"usage":usage});
+        if body["stream"] != true {
+            return Json(response).into_response();
+        }
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            format!("data: {finish}\r\n\r\ndata: {response}\r\n\r\ndata: [DONE]\r\n\r\n"),
+        )
+            .into_response()
+    }
+    let app = Router::new().route("/v1/chat/completions", post(chat));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let gw = TestGateway::start(
+        dir.path(),
+        &[
+            "--upstream",
+            &format!("http://{addr}"),
+            "--openai-api-key",
+            "sk-ci-openai",
+            "--duplicate-window-ms",
+            "0",
+        ],
+    )
+    .await;
+    let client = http_client();
+    for stream in [false, true] {
+        let body = json!({
+            "model":"gpt-5","stream":stream,"messages":[{"role":"user","content":"hello"}]
+        });
+        let response = client
+            .post(gw.url("/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(response.contains("[DONE]"), stream);
+    }
+    let status: Value = client
+        .get(gw.url("/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["usage_ledger"]["totals"]["requests"], 2);
+    let rows = fs::read_to_string(config_dir(dir.path()).join("usage.jsonl")).unwrap();
+    assert_eq!(rows.lines().count(), 2);
+    for line in rows.lines() {
+        let row: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["input_tokens"], 1_000_000);
+        assert_eq!(row["cache_read_tokens"], 500_000);
+        assert_eq!(row["cache_write_tokens"], 0);
+        assert_eq!(row["cost_usd"], 0.6875);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_hourly_cache_json_and_fragmented_sse_agree() {
+    async fn messages(Json(body): Json<Value>) -> axum::response::Response {
+        let mut usage = json!({
+            "input_tokens": 10, "output_tokens": 0,
+            "cache_creation": {"ephemeral_5m_input_tokens":20, "ephemeral_1h_input_tokens":30}
+        });
+        if body["messages"][0]["content"] == "with total" {
+            usage["cache_creation_input_tokens"] = json!(50);
+        }
+        let message = json!({
+            "type":"message", "role":"assistant", "model":"claude-sonnet-4-6",
+            "content":[], "usage":usage
+        });
+        if body["stream"] != true {
+            return Json(message).into_response();
+        }
+        let start = json!({"type":"message_start","message":message});
+        let delta = json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}});
+        let stop = json!({"type":"message_stop"});
+        let data = format!("data: {start}\r\n\r\ndata: {delta}\r\n\r\ndata: {stop}\r\n\r\n");
+        let chunks = data
+            .as_bytes()
+            .chunks(7)
+            .map(|b| Ok::<_, std::io::Error>(Bytes::copy_from_slice(b)))
+            .collect::<Vec<_>>();
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(futures_util::stream::iter(chunks)),
+        )
+            .into_response()
+    }
+    let app = Router::new().route("/v1/messages", post(messages));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let gw = TestGateway::start(
+        dir.path(),
+        &[
+            "--upstream",
+            &format!("http://{addr}"),
+            "--anthropic-api-key",
+            "sk-ci-claude",
+            "--duplicate-window-ms",
+            "0",
+        ],
+    )
+    .await;
+    let client = http_client();
+    for stream in [false, true] {
+        for content in ["with total", "without total"] {
+            let body = json!({
+                "model":"claude-sonnet-4-6", "max_tokens":128, "stream":stream,
+                "messages":[{"role":"user","content":content}]
+            });
+            let response = client
+                .post(gw.url("/v1/messages"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("ephemeral_1h_input_tokens")
+            );
+        }
+    }
+    let status: Value = client
+        .get(gw.url("/api/status?flush=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let totals = &status["usage_ledger"]["totals"];
+    assert_eq!(totals["requests"], 4);
+    assert_eq!(totals["input_tokens"], 240);
+    assert_eq!(totals["cache_write_tokens"], 200);
+    assert_eq!(totals["cache_write_1h_tokens"], 120);
+    assert!(
+        (totals["cost_usd"].as_f64().unwrap() - 4.0 * (10.0 + 20.0 * 1.25 + 30.0 * 2.0) * 3e-6)
+            .abs()
+            < 1e-12
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hotpath_72_concurrent_mixed_protocol_sse_and_exact_ledger_accounting() {
     let upstream_chat_hits = Arc::new(AtomicUsize::new(0));

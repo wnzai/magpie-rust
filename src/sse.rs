@@ -909,6 +909,14 @@ impl<'de> de::Deserialize<'de> for NonNullFlag {
 
 struct LenientUsageDetails(Option<RawUsageDetails>);
 
+// Failed JSON responses also carry billable counters. A malformed TTL must
+// not discard the other counters in the same usage object.
+pub(crate) fn deserialize_cache_creation<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RawUsageDetails>, D::Error> {
+    <LenientUsageDetails as de::Deserialize>::deserialize(deserializer).map(|v| v.0)
+}
+
 impl<'de> de::Deserialize<'de> for LenientUsageDetails {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
@@ -943,15 +951,24 @@ impl<'de> de::Deserialize<'de> for LenientUsageDetails {
                 Ok(LenientUsageDetails(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut cached_tokens = None;
+                let mut details = RawUsageDetails::default();
                 while let Some(key) = map.next_key::<Key<'de>>()? {
-                    if key.as_ref() == "cached_tokens" {
-                        cached_tokens = map.next_value::<LenientU64>()?.0;
-                    } else {
-                        let _ = map.next_value::<StrictIgnored>()?;
+                    match key.as_ref() {
+                        "cached_tokens" => {
+                            details.cached_tokens = map.next_value::<LenientU64>()?.0
+                        }
+                        "ephemeral_5m_input_tokens" => {
+                            details.ephemeral_5m_input_tokens = map.next_value::<LenientU64>()?.0
+                        }
+                        "ephemeral_1h_input_tokens" => {
+                            details.ephemeral_1h_input_tokens = map.next_value::<LenientU64>()?.0
+                        }
+                        _ => {
+                            let _ = map.next_value::<StrictIgnored>()?;
+                        }
                     }
                 }
-                Ok(LenientUsageDetails(Some(RawUsageDetails { cached_tokens })))
+                Ok(LenientUsageDetails(Some(details)))
             }
         }
         deserializer.deserialize_any(V)
@@ -1004,6 +1021,9 @@ impl<'de> de::Deserialize<'de> for LenientRawUsage {
                             u.completion_tokens = map.next_value::<LenientU64>()?.0;
                         }
                         "total_tokens" => u.total_tokens = map.next_value::<LenientU64>()?.0,
+                        "cache_creation" => {
+                            u.cache_creation = map.next_value::<LenientUsageDetails>()?.0
+                        }
                         "cache_creation_input_tokens" => {
                             u.cache_creation_input_tokens = map.next_value::<LenientU64>()?.0;
                         }
@@ -2300,6 +2320,57 @@ fn finish_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn messages_merge_cache_ttls_across_fragmented_crlf() {
+        for total in ["", r#""cache_creation_input_tokens":50,"#] {
+            let wire = format!(
+                "event: message_start\r\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{{total}\"input_tokens\":10,\"cache_creation\":{{\"ephemeral_5m_input_tokens\":20}}}}}}}}\r\n\r\n\
+                event: message_delta\r\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":7,\"cache_creation\":{{\"ephemeral_1h_input_tokens\":30}}}}}}\r\n\r\n\
+                event: message_stop\r\ndata: {{\"type\":\"message_stop\"}}\r\n\r\n"
+            );
+            let chunks = wire
+                .as_bytes()
+                .chunks(1)
+                .map(|b| Ok(Bytes::copy_from_slice(b)));
+            let stream = validated(futures_util::stream::iter(chunks), Mode::Messages, |e| {
+                panic!("{e}")
+            });
+            pin_mut!(stream);
+            let mut t = Tokens::default();
+            while let Some(c) = stream.next().await {
+                t.update(c.unwrap().tokens);
+            }
+            assert_eq!(
+                (t.input(), t.output(), t.cache_write(), t.cache_write_1h()),
+                (Some(60), Some(7), Some(50), 30)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_alloc_scanner_cache_creation_matches_json() {
+        for data in [
+            r#"{"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":30}}}"#,
+            r#"{"usage":{"input_tokens":10,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":30}}}"#,
+            r#"{"message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":18446744073709551615}}}}"#,
+            r#"{"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":-1,"ephemeral_1h_input_tokens":"30","extra":{"ephemeral_1h_input_tokens":40}},"prompt_tokens_details":{"ephemeral_1h_input_tokens":60}}}"#,
+            r#"{"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":18446744073709551616,"ephemeral_1h_input_tokens":2}}}"#,
+        ] {
+            let t = serde_json::from_str::<MessagesChunkScan>(data)
+                .unwrap()
+                .tokens();
+            let expected = Tokens::from_json(&serde_json::from_str(data).unwrap());
+            assert_eq!(
+                (t.input(), t.cache_write(), t.cache_write_1h()),
+                (
+                    expected.input(),
+                    expected.cache_write(),
+                    expected.cache_write_1h()
+                )
+            );
+        }
+    }
 
     #[tokio::test]
     async fn default_mode_drops_large_undelimited_tail_on_eof() {

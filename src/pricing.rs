@@ -43,21 +43,23 @@ impl ModelPrice {
         output_tokens: u64,
         cache_read_tokens: u64,
         cache_write_tokens: u64,
-        read_multiplier: f64,
-        write_multiplier: f64,
+        cache_write_1h_tokens: u64,
+        (read_multiplier, write_multiplier, hour_multiplier): (f64, f64, f64),
     ) -> (f64, f64) {
         if cache_read_tokens == 0 && cache_write_tokens == 0 {
             return (self.cost_usd(input_tokens, output_tokens), 0.0);
         }
         let read_tok = cache_read_tokens.min(input_tokens);
         let write_tok = cache_write_tokens.min(input_tokens.saturating_sub(read_tok));
+        let hour_tok = cache_write_1h_tokens.min(write_tok);
         let uncached_input = input_tokens
             .saturating_sub(read_tok)
             .saturating_sub(write_tok);
         let baseline_input_cost = (input_tokens as f64 / 1_000_000.0) * self.input_per_m;
         let actual_input_cost = ((uncached_input as f64
             + (read_tok as f64) * read_multiplier
-            + (write_tok as f64) * write_multiplier)
+            + (write_tok.saturating_sub(hour_tok) as f64) * write_multiplier
+            + (hour_tok as f64) * hour_multiplier)
             / 1_000_000.0)
             * self.input_per_m;
         let output_cost = (output_tokens as f64 / 1_000_000.0) * self.output_per_m;
@@ -66,8 +68,8 @@ impl ModelPrice {
     }
 }
 
-/// Returns `(cache_read_multiplier, cache_write_multiplier)` relative to standard input token price.
-pub fn cache_multipliers(provider: &str, model: Option<&str>) -> (f64, f64) {
+/// Returns read, default write and one-hour write multipliers relative to standard input token price.
+pub fn cache_multipliers(provider: &str, model: Option<&str>) -> (f64, f64, f64) {
     let bare = model
         .unwrap_or_default()
         .rsplit_once('/')
@@ -75,25 +77,25 @@ pub fn cache_multipliers(provider: &str, model: Option<&str>) -> (f64, f64) {
         .to_ascii_lowercase();
     let prov = provider.to_ascii_lowercase();
     if bare.starts_with("claude") || prov.contains("anthropic") || prov.contains("claude") {
-        // Anthropic prompt caching: 0.1x on cache read, 1.25x on 5m cache write.
-        (0.10, 1.25)
+        // Anthropic prompt caching: 0.1x on cache read, 1.25x on 5m writes, 2x on 1h writes.
+        (0.10, 1.25, 2.0)
     } else if bare.starts_with("deepseek") || prov.contains("deepseek") {
         // DeepSeek context caching: 0.1x on cache hit, 1.0x on cache miss.
-        (0.10, 1.0)
+        (0.10, 1.0, 1.0)
     } else if bare.starts_with("gemini") || prov.contains("gemini") {
         // Google Gemini context caching: 0.25x on cached read, 1.0x on standard write.
-        (0.25, 1.0)
+        (0.25, 1.0, 1.0)
     } else if bare.starts_with("gpt-5") || bare.contains("codex") {
         // OpenAI GPT-5 / Codex cached input: 0.1x on cache hit.
-        (0.10, 1.0)
+        (0.10, 1.0, 1.0)
     } else if bare.starts_with("gpt-4.1") {
         // OpenAI GPT-4.1 cached input: 0.25x on cache hit.
-        (0.25, 1.0)
+        (0.25, 1.0, 1.0)
     } else if bare.starts_with("gpt-4o") || bare.starts_with("o3") || bare.starts_with("o4") {
         // OpenAI GPT-4o / o3 / o4-mini cached input: 0.5x on cache hit.
-        (0.50, 1.0)
+        (0.50, 1.0, 1.0)
     } else {
-        (0.10, 1.0)
+        (0.10, 1.0, 1.0)
     }
 }
 
@@ -586,6 +588,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hourly_cache_pricing_follows_claude_and_auth_overrides() {
+        let model = Some("claude-sonnet-4-6");
+        let price = resolve_price(&BTreeMap::new(), "anthropic", model).unwrap();
+        let rates = cache_multipliers("anthropic", model);
+        for (hour, cost) in [
+            (0, 3.75),
+            (500_000, 4.875),
+            (1_000_000, 6.0),
+            (u64::MAX, 6.0),
+        ] {
+            assert_eq!(
+                price.cost_with_cache(1_000_000, 0, 0, 1_000_000, hour, rates),
+                (cost, 0.0)
+            );
+        }
+        for (provider, name) in [("openai", "gpt-5"), ("gemini", "gemini-2.5-pro")] {
+            assert_eq!(
+                price.cost_with_cache(
+                    1_000_000,
+                    0,
+                    0,
+                    1_000_000,
+                    1_000_000,
+                    cache_multipliers(provider, Some(name))
+                ),
+                (3.0, 0.0)
+            );
+        }
+        for provider in ["sub2", "lumina"] {
+            assert!(resolve_price_for_auth(&BTreeMap::new(), provider, model, true).is_none());
+            let overrides = BTreeMap::from([(
+                format!("{provider}/claude-sonnet-4-6"),
+                ModelPrice {
+                    input_per_m: 7.0,
+                    output_per_m: 9.0,
+                },
+            )]);
+            let p = resolve_price_for_auth(&overrides, provider, model, true).unwrap();
+            assert_eq!(
+                p.cost_with_cache(
+                    1_000_000,
+                    0,
+                    0,
+                    1_000_000,
+                    1_000_000,
+                    cache_multipliers(provider, model)
+                ),
+                (14.0, 0.0)
+            );
+        }
+    }
+
+    #[test]
     fn resolves_overrides_exact_dated_and_local_prices() {
         let mut overrides = BTreeMap::new();
         overrides.insert(
@@ -633,20 +688,20 @@ mod tests {
         // Anthropic Claude Sonnet 4.6: $3/M input, $15/M output; 0.1x cache read, 1.25x cache write.
         let sonnet =
             resolve_price(&BTreeMap::new(), "anthropic", Some("claude-sonnet-4-6")).unwrap();
-        let (rm, wm) = cache_multipliers("anthropic", Some("claude-sonnet-4-6"));
-        assert_eq!((rm, wm), (0.10, 1.25));
+        let rates = cache_multipliers("anthropic", Some("claude-sonnet-4-6"));
+        assert_eq!(rates, (0.10, 1.25, 2.0));
 
         // 10k uncached + 80k cache read + 10k cache write = 100k total input, 2k output.
         // Input: (10k + 80k*0.10 + 10k*1.25)/1M * $3 = 30.5k/1M * $3 = $0.0915
         // Output: 2k/1M * $15 = $0.0300 -> Total = $0.1215
         // Baseline input: 100k/1M * $3 = $0.3000 -> Saved = $0.2085
-        let (cost, saved) = sonnet.cost_with_cache(100_000, 2_000, 80_000, 10_000, rm, wm);
+        let (cost, saved) = sonnet.cost_with_cache(100_000, 2_000, 80_000, 10_000, 0, rates);
         assert!((cost - 0.1215).abs() < 1e-12, "cost={cost}");
         assert!((saved - 0.2085).abs() < 1e-12, "saved={saved}");
 
         // Pure cache creation (no cache read): 10k uncached + 10k cache write = 20k total input.
         // Actual input: (10k + 10k*1.25)/1M * $3 = $0.0675 (surcharge vs $0.0600 baseline; saved = 0).
-        let (write_cost, write_saved) = sonnet.cost_with_cache(20_000, 0, 0, 10_000, rm, wm);
+        let (write_cost, write_saved) = sonnet.cost_with_cache(20_000, 0, 0, 10_000, 0, rates);
         assert!(
             (write_cost - 0.0675).abs() < 1e-12,
             "write_cost={write_cost}"
@@ -654,14 +709,17 @@ mod tests {
         assert_eq!(write_saved, 0.0);
 
         // OpenAI GPT-5 cached input: 0.10x read, 1.0x write.
-        let (oai_rm, oai_wm) = cache_multipliers("openai", Some("gpt-5.2"));
-        assert_eq!((oai_rm, oai_wm), (0.10, 1.0));
+        let oai_rates = cache_multipliers("openai", Some("gpt-5.2"));
+        assert_eq!(oai_rates, (0.10, 1.0, 1.0));
         // Gemini cached input: 0.25x read, 1.0x write.
         assert_eq!(
             cache_multipliers("gemini", Some("gemini-2.5-pro")),
-            (0.25, 1.0)
+            (0.25, 1.0, 1.0)
         );
         // GPT-4o cached input: 0.50x read, 1.0x write.
-        assert_eq!(cache_multipliers("openai", Some("gpt-4o")), (0.50, 1.0));
+        assert_eq!(
+            cache_multipliers("openai", Some("gpt-4o")),
+            (0.50, 1.0, 1.0)
+        );
     }
 }
