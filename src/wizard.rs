@@ -590,8 +590,10 @@ pub fn run_with_io(
                 defaults.push(*name);
             }
         }
+        // With no client detected, default to `none` so pressing Enter never writes
+        // config for an agent that is not installed.
         let default_str = if defaults.is_empty() {
-            "claude".to_owned()
+            "none".to_owned()
         } else {
             defaults.join(",")
         };
