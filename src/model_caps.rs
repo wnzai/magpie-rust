@@ -235,6 +235,60 @@ impl ModelCaps {
     }
 }
 
+/// The five `output_config.effort` levels of a Claude that thinks adaptively.
+pub(crate) const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Opus 4.6 and Sonnet 4.6 think adaptively but have no `xhigh`, which
+/// arrived with Claude 4.7.
+const CLAUDE_46_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
+
+/// How a Claude model takes a reasoning level on Anthropic Messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeThinking {
+    /// `thinking: {type: "adaptive"}` with the level in
+    /// `output_config.effort`, one of these. Claude 4.6 and later refuse or
+    /// deprecate `budget_tokens`.
+    Adaptive(&'static [&'static str]),
+    /// `thinking: {type: "enabled", budget_tokens}`: Claude before 4.6.
+    Budget,
+}
+
+/// Family and version of a Claude model however a relay or provider names
+/// it: `claude-opus-5-5`, `lumina/claude-opus-5-5`, `opus-5.5`,
+/// `anthropic.claude-sonnet-4-6-v1:0`, `claude-sonnet-4-6@20260101`,
+/// `claude-opus-5-5-20260401`, or the older `claude-3-7-sonnet`. None for a
+/// name that is not read as a Claude.
+pub(crate) fn claude_version(model: &str) -> Option<(u32, u32)> {
+    static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?:^|[^a-z0-9])(?:claude-)?(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9]|$)|claude-(\d)(?:[-.](\d))?-(?:opus|sonnet|haiku)",
+        )
+        .expect("static Claude model pattern")
+    });
+    let lower = model.to_ascii_lowercase();
+    let caps = LINE.captures(&lower)?;
+    let (major, minor) = match (caps.get(1), caps.get(3)) {
+        (Some(major), _) => (major, caps.get(2)),
+        (None, Some(major)) => (major, caps.get(4)),
+        (None, None) => return None,
+    };
+    let major = major.as_str().parse().ok()?;
+    let minor = minor.map_or(Some(0), |m| m.as_str().parse().ok())?;
+    Some((major, minor))
+}
+
+/// How the Claude named by `model` takes reasoning, from Anthropic's model
+/// documentation; None when `model` is not read as a Claude, whose levels
+/// only its catalog can tell.
+pub(crate) fn claude_thinking(model: &str) -> Option<ClaudeThinking> {
+    Some(match claude_version(model)? {
+        (4, 6) => ClaudeThinking::Adaptive(&CLAUDE_46_EFFORTS),
+        (major, minor) if major > 4 || (major == 4 && minor > 6) => {
+            ClaudeThinking::Adaptive(&CLAUDE_EFFORTS)
+        }
+        _ => ClaudeThinking::Budget,
+    })
+}
+
 pub(crate) fn publish_efforts(row: &mut Value, levels: &[impl Serialize]) {
     row["reasoning"] = json!(true);
     row["reasoning_levels"] = json!(levels);
@@ -249,6 +303,42 @@ pub(crate) fn publish_efforts(row: &mut Value, levels: &[impl Serialize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_thinking_reads_every_spelling_of_a_model_name() {
+        for (model, version) in [
+            ("claude-opus-5-5", (5, 5)),
+            ("lumina/claude-opus-5-5", (5, 5)),
+            ("opus-5.5", (5, 5)),
+            ("claude-sonnet-4-6@20260101", (4, 6)),
+            ("anthropic.claude-haiku-4-5-20251001-v1:0", (4, 5)),
+            ("claude-opus-5", (5, 0)),
+            ("claude-fable-5-2", (5, 2)),
+            ("claude-3-7-sonnet-latest", (3, 7)),
+            ("CLAUDE-SONNET-5-5", (5, 5)),
+        ] {
+            assert_eq!(claude_version(model), Some(version), "{model}");
+        }
+        for model in ["gpt-6.1", "deepseek-flash", "glm-5.4", "magnum-opus"] {
+            assert_eq!(claude_thinking(model), None, "{model}");
+        }
+        assert_eq!(
+            claude_thinking("claude-opus-4-6"),
+            Some(ClaudeThinking::Adaptive(&CLAUDE_46_EFFORTS))
+        );
+        assert_eq!(
+            claude_thinking("sub2/claude-opus-4-7"),
+            Some(ClaudeThinking::Adaptive(&CLAUDE_EFFORTS))
+        );
+        assert_eq!(
+            claude_thinking("claude-sonnet-4-5"),
+            Some(ClaudeThinking::Budget)
+        );
+        assert_eq!(
+            claude_thinking("claude-3-7-sonnet"),
+            Some(ClaudeThinking::Budget)
+        );
+    }
 
     #[test]
     fn reads_the_original_catalog_shape() {

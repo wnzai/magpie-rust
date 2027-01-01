@@ -1,6 +1,19 @@
 use super::*;
 use tokio::sync::mpsc;
 
+/// A message with every prompt cache mark taken out.
+fn without_cache_marks(message: &Value) -> Value {
+    let mut message = message.clone();
+    if let Some(blocks) = message["content"].as_array_mut() {
+        for block in blocks {
+            if let Some(block) = block.as_object_mut() {
+                block.remove("cache_control");
+            }
+        }
+    }
+    message
+}
+
 async fn fixture(args: &[&str]) -> (Gateway, mpsc::UnboundedReceiver<Value>) {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
@@ -82,7 +95,14 @@ async fn large_completed_responses_support_independent_branches() {
             send(&g, "follow", Some(&child), false, None).await;
             let follow = rx.recv().await.unwrap();
             assert_eq!(follow.as_array().unwrap().len(), 5);
-            assert!(follow.as_array().unwrap()[..3] == msgs.as_array().unwrap()[..]);
+            // The history is sent again unchanged; only the prompt cache
+            // mark moves on to the new last block.
+            assert!(
+                follow.as_array().unwrap()[..3]
+                    .iter()
+                    .map(without_cache_marks)
+                    .eq(msgs.as_array().unwrap().iter().map(without_cache_marks))
+            );
             assert_eq!(
                 follow[3]["content"][0]["text"],
                 child.replace("msg_", "answer")
