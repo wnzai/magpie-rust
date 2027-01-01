@@ -280,6 +280,7 @@ pub(crate) fn preflight_atomic_write(path: &Path) -> io::Result<ResolvedFile> {
 
 /// Stage the replacement beside the final target. Keep the caller's mode policy
 /// for ordinary files and preserve the target's permissions for linked files.
+#[allow(dead_code)]
 pub(crate) fn prepare_write(
     path: &Path,
     data: &[u8],
