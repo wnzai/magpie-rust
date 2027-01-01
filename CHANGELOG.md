@@ -5,12 +5,23 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.16] - 2027-01-01
+
+### Fixed
+
+- Some providers return HTTP 200 even when the request failed. Magpie now counts these replies as failures and keeps any input and output tokens the provider reported. Earlier records stay unchanged. 升级前记录的 HTTP 200 包装错误不会重新计算，之后的才会计为失败。
+- If a provider is overloaded, Magpie can try another account before streaming starts. If the request itself is invalid or exceeds the context window, you get the original error without spending another account’s quota.
+- Large replies and compressed requests work across more clients. A slow stream has a separate idle timeout, and a busy model no longer puts unrelated models on hold.
+
 ### Added
 
+- Connect an API key in one step, test the provider and choose a single account or a group from the redesigned dashboard.
+- Use Codex with Chat providers and continue a conversation with its previous response ID. Claude and Codex can also use models from local plugins.
 - Route enabled [local provider plugins](docs/plugin-provider-host.md) through the main gateway and groups with optional `@provider#slot` selection. Login supports conditional prompts, API keys and session file imports. On an upstream 401 the host can rotate the rejected OAuth token and retry once.
 
 ### Changed
 
+- Claude one-hour cache writes are shown separately and priced at twice the normal input rate. See the [upgrade notes](docs/releases/v0.14.16.md).
 - Reading a legacy plugin credential migrates it atomically into version 2 under `accounts[provider]`, retaining the approved digest, profile, plugin fields and Unix 0600 permissions. Older releases cannot read version 2. Before downgrading, restore a private pre-upgrade backup or sign in again on the older release.
 - Caller session and agent headers remain available to plugin hooks and only reach the upstream when explicitly set by the plugin. Non-string header values are ignored.
 
