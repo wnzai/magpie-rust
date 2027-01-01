@@ -2052,8 +2052,16 @@ fn up_listen_flag_precedence_and_port_conflict_commands() {
     let _port_lock = PORT_ALLOC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
 
-    // Hold 3 distinct ports simultaneously so they don't collide.
-    let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+    // Reserve both the configured port and its neighbor. Other processes can
+    // also occupy later ports, so check the actual suggestion in each output.
+    let (blocker, _neighbor) = (0..64)
+        .find_map(|_| {
+            let first = TcpListener::bind("127.0.0.1:0").unwrap();
+            let next = first.local_addr().unwrap().port().checked_add(1)?;
+            let second = TcpListener::bind(("127.0.0.1", next)).ok()?;
+            Some((first, second))
+        })
+        .expect("two adjacent loopback ports");
     let busy_addr = blocker.local_addr().unwrap();
     let busy_str = busy_addr.to_string();
 
@@ -2093,30 +2101,30 @@ fn up_listen_flag_precedence_and_port_conflict_commands() {
     );
     assert!(init_out.status.success());
 
-    let expected_alt = format!(
-        "127.0.0.1:{}",
-        if busy_addr.port() < u16::MAX {
-            busy_addr.port() + 1
+    let check_hint = |output: &str| {
+        let arg = output
+            .split_once("`magpie-rust up --listen ")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .unwrap_or_else(|| panic!("missing up command: {output}"))
+            .0;
+        let addr = if cfg!(windows) {
+            arg
         } else {
-            8788
-        }
-    );
+            arg.strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("unquoted address: {arg}"))
+        };
+        let suggested: std::net::SocketAddr = addr.parse().unwrap();
+        assert_eq!(suggested.ip(), busy_addr.ip());
+        assert!((2..=32).contains(&suggested.port().saturating_sub(busy_addr.port())));
+        TcpListener::bind(suggested).expect("suggested port must be bindable");
+    };
 
     // 1. Port occupied -> `up` stderr and `doctor` both suggest copy-pasteable `magpie-rust up --listen ...`.
     let up_conflict = run_cmd(&[], &["up"]);
     assert!(!up_conflict.status.success());
     let up_stderr = String::from_utf8_lossy(&up_conflict.stderr);
-    assert!(
-        up_stderr.contains(&format!(
-            "magpie-rust up --listen {}",
-            if cfg!(windows) {
-                expected_alt.clone()
-            } else {
-                format!("'{expected_alt}'")
-            }
-        )),
-        "expected runnable `magpie-rust up --listen` hint in stderr, got:\n{up_stderr}"
-    );
+    check_hint(&up_stderr);
 
     let doc_out = run_cmd(&[], &["doctor"]);
     assert!(
@@ -2124,17 +2132,7 @@ fn up_listen_flag_precedence_and_port_conflict_commands() {
         "doctor should exit non-zero on port conflict (✗ error)"
     );
     let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
-    assert!(
-        doc_stdout.contains(&format!(
-            "magpie-rust up --listen {}",
-            if cfg!(windows) {
-                expected_alt.clone()
-            } else {
-                format!("'{expected_alt}'")
-            }
-        )),
-        "expected runnable `magpie-rust up --listen` hint in doctor, got:\n{doc_stdout}"
-    );
+    check_hint(&doc_stdout);
 
     // 2. `--listen` flag overrides BOTH `MAGPIE_RUST_LISTEN` env var and config file.
     let up_flag = run_cmd(
