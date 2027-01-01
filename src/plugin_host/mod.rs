@@ -17,6 +17,7 @@ mod session;
 mod skill_events;
 mod skills;
 mod source;
+mod supervisor;
 mod unpack;
 mod upgrade;
 mod worker;
@@ -196,9 +197,33 @@ struct Approval {
     sha256: String,
 }
 
+/// Only trusted provider code receives these variables, including any secrets
+/// they contain. This is environment hygiene, not an OS sandbox. PATH needs
+/// separate consent because it also controls executable resolution.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct Runtime {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_rss_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    env_allow: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    inherit_path: bool,
+}
+
+impl Runtime {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
+    #[serde(default, skip_serializing_if = "Runtime::is_default")]
+    runtime: Runtime,
     approval: Approval,
     enabled: bool,
     #[serde(default)]
@@ -302,6 +327,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             entries.insert(
                 plugin.name.clone(),
                 Registration {
+                    runtime: Runtime::default(),
                     approval,
                     enabled: false,
                     generation: generation()?,

@@ -1,5 +1,19 @@
-import { createConnection } from "node:net"
-import { once } from "node:events"
+import { pathToFileURL } from "node:url"
+
+export async function load(entry, directory, options, client) {
+  const mod = await import(pathToFileURL(entry).href)
+  const d = mod.default
+  const exports = d && typeof d === "object" && !Array.isArray(d) && ("server" in d || "id" in d || "tui" in d) ? [d] : Object.values(mod)
+  const factories = new Set(exports.map(value => typeof value === "function" ? value : value?.server))
+  const hooks = []
+  for (const init of factories) {
+    if (typeof init === "function") {
+      const input = { ...(client ? { client } : {}), directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
+      hooks.push(await (options === undefined ? init(input) : init(input, structuredClone(options))))
+    }
+  }
+  return hooks
+}
 
 const WORKBUDDY_PROVIDERS = new Set(["workbuddy", "workbuddy-ai"])
 const QUEUE_LIMIT = 8192
@@ -43,7 +57,7 @@ async function workbuddyQueueSignal(response, provider) {
   return /^(?:WorkBuddy[^:]{0,12}: )?queue\.waiting\.title$/.test(text.trim())
 }
 
-export async function provider(hooks, request) {
+export async function provider(hooks, request, signal) {
   const id = request.provider
   const config = { provider: {} }
   for (const hook of hooks) {
@@ -72,7 +86,6 @@ export async function provider(hooks, request) {
     }
   }
   const auth = request.session?.auth ?? (request.key ? { type: "api", key: request.key } : undefined)
-  const signal = AbortSignal.timeout(request.timeout * 1000)
   const info = { name: id, options: {}, models: {}, ...declaration, id, source: "config" }
   for (const hook of modelHooks) {
     if (typeof hook.provider.models === "function") {
@@ -151,14 +164,5 @@ export async function provider(hooks, request) {
   })
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
   const queueWaiting = await workbuddyQueueSignal(response, id)
-  const socket = createConnection({ host: "127.0.0.1", port: request.port })
-  await once(socket, "connect")
-  const write = data => new Promise((resolve, reject) => {
-    socket.write(data, error => error ? reject(error) : resolve())
-  })
-  await write(request.token + "\n" + JSON.stringify({ status: response.status, type, queueWaiting, updatedAuth: request.updatedAuth }) + "\n")
-  if (response.ok && response.body) {
-    for await (const chunk of response.body) await write(chunk)
-  }
-  socket.end()
+  return { head: { status: response.status, type, queueWaiting, updatedAuth: request.updatedAuth }, response }
 }

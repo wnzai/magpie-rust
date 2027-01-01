@@ -1,0 +1,326 @@
+//! Real CLI and Bun. As in plugin_provider, CI supplies a verified MAGPIE_TEST_BUN.
+use reqwest::{Client, Response, StatusCode};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+
+const FIXTURE: &str = r#"
+import {appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync} from "node:fs"
+const {HOME, XDG_DATA_HOME, TEST_TOKEN_FILE, HIDDEN, PATH} = process.env
+const dir = HOME + "/.local/share/test-plugin"
+mkdirSync(dir, {recursive:true})
+const file = dir + "/state.json"
+const previous = existsSync(file) ? JSON.parse(readFileSync(file,"utf8")) : null
+writeFileSync(file, JSON.stringify(process.pid))
+appendFileSync(HOME+"/starts", process.pid+"\n")
+let count = 0
+export default async () => {
+  await Bun.sleep(50)
+  return {config(c) {
+    c.provider.demo = {api:"http://127.0.0.1:1", models:{echo:{}}, options:{async fetch(_, init) {
+      const action = JSON.parse(init.body).messages[0].content
+      if (action === "crash") process.exit(1)
+      if (action === "reject") { Promise.reject(Error("private")); await Bun.sleep(500) }
+      if (action === "child") globalThis.child = Bun.spawn(["/bin/sleep","30"])
+      if (action === "rss") globalThis.memory = Buffer.alloc(96*1024*1024, 42)
+      if (action === "hold" || action === "rss") {
+        init.signal.addEventListener("abort", () => writeFileSync(HOME+"/aborted", "yes"))
+        return new Response(new ReadableStream({async start(controller) {
+          controller.enqueue(Buffer.from("data: "+process.pid+"\n\n"))
+          while (!existsSync(HOME+"/release") && !init.signal.aborted) await Bun.sleep(25)
+          if (init.signal.aborted) return
+          controller.enqueue(Buffer.from("data: [DONE]\n\n"))
+          controller.close()
+        }}), {headers:{"content-type":"text/event-stream"}})
+      }
+      return Response.json({choices:[],pid:process.pid,count:++count,previous,HOME,XDG_DATA_HOME,TEST_TOKEN_FILE,HIDDEN,PATH})
+    }}}
+  }}
+}
+"#;
+
+struct Host {
+    _child: Child,
+    _home: tempfile::TempDir,
+    profile: std::path::PathBuf,
+    client: Client,
+    url: String,
+}
+
+fn command(home: &Path) -> Command {
+    let bun = std::env::var_os("MAGPIE_TEST_BUN").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("PATH", Path::new(&bun).parent().unwrap())
+        .env("TEST_TOKEN_FILE", "token-path")
+        .env("HIDDEN", "hidden")
+        .env("MAGPIE_PLUGIN_LOCAL_KEY", "sk-magpie-gateway-test")
+        .arg("--home")
+        .arg(home)
+        .args(["plugin", "--json", "host"])
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    cmd
+}
+
+async fn cli(home: &Path, args: &[&str]) -> Value {
+    let out = command(home).args(args).output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+impl Host {
+    async fn start(runtime: Value) -> Option<Self> {
+        std::env::var_os("MAGPIE_TEST_BUN")?;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let source = home.join("fixture.mjs");
+        fs::write(&source, FIXTURE).unwrap();
+        let path = source.to_str().unwrap();
+        let review = cli(&home, &["inspect", path]).await;
+        cli(
+            &home,
+            &[
+                "trust",
+                "--name",
+                "fixture",
+                path,
+                "--sha256",
+                review["sha256"].as_str().unwrap(),
+            ],
+        )
+        .await;
+        let config = home.join(".config/magpie-rust");
+        let state = config.join("plugin-host.json");
+        let mut entries: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        assert!(entries["fixture"].get("runtime").is_none());
+        if !runtime.is_null() {
+            entries["fixture"]["runtime"] = runtime;
+            fs::write(&state, entries.to_string()).unwrap();
+        }
+        cli(&home, &["enable", "--name", "fixture"]).await;
+        let mut child = command(&home)
+            .args([
+                "serve",
+                "--name",
+                "fixture",
+                "--provider",
+                "demo",
+                "--listen",
+                "127.0.0.1:0",
+                "--gateway-key-env",
+                "MAGPIE_PLUGIN_LOCAL_KEY",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        let line = timeout(Duration::from_secs(10), stderr.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        let url = format!("{}/v1/chat/completions", ready["gateway"].as_str().unwrap());
+        let profile = config.join("plugin-profiles/fixture");
+        assert!(!profile.exists(), "eager launch");
+        Some(Self {
+            _child: child,
+            _home: dir,
+            profile,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap(),
+            url,
+        })
+    }
+
+    async fn send(&self, action: &str) -> Response {
+        self.client.post(&self.url).bearer_auth("sk-magpie-gateway-test")
+            .json(&json!({"model":"demo/echo","messages":[{"content":action}],"stream":matches!(action,"hold"|"rss")}))
+            .send().await.unwrap()
+    }
+
+    async fn fetch(&self, action: &str) -> Value {
+        let response = self.send(action).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn legacy_reuse_and_environment() {
+    let Some(host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let start = Instant::now();
+    let first = host.fetch("echo").await;
+    let cold = start.elapsed();
+    assert_eq!(first["count"], 1);
+    assert_eq!(first["HOME"], first["XDG_DATA_HOME"]);
+    assert_eq!(
+        Path::new(first["HOME"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        host.profile
+    );
+    for name in ["TEST_TOKEN_FILE", "HIDDEN", "PATH"] {
+        assert!(first.get(name).is_none());
+    }
+    let start = Instant::now();
+    for count in 2..=10 {
+        let data = host.fetch("echo").await;
+        assert_eq!(data["pid"], first["pid"]);
+        assert_eq!(data["count"], count);
+    }
+    eprintln!(
+        "pid={} cold={cold:?} mean warm={:?}",
+        first["pid"],
+        start.elapsed() / 9
+    );
+}
+
+#[tokio::test]
+async fn singleflight_and_explicit_environment() {
+    let Some(host) =
+        Host::start(json!({"env_allow":["TEST_TOKEN_FILE"],"inherit_path":true})).await
+    else {
+        return;
+    };
+    let replies = futures_util::future::join_all((0..5).map(|_| host.fetch("echo"))).await;
+    for data in &replies {
+        assert_eq!(data["pid"], replies[0]["pid"]);
+        assert_eq!(data["TEST_TOKEN_FILE"], "token-path");
+        assert!(data.get("HIDDEN").is_none());
+        let bun = std::env::var_os("MAGPIE_TEST_BUN").unwrap();
+        assert_eq!(
+            data["PATH"],
+            Path::new(&bun).parent().unwrap().to_str().unwrap()
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(host.profile.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+async fn gone(pid: i32) {
+    timeout(Duration::from_secs(9), async {
+        // Signal zero only checks for existence of this exact process group.
+        while unsafe { libc::kill(-pid, 0) } == 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    })
+    .await
+    .expect("worker group survived");
+    eprintln!("group {pid} gone");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_reaps_group_and_preserves_private_profile() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(host) = Host::start(json!({"idle_timeout_secs":2})).await else {
+        return;
+    };
+    let first = host.fetch("child").await;
+    assert_eq!(
+        fs::metadata(&host.profile).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(first["previous"].is_null());
+    gone(first["pid"].as_i64().unwrap() as i32).await;
+    let next = host.fetch("echo").await;
+    assert_ne!(next["pid"], first["pid"]);
+    assert_eq!(next["previous"], first["pid"]);
+}
+
+#[cfg(unix)]
+async fn stream(host: &Host, action: &str) -> (Response, i32) {
+    let mut response = host.send(action).await;
+    let bytes = response.chunk().await.unwrap().unwrap();
+    let pid = std::str::from_utf8(&bytes)
+        .unwrap()
+        .trim()
+        .strip_prefix("data: ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    (response, pid)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_stream_survives_idle_then_disconnect_aborts() {
+    let Some(host) = Host::start(json!({"idle_timeout_secs":2})).await else {
+        return;
+    };
+    let (response, pid) = stream(&host, "hold").await;
+    sleep(Duration::from_millis(4300)).await;
+    assert_eq!(host.fetch("echo").await["pid"], pid);
+    drop(response);
+    timeout(Duration::from_secs(2), async {
+        while !host.profile.join("aborted").exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gone(pid).await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn rss_drains_active_stream() {
+    let Some(host) = Host::start(json!({"idle_timeout_secs":1,"max_rss_mb":64})).await else {
+        return;
+    };
+    let (response, pid) = stream(&host, "rss").await;
+    sleep(Duration::from_millis(2200)).await;
+    let next = host.fetch("echo").await;
+    assert_ne!(next["pid"], pid);
+    fs::write(host.profile.join("release"), "yes").unwrap();
+    assert!(response.text().await.unwrap().contains("[DONE]"));
+    gone(pid).await;
+}
+
+#[tokio::test]
+async fn rejection_is_redacted_and_exit_restarts() {
+    let Some(host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let pid = host.fetch("echo").await["pid"].clone();
+    let error = host.send("reject").await;
+    assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+    assert!(!error.text().await.unwrap().contains("private"));
+    assert_eq!(host.fetch("echo").await["pid"], pid);
+    assert_eq!(host.send("crash").await.status(), StatusCode::BAD_GATEWAY);
+    assert_ne!(host.fetch("echo").await["pid"], pid);
+}
