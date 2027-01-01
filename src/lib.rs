@@ -1188,11 +1188,6 @@ async fn serve(
     let _profile_lock = ledger::lock_probe_profile(ledger_dir.as_deref(), false)
         .map_err(|_| "provider connection test is active or the profile lock is unavailable")?;
     let usage_ledger = Arc::new(ledger::UsageLedger::try_open(ledger_dir)?);
-    let alt_port = if config.listen.port() < u16::MAX {
-        config.listen.port() + 1
-    } else {
-        8788
-    };
     let listener = match tokio::net::TcpListener::bind(config.listen).await {
         Ok(listener) => listener,
         Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
@@ -1200,8 +1195,9 @@ async fn serve(
         }
         Err(err) => {
             return Err(format!(
-                "cannot listen on {}: {err}. Try `magpie-rust up --listen 127.0.0.1:{alt_port}` or run `magpie-rust doctor`.",
-                config.listen
+                "cannot listen on {}: {err}. Run `magpie-rust doctor`, or {}.",
+                config.listen,
+                background::listen_suggestion(config.listen)
             )
             .into());
         }
@@ -1626,6 +1622,31 @@ fn proxy_unreachable_failure(redacted_proxy: &str, estimate: u64, limit: u64) ->
         .extensions_mut()
         .insert(status::Rejected(static_reason(reason)));
     response
+}
+
+/// serde_json rejects arrays/objects nested this deep (its fixed recursion
+/// limit without the `unbounded_depth` feature), so at most one level less
+/// is accepted.
+const JSON_REJECTED_DEPTH: usize = 128;
+const JSON_MAX_DEPTH: usize = JSON_REJECTED_DEPTH - 1;
+
+/// Builds an `invalid_request_json` message with a next step for the client.
+/// Only the parser's category and line/column are reported, never body bytes.
+fn invalid_json_detail(route: &str, body: &[u8], err: &serde_json::Error) -> String {
+    let next = if std::str::from_utf8(body).is_err() {
+        "The request body must be UTF-8 encoded JSON; check the client's encoding.".to_owned()
+    } else if err.to_string().starts_with("recursion limit exceeded") {
+        format!(
+            "JSON nesting exceeds the limit of {JSON_MAX_DEPTH} levels; reduce the nesting depth."
+        )
+    } else {
+        format!(
+            "Check the JSON your client generates near line {} column {}.",
+            err.line(),
+            err.column()
+        )
+    };
+    format!("invalid JSON request body for POST {route}: {err}. {next}")
 }
 
 fn invalid_json_failure(reason: &'static str, detail: String, estimate: u64) -> Response {
@@ -2546,7 +2567,42 @@ fn inspect_json_object(bytes: &[u8]) -> Result<RawObjectIndex, RawJsonError> {
         })
         .map_err(RawJsonError::Invalid)?;
     de.end().map_err(RawJsonError::Invalid)?;
+    // `RawValue` skips values without serde_json's recursion limit. Reject the
+    // same bodies the DOM parsers reject, with the parser's own error.
+    if json_nesting_reaches(bytes, JSON_REJECTED_DEPTH)
+        && let Err(err) = serde_json::from_slice::<Value>(bytes)
+    {
+        return Err(RawJsonError::Invalid(err));
+    }
     Ok(idx)
+}
+
+/// Whether `bytes` (already valid JSON) nests arrays/objects `limit` deep.
+fn json_nesting_reaches(bytes: &[u8], limit: usize) -> bool {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for &b in bytes {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth >= limit {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Moves a `/v1/responses` body's top-level `reasoning_effort`, the Chat
@@ -5278,7 +5334,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             && restricted.is_none()
             && let Err(err) = serde_json::from_slice::<serde::de::IgnoredAny>(&body)
         {
-            return invalid_json_failure("invalid_request_json", err.to_string(), estimate);
+            return invalid_json_failure(
+                "invalid_request_json",
+                invalid_json_detail(route, &body, &err),
+                estimate,
+            );
         }
         return busy_response(estimate);
     }
@@ -5389,7 +5449,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     log(route, REJECTED, estimate, 0, Some(reason));
                     return invalid_json_failure(
                         reason,
-                        format!("invalid JSON request body for POST {route}: {err}."),
+                        invalid_json_detail(route, &body, &err),
                         estimate,
                     );
                 }
@@ -5411,7 +5471,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     log(route, REJECTED, estimate, 0, Some(reason));
                     return invalid_json_failure(
                         reason,
-                        format!("invalid JSON request body for POST {route}: {err}."),
+                        invalid_json_detail(route, &body, &err),
                         estimate,
                     );
                 }
@@ -5433,7 +5493,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     log(route, REJECTED, estimate, 0, Some(reason));
                     return invalid_json_failure(
                         reason,
-                        format!("invalid JSON request body for POST {route}: {err}."),
+                        invalid_json_detail(route, &body, &err),
                         estimate,
                     );
                 }
@@ -9803,6 +9863,36 @@ mod bool_flag_tests {
             rewrite_model_from(&clean, None, Some(&clean_idx), "gpt-4o", true).unwrap();
         assert_eq!(passthrough, clean);
         assert_eq!(passthrough.as_ptr(), clean.as_ptr());
+    }
+
+    #[test]
+    fn raw_json_inspect_matches_dom_nesting_limit() {
+        let nested = |depth: usize| {
+            let mut body = br#"{"s":"[[{\"]]","a":"#.to_vec();
+            body.extend(std::iter::repeat_n(b'[', depth - 1));
+            body.extend(std::iter::repeat_n(b']', depth - 1));
+            body.push(b'}');
+            body
+        };
+        for depth in [
+            2,
+            JSON_MAX_DEPTH - 1,
+            JSON_MAX_DEPTH,
+            JSON_REJECTED_DEPTH,
+            150,
+        ] {
+            let body = nested(depth);
+            let dom = serde_json::from_slice::<Value>(&body).is_ok();
+            let raw = inspect_json_object(&body).is_ok();
+            assert_eq!(raw, dom, "depth {depth}");
+            assert_eq!(dom, depth <= JSON_MAX_DEPTH, "depth {depth}");
+        }
+        let Err(RawJsonError::Invalid(err)) = inspect_json_object(&nested(150)) else {
+            panic!("150 levels must be rejected");
+        };
+        assert!(
+            invalid_json_detail("/v1/messages", &nested(150), &err).contains("limit of 127 levels")
+        );
     }
 }
 

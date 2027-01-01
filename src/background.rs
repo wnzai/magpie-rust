@@ -1647,14 +1647,38 @@ pub fn is_active_gateway_listen(addr: SocketAddr) -> bool {
         .any(|active| normalize_probe_addr(active) == target)
 }
 
+/// How many ports after a busy one `suggest_free_listen` tries.
+const FREE_PORT_PROBES: u16 = 32;
+
+/// Finds a port after `addr`'s that can be bound right now on the same host,
+/// so a suggested `--listen` does not point at another busy port.
+pub(crate) fn suggest_free_listen(addr: SocketAddr) -> Option<SocketAddr> {
+    let start = addr.port().checked_add(1)?;
+    let end = start.saturating_add(FREE_PORT_PROBES - 1);
+    (start..=end)
+        .map(|port| SocketAddr::new(addr.ip(), port))
+        .find(|candidate| std::net::TcpListener::bind(candidate).is_ok())
+}
+
+/// The `magpie-rust up --listen …` suggestion, or a generic one when no
+/// nearby port is free.
+pub(crate) fn listen_suggestion(addr: SocketAddr) -> String {
+    match suggest_free_listen(addr) {
+        Some(free) => format!("try `magpie-rust up --listen {free}`"),
+        None => "choose another free port with `magpie-rust up --listen <host:port>`".to_owned(),
+    }
+}
+
 pub(crate) fn port_hint(addr: SocketAddr) -> String {
     let port = addr.port();
-    let alt = port.checked_add(1).unwrap_or(8788);
     #[cfg(windows)]
     let inspect = format!("netstat -ano | findstr :{port}");
     #[cfg(not(windows))]
     let inspect = format!("lsof -nP -iTCP:{port} -sTCP:LISTEN");
-    format!("Check the listener with `{inspect}` or try `magpie-rust up --listen 127.0.0.1:{alt}`.")
+    format!(
+        "Check the listener with `{inspect}` or {}.",
+        listen_suggestion(addr)
+    )
 }
 
 // A TCP connection, /healthz or a generic status JSON is not a gateway identity.
@@ -2796,13 +2820,9 @@ pub fn run(
             if probe_addr.ip().is_loopback()
                 && let Some((fg_pid, _)) = find_locked_live_endpoint_for_addr(&lease, probe_addr)
             {
-                let alt_port = if addr.port() < u16::MAX {
-                    addr.port() + 1
-                } else {
-                    8788
-                };
+                let suggestion = listen_suggestion(addr);
                 return Err(format!(
-                    "{addr} is already in use by a foreground Magpie-Rust gateway (PID {fg_pid}, not managed by up/down). Stop it in its terminal, or start this home on another port with `magpie-rust up --listen 127.0.0.1:{alt_port}`."
+                    "{addr} is already in use by a foreground Magpie-Rust gateway (PID {fg_pid}, not managed by up/down). Stop it in its terminal, or {suggestion} for this home."
                 )
                 .into());
             }
@@ -2946,11 +2966,65 @@ mod tests {
         LeaseCheck, PreDownFlush, check_lease_state, derive_lease_paths_from_config,
         evaluate_shutdown_result, extract_startup_error, format_startup_failure_detail,
         format_unverified_down_error, format_version_mismatch_warning, is_own_managed_status,
-        is_recognized_gateway_status, is_version_mismatch, open_existing_running_lock,
-        record_shutdown_result, resolve_active_lease_from,
+        is_recognized_gateway_status, is_version_mismatch, open_existing_running_lock, port_hint,
+        record_shutdown_result, resolve_active_lease_from, suggest_free_listen,
     };
     use serde_json::json;
     use std::{ffi::OsStr, fs, io, net::SocketAddr, path::Path};
+
+    /// Binds two adjacent loopback ports, returning both listeners.
+    fn bind_adjacent_pair() -> (std::net::TcpListener, std::net::TcpListener) {
+        for _ in 0..64 {
+            let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = first.local_addr().unwrap().port();
+            let Some(next) = port.checked_add(1) else {
+                continue;
+            };
+            if let Ok(second) = std::net::TcpListener::bind(("127.0.0.1", next)) {
+                return (first, second);
+            }
+        }
+        panic!("no adjacent pair of free loopback ports");
+    }
+
+    #[test]
+    fn port_hint_skips_a_busy_next_port() {
+        let (busy, busy_next) = bind_adjacent_pair();
+        let addr = busy.local_addr().unwrap();
+        let next = busy_next.local_addr().unwrap();
+        let free = suggest_free_listen(addr).expect("a nearby free port");
+        assert_eq!(free.ip(), addr.ip());
+        assert!(free.port() > next.port(), "{free} must skip {next}");
+        assert!(std::net::TcpListener::bind(free).is_ok());
+        let hint = port_hint(addr);
+        assert!(hint.contains("lsof") || hint.contains("netstat"), "{hint}");
+        assert!(!hint.contains(&format!("--listen {next}`")), "{hint}");
+        assert!(hint.contains(&format!("--listen {free}`")), "{hint}");
+    }
+
+    #[test]
+    fn port_hint_keeps_the_requested_host() {
+        let busy = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let addr = busy.local_addr().unwrap();
+        let free = suggest_free_listen(addr).expect("a nearby free port");
+        assert_eq!(free.ip(), addr.ip());
+        if let Ok(v6) = std::net::TcpListener::bind("[::1]:0") {
+            let addr = v6.local_addr().unwrap();
+            let free = suggest_free_listen(addr).expect("a nearby free port");
+            assert!(free.is_ipv6(), "{free}");
+            assert!(port_hint(addr).contains(&format!("--listen {free}`")));
+        }
+    }
+
+    #[test]
+    fn port_hint_gives_no_number_when_nothing_nearby_is_free() {
+        let addr: SocketAddr = "127.0.0.1:65535".parse().unwrap();
+        assert_eq!(suggest_free_listen(addr), None);
+        let hint = port_hint(addr);
+        assert!(hint.contains("lsof") || hint.contains("netstat"), "{hint}");
+        assert!(hint.contains("choose another free port"), "{hint}");
+        assert!(!hint.contains("127.0.0.1:"), "{hint}");
+    }
 
     #[test]
     fn shutdown_result_roundtrip_handles_ok_failure_legacy_empty_and_mismatched_pid() {
