@@ -1173,8 +1173,9 @@ function renderAgentRouting(st){
     }else{
       const provName=route.split("/")[0];
       const provObj=pMap.get(provName);
-      const cacheOk=Boolean(provObj&&(provObj.protocol===nativeProto||(id==="codex"&&provObj.protocol==="openai")||(id==="opencode"&&(provObj.protocol==="openai"||provObj.protocol==="anthropic"))));
-      targetHtml=`<strong class="mono small">${esc(route)}</strong>${cacheOk?`<span class="tag ok">${esc(t("cacheFriendly"))}</span>`:""}<span class="agent-sub">${esc(t("directHint"))}</span>`;
+      const cacheOk=Boolean(provObj&&(provObj.protocol===nativeProto||(id==="opencode"&&(provObj.protocol==="openai"||provObj.protocol==="anthropic"))));
+      const hint=id==="codex"&&provObj?.protocol==="openai"?"Responses → Chat Completions":"";
+      targetHtml=`<strong class="mono small">${esc(route)}</strong>${cacheOk?`<span class="tag ok">${esc(t("cacheFriendly"))}</span>`:""}<span class="agent-sub">${cacheOk?esc(t("directHint")):hint}</span>`;
     }
     return `<div class="agent-row" data-agent-row="${id}">
       <div class="agent-name"><span class="dot ${route?"ok":""}"></span><span>${esc(name)}</span></div>

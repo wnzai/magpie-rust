@@ -620,7 +620,7 @@ pub fn mismatch(mode: Mode, stream: bool, members: usize) -> Response {
     )
 }
 
-fn messages_kind(status: StatusCode) -> &'static str {
+pub(crate) fn messages_kind(status: StatusCode) -> &'static str {
     match status.as_u16() {
         401 => "authentication_error",
         403 => "permission_error",
@@ -629,7 +629,7 @@ fn messages_kind(status: StatusCode) -> &'static str {
         _ => "api_error",
     }
 }
-fn openai_kind(status: StatusCode) -> &'static str {
+pub(crate) fn openai_kind(status: StatusCode) -> &'static str {
     match status.as_u16() {
         401 => "authentication_error",
         403 => "permission_error",
@@ -2061,7 +2061,11 @@ fn answer(v: V) -> Option<V> {
     Some(msg)
 }
 /// Translates a pre-validated upstream JSON response value according to the active bridge mode.
-pub fn translate_json_value(mode: Mode, value: V) -> Option<Bytes> {
+pub fn translate_json_value(
+    mode: Mode,
+    value: V,
+    previous_response_id: Option<&str>,
+) -> Option<Bytes> {
     match mode {
         Mode::MessagesToChat => Some(answer(value)?.to_string().into()),
         Mode::MessagesToResponses => {
@@ -2069,7 +2073,9 @@ pub fn translate_json_value(mode: Mode, value: V) -> Option<Bytes> {
         }
         Mode::ChatToMessages => Some(chat_answer(value)?.to_string().into()),
         Mode::ResponsesToMessages => Some(responses_answer(value)?.to_string().into()),
-        Mode::ResponsesToChat => responses_chat::chat_to_responses_json(&value),
+        Mode::ResponsesToChat => {
+            responses_chat::chat_to_responses_json(&value, previous_response_id)
+        }
         Mode::GeminiToMessages => crate::gemini::from_anthropic_value(&value),
         Mode::GeminiToChat => crate::gemini::from_openai_chat_value(&value),
     }

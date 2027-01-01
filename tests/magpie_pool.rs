@@ -1019,7 +1019,7 @@ async fn group_failover_openai_chat_and_responses_to_anthropic_respects_stateful
             "add",
             "openai",
             "--protocol",
-            "openai",
+            "openai-responses",
             "--base-url",
             &oa_url,
             "--api-key",
@@ -3357,7 +3357,7 @@ async fn codex_opus_55_native_efforts_and_streaming_tools() {
     });
     for (provider, protocol, model) in [
         ("tripo-claude", "anthropic", "claude-opus-5-5"),
-        ("openai", "openai", "gpt-5.5"),
+        ("openai", "openai-responses", "gpt-5.5"),
     ] {
         run_ok(
             home.path(),

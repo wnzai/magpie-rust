@@ -3065,10 +3065,14 @@ fn build_api_key_headers(
             }
             Ok(h)
         }
+        ("/v1/responses", registry::Protocol::Openai) => {
+            openai_bridge_headers(key, idem).ok_or(PrepError::Translate)
+        }
         (
-            "/v1/chat/completions" | "/v1/responses" | RESPONSES_COMPACT,
+            "/v1/chat/completions" | RESPONSES_COMPACT,
             registry::Protocol::Openai | registry::Protocol::OpenaiResponses,
-        ) => {
+        )
+        | ("/v1/responses", registry::Protocol::OpenaiResponses) => {
             let mut h = client_headers.clone();
             if cand.provider.auth != registry::AuthMode::Passthrough {
                 h.remove(header::COOKIE);
@@ -3333,10 +3337,8 @@ fn prepare_candidate_with_key(
                 redacted_count: 0,
             })
         }
-        (
-            "/v1/responses" | RESPONSES_COMPACT,
-            registry::Protocol::Openai | registry::Protocol::OpenaiResponses,
-        ) => {
+        ("/v1/responses" | RESPONSES_COMPACT, registry::Protocol::OpenaiResponses)
+        | (RESPONSES_COMPACT, registry::Protocol::Openai) => {
             // Codex OAuth uses a streamed compaction trigger on /responses.
             if route == RESPONSES_COMPACT && is_codex_oauth {
                 return Err(PrepError::Translate);
@@ -3417,11 +3419,11 @@ fn prepare_candidate_with_key(
                 redacted_count: 0,
             })
         }
-        ("/v1/messages", registry::Protocol::Openai) => {
+        ("/v1/messages" | "/v1/responses", registry::Protocol::Openai) => {
             if cand.provider.auth == registry::AuthMode::Passthrough {
                 return Err(PrepError::Auth("passthrough_cross_protocol_blocked"));
             }
-            // Cross-protocol: never forward Anthropic x-api-key to an OpenAI provider.
+            // Only forward explicitly selected bridge headers across protocols.
             let h = if oauth_cfg.is_some() {
                 clean_oauth_headers(idem)
             } else if let Some(key) = provider_key {
@@ -3438,9 +3440,23 @@ fn prepare_candidate_with_key(
                 ensure_chat_stream_usage,
             )
             .ok_or(PrepError::Translate)?;
-            let target_caps = cand.provider.model_caps.get(&cand.model);
-            let (translated, streaming) = bridge::request_from_value_with_caps(val, target_caps)
+            let (mode, translated, streaming) = if route == "/v1/responses" {
+                let chat = bridge::responses_chat::responses_to_chat_request_with_sessions(
+                    &val,
+                    Some(sessions),
+                )
                 .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+                (
+                    bridge::Mode::ResponsesToChat,
+                    Bytes::from(serde_json::to_vec(&chat).map_err(|_| PrepError::Translate)?),
+                    chat["stream"] == true,
+                )
+            } else {
+                let target_caps = cand.provider.model_caps.get(&cand.model);
+                let (body, streaming) = bridge::request_from_value_with_caps(val, target_caps)
+                    .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+                (bridge::Mode::MessagesToChat, body, streaming)
+            };
             Ok(PreparedCandidate {
                 route_leaf: None,
                 demoted: false,
@@ -3453,7 +3469,7 @@ fn prepare_candidate_with_key(
                 codex_collect_sse: false,
                 target,
                 path: "/v1/chat/completions".to_owned(),
-                mode: Some(bridge::Mode::MessagesToChat),
+                mode: Some(mode),
                 body: translated,
                 headers: h,
                 streaming,
@@ -5584,6 +5600,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         None
     };
 
+    let previous_response_id = pending_responses_turn
+        .as_ref()
+        .and_then(|turn| turn.previous_response_id.clone());
     let replay = matches!(parts.method, Method::GET | Method::HEAD)
         || state.config.shared_idempotency
             && idem
@@ -6001,6 +6020,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     // the member key a streaming reply's speed is sampled under.
     let mut resume_targets: Vec<resume::Target> = Vec::new();
     let mut slow_key: Option<String> = None;
+    let mut reflected_key = None;
     let (
         upstream_outcome,
         active_mode,
@@ -7128,9 +7148,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 if let Some(mode) = cand_mode {
                                     let invalid_field =
                                         Some(bridge::invalid_field(mode, &parsed_val));
-                                    if let Some(translated) =
-                                        bridge::translate_json_value(mode, parsed_val)
-                                    {
+                                    if let Some(translated) = bridge::translate_json_value(
+                                        mode,
+                                        parsed_val,
+                                        previous_response_id.as_deref(),
+                                    ) {
                                         let completed_response = if pending_responses_turn.is_some()
                                         {
                                             serde_json::from_slice::<Value>(&translated)
@@ -7500,6 +7522,22 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             UpstreamOutcome::BufferedJson { status, .. } => status.is_success(),
             UpstreamOutcome::Streaming(response, _) => response.status().is_success(),
         };
+        if !succeeded && chosen.credential.is_some() && chosen.oauth_cfg.is_none() {
+            reflected_key = chosen
+                .headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| {
+                    chosen
+                        .headers
+                        .get(header::AUTHORIZATION)?
+                        .to_str()
+                        .ok()?
+                        .strip_prefix("Bearer ")
+                })
+                .filter(|key| key.len() >= 8)
+                .map(str::to_owned);
+        }
         if succeeded && !chosen.model.is_empty() {
             let model_key = cooldown_keys(chosen).model;
             state.cooldowns.model_ready(
@@ -8221,9 +8259,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 if let Some(mode) = active_mode {
                                     let invalid_field =
                                         Some(bridge::invalid_field(mode, &parsed_val));
-                                    if let Some(translated) =
-                                        bridge::translate_json_value(mode, parsed_val)
-                                    {
+                                    if let Some(translated) = bridge::translate_json_value(
+                                        mode,
+                                        parsed_val,
+                                        previous_response_id.as_deref(),
+                                    ) {
                                         let completed_response = if pending_responses_turn.is_some()
                                         {
                                             serde_json::from_slice::<Value>(&translated)
@@ -8891,6 +8931,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 );
                 let mut err_resp = if status == StatusCode::OK {
                     bridge::mismatch(mode, active_streaming, group_members)
+                } else if ledger_ctx.provider == "plugin"
+                    && selected_plugin.is_some()
+                    && let Some((kind, message)) = error_body
+                        .as_deref()
+                        .and_then(|body| plugin::host_diagnostic(status, body))
+                {
+                    bridge::diagnostic(mode, code, kind, &message, group_members)
                 } else {
                     if status == StatusCode::TOO_MANY_REQUESTS
                         && matches!(
@@ -8927,7 +8974,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     let detail = format!("upstream returned {status}. {summary} {advice}");
                     bridge::diagnostic(mode, code, "upstream_status", &detail, group_members)
                 };
-                if code == StatusCode::TOO_MANY_REQUESTS {
+                if code == StatusCode::TOO_MANY_REQUESTS || ledger_ctx.provider == "plugin" {
                     if let Some(secs) = retry_after_override
                         && let Ok(val) = secs.to_string().parse()
                     {
@@ -9120,7 +9167,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     headers.insert(header::RETRY_AFTER, val);
                 }
                 let inspect_json = !no_body && is_json_media_type(&media_type);
-                let expected_bytes = if no_body {
+                let redact_key = reflected_key
+                    .filter(|_| !no_body && (status.is_client_error() || status.is_server_error()));
+                let expected_bytes = if redact_key.is_some() {
+                    headers.remove(header::CONTENT_LENGTH);
+                    headers.remove(header::ETAG);
+                    None
+                } else if no_body {
                     Some(0)
                 } else if is_sse || translating || decoding.is_encoded() {
                     None
@@ -9203,7 +9256,25 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     move |reason| log(&route_owned, status, estimate, attempts, Some(reason));
                 // A 422 SSE refusal can end after a single error frame. Replay
                 // it verbatim without requiring a successful stream terminator.
-                let body = if is_sse && !no_body && status != StatusCode::UNPROCESSABLE_ENTITY {
+                let body = if let Some(key) = redact_key {
+                    // Decode before matching so chunk boundaries cannot split an echoed key.
+                    response_stream(
+                        futures_util::stream::once(async move {
+                            let bytes = decoding
+                                .read(
+                                    upstream,
+                                    decompress::MAX_ERROR_DECOMPRESSED_BYTES,
+                                    idle_timeout,
+                                )
+                                .await
+                                .map_err(std::io::Error::other)?;
+                            Ok::<_, std::io::Error>(usage::Chunk::from(redact_upstream_key(
+                                bytes, &key,
+                            )))
+                        }),
+                        report,
+                    )
+                } else if is_sse && !no_body && status != StatusCode::UNPROCESSABLE_ENTITY {
                     // Invalid SSE terminates the response body after the original status and headers.
                     headers.remove(header::CONTENT_LENGTH);
                     if !headers.contains_key(header::CONTENT_TYPE) {
@@ -9312,7 +9383,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             }
                             Some(bridge::Mode::ResponsesToChat) => {
                                 finish_sse!(bridge::responses_chat::chat_to_responses_stream(
-                                    events
+                                    events,
+                                    previous_response_id
                                 ))
                             }
                             Some(bridge::Mode::ResponsesToMessages) => {
@@ -9413,6 +9485,21 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .insert("x-magpie-limit-bytes", limit.into());
     response.extensions_mut().insert(status::TraceRecorded);
     response
+}
+
+fn redact_upstream_key(bytes: Bytes, key: &str) -> Bytes {
+    let mut rest = bytes.as_ref();
+    let mut out = Vec::new();
+    while let Some(offset) = rest.windows(key.len()).position(|w| w == key.as_bytes()) {
+        out.extend_from_slice(&rest[..offset]);
+        out.extend_from_slice(b"[REDACTED_UPSTREAM_KEY]");
+        rest = &rest[offset + key.len()..];
+    }
+    if out.is_empty() {
+        return bytes;
+    }
+    out.extend_from_slice(rest);
+    out.into()
 }
 
 fn response_stream<E>(

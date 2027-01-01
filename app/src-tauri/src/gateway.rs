@@ -130,7 +130,7 @@ fn provider_editor_stdin(
 fn preset_defaults(preset: &str) -> Option<(&'static str, &'static str)> {
     match preset {
         "anthropic" => Some(("anthropic", "https://api.anthropic.com")),
-        "openai" => Some(("openai", "https://api.openai.com")),
+        "openai" => Some(("openai-responses", "https://api.openai.com")),
         "deepseek" => Some(("openai", "https://api.deepseek.com")),
         "gemini" => Some((
             "openai",
@@ -1179,6 +1179,7 @@ mod bind_agent_tests {
         .unwrap();
         assert!(env_payload.get("api_key").is_none());
         assert_eq!(env_payload["api_key_env"], "OPENAI_API_KEY");
+        assert_eq!(env_payload["protocol"], "openai-responses");
 
         assert!(
             build_create_provider_request(&json!({

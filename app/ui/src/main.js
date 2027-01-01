@@ -665,10 +665,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           const provObj = pMap.get(provName);
           const cacheOk = Boolean(provObj && (
             provObj.protocol === nativeProto ||
-            (id === "codex" && provObj.protocol === "openai") ||
             (id === "opencode" && (provObj.protocol === "openai" || provObj.protocol === "anthropic"))
           ));
-          detailHtml = `<span class="agent-hint">${cacheOk ? `<span class="tag ok">${t("cacheFriendly")}</span> ` : ""}${t("directHint")}</span>`;
+          const hint = id === "codex" && provObj?.protocol === "openai" ? "Responses → Chat Completions" : "";
+          detailHtml = `<span class="agent-hint">${cacheOk ? `<span class="tag ok">${t("cacheFriendly")}</span> ${t("directHint")}` : hint}</span>`;
         } else {
           detailHtml = "";
         }

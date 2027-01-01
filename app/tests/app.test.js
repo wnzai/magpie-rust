@@ -1517,6 +1517,16 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
     app.stop();
   });
 
+  it("identifies Codex to Chat as a bridge without native cache hints", async () => {
+    const mock = structuredClone(runningMock);
+    mock.status.agent_routes.codex = "deepseek/deepseek-v4";
+    const { app, root } = await mount(mock, ["en"]);
+    const row = root.querySelector('[data-agent="codex"]');
+    expect(row.textContent).toContain("Responses → Chat Completions");
+    expect(row.textContent).not.toMatch(/Cache-safe|Cache-friendly|zero rewrite/);
+    app.stop();
+  });
+
   it("switches an agent from direct to routing group via bind_agent and shows direct cache-friendly hints", async () => {
     const bridge = createBridge(runningMock);
     const invoke = vi.spyOn(bridge, "invoke");

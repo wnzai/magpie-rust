@@ -2609,7 +2609,7 @@ pub const PRESETS: &[PresetSpec] = &[
     PresetSpec {
         name: "openai",
         label: "OpenAI (GPT)",
-        protocol: Protocol::Openai,
+        protocol: Protocol::OpenaiResponses,
         base_url: "https://api.openai.com",
         default_model: "gpt-5.5",
         default_env: Some("OPENAI_API_KEY"),

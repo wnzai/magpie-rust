@@ -296,7 +296,7 @@ pub fn responses_to_chat_request_with_sessions(
 }
 
 /// Converts a Chat Completions JSON response to a Responses response.
-pub fn chat_to_responses_json(v: &V) -> Option<Bytes> {
+pub fn chat_to_responses_json(v: &V, previous_response_id: Option<&str>) -> Option<Bytes> {
     if v.get("error").is_some_and(|x| !x.is_null()) {
         return None;
     }
@@ -337,8 +337,7 @@ pub fn chat_to_responses_json(v: &V) -> Option<Bytes> {
     } else {
         "completed"
     };
-    let mut resp =
-        json!({"id":id,"object":"response","model":model,"status":status,"output":output});
+    let mut resp = json!({"id":id,"object":"response","previous_response_id":previous_response_id,"model":model,"status":status,"output":output});
     if finish == "length" {
         resp["incomplete_details"] = json!({"reason":"max_output_tokens"});
     }
@@ -370,6 +369,7 @@ fn response_usage(usage: &V) -> Option<V> {
 
 #[derive(Default)]
 struct ChatResponsesEvents {
+    previous_response_id: Option<String>,
     seq: u64,
     id: String,
     model: String,
@@ -436,7 +436,7 @@ impl ChatResponsesEvents {
                 .filter(|id| !id.is_empty() && id.len() <= 512)?;
             self.id = next_response_id();
             self.model = v["model"].as_str()?.to_owned();
-            self.event("response.created",json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}),&mut out);
+            self.event("response.created",json!({"response":{"id":self.id,"object":"response","previous_response_id":self.previous_response_id,"model":self.model,"status":"in_progress","output":[]}}),&mut out);
         }
         if let Some(r) = delta["reasoning_content"]
             .as_str()
@@ -562,7 +562,7 @@ impl ChatResponsesEvents {
                 &mut out,
             );
         }
-        let mut response = json!({"id":self.id,"object":"response","model":self.model,"status":status,"output":self.items});
+        let mut response = json!({"id":self.id,"object":"response","previous_response_id":self.previous_response_id,"model":self.model,"status":status,"output":self.items});
         if status == "incomplete" {
             response["incomplete_details"] = json!({"reason":"max_output_tokens"});
         }
@@ -586,10 +586,11 @@ impl ChatResponsesEvents {
 
 pub fn chat_to_responses_stream(
     input: impl Stream<Item = io::Result<Chunk>> + Send,
+    previous_response_id: Option<String>,
 ) -> impl Stream<Item = io::Result<Chunk>> + Send {
     async_stream::stream! {
         pin_mut!(input);
-        let mut state=ChatResponsesEvents::default();
+        let mut state=ChatResponsesEvents{previous_response_id,..Default::default()};
         let mut upstream_err=None;
         while let Some(item)=input.next().await {
             let mut chunk=match item {
@@ -972,7 +973,9 @@ mod tests {
     async fn truncated_chat_is_not_a_completed_response() {
         let bytes=Bytes::from_static(b"data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n");
         let input = futures_util::stream::iter([Ok(Chunk::from(bytes))]);
-        let result = chat_to_responses_stream(input).collect::<Vec<_>>().await;
+        let result = chat_to_responses_stream(input, None)
+            .collect::<Vec<_>>()
+            .await;
         assert!(result.last().unwrap().is_err());
         assert!(
             result
@@ -1267,10 +1270,10 @@ mod tests {
             chunks.push(Ok(Chunk::from(Bytes::from_static(b"data: [DONE]\n\n"))));
             chunks
         };
-        let out1 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()))
+        let out1 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()), None)
             .collect::<Vec<_>>()
             .await;
-        let out2 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()))
+        let out2 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()), None)
             .collect::<Vec<_>>()
             .await;
         assert!(out1.iter().all(Result::is_ok));
@@ -1329,8 +1332,9 @@ mod tests {
     #[test]
     fn converts_chat_receipt_with_usage_and_tool() {
         let chat = json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}});
-        let out: V = serde_json::from_slice(&chat_to_responses_json(&chat).unwrap()).unwrap();
-        let out2: V = serde_json::from_slice(&chat_to_responses_json(&chat).unwrap()).unwrap();
+        let out: V = serde_json::from_slice(&chat_to_responses_json(&chat, None).unwrap()).unwrap();
+        let out2: V =
+            serde_json::from_slice(&chat_to_responses_json(&chat, None).unwrap()).unwrap();
         assert!(out["id"].as_str().unwrap().starts_with("resp_"));
         assert_ne!(out["id"], "c");
         assert_ne!(out["id"], out2["id"]);

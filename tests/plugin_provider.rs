@@ -527,7 +527,16 @@ async fn provider_host_through_existing_plugin_routes() {
     );
     let error = messages(false, "fail", "plugin/demo/claude").await.unwrap();
     assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(error.bytes().await.unwrap().is_empty());
+    let body = error.json::<Value>().await.unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["code"], "plugin_upstream_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("private")
+    );
+    assert!(!body.to_string().contains("fake-upstream-key"));
     assert!(
         command(home)
             .args(["reset", "claude"])
@@ -737,7 +746,7 @@ async fn workbuddy_queue_is_normalized_only_for_trusted_provider() {
             if queued {
                 "workbuddy_queue_waiting"
             } else {
-                "upstream_status"
+                "plugin_upstream_error"
             }
         );
     }
