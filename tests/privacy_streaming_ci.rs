@@ -355,6 +355,50 @@ async fn mock(State(state): State<Arc<MockState>>, req: Request) -> Response {
         payload.push_str("data: [DONE]\n\n");
         return sse(payload, &[4096]);
     }
+    if text.contains("pem-boundary-") {
+        let body: Value = serde_json::from_str(text).unwrap();
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        let (case, masked) = content.split_once('\n').unwrap();
+        assert!(!masked.contains(TRUNCATED_PEM_LINE));
+        let count = masked.matches("{{PRIVATE_KEY_").count();
+        match case {
+            "pem-boundary-path" => {
+                assert_eq!(count, 1);
+                assert!(masked.ends_with("}}\nThanks"));
+            }
+            "pem-boundary-double" => {
+                assert_eq!(count, 1);
+                let inner: String = serde_json::from_str(masked).unwrap();
+                let fields: Value = serde_json::from_str(&inner).unwrap();
+                assert_eq!(fields["role"], "user");
+                assert!(
+                    fields["key"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("{{PRIVATE_KEY_")
+                );
+            }
+            "pem-boundary-fields" => {
+                assert_eq!(count, 2);
+                let fields: Value = serde_json::from_str(masked).unwrap();
+                assert_eq!(fields["role"], "user");
+                for field in ["first", "second"] {
+                    assert!(
+                        fields[field]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("{{PRIVATE_KEY_")
+                    );
+                }
+            }
+            "pem-boundary-prose" => {
+                assert_eq!(count, 2);
+                assert!(masked.contains("}}\nThanks\n{{PRIVATE_KEY_"));
+            }
+            _ => panic!("unexpected case"),
+        }
+        return sse(wire(protocol, masked, None, 0, false), &[1, 3, 7]);
+    }
     if text.contains("truncated-pem") {
         // The upstream must see neither the key payload nor a swallowed question.
         assert!(!text.contains(TRUNCATED_PEM_LINE), "{text}");
@@ -616,6 +660,40 @@ async fn credential_urls_preserve_structure_and_round_trip() {
 
 const TRUNCATED_PEM_LINE: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCrun26Fixture/";
 const PEM_DISCUSSION: &str = "-----BEGIN PRIVATE KEY----- is only the header, keep this";
+
+#[tokio::test]
+async fn pem_boundaries_survive_upstream_redaction_and_streamed_echo() {
+    let (gateway, client, hits) = setup().await;
+    let open = format!("-----BEGIN PRIVATE KEY-----\n{TRUNCATED_PEM_LINE}");
+    let closed = format!("{open}\n-----END PRIVATE KEY-----");
+    let inner = json!({"key":open,"role":"user"}).to_string();
+    let cases = [
+        (
+            "path",
+            format!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: C:\\dummy\n\n{TRUNCATED_PEM_LINE}\nThanks"
+            ),
+        ),
+        ("double", serde_json::to_string(&inner).unwrap()),
+        (
+            "fields",
+            json!({"first":open,"role":"user","second":closed}).to_string(),
+        ),
+        ("prose", format!("{open}\nThanks\n{closed}")),
+    ];
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        for (case, input) in &cases {
+            let prompt = format!("pem-boundary-{case}\n{input}");
+            let raw = post_stream(&client, &gateway.url(path), request(path, &prompt))
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(deltas(&raw).0, *input, "{path} {case}");
+        }
+    }
+    assert_eq!(hits.hits.load(Ordering::Relaxed), 2 * cases.len());
+}
 
 #[tokio::test]
 async fn truncated_private_key_is_hidden_upstream_and_restored_downstream() {

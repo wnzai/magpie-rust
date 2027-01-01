@@ -8,7 +8,6 @@ use super::{
 
 pub(super) const MAX_PENDING_BYTES: usize = 16 * 1024;
 const PEM_BEGIN: &str = "-----BEGIN ";
-const PEM_END: &str = "-----END ";
 const EXTRA_TOKEN_PREFIXES: &[&[u8]] = &[b"rt_", b"AKIA", b"ASIA", b"AIza", b"eyJ"];
 
 fn token_byte(b: u8) -> bool {
@@ -253,9 +252,8 @@ fn unfinished_pem(text: &str) -> Option<(usize, Option<SecretKind>)> {
             let label = &rest[..header_end];
             if is_private_key_label(label) {
                 let body_start = label_start + header_end + 5;
-                let footer = format!("{PEM_END}{label}-----");
-                if let Some(end) = text[body_start..].find(&footer) {
-                    offset = body_start + end + footer.len();
+                if let Some(end) = super::pem_block_end(text, body_start, label) {
+                    offset = end;
                     continue;
                 }
                 return Some((begin, Some(SecretKind::PrivateKey)));

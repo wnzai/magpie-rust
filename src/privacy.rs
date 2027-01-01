@@ -672,9 +672,6 @@ fn find_sensitive_spans(
     let n = bytes.len();
 
     // 1. PEM private keys (highest priority, may span multiple lines).
-    // Successful searches consume their body. After the first missing footer,
-    // index remaining footer positions once to avoid repeated failed searches.
-    let mut last_footer: Option<HashMap<&str, usize>> = None;
     let mut pos = 0;
     while let Some(rel) = text[pos..].find("-----BEGIN ") {
         let start = pos + rel;
@@ -683,28 +680,10 @@ fn find_sensitive_spans(
             let label = &text[after_begin..after_begin + header_end_rel];
             if is_private_key_label(label) {
                 let body_start = after_begin + header_end_rel + 5;
-                let footer_missing = last_footer
-                    .as_ref()
-                    .is_some_and(|ends| ends.get(label).is_none_or(|&last| last < body_start));
-                if !footer_missing {
-                    let end_marker = format!("-----END {label}-----");
-                    if let Some(end_rel) = text[body_start..].find(&end_marker) {
-                        let end = body_start + end_rel + end_marker.len();
-                        spans.push((start, end, SecretKind::PrivateKey));
-                        pos = end;
-                        continue;
-                    }
-                    let mut ends = HashMap::new();
-                    for (offset, marker) in text[body_start..].match_indices("-----END ") {
-                        let footer = body_start + offset;
-                        let rest = &text[footer + marker.len()..];
-                        if let Some((kind, _)) = rest.split_once("-----")
-                            && is_private_key_label(kind)
-                        {
-                            ends.insert(kind, footer);
-                        }
-                    }
-                    last_footer = Some(ends);
+                if let Some(end) = pem_block_end(text, body_start, label) {
+                    spans.push((start, end, SecretKind::PrivateKey));
+                    pos = end;
+                    continue;
                 }
                 // A truncated paste still leaks key material unless the header's
                 // own payload is hidden. Only that payload is covered, so the
@@ -938,6 +917,26 @@ fn is_private_key_label(label: &str) -> bool {
         && (label.ends_with("PRIVATE KEY") || label == "PGP PRIVATE KEY BLOCK")
 }
 
+/// A footer belongs only to the current block and JSON string. Stopping
+/// at the next BEGIN also bounds the scan for repeated unclosed headers.
+fn pem_block_end(text: &str, body_start: usize, label: &str) -> Option<usize> {
+    let body = &text[body_start..];
+    for (offset, marker) in body.match_indices(['"', '-']) {
+        let rest = &body[offset..];
+        if marker == "\"" || rest.starts_with("-----BEGIN ") {
+            break;
+        }
+        if let Some(after) = rest
+            .strip_prefix("-----END ")
+            .and_then(|s| s.strip_prefix(label))
+            .and_then(|s| s.strip_prefix("-----"))
+        {
+            return Some(text.len() - after.len());
+        }
+    }
+    None
+}
+
 fn pem_base64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
 }
@@ -992,6 +991,7 @@ fn pem_line_end(bytes: &[u8], mut i: usize) -> bool {
     rest.is_empty()
         || pem_line_break(bytes, i) > 0
         || matches!(rest[0], b'"' | b'\'' | b'`')
+        || (rest[0] == b'\\' && rest.iter().find(|&&b| b != b'\\') == Some(&b'"'))
         || rest.starts_with(b"...")
         || rest.starts_with("…".as_bytes())
         || rest.starts_with(b"-----")
@@ -1046,9 +1046,11 @@ fn unclosed_pem_payload_end(bytes: &[u8], body_start: usize, pgp: bool) -> Optio
                 || pem_header_name(&bytes[i..]).is_some())
         {
             let limit = n.min(i + PEM_HEADER_LINE_MAX);
-            i += bytes[i..limit]
-                .iter()
-                .position(|&b| matches!(b, b'\n' | b'\r' | b'\\'))?;
+            // Backslashes in metadata paths are not necessarily line breaks.
+            i = (i..limit).find(|&at| {
+                bytes[at] == b'"'
+                    || (matches!(bytes[at], b'\n' | b'\r' | b'\\') && pem_line_break(bytes, at) > 0)
+            })?;
             headers += 1;
             continue;
         }
@@ -3078,17 +3080,14 @@ mod tests {
             expect_key,
             "request: {input:?} -> {masked:?}"
         );
-        let expected = if expect_key {
-            let start = masked.find("{{PRIVATE_KEY_").unwrap();
-            let end = masked[start..].find("}}").unwrap() + start + 2;
-            format!(
-                "{}{{{{PRIVATE_KEY_REDACTED}}}}{}",
-                &masked[..start],
-                &masked[end..]
-            )
-        } else {
-            input.to_owned()
-        };
+        let mut expected = String::new();
+        let mut rest = masked.as_str();
+        while let Some((before, marker)) = rest.split_once("{{PRIVATE_KEY_") {
+            expected.push_str(before);
+            expected.push_str("{{PRIVATE_KEY_REDACTED}}");
+            rest = marker.split_once("}}").unwrap().1;
+        }
+        expected.push_str(rest);
         let boundaries: Vec<usize> = (1..input.len())
             .filter(|&i| input.is_char_boundary(i))
             .step_by(7)
@@ -3101,6 +3100,94 @@ mod tests {
                 "{input:?} split at {cut}"
             );
         }
+    }
+
+    #[test]
+    fn pem_boundary_metadata_paths() {
+        for sep in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n", "\r"] {
+            let input = format!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----{sep}Comment: C:\\dummy{sep}{sep}{}{sep}Thanks",
+                fake_pem_payload(2, sep)
+            );
+            assert_request_and_stream_agree(&input, true);
+            let (masked, count) = PrivacyVault::new().redact_text(&input);
+            assert_eq!(count, 1);
+            assert!(
+                !masked.contains("run26Fixture") && masked.ends_with(&format!("}}}}{sep}Thanks"))
+            );
+        }
+    }
+
+    #[test]
+    fn pem_boundary_nested_json() {
+        let vault = PrivacyVault::new();
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}", fake_pem_payload(2, "\n"));
+        let inner = json!({"key":key,"role":"user"}).to_string();
+        let outer = serde_json::to_string(&inner).unwrap();
+        let (masked, count) = vault.redact_text(&outer);
+        assert_eq!(count, 1);
+        let decoded: String = serde_json::from_str(&masked).unwrap();
+        let fields: Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(fields["role"], "user");
+        assert!(
+            fields["key"]
+                .as_str()
+                .unwrap()
+                .starts_with("{{PRIVATE_KEY_")
+        );
+        assert!(!masked.contains("run26Fixture"));
+        assert_request_and_stream_agree(&outer, true);
+        assert_eq!(vault.restore_text(&masked, false).0, outer);
+        for slashes in 1..=3 {
+            let suffix = format!("{}\" more", "\\".repeat(slashes));
+            let input = format!("{key}{suffix}");
+            let (masked, count) = vault.redact_text(&input);
+            assert_eq!(count, 1);
+            assert!(masked.ends_with(&format!("}}}}{suffix}")));
+        }
+    }
+
+    #[test]
+    fn pem_boundary_distinct_blocks_and_stray_footers() {
+        let vault = PrivacyVault::new();
+        let open = format!("-----BEGIN PRIVATE KEY-----\n{}", fake_pem_payload(2, "\n"));
+        let footer = "-----END PRIVATE KEY-----";
+        let closed = format!("{open}\n{footer}");
+        for second in [&closed[..], footer] {
+            let fields = json!({"first":open,"role":"user","second":second}).to_string();
+            for input in [fields.clone(), serde_json::to_string(&fields).unwrap()] {
+                let (masked, count) = vault.redact_text(&input);
+                assert_eq!(count, if second == footer { 1 } else { 2 });
+                let decoded =
+                    serde_json::from_str::<String>(&masked).unwrap_or_else(|_| masked.clone());
+                let result: Value = serde_json::from_str(&decoded).unwrap();
+                assert_eq!(result["role"], "user");
+                assert!(
+                    result["first"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("{{PRIVATE_KEY_")
+                );
+                if second == footer {
+                    assert_eq!(result["second"], footer);
+                } else {
+                    assert!(
+                        result["second"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("{{PRIVATE_KEY_")
+                    );
+                }
+                assert!(!masked.contains("run26Fixture"));
+                assert_request_and_stream_agree(&input, true);
+                assert_eq!(vault.restore_text(&masked, false).0, input);
+            }
+        }
+        let input = format!("{open}\nThanks\n{closed}");
+        let (masked, count) = vault.redact_text(&input);
+        assert_eq!(count, 2);
+        assert!(masked.contains("}}\nThanks\n{{PRIVATE_KEY_"));
+        assert_request_and_stream_agree(&input, true);
     }
 
     #[test]
