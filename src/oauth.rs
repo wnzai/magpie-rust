@@ -55,6 +55,10 @@ pub const MAX_CREDENTIAL_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// every sequential request. Cleared immediately on `auth import` or `force` refresh.
 const PERMANENT_REFRESH_BACKOFF: Duration = Duration::from_secs(30);
 
+/// Cover requests already routed when a failed flight ends, before the
+/// gateway can cool the subscription. Manual refresh still bypasses backoff.
+const TRANSIENT_REFRESH_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Grace window right after a successful refresh so short-lived or clock-skewed tokens
 /// (`expires_in < REFRESH_LEEWAY_SECS`) do not trigger a tight proactive refresh loop.
 const RECENT_REFRESH_GRACE: Duration = Duration::from_secs(10);
@@ -1446,7 +1450,7 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-struct PermanentFailureBackoff {
+struct RefreshFailureBackoff {
     sig: CredentialSig,
     error: String,
     until: Instant,
@@ -1457,7 +1461,7 @@ struct PermanentFailureBackoff {
 pub struct OAuthManager {
     cache: RwLock<HashMap<String, Arc<CachedOAuthEntry>>>,
     in_flight: Mutex<HashMap<String, Arc<InFlightRefresh>>>,
-    failure_backoff: Mutex<HashMap<String, PermanentFailureBackoff>>,
+    failure_backoff: Mutex<HashMap<String, RefreshFailureBackoff>>,
     health: Mutex<HashMap<String, OAuthRefreshHealth>>,
     registry_path: Option<PathBuf>,
 }
@@ -1745,7 +1749,7 @@ impl OAuthManager {
                     return Ok(current);
                 }
                 if let Some(cached_err) =
-                    self.active_permanent_backoff(provider_name, &current.config)
+                    self.active_refresh_backoff(provider_name, &current.config)
                 {
                     return Err(cached_err);
                 }
@@ -1774,7 +1778,7 @@ impl OAuthManager {
                 }
                 if !force
                     && let Some(cached_err) =
-                        self.active_permanent_backoff(provider_name, &latest.config)
+                        self.active_refresh_backoff(provider_name, &latest.config)
                 {
                     return Err(cached_err);
                 }
@@ -1936,19 +1940,24 @@ impl OAuthManager {
                             return Ok(new_entry);
                         }
                         Err(err) => {
-                            if is_permanent_refresh_error(&err) {
-                                self.failure_backoff
-                                    .lock()
-                                    .expect("oauth backoff poisoned")
-                                    .insert(
-                                        provider_name.to_owned(),
-                                        PermanentFailureBackoff {
-                                            sig: CredentialSig::from_cfg(&latest_entry.config),
-                                            error: err.clone(),
-                                            until: Instant::now() + PERMANENT_REFRESH_BACKOFF,
-                                        },
-                                    );
-                            }
+                            // Publish before releasing the slot. A late caller checks
+                            // this again under the flight mutex before becoming leader.
+                            let delay = if is_permanent_refresh_error(&err) {
+                                PERMANENT_REFRESH_BACKOFF
+                            } else {
+                                TRANSIENT_REFRESH_BACKOFF
+                            };
+                            self.failure_backoff
+                                .lock()
+                                .expect("oauth backoff poisoned")
+                                .insert(
+                                    provider_name.to_owned(),
+                                    RefreshFailureBackoff {
+                                        sig: CredentialSig::from_cfg(&latest_entry.config),
+                                        error: err.clone(),
+                                        until: Instant::now() + delay,
+                                    },
+                                );
                             guard.finish();
                             let _ = tx.send(Some(Err(err.clone())));
                             return Err(err);
@@ -1959,7 +1968,7 @@ impl OAuthManager {
         }
     }
 
-    fn active_permanent_backoff(&self, provider_name: &str, cfg: &OAuthConfig) -> Option<String> {
+    fn active_refresh_backoff(&self, provider_name: &str, cfg: &OAuthConfig) -> Option<String> {
         let mut map = self.failure_backoff.lock().expect("oauth backoff poisoned");
         let entry = map.get(provider_name)?;
         if Instant::now() >= entry.until || !entry.sig.matches(cfg) {
@@ -3119,6 +3128,62 @@ mod tests {
             b64url(br#"{"alg":"RS256","typ":"JWT"}"#),
             b64url(payload.to_string().as_bytes())
         )
+    }
+
+    #[tokio::test]
+    async fn late_refresh_shares_transient_failure_until_expiry_or_credential_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mgr = OAuthManager::new(None);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut cfg = parse_codex_auth_value(&json!({
+            "tokens": {"access_token": "expired", "refresh_token": "first"}
+        }))
+        .unwrap();
+        cfg.token_url = Some(format!("http://{addr}/token"));
+        let refresh = |cfg: OAuthConfig, force| {
+            let (mgr, client) = (&mgr, &client);
+            async move {
+                let result = mgr
+                    .refresh_provider_with_timeout(
+                        client,
+                        "codex",
+                        &cfg,
+                        None,
+                        force,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                assert!(matches!(result, Err(ref e) if e.contains("HTTP 503")));
+            }
+        };
+        cfg.expires_at_unix_s = Some(1);
+        refresh(cfg.clone(), false).await;
+        assert!(mgr.in_flight.lock().unwrap().is_empty());
+        refresh(cfg.clone(), false).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        mgr.failure_backoff
+            .lock()
+            .unwrap()
+            .get_mut("codex")
+            .unwrap()
+            .until = Instant::now();
+        refresh(cfg.clone(), false).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        refresh(cfg.clone(), true).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        cfg.refresh_token = Some("second".into());
+        refresh(cfg, false).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        server.abort();
     }
 
     #[test]

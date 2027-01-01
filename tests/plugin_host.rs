@@ -1234,7 +1234,12 @@ fn add_trust_refuses_pipes_and_dry_runs() {
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[test]
 fn add_trust_terminal_requires_explicit_approval() {
-    use std::{io::Read, os::fd::FromRawFd, ptr};
+    use std::{
+        io::Read,
+        os::fd::{AsRawFd, FromRawFd},
+        ptr,
+        time::{Duration, Instant},
+    };
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let path = home.join("fixture");
@@ -1260,17 +1265,42 @@ fn add_trust_terminal_requires_explicit_approval() {
             );
             (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
         };
-        master.write_all(input).unwrap();
-        let out = interactive_add(home, &path)
+        let mut child = interactive_add(home, &path)
             .stdin(slave.try_clone().unwrap())
-            // Keep the slave open until the prompt is drained. Darwin discards
-            // unread PTY output when its final slave descriptor closes.
-            .stderr(slave.try_clone().unwrap())
-            .output()
+            .stderr(slave)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        let mut buf = [0; 4096];
-        let n = master.read(&mut buf).unwrap();
-        let prompt = String::from_utf8_lossy(&buf[..n]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut prompt = Vec::new();
+        let mut poll_fd = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // PTYs may split even short writes. Wait for the complete question
+        // before replying so the test also exercises the prompt flush.
+        const QUESTION: &str = "as demo? [y/N]";
+        while !prompt
+            .windows(QUESTION.len())
+            .any(|w| w == QUESTION.as_bytes())
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // SAFETY: poll_fd is one initialized entry and master is still open.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, remaining.as_millis() as i32) };
+            if remaining.is_zero() || ready <= 0 || poll_fd.revents & libc::POLLIN == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("incomplete prompt: {}", String::from_utf8_lossy(&prompt));
+            }
+            let mut buf = [0; 128];
+            let n = master.read(&mut buf).unwrap();
+            assert_ne!(n, 0);
+            prompt.extend_from_slice(&buf[..n]);
+        }
+        master.write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let prompt = String::from_utf8_lossy(&prompt);
         assert!(out.status.success(), "{prompt}");
         for expected in [
             "demo-auth",
@@ -1280,7 +1310,7 @@ fn add_trust_terminal_requires_explicit_approval() {
             "usage:day",
             "Limitations",
             digest,
-            "as demo? [y/N]",
+            QUESTION,
         ] {
             assert!(prompt.contains(expected), "{prompt}");
         }
