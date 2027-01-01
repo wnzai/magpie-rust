@@ -4644,4 +4644,94 @@ mod tests {
         assert_eq!(names(&other), ["c", "b", "a"]);
         assert_eq!(store.peek_rotation("child"), 2);
     }
+
+    #[test]
+    fn provider_editor_create_is_single_lock_atomic_and_preserves_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("magpie.json");
+
+        // 1) Normal atomic creation persists record and inline key in one write (0o600 on Unix).
+        let created = edit::editor_for_test(
+            &path,
+            json!({
+                "action": "create",
+                "preset": "deepseek",
+                "name": "deepseek",
+                "api_key": "sk-original-secret-111",
+                "models": ["deepseek-v4"],
+            }),
+        );
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["name"], "deepseek");
+        assert_eq!(created["created"], true);
+        let raw_before = fs::read_to_string(&path).unwrap();
+        assert!(raw_before.contains("sk-original-secret-111"));
+        assert!(raw_before.contains("https://api.deepseek.com"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "magpie.json must be written with 0600 mode");
+        }
+
+        // 2) Duplicate create MUST reject with providerExists and keep existing config + key 100% intact.
+        let dup = edit::editor_for_test(
+            &path,
+            json!({
+                "action": "create",
+                "preset": "openai",
+                "name": "deepseek",
+                "api_key": "sk-attacker-overwrite-222",
+                "models": ["gpt-5.5"],
+            }),
+        );
+        assert_eq!(dup["error"], "providerExists");
+        let raw_after_dup = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            raw_after_dup, raw_before,
+            "duplicate create must neither overwrite nor delete existing provider"
+        );
+        assert!(raw_after_dup.contains("sk-original-secret-111"));
+        assert!(!raw_after_dup.contains("sk-attacker-overwrite-222"));
+
+        // 3) Pre-write validation failure leaves 0 partial/orphan records.
+        let bad_cred = edit::editor_for_test(
+            &path,
+            json!({
+                "action": "create",
+                "preset": "openai",
+                "name": "orphan-candidate",
+                "api_key": "env:OPENAI_API_KEY",
+            }),
+        );
+        assert_eq!(bad_cred["error"], "providerCredentials");
+        let raw_after_bad = fs::read_to_string(&path).unwrap();
+        assert!(!raw_after_bad.contains("orphan-candidate"));
+        assert_eq!(raw_after_bad, raw_before);
+
+        // 4) Read-only directory write failure leaves 0 partial/orphan files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = dir.path().join("readonly-reg");
+            fs::create_dir(&ro_dir).unwrap();
+            let ro_path = ro_dir.join("magpie.json");
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let write_fail = edit::editor_for_test(
+                &ro_path,
+                json!({
+                    "action": "create",
+                    "preset": "deepseek",
+                    "name": "ro-provider",
+                    "api_key": "sk-readonly-333",
+                }),
+            );
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(write_fail["error"], "providerWriteError");
+            assert!(
+                !ro_path.exists(),
+                "failed write must not leave behind a partial magpie.json"
+            );
+        }
+    }
 }

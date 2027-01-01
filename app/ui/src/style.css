@@ -793,7 +793,7 @@ summary { cursor: pointer; margin-block: .65rem; font-weight: 560; }
   .recent-table tbody tr {
     display: block;
     min-width: 0;
-    padding: .58rem .72rem;
+    padding: .56rem .6rem;
     border: 1px solid var(--line);
     border-radius: var(--radius-sm);
     background: var(--surface);
@@ -804,7 +804,7 @@ summary { cursor: pointer; margin-block: .65rem; font-weight: 560; }
   .recent-table td.req-mobile-card {
     display: flex;
     flex-direction: column;
-    gap: .3rem;
+    gap: .28rem;
     width: 100%;
     min-width: 0;
     max-width: 100%;
@@ -831,11 +831,11 @@ summary { cursor: pointer; margin-block: .65rem; font-weight: 560; }
     flex-wrap: nowrap;
     align-items: baseline;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
   }
-  .req-m-route { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .72rem; color: var(--text-2); }
-  .req-m-metrics { flex-shrink: 0; white-space: nowrap; font-size: .72rem; color: var(--text-2); }
+  .req-m-route { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .69rem; color: var(--text-2); }
+  .req-m-metrics { flex-shrink: 0; white-space: nowrap; font-size: .69rem; letter-spacing: -.01em; color: var(--text-2); }
 }
 @media (max-width: 420px) {
   .provider-editor fieldset { grid-template-columns: minmax(0, 1fr); }

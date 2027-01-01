@@ -992,20 +992,12 @@ fn provider_create_never_passes_api_key_in_argv() {
         format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> {argv}
-if [ "$1" = "provider" ] && [ "$2" = "add" ]; then
-  echo '{{"ok":true}}'
-  exit 0
-fi
 if [ "$1" = "provider" ] && [ "$2" = "editor" ]; then
   body=$(cat)
   printf '%s\n' "$body" >> {stdin}
   case "$body" in
-    *'"action":"read"'*)
-      echo '{{"name":"ds-canary","revision":"rev-1","uses_env":false}}'
-      exit 0
-      ;;
-    *'"action":"update"'*)
-      echo '{{"name":"ds-canary","revision":"rev-2","uses_env":false}}'
+    *'"action":"create"'*)
+      echo '{{"ok":true,"name":"ds-canary","created":true,"restart":false}}'
       exit 0
       ;;
   esac
@@ -1034,7 +1026,17 @@ exit 2
     assert_eq!(out["ok"], true);
     assert_eq!(out["name"], "ds-canary");
 
-    let argv_contents = std::fs::read_to_string(&argv_log).unwrap();
+    let argv_lines: Vec<String> = std::fs::read_to_string(&argv_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        argv_lines,
+        vec!["provider editor".to_owned()],
+        "atomic create must invoke exactly one `provider editor` subprocess (never add/update/remove): {argv_lines:?}"
+    );
+    let argv_contents = argv_lines.join("\n");
     assert!(
         !argv_contents.contains(secret),
         "secret API key leaked into argv: {argv_contents}"
@@ -1046,18 +1048,19 @@ exit 2
 
     let stdin_contents = std::fs::read_to_string(&stdin_log).unwrap();
     assert!(
-        stdin_contents.contains("\"action\":\"update\"") && stdin_contents.contains(secret),
-        "inline API key must be delivered over stdin JSON: {stdin_contents}"
+        stdin_contents.contains("\"action\":\"create\"") && stdin_contents.contains(secret),
+        "inline API key must be delivered over single atomic stdin JSON create: {stdin_contents}"
     );
 }
 
 #[test]
-fn provider_create_with_inline_key_works_against_real_cli() {
+fn provider_create_atomic_fault_regressions_against_real_cli() {
     let Some(binary) = binary() else { return };
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("magpie-rust.env");
     let secret = "sk-real-cli-inline-key-42";
 
+    // 1) Normal atomic create persists record + key (0600 on Unix) and read never echoes secret.
     let created = gateway::provider_editor(
         &binary,
         &cfg,
@@ -1066,6 +1069,7 @@ fn provider_create_with_inline_key_works_against_real_cli() {
             "preset": "deepseek",
             "name": "ds-inline",
             "api_key": secret,
+            "models": ["deepseek-v4"],
         }),
     )
     .unwrap();
@@ -1085,9 +1089,80 @@ fn provider_create_with_inline_key_works_against_real_cli() {
     assert_eq!(read["uses_env"], false);
     assert!(!read.to_string().contains(secret));
 
-    let registry_raw = std::fs::read_to_string(dir.path().join("magpie.json")).unwrap();
+    let registry_path = dir.path().join("magpie.json");
+    let registry_before = std::fs::read_to_string(&registry_path).unwrap();
     assert!(
-        registry_raw.contains(secret),
-        "expected inline API key persisted to magpie.json via stdin editor"
+        registry_before.contains(secret),
+        "expected inline API key persisted to magpie.json via atomic stdin create"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&registry_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "magpie.json must be 0600");
+    }
+
+    // 2) Duplicate existing provider name MUST fail with providerExists AND preserve original untouched.
+    let dup_err = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "preset": "openai",
+            "name": "ds-inline",
+            "api_key": "sk-duplicate-overwrite-attempt",
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(dup_err, "providerExists");
+    let registry_after_dup = std::fs::read_to_string(&registry_path).unwrap();
+    assert_eq!(
+        registry_after_dup, registry_before,
+        "duplicate create must keep original provider config and key 100% intact"
+    );
+
+    // 3) Invalid request before write leaves 0 partial records.
+    let bad_err = gateway::provider_editor(
+        &binary,
+        &cfg,
+        &json!({
+            "action": "create",
+            "name": "half-baked",
+            "base_url": "file:///etc/passwd",
+            "api_key": "sk-never-written",
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_err, "providerInvalid");
+    let registry_after_bad = std::fs::read_to_string(&registry_path).unwrap();
+    assert!(!registry_after_bad.contains("half-baked"));
+    assert_eq!(registry_after_bad, registry_before);
+
+    // 4) Read-only directory write failure leaves 0 partial files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = dir.path().join("readonly-dir");
+        std::fs::create_dir(&ro_dir).unwrap();
+        let ro_cfg = ro_dir.join("magpie-rust.env");
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_err = gateway::provider_editor(
+            &binary,
+            &ro_cfg,
+            &json!({
+                "action": "create",
+                "preset": "deepseek",
+                "name": "ro-ds",
+                "api_key": "sk-ro-fail",
+            }),
+        )
+        .unwrap_err();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ro_err, "providerWriteError");
+        assert!(!ro_dir.join("magpie.json").exists());
+    }
 }

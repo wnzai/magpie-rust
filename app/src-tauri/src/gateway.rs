@@ -140,13 +140,12 @@ fn valid_env_var_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Validates a `provider_editor { action: "create" }` payload and builds the CLI arguments
-/// for `magpie-rust provider add`. Inline API keys are NEVER placed in `argv`; they are
-/// returned separately so `create_provider` delivers them strictly over stdin JSON to
-/// `magpie-rust provider editor`.
-pub fn build_create_provider_args(
+/// Validates a `provider_editor { action: "create" }` payload and builds the atomic stdin JSON
+/// request for `magpie-rust provider editor`. Inline API keys are NEVER placed in child `argv`
+/// and creation runs under a single registry lock and single atomic write.
+pub fn build_create_provider_request(
     request: &serde_json::Value,
-) -> Result<(String, Vec<String>, Option<String>), String> {
+) -> Result<serde_json::Value, String> {
     let name = request
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -229,20 +228,24 @@ pub fn build_create_provider_args(
             models.push(m.to_owned());
         }
     }
-    let mut args = vec![
-        "provider".to_owned(),
-        "add".to_owned(),
-        name.to_owned(),
-        format!("--protocol={protocol}"),
-        format!("--base-url={base_url}"),
-    ];
+    let mut payload = serde_json::Map::new();
+    payload.insert("action".into(), serde_json::json!("create"));
+    payload.insert("name".into(), serde_json::json!(name));
+    if let Some(p) = preset {
+        payload.insert("preset".into(), serde_json::json!(p));
+    }
+    payload.insert("protocol".into(), serde_json::json!(protocol));
+    payload.insert("base_url".into(), serde_json::json!(base_url));
+    if let Some(key) = api_key {
+        payload.insert("api_key".into(), serde_json::json!(key));
+    }
     if let Some(env_name) = api_key_env {
-        args.push(format!("--api-key-env={env_name}"));
+        payload.insert("api_key_env".into(), serde_json::json!(env_name));
     }
     if !models.is_empty() {
-        args.push(format!("--models={}", models.join(",")));
+        payload.insert("models".into(), serde_json::json!(models));
     }
-    Ok((name.to_owned(), args, api_key.map(str::to_owned)))
+    Ok(serde_json::Value::Object(payload))
 }
 
 fn create_provider(
@@ -250,58 +253,8 @@ fn create_provider(
     config: &Path,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (name, args, inline_api_key) = build_create_provider_args(request)?;
-    let output = command(binary)
-        .env_remove("MAGPIE_RUST_HOME")
-        .env("MAGPIE_RUST_CONFIG", config)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|_| "providerUnavailable".to_owned())?;
-    if !output.status.success() {
-        let lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-        if lower.contains("url") || lower.contains("invalid") || lower.contains("model") {
-            return Err("providerInvalid".into());
-        }
-        return Err("providerWriteError".into());
-    }
-    if let Some(secret_key) = inline_api_key {
-        let set_key = || -> Result<(), String> {
-            let current = provider_editor_stdin(
-                binary,
-                config,
-                &serde_json::json!({ "action": "read", "name": &name }),
-            )?;
-            let revision = current["revision"]
-                .as_str()
-                .ok_or_else(|| "providerReadError".to_owned())?;
-            provider_editor_stdin(
-                binary,
-                config,
-                &serde_json::json!({
-                    "action": "update",
-                    "name": &name,
-                    "revision": revision,
-                    "patch": { "api_key": secret_key },
-                }),
-            )?;
-            Ok(())
-        };
-        if let Err(err) = set_key() {
-            let _ = command(binary)
-                .env_remove("MAGPIE_RUST_HOME")
-                .env("MAGPIE_RUST_CONFIG", config)
-                .args(["provider", "remove", &name])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .output();
-            return Err(err);
-        }
-    }
-    Ok(serde_json::json!({ "ok": true, "name": name, "created": true }))
+    let payload = build_create_provider_request(request)?;
+    provider_editor_stdin(binary, config, &payload)
 }
 
 /// Redacts `magpie-rust import-magpie --json` output so no secrets or host paths cross IPC.
@@ -884,13 +837,13 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod bind_agent_tests {
-    use super::{build_create_provider_args, redact_import_magpie, validate_bind_agent};
+    use super::{build_create_provider_request, redact_import_magpie, validate_bind_agent};
     use serde_json::json;
 
     #[test]
-    fn validates_create_provider_presets_and_keeps_inline_key_out_of_argv() {
+    fn validates_create_provider_presets_and_builds_atomic_stdin_payload() {
         let secret = "sk-test-never-in-argv-999";
-        let (name, args, inline_key) = build_create_provider_args(&json!({
+        let payload = build_create_provider_request(&json!({
             "action": "create",
             "preset": "deepseek",
             "name": "deepseek",
@@ -898,29 +851,25 @@ mod bind_agent_tests {
             "models": ["deepseek-v4"]
         }))
         .unwrap();
-        assert_eq!(name, "deepseek");
-        assert_eq!(inline_key.as_deref(), Some(secret));
-        assert!(args.contains(&"--protocol=openai".to_owned()));
-        assert!(args.contains(&"--base-url=https://api.deepseek.com".to_owned()));
-        assert!(args.contains(&"--models=deepseek-v4".to_owned()));
-        assert!(
-            args.iter()
-                .all(|a| !a.contains(secret) && !a.starts_with("--api-key=")),
-            "inline API key must never appear in child argv: {args:?}"
-        );
+        assert_eq!(payload["action"], "create");
+        assert_eq!(payload["name"], "deepseek");
+        assert_eq!(payload["protocol"], "openai");
+        assert_eq!(payload["base_url"], "https://api.deepseek.com");
+        assert_eq!(payload["api_key"], secret);
+        assert_eq!(payload["models"], json!(["deepseek-v4"]));
 
-        let (_, env_args, env_inline) = build_create_provider_args(&json!({
+        let env_payload = build_create_provider_request(&json!({
             "action": "create",
             "preset": "openai",
             "name": "openai",
             "api_key_env": "OPENAI_API_KEY"
         }))
         .unwrap();
-        assert!(env_inline.is_none());
-        assert!(env_args.contains(&"--api-key-env=OPENAI_API_KEY".to_owned()));
+        assert!(env_payload.get("api_key").is_none());
+        assert_eq!(env_payload["api_key_env"], "OPENAI_API_KEY");
 
         assert!(
-            build_create_provider_args(&json!({
+            build_create_provider_request(&json!({
                 "action": "create",
                 "name": "--evil",
                 "preset": "openai"
@@ -928,7 +877,7 @@ mod bind_agent_tests {
             .is_err()
         );
         assert!(
-            build_create_provider_args(&json!({
+            build_create_provider_request(&json!({
                 "action": "create",
                 "name": "bad",
                 "base_url": "file:///etc/passwd"
@@ -936,7 +885,7 @@ mod bind_agent_tests {
             .is_err()
         );
         assert!(
-            build_create_provider_args(&json!({
+            build_create_provider_request(&json!({
                 "action": "create",
                 "name": "both-keys",
                 "preset": "openai",
@@ -946,7 +895,7 @@ mod bind_agent_tests {
             .is_err()
         );
         assert!(
-            build_create_provider_args(&json!({
+            build_create_provider_request(&json!({
                 "action": "create",
                 "name": "env-in-inline",
                 "preset": "openai",

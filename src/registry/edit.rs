@@ -63,11 +63,33 @@ struct Patch {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSpec {
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    protocol: Option<Protocol>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     List,
     Read {
         name: String,
+    },
+    Create {
+        name: String,
+        #[serde(flatten)]
+        spec: CreateSpec,
     },
     Update {
         name: String,
@@ -81,6 +103,7 @@ enum Error {
     Read,
     Write,
     Missing,
+    Exists,
     Stale,
     Invalid,
     Credentials,
@@ -96,6 +119,7 @@ impl Error {
             Self::Read => "providerReadError",
             Self::Write => "providerWriteError",
             Self::Missing => "providerMissing",
+            Self::Exists => "providerExists",
             Self::Stale => "providerStale",
             Self::Invalid => "providerInvalid",
             Self::Credentials => "providerCredentials",
@@ -113,6 +137,9 @@ impl Error {
                 "Cannot lock or write magpie.json. Check file and directory permissions."
             }
             Self::Missing => "Provider not found. Run magpie-rust provider list.",
+            Self::Exists => {
+                "Provider already exists. Choose another name or edit the existing provider."
+            }
             Self::Stale => "Provider changed. Reopen it before saving.",
             Self::Invalid => "Invalid update. Check the base URL, models, weight and quota.",
             Self::Credentials => {
@@ -440,20 +467,145 @@ pub fn run(mut args: UpdateArgs) -> std::result::Result<(), String> {
     Ok(())
 }
 
+fn create_provider_at(path: &Path, name: &str, spec: CreateSpec) -> Result<Value> {
+    let name = name.trim();
+    validate_name("provider", name).map_err(|_| Error::Invalid)?;
+    let preset_name = spec
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "custom");
+    let preset_defaults = match preset_name {
+        Some(p) => Some(preset(p).ok_or(Error::Invalid)?),
+        None => preset(name),
+    };
+    let protocol = spec
+        .protocol
+        .or_else(|| preset_defaults.map(|(p, _)| p))
+        .unwrap_or(Protocol::Openai);
+    let base_url = match nonblank(spec.base_url) {
+        Some(raw) => upstream_url(&raw)
+            .map_err(|_| Error::Invalid)?
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned(),
+        None => preset_defaults
+            .map(|(_, url)| url.to_owned())
+            .ok_or(Error::Invalid)?,
+    };
+    let api_key = nonblank(spec.api_key);
+    let api_key_env = nonblank(spec.api_key_env);
+    if api_key.is_some() && api_key_env.is_some() {
+        return Err(Error::Credentials);
+    }
+    if let Some(ref key) = api_key
+        && (key.starts_with("env:")
+            || key.starts_with('$')
+            || !key.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err(Error::Credentials);
+    }
+    if let Some(ref env_name) = api_key_env
+        && (!env_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || env_name.as_bytes()[0].is_ascii_digit())
+    {
+        return Err(Error::Credentials);
+    }
+    if spec.models.len() > 64 {
+        return Err(Error::Invalid);
+    }
+    let mut models = Vec::with_capacity(spec.models.len());
+    for raw in spec.models {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.starts_with('-')
+            || trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+        {
+            return Err(Error::Invalid);
+        }
+        models.push(trimmed.to_owned());
+    }
+
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let _lock = lock_registry_dir(dir, path).map_err(|_| Error::Write)?;
+    let (mut registry, mut document) = read(path)?;
+    if registry.providers.contains_key(name) {
+        return Err(Error::Exists);
+    }
+    let entries: Object = match document.get("providers") {
+        Some(raw) => serde_json::from_str(raw.get()).map_err(|_| Error::Read)?,
+        None => Object::new(),
+    };
+    if entries.contains_key(name) {
+        return Err(Error::Exists);
+    }
+    if name == "plugin" && !registry.plugin_routes.is_empty() {
+        return Err(Error::Exists);
+    }
+
+    let provider = Provider {
+        name: name.to_owned(),
+        protocol,
+        base_url,
+        auth: AuthMode::ApiKey,
+        magpie_user_agent: false,
+        user_agent: None,
+        api_key,
+        api_keys: Vec::new(),
+        api_key_env,
+        oauth: None,
+        models,
+        model_caps: BTreeMap::new(),
+        priority: default_priority(),
+        weight: default_weight(),
+        enabled: default_enabled(),
+        quota_limit: None,
+        quota_reset: None,
+        quota_groups: Vec::new(),
+    };
+    let created_raw = serde_json::value::to_raw_value(&provider).map_err(|_| Error::Invalid)?;
+    let previous = registry.primary_provider().map(|p| p.base_url.clone());
+    registry.providers.insert(name.to_owned(), provider);
+    let restart = previous.as_ref() != registry.primary_provider().map(|p| &p.base_url);
+    if !document.contains_key("schema_version") {
+        document.insert(
+            "schema_version".into(),
+            serde_json::value::to_raw_value(&SCHEMA_VERSION).map_err(|_| Error::Invalid)?,
+        );
+    }
+    write_provider(path, document, entries, name, created_raw)?;
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "created": true,
+        "restart": restart,
+    }))
+}
+
 fn handle(request: Request) -> Result<Value> {
     let path = registry_path().ok_or(Error::Read)?;
+    handle_at(&path, request)
+}
+
+fn handle_at(path: &Path, request: Request) -> Result<Value> {
     match request {
+        Request::Create { name, spec } => create_provider_at(path, &name, spec),
         Request::Update {
             name,
             revision,
             patch,
         } => {
-            let restart = update(&path, &name, Some(&revision), patch)?;
+            let restart = update(path, &name, Some(&revision), patch)?;
             Ok(json!({"restart": restart}))
         }
         Request::List | Request::Read { .. } => {
             let _shared = path.parent().and_then(try_lock_shared_registry_dir);
-            let (registry, document) = read(&path)?;
+            let (registry, document) = read(path)?;
             match request {
                 Request::Read { name } => view(&registry, &document, &name),
                 _ => Ok(json!(registry.providers.keys().collect::<Vec<_>>())),
@@ -472,4 +624,15 @@ pub fn editor() -> std::result::Result<(), String> {
         Err(err) => println!("{}", json!({"error": err.code()})),
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn editor_for_test(path: &Path, request: Value) -> Value {
+    let response = serde_json::from_value::<Request>(request)
+        .map_err(|_| Error::Invalid)
+        .and_then(|req| handle_at(path, req));
+    match response {
+        Ok(value) => value,
+        Err(err) => json!({"error": err.code()}),
+    }
 }
