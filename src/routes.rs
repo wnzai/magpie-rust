@@ -221,7 +221,8 @@ pub async fn classify_for_failover_with_model(
     // One reading of the whole bounded error tree decides, whichever layer
     // (`error`, `detail`, `response`, `cause`, JSON inside a message) says
     // what.
-    let signals = peeked.as_deref().map(body_signals).unwrap_or_default();
+    let reading = peeked.as_deref().map(read_error_body);
+    let signals = reading.as_ref().map(|r| r.signals).unwrap_or_default();
     // The vendor's account ruling is about the member, never the content.
     if subscription && signals.disabled_words {
         return (response, Some("account_disabled"), false);
@@ -252,8 +253,11 @@ pub async fn classify_for_failover_with_model(
         None
     };
     let model_scoped = result == Some("quota_exhausted")
-        && model
-            .is_some_and(|name| model_scoped_limit(peeked.as_deref().unwrap_or_default(), name));
+        && model.is_some_and(|name| {
+            reading
+                .as_ref()
+                .is_some_and(|r| r.names_pool_or_model(name))
+        });
     (response, result, model_scoped)
 }
 
@@ -1026,6 +1030,12 @@ pub(crate) struct ErrorSignals {
     pub billing_words: bool,
     /// A request past the context window in words (`context_overflow`).
     pub context_words: bool,
+    /// A Claude `rate_limit_error` at some layer with no code and words
+    /// that name no shared window or allowance: one model's limit.
+    pub claude_model_rate: bool,
+    /// A `rate_limit_error` at some layer that names a shared window, an
+    /// allowance or a code: the whole account's limit.
+    pub claude_shared_rate: bool,
 }
 
 impl ErrorSignals {
@@ -1037,6 +1047,17 @@ impl ErrorSignals {
             || self.billing_failure
             || self.service_outage
             || self.disabled_words
+    }
+
+    /// An explicit failure of the whole account at any layer: its ruling,
+    /// quota, billing or plan. It outranks a plain per-model rate limit.
+    pub fn account_wide(&self) -> bool {
+        self.account_disabled
+            || self.quota_exhausted
+            || self.billing_failure
+            || self.disabled_words
+            || self.plan_words
+            || self.claude_shared_rate
     }
 
     /// The one priority order: member failure, then parameter error, then
@@ -1086,6 +1107,19 @@ impl ErrorSignals {
                 !node_has_quota && param_constraint_message(&message.to_lowercase());
         }
         self.content_refusal |= gemini_blocked(node.value);
+        if node.types.contains(&"rate_limit_error") {
+            let coded = node.value.get("code").is_some_and(|c| !c.is_null());
+            let message = node
+                .value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !coded && !message.trim().is_empty() && !shared_rate_words(message) {
+                self.claude_model_rate = true;
+            } else {
+                self.claude_shared_rate = true;
+            }
+        }
         let text = node
             .all_codes()
             .chain(node.messages.iter().copied())
@@ -1096,18 +1130,100 @@ impl ErrorSignals {
     }
 }
 
-/// Signals of a bounded error body: every layer of its JSON, or of each
+/// Everything the gateway decides from a bounded error body, read in one
+/// walk of its tree: the signals, and the lowercased words of every layer
+/// (the raw text for a body that is not one JSON value).
+pub(crate) struct ErrorReading {
+    pub signals: ErrorSignals,
+    text: String,
+}
+
+/// Reads a bounded error body once: every layer of its JSON, or of each
 /// SSE error frame, and for a body that is not one JSON value the wording
 /// of its raw text too.
+pub(crate) fn read_error_body(body: &[u8]) -> ErrorReading {
+    let mut signals = ErrorSignals::default();
+    let mut words: Vec<String> = Vec::new();
+    let whole = serde_json::from_slice::<Value>(body).ok();
+    let values = match whole {
+        Some(value) => vec![value],
+        None => error_values(body),
+    };
+    let json = serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok();
+    for value in &values {
+        walk_error_tree(value, &mut |node| {
+            signals.read_node(node);
+            if json {
+                for w in node.all_codes().chain(node.messages.iter().copied()) {
+                    if !words.iter().any(|seen| seen == w) {
+                        words.push(w.to_owned());
+                    }
+                }
+            }
+        });
+    }
+    let text = if json {
+        words.join(" ").to_lowercase()
+    } else {
+        let raw = String::from_utf8_lossy(body).to_lowercase();
+        signals.read_words(&raw);
+        raw
+    };
+    ErrorReading { signals, text }
+}
+
+impl ErrorReading {
+    /// The refusal is about one model's quota pool or names the requested
+    /// model as a whole id (see `model_scoped_limit`).
+    pub fn names_pool_or_model(&self, model: &str) -> bool {
+        static POOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"\b(?:individual|third-party) quota reached\b",
+                r"|\bexhausted your capacity on this model\b",
+                r"|\bantigravity quota (?:or rate limit )?reached\b",
+                r"|\bantigravity rate limited\b",
+            ))
+            .expect("static regex")
+        });
+        if POOL.is_match(&self.text) {
+            return true;
+        }
+        let model = model.trim().to_lowercase();
+        if model.is_empty() {
+            return false;
+        }
+        names_model(&self.text, &model)
+            || model
+                .rsplit_once('/')
+                .is_some_and(|(_, bare)| !bare.is_empty() && names_model(&self.text, bare))
+    }
+
+    /// Whether a 429 rests only `model` rather than the whole account.
+    ///
+    /// A refusal naming the model or its pool is the model's. Otherwise an
+    /// explicit account-wide failure at any layer (quota, billing, account
+    /// ruling, plan, a shared Claude window) rests the account, over any
+    /// plain rate limit beside it. Only then does a Claude subscription's
+    /// plain `rate_limit_error`, at any layer, rest just the model.
+    pub fn rate_limit_scoped_to_model(
+        &self,
+        model: &str,
+        claude: bool,
+        headers: &reqwest::header::HeaderMap,
+    ) -> bool {
+        if self.names_pool_or_model(model) {
+            return true;
+        }
+        if self.signals.account_wide() {
+            return false;
+        }
+        claude && !shared_rate_claim(headers) && self.signals.claude_model_rate
+    }
+}
+
+/// Signals of a bounded error body (see `read_error_body`).
 pub(crate) fn body_signals(body: &[u8]) -> ErrorSignals {
-    let mut out = ErrorSignals::default();
-    for value in error_values(body) {
-        walk_error_tree(&value, &mut |node| out.read_node(node));
-    }
-    if serde_json::from_slice::<Value>(body).is_err() {
-        out.read_words(&String::from_utf8_lossy(body).to_lowercase());
-    }
-    out
+    read_error_body(body).signals
 }
 
 /// The vendor's safety filter refused the request's content (yetone/magpie
@@ -1123,23 +1239,9 @@ pub fn content_refusal(body: &[u8]) -> bool {
 
 /// Lowercased error words of a small JSON (or plain-text) error body: the
 /// codes, types and messages of every layer the classifiers read.
+#[cfg(test)]
 pub fn error_text(buf: &[u8]) -> String {
-    serde_json::from_slice::<Value>(buf)
-        .ok()
-        .as_ref()
-        .map(|v| {
-            let mut words: Vec<String> = Vec::new();
-            walk_error_tree(v, &mut |node| {
-                for w in node.all_codes().chain(node.messages.iter().copied()) {
-                    if !words.iter().any(|seen| seen == w) {
-                        words.push(w.to_owned());
-                    }
-                }
-            });
-            words.join(" ")
-        })
-        .unwrap_or_else(|| String::from_utf8_lossy(buf).into_owned())
-        .to_lowercase()
+    read_error_body(buf).text
 }
 
 pub(crate) const MAX_ERROR_PEEK_BYTES: usize = 64 * 1024;
@@ -1215,10 +1317,9 @@ pub async fn peek_error_body(
     )
 }
 
-/// Claude subscriptions can return a plain rate_limit_error for a single
-/// model. Shared usage windows and balance failures still affect the account.
-/// This inference does not apply to API keys or other OAuth providers.
-pub(crate) fn claude_model_rate(body: &[u8], headers: &reqwest::header::HeaderMap) -> bool {
+/// A rate limit's words that name a window or allowance the whole Claude
+/// account shares: 5-hour, weekly, overage, credits, quota, the account.
+fn shared_rate_words(message: &str) -> bool {
     static SHARED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"5.?hour|five.?hour|session|weekly|7.?day|seven.?day|usage limit|your limit",
@@ -1227,22 +1328,30 @@ pub(crate) fn claude_model_rate(body: &[u8], headers: &reqwest::header::HeaderMa
         ))
         .expect("static regex")
     });
-    if let Some(claim) = headers.get("anthropic-ratelimit-unified-representative-claim")
-        && ["five_hour", "seven_day", "overage", "session", "weekly"]
-            .iter()
-            .any(|v| claim.as_bytes().eq_ignore_ascii_case(v.as_bytes()))
-    {
-        return false;
-    }
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
-    let error = &value["error"];
-    error["type"] == "rate_limit_error"
-        && error["code"].is_null()
-        && error["message"]
-            .as_str()
-            .is_some_and(|v| !v.trim().is_empty() && !SHARED.is_match(&v.to_lowercase()))
+    SHARED.is_match(&message.to_lowercase())
+}
+
+/// Anthropic's unified rate-limit claim naming a window the account shares.
+fn shared_rate_claim(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("anthropic-ratelimit-unified-representative-claim")
+        .is_some_and(|claim| {
+            ["five_hour", "seven_day", "overage", "session", "weekly"]
+                .iter()
+                .any(|v| claim.as_bytes().eq_ignore_ascii_case(v.as_bytes()))
+        })
+}
+
+/// Claude subscriptions can return a plain rate_limit_error for a single
+/// model. Shared usage windows and balance failures still affect the account.
+/// This inference does not apply to API keys or other OAuth providers. Reads
+/// every layer of the body, as the 429 path does.
+#[cfg(test)]
+pub(crate) fn claude_model_rate(body: &[u8], headers: &reqwest::header::HeaderMap) -> bool {
+    let reading = read_error_body(body);
+    !reading.signals.account_wide()
+        && !shared_rate_claim(headers)
+        && reading.signals.claude_model_rate
 }
 
 /// Says a 429 refusal is about one model's quota pool rather than the whole
@@ -1254,28 +1363,9 @@ pub(crate) fn claude_model_rate(body: &[u8], headers: &reqwest::header::HeaderMa
 /// and a refusal that names the requested model as a whole id. Anything else
 /// (plain "rate limited", "insufficient balance") keeps the account-wide
 /// cooldown.
+#[cfg(test)]
 pub fn model_scoped_limit(body: &[u8], model: &str) -> bool {
-    static POOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"\b(?:individual|third-party) quota reached\b",
-            r"|\bexhausted your capacity on this model\b",
-            r"|\bantigravity quota (?:or rate limit )?reached\b",
-            r"|\bantigravity rate limited\b",
-        ))
-        .expect("static regex")
-    });
-    let text = error_text(body);
-    if POOL.is_match(&text) {
-        return true;
-    }
-    let model = model.trim().to_lowercase();
-    if model.is_empty() {
-        return false;
-    }
-    names_model(&text, &model)
-        || model
-            .rsplit_once('/')
-            .is_some_and(|(_, bare)| !bare.is_empty() && names_model(&text, bare))
+    read_error_body(body).names_pool_or_model(model)
 }
 
 /// `name` appears in `text` as a whole model id: not as the prefix of a longer
@@ -2640,5 +2730,67 @@ mod tests {
         }
         walk_error_tree(&fan, &mut |_| seen += 1);
         assert_eq!(seen, MAX_ERROR_NODES);
+    }
+
+    #[test]
+    fn rate_limit_scope_reads_every_layer_and_account_failures_win() {
+        let headers = reqwest::header::HeaderMap::new();
+        let scope = |body: &Value| {
+            read_error_body(body.to_string().as_bytes())
+                .rate_limit_scoped_to_model("x1", true, &headers)
+        };
+        let plain = json!({"type":"rate_limit_error","message":"Too many requests"});
+        let quota = json!({"code":"quota_exhausted","message":"Monthly account quota exhausted."});
+        let paths: [&[&str]; 6] = [
+            &["error"],
+            &["detail", "error"],
+            &["response", "error"],
+            &["error", "cause", "error"],
+            &["detail", "cause", "error"],
+            &["error", "cause", "detail", "error"],
+        ];
+        for path in paths {
+            // 296, 297: a plain Claude rate limit at any layer rests the model.
+            assert!(scope(&nest(path, plain.clone())), "{path:?}");
+            // 299, 300: an account quota beside it, either way round, rests
+            // the account.
+            let mut outer = plain.clone();
+            outer["cause"] = nest(path, quota.clone());
+            assert!(!scope(&json!({ "error": outer })), "{path:?}");
+            let mut outer = quota.clone();
+            outer["cause"] = nest(path, plain.clone());
+            assert!(!scope(&json!({ "error": outer })), "{path:?}");
+            // 298: the quota alone rests the account.
+            assert!(!scope(&nest(path, quota.clone())), "{path:?}");
+        }
+        // Not Claude: a plain rate limit rests the account.
+        let body = nest(&["detail", "error"], plain.clone()).to_string();
+        assert!(
+            !read_error_body(body.as_bytes()).rate_limit_scoped_to_model("x1", false, &headers)
+        );
+        // A refusal naming the model rests only it, even beside a quota code.
+        let named = json!({"error":{"code":"quota_exhausted","message":"Quota reached for x1."}});
+        assert!(scope(&named));
+        // A shared window in the words or the claim header rests the account.
+        let weekly = json!({"detail":{"error":{"type":"rate_limit_error","message":"Weekly limit reached"}}});
+        assert!(!scope(&weekly));
+        let mut claim = reqwest::header::HeaderMap::new();
+        claim.insert(
+            "anthropic-ratelimit-unified-representative-claim",
+            "five_hour".parse().unwrap(),
+        );
+        let body = nest(&["detail", "error"], plain).to_string();
+        assert!(!read_error_body(body.as_bytes()).rate_limit_scoped_to_model("x1", true, &claim));
+    }
+
+    #[test]
+    fn one_reading_gives_the_same_words_as_error_text() {
+        for body in [
+            r#"{"detail":{"error":{"code":"quota_exhausted","message":"For 模型"}}}"#.as_bytes(),
+            b"Too many requests",
+            b"data: {\"error\":{\"message\":\"Budget exceeded for gpt-4o\"}}\n\n",
+        ] {
+            assert_eq!(read_error_body(body).text, error_text(body));
+        }
     }
 }

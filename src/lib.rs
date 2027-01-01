@@ -6035,18 +6035,21 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             )
                             .await;
                             response = replayed;
-                            if peeked.as_deref().is_some_and(routes::content_refusal) {
-                                refused_429 = true;
-                            } else if !cand_model.is_empty() {
-                                model_scoped = peeked.is_some_and(|body| {
-                                    routes::model_scoped_limit(&body, &cand_model)
-                                        || (cand_oauth.as_ref().is_some_and(|o| {
-                                            o.config.provider == oauth::OAuthProviderKind::Claude
-                                        }) && routes::claude_model_rate(
-                                            &body,
-                                            response.headers(),
-                                        ))
-                                });
+                            // One walk of the body decides both: whether it
+                            // refused the content, and what the cooldown covers.
+                            if let Some(reading) = peeked.as_deref().map(routes::read_error_body) {
+                                if reading.signals.is_content_refusal() {
+                                    refused_429 = true;
+                                } else if !cand_model.is_empty() {
+                                    let claude = cand_oauth.as_ref().is_some_and(|o| {
+                                        o.config.provider == oauth::OAuthProviderKind::Claude
+                                    });
+                                    model_scoped = reading.rate_limit_scoped_to_model(
+                                        &cand_model,
+                                        claude,
+                                        response.headers(),
+                                    );
+                                }
                             }
                         }
                         if !refused_429 {

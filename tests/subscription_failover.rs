@@ -4651,3 +4651,187 @@ async fn qa_pr294_r5_control_rows_keep_passing_over_loopback() {
     assert_eq!(QA_PR294_R5.iter().filter(|r| !r.failed).count(), 14);
     run_r4_rows(QA_PR294_R5.iter().filter(|r| !r.failed)).await;
 }
+
+/// qa-pr294-r6.md's bounded-walk rows (286–295): a 502 JSON error with the
+/// marker `{"code":"content_policy_violation"}` placed at or past one of
+/// the walk's limits. Other array items are empty objects. Within the
+/// limits it stays; past them the 502 moves on its status alone.
+fn r6_bounded_body(row: u16) -> String {
+    let marker = json!({"code": "content_policy_violation"});
+    let chain = |n: usize| {
+        let mut v = marker.clone();
+        for _ in 0..n {
+            v = json!({ "cause": v });
+        }
+        v
+    };
+    let array = |len: usize, at: usize| {
+        let items: Vec<Value> = (1..=len)
+            .map(|i| if i == at { marker.clone() } else { json!({}) })
+            .collect();
+        json!({ "error": items })
+    };
+    // The root, then `cause` holding 4 groups of 16 objects: the marker is
+    // the `nth` object read, counting the root as the first.
+    let groups = |nth: usize| {
+        let mut count = 1;
+        let groups: Vec<Value> = (0..4)
+            .map(|_| {
+                (0..16)
+                    .map(|_| {
+                        count += 1;
+                        if count == nth {
+                            marker.clone()
+                        } else {
+                            json!({})
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .collect();
+        json!({ "cause": groups })
+    };
+    match row {
+        286 => chain(6),
+        287 => chain(7),
+        288 => chain(12),
+        289 => chain(100),
+        290 => array(32, 16),
+        291 => array(32, 17),
+        292 => array(32, 32),
+        293 => array(20_000, 20_000),
+        294 => groups(64),
+        295 => groups(65),
+        _ => unreachable!(),
+    }
+    .to_string()
+}
+
+/// 286–295 over loopback: the walk's depth, fan-out and object limits hold
+/// at the exact edges the report probed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_r6_bounded_walk_rows_pass_over_loopback() {
+    let stays = [286, 290, 294];
+    let rows: Vec<&'static R4Row> = (286..=295)
+        .map(|n| {
+            &*Box::leak(Box::new(R4Row {
+                status: 502,
+                media: "application/json",
+                body: Box::leak(r6_bounded_body(n).into_boxed_str()),
+                retry_after: None,
+                chunk_ms: 0,
+                expect: if stays.contains(&n) {
+                    Expect::Stay
+                } else {
+                    Expect::Move
+                },
+                failed: false,
+            }))
+        })
+        .collect();
+    run_r4_rows(rows.into_iter()).await;
+}
+
+/// qa-pr294-r6.md's 429 cooldown-scope rows (296–300): the body, whether it
+/// rests only the requested model (`true`) or the whole account, and
+/// whether round 6 failed it.
+const QA_PR294_R6_SCOPE: [(u16, &str, bool, bool); 5] = [
+    (
+        296,
+        "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Too many requests\"}}",
+        true,
+        false,
+    ),
+    (
+        297,
+        "{\"detail\":{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Too many requests\"}}}",
+        true,
+        true,
+    ),
+    (
+        298,
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Monthly account quota exhausted.\"}}",
+        false,
+        false,
+    ),
+    (
+        299,
+        "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Too many requests\",\"cause\":{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Monthly account quota exhausted.\"}}}}",
+        false,
+        true,
+    ),
+    (
+        300,
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Monthly account quota exhausted.\",\"cause\":{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Too many requests\"}}}}",
+        false,
+        false,
+    ),
+];
+
+/// 296–300 as the report ran them: one Claude subscription `sub` serving
+/// `x1` and `x2`, groups `team` (sub/x1) and `sibling` (sub/x2) both backed
+/// by API-key `backup`. `sub/x1` answers the row's 429 once. A model-scoped
+/// rest leaves `x2` on `sub`; an account-wide one sends it to `backup`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_r6_rate_limit_scope_reads_every_layer() {
+    assert_eq!(QA_PR294_R6_SCOPE.iter().filter(|r| r.3).count(), 2);
+    for (row, body, model_only, _) in QA_PR294_R6_SCOPE {
+        let case = format!("{row} {body}");
+        let (home, sub, backup_hits, _) = refusal_pair(Kind::Claude, "x1").await;
+        let cfg_path = home.path().join(".config/magpie-rust/magpie.json");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        cfg["providers"]["sub"]["models"] = json!(["x1", "x2"]);
+        cfg["groups"]["sibling"] = json!({
+            "name": "sibling", "strategy": "failover",
+            "targets": [
+                {"provider": "sub", "model": "x2"},
+                {"provider": "backup", "model": "other"}
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let gw = Gateway::start(home.path(), &[]).await;
+        *sub.fault.lock().unwrap() = Fault::Raw(429, "application/json", body);
+        let out = send(&gw, Route::Messages, "group/team", false).await;
+        let cooled = cooldown_keys(&gw).await;
+        *sub.fault.lock().unwrap() = Fault::Ok;
+        assert_eq!(out.status, 200, "{case}: {}", out.body);
+        assert_eq!(out.provider, "backup", "{case}");
+        let keys: Vec<_> = cooled.iter().map(|(k, _)| k.as_str()).collect();
+        let want = if model_only { "sub/x1" } else { "sub" };
+        assert_eq!(keys, [want], "{case}: cooled {cooled:?}");
+        let again = send(&gw, Route::Messages, "group/team", false).await;
+        assert_eq!(again.provider, "backup", "{case}");
+        let sibling = send(&gw, Route::Messages, "group/sibling", false).await;
+        assert_eq!(sibling.status, 200, "{case}: {}", sibling.body);
+        let (want_provider, want_sub_hits, want_backup_hits) = if model_only {
+            ("sub", 2, 2)
+        } else {
+            ("backup", 1, 3)
+        };
+        assert_eq!(sibling.provider, want_provider, "{case}");
+        assert_eq!(sub.hits.load(Ordering::SeqCst), want_sub_hits, "{case}");
+        assert_eq!(
+            backup_hits.load(Ordering::SeqCst),
+            want_backup_hits,
+            "{case}"
+        );
+        assert!(!gw.stderr_text().contains("panicked"), "{case}");
+    }
+}
+
+/// Verbatim loopback coverage across all six rounds: 300 rows.
+#[test]
+fn qa_pr294_covers_all_300_rows() {
+    let bounded = (286..=295).count();
+    assert_eq!(
+        QA_PR294.len()
+            + QA_PR294_R2.len()
+            + QA_PR294_R3.len()
+            + QA_PR294_R4.len()
+            + QA_PR294_R5.len()
+            + bounded
+            + QA_PR294_R6_SCOPE.len(),
+        300
+    );
+}
