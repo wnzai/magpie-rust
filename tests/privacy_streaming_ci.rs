@@ -366,29 +366,24 @@ async fn mock(State(state): State<Arc<MockState>>, req: Request) -> Response {
                 assert_eq!(count, 1);
                 assert!(masked.ends_with("}}\nThanks"));
             }
-            "pem-boundary-double" => {
-                assert_eq!(count, 1);
-                let inner: String = serde_json::from_str(masked).unwrap();
-                let fields: Value = serde_json::from_str(&inner).unwrap();
+            "pem-boundary-plain" | "pem-boundary-fields" | "pem-boundary-footer" => {
+                let mut fields: Value = serde_json::from_str(masked).unwrap();
+                while let Some(inner) = fields.as_str() {
+                    fields = serde_json::from_str(inner).unwrap();
+                }
                 assert_eq!(fields["role"], "user");
+                assert_eq!(count, if case == "pem-boundary-fields" { 2 } else { 1 });
                 assert!(
-                    fields["key"]
+                    fields["first"]
                         .as_str()
                         .unwrap()
                         .starts_with("{{PRIVATE_KEY_")
                 );
-            }
-            "pem-boundary-fields" => {
-                assert_eq!(count, 2);
-                let fields: Value = serde_json::from_str(masked).unwrap();
-                assert_eq!(fields["role"], "user");
-                for field in ["first", "second"] {
-                    assert!(
-                        fields[field]
-                            .as_str()
-                            .unwrap()
-                            .starts_with("{{PRIVATE_KEY_")
-                    );
+                let second = fields["second"].as_str().unwrap();
+                match case {
+                    "pem-boundary-fields" => assert!(second.starts_with("{{PRIVATE_KEY_")),
+                    "pem-boundary-footer" => assert!(second.starts_with("-----END ")),
+                    _ => assert_eq!(second, "plain"),
                 }
             }
             "pem-boundary-prose" => {
@@ -666,21 +661,40 @@ async fn pem_boundaries_survive_upstream_redaction_and_streamed_echo() {
     let (gateway, client, hits) = setup().await;
     let open = format!("-----BEGIN PRIVATE KEY-----\n{TRUNCATED_PEM_LINE}");
     let closed = format!("{open}\n-----END PRIVATE KEY-----");
-    let inner = json!({"key":open,"role":"user"}).to_string();
-    let cases = [
+    let mut cases = vec![("prose", format!("{open}\nThanks\n{closed}"))];
+    for sep in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n", "\\\\r\\\\n"] {
+        for path in [r"C:\dummy", r"C:\a\b\n_dir", r"C:\report", r"C:\dummy\"] {
+            cases.push(("path", format!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----{sep}Comment: {path}{sep}{sep}{TRUNCATED_PEM_LINE}\nThanks"
+            )));
+        }
+    }
+    for (label, headers) in [
+        ("PRIVATE KEY", ""),
+        ("EC PRIVATE KEY", ""),
         (
-            "path",
-            format!(
-                "-----BEGIN PGP PRIVATE KEY BLOCK-----\nComment: C:\\dummy\n\n{TRUNCATED_PEM_LINE}\nThanks"
-            ),
+            "PGP PRIVATE KEY BLOCK",
+            "Comment: C:\\a\\b\\n_dir\nComment: C:\\report\nComment: C:\\dummy\\\n\n",
         ),
-        ("double", serde_json::to_string(&inner).unwrap()),
-        (
-            "fields",
-            json!({"first":open,"role":"user","second":closed}).to_string(),
-        ),
-        ("prose", format!("{open}\nThanks\n{closed}")),
-    ];
+    ] {
+        for sep in ["\n", "\r\n"] {
+            let open = format!("-----BEGIN {label}-----\n{headers}{TRUNCATED_PEM_LINE}")
+                .replace('\n', sep);
+            let footer = format!("-----END {label}-----");
+            let closed = format!("{open}{sep}{footer}");
+            for (case, second) in [
+                ("plain", "plain"),
+                ("fields", closed.as_str()),
+                ("footer", footer.as_str()),
+            ] {
+                let mut input = json!({"first":open,"role":"user","second":second}).to_string();
+                for _ in 0..4 {
+                    cases.push((case, input.clone()));
+                    input = serde_json::to_string(&input).unwrap();
+                }
+            }
+        }
+    }
     for path in ["/v1/chat/completions", "/v1/messages"] {
         for (case, input) in &cases {
             let prompt = format!("pem-boundary-{case}\n{input}");

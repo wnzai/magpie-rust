@@ -941,27 +941,82 @@ fn pem_base64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
 }
 
-/// Length of one line break after a PEM line: a real `\n`, `\r\n`, or `\r`,
-/// or the same sequence written as JSON escapes (`\\n`, or `\\\\n` when
-/// escaped twice) because a key was pasted from a string literal.
-fn pem_line_break(bytes: &[u8], i: usize) -> usize {
-    let rest = &bytes[i..];
-    for sep in [
-        &b"\r\n"[..],
-        b"\n",
-        b"\r",
-        b"\\\\r\\\\n",
-        b"\\\\n",
-        b"\\\\r",
-        b"\\r\\n",
-        b"\\n",
-        b"\\r",
-    ] {
-        if rest.starts_with(sep) {
-            return sep.len();
+/// The first separator fixes the JSON escaping level for this block.
+/// Each additional JSON string layer doubles the number of backslashes.
+#[derive(Clone, Copy)]
+struct PemLines {
+    slashes: usize,
+}
+
+impl PemLines {
+    fn new(first: &[u8]) -> Self {
+        let slashes = first.iter().take(9).take_while(|&&b| b == b'\\').count();
+        Self {
+            slashes: match slashes {
+                1 | 2 | 4 | 8 => slashes,
+                _ => 0,
+            },
         }
     }
-    0
+
+    fn break_len(self, rest: &[u8]) -> usize {
+        let k = self.slashes;
+        if k == 0 {
+            return match rest {
+                [b'\r', b'\n', ..] => 2,
+                [b'\n' | b'\r', ..] => 1,
+                _ => 0,
+            };
+        }
+        let prefix = &[b'\\'; 8][..k];
+        let Some(after) = rest.strip_prefix(prefix) else {
+            return 0;
+        };
+        match after {
+            [b'n', ..] => k + 1,
+            [b'r', tail @ ..]
+                if tail
+                    .strip_prefix(prefix)
+                    .is_some_and(|s| s.starts_with(b"n")) =>
+            {
+                2 * (k + 1)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Scan whole backslash runs so a literal escaped path separator cannot
+    /// be reinterpreted as the start of a newline on the next iteration.
+    fn header_end(self, bytes: &[u8], start: usize) -> Option<usize> {
+        let limit = bytes.len().min(start + PEM_HEADER_LINE_MAX);
+        let k = self.slashes;
+        let mut i = start;
+        while i < limit {
+            match bytes[i] {
+                b'"' => return None,
+                b'\r' | b'\n' => return (k == 0).then_some(i),
+                b'\\' if k > 0 => {
+                    let run = i;
+                    while i < limit && bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    let m = i - run;
+                    if m < k || i == limit {
+                        continue;
+                    }
+                    let at = i - k;
+                    let len = self.break_len(&bytes[at..]);
+                    // A hand-joined path may end in a bare backslash before
+                    // CRLF. Its matching LF still identifies the full separator.
+                    if len > 0 && ((m - k).is_multiple_of(2 * k) || bytes[i] == b'r') {
+                        return Some(at);
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    }
 }
 
 /// Longest armor header line (RFC 1421 `Proc-Type:`/`DEK-Info:`, RFC 4880
@@ -983,13 +1038,16 @@ fn pem_header_name(rest: &[u8]) -> Option<usize> {
 /// Whether a line break, the end of the text, or a truncation boundary follows
 /// `i`: a closing JSON or Markdown quote, `...`, or `…`. Horizontal whitespace
 /// before any of these is allowed.
-fn pem_line_end(bytes: &[u8], mut i: usize) -> bool {
+fn pem_line_end(bytes: &[u8], mut i: usize, lines: PemLines) -> bool {
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
         i += 1;
     }
     let rest = &bytes[i..];
     rest.is_empty()
-        || pem_line_break(bytes, i) > 0
+        || lines.break_len(rest) > 0
+        // A different wrapping level can terminate the paste, but cannot
+        // introduce another payload line within it.
+        || matches!(rest, [b'\r' | b'\n', ..] | [b'\\', b'n' | b'r', ..])
         || matches!(rest[0], b'"' | b'\'' | b'`')
         || (rest[0] == b'\\' && rest.iter().find(|&&b| b != b'\\') == Some(&b'"'))
         || rest.starts_with(b"...")
@@ -1024,20 +1082,21 @@ fn unclosed_pem_payload_end(bytes: &[u8], body_start: usize, pgp: bool) -> Optio
     let mut blank_seen = false;
     let mut width = 0;
     let mut short_seen = false;
+    let skip_spaces = |mut pos: usize| {
+        while pos < n && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        pos
+    };
+    let lines = PemLines::new(&bytes[skip_spaces(body_start)..]);
     loop {
         // Trailing spaces may sit between a payload line and its line break.
-        let mut k = i;
-        while k < n && matches!(bytes[k], b' ' | b'\t') {
-            k += 1;
-        }
-        let sep = pem_line_break(bytes, k);
+        let k = skip_spaces(i);
+        let sep = lines.break_len(&bytes[k..]);
         if sep == 0 && i > body_start {
             break;
         }
-        i = k + sep;
-        while i < n && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
-        }
+        i = skip_spaces(k + sep);
         if chars == 0
             && !blank_seen
             && headers < PEM_HEADER_LINES_MAX
@@ -1045,13 +1104,31 @@ fn unclosed_pem_payload_end(bytes: &[u8], body_start: usize, pgp: bool) -> Optio
                 || bytes[i..].starts_with(b"DEK-Info:")
                 || pem_header_name(&bytes[i..]).is_some())
         {
-            let limit = n.min(i + PEM_HEADER_LINE_MAX);
-            // Backslashes in metadata paths are not necessarily line breaks.
-            i = (i..limit).find(|&at| {
-                bytes[at] == b'"'
-                    || (matches!(bytes[at], b'\n' | b'\r' | b'\\') && pem_line_break(bytes, at) > 0)
-            })?;
+            let header_start = i;
+            i = lines.header_end(bytes, i)?;
             headers += 1;
+            // A manually pasted path such as C:\a\b\n_dir may contain an
+            // unescaped LF spelling. Only accept a short path continuation
+            // before a blank line, still subject to the full payload checks.
+            if pgp
+                && lines.slashes > 0
+                && headers < PEM_HEADER_LINES_MAX
+                && bytes[header_start..=i]
+                    .windows(2)
+                    .any(|pair| pair == b":\\")
+            {
+                let next = i + lines.break_len(&bytes[i..]);
+                if let Some(end) = lines.header_end(bytes, next)
+                    && (1..UNCLOSED_PEM_MIN_PAYLOAD).contains(&(end - next))
+                    && bytes[next..end]
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-./\\".contains(b))
+                    && lines.break_len(&bytes[end + lines.break_len(&bytes[end..])..]) > 0
+                {
+                    i = end;
+                    headers += 1;
+                }
+            }
             continue;
         }
         let line = i;
@@ -1067,7 +1144,7 @@ fn unclosed_pem_payload_end(bytes: &[u8], body_start: usize, pgp: bool) -> Optio
             blank_seen = true;
             continue;
         }
-        if !pem_line_end(bytes, i) {
+        if !pem_line_end(bytes, i, lines) {
             break;
         }
         let run = &bytes[line..i];
@@ -3103,18 +3180,83 @@ mod tests {
     }
 
     #[test]
-    fn pem_boundary_metadata_paths() {
-        for sep in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n", "\r"] {
-            let input = format!(
-                "-----BEGIN PGP PRIVATE KEY BLOCK-----{sep}Comment: C:\\dummy{sep}{sep}{}{sep}Thanks",
-                fake_pem_payload(2, sep)
-            );
-            assert_request_and_stream_agree(&input, true);
-            let (masked, count) = PrivacyVault::new().redact_text(&input);
-            assert_eq!(count, 1);
-            assert!(
-                !masked.contains("run26Fixture") && masked.ends_with(&format!("}}}}{sep}Thanks"))
-            );
+    fn pem_depth_metadata_paths() {
+        let vault = PrivacyVault::new();
+        for sep in ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n", "\\\\r\\\\n", "\r"] {
+            for path in [r"C:\dummy", r"C:\a\b\n_dir", r"C:\report", r"C:\dummy\"] {
+                let prefix =
+                    format!("-----BEGIN PGP PRIVATE KEY BLOCK-----{sep}Comment: {path}{sep}{sep}");
+                let input = format!("{prefix}{}{sep}Thanks", fake_pem_payload(2, sep));
+                let (masked, count) = vault.redact_text(&input);
+                assert_eq!(count, 1, "{sep:?} {path:?}");
+                assert!(
+                    !masked.contains("run26Fixture")
+                        && masked.ends_with(&format!("}}}}{sep}Thanks"))
+                );
+                assert_request_and_stream_agree(&input, true);
+                let discussion = format!("{prefix}How do I import this?");
+                assert_eq!(vault.redact_text(&discussion), (discussion.clone(), 0));
+                assert_request_and_stream_agree(&discussion, false);
+            }
+        }
+    }
+
+    #[test]
+    fn pem_depth_nested_blocks() {
+        let vault = PrivacyVault::new();
+        for (label, headers) in [
+            ("EC PRIVATE KEY", ""),
+            (
+                "PGP PRIVATE KEY BLOCK",
+                "Comment: C:\\a\\b\\n_dir\nComment: C:\\report\nComment: C:\\dummy\\\n\n",
+            ),
+        ] {
+            for sep in ["\n", "\r\n"] {
+                let open = format!(
+                    "-----BEGIN {label}-----\n{headers}{}",
+                    fake_pem_payload(2, "\n")
+                )
+                .replace('\n', sep);
+                let footer = format!("-----END {label}-----");
+                let closed = format!("{open}{sep}{footer}");
+                for second in ["plain", &closed, &footer] {
+                    let mut input = json!({"first":open,"role":"user","second":second}).to_string();
+                    for depth in 1..=4 {
+                        let (masked, count) = vault.redact_text(&input);
+                        assert_eq!(
+                            count,
+                            if second == closed { 2 } else { 1 },
+                            "{label} {depth}"
+                        );
+                        assert!(!masked.contains("run26Fixture"));
+                        let mut decoded = masked.clone();
+                        for _ in 1..depth {
+                            decoded = serde_json::from_str(&decoded).unwrap();
+                        }
+                        let fields: Value = serde_json::from_str(&decoded).unwrap();
+                        assert_eq!(fields["role"], "user");
+                        assert!(
+                            fields["first"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with("{{PRIVATE_KEY_")
+                        );
+                        if second == closed {
+                            assert!(
+                                fields["second"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("{{PRIVATE_KEY_")
+                            );
+                        } else {
+                            assert_eq!(fields["second"], second);
+                        }
+                        assert_eq!(vault.restore_text(&masked, false).0, input);
+                        assert_request_and_stream_agree(&input, true);
+                        input = serde_json::to_string(&input).unwrap();
+                    }
+                }
+            }
         }
     }
 
