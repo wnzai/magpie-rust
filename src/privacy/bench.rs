@@ -113,6 +113,19 @@ fn privacy_literal_and_pem_microbenchmark() {
         }
     }
 
+    // Every rule is a suffix of the next: `x`, `xx`, ..., `x` * 512.
+    let nested = PrivacyVault::with_literals((1..=512).map(|n| "x".repeat(n)).collect());
+    let input = "x".repeat(65536);
+    let out = nested.redact_display(&input);
+    let ns = median_ns(|| {
+        black_box(nested.redact_display(black_box(&input)));
+    });
+    println!(
+        "literal/nested/K=512\t{}\t{ns:.0}\t{}",
+        input.len(),
+        count_markers(&out)
+    );
+
     // Streaming response restoration: 64 KiB of text in 256-byte SSE deltas.
     for k in [1, 16, 128, 512] {
         let vault = Arc::new(PrivacyVault::with_literals(rules(k, false)));
@@ -167,6 +180,18 @@ fn privacy_literal_and_pem_microbenchmark() {
         (
             "pem/truncated-key-json-escaped",
             json!({"pem": truncated_key}).to_string(),
+        ),
+        (
+            "pem/pgp-unclosed-in-16k",
+            format!(
+                "{}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: run26\n\n{}\n=Ab3x",
+                fill(16384 - 1700, "debug this config please. "),
+                vec![line; 25].join("\n")
+            ),
+        ),
+        (
+            "pem/truncated-trailing-space",
+            format!("{truncated_key} \nThanks"),
         ),
         (
             "pem/discussion-16k",

@@ -359,9 +359,12 @@ async fn mock(State(state): State<Arc<MockState>>, req: Request) -> Response {
         // The upstream must see neither the key payload nor a swallowed question.
         assert!(!text.contains(TRUNCATED_PEM_LINE), "{text}");
         assert!(text.contains(PEM_DISCUSSION), "{text}");
-        let start = text.find("{{PRIVATE_KEY_").unwrap();
-        let end = text[start..].find("}}").unwrap() + start + 2;
-        let payload = format!("echo {}", &text[start..end]);
+        let body: Value = serde_json::from_str(text).unwrap();
+        let content = body["messages"][0]["content"].as_str().unwrap();
+        let start = content.find("{{PRIVATE_KEY_").unwrap();
+        // Echo the placeholder and everything after it, so the test sees
+        // whether text typed after the key reached the upstream intact.
+        let payload = format!("echo {}", &content[start..]);
         return sse(wire(protocol, &payload, None, 0, false), &[1, 3, 7]);
     }
     if text.contains("url-matrix") {
@@ -389,7 +392,9 @@ async fn mock(State(state): State<Arc<MockState>>, req: Request) -> Response {
         canaries()
     };
     if truncated {
-        text.push_str(" ordinary\n-----BEGIN PRIVATE KEY-----\nRUN11_PARTIAL_KEY_MATERIAL");
+        text.push_str(" ordinary\n-----BEGIN PRIVATE KEY-----\n");
+        text.push_str(TRUNCATED_PEM_LINE);
+        text.push_str("\nRUN11PARTIALkeyMATERIAL0");
     }
     let tool = (!truncated).then_some(TOOL);
     let pattern: &[usize] = match split {
@@ -615,20 +620,48 @@ const PEM_DISCUSSION: &str = "-----BEGIN PRIVATE KEY----- is only the header, ke
 #[tokio::test]
 async fn truncated_private_key_is_hidden_upstream_and_restored_downstream() {
     let (gateway, client, hits) = setup().await;
-    let key = format!(
-        "-----BEGIN OPENSSH PRIVATE KEY-----\n{}",
-        [TRUNCATED_PEM_LINE; 3].join("\n")
-    );
+    let lines = [TRUNCATED_PEM_LINE; 3].join("\n");
+    let cases = [
+        (format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{lines}"), ""),
+        (
+            format!("-----BEGIN EC PRIVATE KEY-----\n{TRUNCATED_PEM_LINE}"),
+            " ",
+        ),
+        (
+            format!("-----BEGIN EC PRIVATE KEY-----\n{lines}"),
+            "\nThanks",
+        ),
+        (
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{lines}"),
+            "...\nOK\n",
+        ),
+        (
+            format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: run26\n\n{lines}\n=Ab3x"),
+            "\nThanks",
+        ),
+        (
+            format!(
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{lines}\n-----END PGP PRIVATE KEY BLOCK-----"
+            ),
+            " done",
+        ),
+    ];
     for path in ["/v1/chat/completions", "/v1/messages"] {
-        let prompt = format!("truncated-pem {PEM_DISCUSSION}\n{key}");
-        let raw = post_stream(&client, &gateway.url(path), request(path, &prompt))
-            .await
-            .text()
-            .await
-            .unwrap();
-        assert_eq!(deltas(&raw).0, format!("echo {key}"), "{path}");
+        for (key, tail) in &cases {
+            let prompt = format!("truncated-pem {PEM_DISCUSSION}\n{key}{tail}");
+            let raw = post_stream(&client, &gateway.url(path), request(path, &prompt))
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(
+                deltas(&raw).0,
+                format!("echo {key}{tail}"),
+                "{path} {tail:?}"
+            );
+        }
     }
-    assert_eq!(hits.hits.load(Ordering::Relaxed), 2);
+    assert_eq!(hits.hits.load(Ordering::Relaxed), 2 * cases.len());
 }
 
 const PATHS: &[&str] = &[
@@ -648,7 +681,8 @@ fn assert_private(raw: &str) {
     assert!(!raw.contains(URL_USERINFO));
     assert!(!raw.contains("args\\u0040canary"));
     assert!(!raw.contains("run11Args123456789012345"));
-    assert!(!raw.contains("RUN11_PARTIAL_KEY_MATERIAL"));
+    assert!(!raw.contains("RUN11PARTIALkeyMATERIAL0"));
+    assert!(!raw.contains(TRUNCATED_PEM_LINE));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

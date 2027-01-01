@@ -5,6 +5,12 @@
 //! full-text pass once per literal (`O(K·N)`), so they share one byte-level
 //! Aho-Corasick automaton that reads the text once (`O(N + occurrences)`).
 //!
+//! A literal that ends with many other literals (`x`, `xx`, `xxx`, ...) would
+//! make the automaton report every one of them at every byte. Literals whose
+//! suffix chain is deeper than `MAX_CHAIN` stay on the per-literal search, so
+//! the automaton visits at most `MAX_CHAIN` outputs per byte and such rule sets
+//! never cost more than one search per literal.
+//!
 //! Both paths report exactly what `text.match_indices(literal)` reports for
 //! every literal: leftmost, non-overlapping occurrences of the same literal,
 //! while occurrences of different literals may overlap. Since literals and
@@ -13,10 +19,15 @@
 
 /// Sets up to this size keep the per-literal search.
 const SCAN_LIMIT: usize = 4;
+/// Most literals the automaton may report ending at one byte.
+const MAX_CHAIN: u32 = 8;
 const NONE: u32 = u32::MAX;
 
 pub(super) struct LiteralSet {
-    patterns: Vec<String>,
+    /// Literals searched one at a time.
+    scan: Vec<String>,
+    /// Literals sharing the automaton, in automaton pattern order.
+    indexed: Vec<String>,
     automaton: Option<Automaton>,
 }
 
@@ -28,74 +39,89 @@ impl LiteralSet {
     }
 
     fn with_scan_limit(literals: Vec<String>, scan_limit: usize) -> Self {
-        let mut seen = std::collections::HashSet::new();
-        let patterns: Vec<String> = literals
-            .into_iter()
-            .filter(|literal| !literal.is_empty() && seen.insert(literal.clone()))
-            .collect();
-        let automaton = (patterns.len() > scan_limit).then(|| Automaton::new(&patterns));
+        // Literal order has no effect on the reported spans.
+        let mut patterns = literals;
+        patterns.retain(|literal| !literal.is_empty());
+        patterns.sort_unstable();
+        patterns.dedup();
+        patterns.shrink_to_fit();
+        if patterns.len() <= scan_limit {
+            return Self {
+                scan: patterns,
+                indexed: Vec::new(),
+                automaton: None,
+            };
+        }
+        let full = Automaton::new(&patterns);
+        let deep = full.deep_chain_patterns(&patterns);
+        if deep.iter().all(|&d| !d) {
+            return Self {
+                scan: Vec::new(),
+                indexed: patterns,
+                automaton: Some(full),
+            };
+        }
+        drop(full);
+        let (mut scan, mut indexed) = (Vec::new(), Vec::new());
+        for (literal, deep) in patterns.into_iter().zip(deep) {
+            if deep { &mut scan } else { &mut indexed }.push(literal);
+        }
+        if indexed.len() <= scan_limit {
+            scan.append(&mut indexed);
+        }
+        let automaton = (!indexed.is_empty()).then(|| Automaton::new(&indexed));
         Self {
-            patterns,
+            scan,
+            indexed,
             automaton,
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
+        self.scan.is_empty() && self.indexed.is_empty()
     }
 
     /// Calls `found(start, end)` for every `match_indices` occurrence of every literal.
     /// Occurrences are not reported in start order.
     pub(super) fn for_each_match(&self, text: &str, mut found: impl FnMut(usize, usize)) {
-        match &self.automaton {
-            None => {
-                for literal in &self.patterns {
-                    for (start, matched) in text.match_indices(literal.as_str()) {
-                        found(start, start + matched.len());
-                    }
-                }
+        for literal in &self.scan {
+            for (start, matched) in text.match_indices(literal.as_str()) {
+                found(start, start + matched.len());
             }
-            Some(automaton) => automaton.for_each_match(&self.patterns, text.as_bytes(), found),
+        }
+        if let Some(automaton) = &self.automaton {
+            automaton.for_each_match(&self.indexed, text.as_bytes(), found);
         }
     }
 
     pub(super) fn contains_any(&self, text: &str) -> bool {
-        match &self.automaton {
-            None => self
-                .patterns
+        self.automaton
+            .as_ref()
+            .is_some_and(|automaton| automaton.contains_any(text.as_bytes()))
+            || self
+                .scan
                 .iter()
-                .any(|literal| text.contains(literal.as_str())),
-            Some(automaton) => automaton.contains_any(text.as_bytes()),
-        }
+                .any(|literal| text.contains(literal.as_str()))
     }
 
     /// Lowers `start` to the earliest offset whose suffix is a proper prefix of some
     /// literal, so a literal split across stream fragments is held back whole.
     pub(super) fn pending_start(&self, bytes: &[u8], start: usize) -> usize {
         let len = bytes.len();
-        match &self.automaton {
-            None => {
-                let mut start = start;
-                for literal in &self.patterns {
-                    let lower = len.saturating_sub(literal.len() - 1);
-                    for i in lower..start {
-                        if literal.as_bytes().starts_with(&bytes[i..]) {
-                            start = i;
-                            break;
-                        }
-                    }
-                }
-                start
-            }
-            Some(automaton) => {
-                let depth = automaton.open_prefix_len(bytes);
-                if depth > 0 {
-                    start.min(len - depth)
-                } else {
-                    start
+        let mut start = start;
+        if let Some(automaton) = &self.automaton {
+            start = start.min(len - automaton.open_prefix_len(bytes));
+        }
+        for literal in &self.scan {
+            let lower = len.saturating_sub(literal.len() - 1);
+            for i in lower..start {
+                if literal.as_bytes().starts_with(&bytes[i..]) {
+                    start = i;
+                    break;
                 }
             }
         }
+        start
     }
 }
 
@@ -119,41 +145,60 @@ struct Automaton {
 
 impl Automaton {
     fn new(patterns: &[String]) -> Self {
-        // Build the trie with per-node child lists, then flatten it.
-        let mut children: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
+        // Build the trie with flat sibling lists, avoiding one allocation per
+        // node, then lay each node's edges out contiguously and sorted.
+        let mut first = vec![NONE];
+        let mut sibling: Vec<u32> = vec![NONE];
+        let mut label = vec![0u8];
         let mut pattern = vec![NONE];
         let mut depth = vec![0u32];
         for (id, literal) in patterns.iter().enumerate() {
             let mut node = 0usize;
             for &b in literal.as_bytes() {
-                node = match children[node].iter().find(|&&(c, _)| c == b) {
-                    Some(&(_, next)) => next as usize,
-                    None => {
-                        let next = children.len();
-                        children[node].push((b, next as u32));
-                        children.push(Vec::new());
-                        pattern.push(NONE);
-                        depth.push(depth[node] + 1);
-                        next
-                    }
+                let mut child = first[node];
+                while child != NONE && label[child as usize] != b {
+                    child = sibling[child as usize];
+                }
+                node = if child != NONE {
+                    child as usize
+                } else {
+                    let next = first.len();
+                    first.push(NONE);
+                    sibling.push(first[node]);
+                    first[node] = next as u32;
+                    label.push(b);
+                    pattern.push(NONE);
+                    depth.push(depth[node] + 1);
+                    next
                 };
             }
             pattern[node] = id as u32;
         }
-        let count = children.len();
+        let count = first.len();
         let mut edge_start = Vec::with_capacity(count + 1);
-        let mut edge_bytes = Vec::new();
-        let mut edge_next = Vec::new();
-        for list in &mut children {
-            list.sort_unstable_by_key(|&(b, _)| b);
-            edge_start.push(edge_bytes.len() as u32);
-            for &(b, next) in list.iter() {
-                edge_bytes.push(b);
-                edge_next.push(next);
+        let mut edge_bytes = Vec::with_capacity(count - 1);
+        let mut edge_next = Vec::with_capacity(count - 1);
+        for &head in &first {
+            let from = edge_bytes.len();
+            edge_start.push(from as u32);
+            let mut child = head;
+            while child != NONE {
+                edge_bytes.push(label[child as usize]);
+                edge_next.push(child);
+                child = sibling[child as usize];
+            }
+            // Insertion sort keeps this in place; most nodes have one child.
+            for i in from + 1..edge_bytes.len() {
+                let mut j = i;
+                while j > from && edge_bytes[j - 1] > edge_bytes[j] {
+                    edge_bytes.swap(j - 1, j);
+                    edge_next.swap(j - 1, j);
+                    j -= 1;
+                }
             }
         }
         edge_start.push(edge_bytes.len() as u32);
-        drop(children);
+        drop((first, sibling, label));
 
         let mut root = Box::new([0u32; 256]);
         for e in edge_start[0] as usize..edge_start[1] as usize {
@@ -171,13 +216,13 @@ impl Automaton {
             max_len: patterns.iter().map(String::len).max().unwrap_or(0),
         };
 
-        // Breadth-first order guarantees every shorter suffix is resolved first.
-        let mut queue = std::collections::VecDeque::new();
-        for e in automaton.edges(0) {
-            queue.push_back(automaton.edge_next[e]);
-        }
-        while let Some(node) = queue.pop_front() {
-            let node = node as usize;
+        // Breadth-first order: a node's failure target is always shallower.
+        let mut queue: Vec<u32> = automaton.edges(0).map(|e| automaton.edge_next[e]).collect();
+        queue.reserve(count);
+        let mut head = 0;
+        while head < queue.len() {
+            let node = queue[head] as usize;
+            head += 1;
             for e in automaton.edges(node) {
                 let (b, child) = (automaton.edge_bytes[e], automaton.edge_next[e] as usize);
                 let fail = if node == 0 {
@@ -191,10 +236,40 @@ impl Automaton {
                 } else {
                     automaton.output[fail]
                 };
-                queue.push_back(child as u32);
+                queue.push(child as u32);
             }
         }
         automaton
+    }
+
+    /// Marks literals that end with more than `MAX_CHAIN - 1` other kept
+    /// literals. Shorter literals are decided first, and a literal's chain only
+    /// counts kept literals, so the kept set never reports more than
+    /// `MAX_CHAIN` literals at one byte: every literal ending there is a suffix
+    /// of the longest one.
+    fn deep_chain_patterns(&self, patterns: &[String]) -> Vec<bool> {
+        let mut order: Vec<usize> = (0..patterns.len()).collect();
+        order.sort_by_key(|&id| patterns[id].len());
+        let mut chain = vec![0u32; patterns.len()];
+        let mut deep = vec![false; patterns.len()];
+        for id in order {
+            let mut node = 0usize;
+            for &b in patterns[id].as_bytes() {
+                node = self.child(node, b).expect("literal is in the trie");
+            }
+            let mut below = self.output[node];
+            while below != NONE && deep[self.pattern[below as usize] as usize] {
+                below = self.output[below as usize];
+            }
+            let shorter = if below == NONE {
+                0
+            } else {
+                chain[self.pattern[below as usize] as usize]
+            };
+            chain[id] = shorter + 1;
+            deep[id] = chain[id] > MAX_CHAIN;
+        }
+        deep
     }
 
     fn edges(&self, node: usize) -> std::ops::Range<usize> {
@@ -341,10 +416,14 @@ mod tests {
                 &["internal.corp", "corp.example", "rp.e"],
                 "internal.corp.example",
             ),
+            (
+                NESTED,
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ax xxxx axxxxxxxxxxxxxxx",
+            ),
         ];
         for &(literals, text) in cases {
             let (scan, automaton) = both(literals);
-            assert!(automaton.automaton.is_some());
+            assert!(automaton.automaton.is_some() && scan.automaton.is_none());
             assert_eq!(
                 collect(&scan, text),
                 collect(&automaton, text),
@@ -367,17 +446,18 @@ mod tests {
     #[test]
     fn automaton_matches_per_literal_search_on_random_shared_prefix_sets() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let alphabet = ["a", "b", "ab", "猫", "-", "🙂"];
-        for round in 0..400 {
+        let alphabets: [&[&str]; 2] = [&["a", "b", "ab", "猫", "-", "🙂"], &["a", "a", "a", "b"]];
+        for round in 0..800 {
+            let alphabet = alphabets[round % 2];
             let count = 1 + rng.next() as usize % 24;
             let literals: Vec<String> = (0..count)
                 .map(|_| {
-                    let len = 1 + rng.next() as usize % 5;
-                    (0..len).map(|_| rng.pick(&alphabet)).collect()
+                    let len = 1 + rng.next() as usize % (5 + 7 * (round % 2));
+                    (0..len).map(|_| rng.pick(alphabet)).collect()
                 })
                 .collect();
             let text: String = (0..rng.next() as usize % 96)
-                .map(|_| rng.pick(&alphabet))
+                .map(|_| rng.pick(alphabet))
                 .collect();
             let refs: Vec<&str> = literals.iter().map(String::as_str).collect();
             let (scan, automaton) = both(&refs);
@@ -396,10 +476,50 @@ mod tests {
         }
     }
 
+    const NESTED: &[&str] = &[
+        "x",
+        "xx",
+        "xxx",
+        "xxxx",
+        "xxxxx",
+        "xxxxxx",
+        "xxxxxxx",
+        "xxxxxxxx",
+        "xxxxxxxxx",
+        "xxxxxxxxxx",
+        "xxxxxxxxxxx",
+        "xxxxxxxxxxxx",
+        "ax",
+        "axx",
+    ];
+
+    #[test]
+    fn deep_suffix_chains_leave_the_automaton() {
+        let set = LiteralSet::new(NESTED.iter().map(|s| (*s).to_owned()).collect());
+        // `x` .. `x`*8 plus `ax` and `axx` keep every chain at most 8 long.
+        assert_eq!(set.indexed.len(), 10, "{:?}", set.indexed);
+        assert_eq!(set.scan, &NESTED[8..12]);
+        let nested: Vec<String> = (1..=512).map(|n| "x".repeat(n)).collect();
+        let set = LiteralSet::new(nested);
+        assert_eq!((set.indexed.len(), set.scan.len()), (8, 504));
+    }
+
     #[test]
     fn empty_and_duplicate_literals_are_dropped() {
         let set = LiteralSet::new(vec![String::new(), "x".into(), "x".into()]);
-        assert_eq!(set.patterns, ["x"]);
+        assert_eq!(set.scan, ["x"]);
+        for k in [1, 4, 5, 64] {
+            let mut literals = vec![String::new(); 3];
+            literals.extend((0..k).map(|i| format!("rule-{i}")));
+            literals.push(String::new());
+            let set = LiteralSet::new(literals);
+            assert_eq!(set.scan.len() + set.indexed.len(), k);
+            let mut hits = Vec::new();
+            set.for_each_match("a rule-0 b", |s, e| hits.push((s, e)));
+            assert_eq!(hits, [(2, 8)]);
+            assert!(!set.contains_any("no match"));
+            assert_eq!(set.pending_start(b"plain", 5), 5);
+        }
         assert!(LiteralSet::new(vec![String::new()]).is_empty());
     }
 }
