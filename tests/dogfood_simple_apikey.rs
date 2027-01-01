@@ -554,7 +554,7 @@ async fn provider_test_redacts_reflected_keys_and_names_missing_env_var() {
     .await;
     assert!(add.status.success());
 
-    // 1) When SYNTH_TEST_KEY is unset, CLI error names the missing env variable explicitly.
+    // 1) Offline: when SYNTH_TEST_KEY is unset, CLI error names the missing env variable explicitly.
     let missing = run_cli_async(
         home.path().to_path_buf(),
         vec![
@@ -572,6 +572,69 @@ async fn provider_test_redacts_reflected_keys_and_names_missing_env_var() {
         missing_stderr.contains("environment variable SYNTH_TEST_KEY is not set"),
         "expected missing env var name in stderr, got:\n{missing_stderr}"
     );
+
+    // 1b) Online (running `magpie-rust serve`, Unix-only): `--online` also names SYNTH_TEST_KEY!
+    #[cfg(unix)]
+    {
+        let gw_port = StdTcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut gw = Command::new(bin())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .arg("--home")
+            .arg(home.path())
+            .args(["serve", "--listen", &gw_port.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn gateway for online missing-env test");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut ready = false;
+        for _ in 0..50 {
+            if let Ok(r) = client
+                .get(format!("http://{gw_port}/api/status"))
+                .send()
+                .await
+                && r.status().is_success()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "gateway did not become ready on {gw_port}");
+
+        let online_missing = run_cli_async(
+            home.path().to_path_buf(),
+            vec![
+                "provider".into(),
+                "test".into(),
+                "reflect-test".into(),
+                "--online".into(),
+                "--json".into(),
+            ],
+            vec![],
+        )
+        .await;
+        let _ = gw.kill();
+        let _ = gw.wait();
+
+        assert!(!online_missing.status.success());
+        let online_stderr = String::from_utf8_lossy(&online_missing.stderr);
+        assert!(
+            online_stderr.contains("environment variable SYNTH_TEST_KEY is not set"),
+            "expected missing env var name in --online stderr, got:\n{online_stderr}"
+        );
+    }
 
     // 2) When upstream reflects plaintext key in HTTP 401 and HTTP 500 error bodies, zero key leaks.
     for code in [401u16, 500u16] {

@@ -14,16 +14,17 @@ use crate::{Gateway, ledger, observability, registry, status};
 
 pub(crate) const PATH: &str = "/api/provider/test";
 const MAX_BYTES: usize = 4096;
+const MISSING_API_KEY_ENV_CODE: &str = "missing_api_key_env";
 const UNSUPPORTED: &str =
     "online connection test unsupported: requires one compatible, protected local gateway";
 
 #[cfg(not(unix))]
-pub(super) async fn request(_: Args) -> Result<Report, &'static str> {
-    Err(UNSUPPORTED)
+pub(super) async fn request(_: Args) -> Result<Report, String> {
+    Err(UNSUPPORTED.to_owned())
 }
 
 #[cfg(unix)]
-pub(super) async fn request(args: Args) -> Result<Report, &'static str> {
+pub(super) async fn request(args: Args) -> Result<Report, String> {
     // Never send a POST to an older gateway: its fallback could proxy the POST.
     let (address, token) = ledger::online_test_endpoint().ok_or(UNSUPPORTED)?;
     let mut token = axum::http::HeaderValue::from_str(&token).map_err(|_| UNSUPPORTED)?;
@@ -38,7 +39,7 @@ pub(super) async fn request(args: Args) -> Result<Report, &'static str> {
         .map_err(|_| UNSUPPORTED)?;
     let body = serde_json::to_vec(&args).map_err(|_| "invalid connection test request")?;
     if body.len() > MAX_BYTES {
-        return Err("connection test request too large");
+        return Err("connection test request too large".into());
     }
     let response = client
         .post(format!("http://{address}{PATH}"))
@@ -52,10 +53,44 @@ pub(super) async fn request(args: Args) -> Result<Report, &'static str> {
         response.status(),
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
     ) {
-        return Err(UNSUPPORTED);
+        return Err(UNSUPPORTED.to_owned());
+    }
+    if response.status() == StatusCode::CONFLICT {
+        if let Ok(decoding) =
+            crate::decompress::prepare(&mut response.headers().clone(), false, false)
+            && let Ok((_, value)) = crate::read_validated_json_body(
+                response,
+                decoding,
+                MAX_BYTES,
+                Duration::from_secs(3),
+            )
+            .await
+            && value.get("code").and_then(serde_json::Value::as_str)
+                == Some(MISSING_API_KEY_ENV_CODE)
+        {
+            let env_name = tokio::task::spawn_blocking({
+                let provider_name = args.provider.clone();
+                move || {
+                    registry::load().ok().and_then(|reg| {
+                        reg.providers
+                            .get(&provider_name)
+                            .and_then(super::missing_env_var_name)
+                            .map(str::to_owned)
+                    })
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            return match env_name {
+                Some(name) => Err(format!("environment variable {name} is not set")),
+                None => Err("API key environment variable is not set".into()),
+            };
+        }
+        return Err("online connection test refused by the local gateway".into());
     }
     if response.status() != StatusCode::OK {
-        return Err("online connection test refused by the local gateway");
+        return Err("online connection test refused by the local gateway".into());
     }
     let decoding = crate::decompress::prepare(&mut response.headers().clone(), false, false)
         .map_err(|_| "invalid local gateway response")?;
@@ -98,7 +133,7 @@ pub(super) async fn request(args: Args) -> Result<Report, &'static str> {
             )
         )
     {
-        return Err("invalid local gateway response");
+        return Err("invalid local gateway response".into());
     }
     Ok(report)
 }
@@ -176,7 +211,15 @@ pub(crate) async fn handler(
     });
     match task.await {
         Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(reason)) => (StatusCode::CONFLICT, Json(json!({"error": reason}))).into_response(),
+        Ok(Err(reason)) => {
+            let body =
+                if reason.starts_with("environment variable ") && reason.ends_with(" is not set") {
+                    json!({"error": reason, "code": MISSING_API_KEY_ENV_CODE})
+                } else {
+                    json!({"error": reason})
+                };
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

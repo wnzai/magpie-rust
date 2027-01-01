@@ -89,9 +89,7 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
         .build()
         .map_err(|_| "cannot initialize connection test")?;
     let report = if args.online {
-        runtime
-            .block_on(online::request(args))
-            .map_err(str::to_owned)
+        runtime.block_on(online::request(args))
     } else {
         runtime.block_on(probe(args, None))
     }?;
@@ -103,6 +101,24 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
         return Err("provider connection test failed".into());
     }
     Ok(())
+}
+
+pub(super) fn missing_env_var_name(provider: &registry::Provider) -> Option<&str> {
+    provider
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            provider.api_key.as_deref().and_then(|raw| {
+                let trimmed = raw.trim();
+                trimmed
+                    .strip_prefix("env:")
+                    .or_else(|| trimmed.strip_prefix('$'))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
 }
 
 async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, String> {
@@ -159,25 +175,10 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, Stri
     } else if let Some(found) = keys.into_iter().nth(slot_idx) {
         Some(found)
     } else {
-        if slot == 1 {
-            let missing_env = provider
-                .api_key_env
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    provider.api_key.as_deref().and_then(|raw| {
-                        let trimmed = raw.trim();
-                        trimmed
-                            .strip_prefix("env:")
-                            .or_else(|| trimmed.strip_prefix('$'))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                });
-            if let Some(env_name) = missing_env {
-                return Err(format!("environment variable {env_name} is not set"));
-            }
+        if slot == 1
+            && let Some(env_name) = missing_env_var_name(provider)
+        {
+            return Err(format!("environment variable {env_name} is not set"));
         }
         return Err("requested API key slot is not configured".into());
     };

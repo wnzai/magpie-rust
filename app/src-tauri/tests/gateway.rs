@@ -1533,6 +1533,32 @@ fn desktop_provider_test_ipc_covers_success_failure_no_secret_leak_and_no_argv_l
     assert_eq!(err_env["ok"], false);
     assert_eq!(err_env["error"], "providerTestMissingKey");
 
+    // 2c) Online mode (running gateway, Unix-only): unset api_key_env maps identically to providerTestMissingKey.
+    #[cfg(unix)]
+    {
+        let listen = free_port();
+        gateway::init(
+            &binary,
+            &cfg,
+            &format!("http://{mock_addr}"),
+            &listen,
+            "deepseek-chat",
+        )
+        .unwrap();
+        let gw = Gateway::default();
+        let st = gw.start(&binary, &cfg);
+        assert!(st.running, "gateway failed to start: {st:?}");
+        let err_env_online =
+            gateway::provider_test(&binary, &cfg, &json!({ "name": "ds-unset-env" }), true)
+                .unwrap();
+        let _ = gw.stop();
+        assert_eq!(err_env_online["ok"], false);
+        assert_eq!(
+            err_env_online["error"], "providerTestMissingKey",
+            "expected online missing env to map to providerTestMissingKey, got: {err_env_online}"
+        );
+    }
+
     // 3) Reject secrets or extra fields in provider_test request (zero argv leak).
     let reject_key = gateway::provider_test(
         &binary,
