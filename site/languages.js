@@ -2846,6 +2846,8 @@ function setDeviceMode(mode) {
   if (!tabPhone || !tabDesktop || !panelPhone || !panelDesktop) return;
   tabPhone.setAttribute("aria-selected", String(isPhone));
   tabDesktop.setAttribute("aria-selected", String(!isPhone));
+  tabPhone.tabIndex = isPhone ? 0 : -1;
+  tabDesktop.tabIndex = isPhone ? -1 : 0;
   panelPhone.hidden = !isPhone;
   panelDesktop.hidden = isPhone;
 }
@@ -2982,6 +2984,8 @@ function isDarkActive() {
 
 function syncThemedMedia() {
   const dark = isDarkActive();
+  const themeBtn = document.getElementById("theme");
+  if (themeBtn) themeBtn.setAttribute("aria-pressed", String(dark));
   for (const img of document.querySelectorAll("img[data-themed-dark]")) {
     const target = dark ? img.dataset.themedDark : img.dataset.themedLight;
     if (target) img.src = target;
@@ -3014,18 +3018,58 @@ picker.addEventListener("change", () => {
   history.replaceState(null, "", current);
 });
 
-// Device tabs (click + keyboard ArrowLeft / ArrowRight)
+// Device tabs (click + keyboard ArrowLeft / ArrowRight / Home / End)
 const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
 for (const btn of modeButtons) {
   btn.addEventListener("click", () => setDeviceMode(btn.dataset.mode));
   btn.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+    let target = null;
+    if (e.key === "ArrowRight") target = modeButtons[(modeButtons.indexOf(btn) + 1) % modeButtons.length];
+    else if (e.key === "ArrowLeft") target = modeButtons[(modeButtons.indexOf(btn) - 1 + modeButtons.length) % modeButtons.length];
+    else if (e.key === "Home") target = modeButtons[0];
+    else if (e.key === "End") target = modeButtons[modeButtons.length - 1];
+    if (target) {
       e.preventDefault();
-      const next = modeButtons[(modeButtons.indexOf(btn) + 1) % modeButtons.length];
-      setDeviceMode(next.dataset.mode);
-      next.focus();
+      setDeviceMode(target.dataset.mode);
+      target.focus();
     }
   });
+}
+
+// Escape closes open disclosure panels when focus is inside them
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const openDetails = document.activeElement?.closest?.("details.ext-details[open]");
+  if (openDetails) {
+    openDetails.open = false;
+    openDetails.querySelector("summary")?.focus();
+  }
+});
+
+// Unified copy helper with timer deduplication and aria-live announcement
+const copyTimers = new WeakMap();
+async function copyWithFeedback(button, text, copiedKey, restoreKey, onFallback) {
+  const label = button?.querySelector("[data-i18n]");
+  const live = document.getElementById("copy-live-status");
+  try {
+    await navigator.clipboard.writeText(text);
+    const copiedText = translations[currentLang][copiedKey] || translations.en[copiedKey];
+    if (label) label.textContent = copiedText;
+    if (live) {
+      live.textContent = "";
+      requestAnimationFrame(() => { live.textContent = copiedText; });
+    }
+    const prev = copyTimers.get(button);
+    if (prev) clearTimeout(prev);
+    copyTimers.set(button, setTimeout(() => {
+      if (label && restoreKey && Object.hasOwn(translations[currentLang], restoreKey)) {
+        label.textContent = translations[currentLang][restoreKey];
+      }
+      copyTimers.delete(button);
+    }, 1800));
+  } catch {
+    if (onFallback) onFallback();
+  }
 }
 
 // OS selector pills (manual desktop choice never gets snapped back)
@@ -3063,29 +3107,19 @@ if (switchToDesktop) {
 
 const copyDesktopLink = document.getElementById("copy-desktop-link");
 if (copyDesktopLink) {
-  copyDesktopLink.addEventListener("click", async () => {
-    const label = copyDesktopLink.querySelector("[data-i18n]");
-    try {
-      await navigator.clipboard.writeText(RELEASE_TAG_URL);
-      if (label) label.textContent = translations[currentLang].copiedLink;
-      setTimeout(() => { if (label) label.textContent = translations[currentLang].copyReleaseLink; }, 1800);
-    } catch {
+  copyDesktopLink.addEventListener("click", () => {
+    copyWithFeedback(copyDesktopLink, RELEASE_TAG_URL, "copiedLink", "copyReleaseLink", () => {
       window.open(RELEASE_TAG_URL, "_blank", "noopener");
-    }
+    });
   });
 }
 
 const copyButton = document.querySelector("#copy");
-copyButton?.addEventListener("click", async () => {
+copyButton?.addEventListener("click", () => {
   const command = document.getElementById("install-cmd").textContent;
-  const label = copyButton.querySelector("[data-i18n]");
-  try {
-    await navigator.clipboard.writeText(command);
-    label.textContent = translations[currentLang].copied;
-    setTimeout(() => { label.textContent = translations[currentLang].copyInstall; }, 1800);
-  } catch {
+  copyWithFeedback(copyButton, command, "copied", "copyInstall", () => {
     location.hash = "install";
-  }
+  });
 });
 
 // Interactive stage (100% local in-memory simulation; zero network calls)
@@ -3563,13 +3597,8 @@ startAutoLoop();
   for (const el of reveals) revObs.observe(el);
 })();
 
-document.getElementById("copy-agent")?.addEventListener("click", async (event) => {
-  const label = event.currentTarget.querySelector("[data-i18n]");
-  try {
-    await navigator.clipboard.writeText(document.getElementById("agent-text").textContent);
-    label.textContent = translations[currentLang].copied;
-    setTimeout(() => { label.textContent = translations[currentLang].copyPrompt; }, 1800);
-  } catch { /* Clipboard may be blocked; the text stays selectable. */ }
+document.getElementById("copy-agent")?.addEventListener("click", (event) => {
+  copyWithFeedback(event.currentTarget, document.getElementById("agent-text").textContent, "copied", "copyPrompt");
 });
 
 // Channel-aware upgrade command switcher (100% local in-memory)
@@ -3596,13 +3625,8 @@ document.getElementById("copy-agent")?.addEventListener("click", async (event) =
   if (detectedOs === "win") {
     buttons.find(button => button.dataset.upgradeChannel === "windows").click();
   }
-  copyBtn?.addEventListener("click", async () => {
-    const label = copyBtn.querySelector("[data-i18n]");
-    try {
-      await navigator.clipboard.writeText(codeEl.textContent);
-      if (label) label.textContent = translations[currentLang].copied;
-      setTimeout(() => { if (label) label.textContent = translations[currentLang].copyInstall; }, 1800);
-    } catch { /* Clipboard may be blocked; text stays selectable. */ }
+  copyBtn?.addEventListener("click", () => {
+    copyWithFeedback(copyBtn, codeEl.textContent, "copied", "copyInstall");
   });
 })();
 
@@ -3663,18 +3687,10 @@ document.getElementById("copy-agent")?.addEventListener("click", async (event) =
     const btn = document.getElementById(btnId);
     const code = document.getElementById(codeId);
     if (!btn || !code) continue;
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const label = btn.querySelector("[data-i18n]");
       const labelKey = label && label.dataset.i18n;
-      try {
-        await navigator.clipboard.writeText(code.textContent);
-        if (label) label.textContent = translations[currentLang].copied;
-        setTimeout(() => {
-          if (label && labelKey && Object.hasOwn(translations[currentLang], labelKey)) {
-            label.textContent = translations[currentLang][labelKey];
-          }
-        }, 1800);
-      } catch { /* Clipboard may be blocked; text stays selectable. */ }
+      copyWithFeedback(btn, code.textContent, "copied", labelKey);
     });
   }
   renderMcpQuickStart();

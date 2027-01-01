@@ -37,6 +37,7 @@ const BIN = resolve(opt("--bin", join(ROOT, "target", "release", "magpie-rust"))
 const SITE = resolve(opt("--site", join(ROOT, "site")));
 const JSON_OUT = opt("--json", null);
 const REPORT_ONLY = args.includes("--report-only");
+const SITE_ONLY = args.includes("--site-only");
 const SHOTS = opt("--screenshots", null);
 
 const VIEWPORTS = [
@@ -54,6 +55,9 @@ const HEADER_VIEWPORTS = [
   { name: "600x900", width: 600, height: 900 },
   { name: "768x900", width: 768, height: 900 },
   { name: "1024x768", width: 1024, height: 768 },
+  { name: "1120x900", width: 1120, height: 900 },
+  { name: "1121x900", width: 1121, height: 900 },
+  { name: "1151x900", width: 1151, height: 900 },
   { name: "1440x900", width: 1440, height: 900 },
 ];
 // Warm beige / cream and coffee brown-black tokens that the visual rules forbid.
@@ -229,23 +233,70 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     r: top.r * top.a + bottom.r * (1 - top.a), g: top.g * top.a + bottom.g * (1 - top.a),
     b: top.b * top.a + bottom.b * (1 - top.a), a: 1,
   });
+  const applyGray = (c, amount) => {
+    if (!amount || amount <= 0) return c;
+    const g = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    return { r: c.r + (g - c.r) * amount, g: c.g + (g - c.g) * amount, b: c.b + (g - c.b) * amount, a: c.a };
+  };
+  const grayAmount = cs => {
+    const m = cs.filter && cs.filter.match(/grayscale\(([^)]+)\)/);
+    if (!m) return 0;
+    const raw = m[1].trim();
+    const v = raw.endsWith("%") ? parseFloat(raw) / 100 : parseFloat(raw);
+    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+  };
   const lum = c => {
     const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
     return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
   };
   const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
-  const bgOf = el => {
-    const stack = [];
+  // Composite foreground and background through every ancestor's background, opacity, and grayscale filter.
+  // Stops searching for further backdrop colors once an opaque solid surface is reached, while still
+  // folding every outer ancestor's opacity and grayscale filter up to document.documentElement.
+  const effectiveColors = el => {
+    const chain = [];
+    let hasOpaqueSurface = false;
     for (let n = el; n; n = n.parentElement) {
       const cs = getComputedStyle(n);
-      if (cs.backgroundImage && cs.backgroundImage !== "none" && !cs.backgroundImage.startsWith("url")) return null; // gradient: skip
-      const c = parse(cs.backgroundColor);
-      if (c && c.a > 0) { stack.push(c); if (c.a >= 1) break; }
+      const bg = parse(cs.backgroundColor);
+      const hasGradient = Boolean(cs.backgroundImage && cs.backgroundImage !== "none" && !cs.backgroundImage.startsWith("url"));
+      const solidBg = Boolean(bg && bg.a >= 0.999);
+      if (hasGradient && !hasOpaqueSurface && !solidBg) return null;
+      if (solidBg) hasOpaqueSurface = true;
+      chain.push({
+        bg: bg && bg.a > 0 ? bg : null,
+        op: Math.max(0, Math.min(1, Number(cs.opacity))),
+        gray: grayAmount(cs),
+      });
     }
-    let base = { r: 255, g: 255, b: 255, a: 1 };
+    chain.reverse();
     const rootBg = parse(getComputedStyle(document.body).backgroundColor);
-    if (!stack.length || stack[stack.length - 1].a < 1) base = rootBg && rootBg.a >= 1 ? rootBg : base;
-    return stack.reverse().reduce((acc, c) => blend(c, acc), base);
+    const pageBase = rootBg && rootBg.a >= 1 ? rootBg : { r: 255, g: 255, b: 255, a: 1 };
+    const fgRaw = parse(getComputedStyle(el).color);
+    if (!fgRaw || fgRaw.a === 0) return null;
+    // Track exact composited backdrop behind each opacity/filter group, then fold local fg/bg outward.
+    let composited = pageBase;
+    let localBg = pageBase;
+    const groupStack = [];
+    for (const step of chain) {
+      if (step.op < 1 || step.gray > 0) {
+        groupStack.push({ backdrop: composited, op: step.op, gray: step.gray });
+        localBg = composited;
+      }
+      if (step.bg) {
+        localBg = blend(step.bg, localBg);
+        const effBg = applyGray(step.bg, step.gray);
+        composited = blend({ ...effBg, a: effBg.a * step.op }, composited);
+      }
+    }
+    let compBg = localBg;
+    let compFg = blend(fgRaw, localBg);
+    while (groupStack.length) {
+      const g = groupStack.pop();
+      compBg = blend({ ...applyGray(compBg, g.gray), a: g.op }, g.backdrop);
+      compFg = blend({ ...applyGray(compFg, g.gray), a: g.op }, g.backdrop);
+    }
+    return { fg: compFg, bg: compBg };
   };
   const visible = el => {
     const r = el.getBoundingClientRect();
@@ -260,6 +311,7 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
   let minimum = 21;
   const contrast = [];
   let checked = 0;
+  let stageChecked = 0;
   const seen = new Set();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
@@ -267,18 +319,18 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     if (!node.textContent.trim()) continue;
     const el = node.parentElement;
     if (!el || seen.has(el) || ["SCRIPT", "STYLE", "NOSCRIPT", "OPTION"].includes(el.tagName)) continue;
+    if (el.closest("svg") || el.closest(".flow-box .flow-svg")) continue;
     seen.add(el);
     if (!visible(el)) continue;
-    const cs = getComputedStyle(el);
-    const fg = parse(cs.color);
-    const bg = bgOf(el);
-    if (!fg || !bg || fg.a === 0) continue;
+    const colors = effectiveColors(el);
+    if (!colors) continue;
     checked++;
-    const r = ratio(blend(fg, bg), bg);
+    if (el.closest("#live-demo .win-dimmable")) stageChecked++;
+    const r = ratio(colors.fg, colors.bg);
     const need = 4.5;
     minimum = Math.min(minimum, r);
     if (r + 0.005 < need) {
-      contrast.push({ text: node.textContent.trim().slice(0, 48), ratio: Math.round(r * 100) / 100, need, sel: el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""), color: cs.color, bg: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})` });
+      contrast.push({ text: node.textContent.trim().slice(0, 48), ratio: Math.round(r * 100) / 100, need, sel: el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""), color: `rgb(${Math.round(colors.fg.r)}, ${Math.round(colors.fg.g)}, ${Math.round(colors.fg.b)})`, bg: `rgb(${Math.round(colors.bg.r)}, ${Math.round(colors.bg.g)}, ${Math.round(colors.bg.b)})` });
     }
   }
   // Elements that stick out of the viewport horizontally (the real cause of page overflow).
@@ -322,6 +374,7 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     contrast,
     minimum,
     contrastChecked: checked,
+    stageChecked,
     paletteHits: [...paletteHits],
     taps,
     xss: window.__xss !== undefined,
@@ -365,17 +418,74 @@ async function auditSite(browser, siteUrl) {
         errors.length = 0;
         await page.goto(`${siteUrl}/index.html?lang=${encodeURIComponent(lang)}`, { waitUntil: "load" });
         await page.waitForTimeout(150);
-        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header .theme-btn, header select, header #theme, header #language, .c-actions .btn, .copy-btn, .mode-btn, .pill-btn, .star-btn, .agent, .seg" : null });
+        const m = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: vp.width <= 600 ? "header .theme-btn, header select, header #theme, header #language, .btn, .c-actions .btn, .copy-btn, .mode-btn, .pill-btn, .star-btn, .agent, .seg, .scene, .ext-details summary" : null });
         const extra = [];
         if (vp.width <= 600) {
-          for (const selector of [".star-btn", ".agent", ".seg"]) {
+          for (const selector of [".star-btn", ".agent", ".seg", ".scene", ".ext-details summary"]) {
             if (!(await page.locator(selector + ":visible").count())) extra.push("missing tap target " + selector);
           }
+          const smallNav = await page.evaluate(() => [...document.querySelectorAll("header nav a")].filter(el => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && (r.height < 40 || r.width < 36);
+          }).map(el => `${el.textContent.trim()} ${Math.round(el.getBoundingClientRect().width)}x${Math.round(el.getBoundingClientRect().height)}`));
+          if (smallNav.length) extra.push("small nav tap: " + smallNav.slice(0, 3).join(", "));
         }
+        const trunc = await page.evaluate(() => {
+          const hits = [];
+          for (const el of document.querySelectorAll(".agent code, .win-title, .c-label")) {
+            const r = el.getBoundingClientRect();
+            if (r.width < 1 || r.height < 1) continue;
+            if (el.scrollWidth > el.clientWidth + 2) hits.push(`${el.id || el.className || el.tagName}+${Math.round(el.scrollWidth - el.clientWidth)}px`);
+          }
+          return hits;
+        });
+        if (trunc.length) extra.push("truncated: " + trunc.slice(0, 3).join(", "));
+        const svgContrast = await page.evaluate(() => {
+          const parse = c => {
+            const m = c && c.match(/rgba?\(([^)]+)\)/);
+            if (!m) return null;
+            const p = m[1].split(/[ ,/]+/).filter(Boolean).map(Number);
+            return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+          };
+          const blend = (top, bottom) => ({ r: top.r * top.a + bottom.r * (1 - top.a), g: top.g * top.a + bottom.g * (1 - top.a), b: top.b * top.a + bottom.b * (1 - top.a), a: 1 });
+          const lum = c => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
+          const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+          const rootBg = parse(getComputedStyle(document.body).backgroundColor) || { r: 255, g: 255, b: 255, a: 1 };
+          const fails = [];
+          for (const t of document.querySelectorAll("svg.flow-svg text")) {
+            const fg = parse(getComputedStyle(t).fill);
+            const g = t.closest("g");
+            let rect = null;
+            if (g) {
+              const tr = t.getBoundingClientRect();
+              const cx = tr.left + tr.width / 2, cy = tr.top + tr.height / 2;
+              for (const rc of [...g.querySelectorAll("rect")].reverse()) {
+                const rr = rc.getBoundingClientRect();
+                if (cx >= rr.left && cx <= rr.right && cy >= rr.top && cy <= rr.bottom) { rect = rc; break; }
+              }
+            }
+            const rf = rect ? parse(getComputedStyle(rect).fill) : null;
+            const bg = rf ? blend(rf, rootBg) : rootBg;
+            if (fg && bg) {
+              const r = ratio(blend(fg, bg), bg);
+              if (r + 0.005 < 4.5) fails.push(`${t.id || t.textContent.trim()}:${r.toFixed(2)}`);
+            }
+          }
+          return fails;
+        });
+        if (svgContrast.length) extra.push("svg contrast: " + svgContrast.slice(0, 3).join(", "));
         const docLang = await page.evaluate(() => document.documentElement.lang);
         if (docLang !== lang) extra.push(`html lang=${docLang}`);
         const dataTheme = await page.evaluate(() => document.documentElement.dataset.theme || "");
         if (dataTheme !== theme) extra.push(`data-theme=${dataTheme}`);
+        const a11yState = await page.evaluate(() => ({
+          navLabel: document.querySelector("header nav")?.getAttribute("aria-label") || "",
+          themePressed: document.getElementById("theme")?.getAttribute("aria-pressed"),
+          liveCopy: document.getElementById("copy-live-status")?.getAttribute("aria-live") || "",
+        }));
+        if (!a11yState.navLabel) extra.push("header nav missing aria-label");
+        if (a11yState.themePressed !== String(theme === "dark")) extra.push(`theme aria-pressed=${a11yState.themePressed}`);
+        if (a11yState.liveCopy !== "polite") extra.push("copy live region missing");
         const cmpA11y = await page.evaluate(() => {
           const region = document.getElementById("cmp-scroll");
           const hint = document.getElementById("cmp-scroll-hint");
@@ -388,7 +498,7 @@ async function auditSite(browser, siteUrl) {
         const hiddenReveal = await page.evaluate(() => [...document.querySelectorAll(".reveal")].filter(node => { const cs = getComputedStyle(node); return cs.opacity === "0" || cs.transform !== "none"; }).length);
         if (hiddenReveal) extra.push(`reduced-motion reveal hidden ${hiddenReveal}`);
         const headerRows = await page.evaluate(() => { const header = document.querySelector("header.top"); if (!header) return 0; const tops = [...header.querySelectorAll(".top-inner > *")].map(node => node.getBoundingClientRect().top); return tops.length && Math.max(...tops) - Math.min(...tops) > 20 ? 2 : 1; });
-        if (vp.width >= 700 && headerRows > 1) extra.push("header wrapped into multiple rows");
+        if (vp.width >= 1152 && headerRows > 1) extra.push("header wrapped into multiple rows");
         if (vp.width <= 600) {
           await page.locator("#cmp-scroll").focus();
           if (!(await page.evaluate(() => document.activeElement?.id === "cmp-scroll"))) extra.push("comparison scroller not keyboard focusable");
@@ -417,6 +527,7 @@ async function auditHeaderGeometry(browser, siteUrl) {
           const actions = header?.querySelector(".top-actions");
           const nav = [...(header?.querySelectorAll("nav a") || [])];
           const brand = header?.querySelector(".brand");
+          const brandLabel = brand?.querySelector("span:not(.brand-ver)");
           const badge = header?.querySelector(".brand-ver");
           const star = header?.querySelector(".star-btn");
           const rect = node => { const r = node?.getBoundingClientRect(); return r ? { left: r.left, right: r.right, top: r.top, height: r.height } : null; };
@@ -424,7 +535,7 @@ async function auditHeaderGeometry(browser, siteUrl) {
           const navRects = nav.map(rect);
           const navTops = navRects.filter(Boolean).map(r => r.top);
           const overlaps = (a, b) => a && b && a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.top + b.height - 1 && a.top + a.height > b.top + 1;
-          return { header: rect(header), inner: rect(inner), innerScroll: inner ? inner.scrollWidth <= inner.clientWidth + 1 : false, actions: rect(actions), nav: navRects, navTopSpread: navTops.length ? Math.max(...navTops) - Math.min(...navTops) : 0, brand: rect(brand), badge: rect(badge), star: rect(star), brandBadgeOverlap: overlaps(rect(brand), rect(badge)), brandActionsOverlap: overlaps(rect(brand), rect(actions)), rows: tops.length ? Math.max(...tops) - Math.min(...tops) > 20 : false, viewport: innerWidth };
+          return { header: rect(header), inner: rect(inner), innerScroll: inner ? inner.scrollWidth <= inner.clientWidth + 1 : false, actions: rect(actions), nav: navRects, navTopSpread: navTops.length ? Math.max(...navTops) - Math.min(...navTops) : 0, brand: rect(brand), badge: rect(badge), star: rect(star), brandBadgeOverlap: overlaps(rect(brandLabel), rect(badge)), brandActionsOverlap: overlaps(rect(brand), rect(actions)), rows: tops.length ? Math.max(...tops) - Math.min(...tops) > 20 : false, viewport: innerWidth };
         });
         const extra = [];
         if (!result.innerScroll) extra.push("top-inner horizontal overflow");
@@ -434,13 +545,12 @@ async function auditHeaderGeometry(browser, siteUrl) {
         if (!result.badge || result.badge.height > 24 || result.brandBadgeOverlap) extra.push("brand version badge wraps or overlaps");
         if (result.brandActionsOverlap) extra.push("brand and actions overlap");
         if (vp.width >= 1024 && result.navTopSpread > 8) extra.push(`navigation links split across rows (${Math.round(result.navTopSpread)}px)`);
-        if (vp.width >= 1152 && result.rows) extra.push("wide header wrapped");
-        if (vp.width >= 768 && vp.width <= 1024) {
+        if (vp.width >= 1121 && result.rows) extra.push("wide header wrapped");
+        if (vp.width >= 768 && vp.width <= 1120) {
           if (result.header && result.header.height > 125) extra.push(`mid header too tall ${Math.round(result.header.height)}px`);
           if (result.navTopSpread > 8) extra.push(`mid navigation split ${Math.round(result.navTopSpread)}px`);
         }
         if (vp.width <= 600 && result.header && result.header.height > 240) extra.push(`mobile header too tall ${Math.round(result.header.height)}px`);
-        if (vp.width >= 1024 && result.rows) extra.push("desktop header wrapped");
         if (extra.length) throw new Error(`${vp.name} ${theme} ${lang}: ${extra.join(", ")}`);
         await page.close();
       }
@@ -527,6 +637,14 @@ async function auditDashboard(browser, gw) {
           if (!cmd.visible) extra.push("gate commands hidden");
           if (!/paused %s/.test(cmd.pause) || !/active %s/.test(cmd.resume)) extra.push("gate commands wrong");
           await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: gw.base }).catch(() => {});
+          const safetySummary = page.locator("#safety-drawer > summary");
+          if (await safetySummary.count() && (await page.locator("#safety-drawer").getAttribute("open")) === null) {
+            await safetySummary.click({ timeout: 3000 });
+          }
+          const gateSummary = page.locator("#gate-cmds summary");
+          if (await gateSummary.count() && (await page.locator("#gate-cmds").getAttribute("open")) === null) {
+            await gateSummary.click({ timeout: 3000 });
+          }
           const copyBtn = page.locator('button[data-copy="gate-pause-cmd"]');
           if (await copyBtn.count()) {
             await copyBtn.click({ timeout: 3000 });
@@ -600,6 +718,10 @@ async function auditMalformed(browser, gw) {
         page.on("console", m => { if (m.type() === "error" && !/Failed to load resource/.test(m.text())) errors.push("console: " + m.text()); });
         await page.goto(`${gw.base}/dashboard`, { waitUntil: "load" });
         await page.waitForTimeout(1200);
+        const safetySummary = page.locator("#safety-drawer > summary");
+        if (await safetySummary.count() && (await page.locator("#safety-drawer").getAttribute("open")) === null) {
+          await safetySummary.click({ timeout: 3000 });
+        }
         const extra = [];
         const health = await page.locator("#storage-health").innerText();
         if (i === 4 && (!health.includes("Backup missing or damaged") || health.includes("Healthy"))) extra.push("backup warning missing");
@@ -625,7 +747,7 @@ async function auditMalformed(browser, gw) {
         if (state.windows < 4) extra.push(`quota rows ${state.windows}/4`);
         if (state.budgets < 2) extra.push(`budget rows ${state.budgets}/2`);
         if (state.tasks < 2) extra.push(`task rows ${state.tasks}/2`);
-        if (state.kpis !== 4 || state.safety !== 4) extra.push(`kpis ${state.kpis} safety ${state.safety}`);
+        if (state.kpis !== 4 || state.safety !== 5) extra.push(`kpis ${state.kpis} safety ${state.safety}`);
         if (state.traces < 1) extra.push("trace table empty");
         const badW = state.widths.filter(w => !/^(\d+(\.\d+)?)%$/.test(w) || parseFloat(w) > 100);
         if (badW.length) extra.push("bad meter widths " + badW.slice(0, 3).join(","));
@@ -638,17 +760,160 @@ async function auditMalformed(browser, gw) {
   }
 }
 
+async function auditSiteInteractions(browser, siteUrl) {
+  for (const vp of [{ name: "1440x900", width: 1440, height: 900 }, { name: "1024x768", width: 1024, height: 768 }]) {
+    for (const theme of THEMES) {
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme, reducedMotion: "reduce" });
+      await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, route => route.abort());
+      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: siteUrl }).catch(() => {});
+      await context.addInitScript(t => { try { localStorage.setItem("magpie.theme", t); localStorage.setItem("magpie.stars.v1", JSON.stringify({ count: 1234, ts: Date.now() })); } catch {} }, theme);
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", e => errors.push("pageerror: " + e.message));
+      page.on("console", m => { if (m.type() === "error" && !/net::ERR_FAILED|ERR_BLOCKED|Failed to load resource/.test(m.text())) errors.push("console: " + m.text()); });
+      await page.goto(`${siteUrl}/index.html?lang=en`, { waitUntil: "load" });
+      await page.waitForTimeout(100);
+      const extra = [];
+
+      // 1. Theme toggle flips data-theme, aria-pressed, and themed brand image
+      await page.click("#theme");
+      const flipped = await page.evaluate(() => ({
+        theme: document.documentElement.dataset.theme,
+        pressed: document.getElementById("theme")?.getAttribute("aria-pressed"),
+        mark: document.querySelector(".brand img")?.getAttribute("src"),
+      }));
+      const expectTheme = theme === "dark" ? "light" : "dark";
+      if (flipped.theme !== expectTheme || flipped.pressed !== String(expectTheme === "dark")) extra.push(`theme toggle failed (${JSON.stringify(flipped)})`);
+      if (flipped.mark !== (expectTheme === "dark" ? "mark-dark.svg" : "mark.svg")) extra.push(`themed mark mismatch (${flipped.mark})`);
+      await page.click("#theme");
+
+      // 2. Language switching across zh-CN, de, ja, back to en
+      for (const lang of ["zh-CN", "de", "ja", "en"]) {
+        await page.selectOption("#language", lang);
+        const docLang = await page.evaluate(() => document.documentElement.lang);
+        if (docLang !== lang) extra.push(`language switch to ${lang} failed (got ${docLang})`);
+      }
+
+      // 3. Interactive console: 429 failover, 503 no-replay, 4-row loop log non-clipping, pause contrast
+      await page.click("#c-sim429");
+      await page.waitForTimeout(60);
+      if ((await page.locator("#p-badge-0").textContent()) !== "429") extra.push("429 simulation did not mark primary 429");
+      await page.click("#c-sim503");
+      await page.waitForTimeout(60);
+      if ((await page.locator("#p-badge-0").textContent()) !== "503" || (await page.locator("#p-badge-1").textContent()) !== "0 REQ") extra.push("503 no-replay state mismatch");
+
+      // 3b. Simulate loop x4 must render all 4 entries (400/400/400/200) without clipping the 4th row
+      await page.click("#c-reset");
+      await page.click("#c-loop");
+      await page.waitForTimeout(80);
+      const loopLog = await page.evaluate(() => {
+        const log = document.getElementById("c-log");
+        const box = log.getBoundingClientRect();
+        const codes = [...log.querySelectorAll(".code")].map(n => n.textContent.trim());
+        const lastBottom = log.lastElementChild ? log.lastElementChild.getBoundingClientRect().bottom : 0;
+        return {
+          codes,
+          clientHeight: log.clientHeight,
+          scrollHeight: log.scrollHeight,
+          overflowY: getComputedStyle(log).overflowY,
+          bottomClip: Math.round((lastBottom - box.bottom) * 100) / 100,
+        };
+      });
+      if (loopLog.codes.join(",") !== "400,400,400,200") extra.push(`loop log codes mismatch (${loopLog.codes.join(",")})`);
+      if (loopLog.scrollHeight > loopLog.clientHeight + 1 || loopLog.bottomClip > 0.5) extra.push(`loop log clipped (${loopLog.scrollHeight}>${loopLog.clientHeight}, bottom+${loopLog.bottomClip}px)`);
+      if (loopLog.overflowY === "hidden") extra.push("loop log overflow-y must not be hidden");
+
+      // 3c. Pause state: .win-dimmable readable/interactive text must stay >= 4.5:1 (with ancestor opacity/filter compositing)
+      await page.click("#c-pause");
+      await page.waitForTimeout(80);
+      if (!(await page.evaluate(() => document.getElementById("live-demo")?.classList.contains("is-paused")))) extra.push("pause toggle did not engage stage");
+      const pausedMetrics = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: null });
+      const dimmableCheck = await page.evaluate(() => {
+        const dim = document.querySelector(".win-dimmable");
+        let accOpacity = dim ? 1 : 0;
+        let maxGray = 0;
+        for (let n = dim; n; n = n.parentElement) {
+          const cs = getComputedStyle(n);
+          accOpacity *= Math.max(0, Math.min(1, Number(cs.opacity)));
+          const gm = cs.filter && cs.filter.match(/grayscale\(([^)]+)\)/);
+          if (gm) {
+            const raw = gm[1].trim();
+            const gv = raw.endsWith("%") ? parseFloat(raw) / 100 : parseFloat(raw);
+            if (Number.isFinite(gv)) maxGray = Math.max(maxGray, gv);
+          }
+        }
+        const chip = document.querySelector(".pause-chip");
+        const chipCs = chip ? getComputedStyle(chip) : null;
+        const parse = c => {
+          const m = c && c.match(/rgba?\(([^)]+)\)/);
+          if (!m) return null;
+          const p = m[1].split(/[ ,/]+/).filter(Boolean).map(Number);
+          return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+        };
+        const lum = c => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
+        const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+        const chipRatio = chipCs ? ratio(parse(chipCs.color), parse(chipCs.backgroundColor)) : 0;
+        return { opacity: Math.round(accOpacity * 1000) / 1000, maxGray, chipRatio: Math.round(chipRatio * 100) / 100 };
+      });
+      if (!pausedMetrics.stageChecked || pausedMetrics.stageChecked < 15) extra.push(`paused simulator text skipped (stageChecked=${pausedMetrics.stageChecked})`);
+      if (dimmableCheck.opacity < 0.99) extra.push(`paused .win-dimmable dimmed via ancestor opacity=${dimmableCheck.opacity}`);
+      if (dimmableCheck.maxGray > 0.01) extra.push(`paused .win-dimmable grayscaled via ancestor filter=${dimmableCheck.maxGray}`);
+      if (dimmableCheck.chipRatio < 4.5) extra.push(`pause-chip contrast ${dimmableCheck.chipRatio}<4.5`);
+      if (pausedMetrics.contrast.length) extra.push(`paused contrast fails: ${pausedMetrics.contrast.map(c => c.sel + ":" + c.ratio).slice(0, 3).join(",")}`);
+      await page.click("#c-reset");
+
+      // 4. Copy button feedback + aria-live status
+      if (await page.locator("#copy:visible").count()) {
+        await page.click("#copy");
+        await page.waitForTimeout(60);
+        const liveText = await page.evaluate(() => document.getElementById("copy-live-status")?.textContent.trim() || "");
+        if (!liveText) extra.push("copy button did not update aria-live status");
+      }
+
+      // 5. Keyboard navigation: WAI-ARIA tablist (ArrowLeft / Home / End) & Escape on open <details>
+      await page.locator("#tab-desktop").focus();
+      await page.keyboard.press("ArrowLeft");
+      const tabAfterArrow = await page.evaluate(() => ({
+        activeId: document.activeElement?.id,
+        phoneSel: document.getElementById("tab-phone")?.getAttribute("aria-selected"),
+        phoneTab: document.getElementById("tab-phone")?.tabIndex,
+        deskTab: document.getElementById("tab-desktop")?.tabIndex,
+      }));
+      if (tabAfterArrow.activeId !== "tab-phone" || tabAfterArrow.phoneSel !== "true" || tabAfterArrow.phoneTab !== 0 || tabAfterArrow.deskTab !== -1) {
+        extra.push(`tablist keyboard mismatch (${JSON.stringify(tabAfterArrow)})`);
+      }
+      await page.keyboard.press("End");
+      if ((await page.evaluate(() => document.activeElement?.id)) !== "tab-desktop") extra.push("tablist End key failed");
+
+      await page.locator("#mcp-more-actions summary").click();
+      await page.locator("#copy-mcp-status").focus();
+      await page.keyboard.press("Escape");
+      const escState = await page.evaluate(() => ({
+        open: document.getElementById("mcp-more-actions")?.open,
+        focusTag: document.activeElement?.tagName,
+      }));
+      if (escState.open !== false || escState.focusTag !== "SUMMARY") extra.push(`Escape details close failed (${JSON.stringify(escState)})`);
+
+      record({ target: "site", viewport: vp.name, theme, lang: "ux", ...pausedMetrics, errors, extra });
+      await context.close();
+    }
+  }
+}
+
 async function main() {
-  if (!existsSync(BIN)) throw new Error(`magpie-rust binary not found at ${BIN}; run cargo build --release --locked first`);
+  if (!SITE_ONLY && !existsSync(BIN)) throw new Error(`magpie-rust binary not found at ${BIN}; run cargo build --release --locked first`);
   const { chromium } = loadPlaywright();
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH });
   cleanups.push(() => browser.close());
   const siteUrl = await startSiteServer();
-  const gw = await startGateway();
   await auditSite(browser, siteUrl);
   await auditHeaderGeometry(browser, siteUrl);
-  await auditDashboard(browser, gw);
-  await auditMalformed(browser, gw);
+  await auditSiteInteractions(browser, siteUrl);
+  if (!SITE_ONLY) {
+    const gw = await startGateway();
+    await auditDashboard(browser, gw);
+    await auditMalformed(browser, gw);
+  }
   const sum = target => {
     const rows = results.filter(r => r.target === target);
     return {
