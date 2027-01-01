@@ -1479,6 +1479,7 @@ $("win-seg").addEventListener("click",e=>{
   const b=e.target.closest("button[data-win]");if(!b)return;
   win=b.dataset.win;
   for(const x of $("win-seg").querySelectorAll("button"))x.classList.toggle("on",x===b);
+  syncButtons();
   refresh();
 });
 $("usage-dim-seg").addEventListener("click",e=>{
@@ -1486,6 +1487,7 @@ $("usage-dim-seg").addEventListener("click",e=>{
   usageDim=b.dataset.dim;
   for(const x of $("usage-dim-seg").querySelectorAll("button"))x.classList.toggle("on",x===b);
   for(const p of document.querySelectorAll(".usage-pane"))p.classList.toggle("active",p.dataset.pane===usageDim);
+  syncButtons();
 });
 $("empty-onboarding").addEventListener("click",e=>{
   const chip=e.target.closest("button[data-preset]");
@@ -1519,12 +1521,14 @@ $("trace-filter").addEventListener("click",e=>{
   errOnly=traceFilter==="errors";
   $("err-only").checked=errOnly;
   for(const x of $("trace-filter").querySelectorAll("button"))x.classList.toggle("on",x===b);
+  syncButtons();
   renderTraces();
 });
 $("err-only").addEventListener("change",e=>{
   errOnly=e.target.checked;
   traceFilter=errOnly?"errors":"all";
   for(const x of $("trace-filter").querySelectorAll("button"))x.classList.toggle("on",x.dataset.filter===traceFilter);
+  syncButtons();
   renderTraces();
 });
 document.addEventListener("click",()=>syncButtons());

@@ -188,10 +188,28 @@ try {
         await page.locator("#safety-drawer > summary").press("Enter");
       }
       const checkbox = page.locator("#err-only");
+      if (!baseline) {
+        await page.locator('#trace-filter button[data-filter="errors"]').click();
+        assert(await checkbox.isChecked());
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').count(), 1);
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').getAttribute("data-filter"), "errors");
+        await page.locator('#trace-filter button[data-filter="all"]').click();
+        assert(!(await checkbox.isChecked()));
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').count(), 1);
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').getAttribute("data-filter"), "all");
+      }
       await page.locator("label:has(#err-only) span").click();
       assert(await checkbox.isChecked());
+      if (!baseline) {
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').count(), 1);
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').getAttribute("data-filter"), "errors");
+      }
       await checkbox.press("Space");
       assert(!(await checkbox.isChecked()));
+      if (!baseline) {
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').count(), 1);
+        assert.equal(await page.locator('#trace-filter button[aria-pressed="true"]').getAttribute("data-filter"), "all");
+      }
       await page.keyboard.press("Tab");
       stats.focus = await page.evaluate(() => {
         const target = document.activeElement;
