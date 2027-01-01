@@ -2,13 +2,36 @@
 //!
 //! Reject unrepresentable input items and ambiguous tool names before dispatch.
 
-use crate::{bridge::extract_sse_data, usage::Chunk};
+use crate::{bridge::extract_sse_data, sessions::HistoryReader, usage::Chunk};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, pin_mut};
 use serde_json::{Map, Value as V, json};
-use std::io;
+use std::{
+    fmt::Write as _,
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::BridgeReject;
+
+fn next_response_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rand = [0u8; 16];
+    if getrandom::fill(&mut rand).is_err() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        rand.copy_from_slice(&now.to_le_bytes());
+    }
+    let mut id = String::with_capacity(5 + 32 + 1 + 16);
+    id.push_str("resp_");
+    for byte in rand {
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    let _ = write!(&mut id, "_{seq:x}");
+    id
+}
 
 const INVALID: BridgeReject = (
     "invalid_responses_request",
@@ -42,13 +65,24 @@ pub fn responses_shaped(v: &V) -> bool {
     }
 }
 
-/// Converts a Responses body to the equivalent Chat Completions body.
+/// Converts a stateless Responses body to the equivalent Chat Completions body.
+#[cfg(test)]
 pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
+    responses_to_chat_request_with_sessions(v, None)
+}
+
+/// Converts a Responses body to the equivalent Chat Completions body,
+/// optionally resolving `previous_response_id`, `conversation`, and `store=true`
+/// against the local gateway `SessionStore`.
+pub fn responses_to_chat_request_with_sessions(
+    v: &V,
+    sessions: Option<&mut HistoryReader<'_>>,
+) -> Result<V, BridgeReject> {
     if !responses_shaped(v) {
         return Err(invalid());
     }
     let top = v.as_object().ok_or_else(invalid)?;
-    super::fields(v,"model instructions input reasoning text tools tool_choice store stream stream_options max_output_tokens temperature top_p frequency_penalty presence_penalty stop logit_bias user seed response_format reasoning_effort verbosity parallel_tool_calls include client_metadata prompt_cache_key service_tier metadata background truncation").ok_or(UNSUPPORTED)?;
+    super::fields(v,"model instructions input reasoning text tools tool_choice store stream stream_options max_output_tokens temperature top_p frequency_penalty presence_penalty stop logit_bias user seed response_format reasoning_effort verbosity parallel_tool_calls include client_metadata prompt_cache_key prompt_cache_retention service_tier metadata background truncation previous_response_id conversation").ok_or(UNSUPPORTED)?;
     let model = top
         .get("model")
         .and_then(V::as_str)
@@ -58,22 +92,60 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
         || top
             .get("instructions")
             .is_some_and(|v| !v.is_string() && !v.is_null())
+        || top
+            .get("prompt_cache_retention")
+            .is_some_and(|v| !v.is_string() && !v.is_null())
     {
         return Err(invalid());
     }
+    let prev_id = match top.get("previous_response_id").filter(|x| !x.is_null()) {
+        Some(val) => {
+            let s = val.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+            Some(s)
+        }
+        None => None,
+    };
+    let conv_id = crate::sessions::extract_conversation_id(top.get("conversation"))
+        .map_err(|()| invalid())?;
+    if prev_id.is_some() && conv_id.is_some() {
+        return Err(invalid());
+    }
+    if let Some(store) = top.get("store").filter(|x| !x.is_null()) {
+        match store.as_bool() {
+            Some(true) if sessions.is_none() => {
+                return Err((
+                    "unsupported_stateful_responses",
+                    "store=true is stateful and cannot be translated without local session storage",
+                ));
+            }
+            Some(_) => {}
+            None => return Err(invalid()),
+        }
+    }
+    if let Some(bg) = top.get("background").filter(|x| !x.is_null()) {
+        match bg.as_bool() {
+            Some(true) => {
+                return Err((
+                    "unsupported_stateful_responses",
+                    "background=true is stateful and cannot be translated to Chat Completions",
+                ));
+            }
+            Some(false) => {}
+            None => return Err(invalid()),
+        }
+    }
     // Codex requests sealed reasoning for use by its own API. Chat cannot
     // consume it. Keep client-only metadata local, as in the Messages bridge.
+    // Omit prompt_cache_retention as well so Chat-only providers and plugins
+    // do not reject a Responses-only cache hint.
     if top.get("include").is_some_and(|v| {
         !v.is_null()
             && !v
                 .as_array()
                 .is_some_and(|a| a.iter().all(|x| x == "reasoning.encrypted_content"))
     }) || top
-        .get("background")
-        .is_some_and(|v| !v.is_null() && v != false)
-        || top
-            .get("truncation")
-            .is_some_and(|v| !v.is_null() && v != "disabled")
+        .get("truncation")
+        .is_some_and(|v| !v.is_null() && v != "disabled")
     {
         return Err(UNSUPPORTED);
     }
@@ -160,13 +232,6 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
             out.insert("max_completion_tokens".into(), max.clone());
         }
     }
-    if non_null(top.get("store")) && top["store"] != json!(false) {
-        return Err(UNSUPPORTED);
-    }
-    out.insert(
-        "messages".into(),
-        V::Array(messages(top.get("instructions"), top.get("input"))?),
-    );
     if let Some(tools) = top.get("tools").filter(|v| !v.is_null()) {
         let mapped = tools_to_chat(tools)?;
         if !mapped.is_empty() {
@@ -178,6 +243,55 @@ pub fn responses_to_chat_request(v: &V) -> Result<V, BridgeReject> {
     } else if non_null(top.get("tool_choice")) {
         return Err(("unsupported_responses_tool", "tool_choice requires tools"));
     }
+    let history_items = match (prev_id, conv_id.as_deref(), sessions) {
+        (None, None, _) => Vec::new(),
+        (Some(_), _, None) => {
+            return Err((
+                "unsupported_stateful_responses",
+                "stateful field previous_response_id cannot be translated without local session storage",
+            ));
+        }
+        (_, Some(_), None) => {
+            return Err((
+                "unsupported_stateful_responses",
+                "stateful field conversation cannot be translated without local session storage",
+            ));
+        }
+        (prev, conv, Some(store)) => store.expand_history(prev, conv).map_err(|err| {
+            use crate::sessions::HistoryError;
+            match err {
+                HistoryError::ConflictingIds => invalid(),
+                HistoryError::Missing => (
+                    "unsupported_stateful_responses",
+                    "previous_response_id was not found or expired in the local gateway session store",
+                ),
+                HistoryError::TooLarge => (
+                    "session_history_too_large",
+                    "previous_response_id history exceeded the local session storage budget. Resend the conversation with reduced input",
+                ),
+                HistoryError::Evicted => (
+                    "session_history_evicted",
+                    "previous_response_id or an ancestor was evicted from local session storage. Resend the conversation",
+                ),
+                HistoryError::TooDeep => (
+                    "previous_response_chain_too_deep",
+                    "previous_response_id chain exceeds the local gateway limit of 64 ancestors",
+                ),
+                HistoryError::Cycle => (
+                    "invalid_responses_request",
+                    "previous_response_id chain contains a cycle",
+                ),
+            }
+        })?,
+    };
+    out.insert(
+        "messages".into(),
+        V::Array(messages(
+            top.get("instructions"),
+            top.get("input"),
+            history_items,
+        )?),
+    );
     Ok(V::Object(out))
 }
 
@@ -190,7 +304,8 @@ pub fn chat_to_responses_json(v: &V) -> Option<Bytes> {
         return None;
     };
     let msg = choice.get("message")?;
-    let id = v.get("id")?.as_str()?.to_owned();
+    let _upstream_id = v.get("id")?.as_str().filter(|s| !s.is_empty())?;
+    let id = next_response_id();
     let model = v.get("model")?.as_str()?.to_owned();
     let mut output = Vec::new();
     if let Some(r) = msg
@@ -266,6 +381,7 @@ struct ChatResponsesEvents {
     bytes: usize,
     usage: Option<V>,
     finish: Option<String>,
+    completed_response: Option<V>,
     done: bool,
 }
 
@@ -315,10 +431,10 @@ impl ChatResponsesEvents {
         let delta = choice.get("delta")?;
         let mut out = String::new();
         if self.id.is_empty() {
-            self.id = v["id"]
+            let _upstream_id = v["id"]
                 .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 512)?
-                .to_owned();
+                .filter(|id| !id.is_empty() && id.len() <= 512)?;
+            self.id = next_response_id();
             self.model = v["model"].as_str()?.to_owned();
             self.event("response.created",json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}),&mut out);
         }
@@ -453,6 +569,7 @@ impl ChatResponsesEvents {
         if let Some(u) = self.usage.take() {
             response["usage"] = u;
         }
+        self.completed_response = Some(response.clone());
         self.event(
             if status == "completed" {
                 "response.completed"
@@ -481,6 +598,9 @@ pub fn chat_to_responses_stream(
             };
             let Some(out)=state.push(&chunk.bytes) else {break};
             chunk.bytes=out.into();
+            if let Some(resp)=state.completed_response.take() {
+                chunk.completed_response=Some(resp);
+            }
             yield Ok(chunk);
             if state.done{return;}
         }
@@ -516,7 +636,11 @@ fn format_to_chat(v: &V) -> Result<V, BridgeReject> {
     }
 }
 
-fn messages(instructions: Option<&V>, input: Option<&V>) -> Result<Vec<V>, BridgeReject> {
+fn messages(
+    instructions: Option<&V>,
+    input: Option<&V>,
+    history_items: Vec<V>,
+) -> Result<Vec<V>, BridgeReject> {
     let mut out = Vec::new();
     if let Some(s) = instructions
         .and_then(V::as_str)
@@ -525,14 +649,31 @@ fn messages(instructions: Option<&V>, input: Option<&V>) -> Result<Vec<V>, Bridg
         out.push(json!({"role":"system","content":s}));
     }
     let input = input.ok_or_else(invalid)?;
-    if let Some(s) = input.as_str() {
+    if history_items.is_empty()
+        && let Some(s) = input.as_str()
+    {
+        if s.is_empty() {
+            return Err(invalid());
+        }
         out.push(json!({"role":"user","content":s}));
         return Ok(out);
     }
-    let items = input
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or_else(invalid)?;
+    let current_items = if let Some(s) = input.as_str() {
+        if s.is_empty() {
+            return Err(invalid());
+        }
+        vec![json!({"type": "message", "role": "user", "content": s})]
+    } else {
+        input
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(invalid)?
+            .clone()
+    };
+    let history_len = history_items.len();
+    let mut items = Vec::with_capacity(history_len + current_items.len());
+    items.extend(history_items);
+    items.extend(current_items);
     let mut reasoning = String::new();
     let mut assistant: Option<Map<String, V>> = None;
     let flush =
@@ -625,6 +766,16 @@ fn messages(instructions: Option<&V>, input: Option<&V>) -> Result<Vec<V>, Bridg
                     .filter(|s| !s.is_empty())
                     .ok_or_else(invalid)?;
                 out.push(json!({"role":"tool","tool_call_id":id,"content":content_parts(item.get("output"))?}));
+            }
+            "web_search_call" if idx < history_len => {
+                // Prior turns recorded from native Responses or Messages may
+                // contain web_search_call items; degrade safely when replaying.
+            }
+            "item_reference" => {
+                return Err((
+                    "unsupported_stateful_responses",
+                    "item_reference is stateful and cannot be represented by Chat Completions",
+                ));
             }
             _ => {
                 return Err((
@@ -841,14 +992,320 @@ mod tests {
     }
     #[test]
     fn rejects_unrepresentable_items_and_stored_conversation() {
-        assert!(
+        assert_eq!(
             responses_to_chat_request(&json!({"model":"m","input":[{"type":"web_search_call"}]}))
-                .is_err()
+                .unwrap_err()
+                .0,
+            "unsupported_responses_field"
         );
-        assert!(
+        assert_eq!(
             responses_to_chat_request(&json!({"model":"m","previous_response_id":"r","input":"x"}))
-                .is_err()
+                .unwrap_err()
+                .0,
+            "unsupported_stateful_responses"
         );
+        assert_eq!(
+            responses_to_chat_request(&json!({"model":"m","conversation":"c1","input":"x"}))
+                .unwrap_err()
+                .0,
+            "unsupported_stateful_responses"
+        );
+        assert_eq!(
+            responses_to_chat_request(&json!({"model":"m","store":true,"input":"x"}))
+                .unwrap_err()
+                .0,
+            "unsupported_stateful_responses"
+        );
+        assert_eq!(
+            responses_to_chat_request(&json!({"model":"m","background":true,"input":"x"}))
+                .unwrap_err()
+                .0,
+            "unsupported_stateful_responses"
+        );
+        assert_eq!(
+            responses_to_chat_request(
+                &json!({"model":"m","input":[{"type":"item_reference","id":"item_1"}]})
+            )
+            .unwrap_err()
+            .0,
+            "unsupported_stateful_responses"
+        );
+    }
+
+    #[test]
+    fn stateful_previous_response_id_branching_tools_and_cache_retention() {
+        use crate::sessions::{SessionConfig, SessionStore, capture_request_turn_from_value};
+
+        let store = SessionStore::open(SessionConfig::default());
+        let turn1_req = json!({
+            "model": "m",
+            "instructions": "be concise",
+            "input": "check SF weather",
+            "store": true,
+            "prompt_cache_key": "ck-1",
+            "prompt_cache_retention": "24h"
+        });
+        let mut reader = store.reader();
+        let chat1 = responses_to_chat_request_with_sessions(&turn1_req, Some(&mut reader)).unwrap();
+        assert_eq!(chat1["prompt_cache_key"], "ck-1");
+        assert!(chat1.get("prompt_cache_retention").is_none());
+        assert!(chat1.get("store").is_none());
+        assert_eq!(chat1["messages"][0]["role"], "system");
+        assert_eq!(chat1["messages"][1]["content"], "check SF weather");
+
+        let mut turn1 = capture_request_turn_from_value(&turn1_req).unwrap();
+        reader.attach(&mut turn1);
+        store.record_response(
+            &turn1,
+            &json!({
+                "id": "resp_1",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "resp_1_reasoning", "summary": [{"type": "summary_text", "text": "call weather"}]},
+                    {"type": "message", "id": "resp_1_message", "role": "assistant", "content": [{"type": "output_text", "text": "checking", "annotations": []}]},
+                    {"type": "function_call", "id": "call_1", "call_id": "call_1", "name": "weather", "arguments": "{\"city\":\"SF\"}", "status": "completed"}
+                ]
+            }),
+        );
+
+        let turn2a_req = json!({
+            "model": "m",
+            "previous_response_id": "resp_1",
+            "prompt_cache_retention": "in_memory",
+            "input": [{"type": "function_call_output", "call_id": "call_1", "output": "72F sunny"}]
+        });
+        let mut reader = store.reader();
+        let chat2a =
+            responses_to_chat_request_with_sessions(&turn2a_req, Some(&mut reader)).unwrap();
+        assert!(chat2a.get("prompt_cache_retention").is_none());
+        assert_eq!(chat2a["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(chat2a["messages"][1]["role"], "assistant");
+        assert_eq!(chat2a["messages"][1]["content"], "checking");
+        assert_eq!(chat2a["messages"][1]["reasoning_content"], "call weather");
+        assert_eq!(chat2a["messages"][1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(chat2a["messages"][2]["role"], "tool");
+        assert_eq!(chat2a["messages"][2]["tool_call_id"], "call_1");
+        assert_eq!(chat2a["messages"][2]["content"], "72F sunny");
+        let mut turn2a = capture_request_turn_from_value(&turn2a_req).unwrap();
+        reader.attach(&mut turn2a);
+        store.record_response(
+            &turn2a,
+            &json!({
+                "id": "resp_2a",
+                "object": "response",
+                "status": "completed",
+                "output": [{"type": "message", "id": "m2a", "role": "assistant", "content": [{"type": "output_text", "text": "SF is 72F", "annotations": []}]}]
+            }),
+        );
+
+        let turn2b_req = json!({
+            "model": "m",
+            "previous_response_id": "resp_1",
+            "input": "actually skip weather"
+        });
+        let mut reader = store.reader();
+        let chat2b =
+            responses_to_chat_request_with_sessions(&turn2b_req, Some(&mut reader)).unwrap();
+        let serialized_2b = chat2b["messages"].to_string();
+        assert!(serialized_2b.contains("check SF weather"));
+        assert!(serialized_2b.contains("actually skip weather"));
+        assert!(!serialized_2b.contains("72F sunny"));
+        let mut turn2b = capture_request_turn_from_value(&turn2b_req).unwrap();
+        reader.attach(&mut turn2b);
+        store.record_response(
+            &turn2b,
+            &json!({
+                "id": "resp_2b",
+                "object": "response",
+                "status": "completed",
+                "output": [{"type": "message", "id": "m2b", "role": "assistant", "content": [{"type": "output_text", "text": "okay skipped", "annotations": []}]}]
+            }),
+        );
+
+        let mut reader = store.reader();
+        let chat3a = responses_to_chat_request_with_sessions(
+            &json!({"model": "m", "previous_response_id": "resp_2a", "input": "jacket?"}),
+            Some(&mut reader),
+        )
+        .unwrap();
+        assert!(chat3a["messages"].to_string().contains("SF is 72F"));
+        assert!(!chat3a["messages"].to_string().contains("okay skipped"));
+
+        let mut reader = store.reader();
+        let chat3b = responses_to_chat_request_with_sessions(
+            &json!({"model": "m", "previous_response_id": "resp_2b", "input": "next?"}),
+            Some(&mut reader),
+        )
+        .unwrap();
+        assert!(chat3b["messages"].to_string().contains("okay skipped"));
+        assert!(!chat3b["messages"].to_string().contains("SF is 72F"));
+    }
+
+    #[test]
+    fn stateful_conversation_and_error_contracts() {
+        use crate::sessions::{SessionConfig, SessionStore, capture_request_turn_from_value};
+
+        let store = SessionStore::open(SessionConfig {
+            max_entry_bytes: 512,
+            max_bytes: 12_000,
+            ..SessionConfig::default()
+        });
+
+        let c1_req = json!({"model": "m", "conversation": "conv_1", "input": "hello"});
+        let mut reader = store.reader();
+        let c1 = responses_to_chat_request_with_sessions(&c1_req, Some(&mut reader)).unwrap();
+        assert_eq!(c1["messages"].as_array().unwrap().len(), 1);
+        let mut t1 = capture_request_turn_from_value(&c1_req).unwrap();
+        reader.attach(&mut t1);
+        store.record_response(
+            &t1,
+            &json!({"id": "rc1", "object": "response", "status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "world"}]}]}),
+        );
+
+        let mut reader = store.reader();
+        let c2 = responses_to_chat_request_with_sessions(
+            &json!({"model": "m", "conversation": {"id": "conv_1"}, "input": "again"}),
+            Some(&mut reader),
+        )
+        .unwrap();
+        assert!(c2["messages"].to_string().contains("world"));
+        assert!(c2["messages"].to_string().contains("again"));
+
+        let mut reader = store.reader();
+        assert_eq!(
+            responses_to_chat_request_with_sessions(
+                &json!({"model": "m", "previous_response_id": "rc1", "conversation": "conv_1", "input": "x"}),
+                Some(&mut reader),
+            )
+            .unwrap_err()
+            .0,
+            "invalid_responses_request"
+        );
+        assert_eq!(
+            responses_to_chat_request_with_sessions(
+                &json!({"model": "m", "prompt_cache_retention": 123, "input": "x"}),
+                Some(&mut store.reader()),
+            )
+            .unwrap_err()
+            .0,
+            "invalid_responses_request"
+        );
+        assert_eq!(
+            responses_to_chat_request_with_sessions(
+                &json!({"model": "m", "previous_response_id": "missing", "input": "x"}),
+                Some(&mut store.reader()),
+            )
+            .unwrap_err()
+            .0,
+            "unsupported_stateful_responses"
+        );
+
+        let nostore_req = json!({"model": "m", "store": false, "input": "ephemeral"});
+        let nostore_turn = capture_request_turn_from_value(&nostore_req).unwrap();
+        store.record_response(
+            &nostore_turn,
+            &json!({"id": "r_nostore", "object": "response", "status": "completed", "output": []}),
+        );
+        assert_eq!(
+            responses_to_chat_request_with_sessions(
+                &json!({"model": "m", "previous_response_id": "r_nostore", "input": "x"}),
+                Some(&mut store.reader()),
+            )
+            .unwrap_err()
+            .0,
+            "unsupported_stateful_responses"
+        );
+
+        let big_req = json!({"model": "m", "input": "a".repeat(600)});
+        let big_turn = capture_request_turn_from_value(&big_req).unwrap();
+        store.record_response(
+            &big_turn,
+            &json!({"id": "r_big", "object": "response", "status": "completed", "output": []}),
+        );
+        assert_eq!(
+            responses_to_chat_request_with_sessions(
+                &json!({"model": "m", "previous_response_id": "r_big", "input": "x"}),
+                Some(&mut store.reader()),
+            )
+            .unwrap_err()
+            .0,
+            "session_history_too_large"
+        );
+
+        for id in ["r_ev1", "r_ev2", "r_ev3", "r_ev4", "r_ev5"] {
+            let req = json!({"model": "m", "input": "b".repeat(120)});
+            let turn = capture_request_turn_from_value(&req).unwrap();
+            store.record_response(
+                &turn,
+                &json!({"id": id, "object": "response", "status": "completed", "output": []}),
+            );
+        }
+        assert_eq!(
+            responses_to_chat_request_with_sessions(
+                &json!({"model": "m", "previous_response_id": "r_ev1", "input": "x"}),
+                Some(&mut store.reader()),
+            )
+            .unwrap_err()
+            .0,
+            "session_history_evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_to_responses_stream_attaches_completed_response() {
+        let make_chunks = || {
+            let frames = [
+                json!({"id":"chat_s1","model":"m","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}),
+                json!({"id":"chat_s1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"id":"chat_s1","model":"m","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}),
+            ];
+            let mut chunks: Vec<io::Result<Chunk>> = frames
+                .into_iter()
+                .map(|f| Ok(Chunk::from(Bytes::from(format!("data: {f}\n\n")))))
+                .collect();
+            chunks.push(Ok(Chunk::from(Bytes::from_static(b"data: [DONE]\n\n"))));
+            chunks
+        };
+        let out1 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()))
+            .collect::<Vec<_>>()
+            .await;
+        let out2 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()))
+            .collect::<Vec<_>>()
+            .await;
+        assert!(out1.iter().all(Result::is_ok));
+        assert!(out2.iter().all(Result::is_ok));
+        let all_sse: String = out1
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .map(|c| String::from_utf8_lossy(&c.bytes))
+            .collect();
+        let created = all_sse
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|s| serde_json::from_str::<V>(s).unwrap())
+            .find(|e| e["type"] == "response.created")
+            .unwrap();
+        let completed1 = out1
+            .iter()
+            .filter_map(|r| r.as_ref().ok()?.completed_response.as_ref())
+            .collect::<Vec<_>>();
+        let completed2 = out2
+            .iter()
+            .filter_map(|r| r.as_ref().ok()?.completed_response.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(completed1.len(), 1);
+        assert_eq!(completed2.len(), 1);
+        let id1 = completed1[0]["id"].as_str().unwrap();
+        let id2 = completed2[0]["id"].as_str().unwrap();
+        assert!(id1.starts_with("resp_"));
+        assert!(id2.starts_with("resp_"));
+        assert_ne!(id1, "chat_s1");
+        assert_ne!(id1, id2);
+        assert_eq!(created["response"]["id"], id1);
+        assert_eq!(completed1[0]["object"], "response");
+        assert_eq!(completed1[0]["status"], "completed");
+        assert_eq!(completed1[0]["output"][0]["content"][0]["text"], "hello");
     }
     #[test]
     fn rejects_ambiguous_namespace_tools_and_unknown_options() {
@@ -873,8 +1330,13 @@ mod tests {
     fn converts_chat_receipt_with_usage_and_tool() {
         let chat = json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}});
         let out: V = serde_json::from_slice(&chat_to_responses_json(&chat).unwrap()).unwrap();
+        let out2: V = serde_json::from_slice(&chat_to_responses_json(&chat).unwrap()).unwrap();
+        assert!(out["id"].as_str().unwrap().starts_with("resp_"));
+        assert_ne!(out["id"], "c");
+        assert_ne!(out["id"], out2["id"]);
         assert_eq!(out["status"], "completed");
         assert_eq!(out["usage"]["input_tokens"], 3);
         assert_eq!(out["output"][1]["type"], "function_call");
+        assert_eq!(out["output"][1]["call_id"], "call");
     }
 }

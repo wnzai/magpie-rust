@@ -5633,7 +5633,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         {
             return caller_model_forbidden(route, estimate, caller);
         }
-        let candidate = plugin::prepare(
+        let mut candidate = match plugin::prepare(
             &state,
             &mut history,
             &reg_snap,
@@ -5644,10 +5644,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             parsed_json_body.as_mut(),
             raw_json_index.as_ref(),
             authenticated_caller.as_ref(),
-        );
-        let Some(mut candidate) = candidate else {
-            log(route, REJECTED, estimate, 0, Some("plugin_route_rejected"));
-            return failure(REJECTED, "plugin_route_rejected", 0, 0, "routes");
+        ) {
+            Ok(candidate) => candidate,
+            Err(plugin::PrepareError::BridgeReject((reason, detail)))
+                if route == "/v1/responses" =>
+            {
+                log(route, REJECTED, estimate, 0, Some(reason));
+                return bridge::responses_reject(reason, detail);
+            }
+            Err(_) => {
+                log(route, REJECTED, estimate, 0, Some("plugin_route_rejected"));
+                return failure(REJECTED, "plugin_route_rejected", 0, 0, "routes");
+            }
         };
         candidate.apply_privacy = privacy_on;
         pool_dispatch = Some((vec![candidate], false, Vec::new(), None));
@@ -5821,7 +5829,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         if cand.provider.name == "plugin"
                             && !reg_snap.providers.contains_key("plugin")
                         {
-                            if let Some(mut candidate) = plugin::prepare(
+                            match plugin::prepare(
                                 &state,
                                 &mut history,
                                 &reg_snap,
@@ -5833,12 +5841,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 raw_json_index.as_ref(),
                                 authenticated_caller.as_ref(),
                             ) {
-                                candidate.route_leaf = Some(leaf);
-                                candidate.group_name = cand.group.clone();
-                                candidate.apply_privacy = privacy_on;
-                                prepared.push(candidate);
-                            } else {
-                                skipped_targets.push("plugin:plugin_route_rejected".to_owned());
+                                Ok(mut candidate) => {
+                                    candidate.route_leaf = Some(leaf);
+                                    candidate.group_name = cand.group.clone();
+                                    candidate.apply_privacy = privacy_on;
+                                    prepared.push(candidate);
+                                }
+                                Err(plugin::PrepareError::BridgeReject((reason, detail))) => {
+                                    preparation_failure.get_or_insert(reason);
+                                    skipped_targets.push(format!("plugin:{reason}"));
+                                    if first_err.is_none() {
+                                        first_err = Some(if route == "/v1/responses" {
+                                            PrepError::ResponsesReject(reason, detail)
+                                        } else {
+                                            PrepError::BridgeReject(reason, detail)
+                                        });
+                                    }
+                                }
+                                Err(plugin::PrepareError::Rejected) => {
+                                    skipped_targets.push("plugin:plugin_route_rejected".to_owned());
+                                }
                             }
                             continue;
                         }
@@ -8558,7 +8580,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
 
     // Native Responses can succeed without ever using the local history.
     let pending_responses_turn = pending_responses_turn.and_then(|mut turn| {
-        if active_mode == Some(bridge::Mode::ResponsesToMessages) {
+        if matches!(
+            active_mode,
+            Some(bridge::Mode::ResponsesToMessages | bridge::Mode::ResponsesToChat)
+        ) {
             history.attach(&mut turn);
         } else if !turn.store_enabled {
             return None;

@@ -455,6 +455,18 @@ async fn direct_login_bridges_cache_share_and_idle() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400);
+    assert_eq!(r.headers()["x-should-retry"], "false");
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "unsupported_stateful_responses"
+    );
+    let r = client
+        .post(format!("http://{addr}/v1/responses"))
+        .json(&json!({"model":MODEL,"input":"x","unknown_setting":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
     assert_eq!(
         r.json::<Value>().await.unwrap()["error"]["code"],
         "unsupported_responses_field"
