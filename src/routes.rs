@@ -174,6 +174,7 @@ pub async fn classify_for_failover_with_model(
         502 => Some("http_502"),
         503 => Some("http_503"),
         504 => Some("http_504"),
+        529 => Some("http_529"),
         501 | 505..=599 => Some("http_5xx"),
         422 | 402 => None,
         // The subscription's endpoint is the gateway's, not the client's:
@@ -205,7 +206,10 @@ pub async fn classify_for_failover_with_model(
     // refusal off every other member; any other 5xx/429 keeps its reason.
     if (status >= 500 || status == 429) && is_json && !is_event_stream {
         let (response, peeked) = peek_error_body(response, idle_timeout).await;
-        if peeked.as_deref().is_some_and(content_refusal) {
+        if peeked.as_deref().is_some_and(|body| {
+            let signals = body_signals(body);
+            signals.is_content_refusal() || (status == 529 && signals.request_error())
+        }) {
             return (response, None, false);
         }
         return (response, reason, false);
@@ -982,6 +986,11 @@ fn service_fault_sentences(sentences: &[String]) -> bool {
 /// been exceeded". Weaker than an explicit code: a parameter error saying
 /// "thinking budget exceeded max_tokens" keeps its request at fault.
 fn quota_words(text: &str) -> bool {
+    if text.contains("third-party usage limit reached")
+        || text.contains("third-party usage limit exceeded")
+    {
+        return true;
+    }
     (text.contains("budget") || text.contains("quota"))
         && [
             "exhaust",
@@ -1066,6 +1075,10 @@ impl ErrorSignals {
         self.content_refusal && !self.member() && !self.param_validation
     }
 
+    fn request_error(&self) -> bool {
+        !self.member() && (self.content_refusal || self.param_validation || self.context_words)
+    }
+
     /// Wording signals read from an error's text, JSON or not.
     fn read_words(&mut self, text: &str) {
         self.disabled_words |= account_disabled(text);
@@ -1130,6 +1143,30 @@ impl ErrorSignals {
     }
 }
 
+/// Only an explicit error envelope can override a normal output field.
+/// Inspect the already decoded JSON, with the same tree bounds as HTTP errors.
+pub(crate) fn wrapped_error_status(value: &Value) -> Option<axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let explicit = value.get("type").and_then(Value::as_str) == Some("error");
+    if !explicit {
+        let error = value.get("error")?;
+        if !(error.is_object() || error.as_str().is_some_and(|s| !s.trim().is_empty()))
+            || ["choices", "content", "output", "candidates", "data"]
+                .iter()
+                .any(|field| value.get(*field).is_some_and(|v| !v.is_null()))
+        {
+            return None;
+        }
+    }
+    let mut signals = ErrorSignals::default();
+    walk_error_tree(value, &mut |node| signals.read_node(node));
+    Some(if signals.request_error() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::BAD_GATEWAY
+    })
+}
+
 /// Everything the gateway decides from a bounded error body, read in one
 /// walk of its tree: the signals, and the lowercased words of every layer
 /// (the raw text for a body that is not one JSON value).
@@ -1179,6 +1216,7 @@ impl ErrorReading {
         static POOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(concat!(
                 r"\b(?:individual|third-party) quota reached\b",
+                r"|\bthird-party usage limit (?:reached|exceeded)\b",
                 r"|\bexhausted your capacity on this model\b",
                 r"|\bantigravity quota (?:or rate limit )?reached\b",
                 r"|\bantigravity rate limited\b",
@@ -1233,6 +1271,7 @@ pub(crate) fn body_signals(body: &[u8]) -> ErrorSignals {
 /// One priority order decides, whichever layer says what: an explicit
 /// member failure (account, rate limit, quota, billing, service outage)
 /// first, then an explicit parameter error, and only then a content refusal.
+#[cfg(test)]
 pub fn content_refusal(body: &[u8]) -> bool {
     body_signals(body).is_content_refusal()
 }
@@ -1411,6 +1450,61 @@ fn names_model(text: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_errors_require_a_clear_envelope_and_respect_tree_priority() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+        for error in [
+            json!(null),
+            json!(false),
+            json!(true),
+            json!(" "),
+            json!([]),
+            json!(0),
+        ] {
+            assert_eq!(wrapped_error_status(&json!({"error":error})), None);
+        }
+        for field in ["choices", "content", "output", "candidates", "data"] {
+            assert_eq!(
+                wrapped_error_status(&json!({(field):[], "error":{"message":"metadata"}})),
+                None
+            );
+        }
+        for body in [
+            json!({"type":"error","content":[]}),
+            json!({"error":"overload"}),
+            json!({"error":{}}),
+            json!({"error":{"code":"content_policy_violation","cause":{"code":"rate_limit_exceeded"}}}),
+        ] {
+            assert_eq!(
+                wrapped_error_status(&body),
+                Some(StatusCode::BAD_GATEWAY),
+                "{body}"
+            );
+        }
+        for body in [
+            json!({"error":{"detail":{"code":"content_policy_violation"}}}),
+            json!({"error":{"message":"context length exceeded","code":"context_length_exceeded"}}),
+            json!({"error":{"code":"invalid_parameter","message":"third-party usage limit reached"}}),
+        ] {
+            assert_eq!(
+                wrapped_error_status(&body),
+                Some(StatusCode::BAD_REQUEST),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn third_party_usage_is_a_pool_limit() {
+        for suffix in ["reached", "exceeded"] {
+            let body = serde_json::json!({"detail":{"error":{"message":format!("Third-party usage limit {suffix}")}}});
+            let reading = read_error_body(body.to_string().as_bytes());
+            assert!(reading.signals.quota_words);
+            assert!(reading.names_pool_or_model("another-model"));
+        }
+    }
 
     #[tokio::test]
     async fn rate_scope_deadline_does_not_truncate_a_late_error_body() {
@@ -2391,6 +2485,9 @@ mod tests {
             (403, refusal),
             (502, refusal),
             (502, wrapped),
+            (529, wrapped),
+            (529, context),
+            (529, param),
             (500, refusal),
             (400, refusal),
             (400, context),
@@ -2437,6 +2534,7 @@ mod tests {
             ),
             (502, r#"{"error":{"message":"bad gateway"}}"#, "http_502"),
             (503, "<html>unavailable</html>", "http_503"),
+            (529, r#"{"error":{"type":"overloaded_error"}}"#, "http_529"),
         ] {
             let ct = if body.starts_with('{') {
                 json

@@ -150,18 +150,65 @@ impl CooldownStatus {
     }
 }
 
-/// Canonical cooldown key for a provider or multi-key slot.
-pub fn cooldown_key(provider: &str, key_slot: Option<(usize, usize)>) -> String {
-    match key_slot {
-        Some((slot, total)) => format!("{provider}#key{slot}/{total}"),
+/// Captured at preparation time. Never serialize this identity or use it as
+/// a public slot label. In particular, a single key can later join a pool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CredentialId(u128);
+
+impl CredentialId {
+    pub(crate) fn api(key: &str) -> Self {
+        Self::digest("api", key)
+    }
+
+    pub(crate) fn oauth(config: &crate::oauth::OAuthConfig) -> Option<Self> {
+        [
+            config.account_id.as_deref(),
+            config.refresh_token.as_deref(),
+            config.access_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
+        .map(|id| Self::digest(config.provider.as_str(), id))
+    }
+
+    fn digest(kind: &str, secret: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::new()
+            .chain_update(kind)
+            .chain_update([0])
+            .chain_update(secret)
+            .finalize();
+        Self(u128::from_be_bytes(hash[..16].try_into().unwrap()))
+    }
+}
+
+pub(crate) fn cooldown_key(provider: &str, credential: Option<CredentialId>) -> String {
+    match credential {
+        Some(id) => format!("{provider}#{:032x}", id.0),
         None => provider.to_owned(),
     }
 }
 
-/// Cooldown key for one model on a provider or multi-key slot, used when a
-/// 429 refuses only that model's quota pool.
-pub fn model_cooldown_key(provider: &str, model: &str, key_slot: Option<(usize, usize)>) -> String {
-    cooldown_key(&format!("{provider}/{model}"), key_slot)
+pub(crate) fn model_cooldown_key(
+    provider: &str,
+    model: &str,
+    credential: Option<CredentialId>,
+) -> String {
+    cooldown_key(&format!("{provider}/{model}"), credential)
+}
+
+pub(crate) fn cooldown_label(provider: &str, model: Option<&str>, account: Option<&str>) -> String {
+    let mut label = provider.to_owned();
+    if let Some(model) = model {
+        label.push('/');
+        label.push_str(model);
+    }
+    if let Some(slot) = account.filter(|s| s.starts_with("key")) {
+        label.push('#');
+        label.push_str(slot);
+    }
+    label
 }
 
 fn parse_http_month(mon: &str) -> Option<u32> {
@@ -427,7 +474,7 @@ impl CooldownStore {
         }
         let secs = dur_ms.div_ceil(1_000).max(1);
         let entry = CooldownStatus {
-            key: key.to_owned(),
+            key: cooldown_label(provider, model, account),
             provider: provider.to_owned(),
             account: account.map(str::to_owned),
             group: group.map(str::to_owned),
@@ -467,30 +514,69 @@ impl CooldownStore {
 
     // A later successful model turn resets its own streak. A delayed
     // success must not cancel an active refusal from another request.
-    pub(crate) fn model_ready(
-        &self,
-        provider: &str,
-        model: &str,
-        slot: Option<(usize, usize)>,
-        now: u128,
-    ) {
+    pub(crate) fn model_ready(&self, key: &str, now: u128) {
         let mut map = self.entries.lock().expect("cooldown store poisoned");
         if map.is_empty() {
             return;
         }
-        let key = model_cooldown_key(provider, model, slot);
+
         if map
-            .get(&key)
+            .get(key)
             .is_some_and(|s| s.rate_step > 0 && s.status.until_unix_ms <= now)
         {
-            map.remove(&key);
+            map.remove(key);
         }
     }
 
-    pub fn snapshot(&self) -> Vec<CooldownStatus> {
-        self.snapshot_at(now_unix_ms())
+    /// Resolve public slot numbers against the current registry, outside the
+    /// store lock. Removed keys may still receive late failures.
+    pub(crate) fn snapshot(&self, registry: &crate::registry::Registry) -> Vec<CooldownStatus> {
+        let now = now_unix_ms();
+        let active: Vec<_> = {
+            let mut map = self.entries.lock().expect("cooldown store poisoned");
+            map.retain(|_, v| v.retain_at(now));
+            map.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.status.with_remaining(now)?)))
+                .collect()
+        };
+        let mut slots = BTreeMap::new();
+        active
+            .into_iter()
+            .filter_map(|(key, mut status)| {
+                let Some(provider) = registry.providers.get(&status.provider) else {
+                    return Some(status);
+                };
+                let ids = slots.entry(status.provider.clone()).or_insert_with(|| {
+                    provider
+                        .resolve_api_keys()
+                        .iter()
+                        .map(|k| CredentialId::api(k))
+                        .collect::<Vec<_>>()
+                });
+                let matches = |id| {
+                    let current = match &status.model {
+                        Some(model) => model_cooldown_key(&status.provider, model, id),
+                        None => cooldown_key(&status.provider, id),
+                    };
+                    current == key
+                };
+                if ids.is_empty() {
+                    return matches(provider.oauth.as_ref().and_then(CredentialId::oauth))
+                        .then_some(status);
+                }
+                let index = ids.iter().position(|id| matches(Some(*id)))?;
+                status.account = (ids.len() > 1).then(|| format!("key{}/{}", index + 1, ids.len()));
+                status.key = cooldown_label(
+                    &status.provider,
+                    status.model.as_deref(),
+                    status.account.as_deref(),
+                );
+                Some(status)
+            })
+            .collect()
     }
 
+    #[cfg(test)]
     pub fn snapshot_at(&self, now_ms: u128) -> Vec<CooldownStatus> {
         let mut map = self.entries.lock().expect("cooldown store poisoned");
         map.retain(|_, v| v.retain_at(now_ms));
@@ -1398,9 +1484,41 @@ mod tests {
     }
 
     #[test]
+    fn cooldown_ids_hide_secrets_and_follow_oauth_accounts() {
+        let mut config: crate::oauth::OAuthConfig = serde_json::from_value(serde_json::json!({
+            "provider":"claude","account_id":"acct-one","access_token":"token-one"
+        }))
+        .unwrap();
+        let id = CredentialId::oauth(&config);
+        config.access_token = Some("token-two".into());
+        assert!(id.is_some() && id == CredentialId::oauth(&config));
+        config.account_id = Some("acct-two".into());
+        assert!(id != CredentialId::oauth(&config));
+        assert!(id != Some(CredentialId::api("acct-one")));
+        assert!(!cooldown_key("pool", id).contains("acct-one"));
+        let key = cooldown_key("pool", Some(CredentialId::api("secret-api-key")));
+        assert!(!key.contains("secret-api-key"));
+        let entry = CooldownStore::default().record_failure(
+            &key,
+            "pool",
+            Some("key1/2"),
+            None,
+            None,
+            "http_429",
+            1000,
+        );
+        assert_eq!(entry.key, "pool#key1/2");
+        assert!(!serde_json::to_string(&entry).unwrap().contains(&key));
+    }
+
+    #[test]
     fn repeated_model_refusals_wait_longer_only_after_expiry() {
         let store = CooldownStore::default();
-        let key = model_cooldown_key("pool", "a", Some((1, 2)));
+        let first = Some(CredentialId::api("first"));
+        let second = Some(CredentialId::api("second"));
+        let key = model_cooldown_key("pool", "a", first);
+        let other_model = model_cooldown_key("pool", "b", first);
+        let other_key = model_cooldown_key("pool", "a", second);
         let refuse = |now| {
             store
                 .record_429_at(
@@ -1419,17 +1537,20 @@ mod tests {
             let wait = refuse(now);
             assert_eq!(wait.retry_after_seconds, expected);
             assert_eq!(refuse(now + 10_000).until_unix_ms, wait.until_unix_ms);
-            assert_eq!(store.remaining_ms_at("pool#key1/2", now), None);
-            assert_eq!(store.remaining_ms_at("pool/b#key1/2", now), None);
-            assert_eq!(store.remaining_ms_at("pool/a#key2/2", now), None);
+            assert_eq!(
+                store.remaining_ms_at(&cooldown_key("pool", first), now),
+                None
+            );
+            assert_eq!(store.remaining_ms_at(&other_model, now), None);
+            assert_eq!(store.remaining_ms_at(&other_key, now), None);
             now = wait.until_unix_ms;
             assert_eq!(store.remaining_ms_at(&key, now), None);
             assert!(store.snapshot_at(now).is_empty());
-            store.model_ready("pool", "a", Some((1, 2)), now - 1);
-            store.model_ready("pool", "b", Some((1, 2)), now);
-            store.model_ready("pool", "a", Some((2, 2)), now);
+            store.model_ready(&key, now - 1);
+            store.model_ready(&other_model, now);
+            store.model_ready(&other_key, now);
         }
-        store.model_ready("pool", "a", Some((1, 2)), now);
+        store.model_ready(&key, now);
         assert_eq!(refuse(now + 1).retry_after_seconds, 60);
         assert_eq!(
             refuse(now + 60_001 + RATE_FORGET_MS).retry_after_seconds,
@@ -1516,7 +1637,7 @@ mod tests {
                 .unwrap();
             if response.status().is_success() {
                 assert_eq!(raw, "ok");
-                store.model_ready("pool", "model-a", None, now);
+                store.model_ready(&model_cooldown_key("pool", "model-a", None), now);
                 continue;
             }
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1652,7 +1773,7 @@ mod tests {
     #[test]
     fn failure_cooldown_preserves_model_scope_in_status() {
         let store = CooldownStore::default();
-        let key = model_cooldown_key("sub", "test-model", Some((1, 2)));
+        let key = model_cooldown_key("sub", "test-model", Some(CredentialId::api("first")));
         let entry = store.record_failure(
             &key,
             "sub",

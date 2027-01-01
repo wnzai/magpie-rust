@@ -2170,6 +2170,7 @@ struct PreparedCandidate {
     group_name: Option<String>,
     model: String,
     key_slot: Option<(usize, usize)>,
+    credential: Option<observability::CredentialId>,
     oauth_cfg: Option<Arc<oauth::CachedOAuthEntry>>,
     codex_collect_sse: bool,
     target: Url,
@@ -2311,7 +2312,10 @@ fn clean_oauth_headers(idem: Option<&HeaderValue>) -> HeaderMap {
 }
 
 fn is_safe_unprocessed_failover(reason: &str) -> bool {
-    matches!(reason, "http_429" | "quota_exhausted")
+    matches!(
+        reason,
+        "http_429" | "http_529" | "quota_exhausted" | "upstream_error_in_200"
+    )
 }
 
 /// How long a subscription member sits out after the gateway failed over
@@ -2331,12 +2335,12 @@ fn subscription_cooldown_ms(reason: &str) -> u64 {
 fn cool_subscription_member(
     state: &Gateway,
     provider: &str,
-    key_slot: Option<(usize, usize)>,
+    credential: Option<observability::CredentialId>,
     account: Option<&str>,
     group: Option<&str>,
     reason: &str,
 ) {
-    let key = observability::cooldown_key(provider, key_slot);
+    let key = observability::cooldown_key(provider, credential);
     let cd = state.cooldowns.record_failure(
         &key,
         provider,
@@ -2771,6 +2775,7 @@ fn prepare_candidates_for_target(
             group_name: cand.group.clone(),
             model: cand.model.clone(),
             key_slot: Some((idx + 1, total)),
+            credential: Some(observability::CredentialId::api(&key)),
             oauth_cfg: None,
             codex_collect_sse: shared_codex_collect,
             target: shared_target.clone(),
@@ -2856,6 +2861,15 @@ fn prepare_candidate_with_key(
     key_slot: Option<(usize, usize)>,
     oauth_cfg: Option<Arc<oauth::CachedOAuthEntry>>,
 ) -> Result<PreparedCandidate, PrepError> {
+    let credential = provider_key
+        .as_deref()
+        .map(observability::CredentialId::api)
+        .or_else(|| {
+            cand.provider
+                .oauth
+                .as_ref()
+                .and_then(observability::CredentialId::oauth)
+        });
     let target = cand.provider.parsed_url().ok_or(PrepError::Translate)?;
     let is_codex_oauth = oauth_cfg
         .as_ref()
@@ -2888,6 +2902,7 @@ fn prepare_candidate_with_key(
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
                     key_slot,
+                    credential,
                     oauth_cfg,
                     codex_collect_sse: false,
                     target,
@@ -2934,6 +2949,7 @@ fn prepare_candidate_with_key(
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
                     key_slot,
+                    credential,
                     oauth_cfg,
                     codex_collect_sse: false,
                     target,
@@ -2991,6 +3007,7 @@ fn prepare_candidate_with_key(
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
                 key_slot,
+                credential,
                 oauth_cfg,
                 codex_collect_sse: false,
                 target,
@@ -3047,6 +3064,7 @@ fn prepare_candidate_with_key(
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
                 key_slot,
+                credential,
                 oauth_cfg,
                 codex_collect_sse: false,
                 target,
@@ -3085,6 +3103,7 @@ fn prepare_candidate_with_key(
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
                     key_slot,
+                    credential,
                     oauth_cfg,
                     codex_collect_sse: !client_streaming,
                     target,
@@ -3123,6 +3142,7 @@ fn prepare_candidate_with_key(
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
                 key_slot,
+                credential,
                 oauth_cfg,
                 codex_collect_sse: false,
                 target,
@@ -3165,6 +3185,7 @@ fn prepare_candidate_with_key(
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
                 key_slot,
+                credential,
                 oauth_cfg,
                 codex_collect_sse: false,
                 target,
@@ -3203,6 +3224,7 @@ fn prepare_candidate_with_key(
                     group_name: cand.group.clone(),
                     model: cand.model.clone(),
                     key_slot,
+                    credential,
                     oauth_cfg,
                     codex_collect_sse: !client_streaming,
                     target,
@@ -3230,6 +3252,7 @@ fn prepare_candidate_with_key(
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
                 key_slot,
+                credential,
                 oauth_cfg,
                 codex_collect_sse: false,
                 target,
@@ -3268,6 +3291,7 @@ fn prepare_candidate_with_key(
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
                 key_slot,
+                credential,
                 oauth_cfg,
                 codex_collect_sse: false,
                 target,
@@ -3307,6 +3331,7 @@ fn prepare_candidate_with_key(
                 group_name: cand.group.clone(),
                 model: cand.model.clone(),
                 key_slot,
+                credential,
                 oauth_cfg,
                 codex_collect_sse: false,
                 target,
@@ -3955,6 +3980,11 @@ fn failed_attempt_usage(mut response: reqwest::Response, path: &str) -> Option<u
     usage::Tokens::from_failed_json(path, &bytes)
 }
 
+enum ValidatedJson {
+    Reply(Bytes, Value),
+    RequestError(Bytes),
+}
+
 async fn read_validated_json_body(
     response: reqwest::Response,
     decoding: decompress::Decoding,
@@ -3964,6 +3994,24 @@ async fn read_validated_json_body(
     let bytes = decoding.read(response, max_bytes, idle_timeout).await?;
     let parsed = serde_json::from_slice(&bytes).map_err(|_| "invalid_upstream_json")?;
     Ok((bytes, parsed))
+}
+
+async fn read_upstream_json(
+    response: reqwest::Response,
+    decoding: decompress::Decoding,
+    idle_timeout: Duration,
+) -> Result<ValidatedJson, &'static str> {
+    let inspect = response.status() == StatusCode::OK;
+    let (bytes, parsed) =
+        read_validated_json_body(response, decoding, MAX_JSON_BODY_BYTES, idle_timeout).await?;
+    if inspect && let Some(status) = routes::wrapped_error_status(&parsed) {
+        return if status == StatusCode::BAD_REQUEST {
+            Ok(ValidatedJson::RequestError(bytes))
+        } else {
+            Err("upstream_error_in_200")
+        };
+    }
+    Ok(ValidatedJson::Reply(bytes, parsed))
 }
 
 fn observability_provider_key(
@@ -5569,26 +5617,40 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         drop(body);
         // Each candidate cools down either as a whole account or, after a
         // model-scoped 429, only for its model; both keys are checked.
+        struct CooldownKeys {
+            account: String,
+            model: String,
+            provider: String,
+            slot: Option<(usize, usize)>,
+            model_name: String,
+        }
         let cooldown_keys = |c: &PreparedCandidate| {
             let is_plugin =
                 c.provider_name == "plugin" && !reg_snap.providers.contains_key("plugin");
-            let obs_provider =
+            let provider =
                 observability_provider_key(&c.provider_name, &c.model, &c.target, is_plugin);
-            (
-                observability::cooldown_key(&obs_provider, c.key_slot),
-                observability::model_cooldown_key(&obs_provider, &c.model, c.key_slot),
-            )
+            CooldownKeys {
+                account: observability::cooldown_key(&provider, c.credential),
+                model: observability::model_cooldown_key(&provider, &c.model, c.credential),
+                provider,
+                slot: c.key_slot,
+                model_name: c.model.clone(),
+            }
         };
         let original_cooldown_keys: Vec<_> = prepared.iter().map(cooldown_keys).collect();
-        let cooldown_remaining_ms = |keys: &(String, String)| -> Option<(String, u64)> {
+        let cooldown_remaining_ms = |keys: &CooldownKeys| -> Option<(String, u64)> {
+            let label = |model| {
+                let slot = keys.slot.map(|(i, n)| format!("key{i}/{n}"));
+                observability::cooldown_label(&keys.provider, model, slot.as_deref())
+            };
             let account = state
                 .cooldowns
-                .remaining_ms(&keys.0)
-                .map(|ms| (keys.0.clone(), ms));
+                .remaining_ms(&keys.account)
+                .map(|ms| (label(None), ms));
             let model = state
                 .cooldowns
-                .remaining_ms(&keys.1)
-                .map(|ms| (keys.1.clone(), ms));
+                .remaining_ms(&keys.model)
+                .map(|ms| (label(Some(&keys.model_name)), ms));
             match (account, model) {
                 (Some(a), Some(m)) => Some(if a.1 >= m.1 { a } else { m }),
                 (a, m) => a.or(m),
@@ -5681,6 +5743,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         let total_targets = prepared.len();
         let mut tried_members = std::collections::HashSet::new();
         let chosen_response = loop {
+            // Body validation can switch members after the slot header was staged.
+            // Only the member serving the final response owns that label.
+            failover_diag_headers.retain(|(name, _)| *name != "x-magpie-key-slot");
             if let Some(cursor) = route_cursor.as_mut() {
                 enter_route_groups(cursor, &state.registry, &mut prepared, idx);
             }
@@ -5688,6 +5753,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             let cand_group_name = prepared[idx].group_name.clone();
             let cand_model = prepared[idx].model.clone();
             let cand_key_slot = prepared[idx].key_slot;
+            let credential = prepared[idx].credential;
             let cand_account = if let Some(ref ocfg) = prepared[idx].oauth_cfg {
                 Some(format!("oauth:{}", ocfg.config.provider.as_str()))
             } else {
@@ -5827,7 +5893,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 cool_subscription_member(
                                     &state,
                                     &cand_provider_name,
-                                    cand_key_slot,
+                                    credential,
                                     cand_ctx.account.as_deref(),
                                     cand_group_name.as_deref(),
                                     "oauth_refresh_failed",
@@ -5947,7 +6013,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             cool_subscription_member(
                                 &state,
                                 &cand_provider_name,
-                                cand_key_slot,
+                                credential,
                                 cand_ctx.account.as_deref(),
                                 cand_group_name.as_deref(),
                                 "header_timeout",
@@ -6132,7 +6198,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         cool_subscription_member(
                                             &state,
                                             &cand_provider_name,
-                                            cand_key_slot,
+                                            credential,
                                             cand_ctx.account.as_deref(),
                                             cand_group_name.as_deref(),
                                             "oauth_refresh_failed",
@@ -6198,14 +6264,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     state
                         .rate_limits
                         .observe_headers(&obs_provider, response.headers());
-                    if response.status().is_success() && !cand_model.is_empty() {
-                        state.cooldowns.model_ready(
-                            &obs_provider,
-                            &cand_model,
-                            cand_key_slot,
-                            share::now_unix_ms().saturating_sub(req_started.elapsed().as_millis()),
-                        );
-                    }
                     let mut refused_429 = false;
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
                         // The gateway reads a 429's bounded body once, here,
@@ -6254,10 +6312,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 observability::model_cooldown_key(
                                     &obs_provider,
                                     &cand_model,
-                                    cand_key_slot,
+                                    credential,
                                 )
                             } else {
-                                observability::cooldown_key(&obs_provider, cand_key_slot)
+                                observability::cooldown_key(&obs_provider, credential)
                             };
                             let recorded = state.cooldowns.record_429(
                                 &ck,
@@ -6284,7 +6342,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 cool_subscription_member(
                                     &state,
                                     &cand_provider_name,
-                                    cand_key_slot,
+                                    credential,
                                     cand_ctx.account.as_deref(),
                                     cand_group_name.as_deref(),
                                     "http_429",
@@ -6338,10 +6396,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             observability::model_cooldown_key(
                                 &cand_provider_name,
                                 &cand_model,
-                                cand_key_slot,
+                                credential,
                             )
                         } else {
-                            observability::cooldown_key(&cand_provider_name, cand_key_slot)
+                            observability::cooldown_key(&cand_provider_name, credential)
                         };
                         let cd = state.cooldowns.record_failure(
                             &key,
@@ -6403,6 +6461,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 && matches!(
                                     reason,
                                     "http_429"
+                                        | "http_529"
                                         | "quota_exhausted"
                                         | "http_401"
                                         | "http_403"
@@ -6424,7 +6483,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 cool_subscription_member(
                                     &state,
                                     &cand_provider_name,
-                                    cand_key_slot,
+                                    credential,
                                     cand_ctx.account.as_deref(),
                                     cand_group_name.as_deref(),
                                     reason,
@@ -6612,15 +6671,27 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 && !prepared[idx].streaming));
                     if should_validate_json {
                         let resp_headers = response.headers().clone();
-                        match read_validated_json_body(
+                        match read_upstream_json(
                             response,
                             decoding,
-                            MAX_JSON_BODY_BYTES,
                             Duration::from_secs(timeout_secs),
                         )
                         .await
                         {
-                            Ok((raw_bytes, parsed_val)) => {
+                            Ok(ValidatedJson::RequestError(bytes)) => {
+                                break (
+                                    UpstreamOutcome::BufferedJson {
+                                        status: StatusCode::BAD_REQUEST,
+                                        headers: resp_headers,
+                                        bytes,
+                                        completed_response: None,
+                                        upstream_tokens: usage::Tokens::default(),
+                                    },
+                                    idx,
+                                    cand_ctx,
+                                );
+                            }
+                            Ok(ValidatedJson::Reply(raw_bytes, parsed_val)) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = cand_mode {
                                     let invalid_field =
@@ -6764,8 +6835,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Err(reason) => {
                                 if let Some((ref next_provider, next_key_slot, ref next_target)) =
                                     next_meta
-                                    && allow_5xx_replay
+                                    && (allow_5xx_replay || is_safe_unprocessed_failover(reason))
                                 {
+                                    if subscription_failover && reason == "upstream_error_in_200" {
+                                        cool_subscription_member(
+                                            &state,
+                                            &cand_provider_name,
+                                            credential,
+                                            cand_ctx.account.as_deref(),
+                                            cand_group_name.as_deref(),
+                                            reason,
+                                        );
+                                    }
                                     did_failover = true;
                                     state.usage_ledger.record_failover(&cand_ctx, 502);
                                     let from_label = match cand_key_slot {
@@ -6899,7 +6980,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             cool_subscription_member(
                                 &state,
                                 &cand_provider_name,
-                                cand_key_slot,
+                                credential,
                                 cand_ctx.account.as_deref(),
                                 cand_group_name.as_deref(),
                                 reason,
@@ -6971,6 +7052,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         };
         let (resp, chosen_idx, ctx) = chosen_response;
         let chosen = &prepared[chosen_idx];
+        let succeeded = match &resp {
+            UpstreamOutcome::BufferedJson { status, .. } => status.is_success(),
+            UpstreamOutcome::Streaming(response, _) => response.status().is_success(),
+        };
+        if succeeded && !chosen.model.is_empty() {
+            let model_key = cooldown_keys(chosen).model;
+            state.cooldowns.model_ready(
+                &model_key,
+                share::now_unix_ms().saturating_sub(req_started.elapsed().as_millis()),
+            );
+        }
         if is_group && state.slow.enabled() {
             slow_key = Some(format!("{}/{}", chosen.provider_name, chosen.model));
         }
@@ -7474,7 +7566,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         response.headers(),
                     );
                     let status_code = response.status().as_u16();
-                    let (response, reason) = if replay && next.is_some() {
+                    let (response, reason) = if (replay || status_code == 529) && next.is_some() {
                         routes::classify(response, Duration::from_secs(timeout_secs)).await
                     } else {
                         (response, None)
@@ -7629,15 +7721,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ),
                             ttfb_ms: None,
                         };
-                        match read_validated_json_body(
+                        match read_upstream_json(
                             response,
                             decoding,
-                            MAX_JSON_BODY_BYTES,
                             Duration::from_secs(timeout_secs),
                         )
                         .await
                         {
-                            Ok((raw_bytes, parsed_val)) => {
+                            Ok(ValidatedJson::RequestError(bytes)) => {
+                                break (
+                                    UpstreamOutcome::BufferedJson {
+                                        status: StatusCode::BAD_REQUEST,
+                                        headers: resp_headers,
+                                        bytes,
+                                        completed_response: None,
+                                        upstream_tokens: usage::Tokens::default(),
+                                    },
+                                    origin,
+                                );
+                            }
+                            Ok(ValidatedJson::Reply(raw_bytes, parsed_val)) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = active_mode {
                                     let invalid_field =
@@ -7747,7 +7850,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 );
                             }
                             Err(reason) => {
-                                if let Some(next) = next.filter(|_| replay) {
+                                if let Some(next) =
+                                    next.filter(|_| replay || is_safe_unprocessed_failover(reason))
+                                {
                                     did_failover = true;
                                     last_failover_from = Some(origin.clone());
                                     last_failover_reason = Some(reason.to_owned());

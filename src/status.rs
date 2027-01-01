@@ -1056,7 +1056,7 @@ pub async fn handler(
         None => json!({ "pid": std::process::id() }),
     };
     let rate_limits = state.rate_limits.snapshot();
-    let cooldowns = state.cooldowns.snapshot();
+    let cooldowns = state.cooldowns.snapshot(&registry);
     let (mut usage_ledger, usage_windows, burn_rate) =
         state.usage_ledger.status_bundle(&registry, &[], now);
     if let (Some(outcome), Some(obj)) = (flush_outcome, usage_ledger.as_object_mut()) {
@@ -1195,7 +1195,7 @@ pub async fn quota_handler(
             .unwrap_or_default()
     };
     let rate_limits = state.rate_limits.snapshot();
-    let cooldowns = state.cooldowns.snapshot();
+    let cooldowns = state.cooldowns.snapshot(&registry);
     let privacy = state
         .privacy_enabled(&registry)
         .then_some(state.privacy.as_ref());

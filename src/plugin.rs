@@ -874,6 +874,7 @@ pub(crate) fn prepare(
         group_name: None,
         model: model.to_owned(),
         key_slot: None,
+        credential: None,
         oauth_cfg: None,
         codex_collect_sse: false,
         target,

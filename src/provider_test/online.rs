@@ -184,7 +184,7 @@ pub(super) fn admit(
     state: &Gateway,
     registry: &registry::Registry,
     ctx: &ledger::RecordContext,
-    slot: Option<(usize, usize)>,
+    credential: Option<observability::CredentialId>,
 ) -> Result<(), &'static str> {
     if state.shutdown.is_cancelled()
         || state
@@ -211,8 +211,8 @@ pub(super) fn admit(
         .request_model
         .as_deref()
         .ok_or("missing connection test model")?;
-    let account = observability::cooldown_key(provider, slot);
-    let model_key = observability::model_cooldown_key(provider, model, slot);
+    let account = observability::cooldown_key(provider, credential);
+    let model_key = observability::model_cooldown_key(provider, model, credential);
     if state.cooldowns.remaining_ms(&account).is_some()
         || state.cooldowns.remaining_ms(&model_key).is_some()
         || state.slow.is_benched(&format!("{provider}/{model}"))
@@ -253,7 +253,7 @@ pub(super) async fn send(
 pub(super) fn observe_limits(
     state: &Gateway,
     ctx: &ledger::RecordContext,
-    slot: Option<(usize, usize)>,
+    credential: Option<observability::CredentialId>,
     response: &reqwest::Response,
 ) {
     state
@@ -261,7 +261,7 @@ pub(super) fn observe_limits(
         .observe_headers(&ctx.provider, response.headers());
     if response.status() == StatusCode::TOO_MANY_REQUESTS {
         state.cooldowns.record_429(
-            &observability::cooldown_key(&ctx.provider, slot),
+            &observability::cooldown_key(&ctx.provider, credential),
             &ctx.provider,
             ctx.account.as_deref(),
             None,
