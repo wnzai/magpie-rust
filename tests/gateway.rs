@@ -920,6 +920,12 @@ fn first_run_errors_say_what_to_do() {
     assert!(!in_use.status.success());
     let stderr = String::from_utf8_lossy(&in_use.stderr);
     assert!(stderr.contains("already in use"), "{stderr}");
+    assert!(stderr.contains("external process"), "{stderr}");
+    assert!(!stderr.contains("magpie-rust down"), "{stderr}");
+    assert!(
+        stderr.contains("lsof") || stderr.contains("netstat"),
+        "{stderr}"
+    );
     assert!(stderr.contains("--listen"), "{stderr}");
 }
 

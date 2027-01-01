@@ -681,6 +681,11 @@ async fn track_d2_readonly_ledger_dir_mid_run_no_corruption_and_full_recovery() 
                     !err_msg.contains(".tmp") && !err_msg.contains("at path"),
                     "must not leak tmp path in error: {line}"
                 );
+                assert!(
+                    !err_msg.contains(&home.path().display().to_string()),
+                    "{line}"
+                );
+                assert!(err_msg.contains("MAGPIE_RUST_HOME"), "{line}");
                 saw_warn = true;
                 break;
             }

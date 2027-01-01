@@ -1163,8 +1163,7 @@ async fn serve(
         let path = registry_path
             .as_deref()
             .ok_or("Idle renewal needs a writable registry")?;
-        paths::preflight_atomic_write(path)
-            .map_err(|_| "Idle renewal needs a writable registry")?;
+        paths::preflight_atomic_write(path).map_err(|err| paths::display_io_error(&err, path))?;
     }
     if config.diagnostic_upstream().is_none() && initial.plugin_routes.is_empty() {
         return Err("no upstream configured. Run magpie-rust setup or add a provider.".into());
@@ -1183,11 +1182,7 @@ async fn serve(
     let listener = match tokio::net::TcpListener::bind(config.listen).await {
         Ok(listener) => listener,
         Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-            return Err(format!(
-                "{} is already in use, probably by another magpie-rust. Run `magpie-rust down` to stop it, or start on a free port with `magpie-rust up --listen 127.0.0.1:{alt_port}` (or `MAGPIE_RUST_LISTEN=127.0.0.1:{alt_port}`).",
-                config.listen
-            )
-            .into());
+            return Err(background::port_conflict(config.listen).await.into());
         }
         Err(err) => {
             return Err(format!(

@@ -766,7 +766,17 @@ impl File {
         if self.before.is_none() {
             return Ok(());
         }
-        crate::paths::ensure_writable(&self.write_path)
+        crate::paths::ensure_writable(&self.write_path).map_err(|err| {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) {
+                let fix = format_permission_fix(std::slice::from_ref(&self.write_path));
+                io::Error::new(err.kind(), format!("{err}. {fix}"))
+            } else {
+                err
+            }
+        })
     }
     fn rebind_error(&self) -> io::Error {
         if self.drift_restore().is_ok() {
@@ -1147,6 +1157,9 @@ pub fn run_doctor(
 }
 
 pub fn doctor_has_errors(data: &Value, clients_only: bool) -> bool {
+    if data["client_write_errors"].is_object() {
+        return true;
+    }
     if clients_only {
         return false;
     }
@@ -1250,7 +1263,10 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                 } else if port_ok {
                     out.push_str(&format!("  ✓ Port {listen} is available\n"));
                 } else {
-                    out.push_str(&format!("  ✗ Port {listen} is already in use\n"));
+                    let owner = data["port_owner"]
+                        .as_str()
+                        .unwrap_or("an unidentified listener.");
+                    out.push_str(&format!("  ✗ Port {listen} is already in use by {owner}\n"));
                 }
                 if let Some(notice) = data["stale_cleanup_notice"].as_str() {
                     out.push_str(&format!("  · {notice}\n"));
@@ -1394,6 +1410,14 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                         } else {
                             out.push_str(&format!("  ✗ {name:<9} not connected\n"));
                         }
+                    }
+                }
+                if let Some(errors) = data["client_write_errors"].as_object() {
+                    for (name, error) in errors {
+                        out.push_str(&format!(
+                            "  ✗ {name}: {}\n",
+                            error.as_str().unwrap_or_default()
+                        ));
                     }
                 }
                 if let Some(notices) = data["client_notices"].as_array() {
@@ -1813,26 +1837,31 @@ struct ConfigWritabilityIssue {
     fix: String,
 }
 
-fn format_permission_fix(paths: &[PathBuf], recursive: bool) -> String {
+#[cfg(unix)]
+fn quoted_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+fn format_permission_fix(paths: &[PathBuf]) -> String {
     #[cfg(unix)]
     {
-        let flag = if recursive { "-R u+w" } else { "u+w" };
         let joined = paths
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| quoted_path(p))
             .collect::<Vec<_>>()
             .join(" ");
-        format!("Check permissions and restore write access: chmod {flag} {joined}")
+        format!("Check permissions and restore write access: chmod u+w {joined}")
     }
     #[cfg(not(unix))]
     {
-        let _ = recursive;
         let joined = paths
             .iter()
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        format!("Check permissions and restore write access on {joined}")
+        format!(
+            "Check permissions and restore write access on {joined} or select a writable MAGPIE_RUST_HOME"
+        )
     }
 }
 
@@ -1854,7 +1883,7 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
                 config_dir.display()
             ),
             paths: vec![config_dir.display().to_string()],
-            fix: format_permission_fix(&[config_dir.to_path_buf()], true),
+            fix: format_permission_fix(&[config_dir.to_path_buf()]),
         });
     }
     let live_dir = config_dir.join("live-gateways");
@@ -1867,12 +1896,15 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
                 live_dir.display()
             ),
             paths: vec![live_dir.display().to_string()],
-            fix: format_permission_fix(&[live_dir], true),
+            fix: format_permission_fix(&[live_dir]),
         });
     }
     let mut unwritable_paths: Vec<PathBuf> = Vec::new();
     let mut details: Vec<String> = Vec::new();
+    let registry_path = config_dir.join("magpie.json");
     let mut candidates: Vec<(&str, PathBuf)> = vec![
+        ("Config file", config_path.clone()),
+        ("Registry file", registry_path.clone()),
         ("Ledger file", config_dir.join("usage.jsonl")),
         ("Ledger file", config_dir.join("usage-state.json")),
         ("Ledger file", config_dir.join("usage.lock")),
@@ -1883,9 +1915,15 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
         }
     }
     for (label, path) in candidates {
-        if path.symlink_metadata().is_ok()
-            && let Err(err) = crate::paths::ensure_writable(&path)
-        {
+        if path.symlink_metadata().is_err() {
+            continue;
+        }
+        let writable = if path == config_path || path == registry_path {
+            crate::paths::resolve_for_write(&path).map(|_| ())
+        } else {
+            crate::paths::ensure_writable(&path)
+        };
+        if let Err(err) = writable {
             let err_str = err.to_string();
             let path_str = path.display().to_string();
             if err_str.contains(&path_str) {
@@ -1909,7 +1947,7 @@ fn check_config_writability(home: Option<&Path>) -> Result<(), ConfigWritability
                     .join(", ")
             )
         };
-        let fix = format_permission_fix(&unwritable_paths, false);
+        let fix = format_permission_fix(&unwritable_paths);
         let paths = unwritable_paths
             .into_iter()
             .map(|p| p.display().to_string())
@@ -2023,6 +2061,23 @@ pub(crate) fn report_with(
             opencode_included = true;
         }
         let file = File::load(name, path).map_err(|e| format!("{name}: {e}"))?;
+        if action.is_none()
+            && !preview
+            && file.before.is_some()
+            && let Err(err) = crate::paths::ensure_writable(&file.write_path)
+            && matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            )
+        {
+            report["client_write_errors"][name] = json!(err.to_string());
+            report["fixes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(format_permission_fix(std::slice::from_ref(
+                    &file.write_path
+                ))));
+        }
         if name != "gemini-env" {
             report["client_paths"][name] = json!(file.path.display().to_string());
         }
@@ -2305,6 +2360,9 @@ pub(crate) fn report_with(
         if managed_pid.is_some() {
             port_available = false;
         }
+        if !port_available && managed_pid.is_none() && !preview {
+            report["port_owner"] = json!(runtime.block_on(crate::background::port_owner(addr)));
+        }
         report["port_available"] = json!(port_available);
         report["gateway_running"] = json!(managed_pid.is_some());
         report["gateway_pid"] = json!(managed_pid);
@@ -2339,7 +2397,7 @@ pub(crate) fn report_with(
                 report["fixes"]
                     .as_array_mut()
                     .unwrap()
-                    .push(json!(format!("chmod 600 {}", reg_path.display())));
+                    .push(json!(format!("chmod 600 {}", quoted_path(&reg_path))));
             }
         }
         if !preview
@@ -2446,14 +2504,10 @@ pub(crate) fn report_with(
             && config_dir_writable
             && !common_wired_port_available
         {
-            let alt_port = if addr.port() < u16::MAX {
-                addr.port() + 1
-            } else {
-                8788
-            };
-            report["fixes"].as_array_mut().unwrap().push(json!(format!(
-                "magpie-rust down  # or: magpie-rust up --listen 127.0.0.1:{alt_port}"
-            )));
+            report["fixes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(crate::background::port_hint(addr)));
         }
         struct DoctorTarget {
             provider: Option<String>,

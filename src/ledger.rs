@@ -661,6 +661,19 @@ fn is_readonly_io_error(err: &io::Error) -> bool {
     false
 }
 
+// Structured events already carry a separate path field. Custom I/O
+// messages can contain both the target and a staging path.
+fn ledger_write_error(err: &io::Error) -> String {
+    let clean = crate::paths::strip_temp_path(err);
+    crate::paths::storage_full_message(&clean, None).unwrap_or_else(|| {
+        let reason = clean.raw_os_error().map_or_else(
+            || clean.kind().to_string(),
+            |code| io::Error::from_raw_os_error(code).to_string(),
+        );
+        format!("{reason}{}", crate::paths::permission_hint(&clean))
+    })
+}
+
 fn classify_lock_error(lock_path: &Path, err: &io::Error) -> LockState {
     if is_invalid_lock_target(lock_path) {
         return LockState::Unsynchronized;
@@ -1373,8 +1386,7 @@ impl LedgerFlusher {
                         "file": "usage.lock",
                         "path": self.lock_path.display().to_string(),
                         "lock_status": classified.as_str(),
-                        "error": crate::paths::storage_full_message(&err, None)
-                            .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                        "error": ledger_write_error(&err),
                     }));
                 }
                 return false;
@@ -1470,8 +1482,7 @@ impl LedgerFlusher {
                                     "event": "usage_ledger_write_failed",
                                     "file": "usage.jsonl",
                                     "path": self.jsonl_path.display().to_string(),
-                                    "error": crate::paths::storage_full_message(&err, None)
-                                        .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                                    "error": ledger_write_error(&err),
                                     "pending_events": pending_count,
                                 }));
                             }
@@ -1490,8 +1501,7 @@ impl LedgerFlusher {
                             "event": "usage_ledger_write_failed",
                             "file": "usage.jsonl",
                             "path": self.jsonl_path.display().to_string(),
-                            "error": crate::paths::storage_full_message(&err, None)
-                                .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                            "error": ledger_write_error(&err),
                             "pending_events": pending_count,
                         }));
                     }
@@ -1547,8 +1557,7 @@ impl LedgerFlusher {
                             "event": "usage_ledger_write_failed",
                             "file": "usage-state.json",
                             "path": self.state_path.display().to_string(),
-                            "error": crate::paths::storage_full_message(&err, None)
-                                .unwrap_or_else(|| crate::paths::strip_temp_path(&err).to_string()),
+                            "error": ledger_write_error(&err),
                         }));
                     }
                 }
@@ -6281,6 +6290,17 @@ mod tests {
         let state_disk: LedgerSnapshot =
             serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(state_disk.totals.requests, 4);
+    }
+
+    #[test]
+    fn structured_ledger_error_drops_custom_paths() {
+        let err = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "/tmp/.tmpProfile/usage-state.json is read-only",
+        );
+        let message = ledger_write_error(&err);
+        assert!(!message.contains("/tmp") && !message.contains("usage-state.json"));
+        assert!(message.contains("MAGPIE_RUST_HOME"));
     }
 
     #[test]

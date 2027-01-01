@@ -77,11 +77,26 @@ pub(crate) fn storage_full_message(
     None
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // The desktop crate includes only a subset of this module.
+pub(crate) fn permission_hint(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            ". Check write permissions on the file and its parent directory, or select a writable home with --home or MAGPIE_RUST_HOME."
+        }
+        _ => "",
+    }
+}
+
+#[allow(dead_code)] // The desktop crate includes only a subset of this module.
 pub(crate) fn display_io_error(err: &io::Error, path: &Path) -> String {
-    storage_full_message(err, Some(path))
-        .unwrap_or_else(|| format!("cannot write {}: {}", path.display(), strip_temp_path(err)))
-        .to_owned()
+    storage_full_message(err, Some(path)).unwrap_or_else(|| {
+        format!(
+            "cannot write {}: {}{}",
+            path.display(),
+            strip_temp_path(err),
+            permission_hint(err)
+        )
+    })
 }
 
 fn is_storage_full_io_error(ioe: &io::Error) -> bool {
@@ -497,4 +512,17 @@ fn display_io_error_strips_temp_path_in_generic_fallback() {
     let msg = display_io_error(&err, Path::new("/state/usage.jsonl"));
     assert!(!msg.contains(".tmp123"));
     assert!(msg.contains("cannot write /state/usage.jsonl"));
+}
+
+#[test]
+fn write_errors_suggest_a_writable_home_only_for_permissions() {
+    let target = Path::new("config/usage-state.json");
+    for kind in [
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::ReadOnlyFilesystem,
+    ] {
+        let msg = display_io_error(&kind.into(), target);
+        assert!(msg.contains("config/usage-state.json") && msg.contains("MAGPIE_RUST_HOME"));
+    }
+    assert!(!display_io_error(&io::ErrorKind::InvalidInput.into(), target).contains("--home"));
 }
