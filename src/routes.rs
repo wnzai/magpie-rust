@@ -228,32 +228,32 @@ pub async fn classify_for_failover_with_model(
     if peeked.as_deref().is_some_and(content_refusal) {
         return (response, None, false);
     }
-    // A validation message may mention an exceeded context budget. An
-    // explicit parameter or context-window error takes precedence over
-    // allowance keywords at any request-error status, but an explicit
-    // quota, budget or billing code outranks loose advice in its message
-    // ("Monthly quota exhausted. Reduce context length ...").
+    let has_quota_code = peeked.as_deref().is_some_and(structured_quota);
+    // A validation message may mention an exceeded context or thinking budget.
+    // An explicit parameter error always stays with the client; loose
+    // context-window wording also stays unless an explicit structured quota
+    // code says the account's allowance ran out ("Reduce context length ...").
     if matches!(status, 400 | 409 | 422)
-        && !peeked.as_deref().is_some_and(structured_quota)
         && (peeked.as_deref().is_some_and(validation_error)
-            || text.as_deref().is_some_and(context_overflow))
+            || (!has_quota_code && text.as_deref().is_some_and(context_overflow)))
     {
         return (response, None, false);
     }
-    let quota = text.as_deref().is_some_and(|text| {
-        (text.contains("budget") || text.contains("quota"))
-            && [
-                "exhaust",
-                "exceed",
-                "insufficient",
-                "depleted",
-                "reached",
-                "used up",
-                "no remaining",
-            ]
-            .iter()
-            .any(|w| text.contains(w))
-    });
+    let quota = has_quota_code
+        || text.as_deref().is_some_and(|text| {
+            (text.contains("budget") || text.contains("quota"))
+                && [
+                    "exhaust",
+                    "exceed",
+                    "insufficient",
+                    "depleted",
+                    "reached",
+                    "used up",
+                    "no remaining",
+                ]
+                .iter()
+                .any(|w| text.contains(w))
+        });
     let result = if quota || subscription && text.as_deref().is_some_and(plan_exhausted) {
         Some("quota_exhausted")
     } else if subscription && status == 403 {
@@ -377,7 +377,7 @@ fn context_overflow(text: &str) -> bool {
 /// `content_policy_rejected`, OpenAI's `content_policy_violation` and
 /// `moderation_blocked`, Azure's `content_filter`, Gemini's block reasons,
 /// DashScope's `DataInspectionFailed`, InternLM's and StepFun's filters.
-const REFUSAL_CODES: [&str; 25] = [
+const REFUSAL_CODES: [&str; 28] = [
     "refusal",
     "safety_refusal",
     "safeguards",
@@ -386,6 +386,9 @@ const REFUSAL_CODES: [&str; 25] = [
     "content_filtered",
     "content_policy_violation",
     "content_policy_rejected",
+    "content_policy_blocked",
+    "content_policy_refused",
+    "content_policy_flagged",
     "moderation_blocked",
     "content_check_rejected",
     "content_check_error",
@@ -430,31 +433,43 @@ const POLICY_CODES: [&str; 16] = [
 
 fn refusal_code(code: &str) -> bool {
     let code = code.trim();
+    let lower = code.to_ascii_lowercase();
+    if lower.ends_with("_unavailable")
+        || lower.ends_with("_timeout")
+        || lower.ends_with("_timed_out")
+        || lower.ends_with("_service_error")
+        || lower.ends_with("_internal_error")
+        || lower.contains("_service_")
+    {
+        return false;
+    }
     REFUSAL_CODES.contains(&code)
         || code.ends_with("SensitiveContentDetected")
         || POLICY_CODES.contains(&code)
-        || code.starts_with("content_policy")
 }
 
-/// An explicit quota, budget or billing code: the account's allowance, never
-/// the request. A `context_*` code is the request's size however it is
-/// worded.
+/// An explicit account quota, budget or credit exhaustion code: an allowlist
+/// so parameter codes like `invalid_budget_tokens` or `context_*` are never
+/// misclassified as exhausted quota, and billing/organization policy codes
+/// keep their HTTP status reason on 403.
 fn quota_code(code: &str) -> bool {
-    let code = code.trim().to_ascii_lowercase();
-    !code.starts_with("context")
-        && (code.contains("quota")
-            || code.contains("budget")
-            || code.starts_with("billing")
-            || matches!(
-                code.as_str(),
-                "insufficient_balance"
-                    | "insufficient_credits"
-                    | "credit_balance_too_low"
-                    | "payment_required"
-                    | "usage_limit_reached"
-                    | "usage_not_included"
-                    | "resource_exhausted"
-            ))
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "quota_exhausted"
+            | "quota_exceeded"
+            | "insufficient_quota"
+            | "budget_exceeded"
+            | "budget_exhausted"
+            | "insufficient_balance"
+            | "insufficient_credits"
+            | "credit_balance_too_low"
+            | "billing_hard_limit_reached"
+            | "billing_limit_reached"
+            | "spend_limit_reached"
+            | "usage_limit_reached"
+            | "usage_not_included"
+            | "resource_exhausted"
+    )
 }
 
 /// An explicit quota, billing, payment, account or organization code. It
@@ -463,10 +478,20 @@ fn quota_code(code: &str) -> bool {
 fn account_code(code: &str) -> bool {
     let lower = code.trim().to_ascii_lowercase();
     quota_code(&lower)
-        || ["account_", "organization_", "payment_", "insufficient_"]
-            .iter()
-            .any(|p| lower.starts_with(p))
-        || lower == "deactivated_workspace"
+        || [
+            "account_",
+            "organization_",
+            "billing_",
+            "payment_",
+            "quota_",
+            "insufficient_",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        || matches!(
+            lower.as_str(),
+            "deactivated_workspace" | "payment_required" | "usage_policy_quota"
+        )
 }
 
 /// The structured code and type strings of one error value: its `error`
@@ -497,8 +522,21 @@ fn structured_quota(body: &[u8]) -> bool {
 
 /// A message that speaks of an account, organization or key being turned
 /// off, restricted or unpaid. A bare mention ("Contact your organization
-/// administrator") is advice, not a ruling on the account.
+/// administrator") or a no-charge reassurance ("No credits were charged to
+/// your account.") is not a ruling on the account.
 fn account_ruling(m: &str) -> bool {
+    static NO_CHARGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\b(?:no (?:credits?|tokens?|charges?|fees?|billing) ",
+            r"(?:were|was|have been|has been|will be) ",
+            r"(?:charged|billed|deducted|applied|made|incurred|used)",
+            r"|you (?:were|will) not (?:be )?(?:charged|billed|deducted)",
+            r"|not (?:be )?(?:charged|billed|deducted) to your (?:account|organization|workspace)",
+            r"|(?:your )?(?:account|organization|workspace) ",
+            r"(?:was|were|will) not (?:be )?(?:charged|billed|deducted))[^.!?\n]*",
+        ))
+        .expect("static regex")
+    });
     static NOUN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"\b(?:account|organization|api[ _-]?key|workspace|subscription)s?\b|账号|账户|实名|认证",
@@ -513,7 +551,8 @@ fn account_ruling(m: &str) -> bool {
         ))
         .expect("static regex")
     });
-    account_disabled(m) || NOUN.is_match(m) && STATE.is_match(m)
+    let cleaned = NO_CHARGE.replace_all(m, " ");
+    account_disabled(&cleaned) || NOUN.is_match(&cleaned) && STATE.is_match(&cleaned)
 }
 
 /// OpenAI's `invalid_prompt` held to its usage policy rather than
@@ -524,9 +563,10 @@ fn flagged_words(message: &str) -> bool {
 }
 
 /// Anthropic's safeguards/AUP refusal and content filtering, OpenAI's
-/// "rejected by the safety system", the whole-message high-risk refusal and
-/// a vendor's content moderation turning the request away (yetone/magpie
-/// `moderationWords`), read only from the error's own message.
+/// "rejected by the safety system", the content-context high-risk refusal
+/// and a vendor's content moderation turning the request away
+/// (yetone/magpie `moderationWords`), read only from the error's own
+/// message.
 fn refusal_message(message: &str) -> bool {
     static MODERATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -534,8 +574,21 @@ fn refusal_message(message: &str) -> bool {
             r"|\b(?:rejected|blocked|refused|flagged|filtered) (?:by|as a result of|due to) ",
             r"(?:the |our )?(?:safety|moderation|content) (?:system|filters?|polic(?:y|ies))\b",
             r"|\bmay contain (?:inappropriate content|sensitive information)\b",
-            r"|审核(?:未|不)通过|(?:涉嫌|包含|含有)(?:违规|敏感)内容",
+            r"|(?:内容|文本|图片|图像|音频|视频|输入|输出|提示词|对话|安全)审核(?:未|不)通过",
+            r"|(?:涉嫌|包含|含有)(?:违规|敏感)内容",
         ))
+        .expect("static regex")
+    });
+    static HIGH_RISK_CONTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b(?:request|prompt|message|content|input|output) was rejected because it was considered high risk\b",
+        )
+        .expect("static regex")
+    });
+    static PAYMENT_RISK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b(?:payment|billing|card|charge|transaction|invoice|checkout|purchase|payout|fraud)s?\b",
+        )
         .expect("static regex")
     });
     let m = message.trim().to_lowercase();
@@ -549,7 +602,7 @@ fn refusal_message(message: &str) -> bool {
             .ends_with("output blocked by content filtering policy")
         || m.contains("rejected by the safety system")
         || m.contains("rejected as a result of our safety system")
-        || m.contains("rejected because it was considered high risk")
+        || (HIGH_RISK_CONTENT.is_match(&m) && !PAYMENT_RISK.is_match(&m))
         || m.contains("content_policy_violation")
         || m.contains("content_policy_rejected")
         || MODERATION.is_match(&m)
@@ -708,6 +761,7 @@ pub fn error_text(buf: &[u8]) -> String {
                 &v["detail"]["code"],
                 &v["detail"]["message"],
                 &v["code"],
+                &v["type"],
             ]
             .into_iter()
             .filter_map(Value::as_str)
@@ -1407,6 +1461,130 @@ mod tests {
             let (reason, _, _) = classified_as(*status, "application/json", body, true, "x1").await;
             assert_eq!(reason, Some("quota_exhausted"), "{status} {body}");
         }
+    }
+
+    /// Every newly added red-team failure in qa-pr294-r2.md (rows 145–179):
+    /// invalid_budget_tokens parameter errors stay; flat type=quota_exhausted
+    /// and insufficient_credits move with quota_exhausted; service outages,
+    /// payment risk and business-license checks move; safeguards refusals
+    /// with a no-charge note stay.
+    #[tokio::test]
+    async fn qa_pr294_r2_red_team_failures_are_classified_cleanly() {
+        let cases: [(u16, &str, Option<&str>); 17] = [
+            // 145 / 150 / 155: invalid_budget_tokens is a parameter error, never quota.
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","param":"thinking.budget_tokens","code":"invalid_budget_tokens","message":"Thinking budget exceeded max_tokens"}}"#,
+                None,
+            ),
+            (
+                409,
+                r#"{"error":{"type":"invalid_request_error","param":"thinking.budget_tokens","code":"invalid_budget_tokens","message":"Thinking budget exceeded max_tokens"}}"#,
+                None,
+            ),
+            (
+                422,
+                r#"{"error":{"type":"invalid_request_error","param":"thinking.budget_tokens","code":"invalid_budget_tokens","message":"Thinking budget exceeded max_tokens"}}"#,
+                None,
+            ),
+            // 147-148 / 152-153 / 157-158: structured quota codes drive quota_exhausted directly.
+            (
+                400,
+                r#"{"type":"quota_exhausted","message":"Reduce context length to lower future costs."}"#,
+                Some("quota_exhausted"),
+            ),
+            (
+                400,
+                r#"{"error":{"code":"insufficient_credits","message":"Insufficient credits to run this request."}}"#,
+                Some("quota_exhausted"),
+            ),
+            (
+                409,
+                r#"{"type":"quota_exhausted","message":"Reduce context length to lower future costs."}"#,
+                Some("quota_exhausted"),
+            ),
+            (
+                409,
+                r#"{"error":{"code":"insufficient_credits","message":"Insufficient credits to run this request."}}"#,
+                Some("quota_exhausted"),
+            ),
+            (
+                422,
+                r#"{"type":"quota_exhausted","message":"Reduce context length to lower future costs."}"#,
+                Some("quota_exhausted"),
+            ),
+            (
+                422,
+                r#"{"error":{"code":"insufficient_credits","message":"Insufficient credits to run this request."}}"#,
+                Some("quota_exhausted"),
+            ),
+            // 160-161, 166, 170-171, 176: service outage, payment risk, business license must move.
+            (
+                403,
+                r#"{"error":{"code":"content_policy_service_unavailable","message":"Content policy service unavailable. Try again later."}}"#,
+                Some("http_403"),
+            ),
+            (
+                403,
+                r#"{"error":{"code":"permission_error","message":"Payment was rejected because it was considered high risk. Please update your payment method."}}"#,
+                Some("http_403"),
+            ),
+            (
+                403,
+                r#"{"error":{"code":"permission_error","message":"企业资质审核未通过，请重新提交营业执照。"}}"#,
+                Some("http_403"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"content_policy_service_unavailable","message":"Content policy service unavailable. Try again later."}}"#,
+                Some("http_502"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"permission_error","message":"Payment was rejected because it was considered high risk. Please update your payment method."}}"#,
+                Some("http_502"),
+            ),
+            (
+                502,
+                r#"{"error":{"code":"permission_error","message":"企业资质审核未通过，请重新提交营业执照。"}}"#,
+                Some("http_502"),
+            ),
+            // 163 / 173: explicit safeguards refusal with a no-charge note stays.
+            (
+                403,
+                r#"{"error":{"message":"Claude safeguards flagged this message. No credits were charged to your account."}}"#,
+                None,
+            ),
+            (
+                502,
+                r#"{"error":{"message":"Claude safeguards flagged this message. No credits were charged to your account."}}"#,
+                None,
+            ),
+        ];
+        for (status, body, want) in cases {
+            let (reason, scoped, bytes) =
+                classified_as(status, "application/json", body, true, "x1").await;
+            assert_eq!(reason, want, "{status} {body}");
+            assert!(!scoped, "{status} {body}: account-scoped");
+            assert_eq!(bytes, body.as_bytes(), "{status} {body}: replayed");
+        }
+        // Controls: no-charge reassurance does not hide an actual disabled account,
+        // and content-policy service timeouts never look like content refusals.
+        assert!(!content_refusal(
+            br#"{"error":{"message":"Your account has been disabled. No credits were charged to your account."}}"#
+        ));
+        assert!(!content_refusal(
+            br#"{"error":{"code":"content_policy_timeout","message":"policy service timed out"}}"#
+        ));
+        assert!(!structured_quota(
+            br#"{"error":{"type":"invalid_request_error","param":"thinking.budget_tokens","code":"invalid_budget_tokens","message":"Thinking budget exceeded max_tokens"}}"#
+        ));
+        assert!(structured_quota(
+            br#"{"type":"quota_exhausted","message":"Reduce context length"}"#
+        ));
+        assert!(structured_quota(
+            br#"{"error":{"code":"insufficient_credits","message":"Insufficient credits"}}"#
+        ));
     }
 
     #[test]
