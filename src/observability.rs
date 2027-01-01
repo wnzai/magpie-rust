@@ -408,10 +408,13 @@ impl CooldownStore {
         {
             return active;
         }
-        // Keep explicit Retry-After semantics. Only infer a wait if the
-        // upstream identified the model but supplied no clock.
-        let dur_ms = explicit_ms
-            .unwrap_or_else(|| (60_000u64 << rate_step.saturating_sub(1)).min(RATE_CAP_MS));
+        // Magpie rateRest: a vendor wait may extend a model's backoff,
+        // including its first minute, but never shorten it.
+        let mut dur_ms = explicit_ms.unwrap_or_default();
+        if rate_step > 0 {
+            let backoff = (60_000u64 << (rate_step - 1)).min(RATE_CAP_MS);
+            dur_ms = dur_ms.max(backoff);
+        }
         let until_unix_ms = now_ms.saturating_add(u128::from(dur_ms));
         if map.len() >= MAX_COOLDOWN_ENTRIES
             && !map.contains_key(key)
@@ -1438,7 +1441,13 @@ mod tests {
     fn invalid_retry_after_keeps_model_scope_and_backoff() {
         let store = CooldownStore::default();
         let mut now = 1_000_000;
-        for (raw, seconds) in [("0", 60), ("garbage", 120), ("-1", 240), ("3", 3)] {
+        for (raw, seconds) in [
+            ("0", 60),
+            ("garbage", 120),
+            ("-1", 240),
+            ("", 480),
+            ("3", 960),
+        ] {
             let mut headers = HeaderMap::new();
             headers.insert("retry-after", HeaderValue::from_static(raw));
             let rest = store
@@ -1457,6 +1466,80 @@ mod tests {
             assert_eq!(store.remaining_ms_at("p/b", now), None);
             now = rest.until_unix_ms;
         }
+    }
+
+    #[tokio::test]
+    async fn model_rate_rest_over_http_resets_after_recovery() {
+        use axum::{Router, extract::Path, http::StatusCode, response::IntoResponse};
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/{wait}",
+            axum::routing::get(|Path(wait): Path<String>| async move {
+                if wait == "ok" {
+                    return StatusCode::OK.into_response();
+                }
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", wait)],
+                    axum::Json(
+                        serde_json::json!({"error":{"message":"Rate limit reached for model-a"}}),
+                    ),
+                )
+                    .into_response()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let store = CooldownStore::default();
+        let key = model_cooldown_key("pool", "model-a", None);
+        // Advance the store clock at each expiry without sleeping in CI.
+        let mut now = 1_000_000;
+        for (raw, seconds) in [
+            ("0", 60),
+            ("2", 120),
+            ("300", 300),
+            ("ok", 0),
+            ("5", 60),
+            ("0", 120),
+        ] {
+            let response = client
+                .get(format!("http://{addr}/{raw}"))
+                .send()
+                .await
+                .unwrap();
+            if response.status().is_success() {
+                assert_eq!(raw, "ok");
+                store.model_ready("pool", "model-a", None, now);
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let (response, body) =
+                crate::routes::peek_error_body(response, Duration::from_secs(2)).await;
+            assert!(crate::routes::model_scoped_limit(&body.unwrap(), "model-a"));
+            let cd = store
+                .record_429_at(
+                    &key,
+                    "pool",
+                    None,
+                    None,
+                    Some("model-a"),
+                    response.headers(),
+                    now,
+                )
+                .unwrap();
+            assert_eq!(cd.retry_after_seconds, seconds);
+            now += u128::from(seconds) * 1000;
+            assert_eq!(store.remaining_ms_at(&key, now - 1), Some(1));
+            assert_eq!(store.remaining_ms_at(&key, now), None);
+        }
+        server.abort();
     }
 
     #[test]

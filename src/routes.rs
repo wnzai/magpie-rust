@@ -474,11 +474,14 @@ pub fn model_scoped_limit(body: &[u8], model: &str) -> bool {
 fn names_model(text: &str, name: &str) -> bool {
     let id_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
     let bytes = text.as_bytes();
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
     let mut from = 0;
     while let Some(off) = text[from..].find(name) {
         let start = from + off;
         let end = start + name.len();
-        from = start + 1;
+        from = start + first.len_utf8();
         if start > 0 && (id_byte(bytes[start - 1]) || bytes[start - 1] == b'/') {
             continue;
         }
@@ -583,6 +586,8 @@ mod tests {
 
     #[test]
     fn model_scoped_limit_reads_pool_and_model_wording_only() {
+        assert!(model_scoped_limit("限流 x模型 和 模型".as_bytes(), "模型"));
+        assert!(!model_scoped_limit("限流 模型-x".as_bytes(), "模型"));
         let agy = br#"{"error":{"code":"insufficient_quota","message":"agy-tui: Antigravity quota reached: You've reached your Google AI Pro quota limit. Resets Jan 5 at 1:42 AM. (individual quota reached)","resets_at":1799084520}}"#;
         assert!(model_scoped_limit(agy, "claude-opus-5-5"));
         assert!(model_scoped_limit(

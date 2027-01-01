@@ -6934,3 +6934,174 @@ async fn concurrent_final_errors_and_success_stream_charge_each_attempt_once() {
     }
     server.abort();
 }
+
+async fn edge_pair(home: &Path, app: Router) -> (RunningGateway, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for name in ["first", "backup"] {
+        run_ok(
+            home,
+            &[
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                &url,
+                "--api-key",
+                name,
+            ],
+            &[],
+        );
+    }
+    run_ok(
+        home,
+        &[
+            "group",
+            "add",
+            "pair",
+            "models=first/main,backup/alt",
+            "routing=failover",
+        ],
+        &[],
+    );
+    (
+        RunningGateway::start(home, &["--failover-on-5xx"], &[]).await,
+        server,
+    )
+}
+
+#[tokio::test]
+async fn edge_model_429_zero_and_short_wait_skip_primary() {
+    for wait in ["0", "5"] {
+        let home = tempfile::tempdir().unwrap();
+        let primary = Arc::new(AtomicUsize::new(0));
+        let hits = primary.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            let hits = hits.clone();
+            async move {
+                if req.headers()["x-api-key"] == "first" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::TOO_MANY_REQUESTS, [("retry-after",wait)],
+                        Json(json!({"error":{"message":"Rate limit reached for main"}}))).into_response();
+                }
+                Json(json!({"type":"message","role":"assistant","model":"alt","content":[{"type":"text","text":"ok"}]})).into_response()
+            }
+        });
+        let (gw, server) = edge_pair(home.path(), app).await;
+        let client = http_client();
+        for _ in 0..2 {
+            let res = client.post(gw.url("/v1/messages")).json(&json!({
+                "model":"group/pair","max_tokens":32,"messages":[{"role":"user","content":"check"}]
+            })).send().await.unwrap();
+            assert_eq!(res.status(), 200);
+            assert_eq!(
+                res.json::<Value>().await.unwrap()["content"][0]["text"],
+                "ok"
+            );
+        }
+        assert_eq!(primary.load(Ordering::SeqCst), 1);
+        let status = client
+            .get(gw.url("/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let cds = status["cooldowns"].as_array().unwrap();
+        assert_eq!(cds.len(), 1);
+        assert_eq!(cds[0]["model"], "main");
+        assert_eq!(cds[0]["retry_after_seconds"], 60);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn edge_large_tool_results_survive_concurrent_html_and_empty_failovers() {
+    let home = tempfile::tempdir().unwrap();
+    let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = trace.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let app = Router::new().fallback(move |req: Request| {
+        let seen = seen.clone();
+        let barrier = barrier.clone();
+        async move {
+            let key = req.headers()["x-api-key"].to_str().unwrap().to_owned();
+            let bytes = to_bytes(req.into_body(), 9 << 20).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let result = &body["messages"][1]["content"][0];
+            let id = result["tool_use_id"].as_str().unwrap();
+            let data = result["content"].as_str().unwrap();
+            let prefix = data.strip_suffix(&format!("工具结果结束-{id}")).unwrap();
+            assert_eq!(prefix.len(), 4 << 20);
+            assert!(prefix.bytes().all(|b| b == b'x'));
+            seen.lock().unwrap().push(format!("{key}/{id}"));
+            if key == "first" {
+                assert_eq!(body["model"], "main");
+                barrier.wait().await;
+                return match id {
+                    "empty" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "html" => (StatusCode::BAD_GATEWAY, axum::response::Html("<html>网关错误</html>")).into_response(),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, axum::response::Html("<html>busy</html>")).into_response(),
+                };
+            }
+            assert_eq!(body["model"], "alt");
+            Json(json!({"type":"message","role":"assistant","model":"alt","content":[{"type":"text","text":id}],
+                "stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}})).into_response()
+        }
+    });
+    let (gw, server) = edge_pair(home.path(), app).await;
+    let client = http_client();
+    let send = |id: &'static str| {
+        let req = client.post(gw.url("/v1/messages")).json(&json!({
+            "model":"group/pair","max_tokens":32,"messages":[
+                {"role":"assistant","content":[{"type":"tool_use","id":id,"name":"read","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":format!("{}工具结果结束-{id}", "x".repeat(4 << 20))}]}
+            ]
+        }));
+        async move {
+            let res = req.timeout(Duration::from_secs(30)).send().await.unwrap();
+            assert_eq!(res.status(), 200);
+            assert_eq!(
+                res.headers()["x-magpie-failover-reason"],
+                if id == "html" { "http_502" } else { "http_503" }
+            );
+            assert_eq!(res.json::<Value>().await.unwrap()["content"][0]["text"], id);
+        }
+    };
+    tokio::join!(send("html"), send("empty"), send("busy"));
+    let mut actual = trace.lock().unwrap().clone();
+    actual.sort();
+    assert_eq!(
+        actual,
+        [
+            "backup/busy",
+            "backup/empty",
+            "backup/html",
+            "first/busy",
+            "first/empty",
+            "first/html"
+        ]
+    );
+    let quota = client
+        .get(gw.url("/api/quota"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let totals = &quota["totals"];
+    assert_eq!(totals["client_requests"], 3);
+    assert_eq!(totals["requests"], 6);
+    assert_eq!(totals["upstream_attempts"], 6);
+    assert_eq!(totals["errors"], 3);
+    assert_eq!(totals["success"], 3);
+    assert_eq!(totals["failovers"], 3);
+    assert_eq!(quota["by_provider"]["first"]["errors"], 3);
+    assert_eq!(quota["by_provider"]["backup"]["success"], 3);
+    server.abort();
+}
