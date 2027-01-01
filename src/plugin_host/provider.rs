@@ -522,12 +522,15 @@ fn upstream_key(options: &Options) -> Result<Option<String>> {
 
 pub(super) async fn auth_methods(plugin: Named) -> Result<Value> {
     let registered = registration(&plugin.name)?;
-    worker::invoke(
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut child = worker::start(
         &registered.approval,
+        Some(&registered.runtime),
         json!({"authMethods":true,"providerOptions":registered.provider_options}),
-        30,
+        deadline,
     )
-    .await
+    .await?;
+    worker::finish(&mut child, deadline).await
 }
 
 pub(super) async fn serve(options: Options) -> Result<Value> {

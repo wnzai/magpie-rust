@@ -261,6 +261,10 @@ const dashboardAuditMock = {
       plugins: runningMock.extensions.plugin_host.plugins.map((p) => ({
         ...p,
         path: SYNTHETIC_PII[6],
+        providers: [{ provider: "demo", importable: true, importFrom: "文".repeat(600), methods: [
+          { index: 0, type: "api", label: "Zen 免费访问（密钥填 public）", prompts: [{ key: "key", type: "password", message: "API Key" }] },
+          { index: 1, type: "oauth", label: "OAuth".repeat(50), prompts: [] },
+        ] }],
       })),
     },
     probes: {
@@ -524,6 +528,22 @@ try {
         }, vp.width);
         if (tailClipped) clipped.push(tailClipped);
         const label = `extensions-probed[${vp.name} ${theme} ${lang}]`;
+        await page.click('[data-plugin-config-toggle="calc"]');
+        await page.waitForSelector(".plugin-cfg-form");
+        await page.click('[data-plugin-login="calc"]');
+        await page.waitForSelector(".plugin-auth[open]");
+        for (const choice of [0, 1, 2]) {
+          await page.click(`.plugin-method input[value="${choice}"]`);
+          const auth = await page.evaluate(IN_PAGE_AUDIT, true);
+          dashMinContrast = Math.min(dashMinContrast, auth.minContrast);
+          const overflow = await page.evaluate(() => [".plugin-auth", ".plugin-cfg-form"].some(sel => {
+            const el = document.querySelector(sel);
+            return el.scrollWidth > el.clientWidth + 1;
+          }));
+          if (auth.docOverflow || overflow) failures.push(`${label} method ${choice}: form overflow`);
+          if (auth.contrastFailures.length) failures.push(`${label} method ${choice}: ${JSON.stringify(auth.contrastFailures[0])}`);
+          if (SYNTHETIC_PII.some(secret => auth.html.includes(secret) || auth.text.includes(secret))) failures.push(`${label}: login PII leak`);
+        }
         if (res.docOverflow) failures.push(`${label}: horizontal overflow (+${res.overflowPx}px)`);
         if (clipped.length) failures.push(`${label}: clipped buttons (${JSON.stringify(clipped[0])})`);
         if (res.contrastFailures.length) failures.push(`${label}: ${res.contrastFailures.length} contrast failures (e.g. ${JSON.stringify(res.contrastFailures[0])})`);

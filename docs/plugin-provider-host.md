@@ -30,11 +30,30 @@ magpie-rust group add rotation --strategy round-robin \
   --models 'plugin/sample/demo/echo@demo,plugin/sample/demo/echo@demo#2'
 ~~~
 
-Method indices start at zero. OAuth and API methods can ask for text, passwords and selections in order, including questions conditional on earlier answers. Terminal passwords and callback codes are hidden. For automation, use a private JSON object of string answers such as `{"city":"sh","secret":"REPLACE_LOCALLY"}`. Use `key` for an ordinary API key and `code` for a code callback. Repeated `--input name=value` overrides file answers. Arguments can appear in shell history and process listings. Keep secrets in files with mode 0600. An import passes the file text to the plugin's `auth.import` hook as a one-element array. Use one sign-in per file. Multiple returned accounts are rejected to avoid writing outside the selected slot.
+Each provider now returns method objects with a zero-based `index`, `type`, `label` and `prompts` instead of a list of type strings. Pass the selected method's `index` to `--method`. The desktop plugin center loads these declarations only when you click Sign in on an enabled plugin. It uses private temporary files for credentials and opens validated HTTPS or loopback authorization links in the system browser.
+
+OAuth and API methods can ask for text, passwords and selections in order, including questions conditional on earlier answers. Terminal passwords and callback codes are hidden. For automation, use a private JSON object of string answers such as `{"city":"sh","secret":"REPLACE_LOCALLY"}`. Use `key` for an ordinary API key and `code` for a code callback. Repeated `--input name=value` overrides file answers. Arguments can appear in shell history and process listings. Keep secrets in files with mode 0600. An import passes the file text to the plugin's `auth.import` hook as a one-element array. Use one sign-in per file. Multiple returned accounts are rejected to avoid writing outside the selected slot.
 
 The default sign-in slot is the provider ID. A request without a suffix uses the first saved slot, preferring the provider ID. Append `@demo#2` to select that slot explicitly. Missing explicit accounts require login. Use `--account 'demo#2'` with `status` or `logout` to inspect or remove only that account. The accounts list shows slot names, types, configuration state and expiry. Never use a secret as a slot name.
 
 The first read migrates the old single credential to version 2 at the same path, keeping the original profile, approval digest and plugin fields. Each slot has its own private profile. Unix credential files use mode 0600. Back up the file and profile privately before upgrading if you need to downgrade. Older versions need the original format or a fresh login. Catalog discovery and inference coordinate renewal across processes using a private lock in each login profile. After a 401 the refresh hook sees the rejected access token as expired in memory. The host saves a successful renewal before retrying once. A temporary refresh failure returns 502 and leaves the stored credentials intact. A second refusal or a permanent expiry requires sign-in.
+
+## Provider settings and runtime environment
+
+For example, a local registration named `sample` can expose the provider ID `workbuddy`.
+
+~~~sh
+magpie-rust plugin host configure --name sample --provider-option workbuddy.timeout=30
+magpie-rust plugin host configure --name sample --unset-provider-option workbuddy.timeout
+magpie-rust plugin host configure --name sample \
+  --env-allow WORKBUDDY_TURING_SHIM_DIR --env-allow MAGPIE_WORKBUDDY_DEVICE_TOKEN
+magpie-rust plugin host configure --name sample \
+  --unset-env-allow MAGPIE_WORKBUDDY_DEVICE_TOKEN --inherit-path false
+~~~
+
+Provider options are visible in process arguments. Use sign-in for secrets. In Desktop select the provider and enter its ID, which can differ from the local plugin name. Choose MCP to replace or clear only tool settings.
+
+Environment grants persist variable names. Trusted code receives their current values during method discovery, login and provider execution. Treat each grant as permission to read and transmit the value. Only use `--inherit-path true` when you trust the host executable search path. Host control variables (`MAGPIE_RUST_*`, `MAGPIE_PLUGIN_*`), proxies and runtime injection variables are reserved. A plugin can still access files and the network as your OS user.
 
 ## Optional standalone bridge
 
@@ -130,7 +149,7 @@ The [original package checks](magpie-parity.md) used the public v0.14.13 macOS a
 
 After reviewing and enabling a plugin, choose a zero-based OAuth index from its methods. Use an interactive terminal for the private sign-in link. Only open a link you recognize. For code callbacks, pipe a single line from a private input source into login. The host accepts auto and code callbacks for five minutes. The plugin handles the browser or its own desktop window.
 
-审查并启用插件后，从零开始选择 OAuth 方法编号。授权链接只显示在交互终端，请确认地址后再打开。授权码可在终端隐式输入，或从受保护的标准输入传入一行。自动回调及授权码的等待时间为五分钟。
+审查并启用插件后，从零开始选择 OAuth 方法编号。CLI 通过交互终端显示授权链接，请确认地址后再打开。桌面端会在系统浏览器打开经过校验的 HTTPS 或本机回环授权地址。授权码可在终端隐式输入，或从受保护的标准输入传入一行。自动回调及授权码的等待时间为五分钟。
 
 Run `plugin host login` first (method 0 by default). Then `plugin host serve --oauth` reads the saved session for the same approved plugin and provider. Set a separate local gateway key with `--gateway-key-env`. The `--oauth` and `--api-key-env` flags are mutually exclusive.
 

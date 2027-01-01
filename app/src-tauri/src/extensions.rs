@@ -16,7 +16,6 @@ use std::{
     io::{Cursor, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Output, Stdio},
-    time::Duration,
 };
 
 use serde::Serialize;
@@ -813,6 +812,27 @@ pub enum PluginSource {
     PackageSpec(String),
 }
 
+impl PluginSource {
+    fn remote_spec(&self) -> Result<String, String> {
+        match self {
+            Self::GitHub {
+                owner,
+                repo,
+                git_ref,
+            } => {
+                let mut url = format!("https://github.com/{owner}/{repo}");
+                if let Some(reference) = git_ref {
+                    url.push_str("/tree/");
+                    url.push_str(reference);
+                }
+                Ok(url)
+            }
+            Self::PackageSpec(spec) => Ok(spec.clone()),
+            _ => Err("extInvalidSource".into()),
+        }
+    }
+}
+
 fn valid_github_ident(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
@@ -914,6 +934,17 @@ pub fn parse_plugin_source(raw: &str) -> Result<PluginSource, String> {
     if trimmed.contains("..") {
         return Err("extInvalidSource".into());
     }
+    if let Some(rest) = trimmed.strip_prefix("github:") {
+        let (repo, suffix) = rest
+            .split_once('#')
+            .map_or((rest, String::new()), |(repo, r)| {
+                (repo, format!("/tree/{r}"))
+            });
+        if repo.matches('/').count() != 1 || rest.ends_with('/') {
+            return Err("extInvalidSource".into());
+        }
+        return parse_plugin_source(&format!("https://github.com/{repo}{suffix}"));
+    }
     if lower.starts_with("https://") {
         let rest = trimmed
             .strip_prefix("https://github.com/")
@@ -921,31 +952,22 @@ pub fn parse_plugin_source(raw: &str) -> Result<PluginSource, String> {
         if rest.contains(['?', '#', '@', '\\', '%']) {
             return Err("extInvalidSource".into());
         }
-        let cleaned = rest.trim_end_matches('/');
-        let parts: Vec<&str> = cleaned.split('/').collect();
-        if parts.len() == 2 {
-            let owner = parts[0];
-            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
-            if valid_github_ident(owner) && valid_github_ident(repo) {
-                return Ok(PluginSource::GitHub {
-                    owner: owner.to_owned(),
-                    repo: repo.to_owned(),
-                    git_ref: None,
-                });
-            }
-            return Err("extInvalidSource".into());
-        }
-        if parts.len() >= 4 && parts[2] == "tree" {
-            let owner = parts[0];
-            let repo = parts[1];
-            let git_ref = parts[3..].join("/");
-            if valid_github_ident(owner) && valid_github_ident(repo) && valid_github_ref(&git_ref) {
-                return Ok(PluginSource::GitHub {
-                    owner: owner.to_owned(),
-                    repo: repo.to_owned(),
-                    git_ref: Some(git_ref),
-                });
-            }
+        let cleaned = rest.strip_suffix('/').unwrap_or(rest);
+        let (owner, tail) = cleaned.split_once('/').ok_or("extInvalidSource")?;
+        let (repo, git_ref) = tail
+            .split_once("/tree/")
+            .map_or((tail, None), |(repo, r)| (repo, Some(r)));
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        if valid_github_ident(owner)
+            && valid_github_ident(repo)
+            && !repo.ends_with(".git")
+            && git_ref.is_none_or(valid_github_ref)
+        {
+            return Ok(PluginSource::GitHub {
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                git_ref: git_ref.map(str::to_owned),
+            });
         }
         return Err("extInvalidSource".into());
     }
@@ -966,7 +988,7 @@ pub fn parse_plugin_source(raw: &str) -> Result<PluginSource, String> {
         }
         return Ok(PluginSource::LocalDir(path));
     }
-    if valid_npm_spec(trimmed) {
+    if valid_npm_spec(trimmed.strip_prefix("npm:").unwrap_or(trimmed)) {
         return Ok(PluginSource::PackageSpec(trimmed.to_owned()));
     }
     Err("extInvalidSource".into())
@@ -1138,105 +1160,8 @@ fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-const ALLOWED_GITHUB_DOWNLOAD_HOSTS: &[&str] = &[
-    "github.com",
-    "codeload.github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-];
-const MAX_GITHUB_REDIRECTS: usize = 4;
-
-/// Strictly validates every GitHub tarball download URL and every HTTP redirect hop.
-/// Only allows HTTPS to explicit GitHub archive/asset hosts without userinfo, ports,
-/// IP literals, loopback, or third-party domains.
-pub fn validate_github_download_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("extDownloadFailed".into());
-    }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .ok_or_else(|| "extDownloadFailed".to_owned())?;
-    let (authority, path) = rest
-        .split_once('/')
-        .ok_or_else(|| "extDownloadFailed".to_owned())?;
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains(':')
-        || authority.contains('[')
-        || authority.contains(']')
-        || authority.contains('\\')
-        || path.contains('\\')
-    {
-        return Err("extDownloadFailed".into());
-    }
-    let host = authority.to_ascii_lowercase();
-    if !ALLOWED_GITHUB_DOWNLOAD_HOSTS.contains(&host.as_str()) {
-        return Err("extDownloadFailed".into());
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn download_github_tarball(
-    owner: &str,
-    repo: &str,
-    git_ref: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let target_ref = git_ref.unwrap_or("HEAD");
-    let mut current_url = validate_github_download_url(&format!(
-        "https://codeload.github.com/{owner}/{repo}/tar.gz/{target_ref}"
-    ))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    for _ in 0..=MAX_GITHUB_REDIRECTS {
-        let mut resp = agent
-            .get(&current_url)
-            .call()
-            .map_err(|_| "extDownloadFailed".to_owned())?;
-        let status = resp.status().as_u16();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let loc = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "extDownloadFailed".to_owned())?;
-            current_url = validate_github_download_url(loc)?;
-            continue;
-        }
-        if status != 200 {
-            return Err("extDownloadFailed".into());
-        }
-        let mut data = Vec::new();
-        resp.body_mut()
-            .as_reader()
-            .take(MAX_ARCHIVE_BYTES as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| "extDownloadFailed".to_owned())?;
-        if data.len() > MAX_ARCHIVE_BYTES {
-            return Err("extUnsafeArchive".into());
-        }
-        return Ok(data);
-    }
-    Err("extDownloadFailed".into())
-}
-
 fn unpack_source_into_dir(source: &PluginSource, dest: &Path) -> Result<PathBuf, String> {
     match source {
-        PluginSource::GitHub {
-            owner,
-            repo,
-            git_ref,
-        } => {
-            let bytes = download_github_tarball(owner, repo, git_ref.as_deref())?;
-            unpack_targz_safe(&bytes, dest)
-        }
         PluginSource::LocalArchive(path) => {
             let bytes = read_bounded_file(path, MAX_ARCHIVE_BYTES)?;
             let lower = path.to_string_lossy().to_ascii_lowercase();
@@ -1294,21 +1219,15 @@ fn sanitize_limitations(val: Option<&Value>) -> Vec<String> {
 }
 
 /// Runs static pre-check (`magpie-rust plugin check --json`) on a validated plugin source.
-/// Archives and GitHub tarballs are unpacked in a temporary directory that is automatically
-/// deleted on return. Zero plugin code is ever executed.
+/// Remote acquisition and static review use the CLI. Only local archives need staging here.
 pub fn plugin_check(binary: &Path, config: &Path, source_raw: &str) -> Result<Value, String> {
     let parsed = parse_plugin_source(source_raw)?;
     let _tmp_guard: Option<tempfile::TempDir>;
     let target_arg: String;
     let source_kind = match &parsed {
         PluginSource::GitHub { .. } => {
-            let tmp = tempfile::Builder::new()
-                .prefix("magpie-plugin-check-")
-                .tempdir()
-                .map_err(|_| "extActionFailed".to_owned())?;
-            let root = unpack_source_into_dir(&parsed, tmp.path())?;
-            target_arg = root.to_string_lossy().into_owned();
-            _tmp_guard = Some(tmp);
+            target_arg = parsed.remote_spec()?;
+            _tmp_guard = None;
             "github"
         }
         PluginSource::LocalArchive(_) => {
@@ -1335,11 +1254,23 @@ pub fn plugin_check(binary: &Path, config: &Path, source_raw: &str) -> Result<Va
             "package"
         }
     };
-    let output = run_cli(
-        binary,
-        config,
-        &["plugin", "check", "--json", "--", &target_arg],
-    )?;
+    let remote = matches!(
+        parsed,
+        PluginSource::GitHub { .. } | PluginSource::PackageSpec(_)
+    );
+    let output = if remote {
+        run_cli(
+            binary,
+            config,
+            &["plugin", "add", "--dry-run", "--json", "--", &target_arg],
+        )?
+    } else {
+        run_cli(
+            binary,
+            config,
+            &["plugin", "check", "--json", "--", &target_arg],
+        )?
+    };
     if is_cli_unsupported(&output) {
         return Err("extUnsupported".into());
     }
@@ -1348,16 +1279,17 @@ pub fn plugin_check(binary: &Path, config: &Path, source_raw: &str) -> Result<Va
     }
     let doc: Value =
         serde_json::from_slice(&output.stdout).map_err(|_| "extParseError".to_owned())?;
-    let item = doc
-        .get("items")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .ok_or_else(|| "extParseError".to_owned())?;
-    let status = item
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("error");
-    if status == "error" {
+    let (item, status) = if remote {
+        (&doc["source"], &doc["compatibility"]["status"])
+    } else {
+        let item = &doc["items"][0];
+        (item, &item["status"])
+    };
+    let status = status.as_str().ok_or("extParseError")?;
+    if matches!(
+        status,
+        "error" | "review_only" | "unsupported_page" | "platform_mismatch"
+    ) {
         return Err("extCheckFailed".into());
     }
     let sha256 = item
@@ -1454,10 +1386,19 @@ pub fn plugin_trust(
                     ],
                 )?
             }
-            PluginSource::PackageSpec(spec) => {
-                let add_out = run_cli(binary, config, &["plugin", "add", "--json", "--", &spec])?;
+            remote @ (PluginSource::PackageSpec(_) | PluginSource::GitHub { .. }) => {
+                let add_out = run_cli(
+                    binary,
+                    config,
+                    &["plugin", "add", "--json", "--", &remote.remote_spec()?],
+                )?;
                 if !add_out.status.success() {
                     return Err(map_cli_error(&add_out.stderr));
+                }
+                let installed: Value =
+                    serde_json::from_slice(&add_out.stdout).map_err(|_| "extParseError")?;
+                if installed["source"]["sha256"] != digest {
+                    return Err("extInvalidDigest".into());
                 }
                 run_cli(
                     binary,
@@ -1465,7 +1406,7 @@ pub fn plugin_trust(
                     &["plugin", "host", "trust", "--json", &name_flag, &sha_flag],
                 )?
             }
-            src @ (PluginSource::GitHub { .. } | PluginSource::LocalArchive(_)) => {
+            src @ PluginSource::LocalArchive(_) => {
                 let tmp = tempfile::Builder::new()
                     .prefix("magpie-plugin-trust-")
                     .tempdir()
@@ -1514,61 +1455,185 @@ pub fn plugin_trust(
     }))
 }
 
+fn valid_option_value(value: &Value) -> bool {
+    match value {
+        Value::String(s) => !s.chars().any(char::is_control),
+        Value::Array(items) => items.iter().all(valid_option_value),
+        Value::Object(map) => map.iter().all(|(key, v)| {
+            !key.starts_with('-') && !key.chars().any(char::is_control) && valid_option_value(v)
+        }),
+        _ => true,
+    }
+}
+
 fn valid_provider_id(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 64
+        && s.len() <= 128
         && !s.starts_with('-')
         && !matches!(s, "." | "..")
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
 }
 
-/// Runs explicit plugin OAuth login (`magpie-rust plugin host login`) and returns
-/// redacted presence/expiry only.
-pub fn plugin_login(
-    binary: &Path,
-    config: &Path,
-    name: &str,
-    provider: Option<&str>,
-    method: u64,
-) -> Result<Value, String> {
+fn private_input(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+    if bytes.len() > MAX_CONFIG_OPTIONS_BYTES {
+        return Err("extInvalidRequest".into());
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix("magpie-plugin-")
+        .tempfile()
+        .map_err(|_| "extActionFailed")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| "extActionFailed")?;
+    }
+    file.write_all(bytes).map_err(|_| "extActionFailed")?;
+    Ok(file)
+}
+
+fn auth_methods(binary: &Path, config: &Path, name: &str) -> Result<Value, String> {
     if !valid_plugin_name(name) {
         return Err("extInvalidName".into());
     }
-    let prov = provider.unwrap_or(name).trim();
-    if !valid_provider_id(prov) || method > 32 {
-        return Err("extInvalidRequest".into());
-    }
-    let name_flag = format!("--name={name}");
-    let prov_flag = format!("--provider={prov}");
-    let method_flag = format!("--method={method}");
     let output = run_cli(
         binary,
         config,
         &[
             "plugin",
             "host",
-            "login",
+            "auth-methods",
             "--json",
-            &name_flag,
-            &prov_flag,
-            &method_flag,
+            &format!("--name={name}"),
         ],
     )?;
-    if is_cli_unsupported(&output) {
-        return Err("extUnsupported".into());
-    }
     if !output.status.success() {
         return Err(map_cli_error(&output.stderr));
     }
-    let doc: Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "extParseError".to_owned())?;
-    Ok(json!({
-        "ok": true,
-        "name": name,
-        "logged_in": doc.get("logged_in").and_then(Value::as_bool).unwrap_or(false),
-        "expires": doc.get("expires").and_then(Value::as_u64),
-    }))
+    let doc: Value = serde_json::from_slice(&output.stdout).map_err(|_| "extParseError")?;
+    let providers = doc["providers"].as_array().ok_or("extParseError")?;
+    if !providers
+        .iter()
+        .all(|p| p["provider"].as_str().is_some_and(valid_provider_id) && p["methods"].is_array())
+    {
+        return Err("extParseError".into());
+    }
+    Ok(json!({"providers":providers}))
+}
+
+fn authorization_url(raw: &str) -> Result<tauri::Url, String> {
+    let url = tauri::Url::parse(raw).map_err(|_| "extInvalidRequest")?;
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains(['\\', '"'])
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+        || !(raw.starts_with("https://")
+            || (raw.starts_with("http://")
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))))
+    {
+        return Err("extInvalidRequest".into());
+    }
+    Ok(url)
+}
+
+// The CLI emits private events on its pipe only. Never forward raw stdout, stderr,
+// or an unvalidated plugin link. Read and remove the input before opening a browser.
+fn plugin_login(
+    binary: &Path,
+    config: &Path,
+    request: &Value,
+    authorize: impl FnOnce(Option<tauri::Url>, bool) -> Result<Option<String>, String>,
+) -> Result<Value, String> {
+    use std::io::{BufRead, BufReader};
+    let name = request["name"]
+        .as_str()
+        .filter(|s| valid_plugin_name(s))
+        .ok_or("extInvalidName")?;
+    let prov = request["provider"]
+        .as_str()
+        .filter(|s| valid_provider_id(s))
+        .ok_or("extInvalidRequest")?;
+    let method = request["method"]
+        .as_u64()
+        .filter(|i| *i < 32)
+        .ok_or("extInvalidRequest")?;
+    let (flag, file) = if let Some(text) = request["import"].as_str() {
+        ("--import-file", private_input(text.as_bytes())?)
+    } else {
+        let inputs = request["inputs"].as_object().ok_or("extInvalidRequest")?;
+        if inputs.values().any(|v| !v.is_string()) {
+            return Err("extInvalidRequest".into());
+        }
+        (
+            "--input-file",
+            private_input(json!(inputs).to_string().as_bytes())?,
+        )
+    };
+    let mut child = crate::gateway::command(binary)
+        .env_remove("MAGPIE_RUST_HOME")
+        .env("MAGPIE_RUST_CONFIG", config)
+        .args([
+            "plugin",
+            "host",
+            "login",
+            "--json",
+            "--auth-events",
+            &format!("--name={name}"),
+            &format!("--provider={prov}"),
+            &format!("--method={method}"),
+            flag,
+        ])
+        .arg(file.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "extCliUnavailable")?;
+    let result = (|| {
+        let stdout = child.stdout.take().ok_or("extActionFailed")?;
+        let mut lines = BufReader::new(stdout.take(32768)).lines();
+        let mut next = || -> Result<Value, String> {
+            let line = lines.next().and_then(Result::ok).ok_or("extActionFailed")?;
+            serde_json::from_str(&line).map_err(|_| "extParseError".into())
+        };
+        if next()?["inputs_read"] != true {
+            return Err("extActionFailed".into());
+        }
+        file.close().map_err(|_| "extActionFailed")?;
+        let mut doc = next()?;
+        if let Some(raw) = doc["authorization"].as_str() {
+            let url = if raw.is_empty() {
+                None
+            } else {
+                Some(authorization_url(raw)?)
+            };
+            let needs_code = doc["method"] == "code";
+            let answer = authorize(url, needs_code)?;
+            if needs_code {
+                let code = answer
+                    .filter(|v| !v.is_empty() && v.len() < 8192 && !v.chars().any(char::is_control))
+                    .ok_or("extInvalidRequest")?;
+                writeln!(child.stdin.take().ok_or("extActionFailed")?, "{code}")
+                    .map_err(|_| "extActionFailed")?;
+            }
+            doc = next()?;
+        }
+        if doc["logged_in"] != true {
+            return Err("extActionFailed".into());
+        }
+        Ok(json!({"ok":true,"name":name,"logged_in":true,"expires":doc["expires"].as_u64()}))
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|_| "extActionFailed")?;
+    if !status.success() && result.is_ok() {
+        return Err("extActionFailed".into());
+    }
+    result
 }
 
 /// Reads local plugin sign-in presence and expiry (`magpie-rust plugin host status`).
@@ -1608,13 +1673,14 @@ pub fn plugin_status(
     }))
 }
 
-/// Saves single-plugin options (`magpie-rust plugin host configure`) via a private
-/// temporary file so secrets never appear in process arguments or responses.
+/// Provider options are non-secret CLI settings. MCP options retain private file transport.
 pub fn plugin_configure(
     binary: &Path,
     config: &Path,
     name: &str,
     options: &Value,
+    provider: Option<&str>,
+    unset: &[Value],
 ) -> Result<Value, String> {
     if !valid_plugin_name(name) {
         return Err("extInvalidName".into());
@@ -1622,8 +1688,49 @@ pub fn plugin_configure(
     let Some(map) = options.as_object() else {
         return Err("extInvalidRequest".into());
     };
+    if !valid_option_value(options) {
+        return Err("extInvalidRequest".into());
+    }
     let name_flag = format!("--name={name}");
-    let output = if map.is_empty() {
+    let output = if let Some(provider) = provider {
+        if !valid_provider_id(provider) || (map.is_empty() && unset.is_empty()) {
+            return Err("extInvalidRequest".into());
+        }
+        let mut flags = vec![
+            "plugin".to_owned(),
+            "host".into(),
+            "configure".into(),
+            "--json".into(),
+            name_flag,
+        ];
+        let valid_key = |key: &str| {
+            !key.is_empty()
+                && !key.starts_with('-')
+                && !key.contains(['.', '='])
+                && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+        };
+        for (key, value) in map {
+            if !valid_key(key) {
+                return Err("extInvalidRequest".into());
+            }
+            flags.push(format!("--provider-option={provider}.{key}={value}"));
+        }
+        for key in unset {
+            let key = key
+                .as_str()
+                .filter(|k| valid_key(k))
+                .ok_or("extInvalidRequest")?;
+            flags.push(format!("--unset-provider-option={provider}.{key}"));
+        }
+        if flags.iter().map(String::len).sum::<usize>() > MAX_CONFIG_OPTIONS_BYTES {
+            return Err("extInvalidRequest".into());
+        }
+        run_cli(
+            binary,
+            config,
+            &flags.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?
+    } else if map.is_empty() {
         run_cli(
             binary,
             config,
@@ -1637,32 +1744,8 @@ pub fn plugin_configure(
             ],
         )?
     } else {
-        let serialized = serde_json::to_vec(map).map_err(|_| "extInvalidRequest".to_owned())?;
-        if serialized.len() > MAX_CONFIG_OPTIONS_BYTES {
-            return Err("extInvalidRequest".into());
-        }
-        let mut tmp = {
-            let mut builder = tempfile::Builder::new();
-            builder.prefix("magpie-plugin-cfg-").suffix(".json");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                builder.permissions(fs::Permissions::from_mode(0o600));
-            }
-            builder
-                .tempfile()
-                .map_err(|_| "extActionFailed".to_owned())?
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
-                .map_err(|_| "extActionFailed".to_owned())?;
-        }
-        tmp.write_all(&serialized)
-            .and_then(|_| tmp.flush())
-            .map_err(|_| "extActionFailed".to_owned())?;
-        let file_flag = format!("--file={}", tmp.path().to_string_lossy());
+        let tmp = private_input(options.to_string().as_bytes())?;
+        let file_flag = format!("--file={}", tmp.path().to_str().ok_or("extActionFailed")?);
         run_cli(
             binary,
             config,
@@ -1693,6 +1776,20 @@ pub fn plugin_configure(
 
 /// Single enumerated dispatcher for the `extensions` Tauri IPC command.
 pub fn handle(binary: &Path, config: &Path, request: &Value) -> Result<Value, String> {
+    handle_with_auth(
+        binary,
+        config,
+        request,
+        |_, _| Err("extActionFailed".into()),
+    )
+}
+
+pub fn handle_with_auth(
+    binary: &Path,
+    config: &Path,
+    request: &Value,
+    authorize: impl FnOnce(Option<tauri::Url>, bool) -> Result<Option<String>, String>,
+) -> Result<Value, String> {
     let action = request
         .get("action")
         .and_then(Value::as_str)
@@ -1769,15 +1866,12 @@ pub fn handle(binary: &Path, config: &Path, request: &Value) -> Result<Value, St
             let path = request.get("path").and_then(Value::as_str);
             plugin_trust(binary, config, name, sha256, path)
         }
-        "plugin_login" => {
-            let name = request
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "extInvalidName".to_owned())?;
-            let provider = request.get("provider").and_then(Value::as_str);
-            let method = request.get("method").and_then(Value::as_u64).unwrap_or(0);
-            plugin_login(binary, config, name, provider, method)
-        }
+        "plugin_auth_methods" => auth_methods(
+            binary,
+            config,
+            request["name"].as_str().ok_or("extInvalidName")?,
+        ),
+        "plugin_login" => plugin_login(binary, config, request, authorize),
         "plugin_status" => {
             let name = request
                 .get("name")
@@ -1794,7 +1888,25 @@ pub fn handle(binary: &Path, config: &Path, request: &Value) -> Result<Value, St
             let options = request
                 .get("options")
                 .ok_or_else(|| "extInvalidRequest".to_owned())?;
-            plugin_configure(binary, config, name, options)
+            let provider = request
+                .get("provider")
+                .map(|p| p.as_str().ok_or("extInvalidRequest"))
+                .transpose()?;
+            let unset = request
+                .get("unset")
+                .map(|u| u.as_array().ok_or("extInvalidRequest"))
+                .transpose()?;
+            if provider.is_none() && unset.is_some() {
+                return Err("extInvalidRequest".into());
+            }
+            plugin_configure(
+                binary,
+                config,
+                name,
+                options,
+                provider,
+                unset.map_or(&[], Vec::as_slice),
+            )
         }
         _ => Err("extInvalidRequest".into()),
     }
@@ -2216,36 +2328,47 @@ mod tests {
     }
 
     #[test]
-    fn github_download_redirect_validator_enforces_https_allowlist() {
-        for ok in [
-            "https://github.com/wnzai/demo/archive/refs/heads/main.tar.gz",
-            "https://codeload.github.com/wnzai/demo/tar.gz/HEAD",
-            "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Signature=abc",
-            "https://release-assets.githubusercontent.com/asset/456",
+    fn github_specs_and_community_names_use_cli_resolution() {
+        for spec in [
+            "workbuddy",
+            "trae",
+            "zen-free",
+            "doubao-work",
+            "npm:some-pkg",
+            "github:owner/repo",
+            "github:owner/repo#feature/ref",
         ] {
-            assert!(
-                validate_github_download_url(ok).is_ok(),
-                "expected allowlisted GitHub URL: {ok}"
-            );
+            assert!(parse_plugin_source(spec).is_ok(), "{spec}");
         }
-        for bad in [
-            "",
-            "http://github.com/wnzai/demo/tar.gz/HEAD",
-            "http://codeload.github.com/wnzai/demo/tar.gz/HEAD",
-            "https://127.0.0.1/evil.tar.gz",
-            "https://[::1]/evil.tar.gz",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://localhost/evil.tar.gz",
-            "https://evil.example/github.com/a/b",
-            "https://github.com.evil.example/a/b",
-            "https://user@codeload.github.com/a/b/tar.gz/HEAD",
-            "https://codeload.github.com:8443/a/b/tar.gz/HEAD",
-            "file:///etc/passwd",
+        for spec in [
+            "github:../x",
+            "github:a/b#",
+            "github:a/b#../ref",
+            "github:a/b#x#y",
         ] {
-            assert!(
-                validate_github_download_url(bad).is_err(),
-                "expected rejected redirect/download URL: {bad}"
-            );
+            assert!(parse_plugin_source(spec).is_err(), "{spec}");
+        }
+    }
+    #[test]
+    fn private_browser_events_require_https_or_loopback() {
+        for url in [
+            "https://login.example/authorize?x=1&y=2",
+            "http://localhost:4040",
+            "http://[::1]/",
+            "http://127.0.0.1:9000/",
+        ] {
+            assert!(authorization_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://login.example/",
+            "https://user:pass@example.org",
+            r"https://example.org\evil",
+            "https://example.org/\n",
+            "http://localhost.evil",
+            "javascript:alert(1)",
+            "file:///private/data",
+        ] {
+            assert!(authorization_url(url).is_err(), "{url}");
         }
     }
 }

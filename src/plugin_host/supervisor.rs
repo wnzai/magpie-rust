@@ -257,7 +257,7 @@ impl Instance {
             None,
             true,
             Some(&home),
-            Some(&registration.runtime),
+            Some(worker::Execution::Supervised(&registration.runtime)),
         )?;
         let stdin = worker.child.stdin.take().ok_or(FAILED)?;
         let stdout = worker.child.stdout.take().ok_or(FAILED)?;

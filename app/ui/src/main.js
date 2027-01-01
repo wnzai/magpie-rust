@@ -2,7 +2,7 @@ import { createBridge } from "./bridge.js";
 import { buildQuotaCsv, bytes, clock, countdown, ms, percent, relativeExpiry, uptime, usd } from "./format.js";
 import { LOCALES, languageNames, initialLocale, saveLocale, translate } from "./i18n.js";
 import { createLiveFeed, createLiveState, renderLiveCard } from "./live.js";
-import { isValidPluginAlias, renderPluginsView, validatePluginSource } from "./plugins.js";
+import { choosePluginLogin, requestPluginCode, isValidPluginAlias, renderPluginsView, validatePluginSource } from "./plugins.js";
 import {
   EYE_OFF_SVG,
   EYE_OPEN_SVG,
@@ -30,6 +30,7 @@ const MCP_CLIENT_LABELS = {
 };
 const NO_AUTOFILL_ATTRS = 'autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false"';
 const SAFE_EXT_ERROR_KEYS = new Set([
+  "pluginNoMethods",
   "extCliUnavailable",
   "extConfigError",
   "extMcpIntegrityError",
@@ -1393,8 +1394,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const pname = cfgForm.dataset.pluginConfigName;
       if (!pname) continue;
       app.ext.configDrafts[pname] = {
-        key: cfgForm.elements.opt_key?.value ?? "",
-        value: cfgForm.elements.opt_value?.value ?? "",
+        provider: cfgForm.elements.provider?.value ?? app.ext.configDrafts[pname]?.provider,
+        mcp: cfgForm.elements.scope.value === "mcp",
+        rows: [...cfgForm.querySelectorAll("[data-option]")].map(row => ({
+          key: row.querySelector('[name^="opt_key"]').value,
+          value: row.querySelector('[name^="opt_value"]').value,
+        })),
       };
     }
   }
@@ -1676,41 +1681,57 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     app.ext.busyTarget = `plugin:${name}`;
     app.ext.pluginActionError = null;
     render();
+    let unlisten, codeDialog;
     try {
-      const res = await bridge.invoke("extensions", { request: { action: "plugin_login", name, method: 0 } });
-      app.ext.loginStates[name] = { logged_in: Boolean(res?.logged_in), expires: res?.expires ?? null };
+      const catalog = await bridge.invoke("extensions", { request: { action: "plugin_auth_methods", name } });
+      const ui = { t, escape, NO_AUTOFILL_ATTRS };
+      const login = await choosePluginLogin(name, catalog.providers, ui);
+      if (!login) return;
+      if (globalThis.__TAURI__?.event) {
+        unlisten = await globalThis.__TAURI__.event.listen("plugin-code-required", () => { codeDialog = requestPluginCode(ui); });
+      }
+      const res = await bridge.invoke("extensions", { request: { action: "plugin_login", name, ...login } });
+      app.ext.loginStates[name] = { provider: login.provider, logged_in: Boolean(res?.logged_in), expires: res?.expires ?? null };
     } catch (err) {
       app.ext.pluginActionError = String(err?.message ?? err);
+    } finally {
+      unlisten?.();
+      codeDialog?.remove();
+      app.ext.busyTarget = null;
+      render();
     }
-    app.ext.busyTarget = null;
-    render();
   }
 
-  async function runPluginConfigure(form) {
+  async function runPluginConfigure(form, clear) {
     const name = form.dataset.pluginConfigName;
     if (!name || app.ext.busyTarget) return;
     captureFormDrafts();
-    const draft = app.ext.configDrafts[name] ?? { key: "", value: "" };
-    const key = String(draft.key ?? "").trim();
-    const rawVal = String(draft.value ?? "").trim();
-    if (!key) {
+    const { mcp, provider, rows } = app.ext.configDrafts[name];
+    const options = Object.create(null);
+    const unset = [];
+    for (const row of rows) {
+      const key = row.key.trim();
+      if (!key) continue;
+      if (clear) { if (!mcp) unset.push(key); continue; }
+      const raw = row.value.trim();
+      try { options[key] = JSON.parse(raw); } catch { options[key] = raw; }
+    }
+    if (!Object.keys(options).length && !unset.length && !(clear && mcp)) {
       app.ext.configNotices[name] = { error: true, text: t("pluginConfigKeyRequired") };
       render();
       return;
     }
-    let parsedVal = rawVal;
-    try {
-      parsedVal = JSON.parse(rawVal);
-    } catch {}
-    const options = { [key]: parsedVal };
+    const request = { action: "plugin_configure", name, options };
+    if (!mcp) request.provider = provider.trim();
+    if (unset.length) request.unset = unset;
     app.ext.busyTarget = `plugin:${name}`;
     app.ext.configNotices[name] = null;
     render();
     try {
-      await bridge.invoke("extensions", { request: { action: "plugin_configure", name, options } });
+      const saved = await bridge.invoke("extensions", { request });
       app.ext.configNotices[name] = { error: false, text: t("pluginConfigSaved", { name }) };
       const row = (app.ext.data?.plugin_host?.plugins ?? []).find((p) => p.name === name);
-      if (row) row.configured = true;
+      if (row) row.configured = saved.configured;
     } catch (err) {
       app.ext.configNotices[name] = { error: true, text: extErrorText(err?.message ?? err) };
     }
@@ -2248,6 +2269,11 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       render();
     } else if (target.dataset.pluginLogin) {
       await runPluginLogin(target.dataset.pluginLogin);
+    } else if (target.dataset.pluginMore) {
+      captureFormDrafts();
+      app.ext.configDrafts[target.dataset.pluginMore].rows.push({});
+      app.skipDraftCapture = true;
+      render();
     } else if (target.dataset.pluginConfigToggle) {
       const pname = target.dataset.pluginConfigToggle;
       captureFormDrafts();
@@ -2462,7 +2488,9 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   }, true);
 
   root.addEventListener("change", async (event) => {
-    if (event.target.dataset.action === "locale") {
+    if (event.target.matches('[data-form="plugin-config"] [name="scope"]')) {
+      render();
+    } else if (event.target.dataset.action === "locale") {
       app.locale = event.target.value;
       saveLocale(app.locale, storage);
       if (app.notice?.kind === "ok") app.notice = null;
@@ -2507,7 +2535,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     if (form.dataset.form === "provider-create") return createProvider(form);
     if (form.dataset.form === "plugin-check") return runPluginCheck(new FormData(form).get("source"));
     if (form.dataset.form === "plugin-trust") return runPluginTrust(form);
-    if (form.dataset.form === "plugin-config") return runPluginConfigure(form);
+    if (form.dataset.form === "plugin-config") return runPluginConfigure(form, event.submitter?.value === "clear");
     if (form.dataset.form === "setup") return submitWizardSetup(form);
     const data = Object.fromEntries(new FormData(form));
     try {

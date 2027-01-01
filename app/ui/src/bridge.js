@@ -304,7 +304,7 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
         return {
           ok: true,
           executed: false,
-          source_kind: src.startsWith("https://github.com/") ? "github" : src.startsWith("/") || src.startsWith("./") ? "local" : "package",
+          source_kind: (src.startsWith("github:") || src.startsWith("https://github.com/")) ? "github" : src.startsWith("/") || src.startsWith("./") ? "local" : "package",
           package: cleanName,
           version: "1.0.0",
           entry: "index.ts",
@@ -337,6 +337,13 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
         if (existingIdx >= 0) ext.plugin_host.plugins[existingIdx] = entry;
         else ext.plugin_host.plugins.push(entry);
         return { ok: true, name, action: "trusted_disabled", status: "disabled" };
+      }
+      if (action === "plugin_auth_methods") {
+        const plugin = ext.plugin_host.plugins.find(p => p.name === request.name);
+        if (!plugin || plugin.status !== "enabled") throw "extPluginUnknown";
+        return { providers: plugin.providers ?? [{ provider: plugin.name, methods: [
+          { index: 0, type: "oauth", label: "OAuth", prompts: [] },
+        ] }] };
       }
       if (action === "plugin_login") {
         if (!ext.plugin_host?.supported) throw "extUnsupported";

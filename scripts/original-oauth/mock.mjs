@@ -16,7 +16,7 @@ globalThis.fetch = async (input, init) => {
   if (path.endsWith("/token/refresh")) {
     const denied = existsSync(join(fixture,"reject"))
     appendFileSync(join(fixture,"renewals"), denied ? "refused\n" : "renewed\n")
-    if (denied) return new Response("",{status:401})
+    if (denied) return Response.json({code:12153,message:"invalid_grant: revoked"},{status:401})
     return reply({accessToken:"demo-next",refreshToken:"demo-second",expiresIn:3600})
   }
   if (path.endsWith("/models")) return Response.json({data:[{id:"k3-agent",display_name:"K3",context_length:1000000}]})

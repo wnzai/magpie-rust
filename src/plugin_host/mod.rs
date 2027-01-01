@@ -116,12 +116,12 @@ pub(super) enum Command {
         #[arg(long)]
         middleware_entry: bool,
     },
-    /// Configure MCP tools or provider options for this approved version.
+    /// Configure MCP tools, provider options or runtime grants for this approved version.
     Configure {
         #[command(flatten)]
         plugin: Named,
         /// JSON object in a local file (64 KiB maximum). Replaces all MCP tool settings.
-        #[arg(long, required_unless_present_any = ["clear", "provider_option", "unset_provider_option"], conflicts_with = "clear")]
+        #[arg(long, required_unless_present_any = ["clear", "provider_option", "unset_provider_option", "env_allow", "unset_env_allow", "inherit_path"], conflicts_with = "clear")]
         file: Option<PathBuf>,
         /// Set PROVIDER.KEY=VALUE (JSON or plain string). Repeat to set more options.
         #[arg(long, value_name = "PROVIDER.KEY=VALUE")]
@@ -129,6 +129,15 @@ pub(super) enum Command {
         /// Remove a provider option. Applied after all assignments.
         #[arg(long, value_name = "PROVIDER.KEY")]
         unset_provider_option: Vec<String>,
+        /// Expose this host variable (including any secret) to trusted provider code. Repeatable.
+        #[arg(long, value_name = "KEY")]
+        env_allow: Vec<String>,
+        /// Revoke a host variable after additions. Repeatable.
+        #[arg(long, value_name = "KEY")]
+        unset_env_allow: Vec<String>,
+        /// Inherit host PATH. Risk: plugins can resolve and execute host programs.
+        #[arg(long)]
+        inherit_path: Option<bool>,
         /// Clear MCP tool settings only.
         #[arg(long)]
         clear: bool,
@@ -167,7 +176,7 @@ pub(super) enum Command {
     /// Manage explicit read-only skills:read authorization for a local plugin.
     #[command(subcommand)]
     Skills(skills::Command),
-    /// List sign-in method types from an enabled plugin without starting login.
+    /// Show sign-in method indices, types, labels and prompts without starting login.
     AuthMethods(Named),
     /// List configured accounts without revealing credentials.
     Accounts(Named),
@@ -236,12 +245,13 @@ impl Runtime {
                 "DYLD_",
                 "BUN_",
                 "NODE_",
-                "SSL_CERT_",
+                "SSL_",
                 "DENO_",
                 "PYTHON",
                 "RUST",
                 "CARGO",
-                "MAGPIE_",
+                "MAGPIE_RUST_",
+                "MAGPIE_PLUGIN_",
             ];
             if !matches!(name.as_bytes().first(), Some(b'A'..=b'Z' | b'_'))
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -249,6 +259,12 @@ impl Runtime {
                 || matches!(
                     name.as_str(),
                     "CURL_CA_BUNDLE"
+                        | "HTTPS_PROXY"
+                        | "HTTP_PROXY"
+                        | "ALL_PROXY"
+                        | "NO_PROXY"
+                        | "MAGPIE_KEY"
+                        | "MAGPIE_GATEWAY_KEY"
                         | "PATH"
                         | "HOME"
                         | "USERPROFILE"
@@ -470,22 +486,45 @@ fn edit_registry(path: &Path, command: Command, enable_on_trust: bool) -> Result
             clear,
             provider_option,
             unset_provider_option,
+            env_allow,
+            unset_env_allow,
+            inherit_path,
         } => {
             let row = entries
                 .get_mut(&plugin.name)
                 .ok_or("unknown local plugin")?;
             let options = file.as_deref().map(options::read).transpose()?;
-            if options.is_some() || !provider_option.is_empty() {
+            if options.is_some()
+                || !provider_option.is_empty()
+                || !env_allow.is_empty()
+                || inherit_path == Some(true)
+            {
                 row.approval.check(None)?;
+            }
+            let previous_runtime = row.runtime.clone();
+            for key in env_allow {
+                if !row.runtime.env_allow.contains(&key) {
+                    row.runtime.env_allow.push(key);
+                }
+            }
+            row.runtime.validate()?;
+            row.runtime
+                .env_allow
+                .retain(|key| !unset_env_allow.contains(key));
+            if let Some(inherit) = inherit_path {
+                row.runtime.inherit_path = inherit;
             }
             options::update(
                 &mut row.provider_options,
                 provider_option,
                 unset_provider_option,
             )?;
-            let changed = (clear || options.is_some()) && row.tool_options != options;
-            if changed {
+            let tools_changed = (clear || options.is_some()) && row.tool_options != options;
+            if tools_changed {
                 row.tool_options = options;
+            }
+            let changed = tools_changed || previous_runtime != row.runtime;
+            if changed {
                 row.generation = generation()?;
             }
             json!({"action":"configured","name":plugin.name,"configured":row.tool_options.is_some() || !row.provider_options.is_empty(),"restart_required":changed && row.enabled})
