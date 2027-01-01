@@ -5,7 +5,48 @@ use axum::{
     http::{HeaderMap, header},
 };
 use std::{io::Read, sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// One owned reservation per live buffer. Never queue while holding a
+/// prefix: competing partial uploads could otherwise deadlock each other.
+/// Dropping a guard returns the entire merged permit, including on abort.
+pub(crate) struct BodyRoomGuard {
+    room: Arc<Semaphore>,
+    held: Option<OwnedSemaphorePermit>,
+}
+
+impl BodyRoomGuard {
+    pub(crate) fn new(room: Arc<Semaphore>, held: Option<OwnedSemaphorePermit>) -> Self {
+        Self { room, held }
+    }
+
+    pub(crate) fn reserve(&mut self, size: usize) -> bool {
+        const BLOCK: usize = 64 * 1024;
+        let held = self
+            .held
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits);
+        if size < crate::BODY_ROOM_FREE as usize || size <= held {
+            return true;
+        }
+        let extra = size.next_multiple_of(BLOCK) - held;
+        let Ok(permit) = self.room.clone().try_acquire_many_owned(extra as u32) else {
+            return false;
+        };
+        match &mut self.held {
+            Some(current) => current.merge(permit),
+            None => self.held = Some(permit),
+        }
+        true
+    }
+    #[cfg(test)]
+    fn unlimited() -> Self {
+        Self::new(
+            Arc::new(Semaphore::new(crate::MAX_REQUEST_BYTES_CEILING as usize)),
+            None,
+        )
+    }
+}
 
 // Count active jobs as well as waiters. Even a full queue retains at most
 // two maximum-size wire bodies in total. Only active jobs allocate windows
@@ -31,11 +72,19 @@ impl Decoders {
         }
     }
 
-    pub(crate) async fn decode(
+    #[cfg(test)]
+    async fn decode(&self, encoding: Encoding, body: Bytes) -> Result<Bytes, DecodeError> {
+        self.decode_reserved(encoding, body, BodyRoomGuard::unlimited())
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) async fn decode_reserved(
         &self,
         encoding: Encoding,
         body: Bytes,
-    ) -> Result<Bytes, DecodeError> {
+        wire_room: BodyRoomGuard,
+    ) -> Result<(Bytes, BodyRoomGuard), DecodeError> {
         if body.len() > self.limit {
             return Err(DecodeError::Limit);
         }
@@ -61,8 +110,10 @@ impl Decoders {
         tokio::task::spawn_blocking(move || {
             // A disconnected client cannot free a running worker's budget
             // until the decoder stops at its next output chunk.
-            let _reservations = (admitted, bytes, slot);
-            decompress(encoding, &body, limit, &cancel)
+            let mut decoded_room = BodyRoomGuard::new(wire_room.room.clone(), None);
+            let _reservations = (admitted, bytes, slot, wire_room);
+            let output = decompress(encoding, &body, limit, &cancel, &mut decoded_room)?;
+            Ok((output, decoded_room))
         })
         .await
         .map_err(|_| DecodeError::Busy)?
@@ -71,6 +122,7 @@ impl Decoders {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum DecodeError {
+    Room(usize),
     Unsupported,
     Invalid,
     Limit,
@@ -109,6 +161,7 @@ fn decompress(
     input: &[u8],
     limit: usize,
     cancel: &tokio_util::sync::CancellationToken,
+    room: &mut BodyRoomGuard,
 ) -> Result<Bytes, DecodeError> {
     // The blocking pool may only start this job after its client has left.
     if cancel.is_cancelled() {
@@ -116,7 +169,12 @@ fn decompress(
     }
     if matches!(encoding, Encoding::Gzip) {
         // Read through EOF to validate the CRC and size of every member.
-        let out = read_bounded(flate2::bufread::MultiGzDecoder::new(input), limit, cancel)?;
+        let out = read_bounded(
+            flate2::bufread::MultiGzDecoder::new(input),
+            limit,
+            cancel,
+            room,
+        )?;
         return Ok(out.flatten().into());
     }
     // HTTP zstd uses an 8 MiB maximum window (RFC 9659). Only accept one
@@ -130,7 +188,7 @@ fn decompress(
     decoder
         .window_log_max(23)
         .map_err(|_| DecodeError::Invalid)?;
-    let out = read_bounded(&mut decoder, limit, cancel)?;
+    let out = read_bounded(&mut decoder, limit, cancel, room)?;
     if !decoder.finish().is_empty() {
         return Err(DecodeError::Invalid);
     }
@@ -141,6 +199,7 @@ fn read_bounded(
     mut decoder: impl Read,
     limit: usize,
     cancel: &tokio_util::sync::CancellationToken,
+    room: &mut BodyRoomGuard,
 ) -> Result<Segments, DecodeError> {
     let mut out = Segments::default();
     let mut chunk = [0; 16384];
@@ -154,6 +213,10 @@ fn read_bounded(
         }
         if n > limit - out.len() {
             return Err(DecodeError::Limit);
+        }
+        let size = out.len() + n;
+        if !room.reserve(size) && size > crate::BODY_ROOM_FREE as usize {
+            return Err(DecodeError::Room(size));
         }
         out.extend(&chunk[..n]);
     }
@@ -170,6 +233,7 @@ mod tests {
             input,
             limit,
             &tokio_util::sync::CancellationToken::new(),
+            &mut BodyRoomGuard::unlimited(),
         )
     }
 
@@ -185,6 +249,7 @@ mod tests {
                 bytes,
                 limit,
                 &tokio_util::sync::CancellationToken::new(),
+                &mut BodyRoomGuard::unlimited(),
             )
         };
         assert_eq!(decode(&wire, 8).unwrap().as_ref(), b"abcdabcd");
@@ -248,7 +313,13 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
         assert_eq!(
-            super::decompress(Encoding::Zstd, &frame(), 1024, &cancel),
+            super::decompress(
+                Encoding::Zstd,
+                &frame(),
+                1024,
+                &cancel,
+                &mut BodyRoomGuard::unlimited()
+            ),
             Err(DecodeError::Busy)
         );
     }
