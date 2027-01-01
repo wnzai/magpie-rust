@@ -251,15 +251,12 @@ async fn only_safe_errors_switch_and_failed_attempts_are_charged_as_errors() {
         assert_eq!(usage["pool"]["success"], 0);
         assert_eq!(usage["good"]["success"], 1);
         let single = g.send("pool/gpt-4o").await;
-        if code == 529 {
-            assert_eq!(single.status(), 529);
-            assert_eq!(single.text().await.unwrap(), body);
-        } else {
-            assert_eq!(single.status(), 502);
-            assert!(single.text().await.unwrap().contains(reason));
-        }
+        assert_eq!(single.status(), code);
+        assert_eq!(single.text().await.unwrap(), body);
         let status = g.status().await;
-        assert_eq!(status["usage_ledger"]["by_provider"]["pool"]["errors"], 2);
+        let pool = &status["usage_ledger"]["by_provider"]["pool"];
+        assert_eq!(pool["errors"], if code == 529 { 2 } else { 1 });
+        assert_eq!(pool["success"], if code == 529 { 0 } else { 1 });
     }
 }
 
@@ -268,11 +265,11 @@ async fn ordinary_503_refusals_and_valid_output_never_switch() {
     for (code, body, want) in [
         (503, OVER, 503),
         (529, REFUSAL, 529),
-        (200, REFUSAL, 400),
+        (200, REFUSAL, 200),
         (
             200,
             r#"{"type":"error","error":{"code":"context_length_exceeded"}}"#,
-            400,
+            200,
         ),
         (200, OK, 200),
         (200, r#"{"choices":[{}],"error":null}"#, 200),

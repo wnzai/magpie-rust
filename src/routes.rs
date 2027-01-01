@@ -1088,7 +1088,7 @@ impl ErrorSignals {
         self.context_words |= context_overflow(text);
     }
 
-    fn read_node(&mut self, node: &ErrorNode<'_>) {
+    fn read_codes(&mut self, node: &ErrorNode<'_>) -> bool {
         let mut node_has_quota = false;
         for code in node.all_codes() {
             let lower = code.trim().to_ascii_lowercase();
@@ -1109,6 +1109,10 @@ impl ErrorSignals {
             self.content_refusal |= refusal_code(code);
         }
         self.param_validation |= node.has_typed_param;
+        node_has_quota
+    }
+
+    fn read_messages(&mut self, node: &ErrorNode<'_>, node_has_quota: bool) {
         let has_invalid_prompt = node.all_codes().any(|c| c == "invalid_prompt");
         for message in &node.messages {
             let cleaned = cleaned_sentences(message);
@@ -1158,13 +1162,33 @@ pub(crate) fn wrapped_error_status(value: &Value) -> Option<axum::http::StatusCo
             return None;
         }
     }
-    let mut signals = ErrorSignals::default();
-    walk_error_tree(value, &mut |node| signals.read_node(node));
-    Some(if signals.request_error() {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::BAD_GATEWAY
-    })
+    // Prefer structured evidence across the whole envelope. A generic
+    // invalid_request_error needs no param, but a nested member code wins.
+    let mut codes = ErrorSignals::default();
+    let mut words = ErrorSignals::default();
+    walk_error_tree(value, &mut |node| {
+        let has_quota = codes.read_codes(node);
+        codes.param_validation |= node.all_codes().any(|code| {
+            matches!(
+                code.trim().to_ascii_lowercase().as_str(),
+                "invalid_request_error"
+                    | "invalid_request"
+                    | "invalid_value"
+                    | "invalid_argument"
+                    | "invalid_type"
+                    | "missing_required_parameter"
+                    | "unsupported_value"
+            )
+        });
+        words.read_messages(node, has_quota);
+    });
+    Some(
+        if !codes.member() && (codes.request_error() || words.request_error()) {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::BAD_GATEWAY
+        },
+    )
 }
 
 /// Everything the gateway decides from a bounded error body, read in one
@@ -1189,7 +1213,8 @@ pub(crate) fn read_error_body(body: &[u8]) -> ErrorReading {
     let json = serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok();
     for value in &values {
         walk_error_tree(value, &mut |node| {
-            signals.read_node(node);
+            let has_quota = signals.read_codes(node);
+            signals.read_messages(node, has_quota);
             if json {
                 for w in node.all_codes().chain(node.messages.iter().copied()) {
                     if !words.iter().any(|seen| seen == w) {
@@ -1474,6 +1499,8 @@ mod tests {
         for body in [
             json!({"type":"error","content":[]}),
             json!({"error":"overload"}),
+            json!({"error":{"type":"invalid_request_error","code":"rate_limit_exceeded"}}),
+            json!({"error":{"type":"overloaded_error","message":"context length exceeded"}}),
             json!({"error":{}}),
             json!({"error":{"code":"content_policy_violation","cause":{"code":"rate_limit_exceeded"}}}),
         ] {
@@ -1485,6 +1512,10 @@ mod tests {
         }
         for body in [
             json!({"error":{"detail":{"code":"content_policy_violation"}}}),
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"bad param"}}),
+            json!({"type":"error","code":"invalid_value","message":"service temporarily unavailable"}),
+            json!({"error":{"code":"invalid_request_error","message":"account suspended"}}),
+            json!({"error":{"type":"invalid_request_error","code":"invalid_value"}}),
             json!({"error":{"message":"context length exceeded","code":"context_length_exceeded"}}),
             json!({"error":{"code":"invalid_parameter","message":"third-party usage limit reached"}}),
         ] {
