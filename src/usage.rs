@@ -85,6 +85,7 @@ impl RawUsage {
             cache_write_1h,
             base_input,
             anthropic_cache_read,
+            incomplete: false,
             header_input: None,
             reported_write: self.cache_creation_input_tokens,
         }
@@ -118,6 +119,7 @@ impl RawGeminiUsage {
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct Tokens {
+    incomplete: bool,
     input: Option<u64>,
     output: Option<u64>,
     total: Option<u64>,
@@ -154,15 +156,92 @@ fn write_total(reported: Option<u64>, short: Option<u64>, hour: Option<u64>) -> 
 }
 
 impl Tokens {
+    pub(crate) fn merged(mut self, newer: Self) -> Self {
+        self.update(newer);
+        self
+    }
+
+    pub(crate) fn incomplete(mut self) -> Self {
+        self.incomplete = true;
+        self
+    }
+
+    pub(crate) fn usage_complete(self) -> bool {
+        !self.incomplete
+            && ((self.input.is_some() && self.output.is_some())
+                || (self.total == Some(0)
+                    && self.input.unwrap_or(0) == 0
+                    && self.output.unwrap_or(0) == 0))
+    }
+
+    /// Discard an unterminated last event. A frame may span transport chunks
+    /// or use several data lines. Counters are cumulative, never additive.
+    /// Transport EOF alone does not establish a final stream counter.
+    pub(crate) fn observe_failed_sse(&mut self, path: &str, bytes: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Event<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
+        let mut terminal = false;
+        let Ok(text) =
+            std::str::from_utf8(bytes).or_else(|e| std::str::from_utf8(&bytes[..e.valid_up_to()]))
+        else {
+            return false;
+        };
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut data = String::new();
+        for line in normalized.split_terminator('\n') {
+            if let Some(value) = line.strip_prefix("data:") {
+                data.push_str(value.trim_start_matches(' '));
+                data.push('\n');
+            } else if line.is_empty() && !data.is_empty() {
+                terminal = data.trim() == "[DONE]"
+                    || serde_json::from_str::<Event>(&data).is_ok_and(|event| {
+                        matches!(
+                            event.kind,
+                            "message_stop"
+                                | "response.completed"
+                                | "response.failed"
+                                | "response.incomplete"
+                                | "error"
+                        )
+                    });
+                if let Some(tokens) = Self::from_failed_json(path, data.as_bytes()) {
+                    self.update(tokens);
+                }
+                data.clear();
+            }
+        }
+        terminal && data.is_empty()
+    }
+
     // Only accept counters belonging to the outbound API. In particular,
     // total_tokens alone cannot establish the input/output price split.
     pub(crate) fn from_failed_json(path: &str, body: &[u8]) -> Option<Self> {
         #[derive(serde::Deserialize)]
-        struct ErrorBody {
-            usage: RawUsage,
+        struct Envelope {
+            usage: Option<RawUsage>,
         }
-        let usage = serde_json::from_slice::<ErrorBody>(body).ok()?.usage;
-        let mut reported = match path.split('?').next()? {
+        #[derive(serde::Deserialize)]
+        struct ErrorBody<'a> {
+            usage: Option<RawUsage>,
+            #[serde(borrow)]
+            message: Option<&'a serde_json::value::RawValue>,
+            #[serde(borrow)]
+            response: Option<&'a serde_json::value::RawValue>,
+        }
+        let path = path.split('?').next()?;
+        let error = serde_json::from_slice::<ErrorBody>(body).ok()?;
+        let usage = error.usage.or_else(|| {
+            let nested = match path {
+                "/v1/messages" => error.message?,
+                "/v1/responses" | "/responses" | "/v1/responses/compact" => error.response?,
+                _ => return None,
+            };
+            serde_json::from_str::<Envelope>(nested.get()).ok()?.usage
+        })?;
+        let mut reported = match path {
             "/v1/messages" => RawUsage {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
@@ -707,9 +786,7 @@ impl Report {
     pub fn observe(&mut self, chunk: &Chunk) {
         let chunk_bytes = chunk.bytes.len() as u64;
         self.output_bytes = self.output_bytes.saturating_add(chunk_bytes);
-        if self.status.is_success() {
-            self.tokens.update(chunk.tokens);
-        }
+        self.tokens.update(chunk.tokens);
         if let Some(guard) = &self.in_flight
             && chunk_bytes > 0
         {

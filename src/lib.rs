@@ -62,9 +62,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use bytes::BytesMut;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use futures_util::{Stream, StreamExt, pin_mut};
+use request_encoding::BodyRoomGuard;
 use reqwest::Url;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json, value::RawValue};
@@ -665,8 +665,8 @@ const BODY_ROOM_MAX_WAITERS: usize = 8;
 /// How often a waiting client's socket is looked at for a FIN or RST.
 const BODY_ROOM_PEER_CHECK: Duration = Duration::from_millis(50);
 
-enum RoomWait<'a> {
-    Taken(tokio::sync::SemaphorePermit<'a>),
+enum RoomWait {
+    Taken(tokio::sync::OwnedSemaphorePermit),
     /// Waited `wait`, or saw body bytes it may not wait behind.
     NoRoom,
     ClientGone,
@@ -677,16 +677,16 @@ enum RoomWait<'a> {
 /// is checked every `BODY_ROOM_PEER_CHECK`: a FIN or RST ends the wait and so
 /// frees its place in the queue for the ones behind it. Bytes on the socket
 /// hide a later FIN or RST; the wait then goes on only if `blind_ok`.
-async fn wait_for_body_room<'a>(
-    room: &'a tokio::sync::Semaphore,
+async fn wait_for_body_room(
+    room: &Arc<tokio::sync::Semaphore>,
     bytes: u32,
     wait: Duration,
     mut peer: Option<&http_server::PeerSocket>,
     blind_ok: bool,
     shutdown: &tokio_util::sync::CancellationToken,
-) -> RoomWait<'a> {
+) -> RoomWait {
     let deadline = tokio::time::sleep(wait);
-    let acquire = room.acquire_many(bytes);
+    let acquire = room.clone().acquire_many_owned(bytes);
     tokio::pin!(deadline, acquire);
     let mut check = tokio::time::interval(BODY_ROOM_PEER_CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -712,7 +712,7 @@ async fn wait_for_body_room<'a>(
 
 struct Gateway {
     plugins: plugin::Direct,
-    body_room: tokio::sync::Semaphore,
+    body_room: Arc<tokio::sync::Semaphore>,
     body_room_waiters: tokio::sync::Semaphore,
     decoders: request_encoding::Decoders,
     kimi_roles: Option<kimi_desktop::Roles>,
@@ -1244,7 +1244,9 @@ async fn serve(
     }));
     let state = Arc::new(Gateway {
         plugins: plugin::Direct::default(),
-        body_room: tokio::sync::Semaphore::new(body_room_bytes(config.max_request_bytes) as usize),
+        body_room: Arc::new(tokio::sync::Semaphore::new(
+            body_room_bytes(config.max_request_bytes) as usize,
+        )),
         body_room_waiters: tokio::sync::Semaphore::new(BODY_ROOM_MAX_WAITERS),
         decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
         kimi_roles,
@@ -1847,6 +1849,7 @@ const GATEWAY_UA: &str = concat!("magpie-rust/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug)]
 enum RequestBodyError {
+    Busy(usize),
     Limit,
     Read,
     Timeout,
@@ -1856,9 +1859,13 @@ enum RequestBodyError {
 /// per-frame idle timer, so a client that advertises a larger body and then
 /// stalls gets a 408 and is disconnected, while a slow upload that keeps
 /// making progress still finishes.
-async fn read_request_body(body: Body, limit: usize) -> Result<Bytes, RequestBodyError> {
+async fn read_request_body(
+    body: Body,
+    limit: usize,
+    room: &mut BodyRoomGuard,
+) -> Result<Bytes, RequestBodyError> {
     let mut stream = body.into_data_stream();
-    let mut out = BytesMut::new();
+    let mut out = decompress::Segments::default();
     while let Some(frame) = stream.next().await {
         let chunk = frame.map_err(|err| {
             if http_server::is_client_read_timeout(&err) {
@@ -1870,20 +1877,25 @@ async fn read_request_body(body: Body, limit: usize) -> Result<Bytes, RequestBod
         if chunk.len() > limit.saturating_sub(out.len()) {
             return Err(RequestBodyError::Limit);
         }
+        let size = out.len() + chunk.len();
+        if !room.reserve(size) && size > BODY_ROOM_FREE as usize {
+            return Err(RequestBodyError::Busy(size));
+        }
         // A length hint alone cannot rule out a late error or another frame.
         if out.is_empty() && http_body::Body::is_end_stream(&stream) {
             return Ok(chunk);
         }
-        out.extend_from_slice(&chunk);
+        out.extend(&chunk);
     }
-    Ok(out.freeze())
+    Ok(out.flatten().into())
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn single_frame_reuses_storage_and_checks_trailing_frames() {
     let frame = Bytes::from(vec![42; 4096]);
-    let received = read_request_body(Body::from(frame.clone()), frame.len())
+    let mut room = BodyRoomGuard::new(Arc::new(tokio::sync::Semaphore::new(0)), None);
+    let received = read_request_body(Body::from(frame.clone()), frame.len(), &mut room)
         .await
         .unwrap();
     assert_eq!(received.as_ptr(), frame.as_ptr());
@@ -1895,7 +1907,7 @@ async fn single_frame_reuses_storage_and_checks_trailing_frames() {
     ];
     let body = Body::from_stream(futures_util::stream::iter(frames));
     assert!(matches!(
-        read_request_body(body, frame.len()).await,
+        read_request_body(body, frame.len(), &mut room).await,
         Err(RequestBodyError::Read)
     ));
 }
@@ -4173,26 +4185,53 @@ fn is_json_media_type(media_type: &str) -> bool {
     media_type == "application/json" || media_type.ends_with("+json")
 }
 
-/// Called only after deciding to discard the response. Quota classification
-/// replays its bounded peek as a ready body. Never wait for another frame
-/// (including EOF) on a retry, even when Content-Length looks small.
-fn failed_attempt_usage(mut response: reqwest::Response, path: &str) -> Option<usage::Tokens> {
+// Keep the wrapped-refusal check on retryable 5xx JSON, but do not
+// let a stalled error body consume the normal upstream timeout.
+fn classification_timeout(status: u16, timeout_secs: u64) -> Duration {
+    let timeout = Duration::from_secs(timeout_secs);
+    if (500..600).contains(&status) {
+        timeout.min(Duration::from_millis(150))
+    } else {
+        timeout
+    }
+}
+
+/// Only poll ready data on a discarded retry. Routing replays its peek as
+/// the first chunk. Trust JSON only at EOF, SSE only at event boundaries.
+fn failed_attempt_usage(mut response: reqwest::Response, path: &str) -> usage::Tokens {
     use futures_util::FutureExt;
-    if !is_json_media_type(&response_media_type(response.headers()))
-        || response
-            .content_length()
-            .is_some_and(|n| n > routes::MAX_ERROR_PEEK_BYTES as u64)
-    {
-        return None;
+    let mut tokens = usage::Tokens::from_headers(response.headers());
+    let media = response_media_type(response.headers());
+    let sse = media == "text/event-stream";
+    if !sse && !is_json_media_type(&media) {
+        return tokens;
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().now_or_never()?.ok()? {
-        if chunk.is_empty() || chunk.len() > routes::MAX_ERROR_PEEK_BYTES - bytes.len() {
-            return None;
+    let complete = loop {
+        match response.chunk().now_or_never() {
+            Some(Ok(None)) => break true,
+            Some(Ok(Some(chunk))) if !chunk.is_empty() => {
+                let take = chunk.len().min(routes::MAX_ERROR_PEEK_BYTES - bytes.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if take != chunk.len() {
+                    break false;
+                }
+            }
+            _ => break false,
         }
-        bytes.extend_from_slice(&chunk);
+    };
+    if sse {
+        if !tokens.observe_failed_sse(path, &bytes) {
+            return tokens.incomplete();
+        }
+    } else if complete && let Some(body) = usage::Tokens::from_failed_json(path, &bytes) {
+        tokens.update(body);
     }
-    usage::Tokens::from_failed_json(path, &bytes)
+    if complete {
+        tokens
+    } else {
+        tokens.incomplete()
+    }
 }
 
 enum ValidatedJson {
@@ -4299,6 +4338,7 @@ fn all_accounts_in_cooldown_response(
 #[allow(clippy::too_many_arguments)]
 fn record_upstream_body_failure(
     state: &Gateway,
+    tokens: usage::Tokens,
     method: &Method,
     route: &str,
     estimate: u64,
@@ -4320,19 +4360,16 @@ fn record_upstream_body_failure(
 ) -> Response {
     let duration_ms = req_started.elapsed().as_secs_f64() * 1000.0;
     ledger_ctx.ttfb_ms = Some((duration_ms * 1000.0).round() / 1000.0);
-    state.usage_ledger.record_completion_detailed(
+    state.usage_ledger.record_reported_completion(
         &ledger_ctx,
         StatusCode::BAD_GATEWAY.as_u16(),
         true,
         0,
-        None,
-        None,
-        None,
-        None,
-        Some(duration_ms),
+        tokens,
+        duration_ms,
     );
     if let Some(t) = ticket {
-        state.tasks.record_output(t, 0, usage::Tokens::default());
+        state.tasks.record_output(t, 0, tokens);
     }
     let mut flags = Vec::new();
     if did_failover {
@@ -4913,7 +4950,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let mut body_permit = None;
     if let Some(size) = declared.filter(|size| encoding.is_none() && *size >= BODY_ROOM_FREE) {
         let room = &state.body_room;
-        body_permit = room.try_acquire_many(size as u32).ok();
+        body_permit = room.clone().try_acquire_many_owned(size as u32).ok();
         // Wait only before reading. Do not retain decoded or chunked
         // bodies in this queue or delay an already exhausted task. A
         // client waiting for 100 Continue sends nothing more until let in,
@@ -4964,11 +5001,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
             }
         }
-        if body_permit.is_none() && expects_continue {
+        if body_permit.is_none() && (expects_continue || size > BODY_ROOM_FREE) {
             return busy_response(size);
         }
     }
-    let body = match read_request_body(body, limit as usize).await {
+    let mut room = BodyRoomGuard::new(state.body_room.clone(), body_permit);
+    let body = match read_request_body(body, limit as usize, &mut room).await {
+        Err(RequestBodyError::Busy(size)) => return busy_response(size as u64),
         Ok(body) => body,
         Err(RequestBodyError::Limit) => {
             return body_failure(
@@ -5003,8 +5042,15 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     }
     let body = if let Some(encoding) = encoding {
         use request_encoding::DecodeError;
-        let decoded = match state.decoders.decode(encoding, body).await {
-            Ok(bytes) => bytes,
+        if !room.reserve(body.len()) {
+            return busy_response(body.len() as u64);
+        }
+        let decoded = match state.decoders.decode_reserved(encoding, body, room).await {
+            Ok((bytes, decoded_room)) => {
+                room = decoded_room;
+                bytes
+            }
+            Err(DecodeError::Room(size)) => return busy_response(size as u64),
             Err(DecodeError::Limit) => {
                 return body_failure(
                     route,
@@ -5038,12 +5084,17 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         body
     };
     let estimate = body.len() as u64;
-    // Compressed and chunked uploads need the actual decoded length.
-    // Keep any reservation until the handler returns, including retries.
-    if body_permit.is_none() && estimate >= BODY_ROOM_FREE {
-        body_permit = state.body_room.try_acquire_many(estimate as u32).ok();
+    // At exactly the free-prefix boundary preserve syntax errors for eager
+    // uploads. Never build a JSON tree, count tokens or dispatch without room.
+    if !room.reserve(body.len()) {
+        if json_upload
+            && restricted.is_none()
+            && let Err(err) = serde_json::from_slice::<serde::de::IgnoredAny>(&body)
+        {
+            return invalid_json_failure("invalid_request_json", err.to_string(), estimate);
+        }
+        return busy_response(estimate);
     }
-    let busy = estimate >= BODY_ROOM_FREE && body_permit.is_none();
     let privacy_on = state.privacy_enabled(&reg_snap);
     let gemini_route = gemini::parse_route(route);
     let provider_route = json_upload || (parts.method == Method::POST && gemini_route.is_some());
@@ -5072,11 +5123,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
     }
     if route == "/v1/messages/count_tokens" {
-        let response = count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
-        if busy && response.status().is_success() {
-            return request_busy(route, "request_body_busy", body_room_bytes(limit));
-        }
-        return response;
+        return count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
     }
     let body = if let Some(agent @ ("kimi-primary" | "kimi-secondary")) = path_agent
         && route == "/v1/chat/completions"
@@ -5253,10 +5300,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             0,
             "request",
         );
-    }
-    // Reject before invoking any external middleware or mutating the ledger.
-    if busy {
-        return busy_response(estimate);
     }
     let middleware = state.middleware.as_ref().filter(|binding| {
         parts.method == Method::POST
@@ -6380,6 +6423,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         if response.status().is_redirection() {
                             return record_upstream_body_failure(
                                 &state,
+                                usage::Tokens::from_headers(response.headers()).incomplete(),
                                 &parts.method,
                                 route,
                                 estimate,
@@ -6458,7 +6502,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     did_failover = true;
                                     last_failover_from = Some(cand_provider_name.clone());
                                     last_failover_reason = Some("oauth_refresh_failed".to_owned());
-                                    state.usage_ledger.record_failover(&cand_ctx, 401);
+                                    state.usage_ledger.record_failover_usage(
+                                        &cand_ctx,
+                                        401,
+                                        failed_attempt_usage(response, &cand_path),
+                                    );
                                     routes::History::change_named(
                                         &state.history,
                                         &cand_target,
@@ -6474,13 +6522,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     oauth_refreshed_for_idx = false;
                                     continue;
                                 }
-                                state.usage_ledger.record_completion(
+                                state.usage_ledger.record_reported_completion(
                                     &cand_ctx,
                                     StatusCode::UNAUTHORIZED.as_u16(),
                                     true,
                                     0,
-                                    None,
-                                    None,
+                                    failed_attempt_usage(response, &cand_path),
+                                    req_started.elapsed().as_secs_f64() * 1000.0,
                                 );
                                 log(
                                     route,
@@ -6629,7 +6677,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             let (response, reason) = routes::classify_for_failover(
                                 response,
                                 next_is_same_provider_key || subscription_failover || direct,
-                                Duration::from_secs(timeout_secs),
+                                if allow_5xx_replay || subscription_failover || status_code == 529 {
+                                    classification_timeout(status_code, timeout_secs)
+                                } else {
+                                    Duration::from_secs(timeout_secs)
+                                },
                             )
                             .await;
                             (response, reason, false)
@@ -6744,7 +6796,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             state.usage_ledger.record_failover_usage(
                                 &cand_ctx,
                                 status_code,
-                                failed_attempt_usage(response, &cand_path).unwrap_or_default(),
+                                failed_attempt_usage(response, &cand_path),
                             );
                             let from_label = match cand_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
@@ -6845,7 +6897,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             && allow_5xx_replay
                         {
                             did_failover = true;
-                            state.usage_ledger.record_failover(&cand_ctx, 502);
+                            state.usage_ledger.record_failover_usage(
+                                &cand_ctx,
+                                502,
+                                usage::Tokens::from_headers(response.headers()).incomplete(),
+                            );
                             let from_label = match cand_key_slot {
                                 Some((slot, total)) if next_is_same_provider_key => {
                                     format!("{cand_provider_name}#key{slot}/{total}")
@@ -6891,6 +6947,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         }
                         return record_upstream_body_failure(
                             &state,
+                            usage::Tokens::from_headers(response.headers()).incomplete(),
                             &parts.method,
                             route,
                             estimate,
@@ -6986,7 +7043,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         && allow_5xx_replay
                                     {
                                         did_failover = true;
-                                        state.usage_ledger.record_failover(&cand_ctx, 502);
+                                        state.usage_ledger.record_failover_usage(
+                                            &cand_ctx,
+                                            502,
+                                            usage::Tokens::from_headers(&resp_headers)
+                                                .merged(upstream_tokens),
+                                        );
                                         let from_label = match cand_key_slot {
                                             Some((slot, total)) if next_is_same_provider_key => {
                                                 format!("{cand_provider_name}#key{slot}/{total}")
@@ -7034,6 +7096,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     }
                                     return record_upstream_body_failure(
                                         &state,
+                                        usage::Tokens::from_headers(&resp_headers)
+                                            .merged(upstream_tokens),
                                         &parts.method,
                                         route,
                                         estimate,
@@ -7099,7 +7163,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         );
                                     }
                                     did_failover = true;
-                                    state.usage_ledger.record_failover(&cand_ctx, 502);
+                                    state.usage_ledger.record_failover_usage(
+                                        &cand_ctx,
+                                        502,
+                                        usage::Tokens::from_headers(&resp_headers).incomplete(),
+                                    );
                                     let from_label = match cand_key_slot {
                                         Some((slot, total)) if next_is_same_provider_key => {
                                             format!("{cand_provider_name}#key{slot}/{total}")
@@ -7145,6 +7213,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 return record_upstream_body_failure(
                                     &state,
+                                    usage::Tokens::from_headers(&resp_headers).incomplete(),
                                     &parts.method,
                                     route,
                                     estimate,
@@ -7818,7 +7887,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     );
                     let status_code = response.status().as_u16();
                     let (response, reason) = if (replay || status_code == 529) && next.is_some() {
-                        routes::classify(response, Duration::from_secs(timeout_secs)).await
+                        routes::classify(
+                            response,
+                            classification_timeout(status_code, timeout_secs),
+                        )
+                        .await
                     } else {
                         (response, None)
                     };
@@ -7844,7 +7917,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         state.usage_ledger.record_failover_usage(
                             &ctx,
                             status_code,
-                            failed_attempt_usage(response, req_path).unwrap_or_default(),
+                            failed_attempt_usage(response, req_path),
                         );
                         routes::History::change(&state.history, target, next, reason);
                         match next_usable.unwrap().0 {
@@ -7901,7 +7974,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             did_failover = true;
                             last_failover_from = Some(origin.clone());
                             last_failover_reason = Some(reason.to_owned());
-                            state.usage_ledger.record_failover(&legacy_ctx, 502);
+                            state.usage_ledger.record_failover_usage(
+                                &legacy_ctx,
+                                502,
+                                usage::Tokens::from_headers(response.headers()).incomplete(),
+                            );
                             routes::History::change(&state.history, target, next, reason);
                             match next_usable.unwrap().0 {
                                 LegacyNext::Target(next_i) => {
@@ -7923,6 +8000,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         }
                         return record_upstream_body_failure(
                             &state,
+                            usage::Tokens::from_headers(response.headers()).incomplete(),
                             &parts.method,
                             route,
                             estimate,
@@ -8028,7 +8106,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         did_failover = true;
                                         last_failover_from = Some(origin.clone());
                                         last_failover_reason = Some(reason.to_owned());
-                                        state.usage_ledger.record_failover(&legacy_ctx(), 502);
+                                        state.usage_ledger.record_failover_usage(
+                                            &legacy_ctx(),
+                                            502,
+                                            usage::Tokens::from_headers(&resp_headers)
+                                                .merged(upstream_tokens),
+                                        );
                                         routes::History::change(
                                             &state.history,
                                             target,
@@ -8055,6 +8138,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     }
                                     return record_upstream_body_failure(
                                         &state,
+                                        usage::Tokens::from_headers(&resp_headers)
+                                            .merged(upstream_tokens),
                                         &parts.method,
                                         route,
                                         estimate,
@@ -8107,7 +8192,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     did_failover = true;
                                     last_failover_from = Some(origin.clone());
                                     last_failover_reason = Some(reason.to_owned());
-                                    state.usage_ledger.record_failover(&legacy_ctx(), 502);
+                                    state.usage_ledger.record_failover_usage(
+                                        &legacy_ctx(),
+                                        502,
+                                        usage::Tokens::from_headers(&resp_headers).incomplete(),
+                                    );
                                     routes::History::change(&state.history, target, next, reason);
                                     match next_usable.unwrap().0 {
                                         LegacyNext::Target(next_i) => {
@@ -8129,6 +8218,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 return record_upstream_body_failure(
                                     &state,
+                                    usage::Tokens::from_headers(&resp_headers).incomplete(),
                                     &parts.method,
                                     route,
                                     estimate,
@@ -8372,6 +8462,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 if media_type != "text/event-stream" {
                     let recorded = record_upstream_body_failure(
                         &state,
+                        usage::Tokens::from_headers(&resp_headers).merged(upstream_tokens),
                         &parts.method,
                         route,
                         estimate,
@@ -8536,6 +8627,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             {
                 let recorded = record_upstream_body_failure(
                     &state,
+                    header_tokens.incomplete(),
                     &parts.method,
                     route,
                     estimate,
@@ -8567,6 +8659,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if middleware.is_some() && status.is_success() && !(event_worker.is_some() && is_sse) {
                 return record_upstream_body_failure(
                     &state,
+                    header_tokens.incomplete(),
                     &parts.method,
                     route,
                     estimate,
@@ -8617,7 +8710,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     .ok()
                     .and_then(Result::ok)
                 };
-                let mut tokens = usage::Tokens::default();
+                let mut tokens = header_tokens.incomplete();
                 if (status.is_client_error() || status.is_server_error())
                     && let Some(body) = error_body.as_deref()
                 {
@@ -8710,6 +8803,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 let Ok(collected) = collected else {
                     return record_upstream_body_failure(
                         &state,
+                        header_tokens.incomplete(),
                         &parts.method,
                         original_route,
                         estimate,
@@ -8740,6 +8834,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     else {
                         return record_upstream_body_failure(
                             &state,
+                            header_tokens.merged(upstream_tokens),
                             &parts.method,
                             original_route,
                             estimate,
@@ -9218,11 +9313,11 @@ mod failed_attempt_tests {
         let json = br#"{"usage":{"input_tokens":4,"total_tokens":30}}"#;
         let first = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(json))]);
         let pending = reqwest::Body::wrap_stream(first.chain(stream::pending()));
-        assert!(failed_attempt_usage(error(pending), "/v1/messages").is_none());
+        assert!(failed_attempt_usage(error(pending), "/v1/messages").is_empty());
         let mut padded = json.to_vec();
         padded.resize(routes::MAX_ERROR_PEEK_BYTES + 1, b' ');
-        assert!(failed_attempt_usage(error(padded.into()), "/v1/messages").is_none());
-        let tokens = failed_attempt_usage(error(json.to_vec().into()), "/v1/responses").unwrap();
+        assert!(failed_attempt_usage(error(padded.into()), "/v1/messages").is_empty());
+        let tokens = failed_attempt_usage(error(json.to_vec().into()), "/v1/responses");
         assert_eq!(tokens.input(), Some(4));
         assert_eq!(tokens.total(), Some(30));
         assert_eq!(tokens.output(), None);

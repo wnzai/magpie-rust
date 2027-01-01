@@ -143,6 +143,11 @@ pub struct Bucket {
     pub status_429: u64,
     pub status_503: u64,
     pub failovers: u64,
+    // Old rows carry neither flag and cannot establish a measured zero.
+    #[serde(default)]
+    pub failed_usage_unknown: u64,
+    #[serde(default)]
+    pub failed_usage_zero: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     #[serde(default)]
@@ -203,6 +208,14 @@ impl Bucket {
             self.success = self.success.saturating_add(1);
         } else {
             self.errors = self.errors.saturating_add(1);
+            if !record.usage_complete() {
+                self.failed_usage_unknown = self.failed_usage_unknown.saturating_add(1);
+            } else if ev.input_tokens == 0
+                && ev.output_tokens == 0
+                && ev.reported_total_tokens.unwrap_or(0) == 0
+            {
+                self.failed_usage_zero = self.failed_usage_zero.saturating_add(1);
+            }
         }
         if ev.status == 429 {
             self.status_429 = self.status_429.saturating_add(1);
@@ -249,6 +262,12 @@ impl Bucket {
         self.status_429 = self.status_429.saturating_add(other.status_429);
         self.status_503 = self.status_503.saturating_add(other.status_503);
         self.failovers = self.failovers.saturating_add(other.failovers);
+        self.failed_usage_unknown = self
+            .failed_usage_unknown
+            .saturating_add(other.failed_usage_unknown);
+        self.failed_usage_zero = self
+            .failed_usage_zero
+            .saturating_add(other.failed_usage_zero);
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_tokens = self
@@ -414,6 +433,17 @@ impl LedgerSnapshot {
     }
 }
 
+// A disconnected stream may contain provisional counters. Preserve the
+// evidence without turning them into a final charge or a task estimate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ObservedUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+}
+
 // A single field list keeps the page projection and the extended JSONL row in sync.
 // Deserialize the row directly: serde(flatten) buffers maps and rejects u128 timestamps.
 macro_rules! usage_event_fields {
@@ -425,6 +455,12 @@ macro_rules! usage_event_fields {
 
         #[derive(Deserialize)]
         struct LedgerRow {
+            #[serde(default)]
+            observed_usage: Option<ObservedUsage>,
+            #[serde(default)]
+            usage_reported: bool,
+            #[serde(default)]
+            usage_complete: bool,
             $( $(#[$attr])* $field: $ty, )*
             #[serde(default)]
             cache_write_1h_tokens: u64,
@@ -433,6 +469,9 @@ macro_rules! usage_event_fields {
         impl From<LedgerRow> for LedgerEvent {
             fn from(row: LedgerRow) -> Self {
                 Self {
+                    observed_usage: row.observed_usage,
+                    usage_reported: row.usage_reported,
+                    usage_complete: row.usage_complete,
                     cache_write_1h_tokens: row.cache_write_1h_tokens.min(row.cache_write_tokens),
                     event: UsageEvent { $( $field: row.$field, )* },
                 }
@@ -496,6 +535,10 @@ fn is_zero(value: &u64) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "LedgerRow")]
 pub(crate) struct LedgerEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_usage: Option<ObservedUsage>,
+    usage_reported: bool,
+    usage_complete: bool,
     #[serde(flatten)]
     event: UsageEvent,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -510,6 +553,9 @@ impl std::ops::Deref for LedgerEvent {
 }
 
 pub(crate) trait EventView {
+    fn usage_complete(&self) -> bool {
+        false
+    }
     fn parts(&self) -> (&UsageEvent, u64);
 }
 impl EventView for UsageEvent {
@@ -518,11 +564,17 @@ impl EventView for UsageEvent {
     }
 }
 impl EventView for LedgerEvent {
+    fn usage_complete(&self) -> bool {
+        self.usage_reported && self.usage_complete
+    }
     fn parts(&self) -> (&UsageEvent, u64) {
         (&self.event, self.cache_write_1h_tokens)
     }
 }
 impl EventView for Arc<LedgerEvent> {
+    fn usage_complete(&self) -> bool {
+        self.as_ref().usage_complete()
+    }
     fn parts(&self) -> (&UsageEvent, u64) {
         self.as_ref().parts()
     }
@@ -2223,7 +2275,18 @@ impl UsageLedger {
             ttfb_ms: ctx.ttfb_ms,
             duration_ms,
         };
+        let usage_reported = !tokens.is_empty();
+        let usage_complete = keep_reported && tokens.usage_complete();
         self.record_event(LedgerEvent {
+            observed_usage: (usage_reported && !usage_complete).then(|| ObservedUsage {
+                input_tokens: tokens.input(),
+                output_tokens: tokens.output(),
+                total_tokens: tokens.total(),
+                cache_read_tokens: tokens.cache_read(),
+                cache_write_tokens: tokens.cache_write(),
+            }),
+            usage_reported,
+            usage_complete,
             event: ev,
             cache_write_1h_tokens,
         });
@@ -5407,6 +5470,42 @@ mod tests {
         assert_eq!(totals.total_tokens(), 0);
         assert_eq!(totals.estimated_requests, 0);
         assert_eq!(totals.cost_usd, 0.0);
+    }
+
+    #[test]
+    fn truncated_stream_preserves_provisional_counters_without_final_charges() {
+        use crate::usage::{Chunk, Report, Tokens};
+        let ledger = Arc::new(UsageLedger::open(None));
+        let ctx = test_ctx("anthropic", None, "claude", None, None, None);
+        let mut report = Report::new(
+            "/v1/messages",
+            axum::http::StatusCode::OK,
+            None,
+            None,
+            false,
+        )
+        .with_usage_ledger(
+            ledger.clone(),
+            ctx,
+            Tokens::from_counts(Some(11), None, None, None),
+        );
+        let mut frame = Chunk::from(axum::body::Bytes::from_static(b"data: {}\n\n"));
+        frame.tokens = Tokens::from_counts(None, Some(3), None, None);
+        report.observe(&frame);
+        report.failed();
+        drop(report);
+        let totals = ledger.snapshot().totals;
+        assert_eq!(totals.failed_usage_unknown, 1);
+        assert_eq!(totals.failed_usage_zero, 0);
+        assert_eq!(totals.total_tokens(), 0);
+        let state = ledger.lock_synced(false);
+        let event = state.window_events.since(0).next().unwrap();
+        assert!(event.usage_reported && !event.usage_complete);
+        let observed = event.observed_usage.as_ref().unwrap();
+        assert_eq!(
+            (observed.input_tokens, observed.output_tokens),
+            (Some(11), Some(3))
+        );
     }
 
     #[test]
