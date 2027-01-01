@@ -251,41 +251,43 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
   };
   const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
   // Composite foreground and background through every ancestor's background, opacity, and grayscale filter.
+  // Stops searching for further backdrop colors once an opaque solid surface is reached, while still
+  // folding every outer ancestor's opacity and grayscale filter up to document.documentElement.
   const effectiveColors = el => {
     const chain = [];
+    let hasOpaqueSurface = false;
     for (let n = el; n; n = n.parentElement) {
       const cs = getComputedStyle(n);
-      if (cs.backgroundImage && cs.backgroundImage !== "none" && !cs.backgroundImage.startsWith("url")) return null;
-      chain.push({ cs, bg: parse(cs.backgroundColor), op: Math.max(0, Math.min(1, Number(cs.opacity))), gray: grayAmount(cs) });
-      if (n === document.body) break;
+      const bg = parse(cs.backgroundColor);
+      const hasGradient = Boolean(cs.backgroundImage && cs.backgroundImage !== "none" && !cs.backgroundImage.startsWith("url"));
+      const solidBg = Boolean(bg && bg.a >= 0.999);
+      if (hasGradient && !hasOpaqueSurface && !solidBg) return null;
+      if (solidBg) hasOpaqueSurface = true;
+      chain.push({
+        bg: bg && bg.a > 0 ? bg : null,
+        op: Math.max(0, Math.min(1, Number(cs.opacity))),
+        gray: grayAmount(cs),
+      });
     }
     chain.reverse();
     const rootBg = parse(getComputedStyle(document.body).backgroundColor);
     const pageBase = rootBg && rootBg.a >= 1 ? rootBg : { r: 255, g: 255, b: 255, a: 1 };
     const fgRaw = parse(getComputedStyle(el).color);
     if (!fgRaw || fgRaw.a === 0) return null;
-    // Compute backdrop behind each node, then fold inner fg/bg outward across any opacity/grayscale group.
-    const backdrops = [];
-    let cur = pageBase;
-    for (const step of chain) {
-      backdrops.push(cur);
-      if (step.bg && step.bg.a > 0) {
-        const effBg = applyGray(step.bg, step.gray);
-        cur = blend({ ...effBg, a: effBg.a * step.op }, cur);
-      }
-    }
-    let bg = cur;
-    let fg = blend(fgRaw, cur);
-    // Re-composite from the innermost opacity/filter ancestor outward onto its backdrop.
-    // First compute local un-dimmed surface inside each opacity/filter boundary, then blend outward.
+    // Track exact composited backdrop behind each opacity/filter group, then fold local fg/bg outward.
+    let composited = pageBase;
     let localBg = pageBase;
-    let groupStack = [];
-    for (let i = 0; i < chain.length; i++) {
-      const step = chain[i];
+    const groupStack = [];
+    for (const step of chain) {
       if (step.op < 1 || step.gray > 0) {
-        groupStack.push({ backdrop: localBg, op: step.op, gray: step.gray });
+        groupStack.push({ backdrop: composited, op: step.op, gray: step.gray });
+        localBg = composited;
       }
-      if (step.bg && step.bg.a > 0) localBg = blend(step.bg, localBg);
+      if (step.bg) {
+        localBg = blend(step.bg, localBg);
+        const effBg = applyGray(step.bg, step.gray);
+        composited = blend({ ...effBg, a: effBg.a * step.op }, composited);
+      }
     }
     let compBg = localBg;
     let compFg = blend(fgRaw, localBg);
@@ -294,9 +296,7 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
       compBg = blend({ ...applyGray(compBg, g.gray), a: g.op }, g.backdrop);
       compFg = blend({ ...applyGray(compFg, g.gray), a: g.op }, g.backdrop);
     }
-    fg = compFg;
-    bg = compBg;
-    return { fg, bg };
+    return { fg: compFg, bg: compBg };
   };
   const visible = el => {
     const r = el.getBoundingClientRect();
@@ -311,6 +311,7 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
   let minimum = 21;
   const contrast = [];
   let checked = 0;
+  let stageChecked = 0;
   const seen = new Set();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
@@ -318,12 +319,13 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     if (!node.textContent.trim()) continue;
     const el = node.parentElement;
     if (!el || seen.has(el) || ["SCRIPT", "STYLE", "NOSCRIPT", "OPTION"].includes(el.tagName)) continue;
+    if (el.closest("svg") || el.closest(".flow-box .flow-svg")) continue;
     seen.add(el);
     if (!visible(el)) continue;
-    const cs = getComputedStyle(el);
     const colors = effectiveColors(el);
     if (!colors) continue;
     checked++;
+    if (el.closest("#live-demo .win-dimmable")) stageChecked++;
     const r = ratio(colors.fg, colors.bg);
     const need = 4.5;
     minimum = Math.min(minimum, r);
@@ -372,6 +374,7 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     contrast,
     minimum,
     contrastChecked: checked,
+    stageChecked,
     paletteHits: [...paletteHits],
     taps,
     xss: window.__xss !== undefined,
@@ -827,7 +830,18 @@ async function auditSiteInteractions(browser, siteUrl) {
       const pausedMetrics = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: null });
       const dimmableCheck = await page.evaluate(() => {
         const dim = document.querySelector(".win-dimmable");
-        const cs = dim ? getComputedStyle(dim) : null;
+        let accOpacity = dim ? 1 : 0;
+        let maxGray = 0;
+        for (let n = dim; n; n = n.parentElement) {
+          const cs = getComputedStyle(n);
+          accOpacity *= Math.max(0, Math.min(1, Number(cs.opacity)));
+          const gm = cs.filter && cs.filter.match(/grayscale\(([^)]+)\)/);
+          if (gm) {
+            const raw = gm[1].trim();
+            const gv = raw.endsWith("%") ? parseFloat(raw) / 100 : parseFloat(raw);
+            if (Number.isFinite(gv)) maxGray = Math.max(maxGray, gv);
+          }
+        }
         const chip = document.querySelector(".pause-chip");
         const chipCs = chip ? getComputedStyle(chip) : null;
         const parse = c => {
@@ -839,9 +853,11 @@ async function auditSiteInteractions(browser, siteUrl) {
         const lum = c => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
         const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
         const chipRatio = chipCs ? ratio(parse(chipCs.color), parse(chipCs.backgroundColor)) : 0;
-        return { opacity: cs ? Number(cs.opacity) : 0, filter: cs ? cs.filter : "", chipRatio: Math.round(chipRatio * 100) / 100 };
+        return { opacity: Math.round(accOpacity * 1000) / 1000, maxGray, chipRatio: Math.round(chipRatio * 100) / 100 };
       });
-      if (dimmableCheck.opacity < 0.99) extra.push(`paused .win-dimmable dimmed via opacity=${dimmableCheck.opacity}`);
+      if (!pausedMetrics.stageChecked || pausedMetrics.stageChecked < 15) extra.push(`paused simulator text skipped (stageChecked=${pausedMetrics.stageChecked})`);
+      if (dimmableCheck.opacity < 0.99) extra.push(`paused .win-dimmable dimmed via ancestor opacity=${dimmableCheck.opacity}`);
+      if (dimmableCheck.maxGray > 0.01) extra.push(`paused .win-dimmable grayscaled via ancestor filter=${dimmableCheck.maxGray}`);
       if (dimmableCheck.chipRatio < 4.5) extra.push(`pause-chip contrast ${dimmableCheck.chipRatio}<4.5`);
       if (pausedMetrics.contrast.length) extra.push(`paused contrast fails: ${pausedMetrics.contrast.map(c => c.sel + ":" + c.ratio).slice(0, 3).join(",")}`);
       await page.click("#c-reset");
