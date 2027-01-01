@@ -1557,6 +1557,10 @@ async fn wrapped_200_charges_each_member_once_before_and_after_failover() {
             ),
             (
                 "primary/m",
+                r#"{"type":"invalid_request_error","message":"bad param"}"#,
+            ),
+            (
+                "primary/m",
                 r#"{"type":"overloaded_error","message":"busy"}"#,
             ),
         ] {
@@ -1570,13 +1574,29 @@ async fn wrapped_200_charges_each_member_once_before_and_after_failover() {
                 assert_eq!(out.body, wrapped_body(route.path(), error, stream));
                 assert_eq!(primary.hits.load(Ordering::SeqCst), attempts);
                 assert_eq!(backup_hits.load(Ordering::SeqCst), 2);
-                client()
+                let status: Value = client()
                     .get(gw.url("/api/status?flush=true"))
                     .send()
                     .await
                     .unwrap()
                     .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
                     .unwrap();
+                let account = &status["usage_ledger"]["by_account"]["primary"];
+                assert_eq!(account["requests"], attempts);
+                assert_eq!(account["errors"], attempts);
+                assert_eq!(account["success"], 0);
+                assert_eq!(account["failovers"], 2);
+                let trace = status["recent_requests"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap();
+                assert_eq!(trace["reason"], "upstream_error_in_200");
+                assert_eq!(trace["blocked"], false);
+                assert_eq!(trace["flags"], json!([]));
                 let ledger =
                     fs::read_to_string(home.path().join(".config/magpie-rust/usage.jsonl"))
                         .unwrap();
@@ -1584,7 +1604,9 @@ async fn wrapped_200_charges_each_member_once_before_and_after_failover() {
                 let row: Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
                 assert_eq!(row["provider"], "primary");
                 assert_eq!(row["status"], 200);
-                assert_eq!(row["failed"], false);
+                assert_eq!(row["failed"], true);
+                assert_eq!(row["failure_reason"], "upstream_error_in_200");
+                assert!(row.get("usage_unknown_reason").is_none());
                 assert_eq!(row["failover"], false);
                 assert_eq!(row["usage_reported"], true);
                 assert_eq!(row["usage_complete"], true);

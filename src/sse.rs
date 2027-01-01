@@ -2224,12 +2224,17 @@ fn finish_event(
                     report_error(reason);
                     return Err(io::Error::other(reason));
                 }
+                let parsed = if scan.kind.as_deref() == Some("error") {
+                    serde_json::from_slice(data).ok()
+                } else {
+                    None
+                };
                 let tokens = scan.tokens();
                 return Ok(Chunk {
                     bytes: event,
                     tokens,
                     completed_response: None,
-                    parsed: None,
+                    parsed,
                 });
             }
         }
@@ -2269,12 +2274,17 @@ fn finish_event(
         if scan.terminated {
             messages.terminated = true;
         }
+        let parsed = if messages.terminated {
+            serde_json::from_slice(data).ok()
+        } else {
+            None
+        };
         let tokens = scan.tokens();
         return Ok(Chunk {
             bytes: event,
             tokens,
             completed_response: None,
-            parsed: None,
+            parsed,
         });
     }
     if mode == Mode::ChatCompletions {
@@ -2308,12 +2318,17 @@ fn finish_event(
             chat.terminated = true;
         }
     }
+    let parsed = if scan.has_error || event_name == Some("error") {
+        serde_json::from_slice(data).ok()
+    } else {
+        None
+    };
     let tokens = scan.tokens();
     Ok(Chunk {
         bytes: event,
         tokens,
         completed_response: None,
-        parsed: None,
+        parsed,
     })
 }
 

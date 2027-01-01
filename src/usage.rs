@@ -485,6 +485,7 @@ pub struct Report {
     output_bytes: u64,
     tokens: Tokens,
     json_sample: Option<crate::decompress::Buffer>,
+    wrapped_error: bool,
     eof: bool,
     failed: bool,
 }
@@ -751,6 +752,7 @@ impl Report {
             } else {
                 None
             },
+            wrapped_error: false,
             eof: false,
             failed: false,
         }
@@ -787,7 +789,21 @@ impl Report {
         self
     }
 
+    // A complete upstream error is billable and is not a broken transport.
+    pub(crate) fn mark_wrapped_error(&mut self) {
+        self.wrapped_error = true;
+    }
+
     pub fn observe(&mut self, chunk: &Chunk) {
+        if self.status == StatusCode::OK
+            && chunk
+                .parsed
+                .as_ref()
+                .and_then(crate::routes::wrapped_error_status)
+                .is_some()
+        {
+            self.mark_wrapped_error();
+        }
         let chunk_bytes = chunk.bytes.len() as u64;
         self.output_bytes = self.output_bytes.saturating_add(chunk_bytes);
         self.tokens.update(chunk.tokens);
@@ -860,6 +876,7 @@ impl Drop for Report {
 
         if complete
             && self.status.is_success()
+            && !self.wrapped_error
             && let Some((store, turn)) = &self.session_capture
         {
             if let Some(resp) = &self.completed_response {
@@ -872,7 +889,9 @@ impl Drop for Report {
         }
 
         let recorded = self.usage_ledger.as_ref().map(|(usage_ledger, ctx)| {
-            if complete_error {
+            if complete && self.wrapped_error {
+                usage_ledger.record_wrapped_error(ctx, self.output_bytes, self.tokens, duration_ms)
+            } else if complete_error {
                 usage_ledger.record_reported_completion(
                     ctx,
                     self.status.as_u16(),
@@ -921,6 +940,7 @@ impl Drop for Report {
                     priced: recorded.as_ref().is_none_or(|r| r.priced),
                     cost_usd: recorded.as_ref().map(|r| r.cost_usd).unwrap_or(0.0),
                     cache_saved_usd: recorded.as_ref().map(|r| r.cache_saved_usd).unwrap_or(0.0),
+                    wrapped_error: self.wrapped_error,
                     incomplete_stream: !complete,
                 },
             );

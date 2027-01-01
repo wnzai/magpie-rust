@@ -109,7 +109,10 @@ fn default_priced() -> bool {
 
 impl TraceEntry {
     pub fn is_error(&self) -> bool {
-        self.status >= 400 || self.blocked || self.flags.iter().any(|f| f == "incomplete_stream")
+        self.status >= 400
+            || self.blocked
+            || self.reason.as_deref() == Some("upstream_error_in_200")
+            || self.flags.iter().any(|f| f == "incomplete_stream")
     }
 
     pub fn redact_for_display(&mut self, vault: &crate::privacy::PrivacyVault) {
@@ -148,6 +151,7 @@ pub struct TraceCompletion {
     pub cost_usd: f64,
     pub priced: bool,
     pub cache_saved_usd: f64,
+    pub wrapped_error: bool,
     pub incomplete_stream: bool,
 }
 
@@ -569,6 +573,9 @@ impl Recent {
             entry.cost_usd = completion.cost_usd;
             entry.priced = completion.priced;
             entry.cache_saved_usd = completion.cache_saved_usd;
+            if completion.wrapped_error {
+                entry.reason = Some("upstream_error_in_200".to_owned());
+            }
             if completion.incomplete_stream && !entry.flags.iter().any(|f| f == "incomplete_stream")
             {
                 entry.flags.push("incomplete_stream".to_owned());
@@ -1985,6 +1992,7 @@ mod tests {
                     cost_usd: 0.005,
                     priced: true,
                     cache_saved_usd: 0.002,
+                    wrapped_error: false,
                     incomplete_stream: i == 213,
                 },
             );
@@ -2149,6 +2157,7 @@ mod tests {
                 cost_usd: 0.0,
                 priced: true,
                 cache_saved_usd: 0.0,
+                wrapped_error: false,
                 incomplete_stream: false,
             },
         );
