@@ -342,8 +342,10 @@ impl ProviderCall<'_> {
             "x-magpie-caller-name",
             "x-magpie-caller-via",
             "x-request-id",
-            "anthropic-beta",
-            "openai-beta",
+            match protocol {
+                Protocol::Messages => "anthropic-beta",
+                Protocol::Chat | Protocol::Responses => "openai-beta",
+            },
         ] {
             if let Some(value) = headers.get(key).and_then(|v| v.to_str().ok()) {
                 caller.insert(key.into(), json!(value));

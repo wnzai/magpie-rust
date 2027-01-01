@@ -848,7 +848,8 @@ pub fn validate_bind_agent(agent: &str, target: &str) -> Result<(), String> {
         let name = parts.next().unwrap_or_default();
         let provider = parts.next().unwrap_or_default();
         let safe = |s: &str| is_seg1(s) && !matches!(s, "__proto__" | "constructor" | "prototype");
-        if !is_seg1(name)
+        if agent == "gemini"
+            || !safe(name)
             || name.len() > 24
             || name.contains('.')
             || !safe(provider)

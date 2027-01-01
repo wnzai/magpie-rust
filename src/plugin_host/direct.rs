@@ -20,8 +20,7 @@ pub(crate) struct Direct {
 }
 
 struct Catalog {
-    digest: String,
-    generation: Option<u64>,
+    digest: [u8; 32],
     models: BTreeMap<String, String>,
 }
 
@@ -64,7 +63,7 @@ impl<'a> Target<'a> {
         (id.len() <= 512
             && !id.contains("..")
             && valid_name(name)
-            && !name.starts_with('-')
+            && safe(name)
             && safe(provider)
             && qualified(rest)
             && !model.split('/').any(|part| part.starts_with('-'))
@@ -86,7 +85,9 @@ pub(crate) fn direct_id(id: &str) -> bool {
 }
 
 pub(crate) fn bindable(id: &str) -> bool {
-    Target::parse(id).is_some_and(|t| enabled().any(|(name, _)| name == t.name))
+    Target::parse(id).is_some_and(|t| {
+        enabled().any(|(name, r)| name == t.name && r.approval.check(None).is_ok())
+    })
 }
 
 // A legacy bridge model may itself contain several slashes. After its
@@ -154,19 +155,13 @@ impl Direct {
                     ))
                 })
                 .collect();
+            let digest = current.worker_digest()?;
             let mut cache = self.protocols.lock().unwrap();
             let key = Self::cache_key(name, request);
             if cache.len() >= 128 && !cache.contains_key(&key) {
                 cache.pop_first();
             }
-            cache.insert(
-                key,
-                Catalog {
-                    digest: current.approval.sha256.clone(),
-                    generation: current.generation,
-                    models,
-                },
-            );
+            cache.insert(key, Catalog { digest, models });
         }
         Ok(data)
     }
@@ -317,14 +312,13 @@ impl Direct {
         let refreshed = call.renew(&mut request).await?;
         // Resolve only an admitted attempt. Unused group members never start Bun.
         let key = Self::cache_key(target.name, &request);
+        let digest = current.worker_digest()?;
         let cached = {
             self.protocols
                 .lock()
                 .unwrap()
                 .get(&key)
-                .filter(|c| {
-                    c.digest == current.approval.sha256 && c.generation == current.generation
-                })
+                .filter(|c| c.digest == digest)
                 .and_then(|c| c.models.get(target.model).cloned())
         };
         let native = if let Some(p) = cached {

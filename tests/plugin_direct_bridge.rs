@@ -62,11 +62,14 @@ export default ({magpie})=>({
     c.provider.zen={api:"https://zen.invalid/v1",models:{echo:{protocol:"openai-chat"},"echo@zen#other":{}}}
     c.provider.placeholder={api:"https://placeholder.invalid/v1",models:{echo:{}}}
     c.provider.reverse={api:"https://reverse.invalid/v1",models:{
-      msg:{protocol:"messages"},resp:{protocol:"responses"}
+      msg:{protocol:"messages"},resp:{protocol:magpie.option("reverse","wire") ?? "responses"}
     },options:{fetch(url,init){
       const b=JSON.parse(init.body)
+      const messages=url.endsWith("/messages")
+      if(init.headers.get(messages?"anthropic-beta":"openai-beta")!=="keep" ||
+         init.headers.has(messages?"openai-beta":"anthropic-beta"))throw Error("wrong beta header")
       const usage={input_tokens:7,output_tokens:2}
-      if(url.endsWith("/messages") && b.model==="msg" && b.messages[0].role==="user")
+      if(messages && b.messages[0].role==="user")
         return Response.json({id:"msg_1",type:"message",role:"assistant",model:b.model,
           content:[{type:"text",text:"pong"}],stop_reason:"end_turn",usage})
       if(url.endsWith("/responses") && b.model==="resp" && b.input.length)
@@ -83,6 +86,7 @@ export default ({magpie})=>({
       return {fetch(url,init){
         const b=JSON.parse(init.body)
         if(!url.endsWith("/chat/completions")||b.model!=="echo"||!Array.isArray(b.messages))throw Error()
+        if(init.headers.has("anthropic-beta") || init.headers.get("openai-beta")!=="keep")throw Error("wrong beta header")
         if(b.tools && b.tools[0].function.name!=="lookup")throw Error()
         const tool={id:"call_1",type:"function",function:{name:"lookup",arguments:'{"n":1}'}}
         const message={role:"assistant",content:"pong",tool_calls:[tool]}
@@ -200,6 +204,18 @@ async fn binds_enabled_targets_and_preserves_client_model_ids() {
             "{target}"
         );
     }
+    let registry = home.join(".config/magpie-rust/magpie.json");
+    let before = fs::read(&registry).unwrap();
+    fs::write(home.join("demo.mjs"), "throw Error('changed')").unwrap();
+    for agent in ["claude", "codex", "opencode"] {
+        let result = command(home)
+            .args([agent, "plugin/demo/zen/echo", "--no-wire"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!result.status.success(), "{agent} bound a changed plugin");
+        assert_eq!(fs::read(&registry).unwrap(), before, "{agent}");
+    }
     assert!(!home.join("starts").exists());
 }
 
@@ -237,7 +253,11 @@ fn request(
     };
     body["model"] = json!(model);
     body["stream"] = json!(stream);
-    client.post(format!("http://{addr}/v1/{path}")).json(&body)
+    client
+        .post(format!("http://{addr}/v1/{path}"))
+        .header("anthropic-beta", "keep")
+        .header("openai-beta", "keep")
+        .json(&body)
 }
 
 #[tokio::test]
@@ -517,6 +537,8 @@ async fn cold_routes_reverse_bridges_and_loader_errors() {
     ] {
         let r = client
             .post(format!("http://{addr}/v1/{path}"))
+            .header("anthropic-beta", "keep")
+            .header("openai-beta", "keep")
             .json(&body)
             .send()
             .await
@@ -525,6 +547,34 @@ async fn cold_routes_reverse_bridges_and_loader_errors() {
         let v = r.json::<Value>().await.unwrap();
         assert_eq!(v.pointer(pointer), Some(&json!("pong")), "{path}: {v}");
     }
+    // Provider-only configuration leaves the registration generation unchanged.
+    cli(
+        home,
+        &[
+            "host",
+            "configure",
+            "--name",
+            "demo",
+            "--provider-option",
+            "reverse.wire=messages",
+        ],
+    )
+    .await;
+    let r = request(
+        &client,
+        &addr,
+        "messages",
+        "plugin/demo/reverse/resp",
+        false,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["content"][0]["text"],
+        "pong"
+    );
     // A cached protocol must never bypass digest validation.
     fs::write(home.join("demo.mjs"), "throw Error('changed')").unwrap();
     let r = request(

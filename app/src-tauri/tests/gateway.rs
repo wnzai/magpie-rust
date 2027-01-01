@@ -1314,6 +1314,8 @@ fn provider_create_atomic_fault_regressions_against_real_cli() {
 
 #[test]
 fn bind_nested_models_and_plugin_slots() {
+    assert!(gateway::validate_bind_agent("gemini", "plugin/wb/workbuddy/auto").is_err());
+    assert!(gateway::validate_bind_agent("gemini", "openrouter/org/model").is_ok());
     for target in [
         "openrouter/anthropic/claude-sonnet-4-6",
         "provider/org/model:variant",
@@ -1337,6 +1339,9 @@ fn bind_nested_models_and_plugin_slots() {
         "p/a\0",
         "p/a$",
         "p/a@b",
+        "plugin/__proto__/p/m",
+        "plugin/constructor/p/m",
+        "plugin/prototype/p/m",
         "plugin/wb/workbuddy",
         "plugin/wb/p/m@",
         "plugin/wb/p/m@p#",
