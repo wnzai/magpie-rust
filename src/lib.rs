@@ -6009,75 +6009,85 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             share::now_unix_ms().saturating_sub(req_started.elapsed().as_millis()),
                         );
                     }
+                    let mut refused_429 = false;
                     if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                        // A 429 that refuses only this model's quota pool cools
-                        // down provider+model, so the account's other models keep
-                        // serving (yetone/magpie#11935). The body is replayed.
+                        // A 429 that carries an explicit content refusal must
+                        // stay with the member (no cooldown, no failover); a
+                        // 429 that refuses only this model's quota pool cools
+                        // down provider+model, so the account's other models
+                        // keep serving (yetone/magpie#11935). The body is
+                        // replayed.
                         let mut model_scoped = false;
-                        // A small JSON refusal may name just one model without
-                        // giving a retry time. Don't stall failover on a stream
-                        // or an unbounded body to discover that hint.
+                        // A small JSON refusal may name just one model or an
+                        // explicit content policy violation without giving a
+                        // retry time. Don't stall failover on a stream or an
+                        // unbounded body to discover that hint.
                         let timed = response.headers().contains_key("retry-after");
-                        let small_json = is_group
-                            && response.content_length().is_some_and(|len| len <= 65536)
-                            && is_json_media_type(&response_media_type(response.headers()));
-                        if (timed || small_json)
-                            && !cand_model.is_empty()
-                            && !response_media_type(response.headers())
-                                .starts_with("text/event-stream")
-                        {
+                        let media = response_media_type(response.headers());
+                        let small_json = response.content_length().is_none_or(|len| len <= 65536)
+                            && is_json_media_type(&media);
+                        if (timed || small_json) && !media.starts_with("text/event-stream") {
                             let (replayed, peeked) = routes::peek_error_body(
                                 response,
                                 Duration::from_secs(timeout_secs),
                             )
                             .await;
                             response = replayed;
-                            model_scoped = peeked.is_some_and(|body| {
-                                routes::model_scoped_limit(&body, &cand_model)
-                                    || (cand_oauth.as_ref().is_some_and(|o| {
-                                        o.config.provider == oauth::OAuthProviderKind::Claude
-                                    }) && routes::claude_model_rate(&body, response.headers()))
-                            });
+                            if peeked.as_deref().is_some_and(routes::content_refusal) {
+                                refused_429 = true;
+                            } else if !cand_model.is_empty() {
+                                model_scoped = peeked.is_some_and(|body| {
+                                    routes::model_scoped_limit(&body, &cand_model)
+                                        || (cand_oauth.as_ref().is_some_and(|o| {
+                                            o.config.provider == oauth::OAuthProviderKind::Claude
+                                        }) && routes::claude_model_rate(
+                                            &body,
+                                            response.headers(),
+                                        ))
+                                });
+                            }
                         }
-                        let ck = if model_scoped {
-                            observability::model_cooldown_key(
+                        if !refused_429 {
+                            let ck = if model_scoped {
+                                observability::model_cooldown_key(
+                                    &obs_provider,
+                                    &cand_model,
+                                    cand_key_slot,
+                                )
+                            } else {
+                                observability::cooldown_key(&obs_provider, cand_key_slot)
+                            };
+                            let recorded = state.cooldowns.record_429(
+                                &ck,
                                 &obs_provider,
-                                &cand_model,
-                                cand_key_slot,
-                            )
-                        } else {
-                            observability::cooldown_key(&obs_provider, cand_key_slot)
-                        };
-                        let recorded = state.cooldowns.record_429(
-                            &ck,
-                            &obs_provider,
-                            cand_ctx.account.as_deref(),
-                            cand_group_name.as_deref(),
-                            model_scoped.then_some(cand_model.as_str()),
-                            response.headers(),
-                        );
-                        if let Some(cd) = recorded {
-                            paths::write_stderr_line(json!({
-                                "event": "account_cooldown",
-                                "key": cd.key,
-                                "provider": cd.provider,
-                                "account": cd.account,
-                                "group": cd.group,
-                                "model": cd.model,
-                                "retry_after_seconds": cd.retry_after_seconds,
-                            }));
-                        } else if subscription_failover {
-                            // Rest the subscription before filtering the current
-                            // plan. Otherwise the next sibling is tried once on
-                            // an account-wide refusal with no Retry-After.
-                            cool_subscription_member(
-                                &state,
-                                &cand_provider_name,
-                                cand_key_slot,
                                 cand_ctx.account.as_deref(),
                                 cand_group_name.as_deref(),
-                                "http_429",
+                                model_scoped.then_some(cand_model.as_str()),
+                                response.headers(),
                             );
+                            if let Some(cd) = recorded {
+                                paths::write_stderr_line(json!({
+                                    "event": "account_cooldown",
+                                    "key": cd.key,
+                                    "provider": cd.provider,
+                                    "account": cd.account,
+                                    "group": cd.group,
+                                    "model": cd.model,
+                                    "retry_after_seconds": cd.retry_after_seconds,
+                                }));
+                            } else if subscription_failover {
+                                // Rest the subscription before filtering the current
+                                // plan. Otherwise the next sibling is tried once on
+                                // an account-wide refusal with no Retry-After.
+                                cool_subscription_member(
+                                    &state,
+                                    &cand_provider_name,
+                                    cand_key_slot,
+                                    cand_ctx.account.as_deref(),
+                                    cand_group_name.as_deref(),
+                                    "http_429",
+                                );
+                            }
                         }
                     }
 
@@ -6086,30 +6096,31 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         next_meta.as_ref().is_some_and(|(np, nks, _)| {
                             *np == cand_provider_name && *nks != cand_key_slot
                         });
-                    let (response, reason, model_scoped_422) =
-                        if (is_group || allow_5xx_replay || next_is_same_provider_key)
-                            && next_meta.is_some()
-                        {
-                            if status_code == 422 {
-                                routes::classify_for_failover_with_model(
-                                    response,
-                                    next_is_same_provider_key || subscription_failover,
-                                    Duration::from_secs(timeout_secs),
-                                    Some(&cand_model),
-                                )
-                                .await
-                            } else {
-                                let (response, reason) = routes::classify_for_failover(
-                                    response,
-                                    next_is_same_provider_key || subscription_failover,
-                                    Duration::from_secs(timeout_secs),
-                                )
-                                .await;
-                                (response, reason, false)
-                            }
+                    let (response, reason, model_scoped_422) = if refused_429 {
+                        (response, None, false)
+                    } else if (is_group || allow_5xx_replay || next_is_same_provider_key)
+                        && next_meta.is_some()
+                    {
+                        if status_code == 422 {
+                            routes::classify_for_failover_with_model(
+                                response,
+                                next_is_same_provider_key || subscription_failover,
+                                Duration::from_secs(timeout_secs),
+                                Some(&cand_model),
+                            )
+                            .await
                         } else {
-                            (response, None, false)
-                        };
+                            let (response, reason) = routes::classify_for_failover(
+                                response,
+                                next_is_same_provider_key || subscription_failover,
+                                Duration::from_secs(timeout_secs),
+                            )
+                            .await;
+                            (response, reason, false)
+                        }
+                    } else {
+                        (response, None, false)
+                    };
                     // Some subscription APIs report an exhausted allowance as HTTP 422
                     // instead of 429.  The classifier only marks that response when its
                     // bounded body contains quota wording, so ordinary parameter 422s
@@ -6150,7 +6161,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     // cooled leaves from the remaining plan, including nonadjacent
                     // ones, before the cursor can reorder the next nested group.
                     if next_meta.is_some()
-                        && (status_code == 429
+                        && ((status_code == 429 && !refused_429)
                             || (status_code == 422 && reason == Some("quota_exhausted")))
                     {
                         let before = prepared.len();
