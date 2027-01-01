@@ -642,6 +642,8 @@ Settings come from command-line flags first, then `MAGPIE_RUST_*` environment va
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 (8 MiB total for requests sharing an `X-Magpie-Task-Id`) |
 | `--duplicate-window-ms` | `MAGPIE_RUST_DUPLICATE_WINDOW_MS` | 2,000 (0 disables) |
 | `--max-identical-requests` | `MAGPIE_RUST_MAX_IDENTICAL_REQUESTS` | 3 |
+| `--upstream-timeout-secs` | `MAGPIE_RUST_UPSTREAM_TIMEOUT_SECS` | 120 (1–3600), wait for upstream response headers |
+| `--stream-idle-secs` | `MAGPIE_RUST_STREAM_IDLE_SECS` | 300 (1–3600), maximum idle time between upstream stream events or chunks, including silent reasoning |
 | `--max-attempts` | `MAGPIE_RUST_MAX_ATTEMPTS` | 1 |
 | `--retries` | `MAGPIE_RUST_RETRIES` | 0 |
 | `--shared-idempotency` | `MAGPIE_RUST_SHARED_IDEMPOTENCY` | `false` |
