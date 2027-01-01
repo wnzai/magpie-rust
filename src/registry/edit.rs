@@ -54,6 +54,9 @@ struct Patch {
     /// Use the gateway User-Agent instead of the caller's.
     #[arg(long)]
     magpie_user_agent: Option<bool>,
+    /// Per-provider privacy policy (`inherit` follows global privacy; `off` exempts a trusted provider).
+    #[arg(long, value_enum)]
+    privacy: Option<ProviderPrivacy>,
     /// Token allowance per reset window for pace groups.
     #[arg(long)]
     quota_limit: Option<u64>,
@@ -190,6 +193,7 @@ fn view(registry: &Registry, document: &Object, name: &str) -> Result<Value> {
         "weight": p.weight,
         "enabled": p.enabled,
         "magpie_user_agent": p.magpie_user_agent,
+        "privacy": p.privacy,
         "auth": p.auth,
         "uses_env": p.api_key_env.is_some(),
         "fixed_origin": fixed_origin(p),
@@ -315,6 +319,9 @@ impl Patch {
         }
         if let Some(value) = self.magpie_user_agent.filter(|v| *v != p.magpie_user_agent) {
             changes.insert("magpie_user_agent", json!(value));
+        }
+        if let Some(privacy) = self.privacy.filter(|v| *v != p.privacy) {
+            changes.insert("privacy", json!(privacy));
         }
         if let Some(enabled) = self.enabled.filter(|v| *v != p.enabled) {
             changes.insert("enabled", json!(enabled));
@@ -572,6 +579,7 @@ fn create_provider_at(path: &Path, name: &str, spec: CreateSpec) -> Result<Value
         quota_limit: None,
         quota_reset: None,
         quota_groups: Vec::new(),
+        privacy: ProviderPrivacy::Inherit,
     };
     let created_raw = serde_json::value::to_raw_value(&provider).map_err(|_| Error::Invalid)?;
     let previous = registry.primary_provider().map(|p| p.base_url.clone());

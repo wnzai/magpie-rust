@@ -2210,6 +2210,9 @@ struct PreparedCandidate {
     headers: HeaderMap,
     streaming: bool,
     include_usage: bool,
+    apply_privacy: bool,
+    privacy_redacted: bool,
+    redacted_count: u64,
 }
 
 /// The routing key stays "*" for wildcard bindings. Attribute each attempt
@@ -3022,6 +3025,9 @@ fn prepare_candidates_for_target(
             headers,
             streaming: shared_streaming,
             include_usage: shared_include_usage,
+            apply_privacy: false,
+            privacy_redacted: false,
+            redacted_count: 0,
         });
     }
     Ok(out)
@@ -3150,6 +3156,9 @@ fn prepare_candidate_with_key(
                     headers: h,
                     streaming: gemini_streaming,
                     include_usage: false,
+                    apply_privacy: false,
+                    privacy_redacted: false,
+                    redacted_count: 0,
                 })
             }
             registry::Protocol::Openai | registry::Protocol::OpenaiResponses => {
@@ -3197,6 +3206,9 @@ fn prepare_candidate_with_key(
                     headers: h,
                     streaming: gemini_streaming,
                     include_usage: false,
+                    apply_privacy: false,
+                    privacy_redacted: false,
+                    redacted_count: 0,
                 })
             }
         };
@@ -3256,6 +3268,9 @@ fn prepare_candidate_with_key(
                 headers: h,
                 streaming: false,
                 include_usage: false,
+                apply_privacy: false,
+                privacy_redacted: false,
+                redacted_count: 0,
             })
         }
         (
@@ -3313,6 +3328,9 @@ fn prepare_candidate_with_key(
                 headers: h,
                 streaming: false,
                 include_usage: false,
+                apply_privacy: false,
+                privacy_redacted: false,
+                redacted_count: 0,
             })
         }
         (
@@ -3352,6 +3370,9 @@ fn prepare_candidate_with_key(
                     headers: h,
                     streaming: true,
                     include_usage: false,
+                    apply_privacy: false,
+                    privacy_redacted: false,
+                    redacted_count: 0,
                 });
             }
             let mut h = client_headers.clone();
@@ -3391,6 +3412,9 @@ fn prepare_candidate_with_key(
                 headers: h,
                 streaming: false,
                 include_usage: false,
+                apply_privacy: false,
+                privacy_redacted: false,
+                redacted_count: 0,
             })
         }
         ("/v1/messages", registry::Protocol::Openai) => {
@@ -3434,6 +3458,9 @@ fn prepare_candidate_with_key(
                 headers: h,
                 streaming,
                 include_usage: false,
+                apply_privacy: false,
+                privacy_redacted: false,
+                redacted_count: 0,
             })
         }
         ("/v1/messages", registry::Protocol::OpenaiResponses) => {
@@ -3473,6 +3500,9 @@ fn prepare_candidate_with_key(
                     headers: h,
                     streaming: client_streaming,
                     include_usage: false,
+                    apply_privacy: false,
+                    privacy_redacted: false,
+                    redacted_count: 0,
                 });
             }
             let h = if oauth_cfg.is_some() {
@@ -3501,6 +3531,9 @@ fn prepare_candidate_with_key(
                 headers: h,
                 streaming: client_streaming,
                 include_usage: false,
+                apply_privacy: false,
+                privacy_redacted: false,
+                redacted_count: 0,
             })
         }
         ("/v1/chat/completions", registry::Protocol::Anthropic) => {
@@ -3542,6 +3575,9 @@ fn prepare_candidate_with_key(
                 headers: h,
                 streaming,
                 include_usage,
+                apply_privacy: false,
+                privacy_redacted: false,
+                redacted_count: 0,
             })
         }
         ("/v1/responses", registry::Protocol::Anthropic) => {
@@ -3583,6 +3619,9 @@ fn prepare_candidate_with_key(
                 headers: h,
                 streaming,
                 include_usage: false,
+                apply_privacy: false,
+                privacy_redacted: false,
+                redacted_count: 0,
             })
         }
         _ => Err(PrepError::Translate),
@@ -4530,6 +4569,7 @@ async fn classify_group_intent(
     reg: &registry::Registry,
     group_name: &str,
     text: &str,
+    privacy: Option<&privacy::PrivacyVault>,
 ) -> Option<String> {
     let group = reg.groups.get(group_name)?;
     let labels: Vec<&str> = group
@@ -4556,10 +4596,16 @@ async fn classify_group_intent(
         registry::Protocol::OpenaiResponses => "v1/responses",
     };
     let url = upstream_url(&provider.base_url).ok()?.join(path).ok()?;
+    let safe_text: std::borrow::Cow<'_, str> = match privacy {
+        Some(vault) if !provider.privacy.skips_redaction() => {
+            std::borrow::Cow::Owned(vault.redact_display(text))
+        }
+        _ => std::borrow::Cow::Borrowed(text),
+    };
     let prompt = format!(
         "Choose exactly one label from [{}]. Reply with that label only.\n{}",
         labels.join(", "),
-        text
+        safe_text
     );
     let payload = match provider.protocol {
         registry::Protocol::Anthropic | registry::Protocol::Openai => {
@@ -5475,6 +5521,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     headers.remove("x-magpie-agent");
     // Intent is a local routing hint and must never reach an upstream.
     headers.remove("x-magpie-intent");
+    // Privacy policy is controlled strictly by local trusted config, never by request headers.
+    headers.remove("x-magpie-privacy");
+    headers.remove("x-magpie-skip-privacy");
+    headers.remove("x-magpie-privacy-mode");
+    headers.remove("x-privacy-bypass");
     headers.remove(legacy::LEGACY_AGENT_HEADER);
     headers.remove("x-magpie-key");
     if let Some(src) = strip_key_source {
@@ -5520,24 +5571,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 inspect_json_object(&body).ok().and_then(|idx| idx.model)
             }
         });
-    let (body, redacted_count) = if privacy_on && parts.method == Method::POST {
-        if let Some(val) = parsed_json_body.as_mut() {
-            let count = state.privacy.redact_request_value(val);
-            if count > 0 {
-                match serde_json::to_vec(val) {
-                    Ok(bytes) => (Bytes::from(bytes), count),
-                    Err(_) => (body, 0),
-                }
-            } else {
-                (body, 0)
-            }
-        } else {
-            state.privacy.redact_request_json(&body)
-        }
-    } else {
-        (body, 0)
-    };
-
     let mut history = state.sessions.reader();
     let pending_responses_turn = if parts.method == Method::POST
         && matches!(route, "/v1/responses" | "/bridge/v1/responses")
@@ -5612,10 +5645,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             raw_json_index.as_ref(),
             authenticated_caller.as_ref(),
         );
-        let Some(candidate) = candidate else {
+        let Some(mut candidate) = candidate else {
             log(route, REJECTED, estimate, 0, Some("plugin_route_rejected"));
             return failure(REJECTED, "plugin_route_rejected", 0, 0, "routes");
         };
+        candidate.apply_privacy = privacy_on;
         pool_dispatch = Some((vec![candidate], false, Vec::new(), None));
     } else if provider_route {
         let reg = &reg_snap;
@@ -5725,7 +5759,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             };
             let automatic_intent = match automatic_intent {
                 Some((name, text)) => {
-                    classify_group_intent(&state.client, &reg_snap, &name, &text).await
+                    classify_group_intent(
+                        &state.client,
+                        &reg_snap,
+                        &name,
+                        &text,
+                        privacy_on.then_some(state.privacy.as_ref()),
+                    )
+                    .await
                 }
                 None => None,
             };
@@ -5794,6 +5835,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ) {
                                 candidate.route_leaf = Some(leaf);
                                 candidate.group_name = cand.group.clone();
+                                candidate.apply_privacy = privacy_on;
                                 prepared.push(candidate);
                             } else {
                                 skipped_targets.push("plugin:plugin_route_rejected".to_owned());
@@ -5814,8 +5856,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         )
                         .and_then(|mut list| {
                             let ua = provider_user_agent(&cand.provider, caller_ua.as_ref())?;
+                            let apply_privacy =
+                                privacy_on && !cand.provider.privacy.skips_redaction();
                             for candidate in &mut list {
                                 candidate.route_leaf = Some(leaf);
+                                candidate.apply_privacy = apply_privacy;
                                 candidate.headers.remove(header::USER_AGENT);
                                 if let Some(value) = &ua {
                                     candidate.headers.insert(header::USER_AGENT, value.clone());
@@ -5943,6 +5988,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         active_codex_collect_sse,
         mut ledger_ctx,
         routed_meta,
+        active_privacy,
+        redacted_count,
     ) = if let Some((mut prepared, is_group, mut skipped_targets, mut route_cursor)) = pool_dispatch
     {
         // Release request JSON DOM, raw index, and raw body buffer before awaiting upstream I/O
@@ -6286,6 +6333,18 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             // subscription's own allowance, never bill an API key twice.
             let subscription_failover = is_group && cand_oauth.is_some() && next_meta.is_some();
             let cand_headers = prepared[idx].headers.clone();
+            // Enforce each candidate's own trusted privacy policy lazily right before dispatch
+            // so failover between exempt and redacted providers never leaks plaintext or placeholders.
+            if parts.method == Method::POST
+                && prepared[idx].apply_privacy
+                && !prepared[idx].privacy_redacted
+            {
+                let (masked, count) = state.privacy.redact_request_json(&prepared[idx].body);
+                prepared[idx].body = masked;
+                prepared[idx].redacted_count = count;
+                prepared[idx].privacy_redacted = true;
+            }
+            let cand_redacted_count = prepared[idx].redacted_count;
             let cand_body = prepared[idx].body.clone();
             attempts += 1;
             local_attempts += 1;
@@ -6482,7 +6541,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 did_failover,
                                 last_failover_from,
                                 last_failover_reason,
-                                redacted_count,
+                                cand_redacted_count,
                                 did_oauth_refresh,
                                 &failover_diag_headers,
                             );
@@ -7006,7 +7065,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             did_failover,
                             last_failover_from,
                             last_failover_reason,
-                            redacted_count,
+                            cand_redacted_count,
                             did_oauth_refresh,
                             &failover_diag_headers,
                         );
@@ -7160,7 +7219,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         did_failover,
                                         last_failover_from,
                                         last_failover_reason,
-                                        redacted_count,
+                                        cand_redacted_count,
                                         did_oauth_refresh,
                                         &failover_diag_headers,
                                     );
@@ -7272,7 +7331,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     did_failover,
                                     last_failover_from,
                                     last_failover_reason,
-                                    redacted_count,
+                                    cand_redacted_count,
                                     did_oauth_refresh,
                                     &failover_diag_headers,
                                 );
@@ -7430,19 +7489,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             slow_key = Some(format!("{}/{}", chosen.provider_name, chosen.model));
         }
         if state.config.stream_resume && chosen.mode.is_none() && !chosen.codex_collect_sse {
+            let chosen_apply_privacy = chosen.apply_privacy;
             let resume_target = |c: &PreparedCandidate| {
                 if c.target.scheme() == "magpie-plugin" {
                     return None;
                 }
                 let mut headers = c.headers.clone();
                 headers.remove(header::CONTENT_LENGTH);
+                let body = if parts.method == Method::POST && c.apply_privacy && !c.privacy_redacted
+                {
+                    state.privacy.redact_request_json(&c.body).0
+                } else {
+                    c.body.clone()
+                };
                 Url::parse(&registry::join_upstream_url(&c.target, &c.path))
                     .ok()
                     .map(|url| resume::Target {
                         label: c.provider_name.clone(),
                         url,
                         headers,
-                        body: c.body.clone(),
+                        body,
                     })
             };
             resume_targets.extend(resume_target(chosen));
@@ -7451,6 +7517,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     && c.path == chosen.path
                     && c.oauth_cfg.is_none()
                     && !c.codex_collect_sse
+                    && c.apply_privacy == chosen_apply_privacy
                     && !is_target_using_unreachable_proxy(
                         &state.upstream_proxy,
                         &c.target,
@@ -7477,6 +7544,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 chosen.model.clone(),
                 chosen.group_name.clone(),
             )),
+            chosen.apply_privacy,
+            chosen.redacted_count,
         )
     } else {
         // A provider route can fall through here (e.g. a legacy passthrough
@@ -7501,6 +7570,23 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             log(route, REJECTED, estimate, 0, Some(reason));
             return failure(REJECTED, reason, 0, 0, "routes");
         }
+        let (body, redacted_count) = if privacy_on && parts.method == Method::POST {
+            if let Some(val) = parsed_json_body.as_mut() {
+                let count = state.privacy.redact_request_value(val);
+                if count > 0 {
+                    match serde_json::to_vec(val) {
+                        Ok(bytes) => (Bytes::from(bytes), count),
+                        Err(_) => (body, 0),
+                    }
+                } else {
+                    (body, 0)
+                }
+            } else {
+                state.privacy.redact_request_json(&body)
+            }
+        } else {
+            (body, 0)
+        };
         let (
             mut active_mode,
             mut req_path,
@@ -8461,10 +8547,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             false,
             ctx,
             None,
+            privacy_on,
+            redacted_count,
         )
     };
 
-    let restore_privacy = privacy_on && state.privacy.has_entries();
+    let restore_privacy = active_privacy && state.privacy.has_entries();
     let original_route = route;
     let route_owned = public_path(route).to_owned();
 
@@ -8474,6 +8562,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             history.attach(&mut turn);
         } else if !turn.store_enabled {
             return None;
+        }
+        if active_privacy {
+            turn.redact_with(&state.privacy);
         }
         Some(turn)
     });
@@ -8527,7 +8618,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     return diagnostic;
                 }
             }
-            if privacy_on && let Some(response) = &mut completed_response {
+            if active_privacy && let Some(response) = &mut completed_response {
                 state.privacy.redact_request_value(response);
             }
             let header_tokens = usage::Tokens::from_headers(&resp_headers);
@@ -8965,7 +9056,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 let mut completed_response = parsed_collected
                     .filter(|v| v.get("object").and_then(Value::as_str) == Some("response"));
-                if privacy_on && let Some(response) = &mut completed_response {
+                if active_privacy && let Some(response) = &mut completed_response {
                     state.privacy.redact_request_value(response);
                 }
                 let chunk = usage::Chunk {
@@ -9144,7 +9235,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         )),
                         None => futures_util::future::Either::Right(events),
                     };
-                    let vault = privacy_on.then(|| Arc::clone(&state.privacy));
+                    let vault = active_privacy.then(|| Arc::clone(&state.privacy));
                     if vault.is_some() {
                         for name in [
                             "etag",
@@ -9520,6 +9611,7 @@ mod credential_regression_tests {
                 quota_limit: None,
                 quota_reset: None,
                 quota_groups: Vec::new(),
+                privacy: registry::ProviderPrivacy::Inherit,
             },
             model: "test-model".into(),
             group: None,

@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 
 use super::{
-    API_KEY_PREFIXES, PrivacyVault, SecretKind, URL_SCHEMES, find_sensitive_spans,
-    is_num_boundary_before, is_private_key_label, is_token_start_boundary, is_word_boundary_before,
-    push_json_escaped, trailing_placeholder_prefix_len, url_delimiter, urls_in,
+    API_KEY_PREFIXES, PrivacyVault, SecretKind, URL_SCHEMES, WIREGUARD_LABELS,
+    find_sensitive_spans, is_num_boundary_before, is_private_key_label, is_token_start_boundary,
+    is_word_boundary_before, push_json_escaped, trailing_placeholder_prefix_len, url_delimiter,
+    urls_in, wireguard_label_len,
 };
 
 pub(super) const MAX_PENDING_BYTES: usize = 16 * 1024;
@@ -93,6 +94,8 @@ pub(super) fn may_rewrite(vault: &PrivacyVault, text: &str) -> bool {
                 && bytes[i + 1].is_ascii_digit()
                 && bytes[i + 2].is_ascii_digit()
         }
+        b'P' => wireguard_label_len(bytes, i).is_some(),
+        b'p' => wireguard_label_len(bytes, i).is_some() || credential_prefix(bytes, i, false),
         _ => credential_prefix(bytes, i, false),
     }) || vault.literals.contains_any(text)
 }
@@ -128,6 +131,7 @@ fn pending(
             .is_some_and(u8::is_ascii_digit)
         && !text.ends_with("Bearer ")
         && !text.contains(PEM_BEGIN)
+        && trailing_wireguard_prefix(bytes).is_none()
     {
         return len;
     }
@@ -179,6 +183,9 @@ fn pending(
         && is_word_boundary_before(bytes, i)
     {
         start = start.min(i);
+    }
+    if let Some(wg_start) = trailing_wireguard_prefix(bytes) {
+        start = start.min(wg_start);
     }
 
     let number = suffix_start(bytes, |b| b.is_ascii_digit() || matches!(b, b' ' | b'-'));
@@ -239,6 +246,59 @@ fn pending(
     }
 
     vault.literals.pending_start(bytes, start)
+}
+
+/// Returns the start of a partial WireGuard `PrivateKey = <base64>` / `PresharedKey = <base64>`
+/// assignment at the tail of `bytes` so streamed fragments stay intact until classified.
+fn trailing_wireguard_prefix(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.len();
+    let lower = len.saturating_sub(80);
+    for i in lower..len {
+        if !matches!(bytes[i], b'P' | b'p') {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let tail = &bytes[i..];
+        if let Some(label_len) = wireguard_label_len(bytes, i) {
+            let mut k = i + label_len;
+            if matches!(bytes.get(k), Some(b'"' | b'\'')) {
+                k += 1;
+            }
+            while k < len && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k == len {
+                return Some(i);
+            }
+            if !matches!(bytes[k], b'=' | b':') {
+                continue;
+            }
+            k += 1;
+            while k < len && matches!(bytes[k], b' ' | b'\t') {
+                k += 1;
+            }
+            if k < len && matches!(bytes[k], b'"' | b'\'') {
+                k += 1;
+            }
+            let val = &bytes[k..];
+            if val.len() <= 44
+                && val
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            {
+                return Some(i);
+            }
+        } else if tail.len() < 13
+            && WIREGUARD_LABELS.iter().any(|label| {
+                label.len() > tail.len() && label[..tail.len()].eq_ignore_ascii_case(tail)
+            })
+        {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Returns a partial header or a PEM whose full header has arrived but footer is missing.

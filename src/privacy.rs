@@ -362,6 +362,15 @@ impl PrivacyVault {
                 if let Some((redacted, count)) = self.redact_text_if_changed(s) {
                     *s = redacted;
                     *total += count;
+                    return;
+                }
+                if parent_key.is_some_and(is_wireguard_json_key)
+                    && is_wireguard_key_value(s.as_bytes())
+                {
+                    let mut out = String::with_capacity(MAX_PLACEHOLDER_LEN);
+                    self.append_placeholder(&mut out, SecretKind::PrivateKey, s);
+                    *s = out;
+                    *total += 1;
                 }
             }
             Value::Array(items) => {
@@ -806,7 +815,26 @@ fn find_sensitive_spans(
                     continue;
                 }
             }
+            b'P' => {
+                if let Some((ks, ke)) = match_wireguard_key_assignment(bytes, i)
+                    && !overlaps(&spans, ks, ke)
+                    && !in_placeholder(ks, ke)
+                {
+                    spans.push((ks, ke, SecretKind::PrivateKey));
+                    i = ke;
+                    continue;
+                }
+            }
             b's' | b'p' | b'g' | b'x' | b'h' | b'n' | b'S' | b'A' => {
+                if bytes[i] == b'p'
+                    && let Some((ks, ke)) = match_wireguard_key_assignment(bytes, i)
+                    && !overlaps(&spans, ks, ke)
+                    && !in_placeholder(ks, ke)
+                {
+                    spans.push((ks, ke, SecretKind::PrivateKey));
+                    i = ke;
+                    continue;
+                }
                 if is_token_start_boundary(bytes, i)
                     && let Some(end) = match_api_key(bytes, i)
                     && !overlaps(&spans, i, end)
@@ -1482,20 +1510,475 @@ fn match_prefixed_api_key(bytes: &[u8], start: usize) -> Option<usize> {
                 scan_token_chars(bytes, start, false)
             };
             if end - start >= min_len {
-                // For generic `sk-`, ensure the suffix has at least one digit or length >= 24
-                // so normal hyphenated words never match.
-                if prefix == b"sk-" {
-                    let suffix = &bytes[start + 3..end];
-                    let has_digit = suffix.iter().any(u8::is_ascii_digit);
-                    if !has_digit && suffix.len() < 24 {
-                        return None;
-                    }
-                }
-                return Some(end);
+                let suffix = &bytes[start + prefix.len()..end];
+                return is_secret_like_prefixed_suffix(prefix, suffix).then_some(end);
             }
         }
     }
     None
+}
+
+fn shannon_entropy_from_counts(counts: &[u32; 128], total: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let denom = total as f64;
+    let mut entropy = 0.0;
+    for &c in counts {
+        if c > 0 {
+            let p = f64::from(c) / denom;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+fn char_class(b: u8) -> u8 {
+    if b.is_ascii_uppercase() {
+        1
+    } else if b.is_ascii_lowercase() {
+        2
+    } else if b.is_ascii_digit() {
+        3
+    } else {
+        0
+    }
+}
+
+fn class_transitions(bytes: &[u8]) -> usize {
+    let mut prev = 0u8;
+    let mut transitions = 0usize;
+    for &b in bytes {
+        let cls = char_class(b);
+        if cls != 0 {
+            if prev != 0 && cls != prev {
+                transitions += 1;
+            }
+            prev = cls;
+        }
+    }
+    transitions
+}
+
+/// Returns `true` when an alphanumeric segment looks like a human-readable code
+/// identifier word or short version/architecture/date tag rather than secret entropy.
+fn is_word_like_segment(seg: &[u8]) -> bool {
+    if seg.is_empty() {
+        return true;
+    }
+    let has_upper = seg.iter().any(u8::is_ascii_uppercase);
+    let has_lower = seg.iter().any(u8::is_ascii_lowercase);
+    let has_digit = seg.iter().any(u8::is_ascii_digit);
+
+    // Pure lowercase word (`example`, `package`, `sveltekit`, `internationalization`).
+    if !has_upper && !has_digit {
+        return true;
+    }
+    // Pure uppercase acronym or constant word of reasonable length (`API`, `DOM`, `DARK`).
+    if !has_lower && !has_digit && seg.len() <= 12 {
+        return true;
+    }
+    // TitleCase word (`React`, `Router`, `Example`, `Theme`).
+    if !has_digit && seg[0].is_ascii_uppercase() && seg[1..].iter().all(u8::is_ascii_lowercase) {
+        return true;
+    }
+    // Short numeric version, year, port, date, or index (`2`, `2026`, `01`, `20260101`).
+    if !has_upper && !has_lower && seg.len() <= 8 {
+        return true;
+    }
+    // Short lowercase+digit tag (`v1`, `v6`, `v1beta1`, `arm64`, `oauth2`, `rc1`, `24px`, `stage01`).
+    if !has_upper && seg.len() <= 10 {
+        let digits = seg.iter().filter(|b| b.is_ascii_digit()).count();
+        if digits <= 4 {
+            return true;
+        }
+    }
+    // Short TitleCase+digit tag (`V1`, `V6`, `Rc1`, `Arm64`).
+    if seg.len() <= 8 && seg[0].is_ascii_uppercase() && !seg[1..].iter().any(u8::is_ascii_uppercase)
+    {
+        let digits = seg.iter().filter(|b| b.is_ascii_digit()).count();
+        if digits <= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when an unsegmented identifier is plain lowercase/uppercase/camelCase/PascalCase,
+/// optionally ending with a short version/year suffix (1..=4 digits, optionally preceded by `v`/`V`).
+fn is_identifier_with_optional_version(seg: &[u8]) -> bool {
+    let trailing_digits = seg.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+    let head = if (1..=4).contains(&trailing_digits) && trailing_digits < seg.len() {
+        let before_digits = &seg[..seg.len() - trailing_digits];
+        if before_digits.len() >= 2
+            && matches!(before_digits[before_digits.len() - 1], b'v' | b'V')
+            && before_digits[before_digits.len() - 2].is_ascii_alphabetic()
+        {
+            &before_digits[..before_digits.len() - 1]
+        } else {
+            before_digits
+        }
+    } else if trailing_digits == 0 {
+        seg
+    } else {
+        return false;
+    };
+
+    if head.is_empty() || head.iter().any(u8::is_ascii_digit) {
+        return false;
+    }
+    let has_upper = head.iter().any(u8::is_ascii_uppercase);
+    let has_lower = head.iter().any(u8::is_ascii_lowercase);
+    if !has_upper || !has_lower {
+        return true;
+    }
+    if head[head.len() - 1].is_ascii_uppercase() {
+        return false;
+    }
+    if head
+        .windows(2)
+        .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
+    {
+        return false;
+    }
+    let upper_count = head.iter().filter(|b| b.is_ascii_uppercase()).count();
+    let lower_count = head.len() - upper_count;
+    lower_count >= upper_count * 3
+}
+
+fn is_secret_like_single_segment(seg: &[u8], min_len: usize, reject_versioned_ident: bool) -> bool {
+    if seg.len() < min_len {
+        return false;
+    }
+    let mut upper = 0usize;
+    let mut lower = 0usize;
+    let mut digit = 0usize;
+    let mut counts = [0u32; 128];
+    let mut distinct = 0usize;
+    for &b in seg {
+        if b.is_ascii_uppercase() {
+            upper += 1;
+        } else if b.is_ascii_lowercase() {
+            lower += 1;
+        } else if b.is_ascii_digit() {
+            digit += 1;
+        }
+        if (b as usize) < 128 {
+            if counts[b as usize] == 0 {
+                distinct += 1;
+            }
+            counts[b as usize] += 1;
+        }
+    }
+    if distinct < 5 || shannon_entropy_from_counts(&counts, seg.len()) < 2.2 {
+        return false;
+    }
+    // Pure single-case alphabetic strings without digits are words/identifiers, not secrets.
+    if digit == 0 && (upper == 0 || lower == 0) {
+        return false;
+    }
+    if reject_versioned_ident {
+        if is_identifier_with_optional_version(seg) {
+            return false;
+        }
+    } else if digit == 0 && is_identifier_with_optional_version(seg) {
+        return false;
+    }
+    (digit >= 2 && (upper > 0 || lower > 0))
+        || (upper > 0 && lower > 0)
+        || (digit == seg.len() && seg.len() >= 16)
+}
+
+fn is_segmented_hex_secret(suffix: &[u8]) -> bool {
+    let mut segments = suffix
+        .split(|&b| b == b'-' || b == b'_')
+        .filter(|s| !s.is_empty());
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let check_hex = |iter: &mut dyn Iterator<Item = &[u8]>| -> bool {
+        let mut total = 0usize;
+        let mut digits = 0usize;
+        let mut hex_letters = 0usize;
+        let mut seen = [false; 128];
+        let mut distinct = 0usize;
+        let mut seg_count = 0usize;
+        for seg in iter {
+            if !seg.iter().all(u8::is_ascii_hexdigit) {
+                return false;
+            }
+            seg_count += 1;
+            total += seg.len();
+            for &b in seg {
+                if b.is_ascii_digit() {
+                    digits += 1;
+                } else {
+                    hex_letters += 1;
+                }
+                let lower = b.to_ascii_lowercase() as usize;
+                if !seen[lower] {
+                    seen[lower] = true;
+                    distinct += 1;
+                }
+            }
+        }
+        seg_count >= 2
+            && total >= 24
+            && ((digits >= 6 && hex_letters >= 6) || (total >= 32 && distinct >= 8))
+    };
+
+    let mut all_iter = std::iter::once(first).chain(
+        suffix
+            .split(|&b| b == b'-' || b == b'_')
+            .filter(|s| !s.is_empty())
+            .skip(1),
+    );
+    if check_hex(&mut all_iter) {
+        return true;
+    }
+    // Allow one short lowercase/alphanumeric tag segment (e.g. `sk-prod-<uuid>` or `sk-v1-<hex>`).
+    if first.len() <= 8
+        && !first.iter().any(u8::is_ascii_uppercase)
+        && first.iter().all(u8::is_ascii_alphanumeric)
+    {
+        let mut tail_iter = suffix
+            .split(|&b| b == b'-' || b == b'_')
+            .filter(|s| !s.is_empty())
+            .skip(1);
+        return check_hex(&mut tail_iter);
+    }
+    false
+}
+
+/// Evaluates whether the suffix of a prefixed API key candidate has secret-like
+/// structure and character-class entropy rather than readable code-identifier morphology.
+fn is_secret_like_prefixed_suffix(prefix: &[u8], suffix: &[u8]) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    if prefix == b"SG." {
+        // SendGrid keys have two base64url segments separated by `.`.
+        let Some(dot) = suffix.iter().position(|&b| b == b'.') else {
+            return false;
+        };
+        let left = &suffix[..dot];
+        let right = &suffix[dot + 1..];
+        return left.len() >= 10
+            && right.len() >= 16
+            && (!left
+                .split(|&b| b == b'-' || b == b'_')
+                .all(is_word_like_segment)
+                || !right
+                    .split(|&b| b == b'-' || b == b'_')
+                    .all(is_word_like_segment));
+    }
+
+    let has_sep = suffix.iter().any(|&b| b == b'-' || b == b'_');
+    if prefix != b"sk-" {
+        if !has_sep {
+            return is_secret_like_single_segment(suffix, suffix.len(), false);
+        }
+        // Reject hyphenated/snake_case code identifiers whose segments are all readable words/tags
+        // (e.g. `npm_package_dependencies_react`, `pk_test_user_profile_handler`, `pypi-example-package-version-2`).
+        let mut any_non_word = false;
+        let mut alnum_total = 0usize;
+        let mut counts = [0u32; 128];
+        let mut distinct = 0usize;
+        for seg in suffix
+            .split(|&b| b == b'-' || b == b'_')
+            .filter(|s| !s.is_empty())
+        {
+            if !is_word_like_segment(seg) {
+                any_non_word = true;
+            }
+            for &b in seg {
+                alnum_total += 1;
+                if (b as usize) < 128 {
+                    if counts[b as usize] == 0 {
+                        distinct += 1;
+                    }
+                    counts[b as usize] += 1;
+                }
+            }
+        }
+        return any_non_word
+            && distinct >= 5
+            && shannon_entropy_from_counts(&counts, alnum_total) >= 2.2;
+    }
+
+    // Generic `sk-` prefix: strict structural + entropy classification so normal
+    // hyphenated package names / identifiers / version paths are never redacted.
+    let mut alnum_len = 0usize;
+    let mut counts = [0u32; 128];
+    let mut distinct = 0usize;
+    for &b in suffix {
+        if b.is_ascii_alphanumeric() {
+            alnum_len += 1;
+            if (b as usize) < 128 {
+                if counts[b as usize] == 0 {
+                    distinct += 1;
+                }
+                counts[b as usize] += 1;
+            }
+        }
+    }
+    if alnum_len < 16 || distinct < 6 || shannon_entropy_from_counts(&counts, alnum_len) < 2.2 {
+        return false;
+    }
+    if !has_sep {
+        return is_secret_like_single_segment(suffix, 17, true);
+    }
+
+    // Rule S1: At least one segment of length >= 14 is itself secret-like
+    // (e.g. `sk-test-1234567890abcdef123456`, `sk-live-9fK2mP7xQ4vL8nR3`).
+    let mut non_word_len = 0usize;
+    let mut non_word_upper = 0usize;
+    let mut non_word_lower = 0usize;
+    let mut non_word_digit = 0usize;
+    let mut non_word_transitions = 0usize;
+    for seg in suffix
+        .split(|&b| b == b'-' || b == b'_')
+        .filter(|s| !s.is_empty())
+    {
+        if seg.len() >= 14 && is_secret_like_single_segment(seg, 14, true) {
+            return true;
+        }
+        if !is_word_like_segment(seg) {
+            non_word_len += seg.len();
+            non_word_transitions += class_transitions(seg);
+            for &b in seg {
+                if b.is_ascii_uppercase() {
+                    non_word_upper += 1;
+                } else if b.is_ascii_lowercase() {
+                    non_word_lower += 1;
+                } else if b.is_ascii_digit() {
+                    non_word_digit += 1;
+                }
+            }
+        }
+    }
+
+    // Rule S2: Segmented hex / UUID key (e.g. `sk-550e8400-e29b-41d4-a716-446655440000`).
+    if is_segmented_hex_secret(suffix) {
+        return true;
+    }
+
+    // Rule S3: High-entropy mixed-case base64url key with internal `-`/`_` separators
+    // (e.g. `sk-aB3dE6fG9h-J2kL5mN8pQ_rS1tU4vW7x`).
+    non_word_len >= 16
+        && non_word_upper >= 2
+        && non_word_lower >= 2
+        && non_word_digit >= 2
+        && non_word_transitions >= 6
+}
+
+fn is_wireguard_json_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("privatekey")
+        || key.eq_ignore_ascii_case("private_key")
+        || key.eq_ignore_ascii_case("presharedkey")
+        || key.eq_ignore_ascii_case("preshared_key")
+}
+
+/// Checks whether `bytes` is an exact 44-byte base64-encoded 32-byte WireGuard key.
+fn is_wireguard_key_value(bytes: &[u8]) -> bool {
+    if bytes.len() != 44 || bytes[43] != b'=' {
+        return false;
+    }
+    // 32 bytes = 256 bits -> 43 base64 chars = 258 bits; the last 2 bits of char 42 must be 0.
+    if !matches!(
+        bytes[42],
+        b'A' | b'E'
+            | b'I'
+            | b'M'
+            | b'Q'
+            | b'U'
+            | b'Y'
+            | b'c'
+            | b'g'
+            | b'k'
+            | b'o'
+            | b's'
+            | b'w'
+            | b'0'
+            | b'4'
+            | b'8'
+    ) {
+        return false;
+    }
+    let mut upper = false;
+    let mut lower = false;
+    let mut digit_or_sym = false;
+    let mut seen = [false; 128];
+    let mut distinct = 0usize;
+    for &b in &bytes[..43] {
+        if b.is_ascii_uppercase() {
+            upper = true;
+        } else if b.is_ascii_lowercase() {
+            lower = true;
+        } else if b.is_ascii_digit() || matches!(b, b'+' | b'/') {
+            digit_or_sym = true;
+        } else {
+            return false;
+        }
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+        }
+    }
+    upper && lower && digit_or_sym && distinct >= 12
+}
+
+pub(super) const WIREGUARD_LABELS: &[&[u8]] = &[
+    b"privatekey",
+    b"private_key",
+    b"presharedkey",
+    b"preshared_key",
+];
+
+pub(super) fn wireguard_label_len(bytes: &[u8], start: usize) -> Option<usize> {
+    if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let rest = &bytes[start..];
+    for &label in WIREGUARD_LABELS {
+        if rest.len() >= label.len() && rest[..label.len()].eq_ignore_ascii_case(label) {
+            return Some(label.len());
+        }
+    }
+    None
+}
+
+fn match_wireguard_key_assignment(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let label_len = wireguard_label_len(bytes, start)?;
+    let mut i = start + label_len;
+    // Allow optional closing quote around JSON/YAML key name.
+    if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    if !matches!(bytes.get(i), Some(b'=' | b':')) {
+        return None;
+    }
+    i += 1;
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+        i += 1;
+    }
+    let val_start = i;
+    let val_end = val_start + 44;
+    if val_end > bytes.len() || !is_wireguard_key_value(&bytes[val_start..val_end]) {
+        return None;
+    }
+    if let Some(&next) = bytes.get(val_end)
+        && (next.is_ascii_alphanumeric() || matches!(next, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((val_start, val_end))
 }
 
 fn match_jwt(bytes: &[u8], start: usize) -> Option<usize> {
@@ -3740,5 +4223,180 @@ mod tests {
         assert_eq!(vault.redact_display("fixture-task"), "fixture-task");
         // Display redaction must never inflate request redaction/restoration counters.
         assert_eq!(vault.stats_json(true), stats_before);
+    }
+
+    #[test]
+    fn code_literals_and_package_names_are_never_redacted() {
+        let vault = PrivacyVault::new();
+        let benign = [
+            "sk-example-package-version-2",
+            "sk-react-router-dom-v6",
+            "sk-theme-dark-mode-2026",
+            "sk-my-app-config-v1",
+            "sk-test-fixture-alpha-2",
+            "sk-example-package-config-loader",
+            "sk-sveltekit-adapter-node-v5",
+            "sk-ui-button-primary-hover-2",
+            "sk-build-artifact-linux-arm64",
+            "sk-feature-flag-enable-v2-beta",
+            "sk-api-client-retry-policy-3",
+            "sk-release-2026-01-01-rc1",
+            "sk-node-v20-alpine-3-19",
+            "sk-module-auth-oauth2-pkce",
+            "sk-service-mesh-v1beta1-route",
+            "sk-icon-arrow-left-24px",
+            "sk-i18n-locale-zh-cn-2026",
+            "sk-MyReactRouterComponent",
+            "sk-examplePackageVersion2",
+            "sk-configurationmanager2",
+            "npm_package_dependencies_react",
+            "npm_config_registry_url_override",
+            "pk_test_user_profile_handler",
+            "hf_model_config_cache_directory",
+            "pypi-example-package-version-2",
+            "glpat-example-test-config-v1",
+            "sk-proj-example-package-version-2",
+            "sk-ant-example-package-version-2",
+            "node_modules/sk-example-package-version-2/dist/index.js",
+            "sk-example-package-version-2@2.1.0",
+            "https://registry.npmjs.org/sk-react-router-dom-v6/-/sk-react-router-dom-v6-6.28.0.tgz",
+            "PrivateKey = loadPrivateKeyFromConfig()",
+            "1.2.3.4 10.0.19045",
+        ];
+        for sample in benign {
+            assert_eq!(
+                vault.redact_text(sample),
+                (sample.to_owned(), 0),
+                "false positive on {sample}"
+            );
+            assert_eq!(
+                stream_text(&Arc::new(PrivacyVault::new()), &[sample]),
+                sample,
+                "stream false positive on {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_format_secrets_and_wireguard_keys_redact_and_restore_across_streams() {
+        let vault = PrivacyVault::new();
+        let wg_key = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+        let wg_psk = "cF94dW5pZ2h0V2lyZUd1YXJkVGVzdEtleTEyMzQ1Njc=";
+        let truncated_pem = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{}",
+            fake_pem_payload(2, "\n")
+        );
+        let full_pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
+            fake_pem_payload(1, "\n")
+        );
+        // Assemble synthetic test tokens at runtime so static secret scanners do not flag fixtures.
+        let tok = |prefix: &str, body: &str| format!("{prefix}{body}");
+        let cases: Vec<(String, &'static str)> = vec![
+            (
+                tok("sk-", "9fK2mP7xQ4vL8nR3tW6yB1cD5eG0hJ2kM4pS7uV9wX1zY3aB"),
+                "API_KEY",
+            ),
+            (
+                format!(
+                    "{}{}{}",
+                    "sk-xY9zK2mN4pQ7rS1t", "T3Blbk", "FJ8vW3wX5yZ0aB2cD4eF6g"
+                ),
+                "API_KEY",
+            ),
+            (tok("sk-", "a1b2c3d4e5f60718293a4b5c6d7e8f90"), "API_KEY"),
+            (tok("sk-live-", "1234567890abcdef12345678"), "API_KEY"),
+            (
+                tok("sk-", "550e8400-e29b-41d4-a716-446655440000"),
+                "API_KEY",
+            ),
+            (tok("sk-", "aB3dE6fG9h-J2kL5mN8pQ_rS1tU4vW7x"), "API_KEY"),
+            (
+                tok("sk-proj-", "AbCdEf123456_GhIjKl789012-MnOpQr345678"),
+                "API_KEY",
+            ),
+            (
+                tok("sk-svcacct-", "9fK2mP7xQ4vL8nR3tW6yB1cD5eG0hJ2k"),
+                "API_KEY",
+            ),
+            (
+                tok(
+                    "sk-or-v1-",
+                    "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                ),
+                "API_KEY",
+            ),
+            (
+                tok("sk-ant-api03-", "xY9zK2mN4pQ7rS1t8vW3wX5yZ0aB2cD4eF6g-AA"),
+                "API_KEY",
+            ),
+            (
+                tok("ghp_", "9fK2mP7xQ4vL8nR3tW6yB1cD5eG0hJ2kM4pS"),
+                "API_KEY",
+            ),
+            (
+                tok(
+                    "github_pat_",
+                    "11ABCDEFG0123456789abc_defGHI0123456789jklMNO0123456789pqrSTU",
+                ),
+                "API_KEY",
+            ),
+            (tok("AKIA", "IOSFODNN7EXAMPLE"), "API_KEY"),
+            (
+                tok(
+                    "xoxb-",
+                    "123456789012-123456789012-AbCdEf1234567890GhIjKlMn",
+                ),
+                "API_KEY",
+            ),
+            (
+                tok("npm_", "1a2B3c4D5e6F7g8H9i0J1k2L3m4N5o6P7q8R"),
+                "API_KEY",
+            ),
+        ];
+        for (input, kind) in &cases {
+            let (masked, count) = vault.redact_text(input);
+            assert_eq!(count, 1, "failed to redact {input}");
+            assert!(!masked.contains(input.as_str()), "leaked {input}");
+            assert!(masked.contains(&format!("{{{{{kind}_")), "{masked}");
+            assert_eq!(vault.restore_text(&masked, false), (input.clone(), true));
+        }
+
+        // Complete PEM, truncated PEM, and WireGuard keys (text + JSON + split SSE stream).
+        let wg_ini = format!("[Interface]\nPrivateKey = {wg_key}\nPresharedKey = {wg_psk}\n");
+        let (masked_wg, wg_count) = vault.redact_text(&wg_ini);
+        assert_eq!(wg_count, 2, "{masked_wg}");
+        assert!(!masked_wg.contains(wg_key) && !masked_wg.contains(wg_psk));
+        assert_eq!(
+            vault.restore_text(&masked_wg, false),
+            (wg_ini.clone(), true)
+        );
+
+        // Verify WireGuard key split at every byte boundary in SSE stream.
+        let wg_line = format!("PrivateKey = {wg_key} ok");
+        let wg_expected = "PrivateKey = {{PRIVATE_KEY_REDACTED}} ok";
+        let wg_vault = Arc::new(PrivacyVault::new());
+        for cut in 1..wg_line.len() {
+            assert_eq!(
+                stream_text(&wg_vault, &[&wg_line[..cut], &wg_line[cut..]]),
+                wg_expected,
+                "wg split at {cut}"
+            );
+        }
+
+        // Structured JSON field with WireGuard PrivateKey.
+        let mut wg_json = json!({"PrivateKey": wg_key, "pkg": "sk-example-package-version-2"});
+        assert_eq!(vault.redact_request_value(&mut wg_json), 1);
+        assert!(!wg_json["PrivateKey"].as_str().unwrap().contains(wg_key));
+        assert_eq!(wg_json["pkg"], "sk-example-package-version-2");
+        assert!(vault.restore_value(&mut wg_json, None));
+        assert_eq!(wg_json["PrivateKey"], wg_key);
+
+        for pem in [full_pem, truncated_pem] {
+            let (masked, count) = vault.redact_text(&pem);
+            assert_eq!(count, 1);
+            assert!(masked.starts_with("{{PRIVATE_KEY_"));
+            assert_eq!(vault.restore_text(&masked, false), (pem, true));
+        }
     }
 }
