@@ -1363,15 +1363,67 @@ fn public_path(path: &str) -> &str {
 }
 
 /// Strips optional `/agent/<name>` path prefix (e.g. `/agent/claude/v1/messages`).
-fn strip_agent_prefix(path: &str) -> (Option<&str>, &str) {
+fn split_agent_path(path: &str) -> (Option<&str>, &str) {
     if let Some(rest) = path.strip_prefix("/agent/")
-        && let Some((agent, tail)) = rest.split_once('/')
+        && let Some((agent, _)) = rest.split_once('/')
         && !agent.is_empty()
-        && (tail.starts_with("v1/") || gemini::parse_route(&rest[agent.len()..]).is_some())
     {
         return (Some(agent), &rest[agent.len()..]);
     }
     (None, path)
+}
+
+fn strip_agent_prefix(path: &str) -> (Option<&str>, &str) {
+    let (agent, route) = split_agent_path(path);
+    if agent.is_some() && (route.starts_with("/v1/") || gemini::parse_route(route).is_some()) {
+        (agent, route)
+    } else {
+        (None, path)
+    }
+}
+
+// Only inference operations have a model that can authorize the request.
+// Resource operations must never inherit permission from a JSON body.
+fn restricted_route_model<'a>(method: &Method, route: &'a str) -> Result<Option<&'a str>, ()> {
+    if *method != Method::POST {
+        return Err(());
+    }
+    if matches!(
+        route,
+        "/v1/messages"
+            | "/v1/messages/count_tokens"
+            | "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/complete"
+            | "/v1/responses"
+            | RESPONSES_COMPACT
+            | "/v1/embeddings"
+            | "/v1/images/generations"
+            | "/v1/audio/speech"
+            | "/v1/moderations"
+            | "/bridge/v1/messages"
+            | "/bridge/v1/chat/completions"
+            | "/bridge/v1/responses"
+    ) {
+        return Ok(None);
+    }
+    let (model, operation) = route
+        .strip_prefix("/v1beta/models/")
+        .and_then(|tail| tail.split_once(':'))
+        .ok_or(())?;
+    if !matches!(
+        operation,
+        "generateContent" | "streamGenerateContent" | "countTokens"
+    ) || model.is_empty()
+        || model == "."
+        || model.contains("..")
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(());
+    }
+    Ok(Some(model))
 }
 
 fn log(route: &str, status: StatusCode, estimate: u64, attempts: u32, reason: Option<&str>) {
@@ -4403,12 +4455,15 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let restricted = authenticated_caller
         .as_ref()
         .filter(|c| !c.models.is_empty());
-    if let Some(caller) = restricted
-        && parts.method == Method::GET
-        && route == "/v1/models"
-    {
-        return caller_model_forbidden(route, 0, caller);
-    }
+    let (path_agent, route, path_model) = if let Some(caller) = restricted {
+        let (agent, route) = split_agent_path(raw_route);
+        let Ok(model) = restricted_route_model(&parts.method, route) else {
+            return caller_model_forbidden(route, 0, caller);
+        };
+        (agent, route, model)
+    } else {
+        (path_agent, route, None)
+    };
 
     // Codex probes Responses over WebSocket before falling back to HTTP SSE.
     // Reject the unsupported upgrade before retries exhaust the duplicate budget.
@@ -4701,19 +4756,16 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         struct RequestedModel {
             model: String,
         }
-        let model = gemini_route
-            .as_ref()
-            .map(|(name, _)| name.clone())
-            .or_else(|| {
-                // Struct deserialization rejects duplicate model fields, but also
-                // accepts positional arrays unless we require an object here.
-                if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-                    return None;
-                }
-                serde_json::from_slice::<RequestedModel>(&body)
-                    .ok()
-                    .map(|v| v.model)
-            });
+        let model = path_model.map(str::to_owned).or_else(|| {
+            // Struct deserialization rejects duplicate model fields, but also
+            // accepts positional arrays unless we require an object here.
+            if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return None;
+            }
+            serde_json::from_slice::<RequestedModel>(&body)
+                .ok()
+                .map(|v| v.model)
+        });
         let Some(name) = model.as_deref().filter(|name| !name.trim().is_empty()) else {
             return caller_model_forbidden(route, estimate, caller);
         };
@@ -5055,6 +5107,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let request_model = gemini_route
         .as_ref()
         .map(|(m, _)| m.clone())
+        .or_else(|| path_model.map(str::to_owned))
         .or_else(|| raw_json_index.as_ref().and_then(|idx| idx.model.clone()))
         .or_else(|| {
             if let Some(v) = &parsed_json_body {

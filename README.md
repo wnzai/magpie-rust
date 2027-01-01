@@ -278,6 +278,7 @@ magpie-rust key list && magpie-rust quota
 
 - **Default off:** Magpie-Rust stays bound to `127.0.0.1:8787` until you run `share on` (which prints your LAN URL).
 - **Caller keys & quotas:** `key add` prints the generated `mgp_...` key once and stores only its SHA-256 hash on disk. Incoming keys are verified with constant-time hash comparison and never logged. Missing or invalid keys from LAN return `401` (loopback `127.0.0.1` is exempt unless `--require-key-local` is set); exceeding a daily token or monthly USD cap returns `429` with `limit_name`, `reset_at`, and `Retry-After`. `magpie-rust quota` (and `--json`) adds a **By Caller** summary.
+- **Model restrictions** apply to proxy requests whenever the key has a nonempty `--models` list, including `*`. Only POST requests to supported inference and token-counting paths can pass. The gateway checks the model in the Gemini path or a single top-level JSON `model` field. Resource operations such as listing models, reading stored responses, or managing files return `403 caller_model_forbidden` even if the body names an allowed model.
 - **Status & mobile breaker auth:** When LAN sharing is enabled, `GET /api/status` also requires a valid caller key for non-loopback requests (and locally if `--require-key-local` is enabled) and never exposes key hashes or secrets. The phone kill-switch continues to use its dedicated LAN HTTPS pairing mechanism (`companion.py` on `:9443`, one-time QR/link → 24-hour `HttpOnly` session, zero provider keys on the phone).
 
 ### `pace` vs `usage` routing

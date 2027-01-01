@@ -237,6 +237,14 @@ async fn caller_models_cover_legacy_and_bridge_before_forwarding() {
         }
     }
     assert_eq!(hits.load(Ordering::SeqCst), paths.len() * 4);
+    let bridge = http
+        .post(format!("{base}/agent/claude/bridge/v1/messages"))
+        .bearer_auth(&restricted)
+        .json(&json!({"model":"allowed-only","messages":[{"role":"user","content":"hi"}],"max_tokens":8}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bridge.status(), 200, "{}", bridge.text().await.unwrap());
     assert_eq!(
         http.post(format!("{base}/v1/embeddings"))
             .bearer_auth(ordinary)
@@ -391,4 +399,131 @@ async fn invalid_idle_flag_and_env_refuse_startup() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn model_permissions_only_apply_to_exact_inference_operations() {
+    use reqwest::Method;
+    let home = tempfile::tempdir().unwrap();
+    let restricted = add(home.path(), &["r", "--models", "allowed-only"]).await;
+    let wildcard = add(home.path(), &["any", "--models", "*"]).await;
+    let ordinary = add(home.path(), &["ordinary"]).await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let app = Router::new().fallback(move || async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"ok":true}))
+    });
+    let (_gw, base) = start(home.path(), app, &["--share", "--require-key-local"], None).await;
+    let http = client();
+    let request = |method: Method, path: &str, key: &str| {
+        http.request(method, format!("{base}{path}"))
+            .bearer_auth(key)
+            .json(&json!({"model":"allowed-only"}))
+    };
+    for (method, path) in [
+        (Method::GET, "/v1/responses/resp_1"),
+        (Method::DELETE, "/v1/responses/resp_1"),
+        (Method::POST, "/v1/responses/resp_1/cancel"),
+        (Method::GET, "/v1/responses/resp_1/input_items"),
+        (Method::GET, "/v1/models"),
+        (Method::GET, "/v1/models/forbidden"),
+        (Method::GET, "/v1/files"),
+        (Method::DELETE, "/v1/files"),
+        (Method::DELETE, "/v1/files/file_1"),
+        (Method::POST, "/v1/files"),
+        (Method::POST, "/v1/batches"),
+        (Method::POST, "/v1/fine_tuning/jobs"),
+        (Method::POST, "/agent/claude/v1/files"),
+        (Method::POST, "/agent/claude/v1/responses/resp_1/cancel"),
+        (Method::POST, "/v1/responses/compact/extra"),
+        (Method::POST, "/v1/embeddings/"),
+        (Method::POST, "/v1//messages"),
+        (Method::POST, "/bridge/v1/responses/resp_1"),
+        (Method::POST, "/v1/models/allowed-only:generateContent"),
+        (Method::POST, "/v1beta/models/forbidden:generateContent"),
+        (
+            Method::POST,
+            "/v1beta/models/forbidden:streamGenerateContent",
+        ),
+        (Method::POST, "/v1beta/models/forbidden:countTokens"),
+    ] {
+        forbidden(request(method, path, &restricted)).await;
+    }
+    for method in [
+        Method::GET,
+        Method::DELETE,
+        Method::PUT,
+        Method::PATCH,
+        Method::OPTIONS,
+    ] {
+        forbidden(request(method, "/v1/messages", &restricted)).await;
+    }
+    // HTTP HEAD suppresses the JSON error body.
+    assert_eq!(
+        request(Method::HEAD, "/v1/messages", &restricted)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for path in [
+        "/v1/files",
+        "/v1beta/models/a/b:generateContent",
+        "/v1beta/models/a..b:generateContent",
+        "/v1beta/models/%2F:countTokens",
+        "/v1beta/models/allowed%2Donly:generateContent",
+        "/agent/gemini/v1beta/models/a..b:countTokens",
+        "/agent/claude/bridge/v1/responses/resp_1",
+        "/v1beta/models/:generateContent",
+        "/v1beta/models/a:other",
+        "/v1beta/models/a:generateContent/extra",
+    ] {
+        forbidden(request(Method::POST, path, &wildcard)).await;
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let local = http
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .bearer_auth(&restricted)
+        .json(&json!({"model":"allowed-only","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local.status(), 200);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let allowed_paths = [
+        "/v1/completions",
+        "/v1/responses/compact",
+        "/v1/moderations",
+        "/agent/claude/v1/embeddings?x=1",
+        "/v1beta/models/allowed-only:generateContent",
+        "/v1beta/models/allowed-only:streamGenerateContent",
+        "/v1beta/models/allowed-only:countTokens",
+        "/agent/gemini/v1beta/models/allowed-only:countTokens",
+    ];
+    for path in allowed_paths {
+        let req = if path.contains("/v1beta/") {
+            http.post(format!("{base}{path}"))
+                .bearer_auth(&restricted)
+                .json(&json!({"contents":[]}))
+        } else {
+            request(Method::POST, path, &restricted)
+        };
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{path} {}", resp.text().await.unwrap());
+    }
+    for method in [Method::GET, Method::DELETE, Method::POST] {
+        assert_eq!(
+            request(method, "/v1/files", &ordinary)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), allowed_paths.len() + 3);
 }
