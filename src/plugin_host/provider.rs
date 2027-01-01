@@ -425,6 +425,7 @@ pub(super) async fn serve(options: Options) -> Result<Value> {
     if report["sha256"] != approval.sha256 {
         return Err("plugin source changed, review it again");
     }
+    super::snapshots::recover()?;
     let host = Arc::new(Host {
         supervisor: PluginSupervisor::default(),
         capacity: Capacity::from_manifest(&manifest),

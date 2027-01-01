@@ -554,6 +554,7 @@ fn spawn_script_with_bun(
         mut child,
         tree,
         temp,
+        _lease: _,
     } = spawn_process(bun, approval, program, input, stream, profile, None)?;
     let stdin = child.stdin.take().ok_or(IO)?;
     let stdout = child.stdout.take();
@@ -585,6 +586,8 @@ fn spawn_script_with_bun(
 pub(super) struct Spawned {
     pub child: tokio::process::Child,
     pub tree: ProcessTree,
+    // Retain the lease through child exit, close it before TempDir cleanup.
+    _lease: Option<fs::File>,
     pub temp: tempfile::TempDir,
 }
 
@@ -597,7 +600,12 @@ pub(super) fn spawn_process(
     profile: Option<&std::path::Path>,
     runtime: Option<&super::Runtime>,
 ) -> Result<Spawned> {
-    let temp = tempfile::tempdir().map_err(|_| IO)?;
+    let (temp, lease) = if runtime.is_some() {
+        let (temp, lease) = super::snapshots::create()?;
+        (temp, Some(lease))
+    } else {
+        (tempfile::tempdir().map_err(|_| IO)?, None)
+    };
     let root = temp.path().canonicalize().map_err(|_| IO)?;
     let package = root.join("package");
     approval.check(Some(&package))?;
@@ -684,7 +692,12 @@ pub(super) fn spawn_process(
             return Err(err);
         }
     };
-    Ok(Spawned { child, tree, temp })
+    Ok(Spawned {
+        child,
+        tree,
+        _lease: lease,
+        temp,
+    })
 }
 
 pub(super) async fn invoke_script(

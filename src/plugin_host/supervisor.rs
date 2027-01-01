@@ -6,7 +6,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -175,25 +174,7 @@ fn private_profile(name: &str) -> Result<PathBuf> {
     let parent = super::state_path()?.with_file_name("plugin-profiles");
     let profile = parent.join(name);
     for dir in [&parent, &profile] {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        if let Err(err) = builder.create(dir)
-            && err.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(FAILED);
-        }
-        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-            return Err(FAILED);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| FAILED)?;
-        }
+        super::private_dir(dir)?;
     }
     profile.canonicalize().map_err(|_| FAILED)
 }
@@ -476,7 +457,7 @@ fn rss(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn rss(pid: u32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
     let pages: u64 = stat.split_whitespace().nth(1)?.parse().ok()?;
     // SAFETY: sysconf takes a constant selector and no pointers.
     pages.checked_mul(u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?)

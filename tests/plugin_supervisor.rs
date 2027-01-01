@@ -7,10 +7,12 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
+#[cfg(unix)]
+use tokio::time::sleep;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 const FIXTURE: &str = r#"
@@ -94,6 +96,34 @@ async fn cli(home: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+async fn serve(home: &Path) -> (Child, String) {
+    let mut child = command(home)
+        .args([
+            "serve",
+            "--name",
+            "fixture",
+            "--provider",
+            "demo",
+            "--listen",
+            "127.0.0.1:0",
+            "--gateway-key-env",
+            "MAGPIE_PLUGIN_LOCAL_KEY",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let line = timeout(Duration::from_secs(10), stderr.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let url = format!("{}/v1/chat/completions", ready["gateway"].as_str().unwrap());
+    (child, url)
+}
+
 impl Host {
     async fn start(runtime: Value) -> Option<Self> {
         std::env::var_os("MAGPIE_TEST_BUN")?;
@@ -124,30 +154,7 @@ impl Host {
             fs::write(&state, entries.to_string()).unwrap();
         }
         cli(&home, &["enable", "--name", "fixture"]).await;
-        let mut child = command(&home)
-            .args([
-                "serve",
-                "--name",
-                "fixture",
-                "--provider",
-                "demo",
-                "--listen",
-                "127.0.0.1:0",
-                "--gateway-key-env",
-                "MAGPIE_PLUGIN_LOCAL_KEY",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
-        let line = timeout(Duration::from_secs(10), stderr.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let ready: Value = serde_json::from_str(&line).unwrap();
-        let url = format!("{}/v1/chat/completions", ready["gateway"].as_str().unwrap());
+        let (child, url) = serve(&home).await;
         let profile = config.join("plugin-profiles/fixture");
         assert!(!profile.exists(), "eager launch");
         Some(Self {
@@ -409,8 +416,31 @@ async fn killed_owner_leaves_no_descendant_or_snapshot() {
     host._child.kill().await.unwrap();
     gone(result["pid"].as_i64().unwrap() as i32).await;
     assert_eq!(unsafe { libc::kill(child, 0) }, -1);
-    assert!(!snapshot.exists(), "orphan snapshot");
+    // Linux --no-orphans arms an uncatchable parent-death SIGKILL.
+    // Recovery must happen before the next listener is advertised, without
+    // requiring another request or relying on a JS EOF callback.
+    let (_restarted, _) = serve(host._home.path()).await;
+    assert!(!snapshot.exists(), "orphan snapshot after recovery");
     assert!(host.profile.join("starts").exists());
+}
+
+#[tokio::test]
+async fn concurrent_serve_preserves_live_snapshot_and_recovers_abandoned_one() {
+    let Some(host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let first = host.fetch("echo").await;
+    let active = Path::new(first["cwd"].as_str().unwrap());
+    let root = active.parent().unwrap();
+    assert_eq!(root.file_name().unwrap(), "plugin-runtime-snapshots");
+    let stale = root.join("worker-12345678901234567890");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join(".owner"), "").unwrap();
+    fs::write(stale.join("asset"), "abandoned").unwrap();
+    let (_other, _) = serve(host._home.path()).await;
+    assert!(!stale.exists());
+    assert!(active.join("package").exists());
+    assert_eq!(host.fetch("echo").await["pid"], first["pid"]);
 }
 
 #[tokio::test]
