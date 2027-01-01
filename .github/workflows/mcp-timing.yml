@@ -1,4 +1,4 @@
-name: Apple Silicon MCP measurements
+name: Apple Silicon MCP verification
 on:
   push:
     branches: [fix/macos-mcp-deadline]
@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - shell: bash
         run: |
@@ -22,47 +22,15 @@ jobs:
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="$D" TMPDIR="$D/"
           unset CODEX_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME OPENCODE_CONFIG GEMINI_CLI_HOME
-          for rev in v0.14.19 c9e3a04; do
-            git restore --source="$rev" -- src Cargo.toml Cargo.lock
-            cargo +stable build --locked --target aarch64-apple-darwin
-            cp target/aarch64-apple-darwin/debug/magpie-rust "$D/$rev"
-            "$D/$rev" --version
+          cargo +stable test --locked --target aarch64-apple-darwin --test mcp --no-run
+          for batch in {1..4}; do
+            pids=()
+            for i in {1..8}; do
+              cargo +stable test --locked --target aarch64-apple-darwin --test mcp cold_pin_uses_one_discovery_deadline_and_recovers -- --exact &
+              pids+=("$!")
+            done
+            rc=0
+            for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+            test "$rc" = 0
           done
-          python3 -B - <<'PY'
-          from pathlib import Path
-          src=Path("tests/mcp_pin_deadline.py").read_text()
-          src=src.replace('record(os.getpid())','record("backend")').replace('json.dumps(event)','json.dumps([event,time.monotonic_ns()])')
-          src=src.replace('        except BrokenPipeError:', '''            record("flushed:" + (method if method == "initialize" else ("second" if cursor else "first")))
-                  except BrokenPipeError:''')
-          Path("tests/measure_backend.py").write_text(src)
-          PY
-          cat >tests/measure.py <<'PY'
-          import concurrent.futures, json, time, sys, os
-          from pathlib import Path
-          from mcp_hub import hub
-          def measure(data):
-              rev, batch, worker = data
-              with hub(Path.home()/rev) as (cli, root, *_):
-                  for mode in ["short","regular"]:
-                      trace=root/mode
-                      args=["--client","claude","--",sys.executable,"-B",str(Path("tests/measure_backend.py").resolve()),"--backend",str(trace)]
-                      cli("add",mode,*(["--timeout","1"] if mode=="short" else []),*args)
-                      start=time.monotonic_ns()
-                      if mode=="short":
-                          cli("pin",mode,error=b"magpie-rust: MCP request timed out\n")
-                      else:
-                          assert cli("pin",mode)==b"Pinned regular with 106 tools\n"
-                      events={key:round((ns-start)/1e6,2) for key,ns in map(json.loads,trace.read_text().splitlines())} if trace.exists() else {}
-                      print("TIMING",json.dumps([rev,batch,worker,mode,events,round((time.monotonic_ns()-start)/1e6,2)]),flush=True)
-                      if mode=="regular":
-                          assert 'flushed:first' in events and 'list:second' in events
-          for batch in range(10):
-              versions=["v0.14.19","c9e3a04"][::1 if batch%2==0 else -1]
-              if batch<8:
-                  with concurrent.futures.ThreadPoolExecutor(8) as ex:
-                      list(ex.map(measure,[(rev,batch,i) for i,rev in enumerate(versions*4)]))
-              else:
-                  for rev in versions:
-                      measure((rev,batch,0))
-          PY
-          python3 -B tests/measure.py
+          cargo +stable test --locked --target aarch64-apple-darwin --test mcp
