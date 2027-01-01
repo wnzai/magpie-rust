@@ -53,6 +53,71 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
     },
     gateway_status: () => (state.running ? state.status : null),
     provider_editor: ({ request }) => {
+      if (request.action === "create") {
+        const name = String(request.name ?? "").trim();
+        if (!name || name.startsWith("-") || name.includes("..")) throw "providerInvalid";
+        state.status ??= { providers: [], groups: [], agent_routes: {}, recent_requests: [], tasks: [] };
+        state.status.providers ??= [];
+        const existingIdx = state.status.providers.findIndex((p) => p.name === name);
+        const created = {
+          name,
+          protocol: request.protocol || "openai",
+          base_url: request.base_url || "https://api.openai.com",
+          models: Array.isArray(request.models) ? request.models : [],
+          priority: 100,
+          weight: 1,
+          enabled: true,
+          auth: "api-key",
+          api_key_configured: Boolean(request.api_key || request.api_key_env || request.preset === "ollama"),
+          api_key_env: request.api_key_env || null,
+          api_key_source: request.api_key_env ? `env:${request.api_key_env}` : request.api_key ? "inline" : "none",
+          revision: 0,
+        };
+        if (existingIdx >= 0) state.status.providers[existingIdx] = created;
+        else state.status.providers.push(created);
+        return { ok: true, name, created: true };
+      }
+      if (request.action === "import_magpie") {
+        const dryRun = Boolean(request.dry_run);
+        const fixture = state.magpieImport ?? {
+          imported: ["anthropic-legacy"],
+          overwritten: [],
+          skipped: [],
+          warnings: [],
+          oauth_logins_found: 0,
+          oauth_logins_imported: [],
+          providers: [
+            {
+              name: "anthropic-legacy",
+              action: "imported",
+              protocol: "anthropic",
+              base_url: "https://api.anthropic.com",
+              auth: "api-key",
+              models: ["claude-sonnet-4-6"],
+            },
+          ],
+        };
+        if (!dryRun && state.status) {
+          state.status.providers ??= [];
+          for (const item of fixture.providers ?? []) {
+            if (!state.status.providers.some((p) => p.name === item.name)) {
+              state.status.providers.push({
+                name: item.name,
+                protocol: item.protocol,
+                base_url: item.base_url,
+                models: item.models ?? [],
+                priority: 100,
+                weight: 1,
+                enabled: true,
+                auth: item.auth ?? "api-key",
+                api_key_configured: true,
+                revision: 0,
+              });
+            }
+          }
+        }
+        return structuredClone({ ok: true, dry_run: dryRun, ...fixture });
+      }
       const providers = state.status?.providers ?? [];
       if (request.action === "list") return providers.map(p => p.name);
       const p = providers.find(p => p.name === request.name);
@@ -191,6 +256,82 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
         }
         plugin.status = enabled ? "enabled" : "disabled";
         return { ok: true, name: plugin.name, enabled };
+      }
+      if (action === "plugin_check") {
+        if (!ext.plugin_host?.supported) throw "extUnsupported";
+        const src = String(request.source ?? "").trim();
+        if (!src || src.includes("..") || /^(file|javascript|data|http):/i.test(src)) {
+          throw "extInvalidSource";
+        }
+        const custom = ext.checkFixtures?.[src];
+        if (custom) return structuredClone(custom);
+        const tail = src.replace(/\/+$/, "").split("/").pop()?.replace(/\.(zip|tgz|tar\.gz|git)$/i, "") || "demo-plugin";
+        const cleanName = tail.toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "demo-plugin";
+        const sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        return {
+          ok: true,
+          executed: false,
+          source_kind: src.startsWith("https://github.com/") ? "github" : src.startsWith("/") || src.startsWith("./") ? "local" : "package",
+          package: cleanName,
+          version: "1.0.0",
+          entry: "index.ts",
+          sha256,
+          digest_prefix: sha256.slice(0, 12),
+          status: "bun_entry",
+          limitations: ["Static inspection only; runs with OS user privileges once enabled."],
+          suggested_name: cleanName,
+        };
+      }
+      if (action === "plugin_trust") {
+        if (!ext.plugin_host?.supported) throw "extUnsupported";
+        const name = String(request.name ?? "").trim();
+        const sha256 = String(request.sha256 ?? "").trim().toLowerCase();
+        if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/.test(name)) throw "extInvalidName";
+        if (!/^[0-9a-f]{64}$/.test(sha256)) throw "extInvalidDigest";
+        ext.plugin_host.plugins ??= [];
+        const existingIdx = ext.plugin_host.plugins.findIndex((p) => p.name === name);
+        const entry = {
+          name,
+          status: "disabled",
+          package: name,
+          version: "1.0.0",
+          entry: "index.ts",
+          digest_prefix: sha256.slice(0, 12),
+          runtime: { state: "idle", rss_bytes: 0 },
+          auth_methods: [],
+          configured: false,
+        };
+        if (existingIdx >= 0) ext.plugin_host.plugins[existingIdx] = entry;
+        else ext.plugin_host.plugins.push(entry);
+        return { ok: true, name, action: "trusted_disabled", status: "disabled" };
+      }
+      if (action === "plugin_login") {
+        if (!ext.plugin_host?.supported) throw "extUnsupported";
+        const plugin = (ext.plugin_host.plugins ?? []).find((p) => p.name === request.name);
+        if (!plugin) throw "extPluginUnknown";
+        ext.loginStates ??= {};
+        const expires = Math.floor(Date.now() / 1000) + 7200;
+        ext.loginStates[plugin.name] = { logged_in: true, expires };
+        return { ok: true, name: plugin.name, logged_in: true, expires };
+      }
+      if (action === "plugin_status") {
+        if (!ext.plugin_host?.supported) throw "extUnsupported";
+        const plugin = (ext.plugin_host.plugins ?? []).find((p) => p.name === request.name);
+        if (!plugin) throw "extPluginUnknown";
+        const st = ext.loginStates?.[plugin.name] ?? { logged_in: false, expires: null };
+        return { ok: true, name: plugin.name, ...st };
+      }
+      if (action === "plugin_configure") {
+        if (!ext.plugin_host?.supported) throw "extUnsupported";
+        const plugin = (ext.plugin_host.plugins ?? []).find((p) => p.name === request.name);
+        if (!plugin) throw "extPluginUnknown";
+        if (!request.options || typeof request.options !== "object" || Array.isArray(request.options)) {
+          throw "extInvalidRequest";
+        }
+        ext.pluginConfigs ??= {};
+        ext.pluginConfigs[plugin.name] = structuredClone(request.options);
+        plugin.configured = Object.keys(request.options).length > 0;
+        return { ok: true, name: plugin.name, configured: plugin.configured, restart_required: plugin.status === "enabled" };
       }
       throw "extInvalidRequest";
     },

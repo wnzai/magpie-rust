@@ -2,6 +2,15 @@ import { createBridge } from "./bridge.js";
 import { buildQuotaCsv, bytes, clock, countdown, ms, percent, relativeExpiry, uptime, usd } from "./format.js";
 import { LOCALES, languageNames, initialLocale, saveLocale, translate } from "./i18n.js";
 import { createLiveFeed, createLiveState, renderLiveCard } from "./live.js";
+import { isValidPluginAlias, renderPluginsView, validatePluginSource } from "./plugins.js";
+import {
+  PROVIDER_PRESETS,
+  computeProviderHealth,
+  presetById,
+  renderPoolCard,
+  renderProviderRow,
+  renderProvidersTab,
+} from "./providers.js";
 import { snippets } from "./snippets.js";
 
 const THEME_STORAGE_KEY = "magpie-rust.theme";
@@ -16,17 +25,7 @@ const MCP_CLIENT_LABELS = {
   cursor: "Cursor",
   openwork: "OpenWork",
 };
-const NO_AUTOFILL_ATTRS = 'autocomplete="off" data-1p-ignore="true" data-lpignore="true" spellcheck="false"';
-const PROVIDER_PRESETS = [
-  { id: "anthropic", name: "Anthropic", abbr: "A", url: "https://api.anthropic.com", model: "claude-sonnet-4-6" },
-  { id: "openai", name: "OpenAI", abbr: "O", url: "https://api.openai.com", model: "gpt-5.5" },
-  { id: "gemini", name: "Gemini", abbr: "G", url: "https://generativelanguage.googleapis.com", model: "gemini-2.5-pro" },
-  { id: "openrouter", name: "OpenRouter", abbr: "R", url: "https://openrouter.ai/api", model: "anthropic/claude-sonnet-4" },
-  { id: "deepseek", name: "DeepSeek", abbr: "D", url: "https://api.deepseek.com", model: "deepseek-v4" },
-  { id: "kimi", name: "Kimi", abbr: "K", url: "https://api.moonshot.cn", model: "kimi-k2.5" },
-  { id: "glm", name: "GLM", abbr: "Z", url: "https://open.bigmodel.cn/api/paas", model: "glm-4.7" },
-  { id: "ollama", name: "Ollama", abbr: "L", url: "http://127.0.0.1:11434", model: "qwen3-coder" },
-];
+const NO_AUTOFILL_ATTRS = 'autocomplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" spellcheck="false"';
 const SAFE_EXT_ERROR_KEYS = new Set([
   "extCliUnavailable",
   "extConfigError",
@@ -40,55 +39,15 @@ const SAFE_EXT_ERROR_KEYS = new Set([
   "extPluginStateError",
   "extInvalidName",
   "extInvalidRequest",
+  "extInvalidSource",
+  "extInvalidDigest",
+  "extUnsafeArchive",
+  "extDownloadFailed",
+  "extCheckFailed",
   "extUnsupported",
   "extParseError",
   "extActionFailed",
 ]);
-const SAFE_PROBE_WHY = new Set([
-  "notfound",
-  "start",
-  "exited",
-  "timeout",
-  "refused",
-  "auth",
-  "http",
-  "protocol",
-]);
-const PROBE_DETAIL_KEYS = {
-  plugin_disabled: "extProbeDetailPluginDisabled",
-  plugin_unregistered: "extProbeDetailPluginUnregistered",
-  plugin_changed: "extProbeDetailPluginChanged",
-  bun_unavailable: "extProbeDetailBunUnavailable",
-  plugin_host_missing: "extHostMissing",
-  plugin_host_mismatch: "extHostMismatch",
-};
-const SAFE_PROTOCOL_RE = /^[0-9A-Za-z._-]{1,32}$/;
-const SAFE_DIGEST_PREFIX_RE = /^[0-9a-f]{6,16}$/i;
-const SAFE_LOOPBACK_RE = /^http:\/\/(127\.0\.0\.1|\[::1\]):[1-9]\d{0,4}$/;
-const SAFE_PACKAGE_RE = /^(?:@[A-Za-z0-9][A-Za-z0-9._-]{0,31}\/)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SAFE_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
-const SAFE_ENTRY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
-function safePackage(val) {
-  if (typeof val !== "string") return null;
-  const s = val.trim();
-  if (!s || s.length > 64 || s.includes("..") || s.startsWith("sk-") || s.startsWith("mgp_") || !SAFE_PACKAGE_RE.test(s)) return null;
-  return s;
-}
-
-function safeVersion(val) {
-  if (typeof val !== "string") return null;
-  const s = val.trim();
-  if (!s || s.includes("..") || s.startsWith("sk-") || s.startsWith("mgp_") || !SAFE_VERSION_RE.test(s)) return null;
-  return s;
-}
-
-function safeEntry(val) {
-  if (typeof val !== "string") return null;
-  const s = val.trim();
-  if (!s || s.includes("..") || s.startsWith("sk-") || s.startsWith("mgp_") || !SAFE_ENTRY_RE.test(s)) return null;
-  return s;
-}
 
 const CHANNEL_KEYS = {
   homebrew: "channelHomebrew",
@@ -133,6 +92,13 @@ export function escapeHtml(text) {
 }
 
 const escape = escapeHtml;
+
+function normalizeTab(tab) {
+  if (tab === "extensions" || tab === "plugins") return "plugins";
+  if (tab === "providers") return "providers";
+  if (tab === "settings") return "settings";
+  return "dashboard";
+}
 
 function isShieldFlag(flag) {
   return ["loop_blocked", "budget_blocked", "duplicate_request", "task_requests_exceeded", "task_input_bytes_exceeded"].includes(flag);
@@ -216,12 +182,24 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     locale: initialLocale(storage, languages),
     theme: savedTheme === "light" || savedTheme === "dark" ? savedTheme : null,
     tab: "dashboard",
+    mobileMenuOpen: false,
     setup: null,
     gateway: { running: false, address: null, error: null },
     status: null,
     offlineProviders: null,
     editor: null,
     providerNotice: null,
+    addProviderOpen: false,
+    addPreset: "anthropic",
+    addUseEnv: false,
+    addDraft: null,
+    addSaving: false,
+    addError: null,
+    importOpen: false,
+    importLoading: false,
+    importApplying: false,
+    importPreview: null,
+    importError: null,
     clients: {},
     diagnostics: null,
     manual: false,
@@ -262,6 +240,17 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       probeError: null,
       probeUnsupported: false,
       busyTarget: null,
+      installOpen: false,
+      sourceInput: "",
+      checking: false,
+      trusting: false,
+      installError: null,
+      preview: null,
+      trustAlias: "",
+      loginStates: {},
+      configOpen: {},
+      configDrafts: {},
+      configNotices: {},
     },
     settingsDraft: null,
     skipDraftCapture: false,
@@ -321,7 +310,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     app.pollIntervalMs = interval;
     clearInterval(app.timer);
     app.timer = setInterval(() => {
-      if (app.setup?.configured && app.tab !== "settings" && app.tab !== "extensions" && !app.busy && !app.manual && !app.editor) refresh();
+      if (app.setup?.configured && app.tab !== "settings" && app.tab !== "plugins" && !app.busy && !app.manual && !app.editor && !app.addProviderOpen) refresh();
     }, interval);
   }
 
@@ -370,6 +359,17 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     });
   }
 
+  const TABS = [
+    ["dashboard", "tabDashboard"],
+    ["providers", "tabProviders"],
+    ["plugins", "tabPlugins"],
+    ["settings", "tabSettings"],
+  ];
+
+  function tabButtonsHtml() {
+    return TABS.map(([tab, labelKey]) => `<button type="button" role="tab" data-tab="${tab}" aria-selected="${app.tab === tab}">${escape(t(labelKey))}</button>`).join("");
+  }
+
   function header() {
     const g = app.gateway;
     const state = app.busy ? t("starting") : g.running ? t("running", { address: g.address }) : t("stopped");
@@ -380,27 +380,33 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     return `
       <header class="bar">
         <div class="brand">${brandIcon}<span>${t("appName")}</span></div>
-        <nav class="tabs" role="tablist">
-          ${["dashboard", "setup", "extensions", "settings"].map((tab) => {
-            const labelKey = tab === "dashboard" ? "tabDashboard" : tab === "setup" ? "tabSetup" : tab === "extensions" ? "tabExtensions" : "tabSettings";
-            return `<button role="tab" data-tab="${tab}" aria-selected="${app.tab === tab}">${t(labelKey)}</button>`;
-          }).join("")}
+        <nav class="tabs tabs-top" role="tablist" aria-label="Main navigation">
+          ${tabButtonsHtml()}
         </nav>
-        <div class="controls">
+        <div class="bar-right">
           <span class="pill ${g.running ? "ok" : "off"}" data-testid="gateway-state">${escape(state)}</span>
-          ${g.running && app.tab !== "extensions" ? `<button type="button" class="ghost" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
-          <button type="button" data-action="toggle" ${app.busy || !app.setup?.configured ? "disabled" : ""}>${g.running ? t("stop") : t("start")}</button>
-          <button type="button" class="theme-btn" data-action="theme" aria-label="${escape(t("themeToggle"))}" aria-pressed="${dark}"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
-          <label class="lang">${t("language")}
-            <select data-action="locale">${LOCALES.map((l) => `<option value="${l}" ${l === app.locale ? "selected" : ""}>${languageNames[l]}</option>`).join("")}</select>
-          </label>
+          <button type="button" class="mobile-more-btn" data-action="toggle-mobile-menu" aria-label="${escape(t("moreActions"))}" aria-expanded="${Boolean(app.mobileMenuOpen)}">⋯</button>
+          <div class="controls ${app.mobileMenuOpen ? "is-open" : ""}" data-testid="header-controls">
+            ${g.running && app.tab !== "plugins" ? `<button type="button" class="ghost" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
+            <button type="button" data-action="toggle" ${app.busy || !app.setup?.configured ? "disabled" : ""}>${g.running ? t("stop") : t("start")}</button>
+            <button type="button" class="theme-btn" data-action="theme" aria-label="${escape(t("themeToggle"))}" aria-pressed="${dark}"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
+            <label class="lang">${t("language")}
+              <select data-action="locale">${LOCALES.map((l) => `<option value="${l}" ${l === app.locale ? "selected" : ""}>${languageNames[l]}</option>`).join("")}</select>
+            </label>
+          </div>
         </div>
       </header>`;
   }
 
+  function bottomTabBar() {
+    return `<nav class="tabs-bottom" data-testid="bottom-tab-bar" role="tablist" aria-label="Mobile navigation">
+      ${tabButtonsHtml()}
+    </nav>`;
+  }
+
   function stepBar(st) {
     const providers = st?.providers ?? [];
-    const readyProviders = providers.filter((p) => p.enabled && (p.api_key_configured || p.oauth?.configured));
+    const readyProviders = providers.filter((p) => p.enabled && (p.api_key_configured || p.oauth?.configured || p.auth === "passthrough"));
     const step1 = readyProviders.length > 0;
     const routes = st?.agent_routes ?? {};
     const boundCount = AGENTS.filter(([id]) => Boolean(routes[id])).length;
@@ -410,7 +416,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const step3 = (totals.client_requests ?? totals.requests ?? 0) > 0 || (st?.recent_requests?.length ?? 0) > 0 || liveCount > 0;
     const allDone = step1 && step2 && step3;
     const item = (idx, done, active, label, meta = "") => `
-      <span class="step-item ${done ? "done" : active ? "active" : ""}">
+      <span class="step-item ${done ? "done" : active ? "active" : ""}" data-step="${idx}" data-done="${done}">
         <span class="step-num">${done ? "✓" : idx}</span>
         <span>${escape(label)}</span>
         ${meta ? `<span class="muted mono small">${escape(meta)}</span>` : ""}
@@ -426,7 +432,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   function wizard() {
     const s = app.setup ?? {};
-    const preset = PROVIDER_PRESETS.find((p) => p.id === app.wizardPreset) ?? PROVIDER_PRESETS[0];
+    const preset = presetById(app.wizardPreset) ?? PROVIDER_PRESETS[0];
     const upstreamVal = s.upstream || preset.url;
     const modelVal = s.model || preset.model;
     return `
@@ -468,18 +474,6 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       </section>`;
   }
 
-  function controls() {
-    return `<section class="card controls-panel">
-      <div class="links">${AGENTS.map(([id, name]) => {
-        const on = app.clients[id];
-        return `<div><strong>${name}</strong><span class="${on ? "ok" : "muted"}">${t(on ? "connected" : "disconnected")}</span>
-          <button data-wire="${on ? "disconnect" : "connect"}" data-client="${id}" ${app.busy ? "disabled" : ""}>${t(on ? "disconnect" : "connect")}</button></div>`;
-      }).join("")}</div>
-      <button data-wire="doctor" ${app.busy ? "disabled" : ""}>${t("doctor")}</button>
-      ${diagnosis()}
-    </section>`;
-  }
-
   function diagnosis() {
     const d = app.diagnostics;
     if (!d) return "";
@@ -492,29 +486,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   }
 
   function servers(list = []) {
-    return list.map(u => `<div class="server"><code>${escape(u.url)}</code>
+    return list.map((u) => `<div class="server"><code>${escape(u.url)}</code>
       <span class="${u.reachable === false ? "bad" : "muted"}">${escape(u.reachable ? t("connectTime", { ms: u.connect_ms }) : t(u.reachable === false ? "unreachable" : "unknown"))}</span></div>`).join("");
-  }
-
-  function connect() {
-    const s = app.setup;
-    const hasManagedKeys = (app.status?.providers ?? []).some((p) => p.api_key_configured || p.oauth?.configured);
-    return `
-      <section class="card" data-testid="connect">
-        <h2>${t("connectTitle")}</h2>
-        <p class="muted">${t("connectIntro")}</p>
-        ${hasManagedKeys ? `<p class="small muted">${t("connectIntroManaged")}</p>` : ""}
-        ${controls()}
-        <details data-drawer="manual" ${app.manual ? "open" : ""}><summary>${t("manual")}</summary>
-        <div class="snippets">
-          ${snippets({ listen: s.listen, model: s.model, configDir: s.configDir }).map((snip) => `
-            <article class="snippet">
-              <header><strong>${escape(snip.title)}</strong><span class="muted">${escape(snip.note)}</span>
-                <button data-copy="${escape(snip.id)}">${t("copy")}</button></header>
-              <pre><code data-code="${escape(snip.id)}">${escape(snip.code)}</code></pre>
-            </article>`).join("")}
-        </div></details>
-      </section>`;
   }
 
   const AGENTS = [
@@ -526,19 +499,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   const num = (n) => (n == null ? "–" : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 
   function providerHealth(st, p, now) {
-    if (!p || !p.enabled) return { dot: "", isWarn: false, isErr: false, cdSec: 0, r429: 0 };
-    const u = st.usage_ledger?.by_provider?.[p.name] ?? {};
-    const r429 = Number(u.status_429 ?? 0) || 0;
-    const succ = Number(u.success ?? 0) || 0;
-    const cdUntil = providerCooldownUntil(st, p.name, now);
-    const cdSec = cdUntil ? Math.max(1, Math.ceil((cdUntil - now) / 1000)) : 0;
-    const oa = oauthPresentation(p);
-    if (oa && (oa.statusMeta.dot === "err")) return { dot: "err", isWarn: false, isErr: true, cdSec, r429 };
-    const configured = Boolean(p.api_key_configured || p.oauth?.configured);
-    if (!configured) return { dot: "warn", isWarn: true, isErr: false, cdSec, r429 };
-    if (cdSec > 0 || r429 >= 3 || (r429 > 0 && succ === 0)) return { dot: "warn", isWarn: true, isErr: false, cdSec, r429 };
-    if (oa && oa.statusMeta.dot === "warn") return { dot: "warn", isWarn: true, isErr: false, cdSec, r429 };
-    return { dot: "on", isWarn: false, isErr: false, cdSec: 0, r429 };
+    return computeProviderHealth(st, p, now, { providerCooldownUntil, oauthPresentation });
   }
 
   function directTargets(st) {
@@ -556,6 +517,24 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   function groupTargets(st) {
     return (st.groups ?? []).map((g) => `group/${g.name}`);
+  }
+
+  function manualSnippetsDrawer() {
+    const s = app.setup;
+    if (!s) return "";
+    const hasManagedKeys = (app.status?.providers ?? []).some((p) => p.api_key_configured || p.oauth?.configured);
+    return `<details class="manual-drawer" data-drawer="manual" data-testid="connect" ${app.manual ? "open" : ""}>
+      <summary>${t("manual")}</summary>
+      <p class="small muted" style="margin:.45rem 0 .6rem">${escape(hasManagedKeys ? t("connectIntroManaged") : t("connectIntro"))}</p>
+      <div class="snippets">
+        ${snippets({ listen: s.listen, model: s.model, configDir: s.configDir }).map((snip) => `
+          <article class="snippet">
+            <header><strong>${escape(snip.title)}</strong><span class="muted small">${escape(snip.note)}</span>
+              <button type="button" data-copy="${escape(snip.id)}">${t("copy")}</button></header>
+            <pre><code data-code="${escape(snip.id)}">${escape(snip.code)}</code></pre>
+          </article>`).join("")}
+      </div>
+    </details>`;
   }
 
   function agentsCard(st) {
@@ -656,6 +635,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           </div>
         </div>`;
       }).join("")}</div>
+      ${manualSnippetsDrawer()}
     </section>`;
   }
 
@@ -747,143 +727,32 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     if (providerExpired && app.status) render();
   }
 
-  function providerEditor(p) {
-    const editable = p.auth === "api-key";
-    const protocols = ["anthropic", "openai", "openai-responses"];
-    const credential = p.uses_env ? "api_key_env" : "api_key";
-    return `<form class="provider-editor" data-form="provider" autocomplete="off">
-      <fieldset>
-        <label class="wide">${t("upstreamUrl")}<input name="base_url" ${NO_AUTOFILL_ATTRS} value="${escape(p.base_url)}" ${editable ? "" : "disabled"}></label>
-        <label>${t("providerProtocol")}<select name="protocol" ${editable ? "" : "disabled"}>
-          ${protocols.map(v => `<option ${v === p.protocol ? "selected" : ""}>${v}</option>`).join("")}
-        </select></label>
-        <label class="toggle-inline"><input type="checkbox" name="enabled" ${NO_AUTOFILL_ATTRS} ${p.enabled ? "checked" : ""}> ${t("providerEnabled")}</label>
-        <label>${t("providerPriority")}<input type="number" name="priority" ${NO_AUTOFILL_ATTRS} min="0" max="4294967295" value="${p.priority}"></label>
-        <label>${t("providerWeight")}<input type="number" name="weight" ${NO_AUTOFILL_ATTRS} min="1" max="100" value="${p.weight}"></label>
-        <label class="wide">${t("providerModels")}<input name="models" ${NO_AUTOFILL_ATTRS} value="${escape(p.models.join(", "))}"></label>
-        ${editable ? `<label class="wide">${t(p.uses_env ? "providerEnv" : "providerKey")}
-          <input type="${p.uses_env ? "text" : "password"}" name="${credential}" ${NO_AUTOFILL_ATTRS} placeholder="${t("providerKeep")}"></label>
-          <span class="wide muted small">${t(p.fixed_origin ? "providerFixedOrigin" : "providerNewOrigin")}</span>` : ""}
-        <div class="wide provider-actions">
-          <button type="submit" class="primary">${t("providerSaveSingle")}</button>
-          <button type="button" data-action="cancel-provider">${t("providerCancel")}</button>
-        </div>
-      </fieldset>
-      <span class="bad small" role="alert"></span>
-    </form>`;
-  }
-
-  function providerRow(name, summary, meta = "") {
-    const editing = app.editor?.name === name;
-    const notice = app.providerNotice?.name === name ? app.providerNotice : null;
-    return `<div class="provider" data-testid="provider">
-      <div class="provider-top">${summary}
-        <button type="button" class="small" data-edit-provider="${escape(name)}" ${app.editor ? "disabled" : ""} aria-expanded="${editing}">${t("providerEdit")}</button>
-      </div>
-      ${meta}
-      ${editing && app.editor.data ? providerEditor(app.editor.data) : ""}
-      ${notice ? `<span role="status" class="small ${notice.error ? "bad" : "ok"}">${t(notice.key)}</span>` : ""}
-    </div>`;
+  function providerHelpers() {
+    return {
+      t,
+      escape,
+      clock,
+      countdown,
+      num,
+      cost,
+      servers,
+      cooldownBadges,
+      providerCooldownUntil,
+      oauthPresentation,
+      offlinePool,
+      NO_AUTOFILL_ATTRS,
+    };
   }
 
   function offlinePool() {
     if (!app.offlineProviders?.length) return "";
-    const rows = app.offlineProviders.map(name => providerRow(name, `<strong class="mono push">${escape(name)}</strong>`));
+    const helpers = providerHelpers();
+    const rows = app.offlineProviders.map((name) => renderProviderRow(name, `<strong class="mono push">${escape(name)}</strong>`, "", app, helpers));
     return `<section class="card" data-testid="routes"><h2>${t("providers")}</h2><div class="providers">${rows.join("")}</div></section>`;
   }
 
   function poolCard(st) {
-    const now = Date.now();
-    const providers = st.providers ?? [];
-    const providerMap = new Map(providers.map((p) => [p.name, p]));
-    const used = st.usage_ledger?.by_provider ?? {};
-    const current = st.current_upstream ?? "";
-    const hasCurrentProv = Boolean(st.current_provider);
-    const fallbackMatches = !hasCurrentProv && current
-      ? providers.filter((p) => p.enabled && !providerCooldownUntil(st, p.name, now) && p.base_url && current.startsWith(p.base_url))
-      : [];
-    const fallbackName = fallbackMatches.length === 1 ? fallbackMatches[0].name : null;
-    const hasAnyOAuth = providers.some((p) => p.auth === "oauth");
-    const pq = app.providerSearch.trim().toLowerCase();
-    const filtered = providers.filter((p) => !pq || String(p.name ?? "").toLowerCase().includes(pq) || String(p.protocol ?? "").toLowerCase().includes(pq));
-    const shown = app.providerExpanded ? filtered : filtered.slice(0, 10);
-
-    const rows = shown.map((p) => {
-      const u = used[p.name] ?? {};
-      const health = providerHealth(st, p, now);
-      const cdUntil = p.enabled ? providerCooldownUntil(st, p.name, now) : null;
-      const cdSec = cdUntil ? Math.max(1, Math.ceil((cdUntil - now) / 1000)) : 0;
-      const live = Boolean(p.enabled && (hasCurrentProv ? st.current_provider === p.name : fallbackName === p.name));
-      const configured = Boolean(p.api_key_configured || p.oauth?.configured);
-      const oa = oauthPresentation(p);
-      const oauthBadge = oa
-        ? `<span class="tag">${escape(oa.provider ? `OAuth · ${oa.provider}` : "OAuth")}</span>${oa.plan ? `<span class="tag">${escape(oa.plan)}</span>` : ""}<span class="tag ${oa.statusMeta.cls}" data-testid="oauth-status">${escape(oa.statusMeta.label)}</span>${oa.healthBadge}`
-        : "";
-      const cdBadge = cdUntil
-        ? `<span class="tag amber prov-cd" data-testid="provider-cooldown">${t("cooldown")} · <time data-until="${cdUntil}">${countdown(cdSec)}</time></span>`
-        : "";
-      const state = !p.enabled
-        ? `<span class="tag off">${t("providerOff")}</span>`
-        : !configured
-          ? `<span class="tag warn">${t("keyNone")}</span>`
-          : `${cdBadge}${live ? `<span class="tag live" data-testid="provider-current">${t("current")}</span>` : ""}`;
-      const totTok = u.total_tokens ?? ((u.input_tokens ?? 0) + (u.output_tokens ?? 0));
-      const tokMeta = totTok > 0
-        ? `<span>${escape(t("tokensTotal", { n: num(totTok) }))} · ${escape(cost(u))}</span>`
-        : "";
-      const metaLine = oa
-        ? `<div class="provider-meta" data-testid="oauth-meta"><span>${oa.metaParts.join(" · ")}</span>${tokMeta}${oa.cmdHint}</div>`
-        : tokMeta
-          ? `<div class="provider-meta">${tokMeta}</div>`
-          : "";
-      return providerRow(p.name, `<span class="dot ${health.dot}"></span>
-          <strong class="mono">${escape(p.name)}</strong><span class="muted mono small">${escape(p.protocol)}</span>${oauthBadge}${state}
-          <span class="muted mono small push">${escape(num(u.requests ?? 0))} ${t("attempts")}${u.status_429 || u.status_503 ? ` · <b class="${(u.status_429 ?? 0) >= 3 ? "bad" : "amber"}">${escape(u.status_429 ?? 0)}×429 ${escape(u.status_503 ?? 0)}×503</b>` : ""}</span>`, metaLine);
-    }).join("");
-
-    const moreBtn = filtered.length > 10
-      ? `<div class="list-more"><button type="button" data-action="toggle-providers-more">${app.providerExpanded ? t("collapse") : t("showAll", { n: filtered.length })}</button></div>`
-      : "";
-
-    const groups = (st.groups ?? []).map((g) => {
-      const hasOAuthTarget = g.targets.some((x) => providerMap.get(x.provider)?.auth === "oauth");
-      const hasApiTarget = g.targets.some((x) => {
-        const prov = providerMap.get(x.provider);
-        return prov && prov.auth !== "oauth";
-      });
-      const isHybrid = hasOAuthTarget && hasApiTarget;
-      return `<div class="group" data-testid="group"><div class="group-head"><code>group/${escape(g.name)}</code><span class="tag">${escape(g.strategy)}</span>${isHybrid ? `<span class="tag hybrid" data-testid="hybrid-badge">${escape(t("hybridFailover"))}</span>` : ""}</div>
-      <ol class="chain">${g.targets.map((x) => {
-        const prov = providerMap.get(x.provider);
-        const h = providerHealth(st, prov, now);
-        const isSub = prov?.auth === "oauth";
-        const isExpired = isSub && (prov?.oauth?.status === "expired" || prov?.oauth?.refresh_health?.state === "relogin_required");
-        const isCur = Boolean(st.current_provider && st.current_provider === x.provider && !h.isErr && !h.isWarn);
-        const roleTag = isHybrid ? `<span class="role ${isSub ? "sub" : "api"}">${escape(isSub ? t("roleSub") : t("roleApi"))}</span>` : "";
-        const liCls = isExpired ? "is-expired" : isCur ? "is-current" : h.isWarn ? "is-warn" : "";
-        return `<li class="${liCls}"><code><span class="dot ${h.dot}"></span>${roleTag}${escape(x.spec)}</code></li>`;
-      }).join("")}</ol></div>`;
-    }).join("");
-
-    const events = (st.failovers ?? []).slice(-3).reverse().map((e) => {
-      const from = e.provider_from || String(e.from ?? "").replace(/^https?:\/\//, "");
-      const to = e.provider_to || String(e.to ?? "").replace(/^https?:\/\//, "");
-      return `<li><span class="mono muted">${escape(clock(e.time_unix_ms))}</span> <code>${escape(e.reason)}</code> <span class="mono">${escape(from)} → ${escape(to)}${e.group ? ` [group/${escape(e.group)}]` : ""}</span></li>`;
-    }).join("");
-
-    return `<section class="card" data-testid="routes">
-      <div class="card-head">
-        <h2>${t("providers")}</h2>
-        ${hasAnyOAuth ? `<span class="tag ok">${escape(t("oauthZeroPii"))}</span>` : ""}
-        <span class="tag ${st.failover_count ? "live" : ""}">${t("failovers")} · ${escape(st.failover_count ?? 0)}</span>
-        ${providers.length > 5 ? `<input type="search" class="search-input push" data-provider-search ${NO_AUTOFILL_ATTRS} placeholder="${escape(t("searchFilter"))}" value="${escape(app.providerSearch)}">` : ""}
-      </div>
-      <div class="cooldowns">${cooldownBadges(st)}</div>
-      <div class="providers">${rows || servers(st.upstreams)}</div>
-      ${moreBtn}
-      ${groups ? `<h3 class="sub">${t("groupsTitle")}</h3><div class="groups">${groups}</div>` : ""}
-      ${events ? `<ul class="events">${events}</ul>` : ""}
-    </section>`;
+    return renderPoolCard(app, st, providerHelpers());
   }
 
   function profilesCard(st) {
@@ -983,7 +852,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <div><span class="label">${t("cacheSaved")}</span><strong class="good">${escape(usd(savedUsd))}</strong><span class="muted mono small">${escape(t("cacheHit", { pct: Number(hitPct).toFixed(1) }))}</span></div>
         <div><span class="label">${t("burnRate")} · ${t("observed")} ${countdown(observed)}</span><strong>${showRate ? escape(rate) : "—"}</strong><span class="muted mono small">${showRate ? Number(burn.tokens_per_minute ?? 0).toFixed(0) + " tok/min" : "—"}</span></div>
       </div>
-      <div class="dim-bar"><div class="seg" role="group">${dimTabs}</div></div>
+      <div class="dim-bar"><div class="seg ${dimChoices.length > 4 ? "seg-scroll" : ""}" role="group">${dimTabs}</div></div>
       <div class="usage" data-testid="usage-breakdown">${by.length ? by.map(([name, b]) => {
         const sum = (b.input_tokens ?? 0) + (b.output_tokens ?? 0);
         const label = formatDimName(name);
@@ -1120,6 +989,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           </div>
           ${diagnosis()}
         </section>
+        ${app.manual ? `<section class="card">${manualSnippetsDrawer()}</section>` : ""}
         ${offlinePool()}`;
     }
 
@@ -1138,7 +1008,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
               <span>${escape(p.name)}</span>
             </button>`).join("")}</div>
           <div style="display:flex;flex-wrap:wrap;gap:.55rem">
-            <button type="button" class="primary" data-tab="settings">${t("addProviderCta")}</button>
+            <button type="button" class="primary" data-action="empty-add-provider">${t("addProviderCta")}</button>
             <button type="button" data-action="toggle-wizard-import">${t("wizardImportMagpie")}</button>
           </div>
           ${app.wizardImportOpen ? `<div class="wizard-import">
@@ -1229,14 +1099,14 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const rowCls = r.blocked ? "blocked" : isErr ? "is-err" : "";
       return `
       <tr class="${rowCls}" data-testid="request-row">
-        <td class="mono">${escape(clock(r.time_unix_ms))}</td>
-        <td>${escape(r.client ?? r.method)}</td>
-        <td class="mono path" title="${escape(routeText)}">${escape(routeText)}</td>
-        <td class="mono">${escape(r.status)}</td>
-        <td class="mono">${escape(timing)}</td>
-        <td class="mono">${escape(tokText)}</td>
-        <td class="mono">${escape(r.priced === false || r.cost_usd ? cost(r) : "–")}</td>
-        <td>${resultHtml}</td></tr>`;
+        <td class="mono req-time">${escape(clock(r.time_unix_ms))}</td>
+        <td class="req-client">${escape(r.client ?? r.method)}</td>
+        <td class="mono path req-route" title="${escape(routeText)}">${escape(routeText)}</td>
+        <td class="mono req-status">${escape(r.status)}</td>
+        <td class="mono req-dur">${escape(timing)}</td>
+        <td class="mono req-tok">${escape(tokText)}</td>
+        <td class="mono req-cost">${escape(r.priced === false || r.cost_usd ? cost(r) : "–")}</td>
+        <td class="req-result">${resultHtml}</td></tr>`;
     }).join("");
 
     return `
@@ -1260,7 +1130,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             <div class="seg" role="group">${[["all", "filterAll"], ["errors", "filterErrors"], ["failover", "filterFailover"], ["blocked", "filterBlocked"]].map(([f, key]) => `<button type="button" class="seg-btn ${(app.errorsOnly ? "errors" : app.traceFilter) === f ? "on" : ""}" data-trace-filter="${f}">${t(key)}</button>`).join("")}</div>
             <label class="toggle-inline small muted"><input type="checkbox" data-action="errors-only" ${NO_AUTOFILL_ATTRS} ${app.errorsOnly ? "checked" : ""}> ${t("errorsOnly")}</label>
           </div>
-          ${rows ? `<div class="scroll"><table><thead><tr><th>${t("colTime")} · ${t("localTime")}</th><th>${t("colClient")}</th><th>${t("colRoute")}</th><th>${t("colStatus")}</th><th>${t("colDuration")}</th><th>${t("colTokens")}</th><th>${t("colCost")}</th><th>${t("colResult")}</th></tr></thead><tbody>${rows}</tbody></table></div>${traceMoreBtn}` : `<p class="muted">${t("noRequests")}</p>`}
+          ${rows ? `<div class="scroll recent-scroll"><table class="recent-table"><thead><tr><th>${t("colTime")} · ${t("localTime")}</th><th>${t("colClient")}</th><th>${t("colRoute")}</th><th>${t("colStatus")}</th><th>${t("colDuration")}</th><th>${t("colTokens")}</th><th>${t("colCost")}</th><th>${t("colResult")}</th></tr></thead><tbody>${rows}</tbody></table></div>${traceMoreBtn}` : `<p class="muted">${t("noRequests")}</p>`}
         </section>
       </div>`;
   }
@@ -1336,7 +1206,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <form data-form="settings" class="grid-form" autocomplete="off">
           <div class="route-fields">
             <label>${t("upstreamUrl")}<input required type="url" name="upstream" ${NO_AUTOFILL_ATTRS} value="${escape(app.setup.upstream)}"></label>
-            ${["anthropic", "openai"].map(id => `<label>${id === "openai" ? "OpenAI" : "Anthropic"} · ${t("optional")}<input type="url" name="${id}-upstream" ${NO_AUTOFILL_ATTRS} value="${escape(app.setup.routes?.[id + "-upstream"])}"></label>`).join("")}
+            ${["anthropic", "openai"].map((id) => `<label>${id === "openai" ? "OpenAI" : "Anthropic"} · ${t("optional")}<input type="url" name="${id}-upstream" ${NO_AUTOFILL_ATTRS} value="${escape(app.setup.routes?.[id + "-upstream"])}"></label>`).join("")}
             <label>${t("fallback")}<input name="fallback" ${NO_AUTOFILL_ATTRS} value="${escape(app.setup.routes?.fallback)}"></label>
             <span class="muted small">${t("trust")}</span>
           </div>
@@ -1356,324 +1226,6 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       </section>
       ${app.status ? `<section class="card" data-testid="settings-diagnostics"><h2>${t("diagnosticsTitle")}</h2>${diagTiles(app.status)}</section>` : ""}
       ${updatesCard()}`;
-  }
-
-  function probeSummary(row) {
-    if (!row) return "";
-    const state = row.state === "ok" ? "ok" : row.state === "auth" ? "auth" : "error";
-    const stateCls = state === "ok" ? "ok" : state === "auth" ? "amber" : "warn";
-    const stateLabel = state === "ok" ? t("extProbeStateOk") : state === "auth" ? t("extProbeStateAuth") : t("extProbeStateError");
-    const parts = [`<span class="tag ${stateCls}" data-testid="ext-probe-state">${escape(stateLabel)}</span>`];
-    parts.push(`<span class="tag">${escape(t("extProbeNote"))}</span>`);
-    if (typeof row.protocol === "string" && SAFE_PROTOCOL_RE.test(row.protocol)) {
-      parts.push(`<span class="mono muted">MCP ${escape(row.protocol)}</span>`);
-    }
-    if (Number.isFinite(Number(row.list_ms))) {
-      parts.push(`<span class="mono muted">${escape(Math.max(0, Math.round(Number(row.list_ms))))} ms</span>`);
-    }
-    if (state === "ok") {
-      const toolsCount = Number.isFinite(Number(row.tools)) ? Math.max(0, Math.floor(Number(row.tools))) : 0;
-      parts.push(`<span class="mono">${escape(t("extProbeTools", { n: toolsCount }))}</span>`);
-      const visibleEntries = Object.entries(row.clients ?? {})
-        .filter(([k, v]) => MCP_CLIENTS.includes(k) && Number.isFinite(Number(v)))
-        .map(([k, v]) => `${clientLabel(k)}: ${Math.max(0, Math.floor(Number(v)))}`);
-      if (visibleEntries.length) parts.push(`<span class="mono muted">${escape(visibleEntries.join(" · "))}</span>`);
-      if (row.drift === true) parts.push(`<span class="tag amber" data-testid="ext-probe-drift">${escape(t("extProbeDrift"))}</span>`);
-      else if (row.drift === false) parts.push(`<span class="tag ok">${escape(t("extProbePinnedOk"))}</span>`);
-    } else {
-      if (typeof row.why === "string" && SAFE_PROBE_WHY.has(row.why)) {
-        parts.push(`<span class="mono bad">${escape(t("extProbeReason", { why: row.why }))}</span>`);
-      }
-      if (typeof row.detail === "string" && Object.hasOwn(PROBE_DETAIL_KEYS, row.detail)) {
-        parts.push(`<span class="ext-probe-detail" data-testid="ext-probe-detail" data-probe-detail="${escape(row.detail)}">${escape(t(PROBE_DETAIL_KEYS[row.detail]))}</span>`);
-      }
-    }
-    return `<div class="ext-probe" data-testid="ext-probe-result">${parts.join("")}</div>`;
-  }
-
-  function confirmBar(kind, name, targetEnabled) {
-    const c = app.ext.confirm;
-    if (!c || c.kind !== kind || c.name !== name || c.enabled !== targetEnabled) return "";
-    const msgKey = kind === "mcp"
-      ? (targetEnabled ? "extConfirmMcpEnable" : "extConfirmMcpDisable")
-      : (targetEnabled ? "extConfirmPluginEnable" : "extConfirmPluginDisable");
-    const busy = app.ext.loading || app.ext.busyTarget === `${kind}:${name}`;
-    return `<div class="ext-confirm" data-testid="ext-confirm" role="alertdialog">
-      <span>${escape(t(msgKey, { name }))}</span>
-      <div class="ext-confirm-actions">
-        <button type="button" class="primary" data-ext-confirm="yes" ${busy ? "disabled" : ""}>${t("extConfirm")}</button>
-        <button type="button" data-ext-confirm="no" ${busy ? "disabled" : ""}>${t("extCancel")}</button>
-      </div>
-    </div>`;
-  }
-
-  function extensionsView() {
-    const ext = app.ext;
-    const snap = ext.data;
-    const mcp = snap?.mcp ?? null;
-    const ph = snap?.plugin_host ?? null;
-    const pr = snap?.plugin_routes ?? null;
-    const servers = mcp?.servers ?? [];
-    const enabledCount = servers.filter((s) => s.enabled).length;
-    const probeSupported = Boolean(mcp?.probe_supported) && !ext.probeUnsupported;
-    const filterClient = ext.clientFilter;
-    const queryLower = ext.query.trim().toLowerCase();
-    const filteredServers = servers.filter((s) => !queryLower || String(s.name ?? "").toLowerCase().includes(queryLower));
-    const visibleForFilter = filterClient === "all"
-      ? enabledCount
-      : servers.filter((s) => Array.isArray(s.visible_clients) && s.visible_clients.includes(filterClient)).length;
-
-    const mcpHeaderMeta = mcp?.supported
-      ? `${mcp.offline_ok === true ? `<span class="tag ok">${escape(t("extMcpOk"))}</span>` : ""}<span class="tag">${escape(t("extMcpCount", { n: servers.length }))}</span>`
-      : "";
-
-    let mcpBody = "";
-    if (!snap && ext.loading) {
-      mcpBody = `<p class="muted">${escape(t("unknown"))}</p>`;
-    } else if (!snap && ext.snapshotError) {
-      mcpBody = `<div class="ext-banner err" role="status">${escape(extErrorText(ext.snapshotError))}</div>`;
-    } else if (mcp && !mcp.supported) {
-      mcpBody = `<div class="ext-banner" data-testid="ext-mcp-unsupported">${escape(t("extMcpUnsupported"))}</div>`;
-    } else {
-      const banners = [];
-      if (mcp?.error) banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(mcp.error))}</div>`);
-      if (ext.mcpActionError) banners.push(`<div class="ext-banner err" data-testid="ext-mcp-error" role="status">${escape(extErrorText(ext.mcpActionError))}</div>`);
-      if (mcp?.supported && !probeSupported) banners.push(`<div class="ext-banner" data-testid="ext-probe-unsupported">${escape(t("extProbeUnsupported"))}</div>`);
-      if (ext.probeError) banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(ext.probeError))}</div>`);
-      const clientPills = [
-        `<button type="button" class="seg-btn ${filterClient === "all" ? "on" : ""}" data-ext-client="all">${escape(t("extClientAll"))}</button>`,
-        ...MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${filterClient === c ? "on" : ""}" data-ext-client="${c}">${escape(clientLabel(c))}</button>`),
-      ].join("");
-      const toolbar = `<div class="ext-toolbar">
-        <div class="seg" role="group" aria-label="${escape(t("extClientFilter"))}">${clientPills}</div>
-        ${filterClient !== "all" ? `<span class="tag live" data-testid="ext-visible-count">${escape(t("extVisibleCount", { shown: visibleForFilter, total: servers.length, client: clientLabel(filterClient) }))}</span>` : ""}
-        <input type="search" class="ext-filter" data-ext-filter ${NO_AUTOFILL_ATTRS} aria-label="${escape(t("extFilterPlaceholder"))}" placeholder="${escape(t("extFilterPlaceholder"))}" value="${escape(ext.query)}">
-      </div>`;
-      const rowsHtml = filteredServers.length
-        ? `<div class="ext-list">${filteredServers.map((s) => {
-            const name = String(s.name ?? "");
-            const transport = s.transport === "http" ? "http" : "stdio";
-            const enabled = Boolean(s.enabled);
-            const visibleList = Array.isArray(s.visible_clients) ? s.visible_clients.filter((c) => MCP_CLIENTS.includes(c)) : [];
-            const scopeClients = Array.isArray(s.clients) ? s.clients.filter((c) => MCP_CLIENTS.includes(c)) : [];
-            const visibleNow = filterClient === "all" ? enabled : visibleList.includes(filterClient);
-            const scopeHtml = s.all_clients
-              ? `<span class="tag">${escape(t("extScopeAll"))}</span>`
-              : scopeClients.map((c) => `<span class="tag ${filterClient === c ? "live" : ""}">${escape(clientLabel(c))}</span>`).join("");
-            const filterTag = filterClient !== "all"
-              ? `<span class="tag ${visibleNow ? "ok" : ""}" data-testid="ext-visibility-badge">${escape(t(visibleNow ? "extVisibleTo" : "extHiddenFrom", { client: clientLabel(filterClient) }))}</span>`
-              : "";
-            const targetEnabled = !enabled;
-            const busy = ext.busyTarget === `mcp:${name}`;
-            const probingThis = ext.probing?.scope === "all" || (ext.probing?.scope === "server" && ext.probing.name === name);
-            const probeRow = ext.probes[name];
-            return `<div class="ext-row" data-testid="mcp-server" data-server="${escape(name)}">
-              <div class="ext-row-top">
-                <span class="dot ${enabled ? "on" : ""}"></span>
-                <strong class="mono">${escape(name)}</strong>
-                <span class="tag">${escape(transport)}</span>
-                <span class="tag ${enabled ? "ok" : ""}">${escape(t(enabled ? "extStatusEnabled" : "extStatusDisabled"))}</span>
-                ${filterTag}
-                <div class="ext-row-actions">
-                  ${probeSupported ? `<button type="button" data-ext-probe-server="${escape(name)}" ${!enabled || ext.probing ? "disabled" : ""}>${probingThis ? t("extProbing") : t("extProbeOne")}</button>` : ""}
-                  <button type="button" data-ext-toggle-kind="mcp" data-ext-toggle-name="${escape(name)}" data-ext-toggle-next="${targetEnabled ? "1" : "0"}" ${busy ? "disabled" : ""}>${t(enabled ? "extDisable" : "extEnable")}</button>
-                </div>
-              </div>
-              <div class="ext-meta"><span>${escape(t("extClientFilter"))}:</span>${scopeHtml}</div>
-              ${confirmBar("mcp", name, targetEnabled)}
-              ${probeSummary(probeRow)}
-            </div>`;
-          }).join("")}</div>`
-        : `<p class="muted">${escape(t("extMcpEmpty"))}</p>`;
-      mcpBody = `${banners.join("")}${toolbar}${rowsHtml}`;
-    }
-
-    let pluginBody = "";
-    const pluginActionBanner = ext.pluginActionError
-      ? `<div class="ext-banner err" data-testid="ext-plugin-error" role="status">${escape(extErrorText(ext.pluginActionError))}</div>`
-      : "";
-    if (!snap && ext.loading) {
-      pluginBody = `<p class="muted">${escape(t("unknown"))}</p>`;
-    } else if (ph && !ph.supported) {
-      pluginBody = `${pluginActionBanner}<div class="ext-banner" data-testid="ext-plugin-unsupported">${escape(t("extPluginUnsupported"))}</div>`;
-    } else if (ph?.error) {
-      pluginBody = `${pluginActionBanner}<div class="ext-banner err" role="status">${escape(extErrorText(ph.error))}</div>`;
-    } else {
-      const plugins = ph?.plugins ?? [];
-      const listHtml = plugins.length
-        ? `<div class="ext-list">${plugins.map((p) => {
-            const name = String(p.name ?? "");
-            const status = ["enabled", "disabled", "changed", "unavailable"].includes(p.status) ? p.status : "unavailable";
-            const dotCls = status === "enabled" ? "on" : status === "changed" ? "warn" : status === "unavailable" ? "err" : "";
-            const statusBadge = status === "enabled"
-              ? `<span class="tag ok">${escape(t("extStatusEnabled"))}</span>`
-              : status === "disabled"
-                ? `<span class="tag">${escape(t("extStatusDisabled"))}</span>`
-                : status === "changed"
-                  ? `<span class="tag amber" data-testid="plugin-trust-changed">${escape(t("extPluginStatusChanged"))}</span>`
-                  : `<span class="tag warn" data-testid="plugin-unavailable">${escape(t("extPluginStatusUnavailable"))}</span>`;
-            const metaParts = [];
-            const pkg = safePackage(p.package);
-            const ver = safeVersion(p.version);
-            const entry = safeEntry(p.entry);
-            if (pkg) metaParts.push(`<span class="mono">${escape(pkg)}${ver ? `@${escape(ver)}` : ""}</span>`);
-            else if (ver) metaParts.push(`<span class="mono">v${escape(ver)}</span>`);
-            if (entry) metaParts.push(`<span class="mono">${escape(entry)}</span>`);
-            if (typeof p.digest_prefix === "string" && SAFE_DIGEST_PREFIX_RE.test(p.digest_prefix)) {
-              metaParts.push(`<span class="mono">sha256:${escape(p.digest_prefix)}…</span>`);
-            }
-            const blocked = status === "changed" || status === "unavailable";
-            const targetEnabled = status !== "enabled";
-            const busy = ext.busyTarget === `plugin:${name}`;
-            const actionBtn = blocked
-              ? ""
-              : `<button type="button" data-ext-toggle-kind="plugin" data-ext-toggle-name="${escape(name)}" data-ext-toggle-next="${targetEnabled ? "1" : "0"}" ${busy ? "disabled" : ""}>${t(status === "enabled" ? "extDisable" : "extEnable")}</button>`;
-            const warningHtml = status === "changed"
-              ? `<div class="ext-banner warn">${escape(t("extPluginChangedHelp"))}</div>`
-              : status === "unavailable"
-                ? `<div class="ext-banner err">${escape(t("extPluginUnavailableHelp"))}</div>`
-                : "";
-            return `<div class="ext-row" data-testid="plugin-item" data-plugin="${escape(name)}">
-              <div class="ext-row-top">
-                <span class="dot ${dotCls}"></span>
-                <strong class="mono">${escape(name)}</strong>
-                ${statusBadge}
-                <div class="ext-row-actions">${actionBtn}</div>
-              </div>
-              ${metaParts.length ? `<div class="ext-meta">${metaParts.join(" · ")}</div>` : ""}
-              ${warningHtml}
-              ${!blocked ? confirmBar("plugin", name, targetEnabled) : ""}
-            </div>`;
-          }).join("")}</div>`
-        : `<p class="muted">${escape(t("extPluginEmpty"))}</p>`;
-      pluginBody = `${pluginActionBanner}${listHtml}`;
-    }
-
-    const routes = (pr?.routes ?? []).filter(
-      (r) => typeof r.model === "string" && r.model.startsWith("plugin/") && typeof r.gateway === "string" && SAFE_LOOPBACK_RE.test(r.gateway),
-    );
-    const routesSection = routes.length
-      ? `<h3 class="sub">${escape(t("extRoutesTitle"))}</h3><div class="ext-list">${routes.map((r) => `
-          <div class="ext-row" data-testid="plugin-route">
-            <div class="ext-row-top">
-              <strong class="mono">${escape(r.model)}</strong>
-              <span class="muted mono small">${escape(r.gateway)}</span>
-              ${r.key_required ? `<span class="tag">${escape(t("extRoutesKeyRequired"))}</span>` : ""}
-            </div>
-          </div>`).join("")}</div>`
-      : "";
-
-    const guideClient = MCP_CLIENTS.includes(ext.guideClient) ? ext.guideClient : "codex";
-    const mcpClientSupported = Boolean(mcp?.mcp_client_supported);
-    const projectPath = guideClient === "openwork" ? "/abs/path/to/workspace" : "/abs/path/to/project";
-    const addCmd = `magpie-rust mcp add local --client ${guideClient} -- /abs/path/to/server`;
-    const mcpClientCmd = [
-      `magpie-rust mcp-client preview ${guideClient} --project ${projectPath}`,
-      `magpie-rust mcp-client connect ${guideClient} --project ${projectPath}`,
-    ].join("\n");
-    const scopeKey = {
-      claude: "extQuickstartScopeClaude",
-      openwork: "extQuickstartScopeOpenwork",
-      codex: "extQuickstartScopeCodex",
-      opencode: "extQuickstartScopeOpencode",
-      gemini: "extQuickstartScopeGemini",
-      cursor: "extQuickstartScopeCursor",
-    }[guideClient];
-    const manualSnippet = (() => {
-      const cmd = "/abs/path/to/magpie-rust";
-      const args = ["mcp", "serve", "--client", guideClient];
-      if (guideClient === "codex") {
-        return {
-          file: ".codex/config.toml",
-          code: `[mcp_servers.magpie-rust]\ncommand = "${cmd}"\nargs = ["mcp", "serve", "--client", "codex"]`,
-        };
-      }
-      if (guideClient === "openwork") {
-        return {
-          file: "<workspace>/opencode.jsonc",
-          code: JSON.stringify({ mcp: { "magpie-rust": { type: "local", command: [cmd, ...args] } } }, null, 2),
-        };
-      }
-      if (guideClient === "opencode") {
-        return {
-          file: "opencode.jsonc",
-          code: JSON.stringify({ mcp: { servers: { "magpie-rust": { type: "local", command: [cmd, ...args] } } } }, null, 2),
-        };
-      }
-      const file = guideClient === "claude" ? ".mcp.json" : guideClient === "gemini" ? ".gemini/settings.json" : ".cursor/mcp.json";
-      return {
-        file,
-        code: JSON.stringify({ mcpServers: { "magpie-rust": { command: cmd, args } } }, null, 2),
-      };
-    })();
-    const mcpAddPluginSupported = Boolean(mcp?.mcp_add_plugin_supported);
-    const pluginRegisterCmd = mcpAddPluginSupported
-      ? `magpie-rust mcp add math --plugin calc --client ${guideClient}`
-      : `magpie-rust mcp add calc --client ${guideClient} -- /abs/path/to/magpie-rust plugin host mcp --name calc`;
-    const pluginCmd = [
-      "magpie-rust plugin host inspect /abs/path/to/plugin --json",
-      "magpie-rust plugin host trust --name calc /abs/path/to/plugin --sha256 REVIEWED_DIGEST",
-      "magpie-rust plugin host enable --name calc",
-      pluginRegisterCmd,
-    ].join("\n");
-    const pluginNoteKey = mcpAddPluginSupported ? "extQuickstartPluginShortNote" : "extQuickstartPluginNote";
-    const guidePills = MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${guideClient === c ? "on" : ""}" data-ext-guide-client="${c}">${escape(clientLabel(c))}</button>`).join("");
-
-    return `
-      <section class="card" data-testid="extensions">
-        <div class="card-head">
-          <h2>${t("extTitle")}</h2>
-          <div class="ext-head-actions">
-            <button type="button" data-ext-action="refresh" ${ext.loading || ext.busyTarget ? "disabled" : ""}>${t("extRefresh")}</button>
-            ${probeSupported ? `<button type="button" class="primary" data-ext-probe-all ${enabledCount === 0 || ext.probing ? "disabled" : ""}>${ext.probing?.scope === "all" ? t("extProbing") : t("extProbeAll")}</button>` : ""}
-          </div>
-        </div>
-        <p class="muted">${t("extIntro")}</p>
-        ${snap && ext.snapshotError ? `<div class="ext-banner err" role="status">${escape(extErrorText(ext.snapshotError))}</div>` : ""}
-      </section>
-      <section class="card" data-testid="mcp-backends">
-        <div class="card-head">
-          <h2>${t("extMcpTitle")}</h2>
-          ${mcpHeaderMeta}
-          <span class="hint">${escape(t("extProbeNote"))}</span>
-        </div>
-        ${mcpBody}
-      </section>
-      <section class="card" data-testid="plugin-host">
-        <div class="card-head">
-          <h2>${t("extPluginTitle")}</h2>
-          <span class="hint">${escape(t("extPluginHint"))}</span>
-        </div>
-        ${pluginBody}
-        ${routesSection}
-      </section>
-      <section class="card" data-testid="ext-quickstart">
-        <div class="card-head">
-          <h2>${t("extQuickstartTitle")}</h2>
-          <div class="seg" role="group">${guidePills}</div>
-        </div>
-        <p class="muted small">${t("extQuickstartIntro")}</p>
-        <div class="ext-guide">
-          <div class="ext-guide-step">
-            <div class="ext-guide-head"><span>${escape(t("extQuickstartAdd"))}</span><button type="button" data-copy="ext-add">${t("copy")}</button></div>
-            <pre><code data-code="ext-add">${escape(addCmd)}</code></pre>
-            <span class="muted small">${escape(t("extQuickstartReplaceHint"))}</span>
-          </div>
-          <div class="ext-guide-step" data-testid="ext-guide-client">
-            <div class="ext-guide-head"><span>${escape(t("extQuickstartClient", { client: clientLabel(guideClient) }))}</span><button type="button" data-copy="ext-connect">${t("copy")}</button></div>
-            ${!mcpClientSupported ? `<div class="ext-banner" data-testid="ext-mcp-client-prereq">${escape(t("extQuickstartMcpClientPrereq"))}</div>` : ""}
-            <pre><code data-code="ext-connect">${escape(mcpClientCmd)}</code></pre>
-            <span class="muted small" data-testid="ext-guide-scope">${escape(t(scopeKey))}</span>
-            ${!mcpClientSupported ? `<div class="ext-guide-head"><span>${escape(t("extQuickstartManual", { client: clientLabel(guideClient), file: manualSnippet.file }))}</span><button type="button" data-copy="ext-manual">${t("copy")}</button></div>
-            <pre><code data-code="ext-manual">${escape(manualSnippet.code)}</code></pre>` : ""}
-          </div>
-          <div class="ext-guide-step" data-testid="ext-guide-plugin">
-            <div class="ext-guide-head"><span>${escape(t("extQuickstartPlugin", { client: clientLabel(guideClient) }))}</span>${ph && !ph.supported ? `<span class="tag">${escape(t("extQuickstartPluginPrereq"))}</span>` : ""}<button type="button" data-copy="ext-plugin">${t("copy")}</button></div>
-            <pre><code data-code="ext-plugin">${escape(pluginCmd)}</code></pre>
-            <span class="muted small">${escape(t(pluginNoteKey))}</span>
-          </div>
-        </div>
-      </section>`;
   }
 
   function updateSiblings(current, incoming) {
@@ -1732,9 +1284,21 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       }
       app.editor.draft = draft;
     }
+    const addForm = root.querySelector('[data-form="provider-create"]');
+    if (addForm && app.addProviderOpen) {
+      app.addDraft = Object.fromEntries(new FormData(addForm));
+    }
     const settingsForm = root.querySelector('[data-form="settings"]');
     if (settingsForm) {
       app.settingsDraft = Object.fromEntries(new FormData(settingsForm));
+    }
+    for (const cfgForm of root.querySelectorAll('[data-form="plugin-config"]')) {
+      const pname = cfgForm.dataset.pluginConfigName;
+      if (!pname) continue;
+      app.ext.configDrafts[pname] = {
+        key: cfgForm.elements.opt_key?.value ?? "",
+        value: cfgForm.elements.opt_value?.value ?? "",
+      };
     }
   }
 
@@ -1748,23 +1312,27 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         ? "[data-trace-search]"
         : activeEl?.matches?.("[data-provider-search]")
           ? "[data-provider-search]"
-          : null;
+          : activeEl?.matches?.("[data-plugin-source]")
+            ? "[data-plugin-source]"
+            : activeEl?.matches?.('[data-form="provider"] [name="base_url"]')
+              ? '[data-form="provider"] [name="base_url"]'
+              : null;
     const selStart = focusSel ? activeEl.selectionStart : null;
     const selEnd = focusSel ? activeEl.selectionEnd : null;
     document.documentElement.lang = app.locale;
     document.title = t("appName");
-    const body = app.tab === "extensions"
-      ? extensionsView()
+    const body = app.tab === "plugins"
+      ? renderPluginsView(app, { t, escape, clientLabel, extErrorText, NO_AUTOFILL_ATTRS, MCP_CLIENTS })
       : !app.setup?.configured
         ? offlinePool() + wizard()
-        : app.tab === "setup"
-          ? connect()
+        : app.tab === "providers"
+          ? renderProvidersTab(app, providerHelpers())
           : app.tab === "settings"
             ? settings()
             : dashboard();
     const noticeKind = app.notice?.kind === "error" ? "error" : app.notice?.kind === "ok" ? "ok" : "";
     const notice = app.notice ? `<div class="notice ${noticeKind}" role="status">${escape(app.notice.kind === "error" ? t("errorPrefix", { message: errorText(app.notice.text) }) : app.notice.text)}</div>` : "";
-    const html = `${header()}<main>${updateBanner()}${notice}${body}</main>${footerBar(app.status)}`;
+    const html = `${header()}<main>${updateBanner()}${notice}${body}</main>${footerBar(app.status)}${bottomTabBar()}`;
     const restoreFocus = () => {
       if (!focusSel) return;
       const el = root.querySelector(focusSel);
@@ -1914,6 +1482,113 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     render();
   }
 
+  async function runPluginCheck(sourceRaw) {
+    const source = String(sourceRaw ?? "").trim();
+    app.ext.sourceInput = source;
+    app.ext.installError = null;
+    app.ext.preview = null;
+    const check = validatePluginSource(source);
+    if (!check.ok) {
+      app.ext.installError = check.errorKey;
+      render();
+      return;
+    }
+    app.ext.checking = true;
+    render();
+    try {
+      const res = await bridge.invoke("extensions", { request: { action: "plugin_check", source } });
+      app.ext.preview = res;
+      app.ext.trustAlias = res?.suggested_name || "plugin";
+    } catch (err) {
+      app.ext.installError = String(err?.message ?? err);
+    }
+    app.ext.checking = false;
+    render();
+  }
+
+  async function runPluginTrust(form) {
+    const preview = app.ext.preview;
+    if (!preview || app.ext.trusting) return;
+    const name = String(new FormData(form).get("name") ?? "").trim();
+    if (!isValidPluginAlias(name)) {
+      app.ext.installError = "extInvalidName";
+      render();
+      return;
+    }
+    app.ext.trusting = true;
+    app.ext.installError = null;
+    render();
+    try {
+      await bridge.invoke("extensions", {
+        request: {
+          action: "plugin_trust",
+          name,
+          sha256: preview.sha256,
+          path: app.ext.sourceInput,
+        },
+      });
+      app.ext.preview = null;
+      app.ext.sourceInput = "";
+      app.ext.trustAlias = "";
+      app.ext.installOpen = false;
+      app.notice = { kind: "ok", text: t("pluginTrustedDisabled", { name }) };
+      app.ext.trusting = false;
+      await loadExtensions();
+      return;
+    } catch (err) {
+      app.ext.installError = String(err?.message ?? err);
+    }
+    app.ext.trusting = false;
+    render();
+  }
+
+  async function runPluginLogin(name) {
+    if (!name || app.ext.busyTarget) return;
+    app.ext.busyTarget = `plugin:${name}`;
+    app.ext.pluginActionError = null;
+    render();
+    try {
+      const res = await bridge.invoke("extensions", { request: { action: "plugin_login", name, method: 0 } });
+      app.ext.loginStates[name] = { logged_in: Boolean(res?.logged_in), expires: res?.expires ?? null };
+    } catch (err) {
+      app.ext.pluginActionError = String(err?.message ?? err);
+    }
+    app.ext.busyTarget = null;
+    render();
+  }
+
+  async function runPluginConfigure(form) {
+    const name = form.dataset.pluginConfigName;
+    if (!name || app.ext.busyTarget) return;
+    captureFormDrafts();
+    const draft = app.ext.configDrafts[name] ?? { key: "", value: "" };
+    const key = String(draft.key ?? "").trim();
+    const rawVal = String(draft.value ?? "").trim();
+    if (!key) {
+      app.ext.configNotices[name] = { error: true, text: t("pluginConfigKeyRequired") };
+      render();
+      return;
+    }
+    let parsedVal = rawVal;
+    try {
+      parsedVal = JSON.parse(rawVal);
+    } catch {}
+    const options = { [key]: parsedVal };
+    app.ext.busyTarget = `plugin:${name}`;
+    app.ext.configNotices[name] = null;
+    render();
+    try {
+      await bridge.invoke("extensions", { request: { action: "plugin_configure", name, options } });
+      app.ext.configNotices[name] = { error: false, text: t("pluginConfigSaved", { name }) };
+      const row = (app.ext.data?.plugin_host?.plugins ?? []).find((p) => p.name === name);
+      if (row) row.configured = true;
+    } catch (err) {
+      app.ext.configNotices[name] = { error: true, text: extErrorText(err?.message ?? err) };
+    }
+    app.ext.busyTarget = null;
+    render();
+  }
+
   async function runUpdateCheck(manual = false) {
     if (app.updateChecking) return;
     app.updateChecking = true;
@@ -2007,14 +1682,15 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       if (!value) continue;
       if (key === "models") {
         if (raw === data.models.join(", ")) continue;
-        const models = value.split(",").map(model => model.trim());
+        const models = value.split(",").map((model) => model.trim()).filter(Boolean);
         if (JSON.stringify(models) !== JSON.stringify(data.models)) patch.models = models;
       } else if (key === "weight" || key === "priority") {
         if (Number(value) !== data[key]) patch[key] = Number(value);
       } else if (value !== data[key]) patch[key] = value;
     }
     if (form.elements.enabled.checked !== data.enabled) patch.enabled = form.elements.enabled.checked;
-    if (!Object.keys(patch).length) {
+    const count = Object.keys(patch).length;
+    if (!count) {
       editor.error = "providerUnchanged";
       form.querySelector('[role="alert"]').textContent = t(editor.error);
       return;
@@ -2035,24 +1711,180 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       return;
     }
     app.editor = null;
-    app.providerNotice = { name, key: result.restart ? "providerRestart" : "providerSaved" };
+    app.providerNotice = {
+      name,
+      key: result.restart ? "providerRestartFields" : "providerSavedFields",
+      vars: { name, count },
+    };
     app.offlineProviders = null;
     app.setup = await bridge.invoke("load_setup").catch(() => app.setup);
     await refresh();
   }
 
+  async function createProvider(form) {
+    if (app.addSaving) return;
+    const fd = new FormData(form);
+    const name = String(fd.get("name") ?? "").trim();
+    const protocol = String(fd.get("protocol") ?? "").trim();
+    const base_url = String(fd.get("base_url") ?? "").trim();
+    const api_key = String(fd.get("api_key") ?? "").trim();
+    const api_key_env = String(fd.get("api_key_env") ?? "").trim();
+    const modelsRaw = String(fd.get("models") ?? "").trim();
+    const models = modelsRaw ? modelsRaw.split(",").map((m) => m.trim()).filter(Boolean) : [];
+    const req = {
+      action: "create",
+      preset: app.addPreset,
+      name,
+      protocol,
+      base_url,
+      ...(api_key ? { api_key } : {}),
+      ...(api_key_env ? { api_key_env } : {}),
+      ...(models.length ? { models } : {}),
+    };
+    app.addSaving = true;
+    app.addError = null;
+    render();
+    try {
+      await bridge.invoke("provider_editor", { request: req });
+      app.addProviderOpen = false;
+      app.addDraft = null;
+      app.addSaving = false;
+      app.offlineProviders = null;
+      app.notice = { kind: "ok", text: t("providerCreatedToast", { name }) };
+      await refresh();
+      return;
+    } catch (err) {
+      app.addError = String(err?.message ?? err);
+    }
+    app.addSaving = false;
+    render();
+  }
+
+  async function runImportMagpie(dryRun) {
+    if (dryRun) {
+      app.importOpen = true;
+      app.importLoading = true;
+      app.importError = null;
+      app.importPreview = null;
+      render();
+      try {
+        app.importPreview = await bridge.invoke("provider_editor", { request: { action: "import_magpie", dry_run: true } });
+      } catch (err) {
+        app.importError = String(err?.message ?? err);
+      }
+      app.importLoading = false;
+      render();
+      return;
+    }
+    app.importApplying = true;
+    app.importError = null;
+    render();
+    try {
+      const res = await bridge.invoke("provider_editor", { request: { action: "import_magpie", dry_run: false } });
+      const importedCount = (res?.imported?.length ?? 0) + (res?.overwritten?.length ?? 0);
+      app.importOpen = false;
+      app.importPreview = null;
+      app.importApplying = false;
+      app.offlineProviders = null;
+      app.notice = { kind: "ok", text: t("importDoneToast", { count: importedCount }) };
+      await refresh();
+      return;
+    } catch (err) {
+      app.importError = String(err?.message ?? err);
+    }
+    app.importApplying = false;
+    render();
+  }
+
+  root.addEventListener("dragover", (event) => {
+    if (event.target.closest("[data-plugin-dropzone]")) {
+      event.preventDefault();
+    }
+  });
+
+  root.addEventListener("drop", (event) => {
+    if (!event.target.closest("[data-plugin-dropzone]")) return;
+    event.preventDefault();
+    const file = event.dataTransfer?.files?.[0];
+    if (!file) return;
+    const rawPath = file.path || `./${file.name}`;
+    app.ext.sourceInput = rawPath;
+    void runPluginCheck(rawPath);
+  });
+
   root.addEventListener("click", async (event) => {
     const target = event.target.closest("button");
-    if (!target) return;
-    if (target.dataset.wizardPreset) {
+    if (!target) {
+      if (app.mobileMenuOpen && !event.target.closest(".bar-right")) {
+        app.mobileMenuOpen = false;
+        render();
+      }
+      return;
+    }
+    if (target.dataset.action === "toggle-mobile-menu") {
+      app.mobileMenuOpen = !app.mobileMenuOpen;
+      render();
+    } else if (target.dataset.wizardPreset) {
       app.wizardPreset = target.dataset.wizardPreset;
-      const preset = PROVIDER_PRESETS.find((p) => p.id === app.wizardPreset);
+      const preset = presetById(app.wizardPreset);
       if (preset && app.setup) {
         app.setup = { ...app.setup, upstream: preset.url, model: preset.model };
       }
       render();
+    } else if (target.dataset.action === "empty-add-provider") {
+      app.tab = "providers";
+      app.addProviderOpen = true;
+      app.addPreset = app.wizardPreset || "anthropic";
+      app.addDraft = null;
+      app.skipDraftCapture = true;
+      render();
     } else if (target.dataset.action === "toggle-wizard-import") {
       app.wizardImportOpen = !app.wizardImportOpen;
+      render();
+    } else if (target.dataset.action === "toggle-add-provider") {
+      app.addProviderOpen = !app.addProviderOpen;
+      app.addError = null;
+      if (app.addProviderOpen) {
+        app.addDraft = null;
+        app.skipDraftCapture = true;
+      }
+      render();
+    } else if (target.dataset.action === "close-add-provider") {
+      app.addProviderOpen = false;
+      app.addError = null;
+      app.addDraft = null;
+      app.skipDraftCapture = true;
+      render();
+    } else if (target.dataset.addPreset) {
+      app.addPreset = target.dataset.addPreset;
+      app.addDraft = null;
+      app.addError = null;
+      app.skipDraftCapture = true;
+      render();
+    } else if (target.dataset.action === "import-magpie-preview") {
+      await runImportMagpie(true);
+    } else if (target.dataset.action === "import-magpie-apply") {
+      await runImportMagpie(false);
+    } else if (target.dataset.action === "close-import-magpie") {
+      app.importOpen = false;
+      app.importPreview = null;
+      app.importError = null;
+      render();
+    } else if (target.dataset.action === "toggle-plugin-install") {
+      app.ext.installOpen = !app.ext.installOpen;
+      app.ext.installError = null;
+      render();
+    } else if (target.dataset.action === "plugin-preview-clear") {
+      app.ext.preview = null;
+      app.ext.installError = null;
+      render();
+    } else if (target.dataset.pluginLogin) {
+      await runPluginLogin(target.dataset.pluginLogin);
+    } else if (target.dataset.pluginConfigToggle) {
+      const pname = target.dataset.pluginConfigToggle;
+      captureFormDrafts();
+      app.ext.configOpen[pname] = !app.ext.configOpen[pname];
+      app.ext.configNotices[pname] = null;
       render();
     } else if (target.dataset.action === "toggle-agent-cli") {
       app.agentCliOpen = !app.agentCliOpen;
@@ -2104,12 +1936,13 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     } else if (target.dataset.tab) {
       if (app.editor?.saving) return;
       captureFormDrafts();
-      app.tab = target.dataset.tab;
+      app.tab = normalizeTab(target.dataset.tab);
+      app.mobileMenuOpen = false;
       app.manual = false;
       app.diagnostics = null;
       app.notice = null;
       render();
-      if (app.tab === "extensions" && !app.ext.loaded && !app.ext.loading) {
+      if (app.tab === "plugins" && !app.ext.loaded && !app.ext.loading) {
         void loadExtensions();
       }
     } else if (target.dataset.extAction === "refresh") {
@@ -2137,10 +1970,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.ext.confirm = null;
       render();
     } else if (target.dataset.action === "refresh") {
+      app.mobileMenuOpen = false;
       await refresh();
     } else if (target.dataset.action === "toggle") {
       if (app.editor?.saving) return;
       app.editor = null;
+      app.mobileMenuOpen = false;
       app.busy = true;
       render();
       try {
@@ -2238,16 +2073,23 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     } else if (event.target.matches("[data-provider-search]")) {
       app.providerSearch = event.target.value;
       render();
-    } else if (event.target.closest('[data-form="settings"], [data-form="provider"]')) {
+    } else if (event.target.matches("[data-plugin-source]")) {
+      app.ext.sourceInput = event.target.value;
+      app.ext.installError = null;
+    } else if (event.target.matches('[data-form="provider"] [name="base_url"]')) {
+      captureFormDrafts();
+      render();
+    } else if (event.target.closest('[data-form="settings"], [data-form="provider"], [data-form="provider-create"], [data-form="plugin-config"]')) {
       captureFormDrafts();
     }
   });
 
-  root.addEventListener("toggle", event => {
+  root.addEventListener("toggle", (event) => {
     if (!event.target.matches("details") || !event.target.isConnected) return;
     const drawer = event.target.dataset.drawer;
     if (drawer === "diag") app.diagOpen = event.target.open;
     else if (drawer === "wizard-advanced") app.wizardAdvOpen = event.target.open;
+    else if (drawer === "ext-cli") app.ext.guideOpen = event.target.open;
     else app.manual = event.target.open;
   }, true);
 
@@ -2265,6 +2107,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.errorsOnly = Boolean(event.target.checked);
       app.traceFilter = app.errorsOnly ? "errors" : "all";
       render();
+    } else if (event.target.dataset.action === "toggle-add-env") {
+      captureFormDrafts();
+      app.addUseEnv = Boolean(event.target.checked);
+      render();
     } else if (event.target.dataset.action === "toggle-auto-update") {
       const enabled = Boolean(event.target.checked);
       try {
@@ -2273,7 +2119,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         app.notice = { kind: "error", text: err.message ?? err };
       }
       render();
-    } else if (event.target.closest('[data-form="settings"], [data-form="provider"]')) {
+    } else if (event.target.closest('[data-form="settings"], [data-form="provider"], [data-form="provider-create"], [data-form="plugin-config"]')) {
       captureFormDrafts();
     }
   });
@@ -2282,12 +2128,17 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     event.preventDefault();
     const form = event.target;
     if (form.dataset.form === "provider") return saveProvider(form);
+    if (form.dataset.form === "provider-create") return createProvider(form);
+    if (form.dataset.form === "plugin-check") return runPluginCheck(new FormData(form).get("source"));
+    if (form.dataset.form === "plugin-trust") return runPluginTrust(form);
+    if (form.dataset.form === "plugin-config") return runPluginConfigure(form);
     const data = Object.fromEntries(new FormData(form));
     try {
       if (form.dataset.form === "setup") {
         const result = await bridge.invoke("save_setup", { setup: data });
         app.setup = await bridge.invoke("load_setup");
-        app.tab = "setup";
+        app.tab = "dashboard";
+        app.manual = true;
         app.notice = { kind: "ok", text: t("saved", { path: result.path }) };
       } else {
         const settings = Object.fromEntries(SETTINGS.map(([k]) => [k, Number(data[k])]));
@@ -2312,7 +2163,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.notice = { kind: "error", text: err.message ?? err };
     }
     await refresh();
-    if (app.tab === "extensions" && !app.ext.loaded) {
+    if (app.tab === "plugins" && !app.ext.loaded) {
       await loadExtensions();
     }
     if (autoCheckUpdates) {
@@ -2347,6 +2198,10 @@ if (typeof window !== "undefined" && document.getElementById("app") && !globalTh
     pollMs: params.has("static") ? 0 : 1000,
     autoCheckUpdates: !params.has("static"),
   });
-  if (params.get("tab")) app.tab = params.get("tab");
+  const rawTab = params.get("tab");
+  if (rawTab) {
+    app.tab = normalizeTab(rawTab);
+    if (rawTab === "setup") app.manual = true;
+  }
   app.start();
 }

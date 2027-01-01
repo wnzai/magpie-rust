@@ -68,6 +68,11 @@ pub fn provider_editor(
     config: &Path,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    match request.get("action").and_then(serde_json::Value::as_str) {
+        Some("create") => return create_provider(binary, config, request),
+        Some("import_magpie") => return import_magpie(binary, config, request),
+        _ => {}
+    }
     let mut child = command(binary)
         .env_remove("MAGPIE_RUST_HOME")
         .env("MAGPIE_RUST_CONFIG", config)
@@ -93,6 +98,247 @@ pub fn provider_editor(
         return Err(error.to_owned());
     }
     Ok(response)
+}
+
+fn preset_defaults(preset: &str) -> Option<(&'static str, &'static str)> {
+    match preset {
+        "anthropic" => Some(("anthropic", "https://api.anthropic.com")),
+        "openai" => Some(("openai-responses", "https://api.openai.com")),
+        "gemini" => Some(("openai", "https://generativelanguage.googleapis.com")),
+        "openrouter" => Some(("openai", "https://openrouter.ai/api")),
+        "deepseek" => Some(("openai", "https://api.deepseek.com")),
+        "kimi" => Some(("openai", "https://api.moonshot.cn")),
+        "glm" => Some(("openai", "https://open.bigmodel.cn/api/paas")),
+        "ollama" => Some(("openai", "http://127.0.0.1:11434")),
+        _ => None,
+    }
+}
+
+fn valid_provider_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !matches!(name, "group" | "auto" | "plugin" | "passthrough")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Validates a `provider_editor { action: "create" }` payload and builds the CLI arguments
+/// for `magpie-rust provider add`. Never leaks secrets on error.
+pub fn build_create_provider_args(
+    request: &serde_json::Value,
+) -> Result<(String, Vec<String>), String> {
+    let name = request
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| valid_provider_name(s))
+        .ok_or_else(|| "providerInvalid".to_owned())?;
+    let preset = request
+        .get("preset")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "custom");
+    let defaults = preset.and_then(preset_defaults);
+    if preset.is_some() && defaults.is_none() {
+        return Err("providerInvalid".into());
+    }
+    let protocol = request
+        .get("protocol")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| defaults.map(|(p, _)| p))
+        .unwrap_or("openai");
+    if !matches!(protocol, "anthropic" | "openai" | "openai-responses") {
+        return Err("providerInvalid".into());
+    }
+    let base_url = request
+        .get("base_url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| defaults.map(|(_, u)| u))
+        .ok_or_else(|| "providerInvalid".to_owned())?;
+    if !(base_url.starts_with("https://") || base_url.starts_with("http://"))
+        || base_url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("providerInvalid".into());
+    }
+    let api_key = request
+        .get("api_key")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let api_key_env = request
+        .get("api_key_env")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if api_key.is_some() && api_key_env.is_some() {
+        return Err("providerCredentials".into());
+    }
+    if let Some(key) = api_key
+        && !key.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("providerCredentials".into());
+    }
+    if let Some(env_name) = api_key_env
+        && !valid_env_var_name(env_name)
+    {
+        return Err("providerCredentials".into());
+    }
+    let mut models = Vec::new();
+    if let Some(arr) = request.get("models").and_then(serde_json::Value::as_array) {
+        for item in arr.iter().take(64) {
+            let m = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && !s.starts_with('-')
+                        && !s
+                            .chars()
+                            .any(|c| c.is_control() || c.is_whitespace() || c == ',')
+                })
+                .ok_or_else(|| "providerInvalid".to_owned())?;
+            models.push(m.to_owned());
+        }
+    }
+    let mut args = vec![
+        "provider".to_owned(),
+        "add".to_owned(),
+        name.to_owned(),
+        format!("--protocol={protocol}"),
+        format!("--base-url={base_url}"),
+    ];
+    if let Some(key) = api_key {
+        args.push(format!("--api-key={key}"));
+    } else if let Some(env_name) = api_key_env {
+        args.push(format!("--api-key-env={env_name}"));
+    }
+    if !models.is_empty() {
+        args.push(format!("--models={}", models.join(",")));
+    }
+    Ok((name.to_owned(), args))
+}
+
+fn create_provider(
+    binary: &Path,
+    config: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let (name, args) = build_create_provider_args(request)?;
+    let output = command(binary)
+        .env_remove("MAGPIE_RUST_HOME")
+        .env("MAGPIE_RUST_CONFIG", config)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|_| "providerUnavailable".to_owned())?;
+    if !output.status.success() {
+        let lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if lower.contains("url") || lower.contains("invalid") || lower.contains("model") {
+            return Err("providerInvalid".into());
+        }
+        return Err("providerWriteError".into());
+    }
+    Ok(serde_json::json!({ "ok": true, "name": name, "created": true }))
+}
+
+/// Redacts `magpie-rust import-magpie --json` output so no secrets or host paths cross IPC.
+pub fn redact_import_magpie(doc: &serde_json::Value, dry_run: bool) -> serde_json::Value {
+    let str_list = |key: &str| -> Vec<String> {
+        doc.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let providers: Vec<serde_json::Value> = doc
+        .get("providers")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "name": p.get("name").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        "action": p.get("action").and_then(serde_json::Value::as_str).unwrap_or("imported"),
+                        "protocol": p.get("protocol").and_then(serde_json::Value::as_str).unwrap_or("openai"),
+                        "base_url": p.get("base_url").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        "auth": p.get("auth").and_then(serde_json::Value::as_str).unwrap_or("api-key"),
+                        "models": p.get("models").and_then(serde_json::Value::as_array).cloned().unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "imported": str_list("imported"),
+        "overwritten": str_list("overwritten"),
+        "skipped": str_list("skipped"),
+        "warnings": str_list("warnings"),
+        "oauth_logins_found": doc.get("oauth_logins_found").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        "oauth_logins_imported": str_list("oauth_logins_imported"),
+        "providers": providers,
+    })
+}
+
+fn import_magpie(
+    binary: &Path,
+    config: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let dry_run = request
+        .get("dry_run")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let mut args = vec!["import-magpie", "--json"];
+    if dry_run {
+        args.push("--dry-run");
+    }
+    let output = command(binary)
+        .env_remove("MAGPIE_RUST_HOME")
+        .env("MAGPIE_RUST_CONFIG", config)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|_| "providerUnavailable".to_owned())?;
+    if !output.status.success() {
+        let lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if lower.contains("not found")
+            || lower.contains("no such file")
+            || lower.contains("cannot find")
+        {
+            return Err("importNotFound".into());
+        }
+        return Err("providerReadError".into());
+    }
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "providerReadError".to_owned())?;
+    Ok(redact_import_magpie(&doc, dry_run))
 }
 
 /// Runs `magpie-rust init`, overwriting earlier files. Returns the config path.
@@ -594,7 +840,79 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod bind_agent_tests {
-    use super::validate_bind_agent;
+    use super::{build_create_provider_args, redact_import_magpie, validate_bind_agent};
+    use serde_json::json;
+
+    #[test]
+    fn validates_create_provider_presets_and_rejects_bad_inputs() {
+        let (name, args) = build_create_provider_args(&json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "deepseek",
+            "api_key": "sk-test-123",
+            "models": ["deepseek-v4"]
+        }))
+        .unwrap();
+        assert_eq!(name, "deepseek");
+        assert!(args.contains(&"--protocol=openai".to_owned()));
+        assert!(args.contains(&"--base-url=https://api.deepseek.com".to_owned()));
+        assert!(args.contains(&"--models=deepseek-v4".to_owned()));
+
+        assert!(
+            build_create_provider_args(&json!({
+                "action": "create",
+                "name": "--evil",
+                "preset": "openai"
+            }))
+            .is_err()
+        );
+        assert!(
+            build_create_provider_args(&json!({
+                "action": "create",
+                "name": "bad",
+                "base_url": "file:///etc/passwd"
+            }))
+            .is_err()
+        );
+        assert!(
+            build_create_provider_args(&json!({
+                "action": "create",
+                "name": "both-keys",
+                "preset": "openai",
+                "api_key": "sk-1",
+                "api_key_env": "OPENAI_API_KEY"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn redacts_import_magpie_payload() {
+        let redacted = redact_import_magpie(
+            &json!({
+                "imported": ["anthropic"],
+                "overwritten": [],
+                "skipped": [],
+                "warnings": [],
+                "oauth_logins_found": 1,
+                "oauth_logins_imported": ["codex"],
+                "providers": [{
+                    "name": "anthropic",
+                    "action": "imported",
+                    "protocol": "anthropic",
+                    "base_url": "https://api.anthropic.com",
+                    "auth": "api-key",
+                    "models": ["claude-opus-5-5"],
+                    "api_key": "sk-SECRET-NEVER-PASS"
+                }]
+            }),
+            true,
+        );
+        let serialized = redacted.to_string();
+        assert!(!serialized.contains("sk-SECRET-NEVER-PASS"));
+        assert_eq!(redacted["dry_run"], true);
+        assert_eq!(redacted["providers"][0]["name"], "anthropic");
+    }
 
     #[test]
     fn validates_agent_allowlist_and_target_patterns() {

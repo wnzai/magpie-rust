@@ -12,8 +12,11 @@
 
 use std::{
     collections::BTreeMap,
-    path::Path,
+    fs,
+    io::{Cursor, Read, Write},
+    path::{Component, Path, PathBuf},
     process::{Output, Stdio},
+    time::Duration,
 };
 
 use serde::Serialize;
@@ -36,6 +39,10 @@ const PROBE_DETAILS: &[&str] = &[
     "plugin_host_mismatch",
 ];
 const PLUGIN_STATUSES: &[&str] = &["enabled", "disabled", "changed", "unavailable"];
+const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UNPACK_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_UNPACK_ENTRIES: usize = 2048;
+const MAX_CONFIG_OPTIONS_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct McpServerRow {
@@ -59,6 +66,21 @@ pub struct McpSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PluginRuntime {
+    pub state: String,
+    pub rss_bytes: u64,
+}
+
+impl Default for PluginRuntime {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_owned(),
+            rss_bytes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PluginHostRow {
     pub name: String,
     pub status: String,
@@ -66,6 +88,9 @@ pub struct PluginHostRow {
     pub version: Option<String>,
     pub entry: Option<String>,
     pub digest_prefix: Option<String>,
+    pub runtime: PluginRuntime,
+    pub auth_methods: Vec<String>,
+    pub configured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -284,7 +309,8 @@ fn is_cli_unsupported(output: &Output) -> bool {
 fn map_cli_error(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let lower = text.to_ascii_lowercase();
-    if lower.contains("lacks local registration") || lower.contains("differs from local registration")
+    if lower.contains("lacks local registration")
+        || lower.contains("differs from local registration")
     {
         return "extMcpIntegrityError".into();
     }
@@ -396,24 +422,76 @@ pub fn parse_plugin_host_list(bytes: &[u8]) -> Result<Vec<PluginHostRow>, String
             .filter(|s| PLUGIN_STATUSES.contains(s))
             .ok_or_else(|| "extParseError".to_owned())?;
         let approval = item.get("approval");
+        let runtime = parse_plugin_runtime(item.get("runtime"));
+        let auth_methods = parse_auth_methods(item.get("auth_methods"));
+        let configured = item
+            .get("configured")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         rows.push(PluginHostRow {
             name: name.to_owned(),
             status: status.to_owned(),
             package: sanitize_package_name(
-                approval.and_then(|a| a.get("package")).and_then(Value::as_str),
+                approval
+                    .and_then(|a| a.get("package"))
+                    .and_then(Value::as_str),
             ),
             version: sanitize_version(
-                approval.and_then(|a| a.get("version")).and_then(Value::as_str),
+                approval
+                    .and_then(|a| a.get("version"))
+                    .and_then(Value::as_str),
             ),
             entry: sanitize_entry_basename(
-                approval.and_then(|a| a.get("entry")).and_then(Value::as_str),
+                approval
+                    .and_then(|a| a.get("entry"))
+                    .and_then(Value::as_str),
             ),
             digest_prefix: sanitize_digest_prefix(
-                approval.and_then(|a| a.get("sha256")).and_then(Value::as_str),
+                approval
+                    .and_then(|a| a.get("sha256"))
+                    .and_then(Value::as_str),
             ),
+            runtime,
+            auth_methods,
+            configured,
         });
     }
     Ok(rows)
+}
+
+fn parse_plugin_runtime(value: Option<&Value>) -> PluginRuntime {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return PluginRuntime::default();
+    };
+    let state = match obj.get("state").and_then(Value::as_str) {
+        Some("running") => "running".to_owned(),
+        _ => "idle".to_owned(),
+    };
+    let rss_bytes = obj.get("rss_bytes").and_then(Value::as_u64).unwrap_or(0);
+    PluginRuntime { state, rss_bytes }
+}
+
+fn parse_auth_methods(value: Option<&Value>) -> Vec<String> {
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr.iter().take(8) {
+        let raw = entry
+            .as_str()
+            .or_else(|| entry.get("label").and_then(Value::as_str))
+            .or_else(|| entry.get("type").and_then(Value::as_str));
+        if let Some(s) = raw.map(str::trim)
+            && !s.is_empty()
+            && s.len() <= 48
+            && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+            && !s.starts_with("sk-")
+            && !s.starts_with("mgp_")
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
 }
 
 /// Strictly parses and redacts `magpie-rust mcp doctor --probe [NAME] --json`.
@@ -723,6 +801,827 @@ pub fn set_plugin_enabled(
     Ok(json!({ "ok": true, "name": name, "enabled": enabled }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginSource {
+    GitHub {
+        owner: String,
+        repo: String,
+        git_ref: Option<String>,
+    },
+    LocalArchive(PathBuf),
+    LocalDir(PathBuf),
+    PackageSpec(String),
+}
+
+fn valid_github_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && !matches!(s, "." | "..")
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_github_ref(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 || s.contains("..") || s.starts_with('/') || s.ends_with('/') {
+        return false;
+    }
+    let segs: Vec<&str> = s.split('/').collect();
+    if segs.len() > 3 {
+        return false;
+    }
+    segs.iter().all(|seg| {
+        !seg.is_empty()
+            && !matches!(*seg, "." | "..")
+            && seg.as_bytes()[0].is_ascii_alphanumeric()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+fn valid_npm_spec(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 214
+        || raw.contains("..")
+        || raw.contains('\\')
+        || raw.contains(':')
+    {
+        return false;
+    }
+    let (pkg, ver) = raw
+        .rsplit_once('@')
+        .filter(|(n, _)| !n.is_empty())
+        .unwrap_or((raw, "latest"));
+    let comp = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+    };
+    let pkg_ok = match pkg.strip_prefix('@') {
+        Some(rest) => rest
+            .split_once('/')
+            .is_some_and(|(a, b)| comp(a) && comp(b)),
+        None => comp(pkg),
+    };
+    if !pkg_ok {
+        return false;
+    }
+    if ver == "latest" {
+        return true;
+    }
+    let core = ver.split(['-', '+']).next().unwrap_or("");
+    ver.len() <= 96
+        && core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// Strictly validates and classifies a user-supplied plugin install source.
+/// Rejects `file://`, `javascript:`, `data:`, non-GitHub URLs, `..` traversal,
+/// control characters, leading `-`, and malformed package specs.
+pub fn parse_plugin_source(raw: &str) -> Result<PluginSource, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("extInvalidSource".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for bad_scheme in [
+        "file:",
+        "javascript:",
+        "data:",
+        "vbscript:",
+        "http:",
+        "ftp:",
+        "ssh:",
+        "git:",
+    ] {
+        if lower.starts_with(bad_scheme) {
+            return Err("extInvalidSource".into());
+        }
+    }
+    if trimmed.contains("..") {
+        return Err("extInvalidSource".into());
+    }
+    if lower.starts_with("https://") {
+        let rest = trimmed
+            .strip_prefix("https://github.com/")
+            .ok_or_else(|| "extInvalidSource".to_owned())?;
+        if rest.contains(['?', '#', '@', '\\', '%']) {
+            return Err("extInvalidSource".into());
+        }
+        let cleaned = rest.trim_end_matches('/');
+        let parts: Vec<&str> = cleaned.split('/').collect();
+        if parts.len() == 2 {
+            let owner = parts[0];
+            let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+            if valid_github_ident(owner) && valid_github_ident(repo) {
+                return Ok(PluginSource::GitHub {
+                    owner: owner.to_owned(),
+                    repo: repo.to_owned(),
+                    git_ref: None,
+                });
+            }
+            return Err("extInvalidSource".into());
+        }
+        if parts.len() >= 4 && parts[2] == "tree" {
+            let owner = parts[0];
+            let repo = parts[1];
+            let git_ref = parts[3..].join("/");
+            if valid_github_ident(owner) && valid_github_ident(repo) && valid_github_ref(&git_ref) {
+                return Ok(PluginSource::GitHub {
+                    owner: owner.to_owned(),
+                    repo: repo.to_owned(),
+                    git_ref: Some(git_ref),
+                });
+            }
+        }
+        return Err("extInvalidSource".into());
+    }
+    if trimmed.contains("://") {
+        return Err("extInvalidSource".into());
+    }
+    let is_windows_abs = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'/' | b'\\');
+    if trimmed.starts_with('/') || trimmed.starts_with("./") || is_windows_abs {
+        let path = PathBuf::from(trimmed);
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err("extInvalidSource".into());
+        }
+        if lower.ends_with(".zip") || lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
+            return Ok(PluginSource::LocalArchive(path));
+        }
+        return Ok(PluginSource::LocalDir(path));
+    }
+    if valid_npm_spec(trimmed) {
+        return Ok(PluginSource::PackageSpec(trimmed.to_owned()));
+    }
+    Err("extInvalidSource".into())
+}
+
+fn safe_rel_path(raw: &Path) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let s = part.to_str().ok_or_else(|| "extUnsafeArchive".to_owned())?;
+                if s.is_empty()
+                    || s.eq_ignore_ascii_case("bunfig.toml")
+                    || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return Err("extUnsafeArchive".into());
+                }
+                clean.push(part);
+            }
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err("extUnsafeArchive".into());
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("extUnsafeArchive".into());
+    }
+    Ok(clean)
+}
+
+fn resolve_package_root(dest: &Path) -> PathBuf {
+    if dest.join("package.json").is_file() {
+        return dest.to_path_buf();
+    }
+    let Ok(entries) = fs::read_dir(dest) else {
+        return dest.to_path_buf();
+    };
+    let mut dirs = Vec::new();
+    let mut files = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            dirs.push(path);
+        } else {
+            files += 1;
+        }
+    }
+    if dirs.len() == 1 && files == 0 {
+        dirs.remove(0)
+    } else {
+        dest.to_path_buf()
+    }
+}
+
+/// Safely unpacks a ZIP archive into `dest`, strictly rejecting absolute paths,
+/// `..` traversal, symlinks, `bunfig.toml`, and oversized/excessive entries.
+pub fn unpack_zip_safe(bytes: &[u8], dest: &Path) -> Result<PathBuf, String> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "extUnsafeArchive".to_owned())?;
+    if archive.len() > MAX_UNPACK_ENTRIES {
+        return Err("extUnsafeArchive".into());
+    }
+    let mut total_written: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|_| "extUnsafeArchive".to_owned())?;
+        if let Some(mode) = entry.unix_mode()
+            && (mode & 0o170000) == 0o120000
+        {
+            return Err("extUnsafeArchive".into());
+        }
+        let enclosed = entry
+            .enclosed_name()
+            .ok_or_else(|| "extUnsafeArchive".to_owned())?;
+        let rel = safe_rel_path(&enclosed)?;
+        let out_path = dest.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|_| "extUnsafeArchive".to_owned())?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|_| "extUnsafeArchive".to_owned())?;
+        }
+        if out_path.symlink_metadata().is_ok() {
+            return Err("extUnsafeArchive".into());
+        }
+        let remaining = MAX_UNPACK_BYTES.saturating_sub(total_written);
+        let mut buf = Vec::new();
+        entry
+            .take(remaining + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "extUnsafeArchive".to_owned())?;
+        if buf.len() as u64 > remaining {
+            return Err("extUnsafeArchive".into());
+        }
+        total_written += buf.len() as u64;
+        fs::write(&out_path, &buf).map_err(|_| "extUnsafeArchive".to_owned())?;
+    }
+    Ok(resolve_package_root(dest))
+}
+
+/// Safely unpacks a `.tgz` / `.tar.gz` archive into `dest`, strictly rejecting
+/// absolute paths, `..` traversal, symlinks/hardlinks, devices, and oversized entries.
+pub fn unpack_targz_safe(bytes: &[u8], dest: &Path) -> Result<PathBuf, String> {
+    let gz = flate2::read::GzDecoder::new(Cursor::new(bytes));
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|_| "extUnsafeArchive".to_owned())?;
+    let mut count = 0usize;
+    let mut total_written: u64 = 0;
+    for entry_res in entries {
+        count += 1;
+        if count > MAX_UNPACK_ENTRIES {
+            return Err("extUnsafeArchive".into());
+        }
+        let entry = entry_res.map_err(|_| "extUnsafeArchive".to_owned())?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() || kind.is_pax_local_extensions() {
+            continue;
+        }
+        if !kind.is_file() && !kind.is_dir() {
+            return Err("extUnsafeArchive".into());
+        }
+        let raw_path = entry.path().map_err(|_| "extUnsafeArchive".to_owned())?;
+        let rel = safe_rel_path(&raw_path)?;
+        let out_path = dest.join(&rel);
+        if kind.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|_| "extUnsafeArchive".to_owned())?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|_| "extUnsafeArchive".to_owned())?;
+        }
+        if out_path.symlink_metadata().is_ok() {
+            return Err("extUnsafeArchive".into());
+        }
+        let remaining = MAX_UNPACK_BYTES.saturating_sub(total_written);
+        let mut buf = Vec::new();
+        entry
+            .take(remaining + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "extUnsafeArchive".to_owned())?;
+        if buf.len() as u64 > remaining {
+            return Err("extUnsafeArchive".into());
+        }
+        total_written += buf.len() as u64;
+        fs::write(&out_path, &buf).map_err(|_| "extUnsafeArchive".to_owned())?;
+    }
+    Ok(resolve_package_root(dest))
+}
+
+fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "extInvalidSource".to_owned())?;
+    if !meta.is_file() || meta.len() > limit as u64 {
+        return Err("extInvalidSource".into());
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| "extInvalidSource".to_owned())?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "extInvalidSource".to_owned())?;
+    if data.len() > limit {
+        return Err("extInvalidSource".into());
+    }
+    Ok(data)
+}
+
+fn download_github_tarball(
+    owner: &str,
+    repo: &str,
+    git_ref: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let target_ref = git_ref.unwrap_or("HEAD");
+    let url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/{target_ref}");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(2)
+        .build()
+        .into();
+    let mut resp = agent
+        .get(&url)
+        .call()
+        .map_err(|_| "extDownloadFailed".to_owned())?;
+    let mut data = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(MAX_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| "extDownloadFailed".to_owned())?;
+    if data.len() > MAX_ARCHIVE_BYTES {
+        return Err("extUnsafeArchive".into());
+    }
+    Ok(data)
+}
+
+fn unpack_source_into_dir(source: &PluginSource, dest: &Path) -> Result<PathBuf, String> {
+    match source {
+        PluginSource::GitHub {
+            owner,
+            repo,
+            git_ref,
+        } => {
+            let bytes = download_github_tarball(owner, repo, git_ref.as_deref())?;
+            unpack_targz_safe(&bytes, dest)
+        }
+        PluginSource::LocalArchive(path) => {
+            let bytes = read_bounded_file(path, MAX_ARCHIVE_BYTES)?;
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(".zip") {
+                unpack_zip_safe(&bytes, dest)
+            } else {
+                unpack_targz_safe(&bytes, dest)
+            }
+        }
+        _ => Err("extInvalidSource".into()),
+    }
+}
+
+fn suggest_plugin_name(package: Option<&str>, source: &PluginSource) -> String {
+    let raw = package
+        .map(|p| p.rsplit('/').next().unwrap_or(p))
+        .or(match source {
+            PluginSource::GitHub { repo, .. } => Some(repo.as_str()),
+            PluginSource::LocalDir(p) | PluginSource::LocalArchive(p) => {
+                p.file_stem().and_then(|s| s.to_str())
+            }
+            PluginSource::PackageSpec(s) => s.rsplit('/').next(),
+        })
+        .unwrap_or("plugin");
+    let mut cleaned = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            cleaned.push(ch.to_ascii_lowercase());
+        } else if !cleaned.is_empty() && !cleaned.ends_with('-') {
+            cleaned.push('-');
+        }
+        if cleaned.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim_matches('-').to_owned();
+    if valid_plugin_name(&trimmed) {
+        trimmed
+    } else {
+        "plugin".to_owned()
+    }
+}
+
+fn sanitize_limitations(val: Option<&Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(12)
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 240 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Runs static pre-check (`magpie-rust plugin check --json`) on a validated plugin source.
+/// Archives and GitHub tarballs are unpacked in a temporary directory that is automatically
+/// deleted on return. Zero plugin code is ever executed.
+pub fn plugin_check(binary: &Path, config: &Path, source_raw: &str) -> Result<Value, String> {
+    let parsed = parse_plugin_source(source_raw)?;
+    let _tmp_guard: Option<tempfile::TempDir>;
+    let target_arg: String;
+    let source_kind = match &parsed {
+        PluginSource::GitHub { .. } => {
+            let tmp = tempfile::Builder::new()
+                .prefix("magpie-plugin-check-")
+                .tempdir()
+                .map_err(|_| "extActionFailed".to_owned())?;
+            let root = unpack_source_into_dir(&parsed, tmp.path())?;
+            target_arg = root.to_string_lossy().into_owned();
+            _tmp_guard = Some(tmp);
+            "github"
+        }
+        PluginSource::LocalArchive(_) => {
+            let tmp = tempfile::Builder::new()
+                .prefix("magpie-plugin-check-")
+                .tempdir()
+                .map_err(|_| "extActionFailed".to_owned())?;
+            let root = unpack_source_into_dir(&parsed, tmp.path())?;
+            target_arg = root.to_string_lossy().into_owned();
+            _tmp_guard = Some(tmp);
+            "archive"
+        }
+        PluginSource::LocalDir(path) => {
+            if !path.is_dir() {
+                return Err("extInvalidSource".into());
+            }
+            target_arg = path.to_string_lossy().into_owned();
+            _tmp_guard = None;
+            "local"
+        }
+        PluginSource::PackageSpec(spec) => {
+            target_arg = spec.clone();
+            _tmp_guard = None;
+            "package"
+        }
+    };
+    let output = run_cli(
+        binary,
+        config,
+        &["plugin", "check", "--json", "--", &target_arg],
+    )?;
+    if is_cli_unsupported(&output) {
+        return Err("extUnsupported".into());
+    }
+    if !output.status.success() {
+        return Err(map_cli_error(&output.stderr));
+    }
+    let doc: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "extParseError".to_owned())?;
+    let item = doc
+        .get("items")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "extParseError".to_owned())?;
+    let status = item
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("error");
+    if status == "error" {
+        return Err("extCheckFailed".into());
+    }
+    let sha256 = item
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "extParseError".to_owned())?
+        .to_ascii_lowercase();
+    let package = sanitize_package_name(item.get("package").and_then(Value::as_str));
+    let version = sanitize_version(item.get("version").and_then(Value::as_str));
+    let entry = sanitize_entry_basename(
+        item.get("manifest")
+            .and_then(|m| m.get("executable"))
+            .and_then(|e| e.get("entry"))
+            .and_then(Value::as_str)
+            .or_else(|| item.get("entry").and_then(Value::as_str)),
+    );
+    let limitations = sanitize_limitations(item.get("limitations"));
+    let suggested_name = suggest_plugin_name(package.as_deref(), &parsed);
+    Ok(json!({
+        "ok": true,
+        "executed": false,
+        "source_kind": source_kind,
+        "package": package,
+        "version": version,
+        "entry": entry,
+        "sha256": sha256,
+        "digest_prefix": &sha256[..12],
+        "status": status,
+        "limitations": limitations,
+        "suggested_name": suggested_name,
+    }))
+}
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|_| "extActionFailed".to_owned())?;
+    for entry in fs::read_dir(src).map_err(|_| "extActionFailed".to_owned())? {
+        let entry = entry.map_err(|_| "extActionFailed".to_owned())?;
+        let src_path = entry.path();
+        let meta = src_path
+            .symlink_metadata()
+            .map_err(|_| "extActionFailed".to_owned())?;
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &dst_path).map_err(|_| "extActionFailed".to_owned())?;
+        } else {
+            return Err("extUnsafeArchive".into());
+        }
+    }
+    Ok(())
+}
+
+/// Trusts a reviewed plugin by exact SHA-256 and registers it in **disabled** state.
+/// Never enables or starts any plugin worker process.
+pub fn plugin_trust(
+    binary: &Path,
+    config: &Path,
+    name: &str,
+    sha256: &str,
+    path_raw: Option<&str>,
+) -> Result<Value, String> {
+    if !valid_plugin_name(name) {
+        return Err("extInvalidName".into());
+    }
+    let digest = sha256.trim().to_ascii_lowercase();
+    if !valid_sha256(&digest) {
+        return Err("extInvalidDigest".into());
+    }
+    let name_flag = format!("--name={name}");
+    let sha_flag = format!("--sha256={digest}");
+    let output = match path_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => run_cli(
+            binary,
+            config,
+            &["plugin", "host", "trust", "--json", &name_flag, &sha_flag],
+        )?,
+        Some(raw) => match parse_plugin_source(raw)? {
+            PluginSource::LocalDir(dir) => {
+                if !dir.is_dir() {
+                    return Err("extInvalidSource".into());
+                }
+                let dir_str = dir.to_string_lossy().into_owned();
+                run_cli(
+                    binary,
+                    config,
+                    &[
+                        "plugin", "host", "trust", "--json", &name_flag, &sha_flag, "--", &dir_str,
+                    ],
+                )?
+            }
+            PluginSource::PackageSpec(spec) => {
+                let add_out = run_cli(binary, config, &["plugin", "add", "--json", "--", &spec])?;
+                if !add_out.status.success() {
+                    return Err(map_cli_error(&add_out.stderr));
+                }
+                run_cli(
+                    binary,
+                    config,
+                    &["plugin", "host", "trust", "--json", &name_flag, &sha_flag],
+                )?
+            }
+            src @ (PluginSource::GitHub { .. } | PluginSource::LocalArchive(_)) => {
+                let tmp = tempfile::Builder::new()
+                    .prefix("magpie-plugin-trust-")
+                    .tempdir()
+                    .map_err(|_| "extActionFailed".to_owned())?;
+                let root = unpack_source_into_dir(&src, tmp.path())?;
+                let root_str = root.to_string_lossy().into_owned();
+                let inspect_out = run_cli(
+                    binary,
+                    config,
+                    &["plugin", "host", "inspect", "--json", "--", &root_str],
+                )?;
+                if !inspect_out.status.success() {
+                    return Err(map_cli_error(&inspect_out.stderr));
+                }
+                let report: Value = serde_json::from_slice(&inspect_out.stdout)
+                    .map_err(|_| "extParseError".to_owned())?;
+                if report.get("sha256").and_then(Value::as_str) != Some(digest.as_str()) {
+                    return Err("extInvalidDigest".into());
+                }
+                let cfg_dir = config.parent().ok_or_else(|| "extConfigError".to_owned())?;
+                let pkg_dir = cfg_dir.join("plugin-packages");
+                fs::create_dir_all(&pkg_dir).map_err(|_| "extActionFailed".to_owned())?;
+                let dest = pkg_dir.join(&digest);
+                if !dest.exists() {
+                    copy_dir_recursive(&root, &dest)?;
+                }
+                run_cli(
+                    binary,
+                    config,
+                    &["plugin", "host", "trust", "--json", &name_flag, &sha_flag],
+                )?
+            }
+        },
+    };
+    if is_cli_unsupported(&output) {
+        return Err("extUnsupported".into());
+    }
+    if !output.status.success() {
+        return Err(map_cli_error(&output.stderr));
+    }
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "action": "trusted_disabled",
+        "status": "disabled",
+    }))
+}
+
+fn valid_provider_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Runs explicit plugin OAuth login (`magpie-rust plugin host login`) and returns
+/// redacted presence/expiry only.
+pub fn plugin_login(
+    binary: &Path,
+    config: &Path,
+    name: &str,
+    provider: Option<&str>,
+    method: u64,
+) -> Result<Value, String> {
+    if !valid_plugin_name(name) {
+        return Err("extInvalidName".into());
+    }
+    let prov = provider.unwrap_or(name).trim();
+    if !valid_provider_id(prov) || method > 32 {
+        return Err("extInvalidRequest".into());
+    }
+    let name_flag = format!("--name={name}");
+    let prov_flag = format!("--provider={prov}");
+    let method_flag = format!("--method={method}");
+    let output = run_cli(
+        binary,
+        config,
+        &[
+            "plugin",
+            "host",
+            "login",
+            "--json",
+            &name_flag,
+            &prov_flag,
+            &method_flag,
+        ],
+    )?;
+    if is_cli_unsupported(&output) {
+        return Err("extUnsupported".into());
+    }
+    if !output.status.success() {
+        return Err(map_cli_error(&output.stderr));
+    }
+    let doc: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "extParseError".to_owned())?;
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "logged_in": doc.get("logged_in").and_then(Value::as_bool).unwrap_or(false),
+        "expires": doc.get("expires").and_then(Value::as_u64),
+    }))
+}
+
+/// Reads local plugin sign-in presence and expiry (`magpie-rust plugin host status`).
+pub fn plugin_status(
+    binary: &Path,
+    config: &Path,
+    name: &str,
+    provider: Option<&str>,
+) -> Result<Value, String> {
+    if !valid_plugin_name(name) {
+        return Err("extInvalidName".into());
+    }
+    let prov = provider.unwrap_or(name).trim();
+    if !valid_provider_id(prov) {
+        return Err("extInvalidRequest".into());
+    }
+    let name_flag = format!("--name={name}");
+    let prov_flag = format!("--provider={prov}");
+    let output = run_cli(
+        binary,
+        config,
+        &["plugin", "host", "status", "--json", &name_flag, &prov_flag],
+    )?;
+    if is_cli_unsupported(&output) {
+        return Err("extUnsupported".into());
+    }
+    if !output.status.success() {
+        return Err(map_cli_error(&output.stderr));
+    }
+    let doc: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "extParseError".to_owned())?;
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "logged_in": doc.get("logged_in").and_then(Value::as_bool).unwrap_or(false),
+        "expires": doc.get("expires").and_then(Value::as_u64),
+    }))
+}
+
+/// Saves single-plugin options (`magpie-rust plugin host configure`) via a private
+/// temporary file so secrets never appear in process arguments or responses.
+pub fn plugin_configure(
+    binary: &Path,
+    config: &Path,
+    name: &str,
+    options: &Value,
+) -> Result<Value, String> {
+    if !valid_plugin_name(name) {
+        return Err("extInvalidName".into());
+    }
+    let Some(map) = options.as_object() else {
+        return Err("extInvalidRequest".into());
+    };
+    let name_flag = format!("--name={name}");
+    let output = if map.is_empty() {
+        run_cli(
+            binary,
+            config,
+            &[
+                "plugin",
+                "host",
+                "configure",
+                "--json",
+                &name_flag,
+                "--clear",
+            ],
+        )?
+    } else {
+        let serialized = serde_json::to_vec(map).map_err(|_| "extInvalidRequest".to_owned())?;
+        if serialized.len() > MAX_CONFIG_OPTIONS_BYTES {
+            return Err("extInvalidRequest".into());
+        }
+        let mut tmp = tempfile::Builder::new()
+            .prefix("magpie-plugin-cfg-")
+            .suffix(".json")
+            .tempfile()
+            .map_err(|_| "extActionFailed".to_owned())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
+        }
+        tmp.write_all(&serialized)
+            .and_then(|_| tmp.flush())
+            .map_err(|_| "extActionFailed".to_owned())?;
+        let file_flag = format!("--file={}", tmp.path().to_string_lossy());
+        run_cli(
+            binary,
+            config,
+            &[
+                "plugin",
+                "host",
+                "configure",
+                "--json",
+                &name_flag,
+                &file_flag,
+            ],
+        )?
+    };
+    if is_cli_unsupported(&output) {
+        return Err("extUnsupported".into());
+    }
+    if !output.status.success() {
+        return Err(map_cli_error(&output.stderr));
+    }
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| json!({}));
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "configured": doc.get("configured").and_then(Value::as_bool).unwrap_or(!map.is_empty()),
+        "restart_required": doc.get("restart_required").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
 /// Single enumerated dispatcher for the `extensions` Tauri IPC command.
 pub fn handle(binary: &Path, config: &Path, request: &Value) -> Result<Value, String> {
     let action = request
@@ -747,10 +1646,8 @@ pub fn handle(binary: &Path, config: &Path, request: &Value) -> Result<Value, St
                 .ok_or_else(|| "extInvalidName".to_owned())?;
             set_mcp_enabled(binary, config, name, false)
         }
-        "mcp_probe_all" => {
-            serde_json::to_value(mcp_probe(binary, config, None)?)
-                .map_err(|_| "extParseError".into())
-        }
+        "mcp_probe_all" => serde_json::to_value(mcp_probe(binary, config, None)?)
+            .map_err(|_| "extParseError".into()),
         "mcp_probe_server" => {
             let name = request
                 .get("name")
@@ -783,6 +1680,52 @@ pub fn handle(binary: &Path, config: &Path, request: &Value) -> Result<Value, St
                 .and_then(Value::as_str)
                 .ok_or_else(|| "extInvalidName".to_owned())?;
             set_plugin_enabled(binary, config, name, false)
+        }
+        "plugin_check" => {
+            let source = request
+                .get("source")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extInvalidSource".to_owned())?;
+            plugin_check(binary, config, source)
+        }
+        "plugin_trust" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extInvalidName".to_owned())?;
+            let sha256 = request
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extInvalidDigest".to_owned())?;
+            let path = request.get("path").and_then(Value::as_str);
+            plugin_trust(binary, config, name, sha256, path)
+        }
+        "plugin_login" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extInvalidName".to_owned())?;
+            let provider = request.get("provider").and_then(Value::as_str);
+            let method = request.get("method").and_then(Value::as_u64).unwrap_or(0);
+            plugin_login(binary, config, name, provider, method)
+        }
+        "plugin_status" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extInvalidName".to_owned())?;
+            let provider = request.get("provider").and_then(Value::as_str);
+            plugin_status(binary, config, name, provider)
+        }
+        "plugin_configure" => {
+            let name = request
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extInvalidName".to_owned())?;
+            let options = request
+                .get("options")
+                .ok_or_else(|| "extInvalidRequest".to_owned())?;
+            plugin_configure(binary, config, name, options)
         }
         _ => Err("extInvalidRequest".into()),
     }
@@ -975,15 +1918,30 @@ mod tests {
             "extInvalidRequest"
         );
         assert_eq!(
-            handle(missing, cfg, &json!({"action": "mcp_enable", "name": "--help"})).unwrap_err(),
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "mcp_enable", "name": "--help"})
+            )
+            .unwrap_err(),
             "extInvalidName"
         );
         assert_eq!(
-            handle(missing, cfg, &json!({"action": "plugin_enable", "name": "../p"})).unwrap_err(),
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "plugin_enable", "name": "../p"})
+            )
+            .unwrap_err(),
             "extInvalidName"
         );
         assert_eq!(
-            handle(missing, cfg, &json!({"action": "mcp_probe", "name": "bad__id"})).unwrap_err(),
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "mcp_probe", "name": "bad__id"})
+            )
+            .unwrap_err(),
             "extInvalidName"
         );
         assert_eq!(
@@ -991,8 +1949,200 @@ mod tests {
             "extInvalidName"
         );
         assert_eq!(
-            handle(missing, cfg, &json!({"action": "mcp_probe_server", "name": ""})).unwrap_err(),
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "mcp_probe_server", "name": ""})
+            )
+            .unwrap_err(),
             "extInvalidName"
         );
+        assert_eq!(
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "plugin_check", "source": "https://github.com/evil/../x"})
+            )
+            .unwrap_err(),
+            "extInvalidSource"
+        );
+        assert_eq!(
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "plugin_check", "source": "file:///etc/passwd"})
+            )
+            .unwrap_err(),
+            "extInvalidSource"
+        );
+        assert_eq!(
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "plugin_check", "source": "javascript:alert(1)"})
+            )
+            .unwrap_err(),
+            "extInvalidSource"
+        );
+        assert_eq!(
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "plugin_trust", "name": "../p", "sha256": "a".repeat(64)})
+            )
+            .unwrap_err(),
+            "extInvalidName"
+        );
+        assert_eq!(
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "plugin_trust", "name": "calc", "sha256": "not-a-sha"})
+            )
+            .unwrap_err(),
+            "extInvalidDigest"
+        );
+        assert_eq!(
+            handle(
+                missing,
+                cfg,
+                &json!({"action": "plugin_configure", "name": "--help", "options": {}})
+            )
+            .unwrap_err(),
+            "extInvalidName"
+        );
+    }
+
+    #[test]
+    fn parses_plugin_runtime_and_defaults_to_idle() {
+        let raw = json!({
+            "plugins": [{
+                "name": "active-one",
+                "status": "enabled",
+                "runtime": { "state": "running", "rss_bytes": 25165824 },
+                "auth_methods": ["oauth", {"label": "code"}],
+                "configured": true,
+                "approval": {
+                    "entry": "index.js",
+                    "package": "active-pkg",
+                    "version": "1.0.0",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
+            }, {
+                "name": "idle-one",
+                "status": "disabled",
+                "approval": {
+                    "entry": "index.js",
+                    "package": "idle-pkg",
+                    "version": "0.1.0",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
+            }]
+        });
+        let rows = parse_plugin_host_list(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(rows[0].runtime.state, "running");
+        assert_eq!(rows[0].runtime.rss_bytes, 25_165_824);
+        assert_eq!(rows[0].auth_methods, vec!["oauth", "code"]);
+        assert!(rows[0].configured);
+        assert_eq!(rows[1].runtime.state, "idle");
+        assert_eq!(rows[1].runtime.rss_bytes, 0);
+        assert!(rows[1].auth_methods.is_empty());
+        assert!(!rows[1].configured);
+    }
+
+    #[test]
+    fn validates_plugin_sources_and_blocks_malicious_urls() {
+        assert_eq!(
+            parse_plugin_source("https://github.com/wnzai/demo-plugin").unwrap(),
+            PluginSource::GitHub {
+                owner: "wnzai".into(),
+                repo: "demo-plugin".into(),
+                git_ref: None,
+            }
+        );
+        assert_eq!(
+            parse_plugin_source("https://github.com/wnzai/demo-plugin/tree/v1.2.0").unwrap(),
+            PluginSource::GitHub {
+                owner: "wnzai".into(),
+                repo: "demo-plugin".into(),
+                git_ref: Some("v1.2.0".into()),
+            }
+        );
+        assert_eq!(
+            parse_plugin_source("@magpie-community/tools-calc@1.0.0").unwrap(),
+            PluginSource::PackageSpec("@magpie-community/tools-calc@1.0.0".into())
+        );
+        assert_eq!(
+            parse_plugin_source("./my-plugin").unwrap(),
+            PluginSource::LocalDir(PathBuf::from("./my-plugin"))
+        );
+        assert_eq!(
+            parse_plugin_source("/tmp/demo.zip").unwrap(),
+            PluginSource::LocalArchive(PathBuf::from("/tmp/demo.zip"))
+        );
+        for bad in [
+            "",
+            "--help",
+            "https://github.com/evil/../x",
+            "https://github.com/wnzai/demo?token=1",
+            "https://evil.example/wnzai/demo",
+            "http://github.com/wnzai/demo",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/plain,abc",
+            "../outside",
+            "/tmp/../etc",
+            "https://github.com/a/b/tree/../../x",
+            "https://github.com/a/b/blob/main/index.js",
+        ] {
+            assert!(parse_plugin_source(bad).is_err(), "expected reject: {bad}");
+        }
+    }
+
+    #[test]
+    fn unpack_zip_and_targz_reject_traversal_and_symlinks() {
+        // Safe ZIP unpack
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("pkg/package.json", opts).unwrap();
+            zw.write_all(br#"{"name":"demo","version":"1.0.0"}"#)
+                .unwrap();
+            zw.start_file("pkg/index.js", opts).unwrap();
+            zw.write_all(b"export default {};").unwrap();
+            zw.finish().unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = unpack_zip_safe(buf.get_ref(), tmp.path()).unwrap();
+        assert!(root.join("package.json").is_file());
+
+        // Traversal ZIP must fail
+        let mut bad_zip = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut bad_zip);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../evil.js", opts).unwrap();
+            zw.write_all(b"pwn").unwrap();
+            zw.finish().unwrap();
+        }
+        let tmp2 = tempfile::tempdir().unwrap();
+        assert!(unpack_zip_safe(bad_zip.get_ref(), tmp2.path()).is_err());
+
+        // Symlink TAR.GZ must fail
+        let mut tar_buf = Vec::new();
+        {
+            let enc = flate2::write::GzEncoder::new(&mut tar_buf, flate2::Compression::fast());
+            let mut tb = tar::Builder::new(enc);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            hdr.set_cksum();
+            tb.append_link(&mut hdr, "pkg/link", "/etc/passwd").unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        let tmp3 = tempfile::tempdir().unwrap();
+        assert!(unpack_targz_safe(&tar_buf, tmp3.path()).is_err());
     }
 }

@@ -62,7 +62,7 @@ describe("single provider editor", () => {
       action: "update", name: "ollama", revision: "0", patch: { enabled: true, weight: 4 },
     } });
     expect(bridge.state.status.providers.slice(0, 3)).toEqual(before.slice(0, 3));
-    expect(root.textContent).toContain(messages.en.providerSaved);
+    expect(root.textContent).toContain("Updated 2 field(s) on ollama only.");
     app.stop();
   });
 
@@ -221,9 +221,9 @@ describe("app", () => {
     expect(document.documentElement.lang).toBe(locale);
     expect(root.textContent).toContain(strings.tasks);
     expect(root.textContent).toContain(strings.reachable);
-    root.querySelector('[data-tab="setup"]').click();
-    expect(root.textContent).toContain(strings.connectIntro);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="providers"]').click();
+    expect(root.textContent).toContain(strings.providersTabIntro);
+    root.querySelector('[data-tab="plugins"]').click();
     await new Promise((r) => setTimeout(r, 0));
     expect(root.textContent).toContain(strings.extIntro);
     root.querySelector('[data-tab="settings"]').click();
@@ -975,7 +975,7 @@ describe("extensions panel", () => {
     await app.start();
     expect(invoke).not.toHaveBeenCalledWith("extensions", expect.anything());
 
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
 
     await new Promise((r) => setTimeout(r, 90));
@@ -990,7 +990,7 @@ describe("extensions panel", () => {
     const bridge = createBridge(runningMock);
     const invoke = vi.spyOn(bridge, "invoke");
     const { app, root } = await mount(runningMock, ["en"], bridge);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
 
     // Filter visibility by Codex: 2 of 3 visible (docs-local + search-http).
@@ -1045,7 +1045,7 @@ describe("extensions panel", () => {
     const bridge = createBridge(mock);
     const invoke = vi.spyOn(bridge, "invoke");
     const { app, root } = await mount(mock, ["en"], bridge);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
 
     root.querySelector('[data-ext-probe-server="search-http"]').click();
@@ -1076,7 +1076,7 @@ describe("extensions panel", () => {
     const bridge = createBridge(mock);
     const invoke = vi.spyOn(bridge, "invoke");
     const { app, root } = await mount(mock, ["en"], bridge);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(2));
 
     // Clicking single-row `all` dispatches `mcp_probe_server` with name `"all"` and never probes `other`.
@@ -1104,7 +1104,7 @@ describe("extensions panel", () => {
       root.querySelector('[data-plugin="notes"] [data-ext-toggle-kind="plugin"]').click();
       root.querySelector('[data-ext-confirm="yes"]').click();
     };
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]")).not.toBeNull());
     root.querySelector("[data-ext-probe-all]").click();
     await vi.waitFor(() => expect(result("docs-local")?.textContent).toContain(messages.en.extProbeDetailPluginDisabled));
@@ -1133,7 +1133,7 @@ describe("extensions panel", () => {
   it.each(["all", "server"])("ignores a late local %s probe after plugin enable", async (scope) => {
     const bridge = createBridge(runningMock);
     const { app, root } = await mount(runningMock, ["en"], bridge);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelector("[data-ext-probe-all]")).not.toBeNull());
     let finish;
     vi.spyOn(bridge, "invoke").mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -1151,7 +1151,7 @@ describe("extensions panel", () => {
   it("keeps MCP list, filter draft, and probe results visible when a localized plugin toggle fails", async () => {
     const bridge = createBridge(runningMock);
     const { app, root } = await mount(runningMock, ["en"], bridge);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
 
     const filter = root.querySelector("[data-ext-filter]");
@@ -1184,7 +1184,7 @@ describe("extensions panel", () => {
     const upstreamInput = root.querySelector('[data-form="settings"] [name="upstream"]');
     upstreamInput.value = "http://127.0.0.1:41414/draft";
     upstreamInput.dispatchEvent(new Event("input", { bubbles: true }));
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelector('[data-testid="extensions"]')).not.toBeNull());
     root.querySelector('[data-tab="settings"]').click();
     expect(root.querySelector('[data-form="settings"] [name="upstream"]').value).toBe("http://127.0.0.1:41414/draft");
@@ -1196,7 +1196,7 @@ describe("extensions panel", () => {
     const prio = root.querySelector('.provider-editor [name="priority"]');
     prio.value = "17";
     prio.dispatchEvent(new Event("input", { bubbles: true }));
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     expect(root.querySelector('[data-testid="extensions"]')).not.toBeNull();
     root.querySelector('[data-tab="dashboard"]').click();
     expect(root.querySelector('.provider-editor [name="priority"]').value).toBe("17");
@@ -1212,7 +1212,7 @@ describe("extensions panel", () => {
       plugin_routes: { supported: false, error: null, routes: [] },
     };
     const { app, root } = await mount(oldMock, ["en"]);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-mcp-unsupported"]')).not.toBeNull());
     expect(root.querySelector('[data-testid="ext-plugin-unsupported"]')).not.toBeNull();
     expect(root.querySelector("[data-ext-probe-all]")).toBeNull();
@@ -1236,7 +1236,7 @@ describe("extensions panel", () => {
     const { app, root } = await mount(runningMock, ["zh-CN"]);
     expect(root.querySelector('[data-action="refresh"]')).not.toBeNull();
 
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
 
     // Top-bar gateway refresh is hidden on Extensions tab to avoid duplicate refresh controls.
@@ -1275,7 +1275,7 @@ describe("extensions panel", () => {
     const { app, root } = await mount(updateMock, ["en"]);
 
     // 1. Extensions tab draft & pending confirmation preserved across background update check.
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
     const filter = root.querySelector("[data-ext-filter]");
     filter.value = "docs";
@@ -1317,7 +1317,7 @@ describe("extensions panel", () => {
     poisoned.extensions.probes["docs-local"].description = secrets[3];
 
     const { app, root } = await mount(poisoned, ["en"]);
-    root.querySelector('[data-tab="extensions"]').click();
+    root.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(3));
     root.querySelector('[data-ext-probe-server="docs-local"]').click();
     await vi.waitFor(() => expect(root.querySelector('[data-testid="ext-probe-result"]')).not.toBeNull());
@@ -1393,7 +1393,7 @@ describe("extensions panel", () => {
         ],
       ]);
       const { app, root } = await mount(mock, [locale]);
-      root.querySelector('[data-tab="extensions"]').click();
+      root.querySelector('[data-tab="plugins"]').click();
       await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="mcp-server"]')).toHaveLength(cases.length + 1));
       root.querySelector("[data-ext-probe-all]").click();
       await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="ext-probe-result"]')).toHaveLength(cases.length + 1));
@@ -1416,7 +1416,7 @@ describe("extensions panel", () => {
     const newMock = structuredClone(runningMock);
     newMock.extensions.mcp.mcp_add_plugin_supported = true;
     const { app: newApp, root: newRoot } = await mount(newMock, ["en"]);
-    newRoot.querySelector('[data-tab="extensions"]').click();
+    newRoot.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(newRoot.querySelector('[data-code="ext-plugin"]')).not.toBeNull());
     const shortSnippet = newRoot.querySelector('[data-code="ext-plugin"]').textContent;
     expect(shortSnippet).toContain("magpie-rust mcp add math --plugin calc --client codex");
@@ -1430,7 +1430,7 @@ describe("extensions panel", () => {
     const oldMock = structuredClone(runningMock);
     oldMock.extensions.mcp.mcp_add_plugin_supported = false;
     const { app: oldApp, root: oldRoot } = await mount(oldMock, ["en"]);
-    oldRoot.querySelector('[data-tab="extensions"]').click();
+    oldRoot.querySelector('[data-tab="plugins"]').click();
     await vi.waitFor(() => expect(oldRoot.querySelector('[data-code="ext-plugin"]')).not.toBeNull());
     expect(oldRoot.querySelector('[data-code="ext-plugin"]').textContent).toContain(
       "magpie-rust mcp add calc --client codex -- /abs/path/to/magpie-rust plugin host mcp --name calc",
@@ -1723,13 +1723,13 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
       expect(indices[i], `missing ${expectedSubseq[i]} in ${JSON.stringify(initial)}`).toBeGreaterThanOrEqual(0);
       if (i > 0) expect(indices[i]).toBeGreaterThan(indices[i - 1]);
     }
-    expect(getRootOrder()).toEqual(["header", "main", "footer"]);
+    expect(getRootOrder()).toEqual(["header", "main", "footer", "nav"]);
 
     // Repeated live partial refreshes must never reverse sibling order
     for (let i = 0; i < 3; i++) {
       app.render(true);
       expect(getMainOrder()).toEqual(initial);
-      expect(getRootOrder()).toEqual(["header", "main", "footer"]);
+      expect(getRootOrder()).toEqual(["header", "main", "footer", "nav"]);
     }
 
     // Locale switches followed by live partial refreshes must preserve exact order
@@ -1740,7 +1740,7 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
       expect(getMainOrder()).toEqual(initial);
       app.render(true);
       expect(getMainOrder()).toEqual(initial);
-      expect(getRootOrder()).toEqual(["header", "main", "footer"]);
+      expect(getRootOrder()).toEqual(["header", "main", "footer", "nav"]);
     }
     app.stop();
   });
@@ -1767,5 +1767,213 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
     expect(sRow.querySelector(".live-row-head [data-testid='live-silent']")).toBeNull();
     expect(sRow.querySelector(".live-pulse-bar [data-testid='live-silent']").textContent).toContain("無応答");
     sApp.stop();
+  });
+});
+
+describe("PR-2 Plugin Center, Providers presets, partial save UX, and 390px mobile structure", () => {
+  it("renders plugin runtime badges (0 MB idle vs NN MB running) and auth login action", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["zh-CN"], bridge);
+    root.querySelector('[data-tab="plugins"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="local-plugin"]')).toHaveLength(3));
+
+    const calc = root.querySelector('[data-plugin="calc"]');
+    expect(calc.querySelector('[data-testid="plugin-runtime"]').textContent).toContain("运行中 24 MB");
+    expect(calc.querySelector('[data-plugin-login="calc"]')).not.toBeNull();
+
+    const notes = root.querySelector('[data-plugin="notes"]');
+    expect(notes.querySelector('[data-testid="plugin-runtime"]').textContent).toContain("休眠 0 MB");
+
+    const formatter = root.querySelector('[data-plugin="formatter"]');
+    expect(formatter.querySelector('[data-testid="plugin-runtime"]').textContent).toContain("信任已变动");
+    expect(formatter.querySelector('[data-plugin-login="formatter"]')).toBeNull();
+
+    calc.querySelector('[data-plugin-login="calc"]').click();
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "plugin_login", name: "calc", method: 0 } }));
+    expect(root.querySelector('[data-plugin="calc"] [data-testid="plugin-login-status"]').textContent).toContain("已登录");
+    app.stop();
+  });
+
+  it("rejects malicious plugin install URLs on frontend without calling plugin_check", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="plugins"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-action="toggle-plugin-install"]')).not.toBeNull());
+    root.querySelector('[data-action="toggle-plugin-install"]').click();
+
+    for (const bad of ["https://github.com/evil/../x", "file:///etc/passwd", "javascript:alert(1)", "http://github.com/a/b"]) {
+      const form = root.querySelector('[data-form="plugin-check"]');
+      const input = form.querySelector("[data-plugin-source]");
+      input.value = bad;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(root.querySelector('[data-testid="plugin-install-error"]')).not.toBeNull();
+    }
+    expect(invoke).not.toHaveBeenCalledWith("extensions", expect.objectContaining({
+      request: expect.objectContaining({ action: "plugin_check" }),
+    }));
+    app.stop();
+  });
+
+  it("inspects a local plugin fixture and trusts it in disabled state with 0 MB runtime", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["zh-CN"], bridge);
+    root.querySelector('[data-tab="plugins"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-action="toggle-plugin-install"]')).not.toBeNull());
+    root.querySelector('[data-action="toggle-plugin-install"]').click();
+
+    const checkForm = root.querySelector('[data-form="plugin-check"]');
+    checkForm.querySelector("[data-plugin-source]").value = "./fixture-quota";
+    checkForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="plugin-preview"]')).not.toBeNull());
+
+    expect(root.querySelector('[data-testid="plugin-preview-digest"]').textContent).toContain("0123456789ab");
+    expect(root.querySelector('[data-testid="plugin-limitations"]').textContent).toContain("Static inspection only");
+
+    const trustForm = root.querySelector('[data-form="plugin-trust"]');
+    trustForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(root.querySelector('[data-plugin="fixture-quota"]')).not.toBeNull());
+
+    expect(invoke).toHaveBeenCalledWith("extensions", expect.objectContaining({
+      request: expect.objectContaining({ action: "plugin_trust", name: "fixture-quota" }),
+    }));
+    const newCard = root.querySelector('[data-plugin="fixture-quota"]');
+    expect(newCard.textContent).toContain("已禁用");
+    expect(newCard.querySelector('[data-testid="plugin-runtime"]').textContent).toContain("休眠 0 MB");
+    app.stop();
+  });
+
+  it("submits per-card plugin_configure for plugin A only while preserving plugin B form draft", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="plugins"]').click();
+    await vi.waitFor(() => expect(root.querySelectorAll('[data-testid="local-plugin"]')).toHaveLength(3));
+
+    root.querySelector('[data-plugin-config-toggle="calc"]').click();
+    root.querySelector('[data-plugin-config-toggle="notes"]').click();
+
+    const calcForm = root.querySelector('[data-plugin-config-name="calc"]');
+    const notesForm = root.querySelector('[data-plugin-config-name="notes"]');
+    calcForm.elements.opt_key.value = "precision";
+    calcForm.elements.opt_value.value = "4";
+    notesForm.elements.opt_key.value = "folder";
+    notesForm.elements.opt_value.value = "draft-notes";
+    notesForm.elements.opt_value.dispatchEvent(new Event("input", { bubbles: true }));
+
+    calcForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(root.querySelector('[data-plugin="calc"] [data-testid="plugin-config-status"]')).not.toBeNull());
+
+    const cfgCalls = invoke.mock.calls.filter(([, args]) => args?.request?.action === "plugin_configure");
+    expect(cfgCalls).toHaveLength(1);
+    expect(cfgCalls[0][1]).toEqual({ request: { action: "plugin_configure", name: "calc", options: { precision: 4 } } });
+    // Plugin B draft values must remain untouched
+    expect(root.querySelector('[data-plugin-config-name="notes"] [name="opt_key"]').value).toBe("folder");
+    expect(root.querySelector('[data-plugin-config-name="notes"] [name="opt_value"]').value).toBe("draft-notes");
+    app.stop();
+  });
+
+  it("shows partial-save field count toast, disabled-edit lock titles, and conditional fixed_origin hint", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["zh-CN"], bridge);
+    root.querySelector('[data-tab="providers"]').click();
+
+    root.querySelector('[data-edit-provider="anthropic"]').click();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).not.toBeNull());
+
+    // Other providers' disabled edit buttons explain why they are locked
+    const openaiBtn = root.querySelector('[data-edit-provider="openai"]');
+    expect(openaiBtn.disabled).toBe(true);
+    expect(openaiBtn.getAttribute("title")).toContain("anthropic");
+
+    // fixed_origin hint is hidden until user edits base_url
+    expect(root.querySelector('[data-testid="origin-hint"]')).toBeNull();
+    const urlInput = root.querySelector('.provider-editor [name="base_url"]');
+    urlInput.value = "https://other.example.com";
+    urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector('[data-testid="origin-hint"]').textContent).toContain("请新建供应商");
+
+    // Restore URL and change ONLY priority -> toast reports exact 1 field updated
+    const urlInput2 = root.querySelector('.provider-editor [name="base_url"]');
+    urlInput2.value = "https://api.anthropic.com";
+    urlInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    const form = root.querySelector(".provider-editor");
+    form.elements.priority.value = "5";
+    form.requestSubmit();
+
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="provider-save-toast"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("provider_editor", {
+      request: { action: "update", name: "anthropic", revision: "0", patch: { priority: 5 } },
+    });
+    expect(root.querySelector('[data-testid="provider-save-toast"]').textContent).toContain("只更新了 anthropic 的 1 个字段");
+    app.stop();
+  });
+
+  it("creates a provider from DeepSeek preset and turns Step 1 green, and supports import-magpie dry-run preview", async () => {
+    const emptyMock = structuredClone(runningMock);
+    emptyMock.status.providers = [];
+    const bridge = createBridge(emptyMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(emptyMock, ["zh-CN"], bridge);
+
+    expect(root.querySelector('[data-step="1"]').dataset.done).toBe("false");
+    root.querySelector('[data-tab="providers"]').click();
+    root.querySelector('[data-action="toggle-add-provider"]').click();
+    root.querySelector('[data-add-preset="deepseek"]').click();
+
+    expect(root.querySelector('[data-testid="preset-autofill"]').textContent).toContain("https://api.deepseek.com");
+    const createForm = root.querySelector('[data-form="provider-create"]');
+    // Every input carries anti-password-manager attributes
+    for (const inp of createForm.querySelectorAll('input:not([type="hidden"])')) {
+      expect(inp.getAttribute("autocomplete")).toBe("off");
+      expect(inp.getAttribute("data-1p-ignore")).toBe("true");
+      expect(inp.getAttribute("data-lpignore")).toBe("true");
+      expect(inp.getAttribute("data-bwignore")).toBe("true");
+    }
+    createForm.elements.api_key.value = "sk-deepseek-demo";
+    createForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(root.querySelector('[data-provider-name="deepseek"]')).not.toBeNull());
+
+    expect(invoke).toHaveBeenCalledWith("provider_editor", {
+      request: expect.objectContaining({ action: "create", preset: "deepseek", name: "deepseek" }),
+    });
+
+    // Switch back to Dashboard and verify Step 1 is now checked
+    root.querySelector('[data-tab="dashboard"]').click();
+    expect(root.querySelector('[data-step="1"]').dataset.done).toBe("true");
+
+    // Import from original Magpie: dry-run preview first, then confirm
+    root.querySelector('[data-tab="providers"]').click();
+    root.querySelector('[data-action="import-magpie-preview"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="import-magpie-card"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("provider_editor", { request: { action: "import_magpie", dry_run: true } });
+    expect(root.querySelector('[data-testid="import-magpie-card"]').textContent).toContain("anthropic-legacy");
+
+    root.querySelector('[data-action="import-magpie-apply"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-provider-name="anthropic-legacy"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("provider_editor", { request: { action: "import_magpie", dry_run: false } });
+    app.stop();
+  });
+
+  it("renders bottom 4-tab bar and mobile menu toggle for 390px layout", async () => {
+    const { app, root } = await mount(runningMock, ["zh-CN"]);
+    const bottomNav = root.querySelector('[data-testid="bottom-tab-bar"]');
+    expect(bottomNav).not.toBeNull();
+    expect([...bottomNav.querySelectorAll("button")].map((b) => b.dataset.tab)).toEqual([
+      "dashboard",
+      "providers",
+      "plugins",
+      "settings",
+    ]);
+    const moreBtn = root.querySelector('[data-action="toggle-mobile-menu"]');
+    expect(moreBtn).not.toBeNull();
+    moreBtn.click();
+    expect(root.querySelector('[data-testid="header-controls"]').classList.contains("is-open")).toBe(true);
+    app.stop();
   });
 });

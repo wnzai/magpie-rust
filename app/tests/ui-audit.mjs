@@ -385,11 +385,11 @@ try {
     }
   }
 
-  // Audit Web Dashboard (Dashboard + Extensions + Settings tabs)
+  // Audit Web Dashboard (Dashboard + Providers + Plugins + Settings tabs)
   for (const vp of VIEWPORTS) {
     for (const theme of ["light", "dark"]) {
       for (const lang of ["en", "zh-CN"]) {
-        for (const tab of ["dashboard", "extensions", "settings"]) {
+        for (const tab of ["dashboard", "providers", "plugins", "settings"]) {
           totalChecks += 1;
           const page = await browser.newPage();
           const errs = [];
@@ -415,7 +415,7 @@ try {
               failures.push(`${label}: PII leaked (${secret})`);
             }
           }
-          if (tab === "dashboard" && vp.width <= 390) {
+          if (tab === "providers" && vp.width <= 390) {
             await page.click('[data-edit-provider="ollama"]');
             await page.waitForSelector(".provider-editor");
             const editor = await page.evaluate(IN_PAGE_AUDIT);
@@ -461,9 +461,21 @@ try {
         dashMinContrast = Math.min(dashMinContrast, res.minContrast);
         const clipped = await page.evaluate((vw) => {
           const bad = [];
+          for (const rail of document.querySelectorAll('[data-testid="mcp-backends"] .seg-scroll, [data-testid="plugin-host"] .seg-scroll')) {
+            const rr = rail.getBoundingClientRect();
+            if (rr.left < -1 || rr.right > vw + 1) {
+              bad.push({ text: "seg-scroll", left: Math.round(rr.left), right: Math.round(rr.right), vw });
+            }
+          }
           for (const btn of document.querySelectorAll('[data-testid="mcp-backends"] button, [data-testid="plugin-host"] button')) {
             const r = btn.getBoundingClientRect();
             if (r.width === 0 && r.height === 0) continue;
+            if (btn.closest(".seg-scroll")) {
+              if (btn.clientWidth && btn.scrollWidth > btn.clientWidth + 1) {
+                bad.push({ text: btn.textContent?.trim(), scrollWidth: btn.scrollWidth, clientWidth: btn.clientWidth, vw });
+              }
+              continue;
+            }
             if (r.left < -1 || r.right > vw + 1) {
               bad.push({ text: btn.textContent?.trim(), left: Math.round(r.left), right: Math.round(r.right), vw });
             }
