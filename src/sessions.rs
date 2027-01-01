@@ -373,7 +373,10 @@ impl SessionStore {
         let mut visited = HashSet::new();
         let mut cursor = Some(last_id);
         while let Some(id) = cursor {
-            if !visited.insert(id) || ancestors.len() >= MAX_CHAIN_DEPTH {
+            if !visited.insert(id)
+                || ancestors.len() >= MAX_CHAIN_DEPTH
+                || ancestors.len() >= self.max_entries
+            {
                 return None;
             }
             let entry = data
@@ -382,6 +385,9 @@ impl SessionStore {
                 .filter(|r| self.live(r.last_access_unix_ms, now))?;
             ancestors.push((id.to_owned(), Arc::clone(&entry.generation)));
             cursor = entry.previous_response_id.as_deref();
+        }
+        if ancestors.len() >= self.max_entries {
+            return None;
         }
         let mut chain_items = ancestors.iter().rev().flat_map(|(id, _)| {
             let entry = &data.responses[id];
@@ -1338,6 +1344,97 @@ mod tests {
             h6_text,
             vec!["one", "R7", "two", "R8", "four", "R10", "six", "R11"]
         );
+    }
+
+    #[test]
+    fn conversation_keeps_appending_under_low_max_entries_and_preserves_isolation() {
+        for max_entries in [1, 2] {
+            let store = SessionStore::open(SessionConfig {
+                max_entries,
+                ..Default::default()
+            });
+            let words = ["red", "green", "blue", "yellow", "orange"];
+            let mut ids = Vec::new();
+            for (idx, word) in words.iter().enumerate() {
+                let turn = begin(&store, json!({"input": word, "conversation": "cap"}));
+                let id = format!("r{max_entries}_{}", idx + 1);
+                let reply = format!("R{}", idx + 1);
+                store.record_response(&turn, &json!({"id": id, "output": [msg_out(&reply)]}));
+                ids.push(id);
+                assert!(
+                    store.stats_json()["responses"].as_u64().unwrap() as usize <= max_entries,
+                    "max_entries={max_entries}"
+                );
+            }
+
+            // Full 5-turn conversation history is preserved in both conversation
+            // view and when switching to previous_response_id on the latest ID.
+            let expected: Vec<String> = words
+                .iter()
+                .enumerate()
+                .flat_map(|(i, w)| [(*w).to_owned(), format!("R{}", i + 1)])
+                .collect();
+            let conv_items = store.expand_history(None, Some("cap")).unwrap();
+            let conv_text: Vec<String> = conv_items
+                .iter()
+                .map(|item| item["content"][0]["text"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(conv_text, expected, "max_entries={max_entries}");
+
+            let latest_id = ids.last().unwrap();
+            let prev_items = store.expand_history(Some(latest_id), None).unwrap();
+            let prev_text: Vec<String> = prev_items
+                .iter()
+                .map(|item| item["content"][0]["text"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(prev_text, expected, "max_entries={max_entries}");
+
+            // Evicted older response IDs fail cleanly as Evicted.
+            assert_eq!(
+                store.expand_history(Some(&ids[0]), None),
+                Err(HistoryError::Evicted),
+                "max_entries={max_entries}"
+            );
+
+            // Switching to previous_response_id stays isolated from later
+            // conversation writes, and independent branches respect max_entries.
+            let side = begin(
+                &store,
+                json!({"input": "side-branch", "previous_response_id": latest_id}),
+            );
+            store.record_response(
+                &side,
+                &json!({"id": format!("side_{max_entries}"), "output": [msg_out("RS")]}),
+            );
+            let conv_after_side = store.expand_history(None, Some("cap")).unwrap();
+            assert!(
+                !conv_after_side
+                    .iter()
+                    .any(|item| item["content"][0]["text"] == "side-branch"),
+                "max_entries={max_entries}"
+            );
+            if max_entries == 2 {
+                let side_hist = store
+                    .expand_history(Some(&format!("side_{max_entries}")), None)
+                    .unwrap();
+                let side_text: Vec<String> = side_hist
+                    .iter()
+                    .map(|item| item["content"][0]["text"].as_str().unwrap().to_owned())
+                    .collect();
+                let mut expected_side = expected.clone();
+                expected_side.push("side-branch".into());
+                expected_side.push("RS".into());
+                assert_eq!(side_text, expected_side);
+            } else {
+                // Under max_entries=1, a storing child of previous_response_id
+                // cannot coexist with its parent, so the parent remains intact.
+                assert_eq!(
+                    store.expand_history(Some(&format!("side_{max_entries}")), None),
+                    Err(HistoryError::Evicted)
+                );
+                assert!(store.expand_history(Some(latest_id), None).is_ok());
+            }
+        }
     }
 
     #[test]

@@ -1210,3 +1210,273 @@ async fn direct_chat_plugin_reused_upstream_id_after_bun_restart_and_conversatio
     assert_all_bun_exited(home).await;
     gw.kill().await.unwrap();
 }
+
+#[tokio::test]
+async fn conversation_continues_under_low_max_entries_direct_and_saved() {
+    let words = ["red", "green", "blue", "yellow", "orange"];
+
+    // 1. Saved plugin Chat bridge under --session-max-entries 1 and 2.
+    for max_entries in [1usize, 2usize] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let catalog = json!({
+            "object": "list",
+            "has_more": false,
+            "data": [{
+                "id": SAVED_MODEL,
+                "magpie_protocol": "chat",
+                "object": "model",
+                "owned_by": "lab",
+                "magpie_label": "chatonly"
+            }]
+        });
+        let hits_handler = Arc::clone(&hits);
+        let seen_handler = Arc::clone(&seen);
+        let app = Router::new()
+            .route("/v1/models", get(move || async move { Json(catalog) }))
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let hits = Arc::clone(&hits_handler);
+                    let seen = Arc::clone(&seen_handler);
+                    async move {
+                        let seq = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        seen.lock().unwrap().push(body.clone());
+                        let reply = format!("R{seq}");
+                        let usage = json!({"prompt_tokens": 5, "completion_tokens": 2});
+                        if body["stream"] == true {
+                            let c1 = json!({"id": "chatcmpl-1", "model": SAVED_MODEL, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": "stop"}], "usage": usage});
+                            return (
+                                [("content-type", "text/event-stream")],
+                                format!("data: {c1}\n\ndata: [DONE]\n\n"),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({
+                            "id": "chatcmpl-1",
+                            "model": SAVED_MODEL,
+                            "object": "chat.completion",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                            "usage": usage
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let out = plain_command(home)
+            .args([
+                "plugin",
+                "add",
+                "--gateway",
+                &origin,
+                "--key-env",
+                "MAGPIE_PLUGIN_P13_KEY",
+                "--model",
+                SAVED_MODEL,
+                "--json",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let max_arg = max_entries.to_string();
+        let (mut gw, addr) =
+            start_gateway(plain_command(home), &["--session-max-entries", &max_arg]).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let model = format!("plugin/{SAVED_MODEL}");
+
+        let mut ids = Vec::new();
+        for (i, word) in words.iter().enumerate() {
+            let (status, _, resp) = send_responses(
+                &client,
+                &addr,
+                json!({
+                    "model": model,
+                    "stream": i % 2 == 0,
+                    "conversation": "cap",
+                    "input": word
+                }),
+            )
+            .await;
+            assert_eq!(status, 200, "max_entries={max_entries} {word}: {resp}");
+            ids.push(resp["id"].as_str().unwrap().to_owned());
+        }
+
+        // Switch from conversation to previous_response_id on the 5th response ID.
+        let (status, _, probe) = send_responses(
+            &client,
+            &addr,
+            json!({
+                "model": model,
+                "previous_response_id": ids[4],
+                "input": "probe"
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "max_entries={max_entries} {probe}");
+
+        // Evicted first response ID must fail with session_history_evicted and 0 upstream calls.
+        let before_evicted = hits.load(Ordering::SeqCst);
+        let (status, headers, err) = send_responses(
+            &client,
+            &addr,
+            json!({
+                "model": model,
+                "previous_response_id": ids[0],
+                "input": "stale"
+            }),
+        )
+        .await;
+        assert_eq!(status, 400, "max_entries={max_entries} {err}");
+        assert_eq!(
+            headers.get("x-should-retry").and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert_eq!(err["error"]["code"], "session_history_evicted");
+        assert_eq!(hits.load(Ordering::SeqCst), before_evicted);
+
+        // Continue conversation after side probe; probe must not leak into conversation.
+        let (status, _, after) = send_responses(
+            &client,
+            &addr,
+            json!({
+                "model": model,
+                "conversation": "cap",
+                "input": "purple"
+            }),
+        )
+        .await;
+        assert_eq!(status, 200, "max_entries={max_entries} {after}");
+
+        let captured = seen.lock().unwrap().clone();
+        assert_eq!(captured.len(), 7);
+        let m_orange = captured[4]["messages"].to_string();
+        for token in [
+            "red", "R1", "green", "R2", "blue", "R3", "yellow", "R4", "orange",
+        ] {
+            assert!(
+                m_orange.contains(token),
+                "max_entries={max_entries} missing {token} in orange turn: {m_orange}"
+            );
+        }
+        let m_probe = captured[5]["messages"].to_string();
+        for token in [
+            "red", "R1", "green", "R2", "blue", "R3", "yellow", "R4", "orange", "R5", "probe",
+        ] {
+            assert!(
+                m_probe.contains(token),
+                "max_entries={max_entries} missing {token} in probe turn: {m_probe}"
+            );
+        }
+        let m_purple = captured[6]["messages"].to_string();
+        assert!(
+            m_purple.contains("orange")
+                && m_purple.contains("purple")
+                && !m_purple.contains("probe"),
+            "max_entries={max_entries} probe leaked into conversation: {m_purple}"
+        );
+
+        gw.kill().await.unwrap();
+        upstream.abort();
+    }
+
+    // 2. Direct Bun 1.5.0 Chat-only community plugin under --session-max-entries 1 and 2.
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    for max_entries in [1usize, 2usize] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        install_chat_plugin(home).await;
+        let max_arg = max_entries.to_string();
+        let (mut gw, addr) =
+            start_gateway(bun_command(home), &["--session-max-entries", &max_arg]).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let mut ids = Vec::new();
+        for (i, word) in words.iter().enumerate() {
+            let (status, _, resp) = send_responses(
+                &client,
+                &addr,
+                json!({
+                    "model": DIRECT_MODEL,
+                    "stream": i % 2 == 0,
+                    "conversation": "cap",
+                    "input": word
+                }),
+            )
+            .await;
+            assert_eq!(
+                status, 200,
+                "direct max_entries={max_entries} {word}: {resp}"
+            );
+            ids.push(resp["id"].as_str().unwrap().to_owned());
+        }
+        let (status, _, probe) = send_responses(
+            &client,
+            &addr,
+            json!({
+                "model": DIRECT_MODEL,
+                "stream": true,
+                "previous_response_id": ids[4],
+                "input": "probe"
+            }),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "direct max_entries={max_entries} probe: {probe}"
+        );
+
+        let before_evicted = read_requests(home).len();
+        let (status, headers, err) = send_responses(
+            &client,
+            &addr,
+            json!({
+                "model": DIRECT_MODEL,
+                "previous_response_id": ids[0],
+                "input": "stale"
+            }),
+        )
+        .await;
+        assert_eq!(status, 400, "direct max_entries={max_entries} {err}");
+        assert_eq!(
+            headers.get("x-should-retry").and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert_eq!(err["error"]["code"], "session_history_evicted");
+        assert_eq!(read_requests(home).len(), before_evicted);
+
+        let reqs = read_requests(home);
+        assert_eq!(reqs.len(), 6);
+        let m_probe = reqs[5]["body"]["messages"].to_string();
+        for token in ["red", "green", "blue", "yellow", "orange", "probe"] {
+            assert!(
+                m_probe.contains(token),
+                "direct max_entries={max_entries} missing {token} in probe turn: {m_probe}"
+            );
+        }
+
+        #[cfg(unix)]
+        assert_all_bun_exited(home).await;
+        gw.kill().await.unwrap();
+    }
+}
