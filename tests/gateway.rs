@@ -3937,3 +3937,6 @@ async fn large_chat_tool_event_reaches_the_client_intact() {
     assert!(response.bytes().await.unwrap() == expected);
     task.abort();
 }
+
+#[path = "gateway/large_sessions.rs"]
+mod large_sessions;
