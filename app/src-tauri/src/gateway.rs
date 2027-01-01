@@ -73,6 +73,14 @@ pub fn provider_editor(
         Some("import_magpie") => return import_magpie(binary, config, request),
         _ => {}
     }
+    provider_editor_stdin(binary, config, request)
+}
+
+fn provider_editor_stdin(
+    binary: &Path,
+    config: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
     let mut child = command(binary)
         .env_remove("MAGPIE_RUST_HOME")
         .env("MAGPIE_RUST_CONFIG", config)
@@ -133,10 +141,12 @@ fn valid_env_var_name(name: &str) -> bool {
 }
 
 /// Validates a `provider_editor { action: "create" }` payload and builds the CLI arguments
-/// for `magpie-rust provider add`. Never leaks secrets on error.
+/// for `magpie-rust provider add`. Inline API keys are NEVER placed in `argv`; they are
+/// returned separately so `create_provider` delivers them strictly over stdin JSON to
+/// `magpie-rust provider editor`.
 pub fn build_create_provider_args(
     request: &serde_json::Value,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(String, Vec<String>, Option<String>), String> {
     let name = request
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -190,7 +200,9 @@ pub fn build_create_provider_args(
         return Err("providerCredentials".into());
     }
     if let Some(key) = api_key
-        && !key.bytes().all(|b| b.is_ascii_graphic())
+        && (key.starts_with("env:")
+            || key.starts_with('$')
+            || !key.bytes().all(|b| b.is_ascii_graphic()))
     {
         return Err("providerCredentials".into());
     }
@@ -224,15 +236,13 @@ pub fn build_create_provider_args(
         format!("--protocol={protocol}"),
         format!("--base-url={base_url}"),
     ];
-    if let Some(key) = api_key {
-        args.push(format!("--api-key={key}"));
-    } else if let Some(env_name) = api_key_env {
+    if let Some(env_name) = api_key_env {
         args.push(format!("--api-key-env={env_name}"));
     }
     if !models.is_empty() {
         args.push(format!("--models={}", models.join(",")));
     }
-    Ok((name.to_owned(), args))
+    Ok((name.to_owned(), args, api_key.map(str::to_owned)))
 }
 
 fn create_provider(
@@ -240,7 +250,7 @@ fn create_provider(
     config: &Path,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let (name, args) = build_create_provider_args(request)?;
+    let (name, args, inline_api_key) = build_create_provider_args(request)?;
     let output = command(binary)
         .env_remove("MAGPIE_RUST_HOME")
         .env("MAGPIE_RUST_CONFIG", config)
@@ -256,6 +266,40 @@ fn create_provider(
             return Err("providerInvalid".into());
         }
         return Err("providerWriteError".into());
+    }
+    if let Some(secret_key) = inline_api_key {
+        let set_key = || -> Result<(), String> {
+            let current = provider_editor_stdin(
+                binary,
+                config,
+                &serde_json::json!({ "action": "read", "name": &name }),
+            )?;
+            let revision = current["revision"]
+                .as_str()
+                .ok_or_else(|| "providerReadError".to_owned())?;
+            provider_editor_stdin(
+                binary,
+                config,
+                &serde_json::json!({
+                    "action": "update",
+                    "name": &name,
+                    "revision": revision,
+                    "patch": { "api_key": secret_key },
+                }),
+            )?;
+            Ok(())
+        };
+        if let Err(err) = set_key() {
+            let _ = command(binary)
+                .env_remove("MAGPIE_RUST_HOME")
+                .env("MAGPIE_RUST_CONFIG", config)
+                .args(["provider", "remove", &name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            return Err(err);
+        }
     }
     Ok(serde_json::json!({ "ok": true, "name": name, "created": true }))
 }
@@ -844,19 +888,36 @@ mod bind_agent_tests {
     use serde_json::json;
 
     #[test]
-    fn validates_create_provider_presets_and_rejects_bad_inputs() {
-        let (name, args) = build_create_provider_args(&json!({
+    fn validates_create_provider_presets_and_keeps_inline_key_out_of_argv() {
+        let secret = "sk-test-never-in-argv-999";
+        let (name, args, inline_key) = build_create_provider_args(&json!({
             "action": "create",
             "preset": "deepseek",
             "name": "deepseek",
-            "api_key": "sk-test-123",
+            "api_key": secret,
             "models": ["deepseek-v4"]
         }))
         .unwrap();
         assert_eq!(name, "deepseek");
+        assert_eq!(inline_key.as_deref(), Some(secret));
         assert!(args.contains(&"--protocol=openai".to_owned()));
         assert!(args.contains(&"--base-url=https://api.deepseek.com".to_owned()));
         assert!(args.contains(&"--models=deepseek-v4".to_owned()));
+        assert!(
+            args.iter()
+                .all(|a| !a.contains(secret) && !a.starts_with("--api-key=")),
+            "inline API key must never appear in child argv: {args:?}"
+        );
+
+        let (_, env_args, env_inline) = build_create_provider_args(&json!({
+            "action": "create",
+            "preset": "openai",
+            "name": "openai",
+            "api_key_env": "OPENAI_API_KEY"
+        }))
+        .unwrap();
+        assert!(env_inline.is_none());
+        assert!(env_args.contains(&"--api-key-env=OPENAI_API_KEY".to_owned()));
 
         assert!(
             build_create_provider_args(&json!({
@@ -881,6 +942,15 @@ mod bind_agent_tests {
                 "preset": "openai",
                 "api_key": "sk-1",
                 "api_key_env": "OPENAI_API_KEY"
+            }))
+            .is_err()
+        );
+        assert!(
+            build_create_provider_args(&json!({
+                "action": "create",
+                "name": "env-in-inline",
+                "preset": "openai",
+                "api_key": "env:OPENAI_API_KEY"
             }))
             .is_err()
         );

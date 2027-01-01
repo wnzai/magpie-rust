@@ -852,7 +852,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <div><span class="label">${t("cacheSaved")}</span><strong class="good">${escape(usd(savedUsd))}</strong><span class="muted mono small">${escape(t("cacheHit", { pct: Number(hitPct).toFixed(1) }))}</span></div>
         <div><span class="label">${t("burnRate")} · ${t("observed")} ${countdown(observed)}</span><strong>${showRate ? escape(rate) : "—"}</strong><span class="muted mono small">${showRate ? Number(burn.tokens_per_minute ?? 0).toFixed(0) + " tok/min" : "—"}</span></div>
       </div>
-      <div class="dim-bar"><div class="seg ${dimChoices.length > 4 ? "seg-scroll" : ""}" role="group">${dimTabs}</div></div>
+      <div class="dim-bar"><div class="seg ${dimChoices.length > 4 ? "seg-scroll" : ""}" data-scroll-id="quota-dims" role="group">${dimTabs}</div></div>
       <div class="usage" data-testid="usage-breakdown">${by.length ? by.map(([name, b]) => {
         const sum = (b.input_tokens ?? 0) + (b.output_tokens ?? 0);
         const label = formatDimName(name);
@@ -1096,9 +1096,34 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         : r.status >= 400
           ? `<span class="tag warn">${escape(r.reason || r.status)}</span> ${flags}`
           : (flags || `<span class="muted">${t("forwarded")}</span>`);
+      const mobileTok = (r.input_tokens || r.output_tokens)
+        ? `${num(r.input_tokens ?? 0)}/${num(r.output_tokens ?? 0)}`
+        : "–";
+      const mobileDur = ms(r.duration_ms);
+      const mobileMetrics = `${mobileTok} · ${mobileDur}`;
+      const firstFlag = (r.flags ?? [])[0];
+      const mobileResultHtml = r.blocked
+        ? `<span class="tag shield">🛡 ${escape(t("blocked", { reason: r.reason }))}</span>`
+        : r.status >= 400
+          ? `<span class="tag warn">${escape(r.reason || r.status)}</span>`
+          : firstFlag
+            ? `<span class="tag ${isShieldFlag(firstFlag) ? "shield" : firstFlag === "incomplete_stream" ? "warn" : firstFlag === "failover" ? "amber" : "live"}">${isShieldFlag(firstFlag) ? "🛡 " : ""}${escape(firstFlag === "failover" && r.failover_from ? `failover:${r.failover_from}` : firstFlag)}</span>`
+            : `<span class="muted">${t("forwarded")}</span>`;
       const rowCls = r.blocked ? "blocked" : isErr ? "is-err" : "";
       return `
       <tr class="${rowCls}" data-testid="request-row">
+        <td class="req-mobile-card" colspan="8">
+          <div class="req-card-row1">
+            <span class="mono req-m-time">${escape(clock(r.time_unix_ms))}</span>
+            <span class="req-m-client">${escape(r.client ?? r.method)}</span>
+            <span class="mono req-m-status">${escape(r.status)}</span>
+            <span class="req-m-result">${mobileResultHtml}</span>
+          </div>
+          <div class="req-card-row2">
+            <span class="mono req-m-route" title="${escape(routeText)}">${escape(routeText)}</span>
+            <span class="mono req-m-metrics">${escape(mobileMetrics)}</span>
+          </div>
+        </td>
         <td class="mono req-time">${escape(clock(r.time_unix_ms))}</td>
         <td class="req-client">${escape(r.client ?? r.method)}</td>
         <td class="mono path req-route" title="${escape(routeText)}">${escape(routeText)}</td>
@@ -1305,6 +1330,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   function render(refreshing = false) {
     if (!app.skipDraftCapture) captureFormDrafts();
     app.skipDraftCapture = false;
+    const segScrollPos = new Map();
+    for (const el of root.querySelectorAll("[data-scroll-id]")) {
+      segScrollPos.set(el.dataset.scrollId, el.scrollLeft);
+    }
     const activeEl = globalThis.document?.activeElement;
     const focusSel = activeEl?.matches?.("[data-ext-filter]")
       ? "[data-ext-filter]"
@@ -1333,6 +1362,32 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const noticeKind = app.notice?.kind === "error" ? "error" : app.notice?.kind === "ok" ? "ok" : "";
     const notice = app.notice ? `<div class="notice ${noticeKind}" role="status">${escape(app.notice.kind === "error" ? t("errorPrefix", { message: errorText(app.notice.text) }) : app.notice.text)}</div>` : "";
     const html = `${header()}<main>${updateBanner()}${notice}${body}</main>${footerBar(app.status)}${bottomTabBar()}`;
+    const restoreSegScroll = () => {
+      for (const el of root.querySelectorAll("[data-scroll-id]")) {
+        const id = el.dataset.scrollId;
+        if (segScrollPos.has(id)) {
+          el.scrollLeft = segScrollPos.get(id);
+        }
+        if (!el.classList.contains("seg-scroll")) continue;
+        const active = el.querySelector(".seg-btn.on");
+        if (!active) continue;
+        const cRect = el.getBoundingClientRect?.();
+        const aRect = active.getBoundingClientRect?.();
+        if (cRect && aRect && cRect.width > 0 && aRect.width > 0) {
+          const pad = 4;
+          if (aRect.left < cRect.left) {
+            el.scrollLeft = Math.max(0, el.scrollLeft - (cRect.left - aRect.left) - pad);
+          } else if (aRect.right > cRect.right) {
+            el.scrollLeft += (aRect.right - cRect.right) + pad;
+          }
+        } else if (typeof active.offsetLeft === "number" && el.clientWidth > 0) {
+          const left = active.offsetLeft;
+          const right = left + active.offsetWidth;
+          if (left < el.scrollLeft) el.scrollLeft = Math.max(0, left - 4);
+          else if (right > el.scrollLeft + el.clientWidth) el.scrollLeft = right - el.clientWidth + 4;
+        }
+      }
+    };
     const restoreFocus = () => {
       if (!focusSel) return;
       const el = root.querySelector(focusSel);
@@ -1344,6 +1399,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       }
     };
     if (refreshing && refreshDashboard(html)) {
+      restoreSegScroll();
       restoreFocus();
       return;
     }
@@ -1368,6 +1424,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         if (next && "value" in next) next.value = v;
       }
     }
+    restoreSegScroll();
     restoreFocus();
   }
 

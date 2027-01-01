@@ -303,7 +303,7 @@ export function renderPluginsView(app, { t, escape, clientLabel, extErrorText, N
       <summary>${escape(t("pluginInstallViaCli"))}</summary>
       <div class="ext-cli-inner">
         <div class="ext-toolbar">
-          <div class="seg seg-scroll" role="group">${guidePills}</div>
+          <div class="seg seg-scroll" data-scroll-id="ext-guide-clients" role="group">${guidePills}</div>
         </div>
         <p class="muted small">${t("extQuickstartIntro")}</p>
         <div class="ext-guide">
@@ -459,7 +459,7 @@ export function renderPluginsView(app, { t, escape, clientLabel, extErrorText, N
       ...MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${filterClient === c ? "on" : ""}" data-ext-client="${c}">${escape(clientLabel(c))}</button>`),
     ].join("");
     const toolbar = `<div class="ext-toolbar">
-      <div class="seg seg-scroll" role="group" aria-label="${escape(t("extClientFilter"))}">${clientPills}</div>
+      <div class="seg seg-scroll" data-scroll-id="mcp-clients" role="group" aria-label="${escape(t("extClientFilter"))}">${clientPills}</div>
       ${filterClient !== "all" ? `<span class="tag live" data-testid="ext-visible-count">${escape(t("extVisibleCount", { shown: visibleForFilter, total: servers.length, client: clientLabel(filterClient) }))}</span>` : ""}
       <input type="search" class="ext-filter" data-ext-filter ${NO_AUTOFILL_ATTRS} aria-label="${escape(t("extFilterPlaceholder"))}" placeholder="${escape(t("extFilterPlaceholder"))}" value="${escape(ext.query)}">
     </div>`;

@@ -1928,8 +1928,8 @@ describe("PR-2 Plugin Center, Providers presets, partial save UX, and 390px mobi
 
     expect(root.querySelector('[data-testid="preset-autofill"]').textContent).toContain("https://api.deepseek.com");
     const createForm = root.querySelector('[data-form="provider-create"]');
-    // Every input carries anti-password-manager attributes
-    for (const inp of createForm.querySelectorAll('input:not([type="hidden"])')) {
+    // Every input (including hidden preset fields) carries anti-password-manager attributes
+    for (const inp of createForm.querySelectorAll("input")) {
       expect(inp.getAttribute("autocomplete")).toBe("off");
       expect(inp.getAttribute("data-1p-ignore")).toBe("true");
       expect(inp.getAttribute("data-lpignore")).toBe("true");
@@ -1960,7 +1960,7 @@ describe("PR-2 Plugin Center, Providers presets, partial save UX, and 390px mobi
     app.stop();
   });
 
-  it("renders bottom 4-tab bar and mobile menu toggle for 390px layout", async () => {
+  it("renders bottom 4-tab bar, mobile menu toggle, 2-row request cards, and preserves .seg-scroll position", async () => {
     const { app, root } = await mount(runningMock, ["zh-CN"]);
     const bottomNav = root.querySelector('[data-testid="bottom-tab-bar"]');
     expect(bottomNav).not.toBeNull();
@@ -1974,6 +1974,34 @@ describe("PR-2 Plugin Center, Providers presets, partial save UX, and 390px mobi
     expect(moreBtn).not.toBeNull();
     moreBtn.click();
     expect(root.querySelector('[data-testid="header-controls"]').classList.contains("is-open")).toBe(true);
+
+    // Recent request cards provide dedicated 2-row mobile structure without breaking lastElementChild desktop column
+    const firstRow = root.querySelector('[data-testid="request-row"]');
+    const mobileCard = firstRow.querySelector("td.req-mobile-card");
+    expect(mobileCard).not.toBeNull();
+    expect(mobileCard.children).toHaveLength(2);
+    expect(mobileCard.querySelector(".req-card-row1")).not.toBeNull();
+    expect(mobileCard.querySelector(".req-card-row2 .req-m-route")).not.toBeNull();
+    expect(mobileCard.querySelector(".req-card-row2 .req-m-metrics").textContent).toContain("·");
+
+    // Clicking OpenWork in .seg-scroll preserves scrollLeft across re-render
+    root.querySelector('[data-tab="plugins"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-scroll-id="mcp-clients"]')).not.toBeNull());
+    const rail = root.querySelector('[data-scroll-id="mcp-clients"]');
+    rail.scrollLeft = 180;
+    rail.querySelector('[data-ext-client="openwork"]').click();
+    const railAfter = root.querySelector('[data-scroll-id="mcp-clients"]');
+    expect(railAfter.scrollLeft).toBe(180);
+    expect(railAfter.querySelector('[data-ext-client="openwork"].on')).not.toBeNull();
+
+    // Same for install drawer CLI guide .seg-scroll
+    root.querySelector('[data-action="toggle-plugin-install"]').click();
+    const cliRail = root.querySelector('[data-scroll-id="ext-guide-clients"]');
+    cliRail.scrollLeft = 160;
+    cliRail.querySelector('[data-ext-guide-client="openwork"]').click();
+    const cliRailAfter = root.querySelector('[data-scroll-id="ext-guide-clients"]');
+    expect(cliRailAfter.scrollLeft).toBe(160);
+    expect(cliRailAfter.querySelector('[data-ext-guide-client="openwork"].on')).not.toBeNull();
     app.stop();
   });
 });

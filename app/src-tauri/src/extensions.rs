@@ -1138,32 +1138,93 @@ fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+const ALLOWED_GITHUB_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+const MAX_GITHUB_REDIRECTS: usize = 4;
+
+/// Strictly validates every GitHub tarball download URL and every HTTP redirect hop.
+/// Only allows HTTPS to explicit GitHub archive/asset hosts without userinfo, ports,
+/// IP literals, loopback, or third-party domains.
+pub fn validate_github_download_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("extDownloadFailed".into());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "extDownloadFailed".to_owned())?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or_else(|| "extDownloadFailed".to_owned())?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('[')
+        || authority.contains(']')
+        || authority.contains('\\')
+        || path.contains('\\')
+    {
+        return Err("extDownloadFailed".into());
+    }
+    let host = authority.to_ascii_lowercase();
+    if !ALLOWED_GITHUB_DOWNLOAD_HOSTS.contains(&host.as_str()) {
+        return Err("extDownloadFailed".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn download_github_tarball(
     owner: &str,
     repo: &str,
     git_ref: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let target_ref = git_ref.unwrap_or("HEAD");
-    let url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/{target_ref}");
+    let mut current_url = validate_github_download_url(&format!(
+        "https://codeload.github.com/{owner}/{repo}/tar.gz/{target_ref}"
+    ))?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
-        .max_redirects(2)
+        .max_redirects(0)
+        .http_status_as_error(false)
         .build()
         .into();
-    let mut resp = agent
-        .get(&url)
-        .call()
-        .map_err(|_| "extDownloadFailed".to_owned())?;
-    let mut data = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(MAX_ARCHIVE_BYTES as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| "extDownloadFailed".to_owned())?;
-    if data.len() > MAX_ARCHIVE_BYTES {
-        return Err("extUnsafeArchive".into());
+    for _ in 0..=MAX_GITHUB_REDIRECTS {
+        let mut resp = agent
+            .get(&current_url)
+            .call()
+            .map_err(|_| "extDownloadFailed".to_owned())?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "extDownloadFailed".to_owned())?;
+            current_url = validate_github_download_url(loc)?;
+            continue;
+        }
+        if status != 200 {
+            return Err("extDownloadFailed".into());
+        }
+        let mut data = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_ARCHIVE_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| "extDownloadFailed".to_owned())?;
+        if data.len() > MAX_ARCHIVE_BYTES {
+            return Err("extUnsafeArchive".into());
+        }
+        return Ok(data);
     }
-    Ok(data)
+    Err("extDownloadFailed".into())
 }
 
 fn unpack_source_into_dir(source: &PluginSource, dest: &Path) -> Result<PathBuf, String> {
@@ -1580,15 +1641,23 @@ pub fn plugin_configure(
         if serialized.len() > MAX_CONFIG_OPTIONS_BYTES {
             return Err("extInvalidRequest".into());
         }
-        let mut tmp = tempfile::Builder::new()
-            .prefix("magpie-plugin-cfg-")
-            .suffix(".json")
-            .tempfile()
-            .map_err(|_| "extActionFailed".to_owned())?;
+        let mut tmp = {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("magpie-plugin-cfg-").suffix(".json");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(fs::Permissions::from_mode(0o600));
+            }
+            builder
+                .tempfile()
+                .map_err(|_| "extActionFailed".to_owned())?
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))
+                .map_err(|_| "extActionFailed".to_owned())?;
         }
         tmp.write_all(&serialized)
             .and_then(|_| tmp.flush())
@@ -2144,5 +2213,39 @@ mod tests {
         }
         let tmp3 = tempfile::tempdir().unwrap();
         assert!(unpack_targz_safe(&tar_buf, tmp3.path()).is_err());
+    }
+
+    #[test]
+    fn github_download_redirect_validator_enforces_https_allowlist() {
+        for ok in [
+            "https://github.com/wnzai/demo/archive/refs/heads/main.tar.gz",
+            "https://codeload.github.com/wnzai/demo/tar.gz/HEAD",
+            "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Signature=abc",
+            "https://release-assets.githubusercontent.com/asset/456",
+        ] {
+            assert!(
+                validate_github_download_url(ok).is_ok(),
+                "expected allowlisted GitHub URL: {ok}"
+            );
+        }
+        for bad in [
+            "",
+            "http://github.com/wnzai/demo/tar.gz/HEAD",
+            "http://codeload.github.com/wnzai/demo/tar.gz/HEAD",
+            "https://127.0.0.1/evil.tar.gz",
+            "https://[::1]/evil.tar.gz",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://localhost/evil.tar.gz",
+            "https://evil.example/github.com/a/b",
+            "https://github.com.evil.example/a/b",
+            "https://user@codeload.github.com/a/b/tar.gz/HEAD",
+            "https://codeload.github.com:8443/a/b/tar.gz/HEAD",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_github_download_url(bad).is_err(),
+                "expected rejected redirect/download URL: {bad}"
+            );
+        }
     }
 }

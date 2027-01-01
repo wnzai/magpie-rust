@@ -461,10 +461,25 @@ try {
         dashMinContrast = Math.min(dashMinContrast, res.minContrast);
         const clipped = await page.evaluate((vw) => {
           const bad = [];
-          for (const rail of document.querySelectorAll('[data-testid="mcp-backends"] .seg-scroll, [data-testid="plugin-host"] .seg-scroll')) {
+          for (const rail of document.querySelectorAll('[data-testid="mcp-backends"] .seg-scroll, [data-testid="plugin-host"] .seg-scroll, [data-testid="plugin-install-drawer"] .seg-scroll')) {
             const rr = rail.getBoundingClientRect();
+            if (rr.width === 0 && rr.height === 0) continue;
             if (rr.left < -1 || rr.right > vw + 1) {
               bad.push({ text: "seg-scroll", left: Math.round(rr.left), right: Math.round(rr.right), vw });
+            }
+            const active = rail.querySelector(".seg-btn.on");
+            if (active) {
+              const ar = active.getBoundingClientRect();
+              if (ar.left < rr.left - 1 || ar.right > rr.right + 1 || ar.left < -1 || ar.right > vw + 1) {
+                bad.push({
+                  text: `active:${active.textContent?.trim()}`,
+                  left: Math.round(ar.left),
+                  right: Math.round(ar.right),
+                  railLeft: Math.round(rr.left),
+                  railRight: Math.round(rr.right),
+                  vw,
+                });
+              }
             }
           }
           for (const btn of document.querySelectorAll('[data-testid="mcp-backends"] button, [data-testid="plugin-host"] button')) {
@@ -482,6 +497,32 @@ try {
           }
           return bad;
         }, vp.width);
+        // Verify clicking the tail button (OpenWork) inside .seg-scroll keeps it visible inside the rail (no bounce to scrollLeft=0)
+        const tailClipped = await page.evaluate((vw) => {
+          const rail = document.querySelector('[data-testid="mcp-backends"] .seg-scroll');
+          const tail = rail?.querySelector('[data-ext-client="openwork"]');
+          if (!rail || !tail) return null;
+          rail.scrollLeft = rail.scrollWidth;
+          tail.click();
+          const railAfter = document.querySelector('[data-testid="mcp-backends"] .seg-scroll');
+          const activeAfter = railAfter?.querySelector('[data-ext-client="openwork"].on');
+          if (!railAfter || !activeAfter) return { reason: "missing-active-openwork" };
+          const rr = railAfter.getBoundingClientRect();
+          const ar = activeAfter.getBoundingClientRect();
+          if (ar.left < rr.left - 1 || ar.right > rr.right + 1 || ar.left < -1 || ar.right > vw + 1) {
+            return {
+              text: "openwork-after-click",
+              scrollLeft: Math.round(railAfter.scrollLeft),
+              left: Math.round(ar.left),
+              right: Math.round(ar.right),
+              railLeft: Math.round(rr.left),
+              railRight: Math.round(rr.right),
+              vw,
+            };
+          }
+          return null;
+        }, vp.width);
+        if (tailClipped) clipped.push(tailClipped);
         const label = `extensions-probed[${vp.name} ${theme} ${lang}]`;
         if (res.docOverflow) failures.push(`${label}: horizontal overflow (+${res.overflowPx}px)`);
         if (clipped.length) failures.push(`${label}: clipped buttons (${JSON.stringify(clipped[0])})`);

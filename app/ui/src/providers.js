@@ -257,7 +257,7 @@ export function renderAddProviderCard(app, { t, escape, NO_AUTOFILL_ATTRS }) {
         <label>${escape(t("providerProtocol"))}<select name="protocol">
           ${["anthropic", "openai", "openai-responses"].map((v) => `<option value="${v}" ${v === protoVal ? "selected" : ""}>${v}</option>`).join("")}
         </select></label>
-      </div>` : `<input type="hidden" name="base_url" value="${escape(urlVal)}"><input type="hidden" name="protocol" value="${escape(protoVal)}">`}
+      </div>` : `<input type="hidden" name="base_url" ${NO_AUTOFILL_ATTRS} value="${escape(urlVal)}"><input type="hidden" name="protocol" ${NO_AUTOFILL_ATTRS} value="${escape(protoVal)}">`}
       <div class="grid-form">
         <label>${escape(t("providerModels"))}<input name="models" ${NO_AUTOFILL_ATTRS} value="${escape(modelsVal)}" placeholder="model-id"></label>
         <label class="toggle-inline"><input type="checkbox" data-action="toggle-add-env" ${NO_AUTOFILL_ATTRS} ${useEnv ? "checked" : ""}> ${escape(t("providerUseEnvToggle"))}</label>
