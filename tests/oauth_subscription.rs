@@ -1076,6 +1076,61 @@ fn readmes_document_subscription_import_and_storage() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relogin_after_invalid_grant_and_provider_removal_leave_no_old_locks() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("login.json");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|| async {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"invalid_grant"})),
+        )
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let locks = || {
+        fs::read_dir(home.path().join(".config/magpie-rust"))
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("oauth-") && name.ends_with(".lock")
+            })
+            .count()
+    };
+    for n in 0..=5 {
+        fs::write(
+            &source,
+            json!({"tokens":{"access_token":"expired","refresh_token":format!("synthetic-{n}")}})
+                .to_string(),
+        )
+        .unwrap();
+        run_ok(
+            home.path(),
+            &[
+                "auth",
+                "import",
+                "codex",
+                "--name",
+                "alias-a",
+                "--from",
+                source.to_str().unwrap(),
+                "--token-url",
+                &url,
+            ],
+        );
+        assert_eq!(locks(), 0);
+        let out = run_bin(home.path(), &["auth", "refresh", "alias-a"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid_grant"));
+        assert_eq!(locks(), 1);
+    }
+    run_ok(home.path(), &["provider", "remove", "alias-a"]);
+    assert_eq!(locks(), 0);
+    server.abort();
+}
+
 #[tokio::test]
 async fn oauth_401_non_invalid_grant_refresh_failure_marks_relogin_required() {
     let home = tempfile::tempdir().unwrap();
@@ -1224,6 +1279,96 @@ async fn independent_gateways_share_a_rotating_refresh_and_restart_cleanly() {
     assert!(send(&c).await);
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(fs::read_to_string(path).unwrap(), source);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aliases_share_one_rotation_across_gateways() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let count = count.clone();
+        async move {
+            if req.uri().path() == "/oauth/token" {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(req.into_body(), 65536).await.unwrap())
+                        .unwrap();
+                if n > 0 || body["refresh_token"] != "single-use" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_grant"})),
+                    )
+                        .into_response();
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                return Json(
+                    json!({"access_token":"fresh","refresh_token":"rotated","expires_in":3600}),
+                )
+                .into_response();
+            }
+            assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer fresh");
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                codex_sse_pong("ok"),
+            )
+                .into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = home.path().join("source.json");
+    let original = json!({"tokens":{"access_token":mock_jwt(now_unix_s()-60,"synthetic","plus"),"refresh_token":"single-use"}}).to_string();
+    fs::write(&source, &original).unwrap();
+    for name in ["alias-a", "alias-b"] {
+        let out = run_ok(
+            home.path(),
+            &[
+                "auth",
+                "import",
+                "codex",
+                "--name",
+                name,
+                "--from",
+                source.to_str().unwrap(),
+                "--base-url",
+                &format!("http://{addr}/backend-api/codex"),
+                "--token-url",
+                &format!("http://{addr}/oauth/token"),
+                "--json",
+            ],
+        );
+        assert!(out.contains("Native clients"));
+        assert!(!out.contains("single-use"));
+    }
+    let a = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let b = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let client = http_client();
+    let requests = (0..16).map(|i| {
+        let gw = if i % 4 < 2 { &a } else { &b };
+        let alias = if i % 2 == 0 { "alias-a" } else { "alias-b" };
+        client
+            .post(gw.url("/v1/responses"))
+            .json(&json!({"model":format!("{alias}/gpt-5.3-codex"),"input":format!("test-{i}")}))
+            .send()
+    });
+    for res in futures_util::future::join_all(requests).await {
+        let value: Value = res.unwrap().json().await.unwrap();
+        assert_eq!(value["output"][0]["content"][0]["text"], "ok", "{value}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let saved: Value = serde_json::from_slice(
+        &fs::read(home.path().join(".config/magpie-rust/magpie.json")).unwrap(),
+    )
+    .unwrap();
+    let oauth = &saved["providers"]["alias-a"]["oauth"];
+    assert_eq!(oauth, &saved["providers"]["alias-b"]["oauth"]);
+    assert_eq!(oauth["access_token"], "fresh");
+    assert_eq!(oauth["refresh_token"], "rotated");
+    assert!(oauth["expires_at_unix_s"].as_u64().unwrap() > now_unix_s());
+    assert_eq!(fs::read_to_string(source).unwrap(), original);
     server.abort();
 }
 

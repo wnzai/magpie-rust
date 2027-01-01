@@ -1312,6 +1312,8 @@ async fn credential_import_edge_cases_symlinks_permissions_clock_skew_and_doctor
         fs::write(&reg_path, "{}\n").unwrap();
         fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o644)).unwrap();
 
+        // doctor probes the upstream via TCP. Keep this test fully offline.
+        let local_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let expired_no_rt = home.path().join("expired-no-rt.json");
         fs::write(
             &expired_no_rt,
@@ -1333,6 +1335,8 @@ async fn credential_import_edge_cases_symlinks_permissions_clock_skew_and_doctor
                 "--json",
                 "--from",
                 expired_no_rt.to_str().unwrap(),
+                "--base-url",
+                &format!("http://{}", local_upstream.local_addr().unwrap()),
             ],
         ))
         .unwrap();

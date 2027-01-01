@@ -5,7 +5,7 @@
 //! - Credentials live only inside `magpie.json` (written atomically with mode `0600`).
 //! - `access_token`, `refresh_token`, `id_token`, `account_id`, emails, and org
 //!   domains are NEVER printed to stdout, stderr, logs, `/api/status`, or `--json`.
-//! - Concurrent refreshes for the same provider serialize behind an async mutex
+//! - Concurrent refreshes for the same grant share a flight and file lease
 //!   with double-checked locking so only a single token refresh request is issued.
 
 use std::{
@@ -176,6 +176,49 @@ pub struct OAuthConfig {
 }
 
 impl OAuthConfig {
+    // An account (especially a team workspace) can have independent logins.
+    // Only share rotations within the same OAuth client and refresh grant.
+    // The digest changes on rotation. Waiters re-read under the old lease
+    // and must acquire the new lease before exchanging the next generation.
+    pub(crate) fn refresh_owner(&self, name: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let Some(token) = self
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return format!("manual:{name}");
+        };
+        let mut digest = Sha256::new();
+        for field in [
+            self.provider.as_str(),
+            self.effective_token_url(),
+            self.effective_client_id().unwrap_or_default(),
+            self.client_secret.as_deref().unwrap_or_default(),
+            token,
+        ] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        format!("grant:{:x}", digest.finalize())
+    }
+
+    fn apply_rotation(&mut self, updated: &Self) {
+        self.access_token.clone_from(&updated.access_token);
+        self.refresh_token.clone_from(&updated.refresh_token);
+        self.expires_at_unix_s = updated.expires_at_unix_s;
+        if updated.id_token.is_some() {
+            self.id_token.clone_from(&updated.id_token);
+        }
+        if updated.account_id.is_some() {
+            self.account_id.clone_from(&updated.account_id);
+        }
+        if updated.plan.is_some() {
+            self.plan.clone_from(&updated.plan);
+        }
+    }
+
     pub fn has_credentials(&self) -> bool {
         self.access_token
             .as_deref()
@@ -1185,6 +1228,11 @@ fn sanitize_oauth_error_code(raw: &str, cfg: &OAuthConfig) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CredentialSig {
+    provider: OAuthProviderKind,
+    account_id: Option<String>,
+    expires_at: Option<u64>,
+    id_token: Option<String>,
+    client_secret: Option<String>,
     access_token: Option<String>,
     refresh_token: Option<String>,
     token_url: Option<String>,
@@ -1194,6 +1242,11 @@ struct CredentialSig {
 impl CredentialSig {
     fn from_cfg(cfg: &OAuthConfig) -> Self {
         Self {
+            provider: cfg.provider,
+            account_id: cfg.account_id.clone(),
+            expires_at: cfg.expires_at_unix_s,
+            id_token: cfg.id_token.clone(),
+            client_secret: cfg.client_secret.clone(),
             access_token: cfg.access_token.clone(),
             refresh_token: cfg.refresh_token.clone(),
             token_url: cfg.token_url.clone(),
@@ -1202,7 +1255,12 @@ impl CredentialSig {
     }
 
     fn matches(&self, cfg: &OAuthConfig) -> bool {
-        self.access_token == cfg.access_token
+        self.provider == cfg.provider
+            && self.account_id == cfg.account_id
+            && self.expires_at == cfg.expires_at_unix_s
+            && self.id_token == cfg.id_token
+            && self.client_secret == cfg.client_secret
+            && self.access_token == cfg.access_token
             && self.refresh_token == cfg.refresh_token
             && self.token_url == cfg.token_url
             && self.client_id == cfg.client_id
@@ -1336,7 +1394,7 @@ impl CachedOAuthEntry {
     }
 }
 
-type RefreshOutcome = Result<Arc<CachedOAuthEntry>, String>;
+type RefreshOutcome = Result<(), String>;
 
 struct InFlightRefresh {
     rx: tokio::sync::watch::Receiver<Option<RefreshOutcome>>,
@@ -1344,7 +1402,7 @@ struct InFlightRefresh {
 
 struct InFlightGuard<'a> {
     map: &'a Mutex<HashMap<String, Arc<InFlightRefresh>>>,
-    provider: String,
+    owner: String,
     slot: Arc<InFlightRefresh>,
     disarmed: bool,
 }
@@ -1352,12 +1410,12 @@ struct InFlightGuard<'a> {
 impl<'a> InFlightGuard<'a> {
     fn new(
         map: &'a Mutex<HashMap<String, Arc<InFlightRefresh>>>,
-        provider: String,
+        owner: String,
         slot: Arc<InFlightRefresh>,
     ) -> Self {
         Self {
             map,
-            provider,
+            owner,
             slot,
             disarmed: false,
         }
@@ -1371,10 +1429,10 @@ impl<'a> InFlightGuard<'a> {
     fn remove_slot(&self) {
         let mut guard = self.map.lock().expect("oauth in_flight poisoned");
         if guard
-            .get(&self.provider)
+            .get(&self.owner)
             .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
         {
-            guard.remove(&self.provider);
+            guard.remove(&self.owner);
         }
     }
 }
@@ -1551,7 +1609,7 @@ impl OAuthManager {
     }
 
     /// Ensures a valid access token before forwarding, refreshing proactively if
-    /// near expiry or missing an access token. Coalesces concurrent refreshes per provider.
+    /// near expiry or missing an access token. Coalesces concurrent refreshes per grant.
     #[allow(dead_code)]
     pub async fn ensure_fresh_with_timeout(
         &self,
@@ -1632,43 +1690,39 @@ impl OAuthManager {
         &self,
         name: &str,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<fs::File>, String> {
+    ) -> Result<Option<(fs::File, String)>, String> {
         let Some(path) = self.registry_path.clone() else {
             return Ok(None);
         };
         const LOCK: &str =
             "Cannot coordinate subscription renewal. Check configuration directory permissions.";
         const BUSY: &str = "Subscription renewal is busy. Retry after the active refresh finishes.";
-        let provider = name.to_owned();
-        let error_path = path.clone();
-        let file = tokio::time::timeout_at(
-            deadline,
-            tokio::task::spawn_blocking(move || registry::open_renewal_lock(&path, &provider)),
-        )
-        .await
-        .map_err(|_| BUSY)?
-        .map_err(|_| LOCK)?
-        .map_err(|e| {
-            crate::paths::storage_full_message(&e, Some(&error_path))
-                .unwrap_or_else(|| LOCK.to_owned())
-        })?;
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(BUSY.into());
             }
-            match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => return Ok(Some(file)),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
-                {
-                    tokio::time::sleep_until(
-                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(25)),
-                    )
-                    .await;
-                }
-                Err(_) => return Err(LOCK.into()),
+            let name = name.to_owned();
+            let registry = path.clone();
+            let lease = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || {
+                    registry::try_subscription_lease(&registry, &name)
+                }),
+            )
+            .await
+            .map_err(|_| BUSY)?
+            .map_err(|_| LOCK)?
+            .map_err(|e| {
+                crate::paths::storage_full_message(&e, Some(&path))
+                    .unwrap_or_else(|| LOCK.to_owned())
+            })?;
+            if lease.is_some() {
+                return Ok(lease);
             }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(25)),
+            )
+            .await;
         }
     }
 
@@ -1696,10 +1750,10 @@ impl OAuthManager {
                 }
             }
 
+            let owner = current.config.refresh_owner(provider_name);
             // Atomically either join an existing singleflight refresh or register as leader.
             enum Role {
                 Join(tokio::sync::watch::Receiver<Option<RefreshOutcome>>),
-                WaitThenRetry(tokio::sync::watch::Receiver<Option<RefreshOutcome>>),
                 Lead(
                     tokio::sync::watch::Sender<Option<RefreshOutcome>>,
                     Arc<InFlightRefresh>,
@@ -1709,27 +1763,26 @@ impl OAuthManager {
             let role = {
                 let mut map = self.in_flight.lock().expect("oauth in_flight poisoned");
                 // Re-check cache after acquiring in_flight mutex in case a leader just finished.
-                if !force {
-                    let latest = self.current_entry(provider_name, fallback_cfg);
+                let latest = self.current_entry(provider_name, fallback_cfg);
+                if !Arc::ptr_eq(&latest, &current) {
                     if Self::is_entry_usable_for(&latest, failed_access_token, now_unix_s()) {
                         return Ok(latest);
                     }
-                    if let Some(cached_err) =
-                        self.active_permanent_backoff(provider_name, &latest.config)
-                    {
-                        return Err(cached_err);
-                    }
+                    // A rotation may have changed the owner while we waited.
+                    continue;
                 }
-                if let Some(existing) = map.get(provider_name) {
-                    if force {
-                        Role::WaitThenRetry(existing.rx.clone())
-                    } else {
-                        Role::Join(existing.rx.clone())
-                    }
+                if !force
+                    && let Some(cached_err) =
+                        self.active_permanent_backoff(provider_name, &latest.config)
+                {
+                    return Err(cached_err);
+                }
+                if let Some(existing) = map.get(&owner) {
+                    Role::Join(existing.rx.clone())
                 } else {
                     let (tx, rx) = tokio::sync::watch::channel(None);
                     let slot = Arc::new(InFlightRefresh { rx });
-                    map.insert(provider_name.to_owned(), Arc::clone(&slot));
+                    map.insert(owner.clone(), Arc::clone(&slot));
                     Role::Lead(tx, slot)
                 }
             };
@@ -1746,7 +1799,19 @@ impl OAuthManager {
                     match tokio::time::timeout(remaining, rx.wait_for(|v| v.is_some())).await {
                         Ok(Ok(guard)) => {
                             if let Some(res) = guard.as_ref() {
-                                return res.clone();
+                                res.clone()?;
+                                // A flight publishes each alias separately. Never return the
+                                // leader's client settings or metadata to another provider.
+                                let latest = self.current_entry(provider_name, fallback_cfg);
+                                if !Arc::ptr_eq(&latest, &current)
+                                    && Self::is_entry_usable_for(
+                                        &latest,
+                                        failed_access_token,
+                                        now_unix_s(),
+                                    )
+                                {
+                                    return Ok(latest);
+                                }
                             }
                             continue;
                         }
@@ -1760,19 +1825,8 @@ impl OAuthManager {
                         }
                     }
                 }
-                Role::WaitThenRetry(mut rx) => {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Err(format!(
-                            "OAuth token refresh request failed (network/timeout). {}",
-                            current.config.provider.relogin_hint()
-                        ));
-                    }
-                    let _ = tokio::time::timeout(remaining, rx.wait_for(|v| v.is_some())).await;
-                    continue;
-                }
                 Role::Lead(tx, slot) => {
-                    let guard = InFlightGuard::new(&self.in_flight, provider_name.to_owned(), slot);
+                    let guard = InFlightGuard::new(&self.in_flight, owner.clone(), slot);
 
                     let coordinated = async {
                         let lease = self.renewal_lock(provider_name, deadline).await?;
@@ -1785,7 +1839,7 @@ impl OAuthManager {
                         Ok::<_, String>((lease, latest))
                     }
                     .await;
-                    let (lease, latest_entry) = match coordinated {
+                    let (lease, (latest_entry, aliases)) = match coordinated {
                         Ok(pair) => pair,
                         Err(err) => {
                             guard.finish();
@@ -1804,8 +1858,27 @@ impl OAuthManager {
                             .expect("oauth cache poisoned")
                             .insert(provider_name.to_owned(), Arc::clone(&latest_entry));
                         guard.finish();
-                        let _ = tx.send(Some(Ok(Arc::clone(&latest_entry))));
+                        let _ = tx.send(Some(Ok(())));
                         return Ok(latest_entry);
+                    }
+
+                    if !Arc::ptr_eq(&latest_entry, &current) {
+                        self.cache
+                            .write()
+                            .expect("oauth cache poisoned")
+                            .insert(provider_name.to_owned(), Arc::clone(&latest_entry));
+                        if latest_entry.config.refresh_owner(provider_name) != owner {
+                            continue;
+                        }
+                    }
+
+                    // A concurrent import may have switched the disk grant between
+                    // opening the lease and the locked re-read. Read-only recovery
+                    // deliberately coordinates on the last *persisted* generation.
+                    if let Some((_, locked)) = &lease
+                        && aliases[provider_name].refresh_owner(provider_name) != *locked
+                    {
+                        continue;
                     }
 
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1826,70 +1899,39 @@ impl OAuthManager {
                                 .lock()
                                 .expect("oauth backoff poisoned")
                                 .remove(provider_name);
-                            let mut new_entry = Arc::new(CachedOAuthEntry::from_refreshed(
-                                refreshed_cfg.clone(),
-                                &latest_entry,
-                                &latest_entry.config,
-                            ));
-                            self.cache
-                                .write()
-                                .expect("oauth cache poisoned")
-                                .insert(provider_name.to_owned(), Arc::clone(&new_entry));
-
-                            // Atomically persist updated credentials to 0600 magpie.json on a blocking thread.
+                            let mut persisted = false;
+                            let mut targets = aliases;
                             if let Some(path) = self.registry_path.clone() {
-                                let name = provider_name.to_owned();
-                                let prev_entry = Arc::clone(&latest_entry);
-                                let updated = refreshed_cfg;
-                                let persist_res = tokio::task::spawn_blocking(move || {
-                                    // Keep the lease through persistence even if the waiter is cancelled.
-                                    let _lease = lease;
+                                let updated = refreshed_cfg.clone();
+                                let snapshot = targets.clone();
+                                let result = tokio::task::spawn_blocking(move || {
+                                    // Cancellation must not release the lease mid-commit.
                                     persist_refreshed_oauth_checked(
-                                        &path,
-                                        &name,
-                                        &prev_entry,
-                                        &updated,
+                                        &path, snapshot, &updated, lease,
                                     )
                                 })
-                                .await;
-                                match persist_res {
-                                    Ok(Ok(true)) => {
-                                        let persisted_entry =
-                                            Arc::new(new_entry.with_persisted_registry_sig(
-                                                new_entry.current_sig.clone(),
-                                            ));
-                                        let mut cache =
-                                            self.cache.write().expect("oauth cache poisoned");
-                                        if cache.get(provider_name).is_some_and(|existing| {
-                                            Arc::ptr_eq(existing, &new_entry)
-                                        }) {
-                                            cache.insert(
-                                                provider_name.to_owned(),
-                                                Arc::clone(&persisted_entry),
-                                            );
-                                            new_entry = persisted_entry;
-                                        }
+                                .await
+                                .map_err(|_| "Subscription persistence task failed".to_owned())
+                                .and_then(|r| r);
+                                match result {
+                                    Ok(saved) => {
+                                        targets = saved;
+                                        persisted = true;
                                     }
-                                    Ok(Ok(false)) => {}
-                                    Ok(Err(err)) => {
-                                        crate::paths::write_stderr_line(json!({
-                                            "event": "oauth_persist_warning",
-                                            "provider": provider_name,
-                                            "message": err,
-                                        }));
-                                    }
-                                    Err(err) => {
-                                        crate::paths::write_stderr_line(json!({
-                                            "event": "oauth_persist_warning",
-                                            "provider": provider_name,
-                                            "message": format!("persist task failed: {err}"),
-                                        }));
-                                    }
+                                    Err(err) => crate::paths::write_stderr_line(json!({
+                                        "event": "oauth_persist_warning", "provider": provider_name, "message": err,
+                                    })),
                                 }
                             }
-
+                            let new_entry = self.publish_rotation(
+                                provider_name,
+                                &latest_entry,
+                                refreshed_cfg,
+                                targets,
+                                persisted,
+                            );
                             guard.finish();
-                            let _ = tx.send(Some(Ok(Arc::clone(&new_entry))));
+                            let _ = tx.send(Some(Ok(())));
                             return Ok(new_entry);
                         }
                         Err(err) => {
@@ -1926,31 +1968,92 @@ impl OAuthManager {
         Some(entry.error.clone())
     }
 
+    fn publish_rotation(
+        &self,
+        name: &str,
+        previous: &CachedOAuthEntry,
+        updated: OAuthConfig,
+        mut aliases: HashMap<String, OAuthConfig>,
+        persisted: bool,
+    ) -> Arc<CachedOAuthEntry> {
+        let mut cache = self.cache.write().expect("oauth cache poisoned");
+        if self.registry_path.is_none() {
+            // Include aliases first seen while the exchange was in flight.
+            let owner = previous.config.refresh_owner(name);
+            aliases.extend(
+                cache
+                    .iter()
+                    .filter(|(name, entry)| entry.config.refresh_owner(name) == owner)
+                    .map(|(name, entry)| (name.clone(), entry.config.clone())),
+            );
+        }
+        let mut result = Arc::new(CachedOAuthEntry::from_refreshed(
+            updated.clone(),
+            previous,
+            &previous.config,
+        ));
+        for (alias, mut cfg) in aliases {
+            let prior = cache
+                .get(&alias)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(CachedOAuthEntry::from_config(cfg.clone())));
+            if !prior.matches_or_supersedes(&cfg) {
+                continue;
+            }
+            cfg.apply_rotation(&updated);
+            let mut entry = CachedOAuthEntry::from_refreshed(cfg, &prior, &prior.config);
+            if persisted {
+                entry = entry.with_persisted_registry_sig(entry.current_sig.clone());
+            }
+            let entry = Arc::new(entry);
+            if alias == name {
+                result = Arc::clone(&entry);
+            }
+            cache.insert(alias, entry);
+        }
+        result
+    }
+
     async fn check_disk_before_refresh(
         &self,
         provider_name: &str,
         current: &Arc<CachedOAuthEntry>,
-    ) -> Result<Arc<CachedOAuthEntry>, String> {
+    ) -> Result<(Arc<CachedOAuthEntry>, HashMap<String, OAuthConfig>), String> {
         let Some(path) = self.registry_path.clone() else {
-            return Ok(Arc::clone(current));
+            return Ok((Arc::clone(current), HashMap::new()));
         };
         let name = provider_name.to_owned();
-        let disk_cfg = tokio::task::spawn_blocking(move || {
-            registry::load_from_path(&path)
-                .ok()?
+        let (disk_cfg, aliases) = tokio::task::spawn_blocking(move || {
+            let reg = registry::load_from_path(&path).ok()?;
+            let cfg = reg
                 .providers
-                .remove(&name)
+                .get(&name)
                 .filter(|p| p.auth == AuthMode::Oauth)?
                 .oauth
+                .clone()?;
+            let owner = cfg.refresh_owner(&name);
+            let aliases = reg
+                .providers
+                .into_iter()
+                .filter(|(_, p)| p.auth == AuthMode::Oauth)
+                .filter_map(|(name, p)| {
+                    let oauth = p.oauth?;
+                    (oauth.refresh_owner(&name) == owner).then_some((name, oauth))
+                })
+                .collect();
+            Some((cfg, aliases))
         })
         .await
         .ok()
         .flatten()
         .ok_or("Cannot confirm the saved subscription. Check auth status before retrying.")?;
         if !current.matches_or_supersedes(&disk_cfg) {
-            return Ok(Arc::new(CachedOAuthEntry::from_config(disk_cfg)));
+            let sig = CredentialSig::from_cfg(&disk_cfg);
+            let adopted = CachedOAuthEntry::from_refreshed(disk_cfg, current, &current.config)
+                .with_persisted_registry_sig(sig);
+            return Ok((Arc::new(adopted), aliases));
         }
-        Ok(Arc::clone(current))
+        Ok((Arc::clone(current), aliases))
     }
 }
 
@@ -2304,51 +2407,36 @@ fn percent_encode_into(input: &str, out: &mut String) {
 /// under a sibling lock file so concurrent writers cannot clobber each other.
 /// Preserves all unrelated provider fields and unknown JSON fields on `oauth`.
 ///
-/// Returns `Ok(true)` when updated credentials were persisted to disk, or
-/// `Ok(false)` when skipped (for example, provider missing/changed or a
-/// concurrent unseen external `auth import` superseded the on-disk credentials).
+/// Compare each alias with the exact pre-exchange snapshot. A re-import
+/// during HTTP wins even when only expiry changed. Return only committed aliases.
 fn persist_refreshed_oauth_checked(
     registry_path: &Path,
-    provider_name: &str,
-    prev_entry: &CachedOAuthEntry,
+    mut aliases: HashMap<String, OAuthConfig>,
     updated: &OAuthConfig,
-) -> Result<bool, String> {
-    registry::update_at(registry_path, |reg| {
-        let Some(prov) = reg.providers.get_mut(provider_name) else {
-            return Ok((false, false));
-        };
-        if prov.auth != AuthMode::Oauth {
-            return Ok((false, false));
-        }
-        if let Some(existing) = prov.oauth.as_mut() {
-            // Allow persisting when the on-disk OAuthConfig is matched or superseded
-            // by `prev_entry` (including transient read-only recovery where disk still
-            // holds `persisted_registry_sig`), while never clobbering a genuinely unseen
-            // external `auth import`.
-            if !prev_entry.matches_or_supersedes(existing)
-                && !CredentialSig::from_cfg(updated).matches(existing)
-            {
-                return Ok((false, false));
-            }
-            existing.access_token = updated.access_token.clone();
-            if updated.refresh_token.is_some() {
-                existing.refresh_token = updated.refresh_token.clone();
-            }
-            if updated.id_token.is_some() {
-                existing.id_token = updated.id_token.clone();
-            }
-            if updated.account_id.is_some() {
-                existing.account_id = updated.account_id.clone();
-            }
-            existing.expires_at_unix_s = updated.expires_at_unix_s;
-            if updated.plan.is_some() {
-                existing.plan = updated.plan.clone();
-            }
-        } else {
-            prov.oauth = Some(updated.clone());
-        }
-        Ok((true, true))
-    })
+    lease: Option<(fs::File, String)>,
+) -> Result<HashMap<String, OAuthConfig>, String> {
+    registry::update_at_with_lease(
+        registry_path,
+        |reg| {
+            aliases.retain(|name, before| {
+                let Some(existing) = reg
+                    .providers
+                    .get_mut(name)
+                    .filter(|p| p.auth == AuthMode::Oauth)
+                    .and_then(|p| p.oauth.as_mut())
+                else {
+                    return false;
+                };
+                if !CredentialSig::from_cfg(before).matches(existing) {
+                    return false;
+                }
+                existing.apply_rotation(updated);
+                true
+            });
+            Ok((!aliases.is_empty(), aliases))
+        },
+        lease,
+    )
 }
 
 // ---------- CLI `magpie-rust auth` Subcommands ----------
@@ -2509,6 +2597,8 @@ fn merge_updated_oauth_provider(
     incoming
 }
 
+const EXTERNAL_REFRESH_WARNING: &str = "Imported credentials are a snapshot. Native clients do not share the renewal lock. Use a separate login or stop other clients refreshing this login, then re-import the latest credentials.";
+
 fn run_auth_import(args: AuthImportArgs, home: Option<PathBuf>) -> Result<(), String> {
     let source_path = match args.from {
         Some(p) => p,
@@ -2573,6 +2663,12 @@ fn run_auth_import(args: AuthImportArgs, home: Option<PathBuf>) -> Result<(), St
     };
 
     let now_s = now_unix_s();
+    if parsed
+        .iter()
+        .any(|p| p.oauth.as_ref().is_some_and(OAuthConfig::has_refresh_token))
+    {
+        warnings.push(EXTERNAL_REFRESH_WARNING.to_owned());
+    }
     for prov in &parsed {
         if let Some(oauth) = prov.oauth.as_ref()
             && oauth.is_expired(now_s)
@@ -2807,6 +2903,12 @@ fn run_auth_status(as_json: bool, home: Option<PathBuf>) -> Result<(), String> {
         })
         .collect();
 
+    let warnings: Vec<_> = oauth_providers
+        .iter()
+        .any(|p| p["oauth"]["has_refresh_token"] == true)
+        .then_some(EXTERNAL_REFRESH_WARNING)
+        .into_iter()
+        .collect();
     let detected: Vec<Value> = [
         AuthImportSource::Codex,
         AuthImportSource::Claude,
@@ -2829,6 +2931,7 @@ fn run_auth_status(as_json: bool, home: Option<PathBuf>) -> Result<(), String> {
         let out = json!({
             "oauth_providers": oauth_providers,
             "local_sources": detected,
+            "warnings": warnings,
         });
         println!(
             "{}",
@@ -2876,6 +2979,9 @@ fn run_auth_status(as_json: bool, home: Option<PathBuf>) -> Result<(), String> {
                 p["base_url"].as_str().unwrap_or_default(),
             );
         }
+    }
+    for warning in warnings {
+        println!("Warning: {warning}");
     }
     println!("\nLocal CLI credential files:");
     for d in &detected {
@@ -3465,6 +3571,301 @@ mod tests {
         );
     }
 
+    fn expired_grant(url: &str, account: &str) -> OAuthConfig {
+        serde_json::from_value(json!({
+            "provider":"codex", "token_url":url, "account_id":account,
+            "access_token":"stale", "refresh_token":format!("rt-{account}"),
+            "expires_at_unix_s":1
+        }))
+        .unwrap()
+    }
+
+    fn save_grants(path: &Path, grants: &[(&str, &OAuthConfig)]) {
+        registry::update_at(path, |reg| {
+            for &(name, cfg) in grants {
+                reg.providers.insert(
+                    name.to_owned(),
+                    provider_from_oauth(name.into(), cfg.clone(), None, None)?,
+                );
+            }
+            Ok((true, ()))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn reimport_and_removal_retire_only_unused_idle_grants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let grant = |n: usize| expired_grant("http://localhost/token", &n.to_string());
+        let lock_path = |n| registry::renewal_lock_path(&path, &grant(n).refresh_owner("a"));
+        save_grants(&path, &[("a", &grant(5)), ("b", &grant(5))]);
+        drop(
+            registry::try_subscription_lease(&path, "a")
+                .unwrap()
+                .unwrap(),
+        );
+        save_grants(&path, &[("a", &grant(6))]);
+        assert!(lock_path(5).exists(), "b still references the grant");
+        let busy = registry::try_subscription_lease(&path, "a")
+            .unwrap()
+            .unwrap();
+        registry::update_at(&path, |reg| {
+            reg.providers.remove("a");
+            reg.providers.remove("b");
+            Ok((true, ()))
+        })
+        .unwrap();
+        assert!(!lock_path(5).exists());
+        assert!(
+            lock_path(6).exists(),
+            "in-flight lease must survive deletion"
+        );
+        let probe = registry::open_renewal_lock(&path, &busy.1).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        drop((probe, busy));
+    }
+
+    #[test]
+    fn failed_registry_save_keeps_removed_grant_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let cfg = expired_grant("http://localhost/token", "one");
+        save_grants(&path, &[("a", &cfg)]);
+        drop(
+            registry::try_subscription_lease(&path, "a")
+                .unwrap()
+                .unwrap(),
+        );
+        let lock = registry::renewal_lock_path(&path, &cfg.refresh_owner("a"));
+        // Fail after mutation and preflight, even when running as root.
+        let backup = tmp.path().join("backup");
+        let result = registry::update_at(&path, |reg| {
+            reg.providers.remove("a");
+            fs::rename(&path, &backup).unwrap();
+            fs::create_dir(&path).unwrap();
+            Ok((true, ()))
+        });
+        assert!(result.is_err());
+        assert!(lock.exists());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(backup, &path).unwrap();
+        assert!(
+            registry::try_subscription_lease(&path, "a")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn owner_is_private_and_scoped_to_a_client_grant() {
+        let cfg = expired_grant("http://localhost/token", "one");
+        let key = cfg.refresh_owner("alias-a");
+        assert!(!key.contains("one"));
+        let mut alias = cfg.clone();
+        alias.access_token = None;
+        alias.account_id = None;
+        assert_eq!(key, alias.refresh_owner("alias-b"));
+        for field in ["client_id", "token_url", "refresh_token"] {
+            let mut other = serde_json::to_value(&cfg).unwrap();
+            other[field] = json!("different");
+            assert_ne!(
+                key,
+                serde_json::from_value::<OAuthConfig>(other)
+                    .unwrap()
+                    .refresh_owner("alias-a")
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_skips_only_the_alias_reimported_during_exchange() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let old = expired_grant("http://localhost/token", "shared");
+        let snapshot =
+            HashMap::from([("a".to_owned(), old.clone()), ("b".to_owned(), old.clone())]);
+        let mut external = old.clone();
+        external.expires_at_unix_s = Some(now_unix_s() + 7200);
+        save_grants(&path, &[("a", &old), ("b", &external)]);
+        let mut rotated = old;
+        rotated.access_token = Some("winner".into());
+        rotated.refresh_token = Some("next".into());
+        let lease = registry::try_subscription_lease(&path, "a")
+            .unwrap()
+            .unwrap();
+        let lock = registry::renewal_lock_path(&path, &lease.1);
+        let saved =
+            persist_refreshed_oauth_checked(&path, snapshot, &rotated, Some(lease)).unwrap();
+        assert!(lock.exists(), "the skipped alias still needs its lease");
+        assert_eq!(saved.len(), 1);
+        assert!(saved.contains_key("a"));
+        let reg = registry::load_from_path(&path).unwrap();
+        assert!(
+            CredentialSig::from_cfg(&external).matches(reg.providers["b"].oauth.as_ref().unwrap())
+        );
+        assert!(
+            CredentialSig::from_cfg(&rotated).matches(reg.providers["a"].oauth.as_ref().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_only_aliases_join_one_flight_and_keep_metadata() {
+        use axum::{Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let app = Router::new().fallback(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            async {
+                Json(json!({"access_token":"winner","refresh_token":"next","expires_in":3600}))
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let manager = OAuthManager::new(None);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let a = expired_grant(&url, "one");
+        let mut b = a.clone();
+        b.extra.insert("custom".into(), json!("keep"));
+        let (x, y) = tokio::join!(
+            manager.ensure_fresh_with_timeout(&client, "a", &a, REFRESH_TIMEOUT),
+            manager.ensure_fresh_with_timeout(&client, "b", &b, REFRESH_TIMEOUT)
+        );
+        assert_eq!(x.unwrap().effective_access_token(), Some("winner"));
+        assert_eq!(y.unwrap().extra["custom"], "keep");
+        assert_eq!(
+            manager.current_config("b", &b).refresh_token.as_deref(),
+            Some("next")
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rotating_grant_retires_sidecars_only_after_commit() {
+        use axum::{Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|Json(body): Json<Value>| async move {
+            let next = body["refresh_token"].as_str().unwrap().strip_prefix("rt-").unwrap().parse::<usize>().unwrap() + 1;
+            Json(json!({"access_token":format!("access-{next}"),"refresh_token":format!("rt-{next}"),"expires_in":3600}))
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let mut cfg = expired_grant(&url, "0");
+        save_grants(&path, &[("alias-a", &cfg), ("alias-b", &cfg)]);
+        let manager = OAuthManager::new(Some(path.clone()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for n in 1..=41 {
+            let name = if n % 2 == 0 { "alias-a" } else { "alias-b" };
+            let stale = cfg;
+            cfg = manager
+                .refresh_provider_with_timeout(&client, name, &stale, None, true, REFRESH_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(cfg.refresh_token, Some(format!("rt-{n}")));
+            let disk = registry::load_from_path(&path).unwrap();
+            for alias in ["alias-a", "alias-b"] {
+                assert!(
+                    CredentialSig::from_cfg(&cfg)
+                        .matches(disk.providers[alias].oauth.as_ref().unwrap())
+                );
+            }
+            // A late gateway with a stale snapshot must not recreate the old sidecar.
+            let late = OAuthManager::new(Some(path.clone()));
+            let adopted = late
+                .refresh_provider_with_timeout(
+                    &client,
+                    name,
+                    &stale,
+                    stale.effective_access_token(),
+                    false,
+                    REFRESH_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            assert_eq!(adopted.refresh_token, cfg.refresh_token);
+            let current = registry::renewal_lock_path(&path, &cfg.refresh_owner(name));
+            for entry in fs::read_dir(tmp.path()).unwrap() {
+                let entry = entry.unwrap();
+                let file = entry.file_name();
+                let file = file.to_string_lossy();
+                if file.starts_with("oauth-") && file.ends_with(".lock") {
+                    assert_eq!(entry.path(), current, "retired lock survived round {n}");
+                }
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn independent_grants_meet_at_token_endpoint() {
+        use axum::{Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let app = Router::new().fallback(move |Json(body): Json<Value>| {
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                Json(json!({"access_token":format!("fresh-{}",body["refresh_token"].as_str().unwrap()),"expires_in":3600}))
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let a = expired_grant(&url, "one");
+        let b = expired_grant(&url, "two");
+        save_grants(&path, &[("a", &a), ("b", &b)]);
+        let manager = OAuthManager::new(Some(path));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let limit = Duration::from_secs(5);
+        let (x, y) = tokio::join!(
+            manager.ensure_fresh_with_timeout(&client, "a", &a, limit),
+            manager.ensure_fresh_with_timeout(&client, "b", &b, limit)
+        );
+        assert_eq!(x.unwrap().effective_access_token(), Some("fresh-rt-one"));
+        assert_eq!(y.unwrap().effective_access_token(), Some("fresh-rt-two"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn waiter_adopts_external_rotation_before_exchange() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let stale = expired_grant(&url, "one");
+        save_grants(&path, &[("alias-b", &stale)]);
+        let lease = registry::open_renewal_lock(&path, &stale.refresh_owner("alias-a")).unwrap();
+        fs2::FileExt::lock_exclusive(&lease).unwrap();
+        let manager = OAuthManager::new(Some(path.clone()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let wait =
+            manager.ensure_fresh_with_timeout(&client, "alias-b", &stale, Duration::from_secs(5));
+        tokio::pin!(wait);
+        tokio::select! {
+            _ = listener.accept() => panic!("exchanged before lock"),
+            _ = &mut wait => panic!("did not wait"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        let mut fresh = stale.clone();
+        fresh.access_token = Some("external".into());
+        fresh.refresh_token = Some("external-next".into());
+        fresh.expires_at_unix_s = Some(now_unix_s() + 3600);
+        save_grants(&path, &[("alias-b", &fresh)]);
+        let bytes = fs::read(&path).unwrap();
+        drop(lease);
+        tokio::select! {
+            _ = listener.accept() => panic!("redundant exchange"),
+            result = wait => assert!(CredentialSig::from_cfg(&fresh).matches(&result.unwrap()))
+        }
+        assert_eq!(bytes, fs::read(path).unwrap());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn readonly_recovery_persists_immediately_and_external_import_never_clobbered() {
@@ -3567,6 +3968,9 @@ mod tests {
         });
         fs::write(&reg_path, serde_json::to_vec_pretty(&initial_reg).unwrap()).unwrap();
 
+        let owner = disk_cfg.refresh_owner("ro-prov");
+        drop(registry::open_renewal_lock(&reg_path, &owner).unwrap());
+        let lock = registry::renewal_lock_path(&reg_path, &owner);
         let _restore = RestorePerms(vec![(cfg_dir.clone(), 0o700), (reg_path.clone(), 0o600)]);
         fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o555)).unwrap();
@@ -3590,6 +3994,10 @@ mod tests {
             assert_eq!(
                 entry.config.refresh_token.as_deref(),
                 Some(format!("rt-mem-{i}").as_str())
+            );
+            assert!(
+                lock.exists(),
+                "failed persistence must keep the original lease"
             );
             assert_eq!(
                 entry.persisted_registry_sig.refresh_token.as_deref(),
@@ -3628,6 +4036,10 @@ mod tests {
         assert_eq!(
             entry7.persisted_registry_sig.refresh_token.as_deref(),
             Some("rt-mem-7")
+        );
+        assert!(
+            !lock.exists(),
+            "first successful commit retires the original lease"
         );
         let disk_after_7 = registry::load_from_path(&reg_path).unwrap();
         assert_eq!(

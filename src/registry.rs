@@ -5,7 +5,7 @@
 //! status endpoints, CLI listings, or stderr logs.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -1963,12 +1963,103 @@ impl Drop for RegistryLockGuard {
     }
 }
 
+// Serialize sidecar selection/open with retirement under the registry writer
+// lock. Only try the lease here, never wait for it while holding a reader.
+pub(crate) fn try_subscription_lease(
+    path: &Path,
+    name: &str,
+) -> io::Result<Option<(fs::File, String)>> {
+    let _shared = path.parent().and_then(try_lock_shared_registry_dir);
+    let (_, reg) = load_with_stamp_unlocked(path).map_err(io::Error::other)?;
+    let owner = reg
+        .providers
+        .get(name)
+        .filter(|p| p.auth == AuthMode::Oauth)
+        .and_then(|p| p.oauth.as_ref())
+        .ok_or_else(|| io::Error::other("missing subscription"))?
+        .refresh_owner(name);
+    let file = open_renewal_lock(path, &owner)?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some((file, owner))),
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock
+                || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn renewal_lock_path(path: &Path, owner: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(owner.as_bytes());
+    path.with_file_name(format!("oauth-{digest:x}.lock"))
+}
+
+// Called only after the registry commit and before releasing the writer lock.
+// No new subscription lease can open until removal finishes. Never unlink
+// the read-only fallback (the registry itself) or an unrelated sidecar.
+fn retire_subscription_lease(path: &Path, (file, owner): (fs::File, String), reg: &Registry) {
+    if reg.providers.iter().any(|(name, p)| {
+        p.oauth
+            .as_ref()
+            .is_some_and(|cfg| cfg.refresh_owner(name) == owner)
+    }) {
+        return;
+    }
+    remove_locked_sidecar(path, &owner, file);
+}
+
+fn subscription_owners(reg: &Registry) -> BTreeSet<String> {
+    reg.providers
+        .iter()
+        .filter_map(|(name, p)| p.oauth.as_ref().map(|cfg| cfg.refresh_owner(name)))
+        .collect()
+}
+
+// The registry writer lock excludes new lease selection. An exchange that
+// started before the edit may still hold its lease and need this writer lock
+// to finish, so never wait here. Open existing sidecars only, without the
+// registry-file fallback used for read-only renewal.
+fn retire_removed_subscriptions(path: &Path, before: BTreeSet<String>, reg: &Registry) {
+    if before.is_empty() {
+        return;
+    }
+    let active = subscription_owners(reg);
+    for owner in before.difference(&active) {
+        let lock = renewal_lock_path(path, owner);
+        if reject_non_regular_lock_path(&lock).is_err() {
+            continue;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        apply_no_follow(&mut opts);
+        if let Ok(file) = opts.open(&lock)
+            && fs2::FileExt::try_lock_exclusive(&file).is_ok()
+        {
+            remove_locked_sidecar(path, owner, file);
+        }
+    }
+}
+
+fn remove_locked_sidecar(path: &Path, owner: &str, file: fs::File) {
+    let lock = renewal_lock_path(path, owner);
+    if verify_opened_lock_file(&lock, &file).is_err()
+        || reject_non_regular_lock_path(&lock).is_err()
+    {
+        return;
+    }
+    #[cfg(windows)]
+    drop(file);
+    let _ = fs::remove_file(lock);
+}
+
 // A separate advisory lock spans the network exchange. Never hold the
 // registry writer lock over HTTP: readers and other accounts must stay live.
-pub(crate) fn open_renewal_lock(path: &Path, provider: &str) -> io::Result<fs::File> {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(provider.as_bytes());
-    let lock = path.with_file_name(format!("oauth-{digest:x}.lock"));
+pub(crate) fn open_renewal_lock(path: &Path, owner: &str) -> io::Result<fs::File> {
+    let lock = renewal_lock_path(path, owner);
     reject_non_regular_lock_path(&lock)?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
@@ -2040,14 +2131,30 @@ pub fn update_at<T, F>(path: &Path, mutate: F) -> Result<T, String>
 where
     F: FnOnce(&mut Registry) -> Result<(bool, T), String>,
 {
+    update_at_with_lease(path, mutate, None)
+}
+
+pub(crate) fn update_at_with_lease<T>(
+    path: &Path,
+    mutate: impl FnOnce(&mut Registry) -> Result<(bool, T), String>,
+    lease: Option<(fs::File, String)>,
+) -> Result<T, String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, path)?;
     let (_, mut reg) = load_with_stamp_unlocked(path)?;
     crate::paths::preflight_atomic_write(path)
         .map_err(|e| crate::paths::display_io_error(&e, path))?;
+    // Rotation changes one grant and already holds its exclusive lease.
+    // Other edits can replace several grants in the same transaction.
+    let before = lease.is_none().then(|| subscription_owners(&reg));
     let (dirty, out) = mutate(&mut reg)?;
     if dirty {
         save_to_path(path, &reg)?;
+        if let Some(lease) = lease {
+            retire_subscription_lease(path, lease, &reg);
+        } else if let Some(before) = before {
+            retire_removed_subscriptions(path, before, &reg);
+        }
     }
     Ok(out)
 }
@@ -2378,7 +2485,12 @@ pub fn save(reg: &Registry) -> Result<PathBuf, String> {
     )?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let _guard = lock_registry_dir(dir, &path)?;
-    save_to_path(&path, reg)
+    let before = load_with_stamp_unlocked(&path)
+        .map(|(_, previous)| subscription_owners(&previous))
+        .unwrap_or_default();
+    let saved = save_to_path(&path, reg)?;
+    retire_removed_subscriptions(&path, before, reg);
+    Ok(saved)
 }
 
 pub fn save_to_path(path: &Path, reg: &Registry) -> Result<PathBuf, String> {
