@@ -1311,3 +1311,50 @@ fn provider_create_atomic_fault_regressions_against_real_cli() {
         "list with extra field must produce zero disk writes"
     );
 }
+
+#[test]
+fn bind_nested_models_and_plugin_slots() {
+    assert!(gateway::validate_bind_agent("gemini", "plugin/wb/workbuddy/auto").is_err());
+    assert!(gateway::validate_bind_agent("gemini", "openrouter/org/model").is_ok());
+    for target in [
+        "openrouter/anthropic/claude-sonnet-4-6",
+        "provider/org/model:variant",
+        "plugin/wb/workbuddy/auto",
+        "plugin/wb/workbuddy/auto@workbuddy#2",
+        "plugin/wb/workbuddy/auto@team",
+    ] {
+        assert!(
+            gateway::validate_bind_agent("claude", target).is_ok(),
+            "{target}"
+        );
+    }
+    for target in [
+        "--help",
+        "provider/../evil",
+        "p//x",
+        "p/./x",
+        "p/-x",
+        "p/a b",
+        "p/a\n",
+        "p/a\0",
+        "p/a$",
+        "p/a@b",
+        "plugin/__proto__/p/m",
+        "plugin/constructor/p/m",
+        "plugin/prototype/p/m",
+        "plugin/wb/workbuddy",
+        "plugin/wb/p/m@",
+        "plugin/wb/p/m@p#",
+        "plugin/wb/p/m@q#2",
+        "plugin/wb/p/m@p#x#y",
+        "plugin/wb/p/m@constructor",
+        "plugin/wb/p/m@p#prototype",
+        "plugin/wb/p/m@__proto__",
+        &"a".repeat(161),
+    ] {
+        assert!(
+            gateway::validate_bind_agent("codex", target).is_err(),
+            "{target}"
+        );
+    }
+}

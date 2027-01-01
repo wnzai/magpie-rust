@@ -74,6 +74,15 @@ enum Slot {
     Running(Arc<Instance>),
 }
 
+impl Registration {
+    // Worker identity and protocol discovery both depend on provider options.
+    pub(super) fn worker_digest(&self) -> Result<[u8; 32]> {
+        Ok(crate::share::hash_key(
+            &serde_json::to_string(self).map_err(|_| FAILED)?,
+        ))
+    }
+}
+
 impl PluginSupervisor {
     pub(super) fn invalidate(&self, name: &str) {
         let mut slots = self.slots.lock().unwrap();
@@ -143,8 +152,7 @@ impl PluginSupervisor {
     ) -> Result<Call> {
         let config = SupervisorConfig::from(&registration.runtime);
         let profile = super::oauth::profile(params)?;
-        let digest =
-            crate::share::hash_key(&serde_json::to_string(registration).map_err(|_| FAILED)?);
+        let digest = registration.worker_digest()?;
         let account = params["account"].as_str().unwrap_or("default").to_owned();
         let key = format!("{name}/{}", params["account"].as_str().unwrap_or(""));
         let slot = self.slot(&key, &config, digest);

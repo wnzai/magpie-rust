@@ -145,6 +145,11 @@ async function chatHeaders(hooks, headers, caller, model, info, options) {
   return headers
 }
 
+function needsLogin(error) {
+  return error?.loginRequired === true || error?.signIn === "expired" || error?.status === 401 ||
+    /missing (?:credentials|api key)|not logged in|sign[- ]?in required|login required|unauthorized/i.test(error?.message ?? "")
+}
+
 export async function provider(hooks, request, signal) {
   const id = request.provider
   const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
@@ -182,9 +187,20 @@ export async function provider(hooks, request, signal) {
   if (!declaration && !modelHooks.length) throw Error("unknown provider")
   const auth = request.session?.auth ?? (request.key ? { type: "api", key: request.key } : undefined)
   const info = { name: id, options: {}, models: {}, ...declaration, id, source: "config" }
+  // A standalone host may deliberately serve an anonymous loopback API.
+  // Direct routes require a session unless the plugin supplies public access.
+  if (request.direct && loader && !info.options?.apiKey && !info.options?.fetch &&
+      (!auth || (auth.type === "api" && !auth.key) || (auth.type === "oauth" && !auth.access))) {
+    return { loginRequired: true }
+  }
   for (const hook of modelHooks) {
     if (typeof hook.provider.models === "function") {
-      info.models = await hook.provider.models(info, { auth, signal })
+      try {
+        info.models = await hook.provider.models(info, { auth, signal })
+      } catch (error) {
+        if (needsLogin(error)) return { loginRequired: true }
+        throw Error("provider models failed")
+      }
     }
   }
   if (!info.models || Array.isArray(info.models) || typeof info.models !== "object") throw Error("invalid models")
@@ -196,6 +212,9 @@ export async function provider(hooks, request, signal) {
       ?? declaration?.protocol
       ?? (npm === "@ai-sdk/anthropic" ? "messages" : undefined)
       ?? (npm === "@ai-sdk/openai" ? "responses" : "chat")
+    if (protocol === "openai-chat") return "chat"
+    if (protocol === "openai-responses") return "responses"
+    if (protocol === "anthropic-messages") return "messages"
     return protocol === "messages" || protocol === "responses" || protocol === "chat" ? protocol : undefined
   }
   const supported = model => {
@@ -226,9 +245,18 @@ export async function provider(hooks, request, signal) {
   if (!Object.hasOwn(info.models, body.model)) throw Error("model unavailable")
   const model = info.models[body.model]
   if (!supported(model) || protocolOf(model) !== kind) throw Error("unsupported API")
-  const loaded = auth && typeof loader?.loader === "function"
-    ? await loader.loader(async () => structuredClone(request.session?.auth ?? auth), info)
-    : {}
+  let loaded = {}
+  if (auth && typeof loader?.loader === "function") {
+    try {
+      loaded = await loader.loader(async () => structuredClone(request.session?.auth ?? auth), info)
+      if (needsLogin(loaded) || (loaded?.apiKey === "" && !loaded.fetch)) {
+        return { loginRequired: true }
+      }
+    } catch (error) {
+      if (needsLogin(error)) return { loginRequired: true }
+      throw Error("provider loader failed")
+    }
+  }
   const options = { ...info.options, ...loaded }
   // OpenCode loaders can explicitly defer to each model's endpoint.
   const base = options.baseURL === "" || options.baseURL == null
@@ -238,6 +266,9 @@ export async function provider(hooks, request, signal) {
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw Error("invalid base")
   }
+  // Custom fetch implementations often use a placeholder as their dispatch key.
+  const placeholder = /\.invalid\.?$/i.test(url.hostname)
+  if (placeholder && !options.fetch) return { loginRequired: true }
   const path = url.pathname.replace(/\/+$/, "")
   const endpoint = kind === "chat" ? "/chat/completions" : "/" + kind
   if (path.endsWith("/messages") || path.endsWith("/responses") || path.endsWith("/chat/completions")) {
@@ -260,10 +291,16 @@ export async function provider(hooks, request, signal) {
   const send = options.fetch ?? fetch
   const finalHeaders = await chatHeaders(hooks, headers, request.headers ?? {},
     { id: body.model, providerID: id, ...model }, info, options)
-  const response = await send(url.href, {
-    method: "POST", headers: finalHeaders, body: JSON.stringify({ ...body, model: model.id ?? body.model }),
-    redirect: "error", signal,
-  })
+  let response
+  try {
+    response = await send(url.href, {
+      method: "POST", headers: finalHeaders, body: JSON.stringify({ ...body, model: model.id ?? body.model }),
+      redirect: "error", signal,
+    })
+  } catch (error) {
+    if ((placeholder && !auth) || (loader && needsLogin(error))) return { loginRequired: true }
+    throw Error("provider fetch failed")
+  }
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
   const queueWaiting = await workbuddyQueueSignal(response, id)
   return { head: { status: response.status, type, queueWaiting, updatedAuth: request.updatedAuth }, response }

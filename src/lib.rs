@@ -6011,8 +6011,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 cand_key_slot.map(|(slot, total)| format!("key{slot}/{total}"))
             };
             let cand_target = prepared[idx].target.clone();
-            let cand_path = prepared[idx].path.clone();
-            let cand_mode = prepared[idx].mode;
             let next_ready = |prepared: &[PreparedCandidate]| {
                 let next_usable_idx = prepared[(idx + 1)..]
                     .iter()
@@ -6226,7 +6224,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 if direct {
                     Ok(state
                         .plugins
-                        .send(&cand_model, &cand_path, &headers, cand_body, timeout_secs)
+                        .send(
+                            &mut prepared[idx],
+                            authenticated_caller.is_none().then_some(&mut history),
+                            &headers,
+                            timeout_secs,
+                        )
                         .await)
                 } else {
                     state
@@ -6236,7 +6239,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             format!(
                                 "{}{}",
                                 cand_target.as_str().trim_end_matches('/'),
-                                cand_path
+                                prepared[idx].path
                             ),
                         )
                         .headers(cand_headers)
@@ -6245,7 +6248,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         .await
                 }
             };
-            let sent = match tokio::time::timeout(Duration::from_secs(timeout_secs), req).await {
+            let result = tokio::time::timeout(Duration::from_secs(timeout_secs), req).await;
+            let cand_mode = prepared[idx].mode;
+            let cand_path = prepared[idx].path.clone();
+            let sent = match result {
                 Ok(result) => {
                     log_attempt(
                         &cand_provider_name,

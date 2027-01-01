@@ -819,15 +819,17 @@ pub fn validate_bind_agent(agent: &str, target: &str) -> Result<(), String> {
     if target == "passthrough" {
         return Ok(());
     }
-    let rest = target.strip_prefix("group/").unwrap_or(target);
+
     let is_seg1 = |s: &str| {
         !s.is_empty()
+            && s != "."
             && !s.starts_with('-')
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     };
     let is_seg2 = |s: &str| {
         !s.is_empty()
+            && s != "."
             && !s.starts_with('-')
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
@@ -838,9 +840,32 @@ pub fn validate_bind_agent(agent: &str, target: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    match rest.split_once('/') {
-        Some((prov, model)) if is_seg1(prov) && is_seg2(model) => Ok(()),
-        None if is_seg1(rest) => Ok(()),
+    if let Some(id) = target.strip_prefix("plugin/") {
+        let (base, slot) = id
+            .split_once('@')
+            .map_or((id, None), |(base, slot)| (base, Some(slot)));
+        let mut parts = base.splitn(3, '/');
+        let name = parts.next().unwrap_or_default();
+        let provider = parts.next().unwrap_or_default();
+        let safe = |s: &str| is_seg1(s) && !matches!(s, "__proto__" | "constructor" | "prototype");
+        if agent == "gemini"
+            || !safe(name)
+            || name.len() > 24
+            || name.contains('.')
+            || !safe(provider)
+            || parts.next().is_none_or(|m| !m.split('/').all(is_seg2))
+            || slot.is_some_and(|s| {
+                !s.split_once('#')
+                    .map_or_else(|| safe(s), |(p, key)| p == provider && safe(key))
+            })
+        {
+            return Err("invalid plugin target".into());
+        }
+        return Ok(());
+    }
+    match target.split_once('/') {
+        Some((prov, model)) if is_seg1(prov) && model.split('/').all(is_seg2) => Ok(()),
+        None if is_seg1(target) => Ok(()),
         _ => Err("invalid agent target".into()),
     }
 }
