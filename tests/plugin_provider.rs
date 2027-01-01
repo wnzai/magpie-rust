@@ -1093,3 +1093,158 @@ async fn plugin_oauth_login_refresh_status_and_logout() {
     assert!(!config.exists() && !profile.exists());
     assert_eq!(post().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn chat_headers_override_loader_and_fail_closed_on_invalid_output() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(headers["host"], address.to_string());
+                assert_eq!(
+                    headers["content-length"],
+                    body.to_string().len().to_string()
+                );
+                assert_eq!(headers.get_all("x-device-token").iter().count(), 1);
+                assert_eq!(headers["authorization"], "Bearer fake-upstream-key");
+                assert_eq!(headers["x-request-id"], "caller");
+                for key in [
+                    "transfer-encoding",
+                    "x-bad",
+                    "x-injected",
+                    "upgrade",
+                    "proxy-connection",
+                    "te",
+                    "trailer",
+                    "cookie",
+                ] {
+                    assert!(!headers.contains_key(key), "{key}");
+                }
+                assert!(!format!("{headers:?}").contains("private-error"));
+                axum::Json(
+                    json!({"choices":[],"token":headers["x-device-token"].to_str().unwrap()}),
+                )
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = home.join("headers.mjs");
+    fs::write(&source,r#"
+      export default ({magpie}) => {
+        if (magpie.option("demo","freeOnly") !== true) throw Error("missing option")
+        return {
+          config(c) { c.provider.demo={api:"http://ADDRESS/v1",models:{echo:{}}} },
+          auth:{provider:"demo",methods:[{type:"api"}],loader(){
+            return {headers:{"x-device-token":"loader","X-Request-ID":"loader"}}
+          }},
+          "chat.headers"(input,out) {
+            const {sessionID,caller,agent,model,provider}=input
+            if (agent!=="build" || model.providerID!=="demo" || model.id!=="echo" ||
+              provider.source!=="custom" || provider.info.id!=="demo" ||
+              provider.options.headers["x-device-token"]!=="loader" ||
+              caller.agent!=="app" || caller.name!=="Test App" || caller.via.join()!=="a,b") throw Error()
+            out.headers["X-Device-Token"]="private-error"
+            if(sessionID==="sync") throw Error("private-error")
+            if(sessionID==="async") return Promise.reject(Error("private-error"))
+            if(sessionID==="return") return {headers:{"X-Device-Token":"returned"}}
+            Object.assign(out.headers,{"X-Device-Token":"t-"+sessionID,Host:"invalid",
+              "Content-Length":"1","Transfer-Encoding":"chunked",Connection:"upgrade",
+              Upgrade:"websocket","Proxy-Connection":"close",TE:"deflate",Trailer:"bad",
+              "X-Bad":"abc\r\nX-Injected: xxx"})
+          }
+        }
+      }
+    "#.replace("ADDRESS",&address.to_string())).unwrap();
+    let path = source.to_str().unwrap();
+    let review = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "fixture",
+            path,
+            "--sha256",
+            review["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(
+        home,
+        &[
+            "host",
+            "configure",
+            "--name",
+            "fixture",
+            "--provider-option",
+            "demo.freeOnly=true",
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "fixture"]).await;
+    // auth-methods loads worker.mjs, while serve loads host_lite.mjs.
+    assert_eq!(
+        cli(home, &["host", "auth-methods", "--name", "fixture"]).await["providers"][0]["provider"],
+        "demo"
+    );
+    let mut host = command(home);
+    host.args([
+        "plugin",
+        "host",
+        "serve",
+        "--name",
+        "fixture",
+        "--provider",
+        "demo",
+        "--listen",
+        "127.0.0.1:0",
+        "--gateway-key-env",
+        "MAGPIE_PLUGIN_LOCAL_KEY",
+        "--api-key-env",
+        "MAGPIE_PLUGIN_API_KEY",
+    ]);
+    let (_host, origin) = start(host, "gateway").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (session, expected) in [
+        ("session", "t-session"),
+        ("sync", "loader"),
+        ("async", "loader"),
+        ("return", "returned"),
+        ("", "t-"),
+    ] {
+        let mut request = client
+            .post(format!("{origin}/v1/chat/completions"))
+            .bearer_auth("sk-magpie-gateway-test")
+            .header("cookie", "private")
+            .header("x-magpie-caller-agent", "app")
+            .header("x-magpie-caller-name", "Test%20App")
+            .header("x-magpie-caller-via", "a,b")
+            .header("x-request-id", "caller");
+        if !session.is_empty() {
+            request = request.header("x-magpie-session-id", session);
+        }
+        let res = request
+            .json(&json!({"model":"demo/echo","messages":[]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.json::<Value>().await.unwrap(),
+            json!({"choices":[],"token":expected})
+        );
+    }
+    server.abort();
+}

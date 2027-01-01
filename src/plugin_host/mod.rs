@@ -115,14 +115,20 @@ pub(super) enum Command {
         #[arg(long)]
         middleware_entry: bool,
     },
-    /// Set non-secret MCP tool settings for this approved version, or clear them.
+    /// Configure MCP tools or provider options for this approved version.
     Configure {
         #[command(flatten)]
         plugin: Named,
-        /// JSON object in a local file (64 KiB maximum). Replaces all settings.
-        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        /// JSON object in a local file (64 KiB maximum). Replaces all MCP tool settings.
+        #[arg(long, required_unless_present_any = ["clear", "provider_option", "unset_provider_option"], conflicts_with = "clear")]
         file: Option<PathBuf>,
-        /// Restore factory defaults.
+        /// Set PROVIDER.KEY=VALUE (JSON or plain string). Repeat to set more options.
+        #[arg(long, value_name = "PROVIDER.KEY=VALUE")]
+        provider_option: Vec<String>,
+        /// Remove a provider option. Applied after all assignments.
+        #[arg(long, value_name = "PROVIDER.KEY")]
+        unset_provider_option: Vec<String>,
+        /// Clear MCP tool settings only.
         #[arg(long)]
         clear: bool,
     },
@@ -268,6 +274,8 @@ impl Runtime {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Registration {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    provider_options: options::Providers,
     #[serde(default, skip_serializing_if = "Runtime::is_default")]
     runtime: Runtime,
     approval: Approval,
@@ -400,6 +408,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             entries.insert(
                 plugin.name.clone(),
                 Registration {
+                    provider_options: BTreeMap::new(),
                     runtime: Runtime::default(),
                     approval,
                     enabled: false,
@@ -411,20 +420,31 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
             );
             json!({"name":plugin.name,"action":"trusted_disabled"})
         }
-        Command::Configure { plugin, file, .. } => {
+        Command::Configure {
+            plugin,
+            file,
+            clear,
+            provider_option,
+            unset_provider_option,
+        } => {
             let row = entries
                 .get_mut(&plugin.name)
                 .ok_or("unknown local plugin")?;
             let options = file.as_deref().map(options::read).transpose()?;
-            if options.is_some() {
+            if options.is_some() || !provider_option.is_empty() {
                 row.approval.check(None)?;
             }
-            let changed = row.tool_options != options;
+            options::update(
+                &mut row.provider_options,
+                provider_option,
+                unset_provider_option,
+            )?;
+            let changed = (clear || options.is_some()) && row.tool_options != options;
             if changed {
                 row.tool_options = options;
                 row.generation = generation()?;
             }
-            json!({"action":"configured","name":plugin.name,"configured":row.tool_options.is_some(),"restart_required":changed && row.enabled})
+            json!({"action":"configured","name":plugin.name,"configured":row.tool_options.is_some() || !row.provider_options.is_empty(),"restart_required":changed && row.enabled})
         }
         Command::Skills(cmd) => skills::edit(path, &mut entries, cmd)?,
         Command::Enable(plugin) => {
@@ -602,7 +622,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
                 let skills = row.skills.as_ref().map(|grant| {
                     json!({"permission": grant.permission, "sha256": grant.sha256, "count": grant.count})
                 });
-                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":skills,"configured":row.tool_options.is_some()}));
+                rows.push(json!({"name":name,"status":status,"approval":row.approval,"previous":row.previous,"skills":skills,"configured":row.tool_options.is_some() || !row.provider_options.is_empty()}));
             }
             Ok(json!({"plugins":rows}))
         }

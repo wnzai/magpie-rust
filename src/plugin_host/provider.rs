@@ -89,15 +89,20 @@ impl Host {
             .is_some_and(|key| constant_time_eq(&hash_key(key), &self.gateway_hash))
     }
 
-    fn validate(&self) -> Result<()> {
-        if registration(&self.options.plugin.name)? != self.registration {
+    fn validate(&self) -> Result<Registration> {
+        let mut current = registration(&self.options.plugin.name)?;
+        // Only provider options may change without a new approval or restart.
+        let options = std::mem::take(&mut current.provider_options);
+        if current != self.registration {
             return Err("plugin approval changed, restart the provider host");
         }
-        self.registration.approval.check(None)
+        current.approval.check(None)?;
+        current.provider_options = options;
+        Ok(current)
     }
 
-    fn request(&self) -> Result<Value> {
-        self.validate().map_err(|_| {
+    fn request(&self) -> Result<(Registration, Value)> {
+        let current = self.validate().map_err(|_| {
             self.supervisor.invalidate(&self.options.plugin.name);
             INVALIDATED
         })?;
@@ -110,20 +115,15 @@ impl Host {
                 &self.registration.approval.sha256,
             )?;
         }
-        Ok(request)
+        Ok((current, request))
     }
 
     async fn catalog(&self) -> Result<Value> {
-        let request = self.request()?;
+        let (current, request) = self.request()?;
         let deadline = Instant::now() + Duration::from_secs(self.options.timeout);
         let data = timeout_at(deadline, async {
             self.supervisor
-                .call(
-                    &self.options.plugin.name,
-                    &self.registration,
-                    "providers",
-                    &request,
-                )
+                .call(&self.options.plugin.name, &current, "providers", &request)
                 .await?
                 .receive()
                 .await
@@ -272,18 +272,35 @@ async fn generate(
         Err(status) => return busy(status),
     };
     let stream = body["stream"] == true;
-    let mut request = match host.request() {
+    let (current, mut request) = match host.request() {
         Ok(request) => request,
         Err(super::oauth::LOGIN) => return login_required(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    // Forward only caller metadata. Gateway credentials, cookies, forwarding
+    // headers and client API keys must never reach a plugin or its upstream.
+    let mut caller = serde_json::Map::new();
+    for key in [
+        "x-magpie-session-id",
+        "x-magpie-caller-agent",
+        "x-magpie-caller-name",
+        "x-magpie-caller-via",
+        "x-request-id",
+        "anthropic-beta",
+        "openai-beta",
+    ] {
+        if let Some(value) = headers.get(key).and_then(|v| v.to_str().ok()) {
+            caller.insert(key.into(), json!(value));
+        }
+    }
+    request["headers"] = Value::Object(caller);
     request[match protocol {
         Protocol::Chat => "chat",
         Protocol::Responses => "responses",
         Protocol::Messages => "messages",
     }] = body;
     let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
-    match forward(&host, request, stream, protocol, permit, deadline).await {
+    match forward(&host, &current, request, stream, protocol, permit, deadline).await {
         Ok(response) => response,
         Err(super::oauth::LOGIN) => login_required(),
         Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
@@ -293,6 +310,7 @@ async fn generate(
 
 async fn forward(
     host: &Host,
+    current: &Registration,
     request: Value,
     stream: bool,
     protocol: Protocol,
@@ -302,12 +320,7 @@ async fn forward(
     timeout_at(deadline, async {
         let mut call = host
             .supervisor
-            .call(
-                &host.options.plugin.name,
-                &host.registration,
-                "fetch",
-                &request,
-            )
+            .call(&host.options.plugin.name, current, "fetch", &request)
             .await?;
         let reply = call.receive().await?;
         if reply["loginRequired"] == true {
@@ -407,14 +420,20 @@ fn upstream_key(options: &Options) -> Result<Option<String>> {
 
 pub(super) async fn auth_methods(plugin: Named) -> Result<Value> {
     let registered = registration(&plugin.name)?;
-    worker::invoke(&registered.approval, json!({"authMethods":true}), 30).await
+    worker::invoke(
+        &registered.approval,
+        json!({"authMethods":true,"providerOptions":registered.provider_options}),
+        30,
+    )
+    .await
 }
 
 pub(super) async fn serve(options: Options) -> Result<Value> {
     if !options.listen.ip().is_loopback() || !super::super::safe_name(&options.provider) {
         return Err("expected a loopback listener and a valid provider ID");
     }
-    let registration = registration(&options.plugin.name)?;
+    let mut registration = registration(&options.plugin.name)?;
+    registration.provider_options.clear();
     let gateway = super::super::bearer(options.gateway_key_env.as_deref())?;
     let api_key = upstream_key(&options)?;
     if api_key.as_deref() == Some(&gateway) {

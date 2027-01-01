@@ -67,7 +67,7 @@ async function dispatch(call, method) {
   if (method === "credit") return pull(call)
   if (method === "init") {
     nonce = params.nonce
-    hooks = await load(process.argv[2], process.cwd(), undefined, params.oauth ? client : undefined)
+    hooks = await load(process.argv[2], process.cwd(), undefined, params.oauth ? client : undefined, params.providerOptions)
     calls.delete(id)
     return send(id, { result: true })
   }

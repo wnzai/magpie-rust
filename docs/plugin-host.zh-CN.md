@@ -37,9 +37,9 @@ printf '%s\n' '{"allow_probing":false,"status_file":"/path/to/status.json"}' > l
 magpie-rust plugin host configure --name lens --file lens-options.json
 ~~~
 
-宿主把不超过 64 KiB 的 JSON 对象复制到本机注册表，作为第二个参数交给 MCP 工具插件初始化函数。每次配置都会整体替换，修改后重新连接客户端。插件能读到配置，也可能把内容返回给客户端，请勿放入密钥。宿主不自动套用清单默认值。此命令不配置供应商、中间件或页面服务。
+宿主把不超过 64 KiB 的 JSON 对象复制到本机注册表，作为第二个参数交给 MCP 工具插件初始化函数。每次配置都会整体替换，修改后重新连接客户端。插件能读到配置，也可能把内容返回给客户端，请勿放入密钥。宿主不自动套用清单默认值。`--file` 只配置工具。供应商选项可用 `plugin host configure --name lens --provider-option demo.freeOnly=true` 逐项设置，用 `--unset-provider-option demo.freeOnly` 删除。值按 JSON 解析，无法解析时按字符串保存。更改后下一次供应商请求自动加载新配置，已有流可继续完成。请勿在命令行传递密钥。详见[供应商宿主](plugin-provider-host.md#provider-options)。
 
-用 `magpie-rust plugin host configure --name lens --clear` 清除设置。禁用会保留设置，更新、回退、重新信任或卸载会清除。降级到不支持该命令的旧版 CLI 前，请先清除各插件的设置，否则旧版无法读取注册表。
+用 `magpie-rust plugin host configure --name lens --clear` 清除 MCP 工具设置。禁用会保留设置，更新、回退、重新信任或卸载会清除。降级到不支持该命令的旧版 CLI 前，请先清除各插件的设置，否则旧版无法读取注册表。
 
 ## 工具返回值
 

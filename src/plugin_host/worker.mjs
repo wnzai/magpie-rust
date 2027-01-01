@@ -223,7 +223,7 @@ try {
     request.session.auth = structuredClone(body)
     request.updatedAuth = request.session.auth
   } } } : undefined
-  const hooks = await load(entry, directory, request.toolOptions, client)
+  const hooks = await load(entry, directory, request.toolOptions, client, request.providerOptions)
   const output = request.reuse ? await reuse(hooks, request, directory)
     : request.login !== undefined ? await login(hooks, request)
     : request.authMethods ? authMethods(hooks)

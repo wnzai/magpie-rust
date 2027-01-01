@@ -1,6 +1,30 @@
 import { pathToFileURL } from "node:url"
 
-export async function load(entry, directory, options, client) {
+function magpieApi(providers = {}) {
+  function values(id) {
+    return typeof id === "string" && Object.hasOwn(providers, id) ? providers[id] : {}
+  }
+  function readonly(value) {
+    if (value && typeof value === "object") {
+      for (const child of Object.values(value)) readonly(child)
+      Object.freeze(value)
+    }
+    return value
+  }
+  return {
+    // Only proxy variables explicitly granted to this worker are visible.
+    proxy: process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy || "",
+    option(id, key) {
+      const row = values(id)
+      return typeof key === "string" && Object.hasOwn(row, key) ? structuredClone(row[key]) : undefined
+    },
+    options(id) { return readonly(structuredClone(values(id))) },
+    account() { return "default" },
+    load() {}, tag() {}, usage() {}, cardActions: false,
+  }
+}
+
+export async function load(entry, directory, options, client, providers) {
   const mod = await import(pathToFileURL(entry).href)
   const d = mod.default
   const exports = d && typeof d === "object" && !Array.isArray(d) && ("server" in d || "id" in d || "tui" in d) ? [d] : Object.values(mod)
@@ -8,7 +32,7 @@ export async function load(entry, directory, options, client) {
   const hooks = []
   for (const init of factories) {
     if (typeof init === "function") {
-      const input = { ...(client ? { client } : {}), directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
+      const input = { client, magpie: magpieApi(providers), directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
       hooks.push(await (options === undefined ? init(input) : init(input, structuredClone(options))))
     }
   }
@@ -55,6 +79,54 @@ async function workbuddyQueueSignal(response, provider) {
   const text = typeof value?.msg === "string" ? value.msg
     : typeof value?.error?.message === "string" ? value.error.message : typeof value?.message === "string" ? value.message : ""
   return /^(?:WorkBuddy[^:]{0,12}: )?queue\.waiting\.title$/.test(text.trim())
+}
+
+const forbidden = new Set([
+  "host", "content-length", "transfer-encoding", "connection", "upgrade", "proxy-connection",
+  "proxy-authenticate", "proxy-authorization", "te", "trailer", "expect", "keep-alive",
+])
+
+function merge(headers, source) {
+  const entries = source instanceof Headers || Array.isArray(source) ? source : Object.entries(source ?? {})
+  for (const [name, raw] of entries) {
+    if (typeof name !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || forbidden.has(name.toLowerCase())) continue
+    const value = String(raw)
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(value)) continue
+    headers.set(name, value)
+  }
+}
+
+function decode(text) {
+  try { return decodeURIComponent(text ?? "") } catch { return "" }
+}
+
+async function chatHeaders(hooks, headers, caller, model, info, options) {
+  const sessionID = caller["x-magpie-session-id"] ?? ""
+  const agent = decode(caller["x-magpie-caller-agent"])
+  for (const hook of hooks) {
+    try {
+      if (typeof hook?.["chat.headers"] !== "function") continue
+      const output = { headers: {} }
+      const result = await hook["chat.headers"]({
+        sessionID, agent: "build", model,
+        caller: {
+          agent, name: decode(caller["x-magpie-caller-name"]) || agent,
+          via: (caller["x-magpie-caller-via"] ?? "").split(",").map(decode).filter(Boolean),
+        },
+        provider: { source: "custom", info, options },
+        message: { id: "", sessionID, role: "user", time: { created: Date.now() }, agent: "build",
+          model: { providerID: info.id, modelID: model.id } },
+      }, output)
+      // Commit only after the whole hook succeeds, including reading its result.
+      const next = new Headers(headers)
+      merge(next, output.headers)
+      if (result && typeof result === "object") merge(next, result.headers ?? result)
+      headers = next
+    } catch {
+      // Optional hooks can throw credentials or partial headers. Discard both.
+    }
+  }
+  return headers
 }
 
 export async function provider(hooks, request, signal) {
@@ -150,16 +222,21 @@ export async function provider(hooks, request, signal) {
   } else {
     url.pathname = path + endpoint
   }
-  const headers = new Headers(options.headers)
+  const headers = new Headers()
   headers.set("content-type", "application/json")
   const apiKey = options.apiKey ?? auth?.key
-  if (kind === "messages" && !headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
-  if (apiKey && !headers.has("authorization") && (kind !== "messages" || !headers.has("x-api-key"))) {
+  if (kind === "messages") headers.set("anthropic-version", "2023-06-01")
+  if (apiKey && !(kind === "messages" && new Headers(options.headers).has("authorization"))) {
     if (kind === "messages") headers.set("x-api-key", apiKey)
     else headers.set("authorization", "Bearer " + apiKey)
   }
-  const response = await (options.fetch ?? fetch)(url.href, {
-    method: "POST", headers, body: JSON.stringify({ ...body, model: model.id ?? body.model }),
+  merge(headers, options.headers)
+  merge(headers, request.headers)
+  const send = options.fetch ?? fetch
+  const finalHeaders = await chatHeaders(hooks, headers, request.headers ?? {},
+    { id: body.model, providerID: id, ...model }, info, options)
+  const response = await send(url.href, {
+    method: "POST", headers: finalHeaders, body: JSON.stringify({ ...body, model: model.id ?? body.model }),
     redirect: "error", signal,
   })
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()

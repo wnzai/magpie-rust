@@ -25,7 +25,18 @@ const previous = existsSync(file) ? JSON.parse(readFileSync(file,"utf8")) : null
 writeFileSync(file, JSON.stringify(process.pid))
 appendFileSync(HOME+"/starts", process.pid+"\n")
 let count = 0
-export default async () => {
+export default async ({magpie}) => {
+  const options = magpie.options("demo")
+  if (!Object.isFrozen(options) || (options.nested && !Object.isFrozen(options.nested.list)) ||
+      magpie.option("demo","missing") !== undefined || magpie.option("demo","constructor") !== undefined ||
+      magpie.option(null,{}) !== undefined || magpie.cardActions || magpie.proxy !== "" ||
+      magpie.account() !== "default" || Object.keys(magpie.options("missing")).length) throw Error()
+  magpie.load(); magpie.usage(); magpie.tag()
+  for (const k of ["freeOnly","count","text"]) if (options[k] !== magpie.option("demo",k)) throw Error()
+  if (options.nested) {
+    magpie.option("demo","nested").list.push(2)
+    if (magpie.option("demo","nested").list.length !== 2) throw Error()
+  }
   await Bun.sleep(50)
   return {config(c) {
     c.provider.demo = {api:"http://127.0.0.1:1", models:{echo:{}}, options:{async fetch(_, init) {
@@ -53,7 +64,7 @@ export default async () => {
           controller.close()
         }}), {headers:{"content-type":"text/event-stream"}})
       }
-      return Response.json({choices:[],cwd:process.cwd(),child:globalThis.child?.pid,pid:process.pid,count:++count,previous,HOME,XDG_DATA_HOME,TEST_TOKEN_FILE,HIDDEN,PATH})
+      return Response.json({choices:[],options,cwd:process.cwd(),child:globalThis.child?.pid,pid:process.pid,count:++count,previous,HOME,XDG_DATA_HOME,TEST_TOKEN_FILE,HIDDEN,PATH})
     }}}
   }}
 }
@@ -502,4 +513,87 @@ async fn reserved_env_is_rejected_before_launch() {
         );
         assert!(!marker.exists() && !host.profile.exists());
     }
+}
+
+#[tokio::test]
+async fn provider_options_reload_without_interrupting_live_streams() {
+    let Some(host) = Host::start(Value::Null).await else {
+        return;
+    };
+    let home = host._home.path();
+    let first = host.fetch("options").await;
+    assert_eq!(first["options"], json!({}));
+    let mut stream = host.send("hold").await;
+    assert!(stream.chunk().await.unwrap().is_some());
+
+    let result = cli(
+        home,
+        &[
+            "configure",
+            "--name",
+            "fixture",
+            "--provider-option",
+            "demo.freeOnly=true",
+            "--provider-option",
+            "demo.count=42",
+            "--provider-option",
+            "demo.text=foo=bar",
+            "--provider-option",
+            r#"demo.nested={"list":[1,false]}"#,
+            "--provider-option",
+            "other.freeOnly=false",
+            "--provider-option",
+            "other.apiToken=never-print-this",
+        ],
+    )
+    .await;
+    assert_eq!(result["restart_required"], false);
+    assert!(!result.to_string().contains("never-print-this"));
+    assert!(
+        !cli(home, &["list"])
+            .await
+            .to_string()
+            .contains("never-print-this")
+    );
+    let next = host.fetch("options").await;
+    assert_ne!(first["pid"], next["pid"]);
+    assert_eq!(
+        next["options"],
+        json!({"freeOnly":true,"count":42,"text":"foo=bar","nested":{"list":[1,false]}})
+    );
+    assert_eq!(host.fetch("options").await["pid"], next["pid"]);
+    fs::write(host.profile.join("release"), "yes").unwrap();
+    assert!(stream.text().await.unwrap().contains("[DONE]"));
+
+    cli(
+        home,
+        &[
+            "configure",
+            "--name",
+            "fixture",
+            "--unset-provider-option",
+            "demo.freeOnly",
+        ],
+    )
+    .await;
+    let updated = host.fetch("options").await;
+    assert_ne!(next["pid"], updated["pid"]);
+    assert!(updated["options"].get("freeOnly").is_none());
+    assert_eq!(updated["options"]["count"], 42);
+    for bad in [
+        "demo.=bad",
+        ".x=bad",
+        "demo.\tx=bad",
+        "demo.x=bad\nvalue",
+        "missing",
+    ] {
+        let out = command(home)
+            .args(["configure", "--name", "fixture", "--provider-option", bad])
+            .output()
+            .await
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("bad"));
+    }
+    assert_eq!(host.fetch("options").await["pid"], updated["pid"]);
 }

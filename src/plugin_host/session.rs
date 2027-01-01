@@ -16,6 +16,7 @@ pub(super) struct Session<'a> {
     name: &'a str,
     approval: Approval,
     generation: Option<u64>,
+    provider_options: super::options::Providers,
     skills: Option<skills::Grant>,
     timeout: Duration,
     idle: Option<Duration>,
@@ -35,6 +36,7 @@ impl<'a> Session<'a> {
             name,
             approval: entry.approval,
             generation: entry.generation,
+            provider_options: entry.provider_options,
             skills: entry.skills,
             timeout: Duration::from_secs(timeout),
             idle: idle.map(Duration::from_millis),
@@ -86,6 +88,10 @@ impl<'a> Session<'a> {
             return Err("plugin approval changed, restart the host");
         }
         // Decide whether to restart before preparing the new worker's grant.
+        if current.provider_options != self.provider_options {
+            self.stop().await;
+            self.provider_options = current.provider_options;
+        }
         if self.socket.is_some() {
             self.approval.check(None)?;
             if Instant::now() >= self.idle_until
@@ -95,7 +101,7 @@ impl<'a> Session<'a> {
             }
         }
         let mut deadline = Instant::now() + self.timeout;
-        let mut request = json!({"name":self.name,"timeout":self.timeout.as_secs(),"call":call});
+        let mut request = json!({"providerOptions":self.provider_options,"name":self.name,"timeout":self.timeout.as_secs(),"call":call});
         if let Some(options) = current.tool_options {
             request["toolOptions"] = Value::Object(options);
         }

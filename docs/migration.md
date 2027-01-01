@@ -108,8 +108,7 @@ you need:
      reviewed OpenAI-compatible, OpenAI, or no-SDK catalogs. Use an explicit API key (`--api-key-env`) or
      `--oauth` after local plugin login. Set a separate `--gateway-key-env`
      and connect via `plugin discover` and `plugin add`. *Limits:* account selection,
-     provider migration, usage, check-ins, model catalog downloads, SDK protocol conversion, and
-     `chat.headers`.
+     provider migration, usage, check-ins, model catalog downloads, and SDK protocol conversion.
    - **Gateway middleware ([`plugin-host.md#gateway-middleware`](plugin-host.md#gateway-middleware),
      [中文说明](plugin-host.zh-CN.md)):** Offline `cases.json` verification
      (`plugin host check-middleware`) and per-process foreground opt-in
