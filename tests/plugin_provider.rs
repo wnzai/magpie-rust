@@ -978,7 +978,7 @@ async fn plugin_oauth_login_refresh_status_and_logout() {
             }
           })
         })),async refresh(auth,id){
-          if(id!=="demo" || auth.refresh!=="test-refresh" || !existsSync(profile))throw Error("test-refresh")
+          if(id!=="demo" || auth.refresh!=="test-refresh" || !existsSync(profile))throw Object.assign(Error("test-refresh"),{signIn:"expired"})
           return {access:"rotated",refresh:"second",expires:4102444700000}
         },async loader(getAuth){
           const auth=await getAuth()
@@ -1538,6 +1538,333 @@ async fn direct_gateway_accounts_import_and_stale_access() {
     assert_eq!(
         post(base, "ok", false).await.unwrap().status(),
         StatusCode::NOT_FOUND
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_plugin_sessions_and_refresh_recovery() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    use futures_util::future::join_all;
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rotations = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::new(AtomicBool::new(false));
+    let count = rotations.clone();
+    let fault = failing.clone();
+    let app = axum::Router::new().route(
+        "/refresh",
+        axum::routing::get(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let fail = fault.load(Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if fail {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::OK
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = home.join("rotation.mjs");
+    fs::write(
+        &source,
+        r#"
+        import {existsSync,writeFileSync} from "node:fs"
+        const root=ROOT
+        export default ({client})=>({
+          config(c){c.provider.demo={api:"http://127.0.0.1:1",models:{echo:{}}}},
+          auth:{provider:"demo",methods:[{type:"api",keyless:true,authorize(){
+            return {type:"success",access:"original",refresh:"keep",expires:4102444800000}
+          }}],refreshLead:60000,async refresh(a){
+            if(a.refresh!=="keep")throw Error()
+            if(!(await fetch("http://ADDRESS/refresh")).ok)throw Error("temporary")
+            return {access:"fresh",refresh:"new",expires:4102444800000}
+          },async loader(getAuth){
+            const a=await getAuth()
+            return {fetch:async(_,init)=>{
+              const user=JSON.parse(init.body).user
+              if(user==="stale" && a.access!=="fresh")return new Response(null,{status:401})
+              if(user==="hold"){
+                writeFileSync(root+"/waiting","")
+                while(!existsSync(root+"/release"))await Bun.sleep(10)
+              }
+              if(user!=="stale"){
+                await Bun.sleep(100)
+                await client.auth.set({path:{id:"demo"},body:{...a,access:user}})
+              }
+              return Response.json({choices:[]})
+            }}
+          }}
+        })
+    "#
+        .replace("ROOT", &json!(home).to_string())
+        .replace("ADDRESS", &address.to_string()),
+    )
+    .unwrap();
+    let path = source.to_str().unwrap();
+    let review = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "demo",
+            path,
+            "--sha256",
+            review["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    let config = home.join(".config/magpie-rust");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            config.join("plugin-host.lock"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    cli(home, &["host", "enable", "--name", "demo"]).await;
+    let files = || {
+        config
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let initial = files();
+    for slot in ["demo#__proto__", "demo#constructor", "demo#prototype"] {
+        let result = command(home)
+            .args([
+                "plugin",
+                "host",
+                "login",
+                "--name",
+                "demo",
+                "--provider",
+                "demo",
+                "--account",
+                slot,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(files(), initial);
+    }
+    let account = |action: &str, slot: &str| {
+        let args = [action.to_string(), slot.to_string()];
+        async move {
+            cli(
+                home,
+                &[
+                    "host",
+                    &args[0],
+                    "--name",
+                    "demo",
+                    "--provider",
+                    "demo",
+                    "--account",
+                    &args[1],
+                ],
+            )
+            .await
+        }
+    };
+    account("login", "demo").await;
+    let file = files()
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("plugin-auth-")
+                && p.extension().is_some_and(|e| e == "json")
+        })
+        .unwrap();
+    let read = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    let original = read();
+    let reset = |due: bool| {
+        let mut data = original.clone();
+        if due {
+            data["accounts"]["demo"]["expires"] = json!(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+                    + 30000
+            )
+        }
+        fs::write(&file, data.to_string()).unwrap();
+        rotations.store(0, Ordering::SeqCst);
+    };
+    let mut children = Vec::new();
+    let mut gateways = Vec::new();
+    for _ in 0..2 {
+        let mut gateway = command(home);
+        gateway.args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--duplicate-window-ms",
+            "0",
+        ]);
+        let (child, addr) = start(gateway, "address").await;
+        children.push(child);
+        gateways.push(format!("http://{addr}/v1"));
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let post = |index: usize, slot: &str, user: &str| {
+        client
+            .post(format!("{}/chat/completions", gateways[index]))
+            .json(
+                &json!({"model":format!("plugin/demo/demo/echo@{slot}"),"messages":[],"user":user}),
+            )
+            .send()
+    };
+    for same in [false, true] {
+        reset(false);
+        let replies = join_all(
+            (0..8).map(|i| post(0, "demo", &format!("write-{}", if same { 0 } else { i }))),
+        )
+        .await;
+        for reply in replies {
+            assert_eq!(reply.unwrap().status(), 200);
+        }
+        assert!(
+            read()["accounts"]["demo"]["access"]
+                .as_str()
+                .unwrap()
+                .starts_with("write-")
+        );
+    }
+    for processes in [1, 2] {
+        reset(true);
+        for reply in join_all((0..8).map(|i| post(i % processes, "demo", "stale"))).await {
+            assert_eq!(reply.unwrap().status(), 200);
+        }
+        assert_eq!(rotations.load(Ordering::SeqCst), 1);
+    }
+    reset(true);
+    for reply in
+        join_all((0..4).map(|i| client.get(format!("{}/models", gateways[i % 2])).send())).await
+    {
+        let catalog: Value = reply.unwrap().json().await.unwrap();
+        assert!(
+            catalog["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "plugin/demo/demo/echo")
+        );
+    }
+    assert_eq!(rotations.load(Ordering::SeqCst), 1);
+    reset(true);
+    failing.store(true, Ordering::SeqCst);
+    let before = fs::read(&file).unwrap();
+    assert_eq!(
+        client
+            .get(format!("{}/models", gateways[0]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        502
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
+    for proactive in [false, true] {
+        reset(proactive);
+        failing.store(true, Ordering::SeqCst);
+        let before = fs::read(&file).unwrap();
+        for i in 0..2 {
+            assert_eq!(post(i, "demo", "stale").await.unwrap().status(), 502);
+            assert_eq!(fs::read(&file).unwrap(), before);
+        }
+        assert_eq!(rotations.load(Ordering::SeqCst), 2);
+        failing.store(false, Ordering::SeqCst);
+        for reply in join_all((0..8).map(|i| post(i % 2, "demo", "stale"))).await {
+            assert_eq!(reply.unwrap().status(), 200);
+        }
+        assert_eq!(rotations.load(Ordering::SeqCst), 3);
+        assert_eq!(read()["accounts"]["demo"]["refresh"], "new");
+    }
+    for relogin in [false, true] {
+        let pending = tokio::spawn(post(0, "demo", "hold"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !home.join("waiting").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await
+            }
+        })
+        .await
+        .unwrap();
+        account("logout", "demo").await;
+        if relogin {
+            account("login", "demo").await;
+        }
+        fs::write(home.join("release"), "").unwrap();
+        assert_eq!(pending.await.unwrap().unwrap().status(), 401);
+        if relogin {
+            assert_eq!(read()["accounts"]["demo"]["access"], "original");
+        } else {
+            assert!(!file.exists());
+            account("login", "demo").await;
+        }
+        fs::remove_file(home.join("waiting")).unwrap();
+        fs::remove_file(home.join("release")).unwrap();
+    }
+    let slots = ["demo", "demo#2", "demo#3", "demo#4"];
+    for slot in &slots[1..] {
+        account("login", slot).await;
+    }
+    for reply in join_all(slots.iter().map(|slot| post(0, slot, "stale"))).await {
+        assert_eq!(reply.unwrap().status(), 200);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut locks = vec![config.join("plugin-host.lock"), file.with_extension("lock")];
+        for slot in slots {
+            locks.push(
+                config
+                    .join(read()["profiles"][slot]["profile"].as_str().unwrap())
+                    .join(".rotation.lock"),
+            );
+        }
+        for lock in locks {
+            assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+    for slot in slots {
+        account("logout", slot).await;
+    }
+    let remaining = files();
+    assert!(!remaining.iter().any(|p| {
+        p.extension().is_some_and(|e| e == "refresh")
+            || p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("oauth-")
+    }));
+    eprintln!(
+        "after logout: {:?}",
+        remaining
+            .iter()
+            .map(|p| p.file_name().unwrap())
+            .collect::<Vec<_>>()
     );
     server.abort();
 }

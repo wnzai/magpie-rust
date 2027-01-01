@@ -124,7 +124,14 @@ impl Host {
         let (current, mut request) = self.request()?;
         let deadline = Instant::now() + Duration::from_secs(self.options.timeout);
         let data = timeout_at(deadline, async {
-            super::oauth::wait_for_rotation(&mut request).await?;
+            super::oauth::renew(
+                &self.supervisor,
+                &self.options.plugin.name,
+                &current,
+                &mut request,
+                false,
+            )
+            .await?;
             self.supervisor
                 .call(&self.options.plugin.name, &current, "providers", &request)
                 .await?
@@ -345,7 +352,15 @@ impl ProviderCall<'_> {
             current,
             ..
         } = self;
-        super::oauth::wait_for_rotation(request).await?;
+        // Return a redacted 502 for a stalled renewal before the outer
+        // gateway header deadline turns the entire attempt into a 504.
+        let renew_deadline = self.deadline - Duration::from_millis(50);
+        let refreshed = timeout_at(
+            renew_deadline,
+            super::oauth::renew(supervisor, name, current, request, false),
+        )
+        .await
+        .map_err(|_| FAILED)??;
         loop {
             let mut call = supervisor.call(name, current, "fetch", request).await?;
             let mut reply = call.receive().await?;
@@ -358,10 +373,7 @@ impl ProviderCall<'_> {
             if status != 401 || !request["session"].is_object() {
                 return Ok((call, head, status));
             }
-            if request["retried"] == true
-                || head["refreshed"] == true
-                || registration(name)? != **current
-            {
+            if request["retried"] == true || refreshed || registration(name)? != **current {
                 return Err(super::oauth::LOGIN);
             }
             drop(call);
@@ -369,22 +381,12 @@ impl ProviderCall<'_> {
             if !head["updatedAuth"].is_null() {
                 request["session"]["auth"] = head["updatedAuth"].clone();
             }
-            if let Some(_guard) = super::oauth::stale(request).await? {
-                let params = json!({
-                    "provider":request["provider"],"account":request["account"],
-                    "session":request["session"],"alias":name,"refreshOnly":true
-                });
-                let refreshed = supervisor
-                    .call(name, current, "providers", &params)
-                    .await?
-                    .receive()
-                    .await?;
-                if refreshed["updatedAuth"].is_null() {
-                    return Err(super::oauth::LOGIN);
-                }
-                super::oauth::update(request, &refreshed["updatedAuth"])?;
-                request["session"]["auth"] = refreshed["updatedAuth"].clone();
-            }
+            timeout_at(
+                renew_deadline,
+                super::oauth::renew(supervisor, name, current, request, true),
+            )
+            .await
+            .map_err(|_| FAILED)??;
             request["retried"] = json!(true);
         }
     }

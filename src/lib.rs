@@ -4521,10 +4521,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         {
             state.plugins.models().await
         } else {
-            Vec::new()
+            Ok(Vec::new())
         };
         if let Some(resp) = models_list_response(
-            &direct,
+            direct.as_deref().unwrap_or_default(),
             &reg_snap,
             explicit_agent.as_deref(),
             &parts.headers,
@@ -4532,6 +4532,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         ) {
             log(route, StatusCode::OK, 0, 0, None);
             return resp;
+        }
+        if let Err(response) = direct {
+            return response;
         }
     }
     let raw_path = parts

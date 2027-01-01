@@ -147,6 +147,28 @@ async function chatHeaders(hooks, headers, caller, model, info, options) {
 
 export async function provider(hooks, request, signal) {
   const id = request.provider
+  const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
+  if (request.session && !loader) throw Error("missing provider auth")
+  if (request.refreshPolicy) {
+    if (typeof loader?.refresh !== "function") return {}
+    const lead = loader.refreshLead
+    return { lead: Number.isFinite(lead) ? Math.trunc(Math.max(0, Math.min(lead, 86400000))) : 60000 }
+  }
+  // Only Rust's locked rotation RPC may spend a refresh token.
+  if (request.refreshOnly) {
+    const saved = request.session.auth
+    if (typeof loader?.refresh !== "function") return { loginRequired: true }
+    try {
+      const fields = await loader.refresh(structuredClone(saved), id)
+      if (fields?.signIn === "expired") return { loginRequired: true }
+      if (!fields || typeof fields.access !== "string" || !fields.access ||
+          (fields.expires > 0 && fields.expires <= Date.now())) throw Error()
+      return { updatedAuth: { ...saved, ...fields, expires: fields.expires ?? 0, type: "oauth" } }
+    } catch (error) {
+      if (error?.signIn === "expired") return { loginRequired: true }
+      throw Error("refresh unavailable")
+    }
+  }
   const config = { provider: {} }
   for (const hook of hooks) {
     if (typeof hook?.config === "function") await hook.config(config)
@@ -158,31 +180,6 @@ export async function provider(hooks, request, signal) {
   const declaration = config.provider[id]
   const modelHooks = hooks.filter(h => h?.provider?.id === id)
   if (!declaration && !modelHooks.length) throw Error("unknown provider")
-  const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
-  if (request.session && !loader) throw Error("missing provider auth")
-  let refreshed = false
-  const saved = request.session?.auth
-  const lead = Number.isFinite(loader?.refreshLead) ? Math.max(0, Math.min(loader.refreshLead, 86400000)) : 60000
-  if (!request.retried && saved?.type === "oauth" && saved.expires > 0 && saved.expires <= Date.now() + lead && typeof loader.refresh === "function") {
-    try {
-      const fields = await loader.refresh(structuredClone(saved), id)
-      if (!fields && saved.expires <= Date.now()) return { loginRequired: true }
-      if (fields) {
-        if (typeof fields.access !== "string" || !fields.access || (fields.expires > 0 && fields.expires <= Date.now())) {
-          return { loginRequired: true }
-        }
-        request.session.auth = { ...saved, ...fields, expires: fields.expires ?? 0, type: "oauth" }
-        request.updatedAuth = request.session.auth
-        refreshed = true
-      }
-    } catch (error) {
-      // A transient rotation failure should not tell the user to discard a
-      // still-valid refresh token. Never include vendor diagnostics.
-      if (request.refreshOnly && error?.signIn !== "expired") throw Error("refresh unavailable")
-      return { loginRequired: true }
-    }
-  }
-  if (request.refreshOnly) return request.updatedAuth ? { updatedAuth: request.updatedAuth } : { loginRequired: true }
   const auth = request.session?.auth ?? (request.key ? { type: "api", key: request.key } : undefined)
   const info = { name: id, options: {}, models: {}, ...declaration, id, source: "config" }
   for (const hook of modelHooks) {
@@ -269,5 +266,5 @@ export async function provider(hooks, request, signal) {
   })
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
   const queueWaiting = await workbuddyQueueSignal(response, id)
-  return { head: { status: response.status, type, queueWaiting, refreshed, updatedAuth: request.updatedAuth }, response }
+  return { head: { status: response.status, type, queueWaiting, updatedAuth: request.updatedAuth }, response }
 }

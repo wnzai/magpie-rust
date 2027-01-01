@@ -138,9 +138,11 @@ struct Accounts {
 
 pub(super) fn valid_slot(provider: &str, slot: &str) -> bool {
     slot == provider
-        || slot
-            .split_once('#')
-            .is_some_and(|(id, s)| id == provider && super::super::safe_name(s))
+        || slot.split_once('#').is_some_and(|(id, s)| {
+            id == provider
+                && !matches!(s, "__proto__" | "constructor" | "prototype")
+                && super::super::safe_name(s)
+        })
 }
 
 impl Accounts {
@@ -174,22 +176,10 @@ impl Accounts {
     }
 }
 
-fn lock_file(lock: &Path) -> Result<fs::File> {
-    if lock.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
-        return Err(STORAGE);
-    }
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock)
-        .map_err(|_| STORAGE)
-}
-
 // Migration and per-slot compare-and-swap share one short file lock. A
 // concurrent update to a different account is retained on every write.
 fn locked(file: &Path, provider: &str) -> Result<(fs::File, Accounts)> {
-    let guard = lock_file(&file.with_extension("lock"))?;
+    let guard = super::private_lock(&file.with_extension("lock")).map_err(|_| STORAGE)?;
     fs2::FileExt::lock_exclusive(&guard).map_err(|_| STORAGE)?;
     let mut db = Accounts {
         version: 2,
@@ -276,13 +266,48 @@ pub(super) fn update(request: &Value, auth: &Value) -> Result<()> {
         return Err(LOGIN);
     }
     let file = path(request["alias"].as_str().ok_or(STORAGE)?, provider)?;
-    let mut next = before.clone();
-    next["auth"] = auth.clone();
-    save(&file, provider, slot, Some(before), Some(next))
+    let (_guard, mut db) = locked(&file, provider)?;
+    let mut current = db.entry(slot).ok_or(LOGIN)?;
+    if !should_write(before, &current, auth)? {
+        return Ok(());
+    }
+    current["auth"] = auth.clone();
+    db.put(slot, current)?;
+    db.write(&file, false)
 }
 
-async fn rotation_lock(file: &Path, slot: &str) -> Result<fs::File> {
-    let guard = lock_file(&file.with_extension(format!("{}.refresh", hash_key_hex(slot))))?;
+fn same_session(before: &Value, current: &Value) -> Result<()> {
+    if before["profile"] != current["profile"] || before["digest"] != current["digest"] {
+        return Err(LOGIN);
+    }
+    Ok(())
+}
+
+// Login/logout use strict CAS. Loader writes can race within a login, but
+// must not undo a concurrent OAuth extension or revive a retired profile.
+fn should_write(before: &Value, current: &Value, updated: &Value) -> Result<bool> {
+    same_session(before, current)?;
+    let saved = &current["auth"];
+    if saved == updated {
+        return Ok(false);
+    }
+    if saved != &before["auth"]
+        && saved["type"] == "oauth"
+        && updated["type"] == "oauth"
+        && let (Some(disk), Some(next)) = (saved["expires"].as_u64(), updated["expires"].as_u64())
+        && disk > next
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+// The immutable profile ID is the lifetime of this lease. Logout removes
+// the database entry before deleting the directory. A new login gets a
+// different directory, and old waiters must revalidate after locking.
+async fn rotation_lock(request: &Value) -> Result<fs::File> {
+    let dir = profile(request)?.ok_or(LOGIN)?;
+    let guard = super::private_lock(&dir.join(".rotation.lock")).map_err(|_| STORAGE)?;
     loop {
         match fs2::FileExt::try_lock_exclusive(&guard) {
             Ok(()) => break,
@@ -295,56 +320,90 @@ async fn rotation_lock(file: &Path, slot: &str) -> Result<fs::File> {
     Ok(guard)
 }
 
-// A new request may see the expired marker while a rejected token is
-// being rotated. Wait for that writer before attempting proactive refresh.
-pub(super) async fn wait_for_rotation(request: &mut Value) -> Result<()> {
-    if request["session"]["auth"]["expires"] != 1 {
-        return Ok(());
-    }
-    let provider = request["provider"].as_str().ok_or(LOGIN)?;
-    let slot = request["account"].as_str().ok_or(LOGIN)?;
-    let file = path(request["alias"].as_str().ok_or(LOGIN)?, provider)?;
-    let _guard = rotation_lock(&file, slot).await?;
-    let current = locked(&file, provider)?.1.entry(slot).ok_or(LOGIN)?;
-    if current["profile"] != request["session"]["profile"]
-        || current["digest"] != request["session"]["digest"]
-    {
-        return Err(LOGIN);
-    }
-    request["session"] = current;
-    Ok(())
+fn due(auth: &Value, lead: u64) -> bool {
+    auth["expires"]
+        .as_u64()
+        .is_some_and(|t| t > 0 && u128::from(t) <= crate::share::now_unix_ms() + u128::from(lead))
 }
 
-// Only one process may rotate a rejected token. Do not hold the database
-// lock across Bun I/O: logout and updates to other slots must remain possible.
-pub(super) async fn stale(request: &mut Value) -> Result<Option<fs::File>> {
-    let name = request["alias"].as_str().ok_or(LOGIN)?;
+/// Serialize both proactive and reactive exchanges, never the inference
+/// request. Only a successful refresh may change the stored credential.
+pub(super) async fn renew(
+    supervisor: &super::supervisor::PluginSupervisor,
+    name: &str,
+    current: &super::Registration,
+    request: &mut Value,
+    forced: bool,
+) -> Result<bool> {
+    let auth = &request["session"]["auth"];
+    if auth["type"] != "oauth" || auth["refresh"].as_str().is_none_or(str::is_empty) {
+        return if forced { Err(LOGIN) } else { Ok(false) };
+    }
+    if !forced && !due(auth, 86_400_000) {
+        return Ok(false);
+    }
     let provider = request["provider"].as_str().ok_or(LOGIN)?;
     let slot = request["account"].as_str().ok_or(LOGIN)?;
-    let before = &request["session"];
-    if before["auth"]["type"] != "oauth"
-        || before["auth"]["refresh"].as_str().is_none_or(str::is_empty)
-    {
+    let mut params =
+        json!({"alias":name,"account":slot,"provider":provider,"session":request["session"]});
+    let lead = if forced {
+        0
+    } else {
+        params["refreshPolicy"] = json!(true);
+        let policy = supervisor
+            .call(name, current, "providers", &params)
+            .await?
+            .receive()
+            .await?;
+        let Some(lead) = policy["lead"].as_u64() else {
+            return Ok(false);
+        };
+        if !due(auth, lead) {
+            return Ok(false);
+        }
+        params["refreshPolicy"] = json!(false);
+        lead
+    };
+    let _guard = rotation_lock(request).await?;
+    let disk = locked(&path(name, provider)?, provider)?
+        .1
+        .entry(slot)
+        .ok_or(LOGIN)?;
+    same_session(&request["session"], &disk)?;
+    let latest = &disk["auth"];
+    let changed = latest["access"] != auth["access"] || latest["refresh"] != auth["refresh"];
+    let reuse = if forced {
+        changed
+    } else {
+        !due(latest, lead) || (changed && !due(latest, 0))
+    };
+    request["session"] = disk;
+    if reuse {
+        return Ok(false);
+    }
+    if registration(name)? != *current {
         return Err(LOGIN);
     }
-    let file = path(name, provider)?;
-    let guard = rotation_lock(&file, slot).await?;
-    let current = locked(&file, provider)?.1.entry(slot).ok_or(LOGIN)?;
-    if current["profile"] != before["profile"] || current["digest"] != before["digest"] {
+    params["session"] = request["session"].clone();
+    params["refreshOnly"] = json!(true);
+    if forced {
+        params["session"]["auth"]["expires"] = json!(1);
+    }
+    let reply = supervisor
+        .call(name, current, "providers", &params)
+        .await?
+        .receive()
+        .await?;
+    if reply["loginRequired"] == true {
         return Err(LOGIN);
     }
-    if current["auth"]["access"] != before["auth"]["access"]
-        || current["auth"]["refresh"] != before["auth"]["refresh"]
-    {
-        request["session"] = current;
-        return Ok(None);
+    let updated = &reply["updatedAuth"];
+    if updated.is_null() {
+        return Err(super::supervisor::FAILED);
     }
-    let mut expired = current["auth"].clone();
-    expired["expires"] = json!(1);
-    request["session"] = current;
-    update(request, &expired)?;
-    request["session"]["auth"] = expired;
-    Ok(Some(guard))
+    update(request, updated)?;
+    request["session"]["auth"] = updated.clone();
+    Ok(true)
 }
 
 fn summary(entry: Option<&Value>) -> Value {
@@ -633,4 +692,48 @@ pub(super) async fn login(args: Login) -> Result<Value> {
         fs::remove_dir_all(profile_dir(&file, &old)?).map_err(|_| STORAGE)?;
     }
     Ok(summary(Some(&entry)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_updates_preserve_freshness_and_session_identity() {
+        let before = json!({"profile":"oauth-a","digest":"d","auth":{"type":"oauth","expires":10}});
+        let mut disk = before.clone();
+        disk["auth"] = json!({"type":"oauth","expires":30,"access":"new"});
+        assert!(!should_write(&before, &disk, &disk["auth"]).unwrap());
+        assert!(!should_write(&before, &disk, &json!({"type":"oauth","expires":20})).unwrap());
+        assert!(
+            should_write(
+                &before,
+                &disk,
+                &json!({"type":"oauth","expires":30,"access":"different"})
+            )
+            .unwrap()
+        );
+        assert!(should_write(&before, &disk, &json!({"type":"api","key":"different"})).unwrap());
+        for key in ["profile", "digest"] {
+            let mut replaced = disk.clone();
+            replaced[key] = json!("other");
+            assert_eq!(should_write(&before, &replaced, &disk["auth"]), Err(LOGIN));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_lock_repairs_only_regular_owned_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("existing");
+        fs::write(&file, "").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("link");
+        symlink(&file, &link).unwrap();
+        assert!(super::super::private_lock(&link).is_err());
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+        super::super::private_lock(&file).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }

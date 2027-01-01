@@ -1329,17 +1329,7 @@ fn verify(kind: Adapter) -> Result<(), String> {
 // Keep state keyed to the client home, even if XDG_CONFIG_HOME later changes.
 fn lock(home: &Path, id: &str) -> Result<fs::File, String> {
     let path = home.join(format!(".magpie-rust-{id}.lock"));
-    let mut options = fs::OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
-        return Err(IO.into());
-    }
-    let file = options.open(path).map_err(|_| IO)?;
+    let file = super::private_lock(&path).map_err(|_| IO)?;
     fs2::FileExt::lock_exclusive(&file).map_err(|_| IO)?;
     Ok(file)
 }

@@ -125,6 +125,7 @@ impl Direct {
             .providers(name, &current, &json!({"discover":true}))
             .await?;
         let mut models = Vec::new();
+        let mut renewal_error = None;
         for provider in ids["providers"]
             .as_array()
             .ok_or(FAILED)?
@@ -145,7 +146,14 @@ impl Direct {
             {
                 continue;
             }
-            if oauth::wait_for_rotation(&mut request).await.is_err() {
+            if let Err(reason) =
+                oauth::renew(&self.supervisor, name, &current, &mut request, false).await
+            {
+                renewal_error = Some(if reason == oauth::LOGIN {
+                    reason
+                } else {
+                    "refresh unavailable"
+                });
                 continue;
             }
             let Ok(data) = self.providers(name, &current, &request).await else {
@@ -160,25 +168,44 @@ impl Direct {
                 }
             }
         }
+        if models.is_empty()
+            && let Some(error) = renewal_error
+        {
+            return Err(error);
+        }
         Ok(models)
     }
 
-    pub(crate) async fn models(&self) -> Vec<String> {
+    // Keep healthy providers visible. If renewal blocked the only catalog,
+    // return the same redacted status as the generation path.
+    pub(crate) async fn models(&self) -> std::result::Result<Vec<String>, Response> {
         use futures_util::{StreamExt, stream};
-        stream::iter(enabled())
-            .map(|(name, _)| async move {
-                timeout(Duration::from_secs(30), self.discover(&name))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default()
-            })
-            .buffered(4)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+        let mut catalogs =
+            stream::iter(enabled())
+                .map(|(name, _)| async move {
+                    timeout(Duration::from_secs(30), self.discover(&name)).await
+                })
+                .buffered(4);
+        let mut models = Vec::new();
+        let mut failure = None;
+        while let Some(result) = catalogs.next().await {
+            match result {
+                Ok(Ok(rows)) => models.extend(rows),
+                Ok(Err(oauth::LOGIN)) => {
+                    failure.get_or_insert_with(login_required);
+                }
+                Ok(Err("refresh unavailable")) | Err(_) => {
+                    failure = Some(StatusCode::BAD_GATEWAY.into_response())
+                }
+                _ => {}
+            }
+        }
+        if models.is_empty()
+            && let Some(response) = failure
+        {
+            return Err(response);
+        }
+        Ok(models)
     }
 
     async fn generate(

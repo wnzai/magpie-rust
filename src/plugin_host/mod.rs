@@ -349,6 +349,46 @@ fn load(path: &Path) -> Result<Registry> {
     Ok(entries)
 }
 
+// Repair legacy lock modes through the verified descriptor only. Never
+// chmod a symlink, hard link, or a file belonging to another user.
+fn private_lock(path: &Path) -> std::io::Result<fs::File> {
+    let invalid = || std::io::Error::other("unsafe plugin lock");
+    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return Err(invalid());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let named = path.symlink_metadata()?;
+        // SAFETY: geteuid only reads the process's effective user ID.
+        if !named.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || (named.dev(), named.ino()) != (meta.dev(), meta.ino())
+        {
+            return Err(invalid());
+        }
+        if meta.mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
 fn edit(path: &Path, command: Command) -> Result<Value> {
     if let Command::Update { accept: None, .. } | Command::Rollback { accept: None, .. } = &command
     {
@@ -356,15 +396,7 @@ fn edit(path: &Path, command: Command) -> Result<Value> {
     }
     fs::create_dir_all(path.parent().ok_or(BAD_STATE)?).map_err(|_| BAD_STATE)?;
     let lock = path.with_extension("lock");
-    if lock.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
-        return Err(BAD_STATE);
-    }
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock)
-        .map_err(|_| BAD_STATE)?;
+    let file = private_lock(&lock).map_err(|_| BAD_STATE)?;
     fs2::FileExt::lock_exclusive(&file).map_err(|_| BAD_STATE)?;
     let before = load(path)?;
     let mut entries = before.clone();
