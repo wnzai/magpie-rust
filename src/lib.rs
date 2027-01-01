@@ -8882,6 +8882,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             if let Some(turn) = pending_responses_turn {
                 report = report.with_session_capture(Arc::clone(&state.sessions), turn);
             }
+            if wrapped_error {
+                report.mark_wrapped_error();
+            }
             // Account for the complete upstream body before awaiting a hook or handing
             // the response to a client that can disconnect at any time.
             report.observe(&usage::Chunk {

@@ -456,6 +456,8 @@ macro_rules! usage_event_fields {
         #[derive(Deserialize)]
         struct LedgerRow {
             #[serde(default)]
+            failure_reason: Option<String>,
+            #[serde(default)]
             usage_unknown_reason: Option<String>,
             #[serde(default)]
             observed_usage: Option<ObservedUsage>,
@@ -471,6 +473,7 @@ macro_rules! usage_event_fields {
         impl From<LedgerRow> for LedgerEvent {
             fn from(row: LedgerRow) -> Self {
                 Self {
+                    failure_reason: row.failure_reason,
                     usage_unknown_reason: row.usage_unknown_reason,
                     observed_usage: row.observed_usage,
                     usage_reported: row.usage_reported,
@@ -538,6 +541,8 @@ fn is_zero(value: &u64) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "LedgerRow")]
 pub(crate) struct LedgerEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_unknown_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1826,6 +1831,14 @@ pub struct UsageLedger {
     persistence_degraded: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionPolicy {
+    Normal,
+    ReportedOnly,
+    Failover,
+    WrappedError,
+}
+
 impl UsageLedger {
     /// Opens the usage ledger and returns an actionable error if disk persistence
     /// was configured (`Some(dir)` and usable) but the background flusher thread
@@ -2089,7 +2102,15 @@ impl UsageLedger {
         status: u16,
         tokens: crate::usage::Tokens,
     ) {
-        self.record_completion_with_policy(ctx, status, true, 0, tokens, ctx.ttfb_ms, true, true);
+        self.record_completion_with_policy(
+            ctx,
+            status,
+            true,
+            0,
+            tokens,
+            ctx.ttfb_ms,
+            CompletionPolicy::Failover,
+        );
     }
 
     pub fn record_completion(
@@ -2158,8 +2179,7 @@ impl UsageLedger {
             output_bytes,
             tokens,
             duration_ms,
-            false,
-            false,
+            CompletionPolicy::Normal,
         )
     }
 
@@ -2180,8 +2200,25 @@ impl UsageLedger {
             output_bytes,
             tokens,
             Some(duration_ms),
+            CompletionPolicy::ReportedOnly,
+        )
+    }
+
+    pub(crate) fn record_wrapped_error(
+        &self,
+        ctx: &RecordContext,
+        output_bytes: u64,
+        tokens: crate::usage::Tokens,
+        duration_ms: f64,
+    ) -> RecordedUsage {
+        self.record_completion_with_policy(
+            ctx,
+            200,
             true,
-            false,
+            output_bytes,
+            tokens,
+            Some(duration_ms),
+            CompletionPolicy::WrappedError,
         )
     }
 
@@ -2194,9 +2231,10 @@ impl UsageLedger {
         output_bytes: u64,
         tokens: crate::usage::Tokens,
         duration_ms: Option<f64>,
-        reported_only: bool,
-        failover: bool,
+        policy: CompletionPolicy,
     ) -> RecordedUsage {
+        let reported_only = policy != CompletionPolicy::Normal;
+        let failover = policy == CompletionPolicy::Failover;
         let completed_ok = (200..300).contains(&status) && !failed;
         let estimate = completed_ok && !reported_only;
         let keep_reported = completed_ok || reported_only;
@@ -2283,6 +2321,8 @@ impl UsageLedger {
         let usage_reported = !tokens.is_empty();
         let usage_complete = keep_reported && tokens.usage_complete();
         self.record_event(LedgerEvent {
+            failure_reason: (policy == CompletionPolicy::WrappedError)
+                .then(|| "upstream_error_in_200".to_owned()),
             usage_unknown_reason: (!completed_ok && !usage_complete).then(|| {
                 tokens
                     .unknown_reason
@@ -3909,6 +3949,15 @@ fn resolve_quota_snapshot_and_health(
     };
 
     (selected, scan.burn_window, scan.today_totals, disk_health)
+}
+
+/// Doctor only needs persisted totals, without probing providers or exposing account names.
+pub(crate) fn doctor_usage_totals() -> Option<Bucket> {
+    let dir = ledger_dir()?;
+    let state = dir.join("usage-state.json");
+    let log = dir.join("usage.jsonl");
+    let totals = load_snapshot(Some(&state), Some(&log)).totals;
+    (totals.requests > 0).then_some(totals)
 }
 
 fn load_snapshot(state_path: Option<&Path>, jsonl_path: Option<&Path>) -> LedgerSnapshot {

@@ -1307,6 +1307,13 @@ fn format_human(data: &Value, mode: Option<bool>, clients_only: bool) -> String 
                         .unwrap_or("an unidentified listener.");
                     out.push_str(&format!("  ✗ Port {listen} is already in use by {owner}\n"));
                 }
+                let totals = &data["usage_ledger"]["totals"];
+                if let Some(requests) = totals["requests"].as_u64() {
+                    out.push_str(&format!(
+                        "  · Persisted usage: {requests} requests, {} successes, {} errors\n",
+                        totals["success"], totals["errors"]
+                    ));
+                }
                 if let Some(notice) = data["stale_cleanup_notice"].as_str() {
                     out.push_str(&format!("  · {notice}\n"));
                 }
@@ -2323,6 +2330,11 @@ pub(crate) fn report_with(
     if action.is_none() && !clients_only {
         let mut config_dir_writable = true;
         if !preview {
+            if let Some(totals) = crate::ledger::doctor_usage_totals() {
+                report["usage_ledger"] = json!({"totals": {
+                    "requests": totals.requests, "success": totals.success, "errors": totals.errors
+                }});
+            }
             let stale_cleanup = crate::background::cleanup_stale_runtime_state();
             if let Some(notice) = stale_cleanup.notice() {
                 report["stale_cleanup_notice"] = json!(notice);
