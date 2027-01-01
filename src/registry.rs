@@ -4739,5 +4739,9 @@ mod tests {
         let over_res = edit::editor_bytes_for_test(&path, &oversized);
         assert_eq!(over_res["error"], "providerInvalid");
         assert_eq!(fs::read_to_string(&path).unwrap(), raw_before);
+
+        // 6) `list` with unknown extra fields is rejected with providerInvalid.
+        let bad_list = edit::editor_for_test(&path, json!({ "action": "list", "extra": 1 }));
+        assert_eq!(bad_list["error"], "providerInvalid");
     }
 }

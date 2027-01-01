@@ -82,7 +82,7 @@ struct CreateSpec {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    List,
+    List {},
     Read {
         name: String,
     },
@@ -603,7 +603,7 @@ fn handle_at(path: &Path, request: Request) -> Result<Value> {
             let restart = update(path, &name, Some(&revision), patch)?;
             Ok(json!({"restart": restart}))
         }
-        Request::List | Request::Read { .. } => {
+        Request::List {} | Request::Read { .. } => {
             let _shared = path.parent().and_then(try_lock_shared_registry_dir);
             let (registry, document) = read(path)?;
             match request {

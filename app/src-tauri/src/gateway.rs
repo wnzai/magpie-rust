@@ -61,6 +61,8 @@ pub(crate) fn command(binary: &Path) -> Command {
     Command::new(binary)
 }
 
+const MAX_EDITOR_STDIN_BYTES: usize = 262_144;
+
 /// Use the CLI's registry lock and validation. Keep new keys out of process
 /// arguments and never forward raw sidecar errors or malformed output.
 pub fn provider_editor(
@@ -71,6 +73,14 @@ pub fn provider_editor(
     match request.get("action").and_then(serde_json::Value::as_str) {
         Some("create") => return create_provider(binary, config, request),
         Some("import_magpie") => return import_magpie(binary, config, request),
+        Some("list") => {
+            let Some(obj) = request.as_object() else {
+                return Err("providerInvalid".into());
+            };
+            if obj.keys().any(|k| k != "action") {
+                return Err("providerInvalid".into());
+            }
+        }
         _ => {}
     }
     provider_editor_stdin(binary, config, request)
@@ -81,6 +91,10 @@ fn provider_editor_stdin(
     config: &Path,
     request: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let body = request.to_string();
+    if body.len() > MAX_EDITOR_STDIN_BYTES {
+        return Err("providerInvalid".into());
+    }
     let mut child = command(binary)
         .env_remove("MAGPIE_RUST_HOME")
         .env("MAGPIE_RUST_CONFIG", config)
@@ -90,14 +104,19 @@ fn provider_editor_stdin(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "providerUnavailable")?;
-    let sent = child
-        .stdin
-        .take()
-        .is_some_and(|mut input| input.write_all(request.to_string().as_bytes()).is_ok());
+    let write_res = match child.stdin.take() {
+        Some(mut input) => input.write_all(body.as_bytes()),
+        None => Err(std::io::Error::other("missing stdin")),
+    };
     let output = child
         .wait_with_output()
         .map_err(|_| "providerUnavailable")?;
-    if !sent || !output.status.success() {
+    let write_ok = match write_res {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => true,
+        Err(_) => false,
+    };
+    if !write_ok || !output.status.success() {
         return Err("providerUnavailable".into());
     }
     let response: serde_json::Value =
@@ -333,6 +352,11 @@ fn import_magpie(
     let obj = request
         .as_object()
         .ok_or_else(|| "providerInvalid".to_owned())?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "action" | "dry_run") {
+            return Err("providerInvalid".into());
+        }
+    }
     let dry_run = match obj.get("dry_run") {
         None | Some(serde_json::Value::Null) => true,
         Some(serde_json::Value::Bool(b)) => *b,

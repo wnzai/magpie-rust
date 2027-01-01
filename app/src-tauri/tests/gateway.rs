@@ -1259,4 +1259,55 @@ fn provider_create_atomic_fault_regressions_against_real_cli() {
         !neg_reg.exists(),
         "non-array models must produce zero disk writes"
     );
+
+    // 6) 1 MiB valid JSON `create` returns providerInvalid (never BrokenPipe/providerUnavailable) with zero disk writes.
+    let huge_key = format!("sk-{}", "a".repeat(1024 * 1024));
+    let huge_create = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "create",
+            "preset": "deepseek",
+            "name": "huge-payload",
+            "api_key": huge_key,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(huge_create, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "1 MiB create payload must be rejected with zero disk writes"
+    );
+
+    // 7) `import_magpie` and `list` reject unknown extra fields with providerInvalid and zero disk writes.
+    let bad_import = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "import_magpie",
+            "dry_run": true,
+            "extra": 1,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_import, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "import_magpie with extra field must produce zero disk writes"
+    );
+
+    let bad_list = gateway::provider_editor(
+        &binary,
+        &neg_cfg,
+        &json!({
+            "action": "list",
+            "extra": 1,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad_list, "providerInvalid");
+    assert!(
+        !neg_reg.exists(),
+        "list with extra field must produce zero disk writes"
+    );
 }
