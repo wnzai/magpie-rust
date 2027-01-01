@@ -19,6 +19,8 @@
 //!    `output_tokens`, `disk_synced`, `dropped_events`).
 //!
 //! `MAGPIE_BENCH_BIN=<path>` runs the harness against another binary.
+//! `MAGPIE_BENCH_RATE=<req/s>` paces request starts so peak RSS can be
+//! compared at equal load instead of at each build's maximum throughput.
 //! `MAGPIE_BENCH_SCALE=<n>` multiplies each scenario's request count (default 1)
 //! so A/B runs last long enough for stable percentiles.
 
@@ -749,7 +751,17 @@ async fn run_scenario(
     let mut handles = Vec::with_capacity(total_requests);
     let t_start = Instant::now();
 
+    let rate: Option<f64> = std::env::var("MAGPIE_BENCH_RATE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&r: &f64| r > 0.0);
     for i in 0..total_requests {
+        if let Some(rate) = rate {
+            tokio::time::sleep_until(
+                tokio::time::Instant::from_std(t_start) + Duration::from_secs_f64(i as f64 / rate),
+            )
+            .await;
+        }
         let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
         let client = client.clone();
         let (path, body, chunks_count, expect_secret) = build_request(kind, i, &payloads);
