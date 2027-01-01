@@ -240,6 +240,10 @@ pub(crate) const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", 
 /// Opus 4.6 and Sonnet 4.6 think adaptively but have no `xhigh`, which
 /// arrived with Claude 4.7.
 const CLAUDE_46_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
+/// The six reasoning levels mapped to `budget_tokens` for older Claude and
+/// unknown models on Anthropic Messages (Codex-only levels such as `ultra`
+/// and `persistent` have no Anthropic equivalent and are rejected).
+const ANTHROPIC_BUDGET_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// How a Claude model takes a reasoning level on Anthropic Messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,39 +407,54 @@ pub(crate) fn publish_efforts(row: &mut Value, levels: &[impl Serialize]) {
     );
 }
 
-/// Publishes the adaptive effort levels of a Claude model on Anthropic
-/// Messages while respecting explicit catalog declarations: `reasoning: false`
-/// is never overridden, and an explicit level list is intersected with the
-/// levels Anthropic Messages accepts so neither narrower catalog caps nor
-/// Codex-only levels (such as `ultra`) are misrepresented.
-pub(crate) fn publish_adaptive_claude_efforts(
-    row: &mut Value,
-    levels: &[&str],
-    caps: Option<&ModelCaps>,
-) {
-    if let Some(caps) = caps {
-        if caps.reasoning == Some(false) {
-            return;
+fn publish_filtered_levels(row: &mut Value, supported: &[&str], declared: &[String]) {
+    let allowed: Vec<&str> = supported
+        .iter()
+        .copied()
+        .filter(|level| declared.iter().any(|d| d == level))
+        .collect();
+    if allowed.is_empty() {
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("reasoning_levels");
+            obj.remove("supported_reasoning_levels");
+            obj.insert("reasoning".into(), json!(false));
         }
-        if let Some(declared) = caps.levels.as_deref() {
-            let allowed: Vec<&str> = levels
-                .iter()
-                .copied()
-                .filter(|level| declared.iter().any(|d| d == level))
-                .collect();
-            if allowed.is_empty() {
-                if let Some(obj) = row.as_object_mut() {
-                    obj.remove("reasoning_levels");
-                    obj.remove("supported_reasoning_levels");
-                    obj.remove("reasoning");
-                }
+    } else {
+        publish_efforts(row, &allowed);
+    }
+}
+
+/// Publishes `/v1/models` reasoning levels for a model on an Anthropic
+/// Messages provider while respecting explicit catalog declarations:
+///
+/// * `reasoning: false` is never overridden;
+/// * adaptive Claudes (4.6+) publish their supported table levels, narrowed by
+///   any explicit catalog `levels` list (filtering out Codex-only levels such
+///   as `ultra` and unmappable `minimal`);
+/// * budget and unknown models filter any explicit catalog `levels` list to
+///   `ANTHROPIC_BUDGET_EFFORTS` so unmappable levels such as `ultra` are never
+///   advertised.
+///
+/// When filtering an explicit catalog `levels` list leaves no supported
+/// levels, level arrays are omitted and `reasoning` is marked `false`.
+pub(crate) fn publish_anthropic_efforts(row: &mut Value, model: &str, caps: Option<&ModelCaps>) {
+    if caps.is_some_and(|c| c.reasoning == Some(false)) {
+        return;
+    }
+    match claude_thinking(model) {
+        Some(ClaudeThinking::Adaptive(levels)) => {
+            if let Some(declared) = caps.and_then(|c| c.levels.as_deref()) {
+                publish_filtered_levels(row, levels, declared);
             } else {
-                publish_efforts(row, &allowed);
+                publish_efforts(row, levels);
             }
-            return;
+        }
+        Some(ClaudeThinking::Budget) | None => {
+            if let Some(declared) = caps.and_then(|c| c.levels.as_deref()) {
+                publish_filtered_levels(row, &ANTHROPIC_BUDGET_EFFORTS, declared);
+            }
         }
     }
-    publish_efforts(row, levels);
 }
 
 #[cfg(test)]
@@ -520,7 +539,7 @@ mod tests {
         let mut denied_row = json!({"id": "ant/claude-opus-5-5"});
         let denied = ModelCaps::from_row(&json!({"reasoning": false})).unwrap();
         denied.publish(&mut denied_row);
-        publish_adaptive_claude_efforts(&mut denied_row, &CLAUDE_EFFORTS, Some(&denied));
+        publish_anthropic_efforts(&mut denied_row, "claude-opus-5-5", Some(&denied));
         assert_eq!(denied_row["reasoning"], false);
         assert!(denied_row.get("reasoning_levels").is_none());
         assert!(denied_row.get("supported_reasoning_levels").is_none());
@@ -529,7 +548,7 @@ mod tests {
         let narrowed: ModelCaps =
             serde_json::from_value(json!({"levels": ["low", "high", "ultra"]})).unwrap();
         narrowed.publish(&mut narrowed_row);
-        publish_adaptive_claude_efforts(&mut narrowed_row, &CLAUDE_EFFORTS, Some(&narrowed));
+        publish_anthropic_efforts(&mut narrowed_row, "claude-opus-5-5", Some(&narrowed));
         assert_eq!(narrowed_row["reasoning_levels"], json!(["low", "high"]));
 
         let mut codex_row = json!({"id": "ant/claude-opus-5-5"});
@@ -538,28 +557,50 @@ mod tests {
         )
         .unwrap();
         codex.publish(&mut codex_row);
-        publish_adaptive_claude_efforts(&mut codex_row, &CLAUDE_EFFORTS, Some(&codex));
+        publish_anthropic_efforts(&mut codex_row, "claude-opus-5-5", Some(&codex));
         assert_eq!(codex_row["reasoning_levels"], json!(CLAUDE_EFFORTS));
 
-        let mut only_ultra_row = json!({"id": "ant/claude-opus-5-5"});
-        let only_ultra: ModelCaps = serde_json::from_value(json!({"levels": ["ultra"]})).unwrap();
-        only_ultra.publish(&mut only_ultra_row);
-        publish_adaptive_claude_efforts(&mut only_ultra_row, &CLAUDE_EFFORTS, Some(&only_ultra));
-        assert!(only_ultra_row.get("reasoning").is_none());
-        assert!(only_ultra_row.get("reasoning_levels").is_none());
-
         for spec in [
+            json!({"levels": ["ultra"]}),
             json!({"levels": ["minimal"]}),
             json!({"levels": ["minimal"], "reasoning": true}),
         ] {
             let mut row = json!({"id": "ant/claude-opus-5-5"});
             let caps: ModelCaps = serde_json::from_value(spec).unwrap();
             caps.publish(&mut row);
-            publish_adaptive_claude_efforts(&mut row, &CLAUDE_EFFORTS, Some(&caps));
-            assert!(row.get("reasoning").is_none());
+            publish_anthropic_efforts(&mut row, "claude-opus-5-5", Some(&caps));
+            assert_eq!(row["reasoning"], false);
             assert!(row.get("reasoning_levels").is_none());
             assert!(row.get("supported_reasoning_levels").is_none());
         }
+
+        // Budget and unknown models on Anthropic filter out unmappable levels
+        // such as `ultra`, keeping valid budget levels intact and marking
+        // `reasoning: false` if nothing mappable remains.
+        let mut budget_row = json!({"id": "ant/claude-3-7-sonnet"});
+        let budget_caps: ModelCaps =
+            serde_json::from_value(json!({"levels": ["low", "high", "ultra"]})).unwrap();
+        budget_caps.publish(&mut budget_row);
+        publish_anthropic_efforts(&mut budget_row, "claude-3-7-sonnet", Some(&budget_caps));
+        assert_eq!(budget_row["reasoning"], true);
+        assert_eq!(budget_row["reasoning_levels"], json!(["low", "high"]));
+
+        let mut unknown_row = json!({"id": "ant/unknown-model"});
+        let unknown_caps: ModelCaps =
+            serde_json::from_value(json!({"levels": ["minimal", "ultra"]})).unwrap();
+        unknown_caps.publish(&mut unknown_row);
+        publish_anthropic_efforts(&mut unknown_row, "unknown-model", Some(&unknown_caps));
+        assert_eq!(unknown_row["reasoning"], true);
+        assert_eq!(unknown_row["reasoning_levels"], json!(["minimal"]));
+
+        let mut unmappable_row = json!({"id": "ant/unknown-model"});
+        let unmappable_caps: ModelCaps =
+            serde_json::from_value(json!({"levels": ["ultra", "persistent"]})).unwrap();
+        unmappable_caps.publish(&mut unmappable_row);
+        publish_anthropic_efforts(&mut unmappable_row, "unknown-model", Some(&unmappable_caps));
+        assert_eq!(unmappable_row["reasoning"], false);
+        assert!(unmappable_row.get("reasoning_levels").is_none());
+        assert!(unmappable_row.get("supported_reasoning_levels").is_none());
     }
 
     #[test]

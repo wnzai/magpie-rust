@@ -537,11 +537,17 @@ async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
                 "claude-opus-5-5abc",
                 "claude-opus-4-7abc",
                 "claude-opus-5-5",
-                "claude-sonnet-4-7"
+                "claude-sonnet-4-7",
+                "claude-3-7-sonnet",
+                "unknown-model",
+                "ultra-only-model"
             ],
             "model_caps":{
                 "claude-opus-5-5":{"levels":["low","high"]},
-                "claude-sonnet-4-7":{"levels":["minimal"]}
+                "claude-sonnet-4-7":{"levels":["minimal"]},
+                "claude-3-7-sonnet":{"levels":["low","high","ultra"]},
+                "unknown-model":{"levels":["minimal","ultra"]},
+                "ultra-only-model":{"levels":["ultra"]}
             }}
     },"groups":{},"agent_routes":{}}));
     let client = reqwest::Client::new();
@@ -634,6 +640,51 @@ async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
         assert!(body.get("output_config").is_none(), "{model}");
     }
 
+    // Budget/unknown models with `ultra` in model_caps refuse `ultra` on both
+    // Responses and Chat while accepting their valid mapped levels (`high`/`minimal`).
+    for (model, ok_effort, expected_budget) in [
+        ("ant2/claude-3-7-sonnet", "high", 8192u64),
+        ("ant2/unknown-model", "minimal", 1024u64),
+    ] {
+        let resp_bad = client
+            .post(format!("http://{}/v1/responses", gw.addr))
+            .json(&json!({"model":model,"input":"hi","reasoning":{"effort":"ultra"}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), 400, "responses ultra {model}");
+        let chat_bad = client
+            .post(format!("http://{}/v1/chat/completions", gw.addr))
+            .json(&json!({"model":model,"max_tokens":16384,"reasoning_effort":"ultra","messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_bad.status(), 400, "chat ultra {model}");
+        assert!(take(&ant_log).is_empty());
+
+        let resp_ok = client
+            .post(format!("http://{}/v1/responses", gw.addr))
+            .json(&json!({"model":model,"input":"hi","reasoning":{"effort":ok_effort},"max_output_tokens":16384}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), 200, "responses {ok_effort} {model}");
+        let chat_ok = client
+            .post(format!("http://{}/v1/chat/completions", gw.addr))
+            .json(&json!({"model":model,"max_tokens":16384,"reasoning_effort":ok_effort,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_ok.status(), 200, "chat {ok_effort} {model}");
+        let seen = take(&ant_log);
+        assert_eq!(seen.len(), 2);
+        for req in seen {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["thinking"]["type"], "enabled");
+            assert_eq!(body["thinking"]["budget_tokens"], expected_budget);
+        }
+    }
+
     // `/v1/models` reflects explicit denials, narrower levels, and never advertises 5 levels for lookalikes.
     let catalog: Value = client
         .get(format!("http://{}/v1/models", gw.addr))
@@ -661,9 +712,21 @@ async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
         json!(["low", "high"])
     );
     let min_only = row("ant2/claude-sonnet-4-7");
-    assert!(min_only.get("reasoning").is_none());
+    assert_eq!(min_only["reasoning"], false);
     assert!(min_only.get("reasoning_levels").is_none());
     assert!(min_only.get("supported_reasoning_levels").is_none());
+    assert_eq!(
+        row("ant2/claude-3-7-sonnet")["reasoning_levels"],
+        json!(["low", "high"])
+    );
+    assert_eq!(
+        row("ant2/unknown-model")["reasoning_levels"],
+        json!(["minimal"])
+    );
+    let ultra_only = row("ant2/ultra-only-model");
+    assert_eq!(ultra_only["reasoning"], false);
+    assert!(ultra_only.get("reasoning_levels").is_none());
+    assert!(ultra_only.get("supported_reasoning_levels").is_none());
     for id in [
         "ant2/notclaude-4-7-sonnet",
         "ant2/magnum-opus-5-5",

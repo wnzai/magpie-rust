@@ -3737,17 +3737,16 @@ pub(crate) fn model_catalog(
         if let Some(caps) = caps {
             caps.publish(row);
         }
-        // An adaptive Claude on Anthropic Messages lists the levels it takes,
-        // respecting explicit catalog denials and narrower level lists while
-        // filtering out Codex-only levels (such as `ultra`).
-        if let Some(model_caps::ClaudeThinking::Adaptive(levels)) =
-            model_caps::claude_thinking(model)
-            && reg
-                .providers
-                .get(provider)
-                .is_some_and(|p| p.protocol == registry::Protocol::Anthropic)
+        // On Anthropic Messages, filter advertised levels to those the
+        // gateway can actually map (adaptive table levels for Claude 4.6+,
+        // budget levels for older/unknown models) while respecting explicit
+        // catalog denials and narrower level lists.
+        if reg
+            .providers
+            .get(provider)
+            .is_some_and(|p| p.protocol == registry::Protocol::Anthropic)
         {
-            model_caps::publish_adaptive_claude_efforts(row, levels, caps);
+            model_caps::publish_anthropic_efforts(row, model, caps);
         }
     };
     if anthropic {
