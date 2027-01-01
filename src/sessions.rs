@@ -143,6 +143,8 @@ struct StoredResponse {
     previous_response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history_items: Vec<Item>,
     input_items: Vec<Item>,
     output_items: Vec<Item>,
     created_unix_ms: u128,
@@ -195,13 +197,17 @@ pub struct SessionStore {
     inner: Mutex<PersistedSessions>,
 }
 
-// A request holds only identities, never a second copy of the historical payload.
-// A live reference protects a slow turn against TTL pruning, but does not make
-// expired history readable by new requests or bypass the store's capacity cap.
+// A request holds identities for parent chains and, only when a conversation
+// view diverged from its response chain, an Arc-shared snapshot of the items
+// that turn actually read. A live reference protects a slow turn against TTL
+// pruning without making expired history readable by new requests or bypassing
+// the store's capacity cap.
 #[derive(Debug, Default, Clone)]
 struct HistoryAccess {
     ancestors: Vec<(String, Arc<()>)>,
     conversation: Option<Arc<()>>,
+    conversation_parent: Option<String>,
+    conversation_snapshot: Option<Vec<Item>>,
 }
 
 pub struct HistoryReader<'a> {
@@ -240,7 +246,19 @@ impl HistoryAccess {
             (None, None) => true,
             _ => false,
         };
+        let same_snapshot = match (&self.conversation_snapshot, &other.conversation_snapshot) {
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|(x, y)| Arc::ptr_eq(&x.value, &y.value))
+            }
+            (None, None) => true,
+            _ => false,
+        };
         same_conversation
+            && same_snapshot
+            && self.conversation_parent == other.conversation_parent
             && self.ancestors.len() == other.ancestors.len()
             && self
                 .ancestors
@@ -315,7 +333,12 @@ impl SessionStore {
             else {
                 break;
             };
-            if entry.input_items.iter().any(|i| matches(&i.value)) {
+            if entry
+                .history_items
+                .iter()
+                .chain(&entry.input_items)
+                .any(|i| matches(&i.value))
+            {
                 return true;
             }
             cursor = entry.previous_response_id.as_deref();
@@ -339,6 +362,44 @@ impl SessionStore {
         self.reader().expand_history(previous, conversation)
     }
 
+    fn conversation_parent_chain(
+        &self,
+        data: &PersistedSessions,
+        last_id: &str,
+        conv_items: &[Item],
+        now: u128,
+    ) -> Option<Vec<(String, Arc<()>)>> {
+        let mut ancestors = Vec::new();
+        let mut visited = HashSet::new();
+        let mut cursor = Some(last_id);
+        while let Some(id) = cursor {
+            if !visited.insert(id) || ancestors.len() >= MAX_CHAIN_DEPTH {
+                return None;
+            }
+            let entry = data
+                .responses
+                .get(id)
+                .filter(|r| self.live(r.last_access_unix_ms, now))?;
+            ancestors.push((id.to_owned(), Arc::clone(&entry.generation)));
+            cursor = entry.previous_response_id.as_deref();
+        }
+        let mut chain_items = ancestors.iter().rev().flat_map(|(id, _)| {
+            let entry = &data.responses[id];
+            entry
+                .history_items
+                .iter()
+                .chain(&entry.input_items)
+                .chain(&entry.output_items)
+        });
+        for expected in conv_items {
+            let actual = chain_items.next()?;
+            if !Arc::ptr_eq(&actual.value, &expected.value) && actual.value != expected.value {
+                return None;
+            }
+        }
+        chain_items.next().is_none().then_some(ancestors)
+    }
+
     fn read_history(
         &self,
         previous: Option<&str>,
@@ -357,6 +418,15 @@ impl SessionStore {
                 .filter(|c| self.live(c.last_access_unix_ms, now))
             {
                 access.conversation = Some(Arc::clone(&conv.generation));
+                if let Some(last_id) = conv.last_response_id.as_deref()
+                    && let Some(chain) =
+                        self.conversation_parent_chain(&data, last_id, &conv.items, now)
+                {
+                    access.ancestors = chain;
+                    access.conversation_parent = Some(last_id.to_owned());
+                } else if !conv.items.is_empty() {
+                    access.conversation_snapshot = Some(conv.items.clone());
+                }
                 return Ok((
                     conv.items.iter().map(|i| (*i.value).clone()).collect(),
                     access,
@@ -386,6 +456,7 @@ impl SessionStore {
         let mut items = Vec::new();
         for (id, _) in access.ancestors.iter().rev() {
             let entry = &data.responses[id];
+            items.extend(entry.history_items.iter().map(|i| (*i.value).clone()));
             items.extend(entry.input_items.iter().map(|i| (*i.value).clone()));
             items.extend(entry.output_items.iter().map(|i| (*i.value).clone()));
         }
@@ -484,15 +555,20 @@ impl SessionStore {
         }
         prune_expired(&mut guard, now, self.ttl_ms);
         if !turn.store_enabled {
-            self.persist(&mut guard);
+            // Keep parent LRU/TTL fresh in memory without rewriting persisted
+            // snapshots on disk for non-storing turns.
             return;
         }
 
         let response = StoredResponse {
             generation: Arc::default(),
             id: resp_id.to_owned(),
-            previous_response_id: turn.previous_response_id.clone(),
+            previous_response_id: turn
+                .previous_response_id
+                .clone()
+                .or_else(|| access.conversation_parent.clone()),
             conversation_id: turn.conversation_id.clone(),
+            history_items: access.conversation_snapshot.clone().unwrap_or_default(),
             input_items: turn.input_items.clone(),
             output_items: output_items.clone(),
             created_unix_ms: now,
@@ -697,7 +773,12 @@ fn prune_expired(state: &mut PersistedSessions, now: u128, ttl_ms: u128) {
 
 impl StoredResponse {
     fn json_bytes(&self) -> usize {
-        array_bytes(&self.input_items) + array_bytes(&self.output_items)
+        let history = if self.history_items.is_empty() {
+            0
+        } else {
+            array_bytes(&self.history_items)
+        };
+        history + array_bytes(&self.input_items) + array_bytes(&self.output_items)
     }
 
     fn bytes(&self) -> usize {
@@ -705,8 +786,9 @@ impl StoredResponse {
             + self.previous_response_id.as_ref().map_or(0, String::len)
             + self.conversation_id.as_ref().map_or(0, String::len)
             + self
-                .input_items
+                .history_items
                 .iter()
+                .chain(&self.input_items)
                 .chain(&self.output_items)
                 .map(|i| i.bytes)
                 .sum::<usize>()
@@ -915,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn non_storing_completion_persists_only_accessed_ancestors() {
+    fn non_storing_completion_does_not_rewrite_persisted_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sessions.json");
         let cfg = SessionConfig {
@@ -934,14 +1016,16 @@ mod tests {
             .unwrap();
             store.record_response(&turn, &json!({"id": id, "output": [msg_out(id)]}));
         }
-        // Backdate the snapshot without sleeps. Only the accessed chain should
-        // survive reopening with a shorter TTL.
+        // Backdate the snapshot without sleeps. A store=false child turn must
+        // keep the snapshot file bytes and mtime untouched on disk.
         let mut saved = load_persisted(&path).unwrap();
         let old = now_ms() - 120_000;
         for entry in saved.responses.values_mut() {
             entry.last_access_unix_ms = old;
         }
         write_persisted(&path, &saved).unwrap();
+        let before_bytes = fs::read(&path).unwrap();
+        let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
         let store = SessionStore::open(cfg.clone());
         let mut turn = capture_request_turn_from_value(&json!({
             "input": "private input", "store": false, "previous_response_id": "main"
@@ -950,19 +1034,35 @@ mod tests {
         let mut reader = store.reader();
         let expected = reader.expand_history(Some("main"), None).unwrap();
         reader.attach(&mut turn);
-        assert_eq!(
-            load_persisted(&path).unwrap().responses["root"].last_access_unix_ms,
-            old
-        );
+        std::thread::sleep(Duration::from_millis(20));
         let reply = json!({"id": "private", "output": [msg_out("private reply")]});
-        // A failed atomic write must not mark the refresh as persisted.
+        store.record_response(&turn, &reply);
+        assert_eq!(fs::read(&path).unwrap(), before_bytes);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+        assert_eq!(
+            store.expand_history(Some("private"), None),
+            Err(HistoryError::Missing)
+        );
+        assert_eq!(store.expand_history(Some("main"), None).unwrap(), expected);
+        assert!(store.inner.lock().unwrap().responses["root"].last_access_unix_ms > old);
+
+        // A failed atomic write on a storing turn sets persistence_failed and
+        // clears it once a later write succeeds.
+        let stored_turn = begin(
+            &store,
+            json!({"input": "stored child", "previous_response_id": "main"}),
+        );
+        let stored_reply = json!({"id": "stored_child", "output": [msg_out("ok")]});
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        store.record_response(&turn, &reply);
+        store.record_response(&stored_turn, &stored_reply);
         assert!(path.is_dir());
         assert_eq!(store.stats_json()["persistence_failed"], true);
         fs::remove_dir(&path).unwrap();
-        store.record_response(&turn, &reply);
+        store.record_response(&stored_turn, &stored_reply);
         assert_eq!(store.stats_json()["persistence_failed"], false);
         let stored = fs::read_to_string(&path).unwrap();
         assert!(!stored.contains("private"));
@@ -1056,12 +1156,25 @@ mod tests {
                 report.failed();
             }
         }
+        let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(fs::read(&path).unwrap(), before);
+        std::thread::sleep(Duration::from_millis(20));
         store.record_response(&success, &json!({"id":"private","output":[]}));
-        let disk = load_persisted(&path).unwrap();
-        assert_eq!(disk.responses["a"].last_access_unix_ms, old);
-        assert_eq!(disk.responses["aa"].last_access_unix_ms, old);
-        assert!(disk.responses["b"].last_access_unix_ms > old);
+        // Non-storing completion refreshes in-memory access without touching disk.
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            before_mtime
+        );
+        {
+            let mem = store.inner.lock().unwrap();
+            assert_eq!(mem.responses["a"].last_access_unix_ms, old);
+            assert_eq!(mem.responses["aa"].last_access_unix_ms, old);
+            assert!(mem.responses["b"].last_access_unix_ms > old);
+        }
+        // A later storing turn persists the refreshed timestamp for b while leaving aa expired.
+        let persist_trigger = begin(&store, json!({"input":"persist"}));
+        store.record_response(&persist_trigger, &json!({"id":"c","output":[]}));
         let restarted = SessionStore::open(SessionConfig {
             ttl: Duration::from_secs(60),
             persist_path: Some(path),
@@ -1145,14 +1258,86 @@ mod tests {
             store.inner.lock().unwrap().conversations["c"].last_access_unix_ms,
             old
         );
+        let before_bytes = fs::read(&path).unwrap();
+        let before_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
         store.record_response(
             &private,
             &json!({"id":"private","output":[msg_out("private")]}),
         );
+        assert_eq!(fs::read(&path).unwrap(), before_bytes);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            before_mtime
+        );
         let disk = load_persisted(&path).unwrap();
         assert_eq!(disk.conversations["c"].items.len(), 2);
-        assert!(disk.conversations["c"].last_access_unix_ms > old);
         assert!(!fs::read_to_string(&path).unwrap().contains("private"));
+        assert!(store.inner.lock().unwrap().conversations["c"].last_access_unix_ms > old);
+    }
+
+    #[test]
+    fn conversation_switch_to_previous_response_id_preserves_full_history_and_isolation() {
+        let store = SessionStore::open(SessionConfig::default());
+
+        let t1 = begin(&store, json!({"input": "one", "conversation": "abc"}));
+        store.record_response(&t1, &json!({"id": "resp_1", "output": [msg_out("R7")]}));
+
+        let t2 = begin(
+            &store,
+            json!({"input": "two", "conversation": {"id": "abc"}}),
+        );
+        store.record_response(&t2, &json!({"id": "resp_2", "output": [msg_out("R8")]}));
+
+        // Switching from conversation to previous_response_id keeps Turn 1 + Turn 2.
+        let h3 = store.expand_history(Some("resp_2"), None).unwrap();
+        let h3_text: Vec<&str> = h3
+            .iter()
+            .map(|item| item["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(h3_text, vec!["one", "R7", "two", "R8"]);
+        let t3 = begin(
+            &store,
+            json!({"input": "three", "previous_response_id": "resp_2"}),
+        );
+        store.record_response(&t3, &json!({"id": "resp_3", "output": [msg_out("R9")]}));
+
+        // Continuing the original conversation does not include the side branch.
+        let h4 = store.expand_history(None, Some("abc")).unwrap();
+        let h4_text: Vec<&str> = h4
+            .iter()
+            .map(|item| item["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(h4_text, vec!["one", "R7", "two", "R8"]);
+        let t4 = begin(&store, json!({"input": "four", "conversation": "abc"}));
+        store.record_response(&t4, &json!({"id": "resp_4", "output": [msg_out("R10")]}));
+
+        // Continuing the previous_response_id branch does not see later conversation writes.
+        let h5 = store.expand_history(Some("resp_3"), None).unwrap();
+        let h5_text: Vec<&str> = h5
+            .iter()
+            .map(|item| item["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(h5_text, vec!["one", "R7", "two", "R8", "three", "R9"]);
+
+        // Fallback snapshot path: even if an older response entry is removed while
+        // the conversation stays live, switching from a subsequent conversation turn
+        // to previous_response_id still preserves the full immutable history snapshot.
+        store.inner.lock().unwrap().responses.remove("resp_1");
+        let t6 = begin(&store, json!({"input": "six", "conversation": "abc"}));
+        store.record_response(&t6, &json!({"id": "resp_6", "output": [msg_out("R11")]}));
+        let t7 = begin(&store, json!({"input": "seven", "conversation": "abc"}));
+        store.record_response(&t7, &json!({"id": "resp_7", "output": [msg_out("R12")]}));
+
+        let h_from_6 = store.expand_history(Some("resp_6"), None).unwrap();
+        let h6_text: Vec<&str> = h_from_6
+            .iter()
+            .map(|item| item["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            h6_text,
+            vec!["one", "R7", "two", "R8", "four", "R10", "six", "R11"]
+        );
     }
 
     #[test]

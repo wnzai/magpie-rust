@@ -28,15 +28,29 @@ const SAVED_KEY: &str = "sk-magpie-p13-stateful-key";
 fn bun_command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
     let bun = std::env::var_os("MAGPIE_TEST_BUN").unwrap();
+    let bun_dir = Path::new(&bun).parent().unwrap();
     cmd.env_clear()
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("TMPDIR", home)
-        .env("PATH", Path::new(&bun).parent().unwrap())
         .args(["--home"])
         .arg(home)
         .kill_on_drop(true);
+    #[cfg(not(windows))]
+    cmd.env("PATH", bun_dir);
     #[cfg(windows)]
-    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    {
+        for key in ["SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut paths = vec![bun_dir.to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        cmd.env("PATH", std::env::join_paths(paths).unwrap());
+    }
     cmd
 }
 
@@ -50,7 +64,20 @@ fn plain_command(home: &Path) -> Command {
         .arg(home)
         .kill_on_drop(true);
     #[cfg(windows)]
-    cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    {
+        for key in [
+            "SystemRoot",
+            "WINDIR",
+            "SystemDrive",
+            "COMSPEC",
+            "PATHEXT",
+            "PATH",
+        ] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
     cmd
 }
 
@@ -749,7 +776,7 @@ async fn direct_chat_plugin_budget_errors_unknown_too_large_evicted() {
     assert_eq!(err["error"]["code"], "session_history_too_large");
     assert_eq!(read_requests(home).len(), before_too_large);
 
-    // Fill the 12 KiB budget with 5 turns (~2.4 KiB each) so the first turn is evicted by LRU.
+    // Fill the 16 KiB budget with 5 turns (~2.4 KiB each) so the first turn is evicted by LRU.
     let mut ids = Vec::new();
     for i in 0..5 {
         let (status, _, resp) = send_responses(
@@ -945,6 +972,241 @@ async fn saved_plugin_chat_route_stateful_chaining_branching_and_errors() {
             && !m2b.contains("saved-a")
     );
 
+    // Switching from conversation (SSE + JSON object form) to previous_response_id
+    // must preserve Turn 1 history and stay isolated from later conversation writes.
+    let (status, _, c1) = send_responses(
+        &client,
+        &addr,
+        json!({"model": model, "stream": true, "conversation": "saved-conv", "input": "conv-one"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{c1}");
+    let (status, _, c2) = send_responses(
+        &client,
+        &addr,
+        json!({"model": model, "conversation": {"id": "saved-conv"}, "input": "conv-two"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{c2}");
+    let c2_id = c2["id"].as_str().unwrap().to_owned();
+    assert!(c2_id.starts_with("resp_"), "{c2}");
+
+    let (status, _, c3) = send_responses(
+        &client,
+        &addr,
+        json!({"model": model, "stream": true, "previous_response_id": c2_id, "input": "conv-three"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{c3}");
+
+    let captured = seen.lock().unwrap().clone();
+    assert_eq!(captured.len(), 6);
+    let m_c3 = captured[5]["messages"].to_string();
+    assert!(
+        m_c3.contains("conv-one")
+            && m_c3.contains("saved-reply-4")
+            && m_c3.contains("conv-two")
+            && m_c3.contains("saved-reply-5")
+            && m_c3.contains("conv-three"),
+        "expected full conversation history after switching to previous_response_id: {m_c3}"
+    );
+
     gw.kill().await.unwrap();
     upstream.abort();
+}
+
+#[tokio::test]
+async fn direct_chat_plugin_reused_upstream_id_after_bun_restart_and_conversation_switch() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let persist_path = home.join("sessions.json");
+    install_chat_plugin(home).await;
+    let persist_arg = persist_path.to_str().unwrap().to_owned();
+    let (mut gw, addr) =
+        start_gateway(bun_command(home), &["--session-store-path", &persist_arg]).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // 1. First Bun process: plugin returns chatcmpl-1 and chatcmpl-2; gateway assigns unique resp_* IDs.
+    let (status, _, alpha) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "input": "alpha"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{alpha}");
+    let id_alpha = alpha["id"].as_str().unwrap().to_owned();
+    assert!(id_alpha.starts_with("resp_"), "{alpha}");
+
+    let (status, _, child) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "previous_response_id": id_alpha, "input": "child"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{child}");
+    let id_child = child["id"].as_str().unwrap().to_owned();
+    assert!(id_child.starts_with("resp_") && id_child != id_alpha);
+
+    // Wait for Bun to exit on idle so its in-process `seq` resets to 0 and returns chatcmpl-1 again.
+    #[cfg(unix)]
+    assert_all_bun_exited(home).await;
+
+    // 2. Second Bun process returns chatcmpl-1 again for an independent session ("beta").
+    let (status, _, beta) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "input": "beta"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{beta}");
+    let id_beta = beta["id"].as_str().unwrap().to_owned();
+    assert!(id_beta.starts_with("resp_") && id_beta != id_alpha && id_beta != id_child);
+
+    // Continuing the old branch (id_child) must still receive alpha -> reply -> child -> reply -> next, never beta.
+    let (status, _, next) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "previous_response_id": id_child, "input": "next"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{next}");
+    let reqs = read_requests(home);
+    assert_eq!(reqs.len(), 4);
+    let m_next = reqs[3]["body"]["messages"].to_string();
+    assert!(
+        m_next.contains("alpha")
+            && m_next.contains("child")
+            && m_next.contains("next")
+            && !m_next.contains("beta"),
+        "cross-branch contamination after Bun restart: {m_next}"
+    );
+
+    // 3. Wait for Bun idle exit again; a store:false turn also gets chatcmpl-1 from Bun
+    //    but receives a fresh unique resp_* ID that cannot read beta or any other session.
+    #[cfg(unix)]
+    assert_all_bun_exited(home).await;
+
+    let (status, _, private) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "store": false, "input": "private-only"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{private}");
+    let id_private = private["id"].as_str().unwrap().to_owned();
+    assert!(id_private.starts_with("resp_") && id_private != id_beta && id_private != id_alpha);
+    let before_private_retry = read_requests(home).len();
+
+    let (status, headers, err) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "previous_response_id": id_private, "input": "retry"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(
+        headers.get("x-should-retry").and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    assert_eq!(err["error"]["code"], "unsupported_stateful_responses");
+    assert_eq!(read_requests(home).len(), before_private_retry);
+
+    // 4. Switch from conversation (SSE + JSON object) to previous_response_id (SSE) on direct plugin.
+    let (status, _, conv1) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "stream": true, "conversation": "abc", "input": "one"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{conv1}");
+    let (status, _, conv2) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "conversation": {"id": "abc"}, "input": "two"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{conv2}");
+    let id_conv2 = conv2["id"].as_str().unwrap().to_owned();
+
+    let (status, _, conv3) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "stream": true, "previous_response_id": id_conv2, "input": "three"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{conv3}");
+    let id_conv3 = conv3["id"].as_str().unwrap().to_owned();
+
+    let (status, _, conv4) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "conversation": "abc", "input": "four"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{conv4}");
+
+    let (status, _, conv5) = send_responses(
+        &client,
+        &addr,
+        json!({"model": DIRECT_MODEL, "previous_response_id": id_conv3, "input": "five"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{conv5}");
+
+    let reqs = read_requests(home);
+    let m_conv3 = reqs[reqs.len() - 3]["body"]["messages"].to_string();
+    assert!(
+        m_conv3.contains("one") && m_conv3.contains("two") && m_conv3.contains("three"),
+        "missing Turn 1 after conversation -> previous_response_id switch: {m_conv3}"
+    );
+    let m_conv4 = reqs[reqs.len() - 2]["body"]["messages"].to_string();
+    assert!(
+        m_conv4.contains("one")
+            && m_conv4.contains("two")
+            && m_conv4.contains("four")
+            && !m_conv4.contains("three"),
+        "conversation view leaked previous_response_id branch: {m_conv4}"
+    );
+    let m_conv5 = reqs[reqs.len() - 1]["body"]["messages"].to_string();
+    assert!(
+        m_conv5.contains("one")
+            && m_conv5.contains("two")
+            && m_conv5.contains("three")
+            && m_conv5.contains("five")
+            && !m_conv5.contains("four"),
+        "previous_response_id branch leaked later conversation turn: {m_conv5}"
+    );
+
+    // 5. store:false reading parent history must not rewrite the persisted snapshot file.
+    let before_bytes = fs::read(&persist_path).unwrap();
+    let before_mtime = fs::metadata(&persist_path).unwrap().modified().unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (status, _, ro_child) = send_responses(
+        &client,
+        &addr,
+        json!({
+            "model": DIRECT_MODEL,
+            "store": false,
+            "previous_response_id": id_conv2,
+            "input": "readonly-child"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{ro_child}");
+    assert_eq!(fs::read(&persist_path).unwrap(), before_bytes);
+    assert_eq!(
+        fs::metadata(&persist_path).unwrap().modified().unwrap(),
+        before_mtime
+    );
+
+    #[cfg(unix)]
+    assert_all_bun_exited(home).await;
+    gw.kill().await.unwrap();
 }

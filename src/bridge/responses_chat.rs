@@ -6,9 +6,32 @@ use crate::{bridge::extract_sse_data, sessions::HistoryReader, usage::Chunk};
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, pin_mut};
 use serde_json::{Map, Value as V, json};
-use std::io;
+use std::{
+    fmt::Write as _,
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::BridgeReject;
+
+fn next_response_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut rand = [0u8; 16];
+    if getrandom::fill(&mut rand).is_err() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        rand.copy_from_slice(&now.to_le_bytes());
+    }
+    let mut id = String::with_capacity(5 + 32 + 1 + 16);
+    id.push_str("resp_");
+    for byte in rand {
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    let _ = write!(&mut id, "_{seq:x}");
+    id
+}
 
 const INVALID: BridgeReject = (
     "invalid_responses_request",
@@ -281,7 +304,8 @@ pub fn chat_to_responses_json(v: &V) -> Option<Bytes> {
         return None;
     };
     let msg = choice.get("message")?;
-    let id = v.get("id")?.as_str()?.to_owned();
+    let _upstream_id = v.get("id")?.as_str().filter(|s| !s.is_empty())?;
+    let id = next_response_id();
     let model = v.get("model")?.as_str()?.to_owned();
     let mut output = Vec::new();
     if let Some(r) = msg
@@ -407,10 +431,10 @@ impl ChatResponsesEvents {
         let delta = choice.get("delta")?;
         let mut out = String::new();
         if self.id.is_empty() {
-            self.id = v["id"]
+            let _upstream_id = v["id"]
                 .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 512)?
-                .to_owned();
+                .filter(|id| !id.is_empty() && id.len() <= 512)?;
+            self.id = next_response_id();
             self.model = v["model"].as_str()?.to_owned();
             self.event("response.created",json!({"response":{"id":self.id,"object":"response","model":self.model,"status":"in_progress","output":[]}}),&mut out);
         }
@@ -1230,29 +1254,58 @@ mod tests {
 
     #[tokio::test]
     async fn chat_to_responses_stream_attaches_completed_response() {
-        let frames = [
-            json!({"id":"chat_s1","model":"m","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}),
-            json!({"id":"chat_s1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-            json!({"id":"chat_s1","model":"m","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}),
-        ];
-        let mut chunks: Vec<io::Result<Chunk>> = frames
-            .into_iter()
-            .map(|f| Ok(Chunk::from(Bytes::from(format!("data: {f}\n\n")))))
-            .collect();
-        chunks.push(Ok(Chunk::from(Bytes::from_static(b"data: [DONE]\n\n"))));
-        let out = chat_to_responses_stream(futures_util::stream::iter(chunks))
+        let make_chunks = || {
+            let frames = [
+                json!({"id":"chat_s1","model":"m","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}),
+                json!({"id":"chat_s1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"id":"chat_s1","model":"m","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}),
+            ];
+            let mut chunks: Vec<io::Result<Chunk>> = frames
+                .into_iter()
+                .map(|f| Ok(Chunk::from(Bytes::from(format!("data: {f}\n\n")))))
+                .collect();
+            chunks.push(Ok(Chunk::from(Bytes::from_static(b"data: [DONE]\n\n"))));
+            chunks
+        };
+        let out1 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()))
             .collect::<Vec<_>>()
             .await;
-        assert!(out.iter().all(Result::is_ok));
-        let completed = out
+        let out2 = chat_to_responses_stream(futures_util::stream::iter(make_chunks()))
+            .collect::<Vec<_>>()
+            .await;
+        assert!(out1.iter().all(Result::is_ok));
+        assert!(out2.iter().all(Result::is_ok));
+        let all_sse: String = out1
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .map(|c| String::from_utf8_lossy(&c.bytes))
+            .collect();
+        let created = all_sse
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|s| serde_json::from_str::<V>(s).unwrap())
+            .find(|e| e["type"] == "response.created")
+            .unwrap();
+        let completed1 = out1
             .iter()
             .filter_map(|r| r.as_ref().ok()?.completed_response.as_ref())
             .collect::<Vec<_>>();
-        assert_eq!(completed.len(), 1);
-        assert_eq!(completed[0]["id"], "chat_s1");
-        assert_eq!(completed[0]["object"], "response");
-        assert_eq!(completed[0]["status"], "completed");
-        assert_eq!(completed[0]["output"][0]["content"][0]["text"], "hello");
+        let completed2 = out2
+            .iter()
+            .filter_map(|r| r.as_ref().ok()?.completed_response.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(completed1.len(), 1);
+        assert_eq!(completed2.len(), 1);
+        let id1 = completed1[0]["id"].as_str().unwrap();
+        let id2 = completed2[0]["id"].as_str().unwrap();
+        assert!(id1.starts_with("resp_"));
+        assert!(id2.starts_with("resp_"));
+        assert_ne!(id1, "chat_s1");
+        assert_ne!(id1, id2);
+        assert_eq!(created["response"]["id"], id1);
+        assert_eq!(completed1[0]["object"], "response");
+        assert_eq!(completed1[0]["status"], "completed");
+        assert_eq!(completed1[0]["output"][0]["content"][0]["text"], "hello");
     }
     #[test]
     fn rejects_ambiguous_namespace_tools_and_unknown_options() {
@@ -1277,8 +1330,13 @@ mod tests {
     fn converts_chat_receipt_with_usage_and_tool() {
         let chat = json!({"id":"c","model":"m","choices":[{"message":{"role":"assistant","content":"ok","tool_calls":[{"id":"call","type":"function","function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}});
         let out: V = serde_json::from_slice(&chat_to_responses_json(&chat).unwrap()).unwrap();
+        let out2: V = serde_json::from_slice(&chat_to_responses_json(&chat).unwrap()).unwrap();
+        assert!(out["id"].as_str().unwrap().starts_with("resp_"));
+        assert_ne!(out["id"], "c");
+        assert_ne!(out["id"], out2["id"]);
         assert_eq!(out["status"], "completed");
         assert_eq!(out["usage"]["input_tokens"], 3);
         assert_eq!(out["output"][1]["type"], "function_call");
+        assert_eq!(out["output"][1]["call_id"], "call");
     }
 }
