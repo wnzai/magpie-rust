@@ -149,6 +149,8 @@ pub struct Bucket {
     pub cache_read_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u64,
     pub estimated_input_tokens: u64,
     pub estimated_output_tokens: u64,
     #[serde(default)]
@@ -194,7 +196,8 @@ impl Bucket {
         self.input_tokens.saturating_add(self.output_tokens)
     }
 
-    pub(crate) fn apply_event(&mut self, ev: &UsageEvent) {
+    pub(crate) fn apply_event(&mut self, record: &impl EventView) {
+        let (ev, hour) = record.parts();
         self.requests = self.requests.saturating_add(1);
         if (200..300).contains(&ev.status) && !ev.failed {
             self.success = self.success.saturating_add(1);
@@ -216,6 +219,9 @@ impl Bucket {
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(ev.cache_write_tokens);
+        self.cache_write_1h_tokens = self
+            .cache_write_1h_tokens
+            .saturating_add(hour.min(ev.cache_write_tokens));
         self.estimated_input_tokens = self
             .estimated_input_tokens
             .saturating_add(ev.estimated_input_tokens);
@@ -251,6 +257,9 @@ impl Bucket {
         self.cache_write_tokens = self
             .cache_write_tokens
             .saturating_add(other.cache_write_tokens);
+        self.cache_write_1h_tokens = self
+            .cache_write_1h_tokens
+            .saturating_add(other.cache_write_1h_tokens.min(other.cache_write_tokens));
         self.estimated_input_tokens = self
             .estimated_input_tokens
             .saturating_add(other.estimated_input_tokens);
@@ -297,12 +306,12 @@ pub struct LedgerSnapshot {
     pub(crate) jsonl_bytes: Option<u64>,
 }
 
-fn apply_to_map(map: &mut BTreeMap<String, Bucket>, key: &str, ev: &UsageEvent) {
+fn apply_to_map(map: &mut BTreeMap<String, Bucket>, key: &str, record: &impl EventView) {
     if let Some(bucket) = map.get_mut(key) {
-        bucket.apply_event(ev);
+        bucket.apply_event(record);
     } else {
         let mut bucket = Bucket::default();
-        bucket.apply_event(ev);
+        bucket.apply_event(record);
         map.insert(key.to_owned(), bucket);
     }
 }
@@ -313,7 +322,7 @@ fn apply_formatted_key(
     sep: &str,
     suffix: &str,
     trail: &str,
-    ev: &UsageEvent,
+    record: &impl EventView,
 ) {
     let total = prefix.len() + sep.len() + suffix.len() + trail.len();
     if total <= 256 {
@@ -326,7 +335,7 @@ fn apply_formatted_key(
         }
         // SAFETY: all four parts are valid UTF-8 strings.
         let key = std::str::from_utf8(&stack[..off]).expect("valid utf-8 key");
-        apply_to_map(map, key, ev);
+        apply_to_map(map, key, record);
     } else {
         let mut key = String::with_capacity(total);
         key.push_str(prefix);
@@ -334,10 +343,10 @@ fn apply_formatted_key(
         key.push_str(suffix);
         key.push_str(trail);
         if let Some(bucket) = map.get_mut(&key) {
-            bucket.apply_event(ev);
+            bucket.apply_event(record);
         } else {
             let mut bucket = Bucket::default();
-            bucket.apply_event(ev);
+            bucket.apply_event(record);
             map.insert(key, bucket);
         }
     }
@@ -362,43 +371,77 @@ impl LedgerSnapshot {
         }
     }
 
-    pub fn apply(&mut self, ev: &UsageEvent) {
-        self.totals.apply_event(ev);
+    pub fn apply(&mut self, record: &impl EventView) {
+        let (ev, _) = record.parts();
+        self.totals.apply_event(record);
         if !ev.provider.is_empty() {
-            apply_to_map(&mut self.by_provider, &ev.provider, ev);
+            apply_to_map(&mut self.by_provider, &ev.provider, record);
             match ev.account.as_deref().filter(|s| !s.is_empty()) {
                 Some(acct) => {
-                    apply_formatted_key(&mut self.by_account, &ev.provider, " (", acct, ")", ev);
+                    apply_formatted_key(
+                        &mut self.by_account,
+                        &ev.provider,
+                        " (",
+                        acct,
+                        ")",
+                        record,
+                    );
                 }
-                None => apply_to_map(&mut self.by_account, &ev.provider, ev),
+                None => apply_to_map(&mut self.by_account, &ev.provider, record),
             }
             if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
-                apply_formatted_key(&mut self.by_target, &ev.provider, "/", model, "", ev);
+                apply_formatted_key(&mut self.by_target, &ev.provider, "/", model, "", record);
             }
         }
         if let Some(model) = ev.model.as_deref().filter(|s| !s.is_empty()) {
-            apply_to_map(&mut self.by_model, model, ev);
+            apply_to_map(&mut self.by_model, model, record);
         }
         if let Some(group) = ev.group.as_deref().filter(|s| !s.is_empty()) {
-            apply_to_map(&mut self.by_group, group, ev);
+            apply_to_map(&mut self.by_group, group, record);
         }
         if !ev.agent.is_empty() {
-            apply_to_map(&mut self.by_agent, &ev.agent, ev);
+            apply_to_map(&mut self.by_agent, &ev.agent, record);
         }
         let client_label = if ev.client.is_empty() {
             observability::normalize_client(&ev.agent, None)
         } else {
             ev.client.as_str()
         };
-        apply_to_map(&mut self.by_client, client_label, ev);
+        apply_to_map(&mut self.by_client, client_label, record);
         if let Some(caller) = ev.caller.as_deref().filter(|s| !s.is_empty()) {
-            apply_to_map(&mut self.by_caller, caller, ev);
+            apply_to_map(&mut self.by_caller, caller, record);
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageEvent {
+// A single field list keeps the page projection and the extended JSONL row in sync.
+// Deserialize the row directly: serde(flatten) buffers maps and rejects u128 timestamps.
+macro_rules! usage_event_fields {
+    ($( $(#[$attr:meta])* pub $field:ident: $ty:ty, )*) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub struct UsageEvent {
+            $( $(#[$attr])* pub $field: $ty, )*
+        }
+
+        #[derive(Deserialize)]
+        struct LedgerRow {
+            $( $(#[$attr])* $field: $ty, )*
+            #[serde(default)]
+            cache_write_1h_tokens: u64,
+        }
+
+        impl From<LedgerRow> for LedgerEvent {
+            fn from(row: LedgerRow) -> Self {
+                Self {
+                    cache_write_1h_tokens: row.cache_write_1h_tokens.min(row.cache_write_tokens),
+                    event: UsageEvent { $( $field: row.$field, )* },
+                }
+            }
+        }
+    };
+}
+
+usage_event_fields! {
     pub time_unix_ms: u128,
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,6 +485,47 @@ pub struct UsageEvent {
     pub ttfb_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<f64>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+// The page API consumes the original UsageEvent projection. Keep the additional
+// billing detail on disk and in ledger windows without changing that API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "LedgerRow")]
+pub(crate) struct LedgerEvent {
+    #[serde(flatten)]
+    event: UsageEvent,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cache_write_1h_tokens: u64,
+}
+
+impl std::ops::Deref for LedgerEvent {
+    type Target = UsageEvent;
+    fn deref(&self) -> &UsageEvent {
+        &self.event
+    }
+}
+
+pub(crate) trait EventView {
+    fn parts(&self) -> (&UsageEvent, u64);
+}
+impl EventView for UsageEvent {
+    fn parts(&self) -> (&UsageEvent, u64) {
+        (self, 0)
+    }
+}
+impl EventView for LedgerEvent {
+    fn parts(&self) -> (&UsageEvent, u64) {
+        (&self.event, self.cache_write_1h_tokens)
+    }
+}
+impl EventView for Arc<LedgerEvent> {
+    fn parts(&self) -> (&UsageEvent, u64) {
+        self.as_ref().parts()
+    }
 }
 
 impl UsageEvent {
@@ -912,7 +996,7 @@ type UsageBatch = Arc<WindowBatch>;
 /// them. Only full batches get a summary, and a full batch never changes.
 #[derive(Clone, Default)]
 struct WindowBatch {
-    events: Vec<Arc<UsageEvent>>,
+    events: Vec<Arc<LedgerEvent>>,
     summary: std::sync::OnceLock<BatchSummary>,
 }
 
@@ -954,7 +1038,7 @@ impl WindowBatch {
 
 enum WindowPart<'a> {
     Batch(&'a BatchSummary),
-    Event(&'a UsageEvent),
+    Event(&'a LedgerEvent),
 }
 
 /// Keep every event needed by the rolling windows. Sharing complete batches
@@ -995,7 +1079,7 @@ impl WindowHistory {
         }
     }
 
-    fn push(&mut self, event: Arc<UsageEvent>, now: u128) {
+    fn push(&mut self, event: Arc<LedgerEvent>, now: u128) {
         let oldest = (now / DAY_MS).saturating_sub(35);
         while let Some(day) = self.days.first_entry() {
             if *day.key() >= oldest {
@@ -1022,7 +1106,7 @@ impl WindowHistory {
         }
     }
 
-    fn since(&self, since: u128) -> impl Iterator<Item = &UsageEvent> {
+    fn since(&self, since: u128) -> impl Iterator<Item = &LedgerEvent> {
         self.batches_since(since)
             .flat_map(|batch| batch.events.iter().map(Arc::as_ref))
             .filter(move |event| event.time_unix_ms >= since)
@@ -1031,7 +1115,7 @@ impl WindowHistory {
 
 struct QueuedRecord {
     epoch: u64,
-    event: Arc<UsageEvent>,
+    event: Arc<LedgerEvent>,
     line: String,
 }
 
@@ -1069,7 +1153,7 @@ struct PendingUsage {
 }
 
 impl PendingUsage {
-    fn collect(epoch: u64, jsonl_bytes: u64, events: &[Arc<UsageEvent>]) -> Self {
+    fn collect(epoch: u64, jsonl_bytes: u64, events: &[Arc<LedgerEvent>]) -> Self {
         let now = now_ms();
         let mut windows = BTreeMap::new();
         for window in [
@@ -1948,19 +2032,7 @@ impl UsageLedger {
         status: u16,
         tokens: crate::usage::Tokens,
     ) {
-        self.record_completion_with_policy(
-            ctx,
-            status,
-            true,
-            0,
-            tokens.input(),
-            tokens.output(),
-            tokens.cache_read(),
-            tokens.cache_write(),
-            ctx.ttfb_ms,
-            Some(tokens),
-            true,
-        );
+        self.record_completion_with_policy(ctx, status, true, 0, tokens, ctx.ttfb_ms, true, true);
     }
 
     pub fn record_completion(
@@ -1998,17 +2070,38 @@ impl UsageLedger {
         reported_cache_write: Option<u64>,
         duration_ms: Option<f64>,
     ) -> RecordedUsage {
+        self.record_token_completion(
+            ctx,
+            status,
+            failed,
+            output_bytes,
+            crate::usage::Tokens::from_counts(
+                reported_input,
+                reported_output,
+                reported_cache_read,
+                reported_cache_write,
+            ),
+            duration_ms,
+        )
+    }
+
+    pub(crate) fn record_token_completion(
+        &self,
+        ctx: &RecordContext,
+        status: u16,
+        failed: bool,
+        output_bytes: u64,
+        tokens: crate::usage::Tokens,
+        duration_ms: Option<f64>,
+    ) -> RecordedUsage {
         self.record_completion_with_policy(
             ctx,
             status,
             failed,
             output_bytes,
-            reported_input,
-            reported_output,
-            reported_cache_read,
-            reported_cache_write,
+            tokens,
             duration_ms,
-            None,
+            false,
             false,
         )
     }
@@ -2028,12 +2121,9 @@ impl UsageLedger {
             status,
             failed,
             output_bytes,
-            tokens.input(),
-            tokens.output(),
-            tokens.cache_read(),
-            tokens.cache_write(),
+            tokens,
             Some(duration_ms),
-            Some(tokens),
+            true,
             false,
         )
     }
@@ -2045,17 +2135,14 @@ impl UsageLedger {
         status: u16,
         failed: bool,
         output_bytes: u64,
-        reported_input: Option<u64>,
-        reported_output: Option<u64>,
-        reported_cache_read: Option<u64>,
-        reported_cache_write: Option<u64>,
+        tokens: crate::usage::Tokens,
         duration_ms: Option<f64>,
-        reported_only: Option<crate::usage::Tokens>,
+        reported_only: bool,
         failover: bool,
     ) -> RecordedUsage {
         let completed_ok = (200..300).contains(&status) && !failed;
-        let estimate = completed_ok && reported_only.is_none();
-        let keep_reported = completed_ok || reported_only.is_some();
+        let estimate = completed_ok && !reported_only;
+        let keep_reported = completed_ok || reported_only;
         let count = |reported: Option<u64>, bytes| match (keep_reported, reported, estimate) {
             (true, Some(n), _) => (n, 0),
             (_, None, true) => {
@@ -2064,46 +2151,43 @@ impl UsageLedger {
             }
             _ => (0, 0),
         };
-        let (input_tokens, estimated_input_tokens) = count(reported_input, ctx.input_bytes);
-        let (output_tokens, estimated_output_tokens) = count(reported_output, output_bytes);
+        let (input_tokens, estimated_input_tokens) = count(tokens.input(), ctx.input_bytes);
+        let (output_tokens, estimated_output_tokens) = count(tokens.output(), output_bytes);
         let cache_read_tokens = if keep_reported {
-            reported_cache_read.unwrap_or(0).min(input_tokens)
+            tokens.cache_read().unwrap_or(0).min(input_tokens)
         } else {
             0
         };
         let cache_write_tokens = if keep_reported {
-            reported_cache_write
+            tokens
+                .cache_write()
                 .unwrap_or(0)
                 .min(input_tokens.saturating_sub(cache_read_tokens))
         } else {
             0
         };
+        let cache_write_1h_tokens = tokens.cache_write_1h().min(cache_write_tokens);
         let estimated = estimated_input_tokens > 0 || estimated_output_tokens > 0;
-        let (cost_usd, cache_saved_usd, priced) = if keep_reported
-            && (input_tokens > 0 || output_tokens > 0)
-        {
-            match ctx.price {
-                Some(p) => {
-                    let (rm, wm) = pricing::cache_multipliers(&ctx.provider, ctx.model.as_deref());
-                    let (cost, saved) = p.cost_with_cache(
-                        input_tokens,
-                        output_tokens,
-                        cache_read_tokens,
-                        cache_write_tokens,
-                        rm,
-                        wm,
-                    );
-                    (cost, saved, true)
+        let (cost_usd, cache_saved_usd, priced) =
+            if keep_reported && (input_tokens > 0 || output_tokens > 0) {
+                match ctx.price {
+                    Some(p) => {
+                        let rates = pricing::cache_multipliers(&ctx.provider, ctx.model.as_deref());
+                        let (cost, saved) = p.cost_with_cache(
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                            cache_write_1h_tokens,
+                            rates,
+                        );
+                        (cost, saved, true)
+                    }
+                    None => (0.0, 0.0, false),
                 }
-                None => (0.0, 0.0, false),
-            }
-        } else {
-            (
-                0.0,
-                0.0,
-                failover || reported_only.is_none() || ctx.price.is_some(),
-            )
-        };
+            } else {
+                (0.0, 0.0, failover || !reported_only || ctx.price.is_some())
+            };
         let client = if ctx.client.is_empty() {
             observability::normalize_client(&ctx.agent, None).to_owned()
         } else {
@@ -2127,7 +2211,7 @@ impl UsageLedger {
             output_bytes,
             input_tokens,
             output_tokens,
-            reported_total_tokens: reported_only.and_then(crate::usage::Tokens::total),
+            reported_total_tokens: reported_only.then(|| tokens.total()).flatten(),
             cache_read_tokens,
             cache_write_tokens,
             estimated_input_tokens,
@@ -2139,7 +2223,10 @@ impl UsageLedger {
             ttfb_ms: ctx.ttfb_ms,
             duration_ms,
         };
-        self.record_event(ev);
+        self.record_event(LedgerEvent {
+            event: ev,
+            cache_write_1h_tokens,
+        });
         RecordedUsage {
             priced,
             input_tokens,
@@ -2201,7 +2288,7 @@ impl UsageLedger {
         (tokens, cost)
     }
 
-    fn record_event(&self, ev: UsageEvent) {
+    fn record_event(&self, ev: LedgerEvent) {
         // Serialize JSONL line outside the in-memory mutex to minimize critical section time.
         let new_line = self
             .queue
@@ -2493,6 +2580,7 @@ pub fn cache_summary_json(b: &Bucket) -> Value {
     json!({
         "cache_read_tokens": b.cache_read_tokens,
         "cache_write_tokens": b.cache_write_tokens,
+        "cache_write_1h_tokens": b.cache_write_1h_tokens,
         "hit_rate_pct": b.cache_hit_rate_pct(),
         "saved_usd": (b.cache_saved_usd * 1_000_000.0).round() / 1_000_000.0,
     })
@@ -2524,7 +2612,7 @@ struct WindowBucketsOwned {
 }
 
 impl WindowBucketsOwned {
-    fn apply(&mut self, ev: &UsageEvent) {
+    fn apply(&mut self, ev: &LedgerEvent) {
         self.totals.apply_event(ev);
         if !ev.provider.is_empty() {
             apply_to_map(&mut self.by_provider, &ev.provider, ev);
@@ -2615,7 +2703,7 @@ impl BurnRateWindow {
         }
     }
 
-    fn record(&mut self, ev: &UsageEvent) {
+    fn record(&mut self, ev: &LedgerEvent) {
         let toks = ev.input_tokens.saturating_add(ev.output_tokens);
         if ev.time_unix_ms >= self.since {
             self.samples += u64::from(!ev.failover);
@@ -2800,7 +2888,7 @@ fn burn_rate_from_history(
 
 #[cfg(test)]
 pub fn compute_burn_rate<'a>(
-    events: impl Iterator<Item = &'a UsageEvent>,
+    events: impl Iterator<Item = &'a LedgerEvent>,
     reg: &crate::registry::Registry,
     upstream_quotas: &[UpstreamQuotaResult],
     now_ms: u128,
@@ -3442,13 +3530,13 @@ fn same_usage(a: &LedgerSnapshot, b: &LedgerSnapshot, legacy_dimensions: bool) -
                 && same_map(&a.by_account, &b.by_account)))
 }
 
-fn scan_jsonl_events(jsonl_path: &Path, visit: impl FnMut(UsageEvent)) -> JsonlReadStats {
+fn scan_jsonl_events(jsonl_path: &Path, visit: impl FnMut(LedgerEvent)) -> JsonlReadStats {
     scan_rows(rotation::read(jsonl_path), visit)
 }
 
 fn scan_rows(
     data: io::Result<rotation::Disk>,
-    mut visit: impl FnMut(UsageEvent),
+    mut visit: impl FnMut(LedgerEvent),
 ) -> JsonlReadStats {
     let rotation::Disk {
         rows: bytes,
@@ -3470,7 +3558,7 @@ fn scan_rows(
         if line.is_empty() {
             continue;
         }
-        match serde_json::from_slice::<UsageEvent>(line) {
+        match serde_json::from_slice::<LedgerEvent>(line) {
             Ok(ev) => {
                 stats.valid_lines += 1;
                 visit(ev);
@@ -3483,7 +3571,7 @@ fn scan_rows(
     stats
 }
 
-fn for_each_jsonl_event(jsonl_path: &Path, visit: impl FnMut(UsageEvent)) -> bool {
+fn for_each_jsonl_event(jsonl_path: &Path, visit: impl FnMut(LedgerEvent)) -> bool {
     let stats = scan_jsonl_events(jsonl_path, visit);
     stats.exists && !stats.unreadable
 }
@@ -3526,7 +3614,7 @@ pub fn replay_jsonl_since(jsonl_path: &Path, since_ms: Option<u128>) -> Option<L
     Some(snap)
 }
 
-pub fn load_recent_usage_events(jsonl_path: &Path, limit: usize) -> Vec<UsageEvent> {
+pub fn load_recent_usage_events(jsonl_path: &Path, limit: usize) -> Vec<LedgerEvent> {
     if limit == 0 {
         return Vec::new();
     }
@@ -4973,6 +5061,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_and_hourly_writes_replay_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = "claude-sonnet-4-6";
+        let mut ctx = test_ctx(
+            "anthropic",
+            None,
+            "claude",
+            None,
+            Some(model),
+            pricing::resolve_price(&BTreeMap::new(), "anthropic", Some(model)),
+        );
+        ctx.account = Some("a".into());
+        let ledger = UsageLedger::open(Some(dir.path().to_owned()));
+        for (hour, cost) in [(0, 3.75), (500_000, 4.875), (1_000_000, 6.0)] {
+            let mut body = json!({"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1_000_000}});
+            if hour != 0 {
+                body["usage"]["cache_creation"] = json!({"ephemeral_5m_input_tokens":1_000_000-hour,"ephemeral_1h_input_tokens":hour});
+            }
+            let t = crate::usage::Tokens::from_json(&body);
+            assert_eq!(
+                ledger
+                    .record_token_completion(&ctx, 200, false, 0, t, None)
+                    .cost_usd,
+                cost
+            );
+        }
+        ledger.flush();
+        let snap = ledger.snapshot();
+        drop(ledger);
+        let path = dir.path().join("usage.jsonl");
+        let lines = fs::read_to_string(&path).unwrap();
+        assert!(
+            !lines
+                .lines()
+                .next()
+                .unwrap()
+                .contains("cache_write_1h_tokens")
+        );
+        assert_eq!(lines.matches("cache_write_1h_tokens").count(), 2);
+        for line in lines.lines() {
+            serde_json::from_str::<LedgerEvent>(line).unwrap();
+        }
+        fs::remove_file(dir.path().join("usage-state.json")).unwrap();
+        let reopened = UsageLedger::open(Some(dir.path().to_owned()));
+        let replay = reopened.snapshot();
+        assert_eq!(snap.totals, replay.totals);
+        for b in [
+            &replay.totals,
+            &replay.by_provider["anthropic"],
+            &replay.by_client[&ctx.client],
+            &replay.by_account["anthropic (a)"],
+            &replay.by_model[model],
+        ] {
+            assert_eq!(
+                (
+                    b.requests,
+                    b.input_tokens,
+                    b.cache_write_tokens,
+                    b.cache_write_1h_tokens,
+                    b.cost_usd
+                ),
+                (3, 3_000_000, 3_000_000, 1_500_000, 14.625)
+            );
+        }
+    }
+
+    #[test]
     fn live_endpoint_discovery_requires_actual_lock_contention() {
         let dir = tempfile::tempdir().unwrap();
         let address = SocketAddr::from(([127, 0, 0, 1], 12345));
@@ -5055,7 +5210,7 @@ mod tests {
         }
         stamps.sort_unstable();
         for (i, ms) in stamps.into_iter().enumerate() {
-            let ev: UsageEvent = serde_json::from_value(json!({
+            let ev: LedgerEvent = serde_json::from_value(json!({
                 "time_unix_ms": ms,
                 "provider": providers[i % 3],
                 "agent": "claude",
@@ -5157,7 +5312,7 @@ mod tests {
         // Freeze both the event and report timestamps so disk I/O or UTC midnight
         // cannot change the measured window.
         let now = now_ms();
-        let entry: UsageEvent = serde_json::from_value(json!({
+        let entry: LedgerEvent = serde_json::from_value(json!({
             "time_unix_ms": now,
             "provider": "fixture",
             "agent": "claude",
@@ -6082,7 +6237,7 @@ mod tests {
             "must not drop any event in 16k burst"
         );
         for (idx, line) in lines.iter().enumerate() {
-            let ev: UsageEvent = serde_json::from_str(line).unwrap();
+            let ev: LedgerEvent = serde_json::from_str(line).unwrap();
             let expected_seq = (idx as u64) + 1;
             assert_eq!(
                 ev.input_tokens, expected_seq,

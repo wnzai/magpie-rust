@@ -19,6 +19,10 @@ const MAX_JSON_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) struct RawUsageDetails {
     #[serde(default)]
     pub cached_tokens: Option<u64>,
+    #[serde(skip)]
+    pub ephemeral_5m_input_tokens: Option<u64>,
+    #[serde(skip)]
+    pub ephemeral_1h_input_tokens: Option<u64>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -35,6 +39,8 @@ pub(crate) struct RawUsage {
     pub total_tokens: Option<u64>,
     #[serde(default)]
     pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "crate::sse::deserialize_cache_creation")]
+    pub cache_creation: Option<RawUsageDetails>,
     #[serde(default)]
     pub cache_read_input_tokens: Option<u64>,
     #[serde(default)]
@@ -46,16 +52,22 @@ pub(crate) struct RawUsage {
 impl RawUsage {
     pub(crate) fn into_tokens(self) -> Tokens {
         let base_input = self.input_tokens.or(self.prompt_tokens);
-        let anthropic_cache_create = self.cache_creation_input_tokens;
+        let details = self.cache_creation.unwrap_or_default();
+        let cache_write_5m = details.ephemeral_5m_input_tokens;
+        let cache_write_1h = details.ephemeral_1h_input_tokens;
+        let cache_write = write_total(
+            self.cache_creation_input_tokens,
+            cache_write_5m,
+            cache_write_1h,
+        );
         let anthropic_cache_read = self.cache_read_input_tokens;
         let openai_cached = self
             .prompt_tokens_details
             .and_then(|d| d.cached_tokens)
             .or_else(|| self.input_tokens_details.and_then(|d| d.cached_tokens));
         let cache_read = anthropic_cache_read.or(openai_cached);
-        let cache_write = anthropic_cache_create;
 
-        let input = match (base_input, anthropic_cache_create, anthropic_cache_read) {
+        let input = match (base_input, cache_write, anthropic_cache_read) {
             (None, None, None) => None,
             (b, c, r) => Some(
                 b.unwrap_or(0)
@@ -76,6 +88,10 @@ impl RawUsage {
             total,
             cache_read,
             cache_write,
+            cache_write_5m,
+            cache_write_1h,
+            base_input,
+            reported_write: self.cache_creation_input_tokens,
         }
     }
 }
@@ -99,7 +115,7 @@ impl RawGeminiUsage {
             output: self.candidates_token_count,
             total: self.total_token_count,
             cache_read: self.cached_content_token_count,
-            cache_write: None,
+            ..Default::default()
         }
     }
 }
@@ -111,6 +127,18 @@ pub struct Tokens {
     total: Option<u64>,
     cache_read: Option<u64>,
     cache_write: Option<u64>,
+    // Preserve independent cumulative counters across partial message_delta updates.
+    base_input: Option<u64>,
+    reported_write: Option<u64>,
+    cache_write_5m: Option<u64>,
+    cache_write_1h: Option<u64>,
+}
+
+fn write_total(reported: Option<u64>, short: Option<u64>, hour: Option<u64>) -> Option<u64> {
+    let split = short
+        .or(hour)
+        .map(|_| short.unwrap_or(0).saturating_add(hour.unwrap_or(0)));
+    reported.max(split)
 }
 
 impl Tokens {
@@ -128,6 +156,7 @@ impl Tokens {
                 output_tokens: usage.output_tokens,
                 cache_read_input_tokens: usage.cache_read_input_tokens,
                 cache_creation_input_tokens: usage.cache_creation_input_tokens,
+                cache_creation: usage.cache_creation,
                 ..Default::default()
             },
             "/v1/chat/completions" => RawUsage {
@@ -176,55 +205,61 @@ impl Tokens {
                 output,
                 total,
                 cache_read,
-                cache_write: None,
+                ..Default::default()
             };
         }
 
-        let base_input = usage["input_tokens"]
-            .as_u64()
-            .or_else(|| usage["prompt_tokens"].as_u64());
-        let anthropic_cache_create = usage["cache_creation_input_tokens"].as_u64();
-        let anthropic_cache_read = usage["cache_read_input_tokens"].as_u64();
-        let openai_cached = usage["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64());
-        let cache_read = anthropic_cache_read.or(openai_cached);
-        let cache_write = anthropic_cache_create;
-
-        // In Anthropic responses, `input_tokens` excludes cache_read & cache_creation.
-        // In OpenAI responses, `prompt_tokens` / `input_tokens` already includes cached_tokens.
-        let input = match (base_input, anthropic_cache_create, anthropic_cache_read) {
-            (None, None, None) => None,
-            (b, c, r) => Some(
-                b.unwrap_or(0)
-                    .saturating_add(c.unwrap_or(0))
-                    .saturating_add(r.unwrap_or(0)),
-            ),
-        };
-        let output = usage["output_tokens"]
-            .as_u64()
-            .or_else(|| usage["completion_tokens"].as_u64());
-        let total = usage["total_tokens"].as_u64();
-        let (input, output) = match (input, output, total) {
-            (Some(i), None, Some(t)) => (Some(i), Some(t.saturating_sub(i))),
-            (None, Some(o), Some(t)) => (Some(t.saturating_sub(o)), Some(o)),
-            (i, o, _) => (i, o),
-        };
-        Self {
-            input,
-            output,
-            total,
-            cache_read,
-            cache_write,
+        let creation = &usage["cache_creation"];
+        RawUsage {
+            input_tokens: usage["input_tokens"].as_u64(),
+            prompt_tokens: usage["prompt_tokens"].as_u64(),
+            output_tokens: usage["output_tokens"].as_u64(),
+            completion_tokens: usage["completion_tokens"].as_u64(),
+            total_tokens: usage["total_tokens"].as_u64(),
+            cache_creation_input_tokens: usage["cache_creation_input_tokens"].as_u64(),
+            cache_creation: Some(RawUsageDetails {
+                ephemeral_5m_input_tokens: creation["ephemeral_5m_input_tokens"].as_u64(),
+                ephemeral_1h_input_tokens: creation["ephemeral_1h_input_tokens"].as_u64(),
+                ..Default::default()
+            }),
+            cache_read_input_tokens: usage["cache_read_input_tokens"].as_u64(),
+            prompt_tokens_details: Some(RawUsageDetails {
+                cached_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64()),
+                ..Default::default()
+            }),
+            ..Default::default()
         }
+        .into_tokens()
     }
 
     pub(crate) fn update(&mut self, newer: Self) {
-        self.input = newer.input.or(self.input);
+        // Anthropic reports uncached input separately. Merge the raw counters
+        // before normalizing so a delta containing only a TTL keeps the base.
+        self.base_input = newer.base_input.or(self.base_input);
+        self.reported_write = newer.reported_write.or(self.reported_write);
+        self.cache_write_5m = newer.cache_write_5m.or(self.cache_write_5m);
+        self.cache_write_1h = newer.cache_write_1h.or(self.cache_write_1h);
+        self.cache_read = newer.cache_read.or(self.cache_read);
+        if self.cache_write_5m.is_some() || self.cache_write_1h.is_some() {
+            self.cache_write = write_total(
+                self.reported_write,
+                self.cache_write_5m,
+                self.cache_write_1h,
+            );
+            self.input = Some(
+                self.base_input
+                    .unwrap_or(0)
+                    .saturating_add(self.cache_read.unwrap_or(0))
+                    .saturating_add(self.cache_write.unwrap_or(0)),
+            );
+        } else {
+            self.input = newer.input.or(self.input);
+            self.cache_write = newer.cache_write.or(self.cache_write);
+        }
         self.output = newer.output.or(self.output);
         self.total = newer.total.or(self.total);
-        self.cache_read = newer.cache_read.or(self.cache_read);
-        self.cache_write = newer.cache_write.or(self.cache_write);
     }
 
     pub fn add(&mut self, other: Self) {
@@ -234,6 +269,7 @@ impl Tokens {
             (&mut self.total, other.total),
             (&mut self.cache_read, other.cache_read),
             (&mut self.cache_write, other.cache_write),
+            (&mut self.cache_write_1h, other.cache_write_1h),
         ] {
             if let Some(reported) = reported {
                 *total = Some(total.unwrap_or(0).saturating_add(reported));
@@ -243,6 +279,21 @@ impl Tokens {
 
     pub fn json(self) -> Value {
         json!({"input": self.input, "output": self.output, "total": self.total})
+    }
+
+    pub(crate) fn from_counts(
+        input: Option<u64>,
+        output: Option<u64>,
+        cache_read: Option<u64>,
+        cache_write: Option<u64>,
+    ) -> Self {
+        Self {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            ..Default::default()
+        }
     }
 
     pub fn from_headers(headers: &axum::http::HeaderMap) -> Self {
@@ -260,6 +311,7 @@ impl Tokens {
             total: header_u64(&["x-usage-total-tokens"]),
             cache_read: header_u64(&["x-usage-cache-read-tokens"]),
             cache_write: header_u64(&["x-usage-cache-write-tokens"]),
+            ..Default::default()
         }
     }
 
@@ -281,6 +333,12 @@ impl Tokens {
 
     pub fn cache_write(self) -> Option<u64> {
         self.cache_write
+    }
+
+    pub(crate) fn cache_write_1h(self) -> u64 {
+        self.cache_write_1h
+            .unwrap_or(0)
+            .min(self.cache_write.unwrap_or(0))
     }
 
     pub(crate) fn is_empty(self) -> bool {
@@ -723,15 +781,12 @@ impl Drop for Report {
                     duration_ms,
                 )
             } else {
-                usage_ledger.record_completion_detailed(
+                usage_ledger.record_token_completion(
                     ctx,
                     self.status.as_u16(),
                     !complete,
                     self.output_bytes,
-                    self.tokens.input(),
-                    self.tokens.output(),
-                    self.tokens.cache_read(),
-                    self.tokens.cache_write(),
+                    self.tokens,
                     Some(duration_ms),
                 )
             }
@@ -847,6 +902,43 @@ impl Drop for Report {
 mod tests {
     use super::Tokens;
     use serde_json::json;
+
+    #[test]
+    fn cache_creation_normalizes_once_and_saturates() {
+        for total in [None, Some(2), Some(50), Some(80)] {
+            let mut body = json!({"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":30}}});
+            if let Some(n) = total {
+                body["usage"]["cache_creation_input_tokens"] = json!(n);
+            }
+            let writes = total.unwrap_or(0).max(50);
+            for t in [
+                Tokens::from_json(&body),
+                Tokens::from_failed_json("/v1/messages", &serde_json::to_vec(&body).unwrap())
+                    .unwrap(),
+            ] {
+                assert_eq!(
+                    (t.input(), t.cache_write(), t.cache_write_1h()),
+                    (Some(10 + writes), Some(writes), 30)
+                );
+            }
+        }
+        let t = Tokens::from_json(
+            &json!({"usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":u64::MAX}}}),
+        );
+        assert_eq!(
+            (t.input(), t.cache_write(), t.cache_write_1h()),
+            (Some(u64::MAX), Some(u64::MAX), u64::MAX)
+        );
+        let bad = json!({"usage":{"input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":-9,"ephemeral_1h_input_tokens":"12","nested":{"ephemeral_1h_input_tokens":23}},"input_tokens_details":{"ephemeral_1h_input_tokens":45}}});
+        let failed =
+            Tokens::from_failed_json("/v1/messages", &serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert_eq!((failed.input(), failed.cache_write()), (Some(10), None));
+        let t = Tokens::from_json(&bad);
+        assert_eq!(
+            (t.input(), t.cache_write(), t.cache_write_1h()),
+            (Some(10), None, 0)
+        );
+    }
 
     #[test]
     fn reads_usage_from_openai_responses_and_anthropic_shapes() {

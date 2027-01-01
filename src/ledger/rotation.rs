@@ -370,7 +370,7 @@ pub(super) fn compact(path: &Path) -> io::Result<u64> {
     let mut prefix = true;
     let mut skipped = stats.skipped;
     for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let Ok(event) = serde_json::from_slice::<UsageEvent>(line) else {
+        let Ok(event) = serde_json::from_slice::<LedgerEvent>(line) else {
             skipped += 1;
             continue;
         };
