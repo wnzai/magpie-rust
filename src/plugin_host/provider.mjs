@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url"
 
-function magpieApi(providers = {}) {
+function magpieApi(providers = {}, account = () => "default") {
   function values(id) {
     return typeof id === "string" && Object.hasOwn(providers, id) ? providers[id] : {}
   }
@@ -19,12 +19,27 @@ function magpieApi(providers = {}) {
       return typeof key === "string" && Object.hasOwn(row, key) ? structuredClone(row[key]) : undefined
     },
     options(id) { return readonly(structuredClone(values(id))) },
-    account() { return "default" },
+    account,
     load() {}, tag() {}, usage() {}, cardActions: false,
   }
 }
 
-export async function load(entry, directory, options, client, providers) {
+// The host chooses the slot. A plugin cannot redirect a write by changing
+// path.id or by returning another provider's account.
+export function authClient(current) {
+  return { auth: { async set({ path, body }) {
+    const request = current()
+    if (!request || path?.id !== request.provider || (!request.session && request.login === undefined) ||
+        !((body?.type === "oauth" && typeof body.access === "string" && body.access) ||
+          (body?.type === "api" && typeof body.key === "string" && body.key))) throw Error("invalid auth update")
+    const saved = structuredClone(body)
+    if (saved.type === "oauth") saved.refresh ??= request.session?.auth.refresh ?? ""
+    if (request.session) request.session.auth = saved
+    request.updatedAuth = saved
+  } } }
+}
+
+export async function load(entry, directory, options, client, providers, account) {
   const mod = await import(pathToFileURL(entry).href)
   const d = mod.default
   const exports = d && typeof d === "object" && !Array.isArray(d) && ("server" in d || "id" in d || "tui" in d) ? [d] : Object.values(mod)
@@ -32,7 +47,7 @@ export async function load(entry, directory, options, client, providers) {
   const hooks = []
   for (const init of factories) {
     if (typeof init === "function") {
-      const input = { client, magpie: magpieApi(providers), directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
+      const input = { client, magpie: magpieApi(providers, account), directory, worktree: directory, project: { id: "magpie-rust", worktree: directory }, $: Bun.$ }
       hooks.push(await (options === undefined ? init(input) : init(input, structuredClone(options))))
     }
   }
@@ -90,7 +105,8 @@ function merge(headers, source) {
   const entries = source instanceof Headers || Array.isArray(source) ? source : Object.entries(source ?? {})
   for (const [name, raw] of entries) {
     if (typeof name !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || forbidden.has(name.toLowerCase())) continue
-    const value = String(raw)
+    if (typeof raw !== "string") continue
+    const value = raw
     if (/[^\t\x20-\x7e\x80-\xff]/.test(value)) continue
     headers.set(name, value)
   }
@@ -135,28 +151,38 @@ export async function provider(hooks, request, signal) {
   for (const hook of hooks) {
     if (typeof hook?.config === "function") await hook.config(config)
   }
+  if (request.discover) {
+    const ids = [...Object.keys(config.provider), ...hooks.map(h => h?.provider?.id)]
+    return { providers: [...new Set(ids.filter(id => typeof id === "string"))] }
+  }
   const declaration = config.provider[id]
   const modelHooks = hooks.filter(h => h?.provider?.id === id)
   if (!declaration && !modelHooks.length) throw Error("unknown provider")
   const loader = hooks.findLast(h => h?.auth?.provider === id)?.auth
   if (request.session && !loader) throw Error("missing provider auth")
+  let refreshed = false
   const saved = request.session?.auth
   const lead = Number.isFinite(loader?.refreshLead) ? Math.max(0, Math.min(loader.refreshLead, 86400000)) : 60000
-  if (saved?.expires > 0 && saved.expires <= Date.now() + lead && typeof loader.refresh === "function") {
+  if (!request.retried && saved?.type === "oauth" && saved.expires > 0 && saved.expires <= Date.now() + lead && typeof loader.refresh === "function") {
     try {
       const fields = await loader.refresh(structuredClone(saved), id)
       if (!fields && saved.expires <= Date.now()) return { loginRequired: true }
       if (fields) {
-        if (typeof fields.access !== "string" || (fields.expires > 0 && fields.expires <= Date.now())) {
+        if (typeof fields.access !== "string" || !fields.access || (fields.expires > 0 && fields.expires <= Date.now())) {
           return { loginRequired: true }
         }
-        request.session.auth = { ...saved, ...fields, type: "oauth" }
+        request.session.auth = { ...saved, ...fields, expires: fields.expires ?? 0, type: "oauth" }
         request.updatedAuth = request.session.auth
+        refreshed = true
       }
-    } catch {
+    } catch (error) {
+      // A transient rotation failure should not tell the user to discard a
+      // still-valid refresh token. Never include vendor diagnostics.
+      if (request.refreshOnly && error?.signIn !== "expired") throw Error("refresh unavailable")
       return { loginRequired: true }
     }
   }
+  if (request.refreshOnly) return request.updatedAuth ? { updatedAuth: request.updatedAuth } : { loginRequired: true }
   const auth = request.session?.auth ?? (request.key ? { type: "api", key: request.key } : undefined)
   const info = { name: id, options: {}, models: {}, ...declaration, id, source: "config" }
   for (const hook of modelHooks) {
@@ -231,7 +257,9 @@ export async function provider(hooks, request, signal) {
     else headers.set("authorization", "Bearer " + apiKey)
   }
   merge(headers, options.headers)
-  merge(headers, request.headers)
+  const caller = { ...request.headers }
+  for (const key of ["x-magpie-session-id", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via"]) delete caller[key]
+  merge(headers, caller)
   const send = options.fetch ?? fetch
   const finalHeaders = await chatHeaders(hooks, headers, request.headers ?? {},
     { id: body.model, providerID: id, ...model }, info, options)
@@ -241,5 +269,5 @@ export async function provider(hooks, request, signal) {
   })
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
   const queueWaiting = await workbuddyQueueSignal(response, id)
-  return { head: { status: response.status, type, queueWaiting, updatedAuth: request.updatedAuth }, response }
+  return { head: { status: response.status, type, queueWaiting, refreshed, updatedAuth: request.updatedAuth }, response }
 }

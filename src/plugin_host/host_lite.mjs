@@ -1,7 +1,7 @@
 import { rmSync, writeSync } from "node:fs"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { createInterface } from "node:readline"
-import { load, provider } from "./provider.mjs"
+import { authClient, load, provider } from "./provider.mjs"
 
 // Unix uses a private pipe. On Windows, delimit every frame on both sides
 // and reserve stdout before loading any plugin code.
@@ -23,14 +23,7 @@ function send(id, message) {
   }
 }
 
-const client = { auth: { async set({ path, body }) {
-  const request = context.getStore()?.params
-  if (!request?.session || path?.id !== request.provider || body?.type !== "oauth" || typeof body.access !== "string") {
-    throw Error("invalid auth update")
-  }
-  request.session.auth = structuredClone(body)
-  request.updatedAuth = request.session.auth
-} } }
+const client = authClient(() => context.getStore()?.params)
 
 function cancel(call, code) {
   if (!calls.delete(call.id)) return
@@ -67,7 +60,8 @@ async function dispatch(call, method) {
   if (method === "credit") return pull(call)
   if (method === "init") {
     nonce = params.nonce
-    hooks = await load(process.argv[2], process.cwd(), undefined, params.oauth ? client : undefined, params.providerOptions)
+    hooks = await load(process.argv[2], process.cwd(), undefined, params.oauth ? client : undefined, params.providerOptions,
+      () => context.getStore()?.params.account ?? "default")
     calls.delete(id)
     return send(id, { result: true })
   }

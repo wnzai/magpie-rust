@@ -44,11 +44,11 @@ pub(in crate::plugin) struct Options {
     timeout: u64,
 }
 
-#[derive(Default)]
-struct Capacity(Option<Arc<Semaphore>>);
+#[derive(Default, Clone)]
+pub(super) struct Capacity(Option<Arc<Semaphore>>);
 
 impl Capacity {
-    fn from_manifest(manifest: &Value) -> Self {
+    pub(super) fn from_manifest(manifest: &Value) -> Self {
         let slots = manifest["magpie"]["maxConcurrency"]
             .as_f64()
             .filter(|n| *n > 0.0 && n.fract() == 0.0)
@@ -56,7 +56,7 @@ impl Capacity {
         Self(slots)
     }
 
-    fn acquire(&self) -> std::result::Result<Option<OwnedSemaphorePermit>, StatusCode> {
+    pub(super) fn acquire(&self) -> std::result::Result<Option<OwnedSemaphorePermit>, StatusCode> {
         self.0
             .as_ref()
             .map(|slots| slots.clone().try_acquire_owned())
@@ -65,7 +65,7 @@ impl Capacity {
     }
 }
 
-fn busy(status: StatusCode) -> Response {
+pub(super) fn busy(status: StatusCode) -> Response {
     (status, [(header::RETRY_AFTER, "1")], Json(json!({"error":{"message":"Provider busy, retry later","code":"provider_busy","retryable":true}}))).into_response()
 }
 
@@ -108,20 +108,23 @@ impl Host {
         })?;
         let mut request = json!({"provider":self.options.provider,"timeout":self.options.timeout,"key":self.api_key});
         if self.options.oauth {
-            request["alias"] = json!(self.options.plugin.name);
-            request["session"] = super::oauth::credentials(
+            super::oauth::attach(
+                &mut request,
                 &self.options.plugin.name,
                 &self.options.provider,
-                &self.registration.approval.sha256,
+                None,
+                &current.approval.sha256,
+                true,
             )?;
         }
         Ok((current, request))
     }
 
     async fn catalog(&self) -> Result<Value> {
-        let (current, request) = self.request()?;
+        let (current, mut request) = self.request()?;
         let deadline = Instant::now() + Duration::from_secs(self.options.timeout);
         let data = timeout_at(deadline, async {
+            super::oauth::wait_for_rotation(&mut request).await?;
             self.supervisor
                 .call(&self.options.plugin.name, &current, "providers", &request)
                 .await?
@@ -173,7 +176,7 @@ impl Host {
     }
 }
 
-fn login_required() -> Response {
+pub(super) fn login_required() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({"error":{"message":super::oauth::LOGIN}})),
@@ -213,7 +216,7 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
 }
 
 #[derive(Clone, Copy)]
-enum Protocol {
+pub(super) enum Protocol {
     Chat,
     Responses,
     Messages,
@@ -272,107 +275,174 @@ async fn generate(
         Err(status) => return busy(status),
     };
     let stream = body["stream"] == true;
-    let (current, mut request) = match host.request() {
+    let (current, request) = match host.request() {
         Ok(request) => request,
         Err(super::oauth::LOGIN) => return login_required(),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    // Forward only caller metadata. Gateway credentials, cookies, forwarding
-    // headers and client API keys must never reach a plugin or its upstream.
-    let mut caller = serde_json::Map::new();
-    for key in [
-        "x-magpie-session-id",
-        "x-magpie-caller-agent",
-        "x-magpie-caller-name",
-        "x-magpie-caller-via",
-        "x-request-id",
-        "anthropic-beta",
-        "openai-beta",
-    ] {
-        if let Some(value) = headers.get(key).and_then(|v| v.to_str().ok()) {
-            caller.insert(key.into(), json!(value));
-        }
-    }
-    request["headers"] = Value::Object(caller);
-    request[match protocol {
-        Protocol::Chat => "chat",
-        Protocol::Responses => "responses",
-        Protocol::Messages => "messages",
-    }] = body;
-    let deadline = Instant::now() + Duration::from_secs(host.options.timeout);
-    match forward(&host, &current, request, stream, protocol, permit, deadline).await {
-        Ok(response) => response,
-        Err(super::oauth::LOGIN) => login_required(),
-        Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
-    }
+    let call = ProviderCall {
+        supervisor: &host.supervisor,
+        name: &host.options.plugin.name,
+        current: &current,
+        permit,
+        deadline: Instant::now() + Duration::from_secs(host.options.timeout),
+    };
+    call.generate(request, &headers, body, protocol, stream)
+        .await
 }
 
-async fn forward(
-    host: &Host,
-    current: &Registration,
-    request: Value,
-    stream: bool,
-    protocol: Protocol,
-    permit: Option<OwnedSemaphorePermit>,
-    deadline: Instant,
-) -> Result<Response> {
-    timeout_at(deadline, async {
-        let mut call = host
-            .supervisor
-            .call(&host.options.plugin.name, current, "fetch", &request)
-            .await?;
-        let reply = call.receive().await?;
-        if reply["loginRequired"] == true {
-            return Err(super::oauth::LOGIN);
+pub(super) struct ProviderCall<'a> {
+    pub(super) supervisor: &'a PluginSupervisor,
+    pub(super) name: &'a str,
+    pub(super) current: &'a Registration,
+    pub(super) permit: Option<OwnedSemaphorePermit>,
+    pub(super) deadline: Instant,
+}
+
+impl ProviderCall<'_> {
+    pub(super) async fn generate(
+        self,
+        mut request: Value,
+        headers: &HeaderMap,
+        body: Value,
+        protocol: Protocol,
+        stream: bool,
+    ) -> Response {
+        // Forward only caller metadata. Gateway credentials, cookies, forwarding
+        // headers and client API keys must never reach a plugin or its upstream.
+        let mut caller = serde_json::Map::new();
+        for key in [
+            "x-magpie-session-id",
+            "x-magpie-caller-agent",
+            "x-magpie-caller-name",
+            "x-magpie-caller-via",
+            "x-request-id",
+            "anthropic-beta",
+            "openai-beta",
+        ] {
+            if let Some(value) = headers.get(key).and_then(|v| v.to_str().ok()) {
+                caller.insert(key.into(), json!(value));
+            }
         }
-        let head = &reply["head"];
-        let request = &request;
-        super::oauth::update(request, &head["updatedAuth"])?;
-        let status = head["status"].as_u64().ok_or(FAILED)?;
-        if status == 401 && request["session"].is_object() {
-            return Err(super::oauth::LOGIN);
+        request["headers"] = Value::Object(caller);
+        request[match protocol {
+            Protocol::Chat => "chat",
+            Protocol::Responses => "responses",
+            Protocol::Messages => "messages",
+        }] = body;
+        match self.forward(request, stream, protocol).await {
+            Ok(response) => response,
+            Err(super::oauth::LOGIN) => login_required(),
+            Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
+            Err(_) => StatusCode::BAD_GATEWAY.into_response(),
         }
-        if (400..=599).contains(&status) {
-            if status == 429 && head["queueWaiting"] == true && trusted_workbuddy_provider(request)
+    }
+
+    async fn fetch(&self, request: &mut Value) -> Result<(Call, Value, u64)> {
+        let Self {
+            supervisor,
+            name,
+            current,
+            ..
+        } = self;
+        super::oauth::wait_for_rotation(request).await?;
+        loop {
+            let mut call = supervisor.call(name, current, "fetch", request).await?;
+            let mut reply = call.receive().await?;
+            if reply["loginRequired"] == true {
+                return Err(super::oauth::LOGIN);
+            }
+            let head = reply["head"].take();
+            let status = head["status"].as_u64().ok_or(FAILED)?;
+            super::oauth::update(request, &head["updatedAuth"])?;
+            if status != 401 || !request["session"].is_object() {
+                return Ok((call, head, status));
+            }
+            if request["retried"] == true
+                || head["refreshed"] == true
+                || registration(name)? != **current
             {
-                return Ok(workbuddy_queue_response());
+                return Err(super::oauth::LOGIN);
             }
-            return Ok(StatusCode::from_u16(status as u16)
-                .map_err(|_| FAILED)?
-                .into_response());
-        }
-        let mime = if stream {
-            "text/event-stream"
-        } else {
-            "application/json"
-        };
-        if status != 200 || head["type"] != mime {
-            return Err(FAILED);
-        }
-        if !stream {
-            let mut data = Vec::new();
-            while let Some(chunk) = call.chunk().await? {
-                if data.len() + chunk.len() > super::super::LIMIT {
-                    return Err(FAILED);
+            drop(call);
+            // A loader may have already rotated credentials for this attempt.
+            if !head["updatedAuth"].is_null() {
+                request["session"]["auth"] = head["updatedAuth"].clone();
+            }
+            if let Some(_guard) = super::oauth::stale(request).await? {
+                let params = json!({
+                    "provider":request["provider"],"account":request["account"],
+                    "session":request["session"],"alias":name,"refreshOnly":true
+                });
+                let refreshed = supervisor
+                    .call(name, current, "providers", &params)
+                    .await?
+                    .receive()
+                    .await?;
+                if refreshed["updatedAuth"].is_null() {
+                    return Err(super::oauth::LOGIN);
                 }
-                data.extend(chunk);
+                super::oauth::update(request, &refreshed["updatedAuth"])?;
+                request["session"]["auth"] = refreshed["updatedAuth"].clone();
             }
-            let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
-            let valid = match protocol {
-                Protocol::Chat => value["choices"].is_array(),
-                Protocol::Responses => value["object"] == "response",
-                Protocol::Messages => value["type"] == "message" && value["content"].is_array(),
+            request["retried"] = json!(true);
+        }
+    }
+
+    async fn forward(
+        self,
+        mut request: Value,
+        stream: bool,
+        protocol: Protocol,
+    ) -> Result<Response> {
+        let deadline = self.deadline;
+        timeout_at(deadline, async {
+            let (mut call, head, status) = self.fetch(&mut request).await?;
+            let permit = self.permit;
+            let request = &request;
+            if (400..=599).contains(&status) {
+                if status == 429
+                    && head["queueWaiting"] == true
+                    && trusted_workbuddy_provider(request)
+                {
+                    return Ok(workbuddy_queue_response());
+                }
+                return Ok(StatusCode::from_u16(status as u16)
+                    .map_err(|_| FAILED)?
+                    .into_response());
+            }
+            let mime = if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
             };
-            if !valid {
+            if status != 200 || head["type"] != mime {
                 return Err(FAILED);
             }
-            return Ok(Json(value).into_response());
-        }
-        Ok(stream_response(call, deadline, permit))
-    })
-    .await
-    .map_err(|_| "Bun plugin timed out")?
+            if !stream {
+                let mut data = Vec::new();
+                while let Some(chunk) = call.chunk().await? {
+                    if data.len() + chunk.len() > super::super::LIMIT {
+                        return Err(FAILED);
+                    }
+                    data.extend(chunk);
+                }
+                let value: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
+                let valid = match protocol {
+                    Protocol::Chat => value["choices"].is_array(),
+                    Protocol::Responses => value["object"] == "response",
+                    Protocol::Messages => value["type"] == "message" && value["content"].is_array(),
+                };
+                if !valid {
+                    return Err(FAILED);
+                }
+                return Ok(Json(value).into_response());
+            }
+            Ok(stream_response(call, deadline, permit))
+        })
+        .await
+        .map_err(|_| "Bun plugin timed out")?
+    }
 }
 
 fn stream_response(

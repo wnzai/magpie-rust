@@ -78,7 +78,7 @@ struct Host {
     url: String,
 }
 
-fn command(home: &Path) -> Command {
+fn gateway_command(home: &Path) -> Command {
     let bun = std::env::var_os("MAGPIE_TEST_BUN").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_magpie-rust"));
     cmd.env_clear()
@@ -90,10 +90,15 @@ fn command(home: &Path) -> Command {
         .env("MAGPIE_PLUGIN_LOCAL_KEY", "sk-magpie-gateway-test")
         .arg("--home")
         .arg(home)
-        .args(["plugin", "--json", "host"])
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+    cmd
+}
+
+fn command(home: &Path) -> Command {
+    let mut cmd = gateway_command(home);
+    cmd.args(["plugin", "--json", "host"]);
     cmd
 }
 
@@ -596,4 +601,98 @@ async fn provider_options_reload_without_interrupting_live_streams() {
         assert!(!String::from_utf8_lossy(&out.stderr).contains("bad"));
     }
     assert_eq!(host.fetch("options").await["pid"], updated["pid"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_gateway_starts_on_demand_and_reaps_all_workers() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let source = home.join("demo.mjs");
+    let starts = home.join("starts");
+    fs::write(&source,r#"
+    import {appendFileSync} from "node:fs"
+    appendFileSync(STARTS,process.pid+"\n")
+    export default ()=>({config(c){
+        c.provider.demo={api:"http://127.0.0.1:1/v1",models:{
+            chat:{},msg:{protocol:"messages"},resp:{protocol:"responses"}
+        },options:{fetch(url,init){
+            const {model}=JSON.parse(init.body)
+            if(model==="msg" && url.endsWith("/messages"))return Response.json({type:"message",content:[]})
+            if(model==="resp" && url.endsWith("/responses"))return Response.json({object:"response"})
+            if(model==="chat" && url.endsWith("/chat/completions"))return Response.json({choices:[]})
+            throw Error()
+        }}}
+    }})
+    "#.replace("STARTS",&json!(starts).to_string())).unwrap();
+    let path = source.to_str().unwrap();
+    let review = cli(home, &["inspect", path]).await;
+    cli(
+        home,
+        &[
+            "trust",
+            "--name",
+            "demo",
+            path,
+            "--sha256",
+            review["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    let state = home.join(".config/magpie-rust/plugin-host.json");
+    let mut entries: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    entries["demo"]["runtime"] = json!({"idle_timeout_secs":1});
+    fs::write(&state, entries.to_string()).unwrap();
+    cli(home, &["enable", "--name", "demo"]).await;
+    let mut gateway = gateway_command(home)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(gateway.stderr.take().unwrap()).lines();
+    let ready: Value = serde_json::from_str(
+        &timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!starts.exists());
+    let addr = ready["address"].as_str().unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    for (path, model) in [
+        ("chat/completions", "chat"),
+        ("messages", "msg"),
+        ("responses", "resp"),
+    ] {
+        let body = if model == "resp" {
+            json!({"model":"plugin/demo/demo/resp","input":"hello"})
+        } else {
+            json!({"model":format!("plugin/demo/demo/{model}"),"messages":[]})
+        };
+        let result = client
+            .post(format!("http://{addr}/v1/{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status(),
+            StatusCode::OK,
+            "{}",
+            result.text().await.unwrap()
+        );
+        result.bytes().await.unwrap();
+    }
+    let pids = fs::read_to_string(&starts).unwrap();
+    assert_eq!(pids.lines().count(), 1);
+    gone(pids.trim().parse().unwrap()).await;
 }

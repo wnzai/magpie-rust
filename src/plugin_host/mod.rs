@@ -1,6 +1,7 @@
 pub(crate) mod agent;
 pub(super) mod bun;
 mod bun_setup;
+pub(super) mod direct;
 mod events;
 pub(crate) mod gateway;
 pub(super) mod install;
@@ -168,7 +169,9 @@ pub(super) enum Command {
     Skills(skills::Command),
     /// List sign-in method types from an enabled plugin without starting login.
     AuthMethods(Named),
-    /// Start an OAuth sign-in with a trusted plugin.
+    /// List configured accounts without revealing credentials.
+    Accounts(Named),
+    /// Sign in with OAuth, an API key or an imported session.
     Login(oauth::Login),
     /// Show only local sign-in presence and expiry.
     Status(oauth::Account),
@@ -643,6 +646,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             mcp::serve(&plugin.name, timeout, reuse_idle_ms).await?;
             Ok(Value::Null)
         }
+        Command::Accounts(plugin) => oauth::accounts(plugin).await,
         Command::Login(options) => oauth::login(options).await,
         Command::Status(account) => oauth::status(account, false),
         Command::Logout(account) => oauth::status(account, true),

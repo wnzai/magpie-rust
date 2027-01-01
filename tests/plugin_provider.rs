@@ -1082,8 +1082,8 @@ async fn plugin_oauth_login_refresh_status_and_logout() {
         json!({"logged_in":true,"expires":4102444800000_u64})
     );
     let mut entry: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    let profile = config.with_file_name(entry["profile"].as_str().unwrap());
-    entry["auth"]["expires"] = json!(1);
+    let profile = config.with_file_name(entry["profiles"]["demo"]["profile"].as_str().unwrap());
+    entry["accounts"]["demo"]["expires"] = json!(1);
     fs::write(&config, entry.to_string()).unwrap();
     let denied = post().await.unwrap();
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
@@ -1119,6 +1119,14 @@ async fn chat_headers_override_loader_and_fail_closed_on_invalid_output() {
                     "transfer-encoding",
                     "x-bad",
                     "x-injected",
+                    "x-null",
+                    "x-undefined",
+                    "x-object",
+                    "x-array",
+                    "x-magpie-session-id",
+                    "x-magpie-caller-agent",
+                    "x-magpie-caller-name",
+                    "x-magpie-caller-via",
                     "upgrade",
                     "proxy-connection",
                     "te",
@@ -1157,7 +1165,7 @@ async fn chat_headers_override_loader_and_fail_closed_on_invalid_output() {
             Object.assign(out.headers,{"X-Device-Token":"t-"+sessionID,Host:"invalid",
               "Content-Length":"1","Transfer-Encoding":"chunked",Connection:"upgrade",
               Upgrade:"websocket","Proxy-Connection":"close",TE:"deflate",Trailer:"bad",
-              "X-Bad":"abc\r\nX-Injected: xxx"})
+              "X-Null":null,"X-Undefined":undefined,"X-Object":{},"X-Array":["a"],"X-Bad":"abc\r\nX-Injected: xxx"})
           }
         }
       }
@@ -1246,5 +1254,290 @@ async fn chat_headers_override_loader_and_fail_closed_on_invalid_output() {
             json!({"choices":[],"token":expected})
         );
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn direct_gateway_accounts_import_and_stale_access() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    use axum::response::IntoResponse;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(body["model"], "echo");
+                    assert!(!headers.contains_key("cookie"));
+                    assert!(!headers.contains_key("x-magpie-session-id"));
+                    let slot = match headers["authorization"].to_str().unwrap() {
+                        "Bearer old-private" => return StatusCode::UNAUTHORIZED.into_response(),
+                        "Bearer new-private" => "demo",
+                        "Bearer key-private" => "demo#2",
+                        "Bearer cookie-private" => "demo#3",
+                        _ => panic!("unexpected upstream key"),
+                    };
+                    assert_eq!(headers["x-slot"], slot);
+                    if body["user"] == "denied" {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if body["stream"] == true {
+                        return (
+                            [("content-type", "text/event-stream")],
+                            "data: {\"choices\":[]}\n\ndata: [DONE]\n\n",
+                        )
+                            .into_response();
+                    }
+                    axum::Json(json!({"choices":[],"slot":slot})).into_response()
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = home.join("demo.mjs");
+    let refresh = home.join("refresh");
+    fs::write(&source,r##"
+      import {appendFileSync} from "node:fs"
+      export default ({client,magpie})=>({
+        config(c){c.provider.demo={api:"http://ADDRESS/v1",models:{echo:{}}}},
+        auth:{provider:"demo",methods:[
+          {type:"oauth",authorize(){if(magpie.account()!=="demo")throw Error()
+            return {method:"auto",url:"",callback:()=>({type:"success",access:"old-private",refresh:"refresh-private",expires:4102444800000,custom:{preserve:true}})}}},
+          {type:"api",keyless:true,placeholder:"API",prompts:[
+            {type:"select",key:"region",options:[{value:"cn"},{value:"us"}]},
+            {type:"text",key:"city",when:{key:"region",op:"eq",value:"cn"}},
+            {type:"password",key:"secret"}],
+            authorize(v){if(magpie.account()!=="demo#2"||v.region!=="cn"||v.city!=="sh"||v.secret!=="key-private")throw Error()
+              return {type:"success",key:v.secret}}}
+        ],importFrom:"Cookie file",import([text]){
+          if(magpie.account()!=="demo#3"||text!=="session=cookie-private")throw Error()
+          return [{type:"success",key:text.split("=")[1]}]
+        },refresh(a){
+          if(a.expires!==1||magpie.account()!=="demo"||a.refresh!=="refresh-private")throw Error()
+          appendFileSync(REFRESH,"1")
+          return {access:"new-private",expires:4102444800000}
+        },async loader(getAuth){
+          let a=await getAuth()
+          const slot=magpie.account()
+          if(slot==="demo#2"&&!a.updated){
+            await client.auth.set({path:{id:"demo"},body:{...a,updated:true}})
+            a=await getAuth()
+            if(!a.updated)throw Error()
+          }
+          return {apiKey:a.key??a.access,headers:{"x-slot":slot}}
+        }}
+      })
+    "##.replace("ADDRESS",&address.to_string()).replace("REFRESH",&json!(refresh).to_string())).unwrap();
+    let path = source.to_str().unwrap();
+    let review = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "demo",
+            path,
+            "--sha256",
+            review["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "demo"]).await;
+    let login = |args: &[&str]| {
+        let mut cmd = command(home);
+        cmd.args([
+            "plugin",
+            "host",
+            "login",
+            "--json",
+            "--name",
+            "demo",
+            "--provider",
+            "demo",
+        ])
+        .args(args);
+        async move {
+            let result = cmd.output().await.unwrap();
+            assert!(!String::from_utf8_lossy(&result.stdout).contains("-private"));
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("-private"));
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    };
+    login(&[]).await;
+    let config = home.join(".config/magpie-rust");
+    let file = config
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("plugin-auth-")
+                && p.extension().is_some_and(|e| e == "json")
+        })
+        .unwrap();
+    let read = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+    let original = read();
+    let mut v1 = original["profiles"]["demo"].clone();
+    v1["auth"] = original["accounts"]["demo"].clone();
+    fs::write(&file, v1.to_string()).unwrap();
+    cli(
+        home,
+        &["host", "status", "--name", "demo", "--provider", "demo"],
+    )
+    .await;
+    assert_eq!(read(), original);
+    assert_eq!(read()["version"], 2);
+    let inputs = home.join("answers");
+    fs::write(&inputs, r#"{"city":"sh","secret":"key-private"}"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&inputs, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    login(&[
+        "--account",
+        "demo#2",
+        "--method",
+        "1",
+        "--input",
+        "region=cn",
+        "--input-file",
+        inputs.to_str().unwrap(),
+    ])
+    .await;
+    fs::write(&inputs, "session=cookie-private").unwrap();
+    login(&[
+        "--account",
+        "demo#3",
+        "--import-file",
+        inputs.to_str().unwrap(),
+    ])
+    .await;
+    let accounts = cli(home, &["host", "accounts", "--name", "demo"]).await;
+    assert_eq!(accounts["accounts"].as_array().unwrap().len(), 3);
+    assert!(!accounts.to_string().contains("-private"));
+    for (name, strategy) in [("rotate", "round-robin"), ("fallback", "failover")] {
+        let targets = if name == "rotate" {
+            "plugin/demo/demo/echo@demo,plugin/demo/demo/echo@demo#2"
+        } else {
+            "plugin/demo/demo/echo@demo#missing,plugin/demo/demo/echo@demo#3"
+        };
+        let result = command(home)
+            .args([
+                "group",
+                "add",
+                name,
+                "--models",
+                targets,
+                "--strategy",
+                strategy,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let mut gateway = command(home);
+    gateway.args(["serve", "--listen", "127.0.0.1:0"]);
+    let (_gateway, addr) = start(gateway, "address").await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let catalog: Value = client
+        .get(format!("http://{addr}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base = "plugin/demo/demo/echo";
+    assert!(
+        catalog["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == base),
+        "{catalog}"
+    );
+    let post = |model: &str, user: &str, stream: bool| {
+        client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .header("cookie", "caller")
+            .header("x-magpie-session-id", "test")
+            .json(&json!({"model":model,"user":user,"messages":[],"stream":stream}))
+            .send()
+    };
+    let first = post(base, "ok", false).await.unwrap();
+    assert_eq!(
+        first.status(),
+        StatusCode::OK,
+        "{}",
+        first.text().await.unwrap()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fs::read_to_string(&refresh).unwrap(), "1");
+    let after = read();
+    assert_eq!(after["accounts"]["demo"]["access"], "new-private");
+    assert_eq!(after["accounts"]["demo"]["custom"]["preserve"], true);
+    for (model, slot) in [
+        ("plugin/demo/demo/echo@demo#2", "demo#2"),
+        ("plugin/demo/demo/echo@demo", "demo"),
+        ("group/rotate", "demo"),
+        ("group/rotate", "demo#2"),
+        ("group/fallback", "demo#3"),
+    ] {
+        let r = post(model, "ok", false).await.unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "{model}: {}",
+            r.text().await.unwrap()
+        );
+        assert_eq!(r.json::<Value>().await.unwrap()["slot"], slot);
+    }
+    assert_eq!(read()["accounts"]["demo"], after["accounts"]["demo"]);
+    assert_eq!(read()["accounts"]["demo#2"]["updated"], true);
+    let stream = post(base, "ok", true).await.unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert!(stream.text().await.unwrap().contains("data: [DONE]"));
+    let before = calls.load(Ordering::SeqCst);
+    let denied = post(base, "denied", false).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert!(denied.text().await.unwrap().contains("login"));
+    assert_eq!(calls.load(Ordering::SeqCst), before + 2);
+    assert_eq!(fs::read_to_string(&refresh).unwrap(), "11");
+    cli(home, &["host", "disable", "--name", "demo"]).await;
+    assert_eq!(
+        post(base, "ok", false).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     server.abort();
 }
