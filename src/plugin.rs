@@ -725,6 +725,55 @@ pub(crate) fn is_workbuddy_queue(model: Option<&str>, body: &[u8]) -> bool {
         && serde_json::from_slice::<Value>(body).is_ok_and(|v| v == workbuddy_queue_error())
 }
 
+// Apply the gateway's display redaction even when request privacy is off.
+// Cut off credential lists as a unit, before limiting the displayed length.
+fn safe_host_message(message: &str) -> String {
+    static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+            authorization | bearer\s | basic\s | cookie | password | credential | secret |
+            api[-_\x20]?key | (?:access|refresh|id)[-_\x20]?token | token\s*[:=] | \btoken\b |
+            \b(?:key|session|sid|passwd)\s*[:=] | \bsk- | https?:// | [a-z0-9_+=/.-]{28,}
+        ",
+        )
+        .unwrap()
+    });
+    let prefix = CREDENTIAL
+        .find(message)
+        .map_or(message, |m| &message[..m.start()])
+        .trim();
+    if prefix.is_empty() {
+        return "Plugin upstream request failed".into();
+    }
+    crate::privacy::PrivacyVault::default()
+        .redact_display(prefix)
+        .chars()
+        .take(1024)
+        .collect()
+}
+
+// A saved loopback host can sit behind a second protocol bridge. Rebuild
+// only its normalized errors in the client protocol, never relay extra fields.
+pub(crate) fn host_diagnostic(
+    status: axum::http::StatusCode,
+    body: &[u8],
+) -> Option<(&'static str, String)> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = &value["error"];
+    let code = match error["code"].as_str()? {
+        "plugin_login_required" if status.as_u16() == 401 => "plugin_login_required",
+        "plugin_upstream_error" if status.is_client_error() || status.is_server_error() => {
+            "plugin_upstream_error"
+        }
+        _ => return None,
+    };
+    let message = error["message"].as_str()?;
+    if message.is_empty() || message.len() > 4096 || message.chars().any(char::is_control) {
+        return None;
+    }
+    Some((code, safe_host_message(message)))
+}
+
 pub(crate) fn filter_response(headers: &mut axum::http::HeaderMap) {
     headers.retain(|name, value| {
         matches!(

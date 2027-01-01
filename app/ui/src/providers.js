@@ -3,7 +3,7 @@
 
 export const PROVIDER_PRESETS = [
   { id: "anthropic", name: "Anthropic", abbr: "A", protocol: "anthropic", url: "https://api.anthropic.com", model: "claude-sonnet-4-6", envHint: "ANTHROPIC_API_KEY" },
-  { id: "openai", name: "OpenAI", abbr: "O", protocol: "openai", url: "https://api.openai.com", model: "gpt-5.5", envHint: "OPENAI_API_KEY" },
+  { id: "openai", name: "OpenAI", abbr: "O", protocol: "openai-responses", url: "https://api.openai.com", model: "gpt-5.5", envHint: "OPENAI_API_KEY" },
   { id: "deepseek", name: "DeepSeek", abbr: "D", protocol: "openai", url: "https://api.deepseek.com", model: "deepseek-chat", envHint: "DEEPSEEK_API_KEY" },
   { id: "gemini", name: "Gemini", abbr: "G", protocol: "openai", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro", envHint: "GEMINI_API_KEY" },
   { id: "openrouter", name: "OpenRouter", abbr: "R", protocol: "openai", url: "https://openrouter.ai/api", model: "anthropic/claude-sonnet-4-6", envHint: "OPENROUTER_API_KEY" },

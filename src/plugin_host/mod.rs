@@ -121,7 +121,7 @@ pub(super) enum Command {
         #[command(flatten)]
         plugin: Named,
         /// JSON object in a local file (64 KiB maximum). Replaces all MCP tool settings.
-        #[arg(long, required_unless_present_any = ["clear", "provider_option", "unset_provider_option", "env_allow", "unset_env_allow", "inherit_path"], conflicts_with = "clear")]
+        #[arg(long, required_unless_present_any = ["clear", "provider_option", "unset_provider_option", "env_allow", "unset_env_allow", "inherit_path", "idle_timeout_secs"], conflicts_with = "clear")]
         file: Option<PathBuf>,
         /// Set PROVIDER.KEY=VALUE (JSON or plain string). Repeat to set more options.
         #[arg(long, value_name = "PROVIDER.KEY=VALUE")]
@@ -138,6 +138,9 @@ pub(super) enum Command {
         /// Inherit host PATH. Risk: plugins can resolve and execute host programs.
         #[arg(long)]
         inherit_path: Option<bool>,
+        /// Reclaim an idle plugin worker after 1 to 86400 seconds.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        idle_timeout_secs: Option<u64>,
         /// Clear MCP tool settings only.
         #[arg(long)]
         clear: bool,
@@ -489,6 +492,7 @@ fn edit_registry(path: &Path, command: Command, enable_on_trust: bool) -> Result
             env_allow,
             unset_env_allow,
             inherit_path,
+            idle_timeout_secs,
         } => {
             let row = entries
                 .get_mut(&plugin.name)
@@ -502,6 +506,9 @@ fn edit_registry(path: &Path, command: Command, enable_on_trust: bool) -> Result
                 row.approval.check(None)?;
             }
             let previous_runtime = row.runtime.clone();
+            if idle_timeout_secs.is_some() {
+                row.runtime.idle_timeout_secs = idle_timeout_secs;
+            }
             for key in env_allow {
                 if !row.runtime.env_allow.contains(&key) {
                     row.runtime.env_allow.push(key);

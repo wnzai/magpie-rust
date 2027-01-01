@@ -57,10 +57,10 @@ export async function load(entry, directory, options, client, providers, account
 const WORKBUDDY_PROVIDERS = new Set(["workbuddy", "workbuddy-ai"])
 const QUEUE_LIMIT = 8192
 
-async function workbuddyQueueSignal(response, provider) {
-  if (response.status !== 429 || !WORKBUDDY_PROVIDERS.has(provider) || !response.body) return false
+async function readError(response) {
+  if (!response.body || response.body.locked) return null
   const reader = response.body.getReader()
-  // A slow error body must not stall a request that already returned 429.
+  // A slow error body must not stall delivery of the status.
   let expired = false
   const timer = setTimeout(() => {
     expired = true
@@ -73,27 +73,55 @@ async function workbuddyQueueSignal(response, provider) {
       const part = await reader.read()
       if (part.done) break
       size += part.value.byteLength
-      if (size > QUEUE_LIMIT) {
+      if (size > 16384) {
         void reader.cancel().catch(() => {})
-        return false
+        return null
       }
       chunks.push(part.value)
     }
   } catch {
-    return false
+    return null
   } finally {
     clearTimeout(timer)
   }
-  if (expired) return false
-  let value
+  if (expired) return null
   try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)))
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))
   } catch {
-    return false
+    return null
   }
-  const text = typeof value?.msg === "string" ? value.msg
-    : typeof value?.error?.message === "string" ? value.error.message : typeof value?.message === "string" ? value.message : ""
-  return /^(?:WorkBuddy[^:]{0,12}: )?queue\.waiting\.title$/.test(text.trim())
+}
+
+// Extract one diagnostic string here, where the loader credentials and actual
+// outgoing headers are available. Never send arbitrary error objects over IPC.
+async function errorDetails(response, provider, headers, secrets) {
+  const raw = await readError(response)
+  if (!raw) return {}
+  let text
+  try {
+    const value = JSON.parse(raw)
+    text = value?.error?.message ?? value?.message ?? value?.msg ?? value?.error ?? value
+    if (typeof text !== "string") return {}
+    if (response.status === 429 && WORKBUDDY_PROVIDERS.has(provider) &&
+        Buffer.byteLength(raw) <= QUEUE_LIMIT && /^(?:WorkBuddy[^:]{0,12}: )?queue\.waiting\.title$/.test(text.trim())) {
+      return { queueWaiting: true }
+    }
+  } catch {
+    if (/^\s*[<{\[]/.test(raw) || response.headers.get("content-type")?.includes("json")) return {}
+    text = raw
+  }
+  if (text.includes("queue.waiting.title")) return {}
+  for (const [name, value] of headers) {
+    if (/auth|cookie|key|token|secret/i.test(name)) {
+      secrets.push(value, ...value.split(/[\s;=]+/).filter(v => v && !/^(bearer|basic)$/i.test(v)))
+    }
+  }
+  for (const secret of new Set(secrets)) {
+    if (typeof secret === "string" && secret && text.includes(secret)) {
+      text = text.slice(0, text.indexOf(secret)) + "[REDACTED]"
+    }
+  }
+  return { message: text.replace(/[\x00-\x1f\x7f]/g, " ").trim() }
 }
 
 const forbidden = new Set([
@@ -302,6 +330,15 @@ export async function provider(hooks, request, signal) {
     throw Error("provider fetch failed")
   }
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()
-  const queueWaiting = await workbuddyQueueSignal(response, id)
-  return { head: { status: response.status, type, queueWaiting, updatedAuth: request.updatedAuth }, response }
+  const head = { status: response.status, type, updatedAuth: request.updatedAuth }
+  if (response.status >= 400 && response.status !== 401) {
+    const retryAfter = response.headers.get("retry-after")
+    if (retryAfter && retryAfter.length <= 64 && (/^\d+$/.test(retryAfter) ||
+        new Date(retryAfter).toUTCString() === retryAfter && retryAfter.endsWith(" GMT"))) {
+      head.retryAfter = retryAfter
+    }
+    Object.assign(head, await errorDetails(response, id, finalHeaders,
+      [apiKey, request.key, auth?.key, auth?.access, auth?.refresh, request.updatedAuth?.key, request.updatedAuth?.access, request.updatedAuth?.refresh]))
+  }
+  return { head, response }
 }

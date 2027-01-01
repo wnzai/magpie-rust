@@ -243,7 +243,7 @@ impl Direct {
             match result {
                 Ok(Ok(rows)) => models.extend(rows),
                 Ok(Err(oauth::LOGIN)) => {
-                    failure.get_or_insert_with(|| login_required(&name, ""));
+                    failure.get_or_insert_with(|| login_required(&name, "", false));
                 }
                 Ok(Err("refresh unavailable")) | Err(_) => {
                     failure = Some(StatusCode::BAD_GATEWAY.into_response())
@@ -303,6 +303,7 @@ impl Direct {
             false,
         )?;
         let call = ProviderCall {
+            messages: candidate.path == "/v1/messages",
             supervisor: &self.supervisor,
             name: target.name,
             current: &current,
@@ -400,7 +401,11 @@ impl Direct {
             Ok(response) => response,
             Err(oauth::LOGIN) => {
                 let target = Target::parse(&candidate.model).expect("validated plugin target");
-                login_required(target.name, target.provider)
+                login_required(
+                    target.name,
+                    target.provider,
+                    candidate.path == "/v1/messages",
+                )
             }
             Err("disabled") => StatusCode::NOT_FOUND.into_response(),
             Err(_) => StatusCode::BAD_GATEWAY.into_response(),

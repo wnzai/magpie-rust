@@ -43,6 +43,7 @@ The first read migrates the old single credential to version 2 at the same path,
 For example, a local registration named `sample` can expose the provider ID `workbuddy`.
 
 ~~~sh
+magpie-rust plugin host configure --name sample --idle-timeout-secs 15
 magpie-rust plugin host configure --name sample --provider-option workbuddy.timeout=30
 magpie-rust plugin host configure --name sample --unset-provider-option workbuddy.timeout
 magpie-rust plugin host configure --name sample \
@@ -50,6 +51,8 @@ magpie-rust plugin host configure --name sample \
 magpie-rust plugin host configure --name sample \
   --unset-env-allow MAGPIE_WORKBUDDY_DEVICE_TOKEN --inherit-path false
 ~~~
+
+The supervisor retires an idle worker after 300 seconds by default. Use `--idle-timeout-secs` to set a per-plugin timeout of 1 to 86400 seconds. Active streams keep their worker alive.
 
 Provider options are visible in process arguments. Use sign-in for secrets. In Desktop select the provider and enter its ID, which can differ from the local plugin name. Choose MCP to replace or clear only tool settings.
 
@@ -106,7 +109,7 @@ The adapter runs config and provider.models with the selected provider's configu
 
 For Chat, Responses and Messages the host applies SDK defaults, loader headers, allowed caller headers and then `chat.headers(input, output)` in that order. Names are case-insensitive. Allowed caller headers are `x-magpie-session-id`, `x-magpie-caller-agent`, `x-magpie-caller-name`, `x-magpie-caller-via`, `x-request-id`, `anthropic-beta` and `openai-beta`. The four `x-magpie-*` fields are hook inputs only unless the loader or hook explicitly supplies them. The remaining three may reach the upstream. Non-string hook values are ignored. Hooks receive session, caller, model and provider context and may write `output.headers` or return headers. The host ignores invalid framing and routing headers and discards a failed hook's output.
 
-Each request rechecks approval. Bun starts lazily and the supervisor retires idle workers. Check `protocols` in `plugin discover` or `magpie_protocol` in `GET /v1/models` before sending a request. Use `POST /v1/chat/completions` with `messages` for `chat`, or `POST /v1/responses` with `input` for `responses`. The same paths work via the main gateway with a registered `plugin/demo/model` ID. The daemon returns JSON with a Chat choices array or a Responses object, or streams text/event-stream over a flow-controlled pipe. It suppresses worker diagnostics and upstream error bodies. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
+Each request rechecks approval. Bun starts lazily and the supervisor retires idle workers. Check `protocols` in `plugin discover` or `magpie_protocol` in `GET /v1/models` before sending a request. Use `POST /v1/chat/completions` with `messages` for `chat`, or `POST /v1/responses` with `input` for `responses`. The same paths work via the main gateway with a registered `plugin/demo/model` ID. The daemon returns JSON with a Chat choices array or a Responses object, or streams text/event-stream over a flow-controlled pipe. It suppresses worker diagnostics. For upstream errors the host reads at most 16 KiB for a redacted message and preserves a valid `Retry-After` header. If no safe detail is available, it returns a generic `plugin_upstream_error`. Sign-in failures use `plugin_login_required`. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
 
 Timeouts and disconnects cancel the individual request. MCP waits for cleanup before reporting timeout. The supervisor sweeps the Unix process group or closes a Windows job on worker exit. Processes outside that group or job can survive. This does not restrict filesystem or network access.
 

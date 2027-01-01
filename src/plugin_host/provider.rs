@@ -183,18 +183,32 @@ impl Host {
     }
 }
 
-pub(super) fn login_required(name: &str, provider: &str) -> Response {
+pub(super) fn login_required(name: &str, provider: &str, messages: bool) -> Response {
     let mut message = format!(
         "Plugin '{name}' requires sign-in. Run: magpie-rust plugin host login --name {name}"
     );
     if !provider.is_empty() {
         message.push_str(&format!(" --provider {provider}"));
     }
-    (
+    plugin_error(
         StatusCode::UNAUTHORIZED,
-        Json(json!({"error":{"message":message,"code":"plugin_login_required","type":"authentication_error"}})),
+        messages,
+        "plugin_login_required",
+        &message,
     )
-        .into_response()
+}
+
+fn plugin_error(status: StatusCode, messages: bool, code: &str, message: &str) -> Response {
+    let kind = if messages {
+        crate::bridge::messages_kind(status)
+    } else {
+        crate::bridge::openai_kind(status)
+    };
+    let mut body = json!({"error":{"message":message,"code":code,"type":kind}});
+    if messages {
+        body["type"] = json!("error");
+    }
+    (status, Json(body)).into_response()
 }
 
 fn workbuddy_queue_response() -> Response {
@@ -224,7 +238,7 @@ async fn models(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
         Err(INVALIDATED) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Ok(data) => Json(data).into_response(),
         Err(super::oauth::LOGIN) => {
-            login_required(&host.options.plugin.name, &host.options.provider)
+            login_required(&host.options.plugin.name, &host.options.provider, false)
         }
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
@@ -293,11 +307,16 @@ async fn generate(
     let (current, mut request) = match host.request() {
         Ok(request) => request,
         Err(super::oauth::LOGIN) => {
-            return login_required(&host.options.plugin.name, &host.options.provider);
+            return login_required(
+                &host.options.plugin.name,
+                &host.options.provider,
+                matches!(protocol, Protocol::Messages),
+            );
         }
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let call = ProviderCall {
+        messages: matches!(protocol, Protocol::Messages),
         supervisor: &host.supervisor,
         name: &host.options.plugin.name,
         current: &current,
@@ -307,7 +326,11 @@ async fn generate(
     let refreshed = match call.renew(&mut request).await {
         Ok(done) => done,
         Err(super::oauth::LOGIN) => {
-            return login_required(&host.options.plugin.name, &host.options.provider);
+            return login_required(
+                &host.options.plugin.name,
+                &host.options.provider,
+                matches!(protocol, Protocol::Messages),
+            );
         }
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
@@ -316,6 +339,7 @@ async fn generate(
 }
 
 pub(super) struct ProviderCall<'a> {
+    pub(super) messages: bool,
     pub(super) supervisor: &'a PluginSupervisor,
     pub(super) name: &'a str,
     pub(super) current: &'a Registration,
@@ -358,10 +382,11 @@ impl ProviderCall<'_> {
             Protocol::Messages => "messages",
         }] = body;
         let name = self.name;
+        let messages = self.messages;
         let provider = request["provider"].as_str().unwrap_or_default().to_owned();
         match self.forward(request, stream, protocol, refreshed).await {
             Ok(response) => response,
-            Err(super::oauth::LOGIN) => login_required(name, &provider),
+            Err(super::oauth::LOGIN) => login_required(name, &provider, messages),
             Err("Bun plugin timed out") => StatusCode::GATEWAY_TIMEOUT.into_response(),
             Err(_) => StatusCode::BAD_GATEWAY.into_response(),
         }
@@ -439,9 +464,20 @@ impl ProviderCall<'_> {
                 {
                     return Ok(workbuddy_queue_response());
                 }
-                return Ok(StatusCode::from_u16(status as u16)
-                    .map_err(|_| FAILED)?
-                    .into_response());
+                let status = StatusCode::from_u16(status as u16).map_err(|_| FAILED)?;
+                let message =
+                    crate::plugin::safe_host_message(head["message"].as_str().unwrap_or_default());
+                let mut response =
+                    plugin_error(status, self.messages, "plugin_upstream_error", &message);
+                if let Some(raw) = head["retryAfter"].as_str()
+                    && raw.len() <= 64
+                    && (raw.parse::<u64>().is_ok()
+                        || crate::observability::parse_retry_after_ms(raw, 0, u64::MAX).is_some())
+                    && let Ok(value) = raw.parse()
+                {
+                    response.headers_mut().insert(header::RETRY_AFTER, value);
+                }
+                return Ok(response);
             }
             let mime = if stream {
                 "text/event-stream"

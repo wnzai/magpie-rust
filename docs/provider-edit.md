@@ -20,6 +20,8 @@ magpie-rust provider show work --json
 
 Use `--base-url` for an HTTP or HTTPS endpoint without credentials, a query, a fragment, or a trailing `/v1`. Use `--protocol` with `anthropic`, `openai`, or `openai-responses`. The model list replaces the specified provider's list. Weight ranges from 1 to 100. The reset cadence can be `daily`, `weekly`, or `monthly` when a token allowance is configured.
 
+For Codex, choose `openai` for a Chat Completions upstream. The gateway converts `/v1/responses` requests and replies, including SSE, and resolves `previous_response_id` and `conversation` in its local session store. Choose `openai-responses` to send Responses requests natively. New OpenAI preset entries use this protocol. Existing providers keep their saved protocol.
+
 `--api-key` sets a primary inline key. Literal command-line arguments may appear in shell history and process listings. Use the desktop password field for a new inline key or `--api-key-env` for an environment variable name. An empty or whitespace-only credential leaves the existing value in place. A request without any effective changes reports `No changes` and skips the write.
 
 Switching a single inline key to `--api-key-env` removes the inline field in the same write. If the variable is missing or the upstream rejects its value, the gateway cannot retry with the previous key. Set the variable in the gateway process environment. Restart the gateway if you changed that environment after startup. A provider with additional pool keys or both inline and environment sources rejects this switch. Use a separate provider for the new credential in that case.
