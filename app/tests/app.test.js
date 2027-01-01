@@ -1676,4 +1676,72 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
     expect(root.querySelector('[data-testid="today-kpis"]')).not.toBeNull();
     app.stop();
   });
+
+  it("preserves open state of diagnostics drawer and wizard advanced drawer across live partial refreshes", async () => {
+    const { app, root } = await mount(runningMock, ["en"]);
+    const drawer = root.querySelector("details.guard-drawer");
+    expect(drawer).not.toBeNull();
+    expect(drawer.open).toBe(false);
+
+    drawer.open = true;
+    drawer.dispatchEvent(new Event("toggle"));
+    expect(app.diagOpen).toBe(true);
+    expect(app.manual).toBe(false);
+
+    // Simulate multiple live 1s partial refreshes and full refreshes
+    app.render(true);
+    app.render(true);
+    await app.refresh();
+    app.render(true);
+
+    const after = root.querySelector("details.guard-drawer");
+    expect(after).not.toBeNull();
+    expect(after.open).toBe(true);
+    expect(after.querySelectorAll(".diag-cell")).toHaveLength(3);
+    app.stop();
+
+    // Wizard advanced drawer also preserves open state across preset re-renders
+    const { app: wizApp, root: wizRoot } = await mount(firstRunMock, ["en"]);
+    const adv = wizRoot.querySelector("details.wizard-advanced");
+    adv.open = true;
+    adv.dispatchEvent(new Event("toggle"));
+    wizRoot.querySelector('[data-wizard-preset="openai"]').click();
+    expect(wizRoot.querySelector("details.wizard-advanced").open).toBe(true);
+    wizApp.stop();
+  });
+
+  it("preserves exact forward <main> card order across live partial refreshes and locale switches", async () => {
+    const { app, root } = await mount(runningMock, ["en"]);
+    const getMainOrder = () =>
+      [...root.querySelectorAll("main > *")].map((el) => el.dataset.testid || el.className);
+    const getRootOrder = () => [...root.children].map((el) => el.tagName.toLowerCase());
+
+    const initial = getMainOrder();
+    const expectedSubseq = ["step-bar", "live-pulse", "agents", "today-kpis", "protection"];
+    const indices = expectedSubseq.map((id) => initial.indexOf(id));
+    for (let i = 0; i < indices.length; i++) {
+      expect(indices[i], `missing ${expectedSubseq[i]} in ${JSON.stringify(initial)}`).toBeGreaterThanOrEqual(0);
+      if (i > 0) expect(indices[i]).toBeGreaterThan(indices[i - 1]);
+    }
+    expect(getRootOrder()).toEqual(["header", "main", "footer"]);
+
+    // Repeated live partial refreshes must never reverse sibling order
+    for (let i = 0; i < 3; i++) {
+      app.render(true);
+      expect(getMainOrder()).toEqual(initial);
+      expect(getRootOrder()).toEqual(["header", "main", "footer"]);
+    }
+
+    // Locale switches followed by live partial refreshes must preserve exact order
+    for (const loc of ["zh-CN", "ja", "zh-TW", "en"]) {
+      const sel = root.querySelector('select[data-action="locale"]');
+      sel.value = loc;
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      expect(getMainOrder()).toEqual(initial);
+      app.render(true);
+      expect(getMainOrder()).toEqual(initial);
+      expect(getRootOrder()).toEqual(["header", "main", "footer"]);
+    }
+    app.stop();
+  });
 });

@@ -225,6 +225,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     clients: {},
     diagnostics: null,
     manual: false,
+    diagOpen: false,
+    wizardAdvOpen: false,
     notice: null,
     update: null,
     updateChecking: false,
@@ -443,7 +445,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             </button>`).join("")}</div>
         </div>
         <form data-form="setup" autocomplete="off">
-          <details class="wizard-advanced">
+          <details class="wizard-advanced" data-drawer="wizard-advanced" ${app.wizardAdvOpen ? "open" : ""}>
             <summary>${t("wizardAdvanced")} <span class="muted mono small">(${escape(preset.url)} · ${escape(s.listen ?? "127.0.0.1:8787")})</span></summary>
             <div class="wizard-advanced-fields">
               <label>${t("upstreamUrl")}<input name="upstream" type="url" required ${NO_AUTOFILL_ATTRS} placeholder="https://api.anthropic.com" value="${escape(upstreamVal)}"></label>
@@ -503,7 +505,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <p class="muted">${t("connectIntro")}</p>
         ${hasManagedKeys ? `<p class="small muted">${t("connectIntroManaged")}</p>` : ""}
         ${controls()}
-        <details ${app.manual ? "open" : ""}><summary>${t("manual")}</summary>
+        <details data-drawer="manual" ${app.manual ? "open" : ""}><summary>${t("manual")}</summary>
         <div class="snippets">
           ${snippets({ listen: s.listen, model: s.model, configDir: s.configDir }).map((snip) => `
             <article class="snippet">
@@ -1088,7 +1090,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         </div>
         <button type="button" class="small-btn" data-wire="doctor" ${app.busy ? "disabled" : ""}>${t("doctor")}</button>
       </div>
-      <details class="guard-drawer">
+      <details class="guard-drawer" data-drawer="diag" ${app.diagOpen ? "open" : ""}>
         <summary>${t("protectionDetails")}</summary>
         ${diagTiles(st)}
       </details>
@@ -1677,8 +1679,18 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   function updateSiblings(current, incoming) {
     while (current.previousSibling) current.previousSibling.remove();
     while (current.nextSibling) current.nextSibling.remove();
-    while (incoming.previousSibling) current.before(incoming.previousSibling);
-    while (incoming.nextSibling) current.after(incoming.nextSibling);
+    const parent = incoming.parentNode;
+    if (parent) {
+      while (parent.firstChild && parent.firstChild !== incoming) {
+        current.before(parent.firstChild);
+      }
+    }
+    let anchor = current;
+    while (incoming.nextSibling) {
+      const nextNode = incoming.nextSibling;
+      anchor.after(nextNode);
+      anchor = nextNode;
+    }
   }
 
   function refreshDashboard(html) {
@@ -1753,7 +1765,20 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const noticeKind = app.notice?.kind === "error" ? "error" : app.notice?.kind === "ok" ? "ok" : "";
     const notice = app.notice ? `<div class="notice ${noticeKind}" role="status">${escape(app.notice.kind === "error" ? t("errorPrefix", { message: errorText(app.notice.text) }) : app.notice.text)}</div>` : "";
     const html = `${header()}<main>${updateBanner()}${notice}${body}</main>${footerBar(app.status)}`;
-    if (refreshing && refreshDashboard(html)) return;
+    const restoreFocus = () => {
+      if (!focusSel) return;
+      const el = root.querySelector(focusSel);
+      if (el) {
+        el.focus();
+        if (selStart != null && selEnd != null) {
+          try { el.setSelectionRange(selStart, selEnd); } catch {}
+        }
+      }
+    };
+    if (refreshing && refreshDashboard(html)) {
+      restoreFocus();
+      return;
+    }
     root.innerHTML = html;
     const form = root.querySelector('[data-form="provider"]');
     if (form && app.editor?.draft) {
@@ -1775,15 +1800,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         if (next && "value" in next) next.value = v;
       }
     }
-    if (focusSel) {
-      const el = root.querySelector(focusSel);
-      if (el) {
-        el.focus();
-        if (selStart != null && selEnd != null) {
-          try { el.setSelectionRange(selStart, selEnd); } catch {}
-        }
-      }
-    }
+    restoreFocus();
   }
 
   function expireProbe(name) {
@@ -2227,7 +2244,11 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   });
 
   root.addEventListener("toggle", event => {
-    if (event.target.matches("details") && event.target.isConnected) app.manual = event.target.open;
+    if (!event.target.matches("details") || !event.target.isConnected) return;
+    const drawer = event.target.dataset.drawer;
+    if (drawer === "diag") app.diagOpen = event.target.open;
+    else if (drawer === "wizard-advanced") app.wizardAdvOpen = event.target.open;
+    else app.manual = event.target.open;
   }, true);
 
   root.addEventListener("change", async (event) => {
