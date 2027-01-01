@@ -1014,3 +1014,168 @@ async fn pricing_builtin_override_and_usage_routing_strategy() {
     s1.abort();
     s2.abort();
 }
+
+/// Runs the interactive wizard for a custom loopback OpenAI provider, answering the agent
+/// prompt with `agents`, and returns (stdout, agent_routes, whether `.claude` was created).
+async fn interactive_setup_agent_answer(agents: &str) -> (String, Value, bool) {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    // No coding agent on PATH, so the prompt default does not depend on the host.
+    let empty_path = tempfile::tempdir().unwrap();
+    let mock_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            Json(json!({
+                "id": "chatcmpl_wizard",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2}
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let _port_lock = PORT_ALLOC_LOCK.lock().await;
+    let listen = free_loopback_addr();
+    let listen_str = listen.to_string();
+    let answers =
+        format!("13\nlocalqa\nopenai\nhttp://{mock_addr}\nsk-placeholder-key\ngpt-4o\n{agents}\n");
+    let mut child = Command::new(bin())
+        .args(["setup", "--listen", &listen_str])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("PATH", empty_path.path())
+        .env_remove("MAGPIE_RUST_CONFIG")
+        .env_remove("MAGPIE_RUST_HOME")
+        .env_remove("MAGPIE_RUST_UPSTREAM")
+        .env_remove("MAGPIE_RUST_LISTEN")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("OPENCODE_CONFIG")
+        .env_remove("OPENCODE_CONFIG_DIR")
+        .env_remove("GEMINI_CONFIG_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn interactive setup");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(answers.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = run_cli(
+        home.path(),
+        &["down"],
+        &[("MAGPIE_RUST_LISTEN", &listen_str)],
+    );
+    server.abort();
+
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("Test passed (HTTP 200"),
+        "stdout:\n{stdout}"
+    );
+    let reg: Value = serde_json::from_slice(
+        &std::fs::read(home.path().join(".config/magpie-rust/magpie.json")).unwrap(),
+    )
+    .unwrap();
+    let routes = reg
+        .get("agent_routes")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    (stdout, routes, home.path().join(".claude").exists())
+}
+
+fn assert_nothing_connected(stdout: &str, routes: &Value, claude_dir: bool) {
+    assert_eq!(routes, &json!({}), "stdout:\n{stdout}");
+    assert!(!claude_dir, "no client config may be written:\n{stdout}");
+    assert!(
+        !stdout.contains("` directly") && !stdout.contains("requests now route"),
+        "must not claim requests already route through the gateway:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Wired agents"),
+        "must not list wired agents:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("No coding agent connected"),
+        "must say no client is connected:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("`magpie-rust claude localqa/gpt-4o`")
+            && stdout.contains("`codex`, `opencode`, `gemini`"),
+        "must print the manual bind command:\n{stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_wizard_agents_none_says_nothing_is_connected() {
+    let (stdout, routes, claude_dir) = interactive_setup_agent_answer("none").await;
+    assert_nothing_connected(&stdout, &routes, claude_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_wizard_agents_blank_list_says_nothing_is_connected() {
+    // A list with no names (only separators) selects no agent.
+    let (stdout, routes, claude_dir) = interactive_setup_agent_answer(" , ").await;
+    assert_nothing_connected(&stdout, &routes, claude_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_wizard_agents_empty_input_takes_shown_default_and_wires_it() {
+    // With no agent detected the prompt shows `[claude]`; Enter accepts it and
+    // the summary must match the route that was actually saved.
+    let (stdout, routes, claude_dir) = interactive_setup_agent_answer("").await;
+    assert!(
+        stdout.contains(
+            "Agents to wire (comma-separated: claude,codex,opencode,gemini,all,none) [claude]"
+        ),
+        "stdout:\n{stdout}"
+    );
+    assert_eq!(
+        routes,
+        json!({"claude": "localqa/gpt-4o"}),
+        "stdout:\n{stdout}"
+    );
+    assert!(claude_dir, "stdout:\n{stdout}");
+    assert!(stdout.contains("Wired agents: claude"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("Run `claude` directly — requests now route via"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("No coding agent connected"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_wizard_agents_claude_keeps_routed_message() {
+    let (stdout, routes, claude_dir) = interactive_setup_agent_answer("claude").await;
+    assert_eq!(
+        routes,
+        json!({"claude": "localqa/gpt-4o"}),
+        "stdout:\n{stdout}"
+    );
+    assert!(claude_dir, "stdout:\n{stdout}");
+    assert!(stdout.contains("Wired agents: claude"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("Run `claude` directly — requests now route via"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("No coding agent connected"),
+        "stdout:\n{stdout}"
+    );
+}
