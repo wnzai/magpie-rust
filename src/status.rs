@@ -296,14 +296,20 @@ impl InFlightGuard {
     }
 
     /// Lock-free hot-path update called on every observed response chunk.
+    /// `ttfb_ms` and `est_output_tokens` only advance on actual content deltas,
+    /// never on metadata-only frames (e.g. `delta: {"role":"assistant"}`, `message_start`, `ping`).
     pub fn record_output(
         &self,
         bytes: u64,
         output_tokens: Option<u64>,
         est_tokens_delta: u64,
+        has_content: bool,
         elapsed_ms: f64,
     ) {
         if bytes > 0 {
+            self.state.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if has_content {
             let us = (elapsed_ms.max(0.001) * 1000.0).round() as u64;
             let _ = self.state.ttfb_us.compare_exchange(
                 0,
@@ -311,17 +317,19 @@ impl InFlightGuard {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             );
-            self.state.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+            if est_tokens_delta > 0 {
+                self.state
+                    .est_output_tokens
+                    .fetch_add(est_tokens_delta, Ordering::Relaxed);
+            }
         }
-        if let Some(tok) = output_tokens
+        // Only surface upstream output_tokens once real content has started (avoids
+        // Anthropic `message_start` reporting dummy `output_tokens: 1` before first text delta).
+        if (has_content || self.state.ttfb_us.load(Ordering::Relaxed) > 0)
+            && let Some(tok) = output_tokens
             && tok > 0
         {
             self.state.output_tokens.fetch_max(tok, Ordering::Relaxed);
-        }
-        if est_tokens_delta > 0 {
-            self.state
-                .est_output_tokens
-                .fetch_add(est_tokens_delta, Ordering::Relaxed);
         }
     }
 }
@@ -1375,7 +1383,7 @@ fn format_progress_event(entry: &InFlightEntry, now: u64) -> Value {
         entry.est_output_tokens
     };
     let elapsed_s = elapsed_ms as f64 / 1000.0;
-    let tps = if elapsed_s > 0.05 && toks > 0 {
+    let tps = if entry.ttfb_ms.is_some() && elapsed_s > 0.05 && toks > 0 {
         ((toks as f64 / elapsed_s) * 10.0).round() / 10.0
     } else {
         0.0
@@ -1578,6 +1586,8 @@ fn sse_trace_stream(
             {
                 event.trace.redact_for_display(&gw.privacy);
             }
+            // Legacy SSE (`live=0` or omitted) stays byte-for-byte compatible with origin/main.
+            event.trace.inflight_id = None;
             if let Ok(data) = serde_json::to_string(&event.trace) {
                 after = event.id;
                 yield Ok(Event::default().event("request").id(event.id.to_string()).data(data));
@@ -2075,24 +2085,34 @@ mod tests {
             Some("opus-pool"),
             Some(true),
         );
-        guard.record_output(120, None, 30, 85.5);
+        // Metadata-only frame (has_content = false) records bytes_out only: no TTFT, no tokens.
+        guard.record_output(113, Some(1), 0, false, 1.4);
+        let meta_only = tracker.snapshot_entries(None);
+        assert_eq!(meta_only.len(), 1);
+        assert_eq!(meta_only[0].bytes_out, 113);
+        assert_eq!(meta_only[0].est_output_tokens, 0);
+        assert_eq!(meta_only[0].output_tokens, 0);
+        assert_eq!(meta_only[0].ttfb_ms, None);
+
+        // First real content delta locks TTFT and begins counting tokens.
+        guard.record_output(120, None, 30, true, 1850.5);
         let first = tracker.snapshot_entries(None);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].id, guard.id());
-        assert_eq!(first[0].bytes_out, 120);
+        assert_eq!(first[0].bytes_out, 233);
         assert_eq!(first[0].est_output_tokens, 30);
         assert_eq!(first[0].output_tokens, 0);
-        assert_eq!(first[0].ttfb_ms, Some(85.5));
+        assert_eq!(first[0].ttfb_ms, Some(1850.5));
         assert_eq!(first[0].group.as_deref(), Some("opus-pool"));
         assert!(first[0].stream);
 
-        guard.record_output(240, Some(95), 60, 210.0);
+        guard.record_output(240, Some(95), 60, true, 2100.0);
         let second = tracker.snapshot_entries(None);
-        assert_eq!(second[0].bytes_out, 360);
+        assert_eq!(second[0].bytes_out, 473);
         assert_eq!(second[0].est_output_tokens, 90);
         assert_eq!(second[0].output_tokens, 95);
-        // TTFB stays locked to the first chunk.
-        assert_eq!(second[0].ttfb_ms, Some(85.5));
+        // TTFB stays locked to the first content chunk.
+        assert_eq!(second[0].ttfb_ms, Some(1850.5));
 
         let vault = crate::privacy::PrivacyVault::new();
         let _ = vault.redact_display("secret@example.com");
@@ -2229,6 +2249,49 @@ mod tests {
         assert_eq!(
             read_trace_events(subscription).await,
             [(205, fast), (206, slow)]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_stream_omits_inflight_id_for_byte_compatibility() {
+        let recent = Recent::default();
+        let seq = recent.push_trace(
+            TraceStart {
+                inflight_id: Some(77),
+                method: "POST".into(),
+                path: "/v1/messages".into(),
+                client: "Claude Code".into(),
+                agent: "claude".into(),
+                request_model: Some("claude-opus-5-5".into()),
+                provider: Some("anthropic".into()),
+                routed_model: Some("claude-opus-5-5".into()),
+                account: None,
+                group: None,
+                status: 200,
+                ttfb_ms: 12.0,
+                reason: None,
+                task: None,
+                failover_from: None,
+                failover_reason: None,
+                flags: Vec::new(),
+            },
+            false,
+        );
+        finish(&recent, seq);
+        let subscription = recent.subscribe(20, 0, None, false);
+        drop(recent);
+        let body = Sse::new(sse_trace_stream(subscription, false, None))
+            .into_response()
+            .into_body();
+        let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            !wire.contains("inflight_id"),
+            "legacy SSE must omit inflight_id: {wire}"
+        );
+        assert!(
+            wire.contains("data: {\"seq\":1,\"time_unix_ms\":"),
+            "legacy SSE payload order must match origin/main: {wire}"
         );
     }
 }

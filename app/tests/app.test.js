@@ -1594,4 +1594,86 @@ describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug
     expect(root.querySelectorAll("button.primary")).toHaveLength(1);
     app.stop();
   });
+
+  it("shows waiting-for-first-token instead of fake TTFT/TPS on metadata-only live streams", async () => {
+    const metaMock = structuredClone(runningMock);
+    metaMock.status.in_flight_requests = [
+      {
+        id: 201,
+        started_unix_ms: Date.now() - 800,
+        client: "Codex",
+        agent: "codex",
+        provider: "openai",
+        request_model: "gpt-5.5",
+        routed_model: "gpt-5.5",
+        group: null,
+        stream: true,
+        ttfb_ms: null,
+        bytes_out: 113,
+        output_tokens: 0,
+        est_output_tokens: 0,
+      },
+    ];
+    const { app, root } = await mount(metaMock, ["en"]);
+    const liveRow = root.querySelector('[data-testid="live-row"]');
+    expect(liveRow).not.toBeNull();
+    expect(liveRow.querySelector('[data-testid="live-waiting"]').textContent).toContain("Waiting for first token");
+    expect(liveRow.querySelector('[data-testid="live-ttft"]')).toBeNull();
+    expect(liveRow.textContent).not.toContain("tok/s");
+    app.stop();
+  });
+
+  it("enforces anti-password-manager attributes on every input including api_key and checkboxes", async () => {
+    const bridge = createBridge(runningMock);
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    const assertAllInputsGuarded = (screen) => {
+      const inputs = [...root.querySelectorAll("input")];
+      expect(inputs.length, `expected inputs on ${screen}`).toBeGreaterThan(0);
+      for (const inp of inputs) {
+        expect(inp.getAttribute("autocomplete"), `${screen} input[name=${inp.name}] autocomplete`).toBe("off");
+        expect(inp.getAttribute("data-1p-ignore"), `${screen} input[name=${inp.name}] data-1p-ignore`).toBe("true");
+        expect(inp.getAttribute("data-lpignore"), `${screen} input[name=${inp.name}] data-lpignore`).toBe("true");
+      }
+    };
+    assertAllInputsGuarded("dashboard");
+
+    // Open provider editor for ollama (which has password input[name=api_key] and checkbox input[name=enabled])
+    root.querySelector('[data-edit-provider="ollama"]').click();
+    await vi.waitFor(() => expect(root.querySelector('input[name="api_key"]')).not.toBeNull());
+    assertAllInputsGuarded("provider-editor");
+    root.querySelector('[data-action="cancel-provider"]').click();
+    await vi.waitFor(() => expect(root.querySelector(".provider-editor")).toBeNull());
+
+    // Settings tab (including toggle-auto-update checkbox)
+    root.querySelector('[data-tab="settings"]').click();
+    assertAllInputsGuarded("settings");
+    expect(root.querySelector('[data-testid="settings-diagnostics"]')).not.toBeNull();
+    app.stop();
+  });
+
+  it("never falls back to direct cache-safe hints when a bound routing group is missing", async () => {
+    const missingGroupMock = structuredClone(runningMock);
+    missingGroupMock.status.groups = [];
+    missingGroupMock.status.agent_routes = { claude: "group/opus-pool" };
+    const { app, root } = await mount(missingGroupMock, ["zh-TW"]);
+    const claudeRow = root.querySelector('[data-agent="claude"]');
+    expect(claudeRow.querySelector('[data-agent-mode="group"]').classList.contains("on")).toBe(true);
+    expect(claudeRow.querySelector('[data-agent-mode="direct"]').classList.contains("on")).toBe(false);
+    expect(claudeRow.querySelector('[data-testid="group-unresolved"]').textContent).toContain("找不到路由組");
+    expect(claudeRow.textContent).not.toContain("護快取");
+    expect(claudeRow.textContent).not.toContain("單供應商直達");
+    app.stop();
+  });
+
+  it("collapses advanced URL & port in first-run wizard and shows Today KPIs on desktop dashboard", async () => {
+    const { app: wizApp, root: wizRoot } = await mount(firstRunMock, ["zh-CN"]);
+    const adv = wizRoot.querySelector("details.wizard-advanced");
+    expect(adv).not.toBeNull();
+    expect(adv.hasAttribute("open")).toBe(false);
+    wizApp.stop();
+
+    const { app, root } = await mount(runningMock, ["zh-CN"]);
+    expect(root.querySelector('[data-testid="today-kpis"]')).not.toBeNull();
+    app.stop();
+  });
 });

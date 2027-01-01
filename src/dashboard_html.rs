@@ -284,7 +284,7 @@ footer{max-width:78rem;margin:0 auto;padding:.4rem 1.4rem 2rem;display:flex;flex
     <div class="menu-wrap">
       <button class="btn" id="more-btn" type="button" aria-expanded="false" aria-controls="more-pop">⋯</button>
       <div class="menu-pop" id="more-pop" hidden>
-        <label class="menu-item"><span data-label="errors"></span><input type="checkbox" id="err-only"></label>
+        <label class="menu-item"><span data-label="errors"></span><input type="checkbox" id="err-only" autocomplete="off" data-1p-ignore="true" data-lpignore="true"></label>
         <a class="menu-item" id="csv-link" href="/api/quota?window=today&format=csv" download="magpie-rust-quota.csv" data-label="export"></a>
       </div>
     </div>
@@ -467,10 +467,12 @@ const labels={
   modeDirect:["Direct","直连","直連","直結"],
   modeGroup:["Group","路由组","路由組","グループ"],
   directHint:["Cache-safe · zero rewrite · single provider","护缓存 · 零改写 · 单供应商直达","護快取 · 零改寫 · 單供應商直達","キャッシュ保護 · 書換なし · 単一プロバイダー直結"],
+  groupUnresolved:["Routing group not found","路由组未找到","找不到路由組","ルートグループが見つかりません"],
   cacheFriendly:["Cache-friendly","缓存友好","快取友好","キャッシュ最適"],
   notBound:["Not bound","未绑定","未綁定","未設定"],
   liveTransferred:["Sent","已回传","已回傳","受信済"],
   liveTtft:["TTFT","首字","首字","TTFT"],
+  liveWaitingFirstToken:["Waiting for first token…","等待首字…","等待首字…","最初のトークン待機中…"],
   liveSilent:["Silent","静默","靜默","無応答"],
   liveIdleEmpty:["Waiting for requests… Set your Agent base URL to this gateway.","等待请求… 将 Agent 的基地址指向当前网关即可开始。","等待請求… 將 Agent 的基底位址指向目前閘道即可開始。","リクエスト待機中… Agent のベース URL をこのゲートウェイに向けてください。"],
   liveIdleRecent:["Waiting for requests… Latest","等待请求… 最近一次","等待請求… 最近一次","待機中… 直近"],
@@ -771,19 +773,24 @@ function renderLivePulse(){
       const isSilent=silentMs>=3000;
       const silentS=Math.floor(silentMs/1000);
       const toks=e.output_tokens>0?e.output_tokens:e.est_output_tokens;
+      const hasFirstToken=e.ttfb_ms!=null||toks>0;
       const tokPfx=e.output_tokens>0?"":"~";
-      const tps=e.tps!=null&&e.tps>0?e.tps:(elapsedS>0.1&&toks>0?toks/elapsedS:0);
+      const tps=hasFirstToken?(e.tps!=null&&e.tps>0?e.tps:(elapsedS>0.1&&toks>0?toks/elapsedS:0)):0;
       const target=e.routed_model?`${e.provider}/${e.routed_model}`:e.provider;
       const routeHtml=e.group
         ?`<span class="mono">${esc("group/"+e.group)}</span><span class="muted">→</span><span class="mono">${esc(target)}</span>`
         :`<span class="mono">${esc(target)}</span><span class="tag">${esc(t("modeDirect"))}</span>`;
-      const parts=[
+      const parts=hasFirstToken?[
         `<span class="mono" data-testid="live-bytes">${esc(t("liveTransferred"))} ${esc(fmtLiveBytes(e.bytes_out))}</span>`,
         `<span class="mono">${esc(tokPfx+Math.round(toks).toLocaleString("en-US")+" tok")}</span>`,
         tps>0?`<span class="mono">${esc(tps.toFixed(1)+" tok/s")}</span>`:"",
-        e.ttfb_ms!=null?`<span class="mono muted">${esc(t("liveTtft"))} ${Math.round(e.ttfb_ms)} ms</span>`:"",
+        e.ttfb_ms!=null?`<span class="mono muted" data-testid="live-ttft">${esc(t("liveTtft"))} ${Math.round(e.ttfb_ms)} ms</span>`:"",
         `<span class="mono muted">${esc(elapsedS.toFixed(1)+" s")}</span>`
-      ].filter(Boolean).join('<span class="sep">·</span>');
+      ].filter(Boolean).join('<span class="sep">·</span>'):[
+        `<span class="mono" data-testid="live-bytes">${esc(t("liveTransferred"))} ${esc(fmtLiveBytes(e.bytes_out))}</span>`,
+        `<span class="muted" data-testid="live-waiting">${esc(t("liveWaitingFirstToken"))}</span>`,
+        `<span class="mono muted">${esc(elapsedS.toFixed(1)+" s")}</span>`
+      ].join('<span class="sep">·</span>');
       return `<div class="live-row ${isSilent?"is-silent":""}" data-testid="live-row" data-inflight-id="${esc(e.id)}">
         <div class="live-row-head">
           <span class="live-dot ${isSilent?"silent":""}" aria-hidden="true"></span>
@@ -898,8 +905,7 @@ function renderTraces(){
     }
     return true;
   }).slice().reverse();
-  const limit=traceExpanded?80:10;
-  const shown=filtered.slice(0,limit);
+  const shown=traceExpanded?filtered:filtered.slice(0,10);
   const moreWrap=$("trace-more-wrap"),moreBtn=$("trace-more-btn");
   if(filtered.length>10){
     moreWrap.classList.remove("hidden");
@@ -1113,17 +1119,21 @@ function renderAgentRouting(st){
     let targetHtml="";
     if(!route){
       targetHtml=`<span class="muted small">${esc(t("notBound"))}</span>`;
-    }else if(isGroup&&groupObj){
-      const hit=latestGroupHit(gName);
-      const hops=arr(groupObj.targets).map((x,i)=>{
-        const pName=str(x.provider),p=pMap.get(pName),u=obj(byProv[pName]);
-        const h=providerHealth(p,u,activeCds);
-        const isCur=Boolean(hit&&hit===pName&&!h.isErr&&!h.isWarn);
-        const cls=isCur?"is-current":h.isErr?"is-err":h.isWarn?"is-warn":"";
-        const badge=h.r429>0?`<span class="tag ${h.isErr?"err":"warn"}">${h.r429}×429</span>`:h.cdSec>0?`<span class="tag warn">${fmtSec(h.cdSec)}</span>`:"";
-        return `${i>0?'<span class="hop-arrow">→</span>':""}<span class="hop ${cls}" data-hop-provider="${esc(pName)}"><span class="dot ${h.dot}"></span><span>${esc(pName)}</span>${badge}</span>`;
-      }).join("");
-      targetHtml=`<strong class="mono small">${esc(route)}</strong><span class="hop-chain">${hops}</span>`;
+    }else if(isGroup){
+      if(groupObj){
+        const hit=latestGroupHit(gName);
+        const hops=arr(groupObj.targets).map((x,i)=>{
+          const pName=str(x.provider),p=pMap.get(pName),u=obj(byProv[pName]);
+          const h=providerHealth(p,u,activeCds);
+          const isCur=Boolean(hit&&hit===pName&&!h.isErr&&!h.isWarn);
+          const cls=isCur?"is-current":h.isErr?"is-err":h.isWarn?"is-warn":"";
+          const badge=h.r429>0?`<span class="tag ${h.isErr?"err":"warn"}">${h.r429}×429</span>`:h.cdSec>0?`<span class="tag warn">${fmtSec(h.cdSec)}</span>`:"";
+          return `${i>0?'<span class="hop-arrow">→</span>':""}<span class="hop ${cls}" data-hop-provider="${esc(pName)}"><span class="dot ${h.dot}"></span><span>${esc(pName)}</span>${badge}</span>`;
+        }).join("");
+        targetHtml=`<strong class="mono small">${esc(route)}</strong><span class="hop-chain">${hops}</span>`;
+      }else{
+        targetHtml=`<strong class="mono small">${esc(route)}</strong><span class="tag warn" data-testid="group-unresolved">${esc(t("groupUnresolved"))}</span>`;
+      }
     }else{
       const provName=route.split("/")[0];
       const provObj=pMap.get(provName);

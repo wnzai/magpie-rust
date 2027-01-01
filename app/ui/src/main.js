@@ -443,11 +443,16 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             </button>`).join("")}</div>
         </div>
         <form data-form="setup" autocomplete="off">
-          <label>${t("upstreamUrl")}<input name="upstream" type="url" required ${NO_AUTOFILL_ATTRS} placeholder="https://api.anthropic.com" value="${escape(upstreamVal)}"></label>
-          <div class="grid-form">
-            <label>${t("model")}<input name="model" required ${NO_AUTOFILL_ATTRS} value="${escape(modelVal)}"></label>
-            <label>${t("listenAddress")}<input name="listen" required ${NO_AUTOFILL_ATTRS} value="${escape(s.listen ?? "127.0.0.1:8787")}"></label>
-          </div>
+          <details class="wizard-advanced">
+            <summary>${t("wizardAdvanced")} <span class="muted mono small">(${escape(preset.url)} · ${escape(s.listen ?? "127.0.0.1:8787")})</span></summary>
+            <div class="wizard-advanced-fields">
+              <label>${t("upstreamUrl")}<input name="upstream" type="url" required ${NO_AUTOFILL_ATTRS} placeholder="https://api.anthropic.com" value="${escape(upstreamVal)}"></label>
+              <div class="grid-form">
+                <label>${t("model")}<input name="model" required ${NO_AUTOFILL_ATTRS} value="${escape(modelVal)}"></label>
+                <label>${t("listenAddress")}<input name="listen" required ${NO_AUTOFILL_ATTRS} value="${escape(s.listen ?? "127.0.0.1:8787")}"></label>
+              </div>
+            </div>
+          </details>
           <div style="display:flex;flex-wrap:wrap;gap:.55rem;align-items:center">
             <button class="primary" type="submit">${t("saveAndContinue")}</button>
             <button type="button" data-action="toggle-wizard-import">${t("wizardImportMagpie")}</button>
@@ -611,7 +616,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             }).join("");
             detailHtml = `<div class="hop-chain">${hops}</div>`;
           } else {
-            detailHtml = `<span class="agent-hint">${t("groupHint")}</span>`;
+            detailHtml = `<span class="tag amber" data-testid="group-unresolved">${escape(t("groupUnresolved"))}</span>`;
           }
         } else if (route) {
           const provName = route.split("/")[0];
@@ -750,12 +755,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <label>${t("providerProtocol")}<select name="protocol" ${editable ? "" : "disabled"}>
           ${protocols.map(v => `<option ${v === p.protocol ? "selected" : ""}>${v}</option>`).join("")}
         </select></label>
-        <label class="toggle-inline"><input type="checkbox" name="enabled" ${p.enabled ? "checked" : ""}> ${t("providerEnabled")}</label>
+        <label class="toggle-inline"><input type="checkbox" name="enabled" ${NO_AUTOFILL_ATTRS} ${p.enabled ? "checked" : ""}> ${t("providerEnabled")}</label>
         <label>${t("providerPriority")}<input type="number" name="priority" ${NO_AUTOFILL_ATTRS} min="0" max="4294967295" value="${p.priority}"></label>
         <label>${t("providerWeight")}<input type="number" name="weight" ${NO_AUTOFILL_ATTRS} min="1" max="100" value="${p.weight}"></label>
         <label class="wide">${t("providerModels")}<input name="models" ${NO_AUTOFILL_ATTRS} value="${escape(p.models.join(", "))}"></label>
         ${editable ? `<label class="wide">${t(p.uses_env ? "providerEnv" : "providerKey")}
-          <input type="${p.uses_env ? "text" : "password"}" name="${credential}" ${p.uses_env ? NO_AUTOFILL_ATTRS : 'autocomplete="new-password"'} placeholder="${t("providerKeep")}"></label>
+          <input type="${p.uses_env ? "text" : "password"}" name="${credential}" ${NO_AUTOFILL_ATTRS} placeholder="${t("providerKeep")}"></label>
           <span class="wide muted small">${t(p.fixed_origin ? "providerFixedOrigin" : "providerNewOrigin")}</span>` : ""}
         <div class="wide provider-actions">
           <button type="submit" class="primary">${t("providerSaveSingle")}</button>
@@ -1015,7 +1020,27 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     return `<section class="card" data-testid="quota-windows"><div class="card-head"><h2>${t("quotaWindowsTitle")}</h2><span class="hint mono">80% / 90%</span></div><div class="tasks">${rows}</div></section>`;
   }
 
-  function protectionCard(st) {
+  function todayStrip(st) {
+    const l = st.usage_ledger;
+    if (!l) return "";
+    const tot = st.usage_windows?.today ?? l.totals ?? {};
+    const attempts = tot.upstream_attempts ?? tot.requests ?? 0;
+    const requests = tot.client_requests ?? Math.max(0, attempts - (tot.failovers ?? 0));
+    const cacheRead = tot.cache_read_tokens ?? 0;
+    const hitPct = tot.cache_hit_rate_pct ?? (tot.input_tokens ? Math.min(100, Math.round((cacheRead / tot.input_tokens) * 1000) / 10) : 0);
+    const savedUsd = tot.cache_saved_usd ?? l.cache?.saved_usd ?? 0;
+    const r429 = tot.status_429 ?? 0;
+    const r503 = tot.status_503 ?? 0;
+    return `<section class="today-kpis" data-testid="today-kpis">
+      <div class="today-cell"><span class="label">${t("spendUsd")} · ${t("windowToday")}</span><strong>${escape(cost(tot))}</strong><span class="muted small">${num(requests)} ${t("clientRequests")} · ${num(attempts)} ${t("attempts")}</span></div>
+      <div class="today-cell"><span class="label">${t("tokensIn")} / ${t("tokensOut")}</span><strong>${escape(num(tot.input_tokens ?? 0))} / ${escape(num(tot.output_tokens ?? 0))}</strong><span class="muted mono small">rd ${escape(num(cacheRead))}</span></div>
+      <div class="today-cell"><span class="label">${t("cacheSaved")}</span><strong class="good">${escape(usd(savedUsd))}</strong><span class="muted mono small">${escape(t("cacheHit", { pct: Number(hitPct).toFixed(1) }))}</span></div>
+      <div class="today-cell"><span class="label">${t("rateLimits")}</span><strong class="${r429 || r503 ? "amber" : ""}">${escape(`429 × ${r429}`)}</strong><span class="muted mono small">${r503 ? `503 × ${r503}` : `${t("uptime")} ${uptime(st.uptime_s)}`}</span></div>
+    </section>`;
+  }
+
+  function diagTiles(st) {
+    if (!st) return "";
     const cfg = st.config ?? {};
     const up = st.upstream ?? {};
     const upText = up.reachable === true ? t("reachable") : up.reachable === false ? t("unreachable") : t("unknown");
@@ -1028,11 +1053,33 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           ? t("gateActive")
           : t("gateOpen");
     const gateCls = st.gate === "open" || st.gate === "paused" ? "bad" : st.gate === "active" ? "good" : "";
+    return `<div class="diag-row">
+      <div class="diag-cell" data-testid="upstream">
+        <span class="label">${t("upstream")}</span>
+        <strong class="${up.reachable === false ? "bad" : up.reachable ? "good" : ""}">${upText}</strong>
+        <span class="muted mono small">${escape(st.current_upstream ?? cfg.upstream ?? "")}</span>
+        <span class="muted small">${escape(up.reachable ? t("connectTime", { ms: up.connect_ms }) : errorText(up.error ?? ""))}</span>
+      </div>
+      <div class="diag-cell" data-testid="latency">
+        <span class="label">${t("latency")}</span>
+        <strong>${escape(lat.samples ? t("latencyValue", { p50: ms(lat.p50_ms), p99: ms(lat.p99_ms) }) : "–")}</strong>
+        <span class="muted small">${escape(lat.samples ? `${lat.samples} ${t("requests")}` : t("noSamples"))}</span>
+      </div>
+      <div class="diag-cell" data-testid="gate">
+        <span class="label">${t("gate")}</span>
+        <strong class="${gateCls}">${gateText}</strong>
+        <span class="muted mono small">${t("uptime")} ${uptime(st.uptime_s)}</span>
+      </div>
+    </div>`;
+  }
+
+  function protectionCard(st) {
+    const cfg = st.config ?? {};
     const budgetOn = Number(cfg.max_task_requests ?? 0) > 0;
     const loopOn = Number(cfg.max_identical_requests ?? 0) > 0 && Number(cfg.duplicate_window_ms ?? 0) > 0;
     const privOn = Boolean(st.privacy?.enabled);
-    return `<section class="card" data-testid="protection">
-      <div class="card-head">
+    return `<section class="card guard-card" data-testid="protection">
+      <div class="card-head" style="margin-bottom:0">
         <h2>${t("protectionTitle")}</h2>
         <div class="guard-bar">
           <span class="guard-pill"><span class="dot ${budgetOn ? "on" : ""}"></span>${t("protectionBudget")} <span class="muted small">${budgetOn ? `${t("protectionOn")} (${cfg.max_task_requests} / ${bytes(cfg.max_task_input_bytes)})` : t("protectionOff")}</span></span>
@@ -1041,24 +1088,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         </div>
         <button type="button" class="small-btn" data-wire="doctor" ${app.busy ? "disabled" : ""}>${t("doctor")}</button>
       </div>
-      <div class="diag-row">
-        <div class="diag-cell" data-testid="upstream">
-          <span class="label">${t("upstream")}</span>
-          <strong class="${up.reachable === false ? "bad" : up.reachable ? "good" : ""}">${upText}</strong>
-          <span class="muted mono small">${escape(st.current_upstream ?? cfg.upstream ?? "")}</span>
-          <span class="muted small">${escape(up.reachable ? t("connectTime", { ms: up.connect_ms }) : errorText(up.error ?? ""))}</span>
-        </div>
-        <div class="diag-cell" data-testid="latency">
-          <span class="label">${t("latency")}</span>
-          <strong>${escape(lat.samples ? t("latencyValue", { p50: ms(lat.p50_ms), p99: ms(lat.p99_ms) }) : "–")}</strong>
-          <span class="muted small">${escape(lat.samples ? `${lat.samples} ${t("requests")}` : t("noSamples"))}</span>
-        </div>
-        <div class="diag-cell" data-testid="gate">
-          <span class="label">${t("gate")}</span>
-          <strong class="${gateCls}">${gateText}</strong>
-          <span class="muted mono small">${t("uptime")} ${uptime(st.uptime_s)}</span>
-        </div>
-      </div>
+      <details class="guard-drawer">
+        <summary>${t("protectionDetails")}</summary>
+        ${diagTiles(st)}
+      </details>
       ${diagnosis()}
     </section>`;
   }
@@ -1210,6 +1243,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       ${stepBar(st)}
       ${liveHtml}
       ${agentsCard(st)}
+      ${todayStrip(st)}
       ${protectionCard(st)}
       <div class="split">
         ${poolCard(st)}
@@ -1222,7 +1256,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             <h2>${t("recent")}</h2>
             <input type="search" class="search-input" data-trace-search ${NO_AUTOFILL_ATTRS} placeholder="${escape(t("searchFilter"))}" value="${escape(app.traceSearch)}">
             <div class="seg" role="group">${[["all", "filterAll"], ["errors", "filterErrors"], ["failover", "filterFailover"], ["blocked", "filterBlocked"]].map(([f, key]) => `<button type="button" class="seg-btn ${(app.errorsOnly ? "errors" : app.traceFilter) === f ? "on" : ""}" data-trace-filter="${f}">${t(key)}</button>`).join("")}</div>
-            <label class="toggle-inline small muted"><input type="checkbox" data-action="errors-only" ${app.errorsOnly ? "checked" : ""}> ${t("errorsOnly")}</label>
+            <label class="toggle-inline small muted"><input type="checkbox" data-action="errors-only" ${NO_AUTOFILL_ATTRS} ${app.errorsOnly ? "checked" : ""}> ${t("errorsOnly")}</label>
           </div>
           ${rows ? `<div class="scroll"><table><thead><tr><th>${t("colTime")} · ${t("localTime")}</th><th>${t("colClient")}</th><th>${t("colRoute")}</th><th>${t("colStatus")}</th><th>${t("colDuration")}</th><th>${t("colTokens")}</th><th>${t("colCost")}</th><th>${t("colResult")}</th></tr></thead><tbody>${rows}</tbody></table></div>${traceMoreBtn}` : `<p class="muted">${t("noRequests")}</p>`}
         </section>
@@ -1285,7 +1319,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         </div>
         ${u?.upgrade_command ? `<div class="small muted">${t("updateCommandLabel")}</div><pre class="update-cmd"><code data-code="upgrade-cmd">${escape(u.upgrade_command)}</code><button data-copy="upgrade-cmd">${t("copy")}</button></pre>` : ""}
         <label class="toggle-line">
-          <input type="checkbox" data-action="toggle-auto-update" ${autoOn ? "checked" : ""}>
+          <input type="checkbox" data-action="toggle-auto-update" ${NO_AUTOFILL_ATTRS} ${autoOn ? "checked" : ""}>
           <span>${t("autoCheckUpdates")}</span>
         </label>
         <p class="muted small">${t("updateConfigPreserved")}</p>
@@ -1317,7 +1351,9 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           <button data-wire="doctor">${t("doctor")}</button>
         </div>
         ${diagnosis()}
-      </section>${updatesCard()}`;
+      </section>
+      ${app.status ? `<section class="card" data-testid="settings-diagnostics"><h2>${t("diagnosticsTitle")}</h2>${diagTiles(app.status)}</section>` : ""}
+      ${updatesCard()}`;
   }
 
   function probeSummary(row) {

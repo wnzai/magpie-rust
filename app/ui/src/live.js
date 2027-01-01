@@ -217,21 +217,28 @@ export function renderLiveCard(entries, { t, escape, now = Date.now(), lastReque
       const isSilent = silentMs >= SILENT_THRESHOLD_MS;
       const silentS = Math.floor(silentMs / 1000);
       const tokens = e.output_tokens > 0 ? e.output_tokens : e.est_output_tokens;
+      const hasFirstToken = e.ttfb_ms != null || tokens > 0;
       const tokPrefix = e.output_tokens > 0 ? "" : "~";
-      const tps = e.tps != null && e.tps > 0
-        ? e.tps
-        : (elapsedS > 0.1 && tokens > 0 ? (tokens / elapsedS) : 0);
+      const tps = hasFirstToken
+        ? (e.tps != null && e.tps > 0 ? e.tps : (elapsedS > 0.1 && tokens > 0 ? (tokens / elapsedS) : 0))
+        : 0;
       const target = e.routed_model ? `${e.provider}/${e.routed_model}` : e.provider;
       const routeChain = e.group
         ? `<span class="live-route"><span class="mono">${escape(`group/${e.group}`)}</span><span class="muted">→</span><span class="mono">${escape(target)}</span></span>`
         : `<span class="live-route"><span class="mono">${escape(target)}</span><span class="tag">${escape(t("modeDirect"))}</span></span>`;
-      const metrics = [
-        `<span class="mono" data-testid="live-bytes">${escape(t("liveTransferred", { bytes: formatLiveBytes(e.bytes_out) }))}</span>`,
-        `<span class="mono">${escape(`${tokPrefix}${formatLiveNum(tokens)} tok`)}</span>`,
-        tps > 0 ? `<span class="mono">${escape(`${tps.toFixed(1)} tok/s`)}</span>` : "",
-        e.ttfb_ms != null ? `<span class="mono muted">${escape(t("liveTtft", { ms: Math.round(e.ttfb_ms) }))}</span>` : "",
-        `<span class="mono muted">${escape(`${elapsedS.toFixed(1)} s`)}</span>`,
-      ].filter(Boolean).join('<span class="sep">·</span>');
+      const metrics = hasFirstToken
+        ? [
+            `<span class="mono" data-testid="live-bytes">${escape(t("liveTransferred", { bytes: formatLiveBytes(e.bytes_out) }))}</span>`,
+            `<span class="mono">${escape(`${tokPrefix}${formatLiveNum(tokens)} tok`)}</span>`,
+            tps > 0 ? `<span class="mono">${escape(`${tps.toFixed(1)} tok/s`)}</span>` : "",
+            e.ttfb_ms != null ? `<span class="mono muted" data-testid="live-ttft">${escape(t("liveTtft", { ms: Math.round(e.ttfb_ms) }))}</span>` : "",
+            `<span class="mono muted">${escape(`${elapsedS.toFixed(1)} s`)}</span>`,
+          ].filter(Boolean).join('<span class="sep">·</span>')
+        : [
+            `<span class="mono" data-testid="live-bytes">${escape(t("liveTransferred", { bytes: formatLiveBytes(e.bytes_out) }))}</span>`,
+            `<span class="muted" data-testid="live-waiting">${escape(t("liveWaitingFirstToken"))}</span>`,
+            `<span class="mono muted">${escape(`${elapsedS.toFixed(1)} s`)}</span>`,
+          ].join('<span class="sep">·</span>');
       const silentNote = isSilent
         ? `<span class="tag amber" data-testid="live-silent">${escape(t("liveSilent", { s: silentS }))}</span>`
         : "";
