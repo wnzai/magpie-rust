@@ -121,7 +121,7 @@ magpie-rust quota
 
 </details>
 
-升级前请阅读 [v0.14.16 发布说明](docs/releases/v0.14.16.md)，了解备份、用量核对和回退步骤。
+升级前请阅读 [v0.14.17 发布说明](docs/releases/v0.14.17.md)，了解备份、用量核对和回退步骤。
 
 升级后，如果旧版网关仍在运行，status、doctor 和 up 会提示版本不匹配。用 `magpie-rust down && magpie-rust up` 重启。Homebrew 7 安装前先执行 `brew trust wnzai/tap`。
 
@@ -341,7 +341,7 @@ magpie-rust serve \
   --shared-idempotency
 ```
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.16 发布说明](docs/releases/v0.14.16.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.17 发布说明](docs/releases/v0.14.17.md)
 
 另外还返回账号池字段：`providers`（名称、协议、模型、优先级、`enabled`、`api_key_source`，不含密钥本身）、`groups`（策略与有序 `provider/model` 目标）、`profiles` 与 `active_profile`、`agent_routes`（Agent → `provider/model` 或 `group/name`）、`gate`（手机熔断状态）以及 `usage_ledger`（按 Provider / 路由组 / Agent 统计的请求数、429/503 次数、故障转移与 Token）。`/api/status` 作为别名保留。
 
@@ -707,7 +707,7 @@ cargo test --offline --locked
 
 | 文档 | 内容说明 |
 | --- | --- |
-| [发布说明（`v0.14.16`）](docs/releases/v0.14.16.md) | 原生 MCP 路由/Hub/按需发现/pin/probe、`mcp-client` 与 OpenWork、桌面端扩展、可选本机 Bun 宿主、台账校验与升级/回退步骤 |
+| [发布说明（`v0.14.17`）](docs/releases/v0.14.17.md) | 原生 MCP 路由/Hub/按需发现/pin/probe、`mcp-client` 与 OpenWork、桌面端扩展、可选本机 Bun 宿主、台账校验与升级/回退步骤 |
 | [变更日志（CHANGELOG）](CHANGELOG.md) | 各版本完整变更记录 |
 | [迁移与核验指南](docs/migration.md) | 运行模式、功能对照（`v0.14.11` vs `yetone/magpie v0.1.7847`）、本机测试、回滚步骤与 CLI 体积复现 |
 | [MCP 路由与 Hub](docs/mcp.md#中文) | stdio 路由、按客户端策略、`--probe`、`pin`、[回环 Hub](docs/mcp-hub.md) 与 [按需发现](docs/mcp-on-demand.md) |
