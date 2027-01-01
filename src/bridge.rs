@@ -1266,12 +1266,33 @@ fn anthropic_web_search_to_responses_tool(t: &V) -> Result<V, BridgeReject> {
 /// continuations included (yetone/magpie#1600, #12130).
 const BILLING_PREFIX: &str = "x-anthropic-billing-header:";
 
+fn is_billing_field_name(key: &str) -> bool {
+    matches!(key, "cc_version" | "cc_entrypoint" | "cc_workload" | "cch")
+}
+
 fn is_billing_line(line: &str) -> bool {
-    static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^x-anthropic-billing-header:(\s*[A-Za-z_]+=[^;\s]*;)*\s*$")
-            .expect("static billing line pattern")
-    });
-    line.starts_with(BILLING_PREFIX) && LINE.is_match(line)
+    let Some(rest) = line.strip_prefix(BILLING_PREFIX) else {
+        return false;
+    };
+    let rest = rest.trim();
+    let body = rest.strip_suffix(';').unwrap_or(rest).trim();
+    if body.is_empty() {
+        return false;
+    }
+    let mut has_billing_field = false;
+    for part in body.split(';') {
+        let part = part.trim();
+        let Some((key, val)) = part.split_once('=') else {
+            return false;
+        };
+        if !is_billing_field_name(key) || val.chars().any(char::is_whitespace) {
+            return false;
+        }
+        if matches!(key, "cc_version" | "cch") && !val.is_empty() {
+            has_billing_field = true;
+        }
+    }
+    has_billing_field
 }
 
 /// `text` without a billing line at its start; `text` itself otherwise.
@@ -1287,10 +1308,12 @@ fn cut_billing_line(text: &str) -> &str {
     }
 }
 
-/// An Anthropic `system` value without Claude Code's billing line: a text
-/// block that is the line alone is left out, and the line at the start of
-/// a system string or of the first block is cut from it. None when there
-/// is no such line, so the caller keeps the value it has.
+/// An Anthropic `system` value without Claude Code's leading billing line:
+/// leading text blocks that are billing lines alone are left out, and a
+/// billing line at the start of a system string or of the first non-billing
+/// text block is cut from it. Non-leading blocks and lines with unknown
+/// fields are never touched. None when nothing changes, so the caller keeps
+/// the value it has.
 pub(crate) fn system_without_billing_line(system: &V) -> Option<V> {
     match system {
         V::String(text) => {
@@ -1299,20 +1322,29 @@ pub(crate) fn system_without_billing_line(system: &V) -> Option<V> {
         }
         V::Array(blocks) => {
             let mut changed = false;
+            let mut leading = true;
             let mut out = Vec::with_capacity(blocks.len());
-            for (i, block) in blocks.iter().enumerate() {
-                let text = (block.get("type").and_then(V::as_str) == Some("text"))
-                    .then(|| block.get("text").and_then(V::as_str))
+            for block in blocks {
+                let text = leading
+                    .then(|| {
+                        (block.get("type").and_then(V::as_str) == Some("text"))
+                            .then(|| block.get("text").and_then(V::as_str))
+                            .flatten()
+                    })
                     .flatten();
                 match text {
                     Some(text) if is_billing_line(text.trim_end()) => changed = true,
-                    Some(text) if i == 0 && cut_billing_line(text).len() != text.len() => {
+                    Some(text) if cut_billing_line(text).len() != text.len() => {
                         let mut kept = block.clone();
                         kept["text"] = V::String(cut_billing_line(text).to_owned());
                         out.push(kept);
                         changed = true;
+                        leading = false;
                     }
-                    _ => out.push(block.clone()),
+                    _ => {
+                        out.push(block.clone());
+                        leading = false;
+                    }
                 }
             }
             changed.then_some(V::Array(out))
@@ -1516,10 +1548,9 @@ pub(crate) const UNSUPPORTED_EFFORT: &str = "unsupported_reasoning_effort";
 /// * an older Claude, or a model the table does not know, takes a thinking
 ///   budget, one per level, always within an explicit output limit.
 ///
-/// For a model that takes budgets, a catalog entry that says it does not
-/// reason, or lacks this level, is refused as well. A Claude the table
-/// knows is decided by the table: imported catalogs copied from Codex can
-/// list levels such as ultra on it.
+/// Explicit catalog declarations (`reasoning: false` or an explicit level
+/// list) are respected before heuristic family defaults so configured
+/// capability limits are never bypassed.
 fn apply_anthropic_effort(
     out: &mut serde_json::Map<String, V>,
     model: &str,
@@ -1532,9 +1563,21 @@ fn apply_anthropic_effort(
     if effort == "none" {
         return Ok(());
     }
+    let catalog_refuses = |level: &str| {
+        target_caps.is_some_and(|caps| {
+            caps.supports_effort(effort) == Some(false)
+                && (level == effort || caps.supports_effort(level) == Some(false))
+        })
+    };
     match claude_thinking(model) {
         Some(ClaudeThinking::Adaptive(levels)) => {
             let level = if effort == "minimal" { "low" } else { effort };
+            if catalog_refuses(level) {
+                return Err((
+                    UNSUPPORTED_EFFORT,
+                    "the target model's catalog does not list this reasoning effort (or says the model does not reason); choose a level its catalog lists",
+                ));
+            }
             if !levels.contains(&level) {
                 return Err((UNSUPPORTED_EFFORT, adaptive_refusal(effort)));
             }
@@ -1543,7 +1586,7 @@ fn apply_anthropic_effort(
             Ok(())
         }
         Some(ClaudeThinking::Budget) | None => {
-            if target_caps.and_then(|caps| caps.supports_effort(effort)) == Some(false) {
+            if catalog_refuses(effort) {
                 return Err((
                     UNSUPPORTED_EFFORT,
                     "the target model's catalog does not list this reasoning effort (or says the model does not reason); choose a level its catalog lists",
@@ -3462,7 +3505,9 @@ fn mark_prompt_cache(out: &mut serde_json::Map<String, V>) {
     else {
         return;
     };
-    if let Some(text) = last.get("content").and_then(V::as_str) {
+    if let Some(text) = last.get("content").and_then(V::as_str)
+        && !text.trim().is_empty()
+    {
         let text = text.to_owned();
         last["content"] = json!([{"type": "text", "text": text}]);
     }
@@ -3475,7 +3520,9 @@ fn mark_prompt_cache(out: &mut serde_json::Map<String, V>) {
                     b.get("type").and_then(V::as_str),
                     Some("thinking" | "redacted_thinking")
                 ) && !(b.get("type").and_then(V::as_str) == Some("text")
-                    && b.get("text").and_then(V::as_str).is_some_and(str::is_empty))
+                    && b.get("text")
+                        .and_then(V::as_str)
+                        .is_some_and(|s| s.trim().is_empty()))
             })
         })
         .and_then(V::as_object_mut)
@@ -7924,14 +7971,41 @@ mod tests {
         assert!(chat_request_from_value_with_caps(&request, Some(&caps)).is_ok());
         let silent: crate::model_caps::ModelCaps =
             serde_json::from_value(json!({"reasoning": false})).unwrap();
-        let (reason, _) = chat_request_from_value_with_caps(&request, Some(&silent)).unwrap_err();
-        assert_eq!(reason, UNSUPPORTED_EFFORT);
-        // The table decides a Claude it knows, whatever an imported catalog says.
+        for model in [
+            "relay-model",
+            "notclaude-4-7-sonnet",
+            "magnum-opus-5-5",
+            "claude-opus-5-5",
+        ] {
+            let chat_req = json!({"model":model,"messages":[{"role":"user","content":"x"}],"reasoning_effort":"xhigh"});
+            let (reason, _) =
+                chat_request_from_value_with_caps(&chat_req, Some(&silent)).unwrap_err();
+            assert_eq!(reason, UNSUPPORTED_EFFORT, "chat {model}");
+            let resp_req = json!({"model":model,"input":"x","reasoning":{"effort":"xhigh"}});
+            let (reason, _) =
+                responses_request_with_sessions_and_caps(&resp_req, None, Some(&silent))
+                    .unwrap_err();
+            assert_eq!(reason, UNSUPPORTED_EFFORT, "responses {model}");
+        }
+        // Explicit catalog levels narrow even a known adaptive Claude, while
+        // Codex-only levels such as `ultra` are still refused on Anthropic.
         let codex_like: crate::model_caps::ModelCaps =
             serde_json::from_value(json!({"levels": ["low", "ultra"]})).unwrap();
-        let request = json!({"model":"claude-opus-5-5","input":"x","reasoning":{"effort":"xhigh"}});
-        assert!(
-            responses_request_with_sessions_and_caps(&request, None, Some(&codex_like)).is_ok()
+        let low = json!({"model":"claude-opus-5-5","input":"x","reasoning":{"effort":"low"}});
+        assert!(responses_request_with_sessions_and_caps(&low, None, Some(&codex_like)).is_ok());
+        let xhigh = json!({"model":"claude-opus-5-5","input":"x","reasoning":{"effort":"xhigh"}});
+        assert_eq!(
+            responses_request_with_sessions_and_caps(&xhigh, None, Some(&codex_like))
+                .unwrap_err()
+                .0,
+            UNSUPPORTED_EFFORT
+        );
+        let ultra = json!({"model":"claude-opus-5-5","input":"x","reasoning":{"effort":"ultra"}});
+        assert_eq!(
+            responses_request_with_sessions_and_caps(&ultra, None, Some(&codex_like))
+                .unwrap_err()
+                .0,
+            UNSUPPORTED_EFFORT
         );
     }
 
@@ -8081,6 +8155,109 @@ mod tests {
             system_without_billing_line(&json!("x-anthropic-billing-header is a word")).is_none()
         );
         assert!(system_without_billing_line(&json!([{"type":"text","text":"plain"}])).is_none());
+
+        // Ordinary system examples, unknown fields, bare headers, and
+        // non-leading billing headers must never be stripped in either path.
+        for middle in [
+            "x-anthropic-billing-header: example=keep;",
+            "x-anthropic-billing-header:",
+            "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=abc12;",
+        ] {
+            let messages = json!({
+                "model":"deepseek-flash","max_tokens":64,
+                "system":[
+                    {"type":"text","text":"Translate the next literal exactly."},
+                    {"type":"text","text":middle},
+                    {"type":"text","text":"End of sample."}
+                ],
+                "messages":[{"role":"user","content":"hi"}]
+            });
+            let expected =
+                format!("Translate the next literal exactly.\n\n{middle}\n\nEnd of sample.");
+            let (chat, _) = request_from_value(messages.clone()).unwrap();
+            let chat: V = serde_json::from_slice(&chat).unwrap();
+            assert_eq!(
+                chat["messages"][0],
+                json!({"role":"system","content":expected}),
+                "chat middle={middle}"
+            );
+            let (resp, _) = messages_to_responses_request_from_value(&messages, None).unwrap();
+            let resp: V = serde_json::from_slice(&resp).unwrap();
+            assert_eq!(resp["instructions"], expected, "responses middle={middle}");
+        }
+        // Leading lines with unknown or missing billing fields stay intact.
+        for bogus in [
+            "x-anthropic-billing-header: example=keep;",
+            "x-anthropic-billing-header:",
+            "x-anthropic-billing-header: ;",
+            "x-anthropic-billing-header: cch=;",
+            "x-anthropic-billing-header: cc_version=2.1; example=keep;",
+            "x-anthropic-billing-header: cc_entrypoint=cli;",
+        ] {
+            assert!(
+                system_without_billing_line(&json!([
+                    {"type":"text","text":bogus},
+                    {"type":"text","text":"Keep me."}
+                ]))
+                .is_none(),
+                "leading bogus={bogus}"
+            );
+            assert!(
+                system_without_billing_line(&json!(format!("{bogus}\nKeep me."))).is_none(),
+                "string bogus={bogus}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_cache_skips_whitespace_only_text_blocks() {
+        // Chat -> Messages: whitespace-only string or text block gets no cache_control.
+        let chat_ws_str = json!({
+            "model":"claude-opus-5-5","max_tokens":64,
+            "messages":[{"role":"user","content":"   \n\t"}]
+        });
+        let (bytes, _, _) = chat_request_from_value(&chat_ws_str).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 0);
+
+        let chat_ws_arr = json!({
+            "model":"claude-opus-5-5","max_tokens":64,
+            "messages":[{"role":"user","content":[{"type":"text","text":"   \n\t"}]}]
+        });
+        let (bytes, _, _) = chat_request_from_value(&chat_ws_arr).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 0);
+
+        // Trailing whitespace-only text block is skipped; earlier non-empty text block is marked.
+        let chat_mixed = json!({
+            "model":"claude-opus-5-5","max_tokens":64,
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"hello"},
+                {"type":"text","text":"   \n\t"}
+            ]}]
+        });
+        let (bytes, _, _) = chat_request_from_value(&chat_mixed).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["cache_control"], json!({"type":"ephemeral"}));
+        assert!(blocks[1].get("cache_control").is_none());
+
+        // Responses -> Messages: whitespace-only input text gets no cache_control.
+        let resp_ws_str = json!({
+            "model":"claude-opus-5-5",
+            "input":"   \n\t"
+        });
+        let (bytes, _) = responses_request(&resp_ws_str.to_string().into()).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 0);
+
+        let resp_ws_arr = json!({
+            "model":"claude-opus-5-5",
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"   \n\t"}]}]
+        });
+        let (bytes, _) = responses_request(&resp_ws_arr.to_string().into()).unwrap();
+        let body: V = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.to_string().matches("cache_control").count(), 0);
     }
 }
 

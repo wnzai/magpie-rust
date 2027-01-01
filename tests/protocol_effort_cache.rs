@@ -4,7 +4,7 @@
 //! real gateway binary against a recording upstream.
 use std::{
     fs,
-    io::BufRead,
+    io::{BufRead, Write},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -52,6 +52,13 @@ async fn recording_upstream() -> (String, Log) {
                     "output":[{"type":"message","id":"m","role":"assistant","status":"completed",
                         "content":[{"type":"output_text","text":"ok","annotations":[]}]}],
                     "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}
+                }))
+                .into_response()
+            } else if path.ends_with("/chat/completions") {
+                Json(json!({
+                    "id":"chatcmpl_mock","object":"chat.completion","created":1,"model":"mock",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
                 }))
                 .into_response()
             } else {
@@ -373,4 +380,319 @@ async fn codex_tool_result_turns_reach_anthropic_with_the_same_cached_prefix() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn ordinary_billing_header_examples_stay_intact_across_bridges() {
+    let (chat_up, chat_log) = recording_upstream().await;
+    let (resp_up, resp_log) = recording_upstream().await;
+    let gw = start(json!({"schema_version":1,"providers":{
+        "chat":{"name":"chat","protocol":"openai","base_url":chat_up,"api_key":"sk-synthetic",
+            "models":["gpt-4o"]},
+        "oai":{"name":"oai","protocol":"openai-responses","base_url":resp_up,"api_key":"sk-synthetic",
+            "models":["glm-5.4"]}
+    },"groups":{},"agent_routes":{}}));
+    let client = reqwest::Client::new();
+
+    for middle in [
+        "x-anthropic-billing-header: example=keep;",
+        "x-anthropic-billing-header:",
+        "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=abc12;",
+    ] {
+        let expected_sys =
+            format!("Translate the next literal exactly.\n\n{middle}\n\nEnd of sample.");
+        for (model, log) in [("chat/gpt-4o", &chat_log), ("oai/glm-5.4", &resp_log)] {
+            let res = client
+                .post(format!("http://{}/v1/messages", gw.addr))
+                .json(&json!({
+                    "model": model,
+                    "max_tokens": 32,
+                    "system": [
+                        {"type":"text","text":"Translate the next literal exactly."},
+                        {"type":"text","text":middle},
+                        {"type":"text","text":"End of sample."}
+                    ],
+                    "messages":[{"role":"user","content":middle}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200, "model={model} middle={middle}");
+            let seen = take(log);
+            assert_eq!(seen.len(), 1);
+            let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+            if model.starts_with("chat/") {
+                assert_eq!(body["messages"][0]["content"], expected_sys);
+                assert_eq!(body["messages"][1]["content"], middle);
+            } else {
+                assert_eq!(body["instructions"], expected_sys);
+            }
+        }
+    }
+
+    // Leading real Claude Code billing header is still stripped identically across cch rotations.
+    for (model, log) in [("chat/gpt-4o", &chat_log), ("oai/glm-5.4", &resp_log)] {
+        for cch in ["abc12", "xyz99"] {
+            let res = client
+                .post(format!("http://{}/v1/messages", gw.addr))
+                .json(&json!({
+                    "model": model,
+                    "max_tokens": 32,
+                    "system": [
+                        {"type":"text","text":format!("x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch={cch};")},
+                        {"type":"text","text":"You are Claude Code."}
+                    ],
+                    "messages":[{"role":"user","content":"hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+        }
+        let seen = take(log);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].body, seen[1].body);
+        let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        if model.starts_with("chat/") {
+            assert_eq!(body["messages"][0]["content"], "You are Claude Code.");
+        } else {
+            assert_eq!(body["instructions"], "You are Claude Code.");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_lookalikes_and_explicit_model_caps_are_never_overridden() {
+    let (ant, ant_log) = recording_upstream().await;
+    let gw = start(json!({"schema_version":1,"providers":{
+        "ant":{"name":"ant","protocol":"anthropic","base_url":ant,"api_key":"sk-synthetic",
+            "models":[
+                "notclaude-4-7-sonnet",
+                "magnum-opus-5-5",
+                "unknown-model",
+                "claude-opus-5-5"
+            ],
+            "model_caps":{
+                "notclaude-4-7-sonnet":{"reasoning":false},
+                "magnum-opus-5-5":{"reasoning":false},
+                "unknown-model":{"reasoning":false},
+                "claude-opus-5-5":{"reasoning":false}
+            }},
+        "ant2":{"name":"ant2","protocol":"anthropic","base_url":ant,"api_key":"sk-synthetic",
+            "models":["notclaude-4-7-sonnet","magnum-opus-5-5","claude-opus-5-5"],
+            "model_caps":{
+                "claude-opus-5-5":{"levels":["low","high"]}
+            }}
+    },"groups":{},"agent_routes":{}}));
+    let client = reqwest::Client::new();
+
+    // Every model with `reasoning: false` is refused on both Responses and Chat, with no upstream call.
+    for model in [
+        "ant/notclaude-4-7-sonnet",
+        "ant/magnum-opus-5-5",
+        "ant/unknown-model",
+        "ant/claude-opus-5-5",
+    ] {
+        let resp = client
+            .post(format!("http://{}/v1/responses", gw.addr))
+            .json(&json!({"model":model,"input":"hi","reasoning_effort":"xhigh"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "responses {model}");
+        let err: Value = resp.json().await.unwrap();
+        assert_eq!(err["error"]["code"], "unsupported_reasoning_effort");
+
+        let chat = client
+            .post(format!("http://{}/v1/chat/completions", gw.addr))
+            .json(&json!({"model":model,"max_tokens":128,"reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat.status(), 400, "chat {model}");
+        let err: Value = chat.json().await.unwrap();
+        assert_eq!(err["error"]["code"], "unsupported_reasoning_effort");
+    }
+    assert!(take(&ant_log).is_empty());
+
+    // Explicit `levels` on a known Claude is respected on Responses and Chat.
+    let ok = client
+        .post(format!("http://{}/v1/responses", gw.addr))
+        .json(&json!({"model":"ant2/claude-opus-5-5","input":"hi","reasoning":{"effort":"high"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    let refused = client
+        .post(format!("http://{}/v1/responses", gw.addr))
+        .json(&json!({"model":"ant2/claude-opus-5-5","input":"hi","reasoning":{"effort":"xhigh"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert_eq!(take(&ant_log).len(), 1);
+
+    // Without model_caps, lookalikes are NOT treated as adaptive Claude (they use budget_tokens).
+    for model in ["ant2/notclaude-4-7-sonnet", "ant2/magnum-opus-5-5"] {
+        let ok = client
+            .post(format!("http://{}/v1/responses", gw.addr))
+            .json(&json!({"model":model,"input":"hi","reasoning":{"effort":"xhigh"},"max_output_tokens":32768}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200, "{model}");
+        let seen = take(&ant_log);
+        assert_eq!(seen.len(), 1);
+        let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 16384);
+        assert!(body.get("output_config").is_none());
+    }
+
+    // `/v1/models` reflects explicit denials, narrower levels, and never advertises 5 levels for lookalikes.
+    let catalog: Value = client
+        .get(format!("http://{}/v1/models", gw.addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = catalog["data"].as_array().unwrap();
+    let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+    for id in [
+        "ant/notclaude-4-7-sonnet",
+        "ant/magnum-opus-5-5",
+        "ant/unknown-model",
+        "ant/claude-opus-5-5",
+    ] {
+        let r = row(id);
+        assert_eq!(r["reasoning"], false, "{id}");
+        assert!(r.get("reasoning_levels").is_none(), "{id}");
+        assert!(r.get("supported_reasoning_levels").is_none(), "{id}");
+    }
+    assert_eq!(
+        row("ant2/claude-opus-5-5")["reasoning_levels"],
+        json!(["low", "high"])
+    );
+    for id in ["ant2/notclaude-4-7-sonnet", "ant2/magnum-opus-5-5"] {
+        assert!(row(id).get("reasoning_levels").is_none(), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn escaped_responses_reasoning_effort_is_consistent_regardless_of_input_and_encoding() {
+    let (ant, ant_log) = recording_upstream().await;
+    let (oai, oai_log) = recording_upstream().await;
+    let gw = start(config(&ant, &oai));
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/v1/responses", gw.addr);
+
+    for (model, log, is_anthropic) in [
+        ("ant/claude-opus-5-5", &ant_log, true),
+        ("oai/glm-5.4", &oai_log, false),
+    ] {
+        for encoding in ["identity", "gzip", "zstd"] {
+            for input in ["hi", "reasoning_effort", r#"\u4e2d\u6587"#] {
+                let raw = format!(
+                    r#"{{"model":"{model}","reasoning\u005feffort":"high","input":"{input}"}}"#
+                );
+                let payload = match encoding {
+                    "identity" => raw.into_bytes(),
+                    "gzip" => {
+                        let mut enc = flate2::write::GzEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        enc.write_all(raw.as_bytes()).unwrap();
+                        enc.finish().unwrap()
+                    }
+                    "zstd" => zstd::stream::encode_all(raw.as_bytes(), 0).unwrap(),
+                    _ => unreachable!(),
+                };
+                let mut req = client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .body(payload);
+                if encoding != "identity" {
+                    req = req.header("content-encoding", encoding);
+                }
+                let res = req.send().await.unwrap();
+                assert_eq!(
+                    res.status(),
+                    200,
+                    "model={model} encoding={encoding} input={input}"
+                );
+                let seen = take(log);
+                assert_eq!(seen.len(), 1);
+                let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+                if is_anthropic {
+                    assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+                    assert_eq!(body["output_config"], json!({"effort":"high"}));
+                } else {
+                    assert_eq!(body["reasoning"], json!({"effort":"high"}));
+                    assert!(body.get("reasoning_effort").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn whitespace_only_text_blocks_are_not_marked_with_cache_control() {
+    let (ant, ant_log) = recording_upstream().await;
+    let (oai, _oai_log) = recording_upstream().await;
+    let gw = start(config(&ant, &oai));
+    let client = reqwest::Client::new();
+
+    // Chat -> Messages: whitespace-only string and array text block.
+    for content in [json!("   \n\t"), json!([{"type":"text","text":"   \n\t"}])] {
+        let res = client
+            .post(format!("http://{}/v1/chat/completions", gw.addr))
+            .json(&json!({
+                "model":"ant/claude-opus-5-5","max_tokens":32,
+                "messages":[{"role":"user","content":content}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let seen = take(&ant_log);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0]
+                .body
+                .windows(13)
+                .filter(|w| w == b"cache_control")
+                .count(),
+            0
+        );
+    }
+
+    // Responses -> Messages: whitespace-only input string and input_text block.
+    for input in [
+        json!("   \n\t"),
+        json!([{"type":"message","role":"user","content":[{"type":"input_text","text":"   \n\t"}]}]),
+    ] {
+        let res = client
+            .post(format!("http://{}/v1/responses", gw.addr))
+            .json(&json!({
+                "model":"ant/claude-opus-5-5",
+                "input":input
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let seen = take(&ant_log);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0]
+                .body
+                .windows(13)
+                .filter(|w| w == b"cache_control")
+                .count(),
+            0
+        );
+    }
 }

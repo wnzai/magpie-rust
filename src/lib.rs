@@ -2470,8 +2470,11 @@ fn inspect_json_object(bytes: &[u8]) -> Result<RawObjectIndex, RawJsonError> {
 /// are spliced, every other byte is kept as the client sent it.
 fn normalize_responses_reasoning_effort(body: &[u8]) -> Option<Vec<u8>> {
     // Cheap reject first: nearly no request names the field.
+    // A top-level JSON key can encode characters of `reasoning_effort` with
+    // `\uXXXX` escapes (e.g. `reasoning\u005feffort`), so only skip when
+    // neither the literal key nor `\u` appears in the raw bytes.
     const KEY: &[u8] = b"reasoning_effort";
-    if !body.windows(KEY.len()).any(|w| w == KEY) {
+    if !body.windows(KEY.len()).any(|w| w == KEY) && !body.windows(2).any(|w| w == b"\\u") {
         return None;
     }
     let idx = inspect_json_object(body).ok()?;
@@ -3723,18 +3726,20 @@ pub(crate) fn model_catalog(
             "plugin" | "group" => prefix,
             _ => &entry.owned_by,
         };
-        if let Some(caps) = match provider {
+        let caps = match provider {
             "plugin" if reg.plugin_routes.contains_key(model) => reg.plugin_model_caps.get(model),
             "group" => None,
             _ => reg
                 .providers
                 .get(provider)
                 .and_then(|p| p.model_caps.get(model)),
-        } {
+        };
+        if let Some(caps) = caps {
             caps.publish(row);
         }
-        // Imported catalogs can advertise Codex-only levels on Claude: an
-        // adaptive Claude on Anthropic Messages lists the levels it takes.
+        // An adaptive Claude on Anthropic Messages lists the levels it takes,
+        // respecting explicit catalog denials and narrower level lists while
+        // filtering out Codex-only levels (such as `ultra`).
         if let Some(model_caps::ClaudeThinking::Adaptive(levels)) =
             model_caps::claude_thinking(model)
             && reg
@@ -3742,7 +3747,7 @@ pub(crate) fn model_catalog(
                 .get(provider)
                 .is_some_and(|p| p.protocol == registry::Protocol::Anthropic)
         {
-            model_caps::publish_efforts(row, levels);
+            model_caps::publish_adaptive_claude_efforts(row, levels, caps);
         }
     };
     if anthropic {
@@ -4998,7 +5003,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
         }
     }
-    let body = if parts.method == Method::POST && route == "/v1/responses" {
+    let body = if parts.method == Method::POST
+        && route == "/v1/responses"
+        && parsed_json_body.as_ref().is_none_or(|v| {
+            v.as_object()
+                .is_some_and(|o| o.contains_key("reasoning_effort"))
+        }) {
         match normalize_responses_reasoning_effort(&body) {
             Some(normalized) => {
                 let normalized = Bytes::from(normalized);
@@ -9462,13 +9472,41 @@ mod protocol_p1_tests {
             r#"{"model":"m","input":"hi","reasoning":{"effort":"high"}}"#,
             // The name inside a value or a nested object is not the field.
             r#"{"model":"m","input":"say reasoning_effort","metadata":{"reasoning_effort":"x"}}"#,
+            // Unicode escapes in values without a top-level field still keep bytes untouched.
+            r#"{"model":"m","input":"\u4e2d\u6587","reasoning":{"effort":"high"}}"#,
             // Shapes that are not ours to judge go as they came.
             r#"{"model":"m","reasoning_effort":3}"#,
             r#"{"model":"m","reasoning_effort":"low","reasoning":"odd"}"#,
             r#"{"model":"m","reasoning_effort":"low","reasoning_effort":"high"}"#,
+            r#"{"model":"m","reasoning_effort":"low","reasoning\u005feffort":"high"}"#,
             r#"not json reasoning_effort"#,
         ] {
             assert!(normalized(body).is_none(), "{body}");
         }
+    }
+
+    #[test]
+    fn responses_escaped_top_level_effort_normalizes_regardless_of_input() {
+        for input in ["hi", "reasoning_effort", r#"\u4e2d\u6587"#] {
+            let body =
+                format!(r#"{{"model":"m","reasoning\u005feffort":"high","input":"{input}"}}"#);
+            let want_input: Value = serde_json::from_str(&format!(r#""{input}""#)).unwrap();
+            assert_eq!(
+                normalized(&body).unwrap(),
+                json!({"model":"m","input":want_input,"reasoning":{"effort":"high"}}),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            normalized(
+                r#"{"model":"m","reason\u0069ng":{"summary":"auto"},"reasoning\u005feffort":"hi\u0067h","input":"hi"}"#
+            )
+            .unwrap(),
+            json!({"model":"m","reasoning":{"effort":"high","summary":"auto"},"input":"hi"})
+        );
+        assert_eq!(
+            normalized(r#"{"model":"m","reasoning\u005feffort":null,"input":"hi"}"#).unwrap(),
+            json!({"model":"m","input":"hi"})
+        );
     }
 }

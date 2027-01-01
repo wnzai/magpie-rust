@@ -259,17 +259,28 @@ pub(crate) enum ClaudeThinking {
 /// name that is not read as a Claude.
 pub(crate) fn claude_version(model: &str) -> Option<(u32, u32)> {
     static LINE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?:^|[^a-z0-9])(?:claude-)?(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9]|$)|claude-(\d)(?:[-.](\d))?-(?:opus|sonnet|haiku)",
-        )
+        regex::Regex::new(concat!(
+            r"^(?:",
+            r"(?:(?:(?:us|eu|ap|apac|au|jp|ca|global)\.)?anthropic\.)?claude-(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9a-z]|$)",
+            r"|",
+            r"(?:opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?:[^0-9a-z]|$)",
+            r"|",
+            r"(?:(?:(?:us|eu|ap|apac|au|jp|ca|global)\.)?anthropic\.)?claude-(\d)(?:[-.](\d))?-(?:opus|sonnet|haiku)(?:[^0-9a-z]|$)",
+            r")",
+        ))
         .expect("static Claude model pattern")
     });
     let lower = model.to_ascii_lowercase();
-    let caps = LINE.captures(&lower)?;
-    let (major, minor) = match (caps.get(1), caps.get(3)) {
-        (Some(major), _) => (major, caps.get(2)),
-        (None, Some(major)) => (major, caps.get(4)),
-        (None, None) => return None,
+    if lower.starts_with('/') || lower.contains("//") {
+        return None;
+    }
+    let segment = lower.rsplit('/').next()?;
+    let caps = LINE.captures(segment)?;
+    let (major, minor) = match (caps.get(1), caps.get(3), caps.get(5)) {
+        (Some(major), _, _) => (major, caps.get(2)),
+        (None, Some(major), _) => (major, caps.get(4)),
+        (None, None, Some(major)) => (major, caps.get(6)),
+        (None, None, None) => return None,
     };
     let major = major.as_str().parse().ok()?;
     let minor = minor.map_or(Some(0), |m| m.as_str().parse().ok())?;
@@ -300,6 +311,43 @@ pub(crate) fn publish_efforts(row: &mut Value, levels: &[impl Serialize]) {
     );
 }
 
+/// Publishes the adaptive effort levels of a Claude model on Anthropic
+/// Messages while respecting explicit catalog declarations: `reasoning: false`
+/// is never overridden, and an explicit level list is intersected with the
+/// levels Anthropic Messages accepts so neither narrower catalog caps nor
+/// Codex-only levels (such as `ultra`) are misrepresented.
+pub(crate) fn publish_adaptive_claude_efforts(
+    row: &mut Value,
+    levels: &[&str],
+    caps: Option<&ModelCaps>,
+) {
+    if let Some(caps) = caps {
+        if caps.reasoning == Some(false) {
+            return;
+        }
+        if let Some(declared) = caps.levels.as_deref() {
+            let allowed: Vec<&str> = levels
+                .iter()
+                .copied()
+                .filter(|level| declared.iter().any(|d| d == level))
+                .collect();
+            if allowed.is_empty() {
+                if let Some(obj) = row.as_object_mut() {
+                    obj.remove("reasoning_levels");
+                    obj.remove("supported_reasoning_levels");
+                    if caps.reasoning.is_none() {
+                        obj.remove("reasoning");
+                    }
+                }
+            } else {
+                publish_efforts(row, &allowed);
+            }
+            return;
+        }
+    }
+    publish_efforts(row, levels);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,18 +356,44 @@ mod tests {
     fn claude_thinking_reads_every_spelling_of_a_model_name() {
         for (model, version) in [
             ("claude-opus-5-5", (5, 5)),
+            ("claude-sonnet-4-7", (4, 7)),
             ("lumina/claude-opus-5-5", (5, 5)),
             ("opus-5.5", (5, 5)),
+            ("anthropic.claude-opus-4-7-v1:0", (4, 7)),
+            ("us.anthropic.claude-opus-4-7-v1:0", (4, 7)),
+            ("claude-sonnet-4-7-20261001", (4, 7)),
+            ("claude-opus-4-6", (4, 6)),
             ("claude-sonnet-4-6@20260101", (4, 6)),
             ("anthropic.claude-haiku-4-5-20251001-v1:0", (4, 5)),
             ("claude-opus-5", (5, 0)),
             ("claude-fable-5-2", (5, 2)),
+            ("claude-3-7-sonnet", (3, 7)),
             ("claude-3-7-sonnet-latest", (3, 7)),
+            ("claude-sonnet-4-20260101", (4, 0)),
             ("CLAUDE-SONNET-5-5", (5, 5)),
         ] {
             assert_eq!(claude_version(model), Some(version), "{model}");
         }
-        for model in ["gpt-6.1", "deepseek-flash", "glm-5.4", "magnum-opus"] {
+        for model in [
+            "gpt-6.1",
+            "deepseek-flash",
+            "glm-5.4",
+            "magnum-opus",
+            "magnum-opus-5-5",
+            "notclaude-4-7-sonnet",
+            "ant/notclaude-4-7-sonnet",
+            "ant/magnum-opus-5-5",
+            "notclaude-opus-5-5",
+            "my-claude-opus-5-5",
+            "foo_claude-opus-5-5",
+            "foo.claude-opus-5-5",
+            "foo.opus-5-5",
+            "anthropic.opus-5-5",
+            "notanthropic.claude-opus-4-7",
+            "/claude-opus-5-5",
+            "vendor//claude-opus-5-5",
+            "claude-3-7-sonnetish",
+        ] {
             assert_eq!(claude_thinking(model), None, "{model}");
         }
         assert_eq!(
@@ -338,6 +412,44 @@ mod tests {
             claude_thinking("claude-3-7-sonnet"),
             Some(ClaudeThinking::Budget)
         );
+        assert_eq!(
+            claude_thinking("claude-sonnet-4-20260101"),
+            Some(ClaudeThinking::Budget)
+        );
+    }
+
+    #[test]
+    fn adaptive_claude_publication_respects_explicit_catalog_caps() {
+        let mut denied_row = json!({"id": "ant/claude-opus-5-5"});
+        let denied = ModelCaps::from_row(&json!({"reasoning": false})).unwrap();
+        denied.publish(&mut denied_row);
+        publish_adaptive_claude_efforts(&mut denied_row, &CLAUDE_EFFORTS, Some(&denied));
+        assert_eq!(denied_row["reasoning"], false);
+        assert!(denied_row.get("reasoning_levels").is_none());
+        assert!(denied_row.get("supported_reasoning_levels").is_none());
+
+        let mut narrowed_row = json!({"id": "ant/claude-opus-5-5"});
+        let narrowed: ModelCaps =
+            serde_json::from_value(json!({"levels": ["low", "high", "ultra"]})).unwrap();
+        narrowed.publish(&mut narrowed_row);
+        publish_adaptive_claude_efforts(&mut narrowed_row, &CLAUDE_EFFORTS, Some(&narrowed));
+        assert_eq!(narrowed_row["reasoning_levels"], json!(["low", "high"]));
+
+        let mut codex_row = json!({"id": "ant/claude-opus-5-5"});
+        let codex: ModelCaps = serde_json::from_value(
+            json!({"levels": ["low", "medium", "high", "xhigh", "max", "ultra"]}),
+        )
+        .unwrap();
+        codex.publish(&mut codex_row);
+        publish_adaptive_claude_efforts(&mut codex_row, &CLAUDE_EFFORTS, Some(&codex));
+        assert_eq!(codex_row["reasoning_levels"], json!(CLAUDE_EFFORTS));
+
+        let mut only_ultra_row = json!({"id": "ant/claude-opus-5-5"});
+        let only_ultra: ModelCaps = serde_json::from_value(json!({"levels": ["ultra"]})).unwrap();
+        only_ultra.publish(&mut only_ultra_row);
+        publish_adaptive_claude_efforts(&mut only_ultra_row, &CLAUDE_EFFORTS, Some(&only_ultra));
+        assert!(only_ultra_row.get("reasoning").is_none());
+        assert!(only_ultra_row.get("reasoning_levels").is_none());
     }
 
     #[test]
