@@ -21,7 +21,8 @@ use tokio::{
 use tokio_util::io::{ReaderStream, StreamReader};
 
 const BLOCK: usize = 16 * 1024;
-const BUDGET: usize = 32 * 1024 * 1024 / BLOCK;
+// Buffer::finish briefly holds both segmented and contiguous copies.
+const BUDGET: usize = 2 * crate::MAX_JSON_BODY_BYTES / BLOCK;
 const DECODER_BUDGET: usize = 16 * 1024 * 1024 / BLOCK;
 static BUFFERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(BUDGET)));
 // Decoder state can grow before a single output byte is produced. Account for
@@ -491,11 +492,71 @@ impl Decoding {
     }
 }
 
-const CHUNK: usize = 64 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
 
-pub(crate) struct Buffer {
+// Keep rejected uploads, incomplete events and rejected JSON out of macOS
+// MALLOC_LARGE. Callers check limits and reserve capacity before appending.
+// Only flatten after the complete input has passed framing and size checks.
+#[derive(Default)]
+pub(crate) struct Segments {
     chunks: Vec<Vec<u8>>,
     len: usize,
+}
+
+impl Segments {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn extend(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.len.is_multiple_of(CHUNK) {
+                // Small fragmented events should not retain a full 64 KiB.
+                let capacity = if self.len == 0 {
+                    input.len().min(CHUNK)
+                } else {
+                    CHUNK
+                };
+                self.chunks.push(Vec::with_capacity(capacity));
+            }
+            let chunk = self.chunks.last_mut().unwrap();
+            let take = input.len().min(CHUNK - chunk.len());
+            let needed = chunk.len() + take;
+            if needed > chunk.capacity() {
+                // Vec's implicit doubling could exceed CHUNK for uneven reads.
+                chunk.reserve_exact(needed.next_power_of_two() - chunk.len());
+            }
+            chunk.extend_from_slice(&input[..take]);
+            input = &input[take..];
+            self.len += take;
+        }
+    }
+
+    pub fn flatten(mut self) -> Vec<u8> {
+        if self.chunks.len() <= 1 {
+            return self.chunks.pop().unwrap_or_default();
+        }
+        let mut bytes = Vec::with_capacity(self.len);
+        for chunk in self.chunks {
+            bytes.extend_from_slice(&chunk);
+        }
+        bytes
+    }
+
+    pub fn reserved(self, permit: OwnedSemaphorePermit) -> Bytes {
+        Bytes::from_owner(ReservedBytes {
+            bytes: self.flatten(),
+            _permit: permit,
+        })
+    }
+}
+
+pub(crate) struct Buffer {
+    data: Segments,
     permit: OwnedSemaphorePermit,
 }
 
@@ -517,8 +578,7 @@ impl Buffer {
 
     fn with_budget(budget: &Arc<Semaphore>) -> Result<Self, &'static str> {
         Ok(Self {
-            chunks: Vec::new(),
-            len: 0,
+            data: Segments::default(),
             permit: budget
                 .clone()
                 .try_acquire_many_owned(0)
@@ -526,63 +586,60 @@ impl Buffer {
         })
     }
 
-    pub fn extend(&mut self, mut input: &[u8], limit: usize) -> Result<(), &'static str> {
-        let size = self.len.saturating_add(input.len());
+    pub fn extend(&mut self, input: &[u8], limit: usize) -> Result<(), &'static str> {
+        let size = self.data.len().saturating_add(input.len());
         if size > limit {
             return Err(LARGE);
         }
-        // Growing a contiguous allocation repeatedly can leave dirty pages
-        // in macOS MALLOC_LARGE even after rejecting the response.
-        while !input.is_empty() {
-            if self.chunks.last().is_none_or(|chunk| chunk.len() == CHUNK) {
-                let extra = self
-                    .permit
-                    .semaphore()
-                    .clone()
-                    .try_acquire_many_owned((CHUNK / BLOCK) as u32)
-                    .map_err(|_| EXHAUSTED)?;
-                self.permit.merge(extra);
-                self.chunks.push(Vec::with_capacity(CHUNK));
-            }
-            let chunk = self.chunks.last_mut().unwrap();
-            let take = input.len().min(CHUNK - chunk.len());
-            chunk.extend_from_slice(&input[..take]);
-            input = &input[take..];
-            self.len += take;
+        let blocks = size.div_ceil(CHUNK) * (CHUNK / BLOCK);
+        if blocks > self.permit.num_permits() {
+            let extra = self
+                .permit
+                .semaphore()
+                .clone()
+                .try_acquire_many_owned((blocks - self.permit.num_permits()) as u32)
+                .map_err(|_| EXHAUSTED)?;
+            self.permit.merge(extra);
         }
+        self.data.extend(input);
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<Bytes, &'static str> {
-        // Only completed bodies need contiguous storage. Charge the temporary
-        // overlap as well as the bytes retained through downstream delivery.
-        let (bytes, permit) = match self.chunks.len() {
-            0 => return Ok(Bytes::new()),
-            1 => (self.chunks.pop().unwrap(), self.permit),
-            _ => {
-                let permit = self
-                    .permit
-                    .semaphore()
-                    .clone()
-                    .try_acquire_many_owned(self.len.div_ceil(BLOCK) as u32)
-                    .map_err(|_| EXHAUSTED)?;
-                let mut bytes = Vec::with_capacity(self.len);
-                for chunk in self.chunks {
-                    bytes.extend_from_slice(&chunk);
-                }
-                (bytes, permit)
-            }
+    pub fn finish(self) -> Result<Bytes, &'static str> {
+        // Charge the temporary overlap as well as the retained bytes.
+        if self.data.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let permit = if self.data.len() <= CHUNK {
+            self.permit
+        } else {
+            self.permit
+                .semaphore()
+                .clone()
+                .try_acquire_many_owned(self.data.len().div_ceil(BLOCK) as u32)
+                .map_err(|_| EXHAUSTED)?
         };
-        Ok(Bytes::from_owner(ReservedBytes {
-            bytes,
-            _permit: permit,
-        }))
+        Ok(self.data.reserved(permit))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uneven_reads_never_allocate_more_than_one_chunk_per_segment() {
+        let mut data = Segments::default();
+        data.extend(&vec![1; 40_000]);
+        data.extend(&vec![2; 20_000]);
+        data.extend(&vec![3; CHUNK]);
+        assert_eq!(data.len(), CHUNK + 60_000);
+        assert_eq!(data.chunks.len(), 2);
+        assert!(data.chunks.iter().all(|c| c.capacity() <= CHUNK));
+        let bytes = data.flatten();
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(&bytes[59_999..60_001], &[2, 3]);
+    }
 
     #[test]
     fn chunks_preserve_order_and_charge_the_finished_body_until_drop() {
@@ -592,8 +649,14 @@ mod tests {
         let limit = CHUNK + 2;
         buffer.extend(&input, limit).unwrap();
         buffer.extend(&[2, 3, 4], limit).unwrap();
-        assert_eq!(buffer.chunks.len(), 2);
-        assert!(buffer.chunks.iter().all(|chunk| chunk.capacity() == CHUNK));
+        assert_eq!(buffer.data.chunks.len(), 2);
+        assert!(
+            buffer
+                .data
+                .chunks
+                .iter()
+                .all(|chunk| chunk.capacity() == CHUNK)
+        );
         assert_eq!(budget.available_permits(), 8);
         let body = buffer.finish().unwrap();
         assert_eq!(&body[..input.len()], input);

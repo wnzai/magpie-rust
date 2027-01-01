@@ -1,4 +1,5 @@
-//! Decode Codex Responses uploads before JSON validation, routing and accounting.
+//! Decode compressed JSON uploads before JSON validation, routing and accounting.
+use crate::decompress::Segments;
 use axum::{
     body::Bytes,
     http::{HeaderMap, header},
@@ -30,7 +31,11 @@ impl Decoders {
         }
     }
 
-    pub(crate) async fn decode(&self, body: Bytes) -> Result<Bytes, DecodeError> {
+    pub(crate) async fn decode(
+        &self,
+        encoding: Encoding,
+        body: Bytes,
+    ) -> Result<Bytes, DecodeError> {
         if body.len() > self.limit {
             return Err(DecodeError::Limit);
         }
@@ -57,7 +62,7 @@ impl Decoders {
             // A disconnected client cannot free a running worker's budget
             // until the decoder stops at its next output chunk.
             let _reservations = (admitted, bytes, slot);
-            decompress(&body, limit, &cancel)
+            decompress(encoding, &body, limit, &cancel)
         })
         .await
         .map_err(|_| DecodeError::Busy)?
@@ -72,25 +77,35 @@ pub(crate) enum DecodeError {
     Busy,
 }
 
-pub(crate) fn is_zstd(headers: &HeaderMap) -> Result<bool, DecodeError> {
+#[derive(Clone, Copy)]
+pub(crate) enum Encoding {
+    Gzip,
+    Zstd,
+}
+
+// Require a single coding. Reject repeated fields and comma-separated stacks.
+pub(crate) fn encoding(headers: &HeaderMap) -> Result<Option<Encoding>, DecodeError> {
     let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
     let Some(value) = values.next() else {
-        return Ok(false);
+        return Ok(None);
     };
     let value = value.to_str().map_err(|_| DecodeError::Unsupported)?.trim();
     if values.next().is_some() {
         return Err(DecodeError::Unsupported);
     }
     if value.eq_ignore_ascii_case("identity") {
-        Ok(false)
+        Ok(None)
     } else if value.eq_ignore_ascii_case("zstd") {
-        Ok(true)
+        Ok(Some(Encoding::Zstd))
+    } else if value.eq_ignore_ascii_case("gzip") || value.eq_ignore_ascii_case("x-gzip") {
+        Ok(Some(Encoding::Gzip))
     } else {
         Err(DecodeError::Unsupported)
     }
 }
 
 fn decompress(
+    encoding: Encoding,
     input: &[u8],
     limit: usize,
     cancel: &tokio_util::sync::CancellationToken,
@@ -98,6 +113,11 @@ fn decompress(
     // The blocking pool may only start this job after its client has left.
     if cancel.is_cancelled() {
         return Err(DecodeError::Busy);
+    }
+    if matches!(encoding, Encoding::Gzip) {
+        // Read through EOF to validate the CRC and size of every member.
+        let out = read_bounded(flate2::bufread::MultiGzDecoder::new(input), limit, cancel)?;
+        return Ok(out.flatten().into());
     }
     // HTTP zstd uses an 8 MiB maximum window (RFC 9659). Only accept one
     // complete standard frame so trailing garbage cannot be silently ignored.
@@ -110,7 +130,19 @@ fn decompress(
     decoder
         .window_log_max(23)
         .map_err(|_| DecodeError::Invalid)?;
-    let mut out = Vec::new();
+    let out = read_bounded(&mut decoder, limit, cancel)?;
+    if !decoder.finish().is_empty() {
+        return Err(DecodeError::Invalid);
+    }
+    Ok(out.flatten().into())
+}
+
+fn read_bounded(
+    mut decoder: impl Read,
+    limit: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Segments, DecodeError> {
+    let mut out = Segments::default();
     let mut chunk = [0; 16384];
     loop {
         if cancel.is_cancelled() {
@@ -123,12 +155,9 @@ fn decompress(
         if n > limit - out.len() {
             return Err(DecodeError::Limit);
         }
-        out.extend_from_slice(&chunk[..n]);
+        out.extend(&chunk[..n]);
     }
-    if !decoder.finish().is_empty() {
-        return Err(DecodeError::Invalid);
-    }
-    Ok(out.into())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -136,7 +165,36 @@ mod tests {
     use super::*;
 
     fn decompress(input: &[u8], limit: usize) -> Result<Bytes, DecodeError> {
-        super::decompress(input, limit, &tokio_util::sync::CancellationToken::new())
+        super::decompress(
+            Encoding::Zstd,
+            input,
+            limit,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+    }
+
+    #[test]
+    fn gzip_checks_every_member_and_uses_one_output_budget() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"abcd").unwrap();
+        let mut wire = encoder.finish().unwrap().repeat(2);
+        let decode = |bytes: &[u8], limit| {
+            super::decompress(
+                Encoding::Gzip,
+                bytes,
+                limit,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+        };
+        assert_eq!(decode(&wire, 8).unwrap().as_ref(), b"abcdabcd");
+        assert_eq!(decode(&wire, 7), Err(DecodeError::Limit));
+        wire.push(0);
+        assert_eq!(decode(&wire, 8), Err(DecodeError::Invalid));
+        wire.pop();
+        let crc = wire.len() - 8;
+        wire[crc] ^= 1;
+        assert_eq!(decode(&wire, 8), Err(DecodeError::Invalid));
     }
 
     #[test]
@@ -174,7 +232,7 @@ mod tests {
             let pool = Decoders::new(1024);
             let held = pool.slots.try_acquire_many(2).unwrap();
             let mut burst = Box::pin(futures_util::future::join_all(
-                (0..count).map(|_| pool.decode(frame())),
+                (0..count).map(|_| pool.decode(Encoding::Zstd, frame())),
             ));
             assert!(futures_util::poll!(&mut burst).is_pending());
             assert_eq!(pool.admission.available_permits(), ADMISSION_LIMIT - count);
@@ -190,7 +248,7 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
         assert_eq!(
-            super::decompress(&frame(), 1024, &cancel),
+            super::decompress(Encoding::Zstd, &frame(), 1024, &cancel),
             Err(DecodeError::Busy)
         );
     }
@@ -199,18 +257,24 @@ mod tests {
     async fn queue_limits_wire_bytes_and_releases_weight_on_cancel() {
         let pool = Decoders::new(1024);
         let held = pool.slots.try_acquire_many(2).unwrap();
-        let mut first = Box::pin(pool.decode(Bytes::from(vec![0; 1024])));
-        let mut second = Box::pin(pool.decode(Bytes::from(vec![0; 1024])));
+        let mut first = Box::pin(pool.decode(Encoding::Zstd, Bytes::from(vec![0; 1024])));
+        let mut second = Box::pin(pool.decode(Encoding::Zstd, Bytes::from(vec![0; 1024])));
         assert!(futures_util::poll!(&mut first).is_pending());
         assert!(futures_util::poll!(&mut second).is_pending());
         assert_eq!(pool.wire_bytes.available_permits(), 0);
-        assert_eq!(pool.decode(frame()).await, Err(DecodeError::Busy));
+        assert_eq!(
+            pool.decode(Encoding::Zstd, frame()).await,
+            Err(DecodeError::Busy)
+        );
         drop(first);
         drop(second);
         assert_eq!(pool.wire_bytes.available_permits(), 2048);
         assert_eq!(pool.admission.available_permits(), ADMISSION_LIMIT);
         drop(held);
-        assert_eq!(pool.decode(frame()).await.unwrap().as_ref(), b"{}");
+        assert_eq!(
+            pool.decode(Encoding::Zstd, frame()).await.unwrap().as_ref(),
+            b"{}"
+        );
     }
 
     #[test]
@@ -237,11 +301,14 @@ mod tests {
         let pool = Decoders::new(1024);
         let held = pool.slots.try_acquire_many(2).unwrap();
         let mut pending = Box::pin(futures_util::future::join_all(
-            (0..ADMISSION_LIMIT).map(|_| pool.decode(frame())),
+            (0..ADMISSION_LIMIT).map(|_| pool.decode(Encoding::Zstd, frame())),
         ));
         assert!(futures_util::poll!(&mut pending).is_pending());
         for _ in 0..100 {
-            assert_eq!(pool.decode(frame()).await, Err(DecodeError::Busy));
+            assert_eq!(
+                pool.decode(Encoding::Zstd, frame()).await,
+                Err(DecodeError::Busy)
+            );
         }
         for result in pending.await {
             assert_eq!(result, Err(DecodeError::Busy));
@@ -249,6 +316,9 @@ mod tests {
         assert_eq!(pool.admission.available_permits(), ADMISSION_LIMIT);
         assert_eq!(pool.wire_bytes.available_permits(), 2048);
         drop(held);
-        assert_eq!(pool.decode(frame()).await.unwrap().as_ref(), b"{}");
+        assert_eq!(
+            pool.decode(Encoding::Zstd, frame()).await.unwrap().as_ref(),
+            b"{}"
+        );
     }
 }

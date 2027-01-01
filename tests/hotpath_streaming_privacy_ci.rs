@@ -143,7 +143,7 @@ fn frames(protocol: Protocol, fragments: &[&str], failure: Option<&str>) -> Stri
         match failure {
             "oversized-run23" => {
                 out.push_str("data: ");
-                out.extend(std::iter::repeat_n('x', 1024 * 1024 + 1));
+                out.extend(std::iter::repeat_n('x', 32 * 1024 * 1024 + 1));
                 out.push_str("\r\n\r\n");
             }
             "invalid-run23" => out.push_str("data: {\"oops\":!!}\r\n\r\n"),

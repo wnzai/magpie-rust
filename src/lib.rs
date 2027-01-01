@@ -1451,7 +1451,8 @@ fn message(reason: &str, estimate: u64, limit: u64) -> String {
         "all_accounts_in_cooldown" => "all eligible accounts are cooling down; retry after Retry-After.".to_owned(),
         "upstream_disconnected_before_headers" => "the upstream disconnected before response headers arrived. It may have processed the request. Check its status before retrying.".to_owned(),
         "upstream_request_failed" => "the upstream request failed before a response arrived. Run `magpie-rust doctor` to check upstream status and URLs.".to_owned(),
-        "unsupported_request_encoding" => "expected identity or a single zstd Content-Encoding.".to_owned(),
+        "unsupported_request_encoding" => "expected one Content-Encoding of identity, gzip, x-gzip or zstd.".to_owned(),
+        "invalid_request_gzip" => "expected a complete gzip stream with valid checksums.".to_owned(),
         "invalid_request_zstd" => "expected one complete zstd frame with a window of at most 8 MiB.".to_owned(),
         "request_body_busy" => format!(
             "not enough room for this body in the gateway's {limit}-byte large-request budget; the provider was not asked. Retry after other large requests finish."
@@ -1598,6 +1599,7 @@ fn static_reason(reason: &str) -> &'static str {
         "upstream_request_failed",
         "upstream_disconnected_before_headers",
         "unsupported_request_encoding",
+        "invalid_request_gzip",
         "invalid_request_zstd",
         "request_decoder_busy",
         "request_body_busy",
@@ -3705,8 +3707,8 @@ fn caller_quota_exceeded(
     response
 }
 
-const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BRIDGE_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
+// Both direct and bridged replies share the process-wide buffer budget.
+const MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 // Called only on send() failures, never after accepting response headers.
 // Do not log reqwest's source text: it can contain the request URL.
@@ -4447,18 +4449,26 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     };
     let task_id_str = task_key.as_ref().map(|(_, id)| id.clone());
     let limit = state.config.max_request_bytes;
+    let json_upload = parts.method == Method::POST
+        && matches!(
+            route,
+            "/v1/messages" | "/v1/chat/completions" | "/v1/responses" | RESPONSES_COMPACT
+        );
+    let limit_status = if json_upload {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        REJECTED
+    };
     let declared = parts
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
     if let Some(size) = declared.filter(|size| *size > limit) {
-        return body_failure(route, REJECTED, "request_bytes_exceeded", size, limit);
+        return body_failure(route, limit_status, "request_bytes_exceeded", size, limit);
     }
-    let responses_upload =
-        parts.method == Method::POST && matches!(route, "/v1/responses" | RESPONSES_COMPACT);
-    let zstd = if responses_upload {
-        match request_encoding::is_zstd(&parts.headers) {
+    let encoding = if json_upload {
+        match request_encoding::encoding(&parts.headers) {
             Ok(value) => value,
             Err(_) => {
                 return body_failure(
@@ -4471,7 +4481,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
         }
     } else {
-        false
+        None
     };
     // Reserve known identity lengths before polling the body. Only clients
     // waiting for 100 Continue can reliably avoid sending the upload. For
@@ -4503,10 +4513,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .get(header::EXPECT)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"));
     let mut body_permit = None;
-    if let Some(size) = declared.filter(|size| !zstd && *size >= BODY_ROOM_FREE) {
+    if let Some(size) = declared.filter(|size| encoding.is_none() && *size >= BODY_ROOM_FREE) {
         let room = &state.body_room;
         body_permit = room.try_acquire_many(size as u32).ok();
-        // Wait only before reading. Do not retain decoded zstd/chunked
+        // Wait only before reading. Do not retain decoded or chunked
         // bodies in this queue or delay an already exhausted task. A
         // client waiting for 100 Continue sends nothing more until let in,
         // so its FIN or RST shows on the socket and ends its wait. Others
@@ -4563,7 +4573,13 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     let body = match read_request_body(body, limit as usize).await {
         Ok(body) => body,
         Err(RequestBodyError::Limit) => {
-            return body_failure(route, REJECTED, "request_bytes_exceeded", limit + 1, limit);
+            return body_failure(
+                route,
+                limit_status,
+                "request_bytes_exceeded",
+                limit + 1,
+                limit,
+            );
         }
         Err(RequestBodyError::Timeout) => {
             return body_failure(
@@ -4584,18 +4600,32 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             );
         }
     };
-    let body = if zstd {
+    if json_upload {
+        parts.headers.remove(header::CONTENT_ENCODING);
+    }
+    let body = if let Some(encoding) = encoding {
         use request_encoding::DecodeError;
-        let decoded = match state.decoders.decode(body).await {
+        let decoded = match state.decoders.decode(encoding, body).await {
             Ok(bytes) => bytes,
             Err(DecodeError::Limit) => {
-                return body_failure(route, REJECTED, "request_bytes_exceeded", limit + 1, limit);
+                return body_failure(
+                    route,
+                    limit_status,
+                    "request_bytes_exceeded",
+                    limit + 1,
+                    limit,
+                );
             }
             Err(DecodeError::Busy) => return request_busy(route, "request_decoder_busy", limit),
-            Err(_) => return body_failure(route, REJECTED, "invalid_request_zstd", 0, limit),
+            Err(_) => {
+                let reason = match encoding {
+                    request_encoding::Encoding::Gzip => "invalid_request_gzip",
+                    request_encoding::Encoding::Zstd => "invalid_request_zstd",
+                };
+                return body_failure(route, REJECTED, reason, 0, limit);
+            }
         };
         for name in [
-            header::CONTENT_ENCODING,
             header::CONTENT_LENGTH,
             header::TRANSFER_ENCODING,
             header::TRAILER,
@@ -6393,15 +6423,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 && !prepared[idx].streaming));
                     if should_validate_json {
                         let resp_headers = response.headers().clone();
-                        let max_bytes = if cand_mode.is_some() {
-                            MAX_BRIDGE_JSON_BODY_BYTES
-                        } else {
-                            MAX_JSON_BODY_BYTES
-                        };
                         match read_validated_json_body(
                             response,
                             decoding,
-                            max_bytes,
+                            MAX_JSON_BODY_BYTES,
                             Duration::from_secs(timeout_secs),
                         )
                         .await
@@ -7385,11 +7410,6 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 && !active_streaming));
                     if should_validate_json {
                         let resp_headers = response.headers().clone();
-                        let max_bytes = if active_mode.is_some() {
-                            MAX_BRIDGE_JSON_BODY_BYTES
-                        } else {
-                            MAX_JSON_BODY_BYTES
-                        };
                         let origin = target.origin().ascii_serialization();
                         let legacy_ctx = || ledger::RecordContext {
                             provider: origin.clone(),
@@ -7412,7 +7432,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         match read_validated_json_body(
                             response,
                             decoding,
-                            max_bytes,
+                            MAX_JSON_BODY_BYTES,
                             Duration::from_secs(timeout_secs),
                         )
                         .await
