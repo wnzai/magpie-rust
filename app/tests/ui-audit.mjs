@@ -60,11 +60,13 @@ function checkSiteStaticGuards() {
   const errors = [];
   const html = readFileSync(join(REPO, "site/index.html"), "utf8");
   const js = readFileSync(join(REPO, "site/languages.js"), "utf8");
+  const dashTokens = readFileSync(join(APP_DIR, "ui/src/tokens.css"), "utf8");
   const dashCss = readFileSync(join(APP_DIR, "ui/src/style.css"), "utf8");
   const builtinDash = readFileSync(join(REPO, "src/dashboard_html.rs"), "utf8");
 
   for (const hex of FORBIDDEN_HEXES) {
     if (html.toUpperCase().includes(hex)) errors.push(`site/index.html contains forbidden palette hex ${hex}`);
+    if (dashTokens.toUpperCase().includes(hex)) errors.push(`app/ui/src/tokens.css contains forbidden palette hex ${hex}`);
     if (dashCss.toUpperCase().includes(hex)) errors.push(`app/ui/src/style.css contains forbidden palette hex ${hex}`);
     if (builtinDash.toUpperCase().includes(hex)) errors.push(`src/dashboard_html.rs contains forbidden palette hex ${hex}`);
   }

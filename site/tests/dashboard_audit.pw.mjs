@@ -146,7 +146,7 @@ try {
       page.on("console", msg => {if (["warning", "error"].includes(msg.type())) errors.push(msg.text())});
       page.on("pageerror", error => errors.push(error.message));
       await page.goto(url + "/dashboard");
-      await page.waitForSelector('#gate-state[data-gate="active"]');
+      await page.waitForSelector(baseline ? '#gate-state[data-gate="active"]' : "#guard-bar .guard-pill");
       await page.waitForSelector("#trace-body tr");
       await page.waitForSelector("#kpis .kpi");
       assert.equal(await page.locator("html").getAttribute("lang"), locale === "en-US" ? "en" : locale);
@@ -158,17 +158,24 @@ try {
         await contains('#providers [data-provider="passthrough"]', "Client credentials", "透传客户端凭据");
         await contains('#providers [data-provider="limited"]', "Partial cooldown", "部分冷却");
         await contains("#cooldowns", "Rate limit (429) · Model: echo", "限流 (429) · 模型: echo");
-        await contains("#safety-kpis", "Privacy redaction", "隐私脱敏");
-        await contains("#safety-kpis", "MiB", "MiB");
+        await contains("#guard-bar", "Privacy redaction", "隐私脱敏");
+        await contains("#guard-bar", "MiB", "MiB");
         await contains("#plugin-list", "fixture/echo", "fixture/echo");
         assert((await page.locator("#tasks").textContent()).includes("{{TOKEN_"), "#tasks missing redacted task placeholder");
         assert(!(await page.content()).includes(secret), "dashboard DOM leaked secret");
+        assert.equal(await page.locator("#safety-drawer").getAttribute("open"), null);
         assert.equal(await page.locator("#gate-cmds").getAttribute("open"), null);
       }
       await screenshot(page, `${locale === "en-US" ? "" : "zh-"}${width}-${colorScheme}`);
       const stats = await measure(page);
       if (!baseline) assert(stats.tallestTrace < 140, `Trace became a column of stacked characters: ${stats.tallestTrace}px`);
       if (!baseline) {
+        await page.locator("#safety-drawer > summary").press("Enter");
+        assert.equal(await page.locator("#safety-drawer").getAttribute("open"), "");
+        await page.waitForSelector('#gate-state[data-gate="active"]');
+        const contains = async (locator, en, zh) => assert((await page.locator(locator).textContent()).includes(locale === "en-US" ? en : zh), locator);
+        await contains("#safety-kpis", "Privacy redaction", "隐私脱敏");
+        await contains("#safety-kpis", "MiB", "MiB");
         await page.locator("#gate-cmds summary").press("Enter");
         assert.equal(await page.locator("#gate-cmds").getAttribute("open"), "");
         const opened = await measure(page);
@@ -178,6 +185,7 @@ try {
         stats.small = Math.max(stats.small, opened.small);
         stats.clipped = Math.max(stats.clipped, opened.clipped);
         await page.locator("#gate-cmds summary").press("Enter");
+        await page.locator("#safety-drawer > summary").press("Enter");
       }
       const checkbox = page.locator("#err-only");
       await page.locator("label:has(#err-only) span").click();
@@ -225,6 +233,7 @@ try {
           await page.evaluate(() => {window.auditOffline = false});
           await page.waitForSelector("#retry", {state:"hidden"});
           // Exercise the read-only page against a real on-disk gate transition.
+          await page.locator("#safety-drawer > summary").press("Enter");
           for (const [index, mode] of ["paused", "open", "active"].entries()) {
             writeFileSync(gate, `${mode} ${index+2}\n`);
             await page.waitForSelector(`#gate-state[data-gate="${mode}"]`);
@@ -238,6 +247,7 @@ try {
               }
             }
           }
+          await page.locator("#safety-drawer > summary").press("Enter");
         }
       }
       results.push({width, locale, colorScheme, ...stats, errors});
