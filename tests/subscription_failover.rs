@@ -190,11 +190,14 @@ enum Fault {
     Context409,
     ChineseRate429,
     ChineseBudget422,
+    /// A verbatim upstream error: status, media type and body bytes.
+    Raw(u16, &'static str, &'static str),
 }
 
 impl Fault {
     fn label(self) -> &'static str {
         match self {
+            Fault::Raw(..) => "raw",
             Fault::Ok => "ok",
             Fault::Unauthorized => "401",
             Fault::Forbidden => "403",
@@ -347,7 +350,8 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
             | Fault::StreamError
             | Fault::SlowHeaders
             | Fault::Budget422Stream
-            | Fault::Bad422Stream,
+            | Fault::Bad422Stream
+            | Fault::Raw(..),
             _,
         ) => {
             unreachable!()
@@ -555,6 +559,12 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     success(&path, &body, "sub-late", kind == Kind::Codex)
                 }
+                Fault::Raw(status, media, data) => (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(header::CONTENT_TYPE, media)],
+                    Body::from(data),
+                )
+                    .into_response(),
                 other => fault_response(kind, other),
             }
         }
@@ -1926,4 +1936,1224 @@ async fn multibyte_model_names_in_refusals_do_not_panic() {
             );
         }
     }
+}
+
+/// What qa-pr294.md's blind loopback run expected of a pre-output error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Expect {
+    /// The vendor's bytes go back as is; the member neither moves nor rests
+    /// and serves the next request.
+    Stay,
+    /// The API-key member answers and the whole subscription account rests.
+    Move,
+    /// The API-key member answers and only the requested model rests.
+    Model,
+}
+
+type QaRow = (u16, &'static str, &'static str, &'static str, Expect, bool);
+
+/// qa-pr294.md's 144 loopback rows, verbatim: status, model, media type,
+/// body, expected routing, and whether PR #294's head failed it.
+const QA_PR294: [QaRow; 144] = [
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_policy_violation\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"usage_policy_quota\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"organization_policy_disabled\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"account_disabled\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (403, "x1", "text/plain", "", Expect::Move, false),
+    (403, "x1", "text/plain", "Forbidden", Expect::Move, false),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_policy\",\"message\":\"Payment required for this account\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"organization_policy\",\"message\":\"Organization disallows this API key\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_policy\",\"message\":\"Monthly quota exhausted\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Quota exhausted. Previous error: content_policy_violation\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_policy_rejected\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"cyber_policy\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"bio_policy\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"SAFETY\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"moderation_blocked\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_filter\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Opus safeguards flagged this message\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"See https://anthropic.com/legal/aup\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Your request was refused by Anthropic\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Your request was rejected by the safety system\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Output blocked by content filtering policy.\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Opus safeguards flagged this message. Contact your organization administrator.\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"The request was rejected because it was considered high risk\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Image content moderation rejected (policy violation 1/15)\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Prompt flagged by usage policy\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"candidates\":[{\"finishReason\":\"SAFETY\"}]}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"error\\\":{\\\"code\\\":\\\"content_filter\\\",\\\"message\\\":\\\"\\\"}}\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"message\":\"upstream failed\",\"cause\":{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"promptFeedback\\\":{\\\"blockReason\\\":\\\"SAFETY\\\"}}\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_policy_violation\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"usage_policy_quota\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"organization_policy_disabled\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"account_disabled\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (502, "x1", "text/plain", "", Expect::Move, false),
+    (502, "x1", "text/plain", "Bad gateway", Expect::Move, false),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_policy\",\"message\":\"Payment required for this account\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"organization_policy\",\"message\":\"Organization disallows this API key\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_policy\",\"message\":\"Monthly quota exhausted\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Quota exhausted. Previous error: content_policy_violation\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_policy_rejected\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"cyber_policy\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"bio_policy\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"SAFETY\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"moderation_blocked\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_filter\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Opus safeguards flagged this message\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"See https://anthropic.com/legal/aup\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Your request was refused by Anthropic\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Your request was rejected by the safety system\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Output blocked by content filtering policy.\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Opus safeguards flagged this message. Contact your organization administrator.\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"The request was rejected because it was considered high risk\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"permission_error\",\"message\":\"Image content moderation rejected (policy violation 1/15)\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Prompt flagged by usage policy\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"candidates\":[{\"finishReason\":\"SAFETY\"}]}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"error\\\":{\\\"code\\\":\\\"content_filter\\\",\\\"message\\\":\\\"\\\"}}\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"message\":\"upstream failed\",\"cause\":{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"promptFeedback\\\":{\\\"blockReason\\\":\\\"SAFETY\\\"}}\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_error\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Monthly quota exhausted. Reduce context length to lower future costs.\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"context budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"type\":\"invalid_request_error\",\"param\":\"max_tokens\",\"message\":\"budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"invalid_parameter\",\"message\":\"budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"unsupported_parameter\",\"message\":\"quota exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"type\":\"invalid_request_error\",\"param\":\"messages\",\"message\":\"budget exceeded\"}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_error\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Monthly quota exhausted. Reduce context length to lower future costs.\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"context budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"type\":\"invalid_request_error\",\"param\":\"max_tokens\",\"message\":\"budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"invalid_parameter\",\"message\":\"budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"unsupported_parameter\",\"message\":\"quota exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"type\":\"invalid_request_error\",\"param\":\"messages\",\"message\":\"budget exceeded\"}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_error\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Monthly quota exhausted. Reduce context length to lower future costs.\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"context budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"type\":\"invalid_request_error\",\"param\":\"max_tokens\",\"message\":\"budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"invalid_parameter\",\"message\":\"budget exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"unsupported_parameter\",\"message\":\"quota exceeded\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"type\":\"invalid_request_error\",\"param\":\"messages\",\"message\":\"budget exceeded\"}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"billing_error\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Monthly quota exhausted. Reduce context length to lower future costs.\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"模型-mini\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"x模型 和 模型。\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"模型模型\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"前缀/模型\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"模型/other\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        422,
+        "🍎",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"x🍎 🍎!\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "🍎",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"🍎-mini\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "İ",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"i̇.\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "ß",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"ẞ:\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "通义千问-MAX",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"通义千问-max。\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "aa",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"aaa\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "a-a",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"xa-a-a\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"模型.v2\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"模型.新版\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"模型：\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "模型",
+        "application/json",
+        "{\"error\":{\"code\":\"quota_exhausted\",\"message\":\"\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        500,
+        "x1",
+        "application/problem+json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        501,
+        "x1",
+        "application/problem+json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        503,
+        "x1",
+        "application/problem+json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        504,
+        "x1",
+        "application/problem+json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        529,
+        "x1",
+        "application/problem+json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        599,
+        "x1",
+        "application/problem+json",
+        "{\"error\":{\"code\":\"content_policy_violation\",\"message\":\"\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"Upstream 400: {\\\"error\\\":{\\\"code\\\":\\\"invalid_request_error\\\",\\\"message\\\":\\\"Claude safeguards flagged this message\\\"}}\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"See https://www.anthropic.com/legal/aup\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"status\":\"SAFETY\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"error\\\":{\\\"code\\\":\\\"content_policy_violation\\\",\\\"message\\\":\\\"\\\"}}\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"error\\\":{\\\"code\\\":\\\"content_filter\\\",\\\"message\\\":\\\"\\\"}} [trace 7]\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"Upstream 400: {\\\"error\\\":{\\\"code\\\":\\\"invalid_request_error\\\",\\\"message\\\":\\\"Claude safeguards flagged this message\\\"}}\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"See https://www.anthropic.com/legal/aup\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"status\":\"SAFETY\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"error\\\":{\\\"code\\\":\\\"content_policy_violation\\\",\\\"message\\\":\\\"\\\"}}\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"relay\",\"message\":\"upstream: {\\\"error\\\":{\\\"code\\\":\\\"content_filter\\\",\\\"message\\\":\\\"\\\"}} [trace 7]\"}}",
+        Expect::Stay,
+        true,
+    ),
+    (
+        429,
+        "模型",
+        "application/json",
+        "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"模型-mini\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        429,
+        "模型",
+        "application/json",
+        "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"x模型-mini, 模型。\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        429,
+        "🍎",
+        "application/json",
+        "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"x🍎-mini, 🍎。\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        429,
+        "模模",
+        "application/json",
+        "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"x模模模:\"}}",
+        Expect::Model,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "text/event-stream",
+        "data: {\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Budget has been exceeded\"}}\n\n",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "text/event-stream",
+        "data: {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"context budget exceeded\"}}\n\n",
+        Expect::Stay,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "text/event-stream",
+        "data: {\"error\":{\"type\":\"invalid_request_error\",\"param\":\"tokens\",\"message\":\"budget exceeded\"}}\n\n",
+        Expect::Stay,
+        false,
+    ),
+    (
+        400,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"budget_exceeded\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        409,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"budget_exceeded\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        422,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"budget_exceeded\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"budget_exceeded\",\"message\":\"Budget has been exceeded\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"account_disabled\",\"message\":\"This account has been disabled.\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_policy_rejected\",\"message\":\"Your request was flagged by our usage policy check.\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"insufficient_quota\",\"type\":\"billing_policy\",\"message\":\"Quota exhausted\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        403,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"account_disabled\",\"message\":\"This organization has been disabled.\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"account_disabled\",\"message\":\"This account has been disabled.\"}}",
+        Expect::Move,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"content_policy_rejected\",\"message\":\"Your request was flagged by our usage policy check.\"}}",
+        Expect::Stay,
+        false,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"insufficient_quota\",\"type\":\"billing_policy\",\"message\":\"Quota exhausted\"}}",
+        Expect::Move,
+        true,
+    ),
+    (
+        502,
+        "x1",
+        "application/json",
+        "{\"error\":{\"code\":\"account_disabled\",\"message\":\"This organization has been disabled.\"}}",
+        Expect::Move,
+        false,
+    ),
+];
+
+/// Replays `rows` the way qa-pr294.md's harness did: a Claude subscription
+/// `sub` serving the row's model in front of API-key `backup` (model
+/// `other`), one non-streaming `/v1/messages` request through `group/team`
+/// while `sub` answers with the row's error, then a second one while it is
+/// healthy again.
+async fn run_qa_rows(rows: impl Iterator<Item = &'static QaRow>) {
+    for &(status, model, media, body, expect, _) in rows {
+        let case = format!("{status} {model} {media} {body:?} {expect:?}");
+        let (_home, sub, backup_hits, gw) = refusal_pair(Kind::Claude, model).await;
+        *sub.fault.lock().unwrap() = Fault::Raw(status, media, body);
+        let out = send(&gw, Route::Messages, "group/team", false).await;
+        let cooled = cooldown_keys(&gw).await;
+        *sub.fault.lock().unwrap() = Fault::Ok;
+        let again = send(&gw, Route::Messages, "group/team", false).await;
+        assert!(
+            !gw.stderr_text().contains("panicked"),
+            "{case}: {}",
+            gw.stderr_text()
+        );
+        assert_eq!(again.status, 200, "{case}: second request {}", again.body);
+        match expect {
+            Expect::Stay => {
+                assert_eq!(out.status, status, "{case}: {}", out.body);
+                assert_eq!(out.body.as_bytes(), body.as_bytes(), "{case}");
+                assert_eq!(out.reason, "", "{case}");
+                assert!(cooled.is_empty(), "{case}: cooled {cooled:?}");
+                assert_eq!(again.provider, "sub", "{case}");
+                assert_eq!(sub.hits.load(Ordering::SeqCst), 2, "{case}");
+                assert_eq!(backup_hits.load(Ordering::SeqCst), 0, "{case}");
+            }
+            Expect::Move | Expect::Model => {
+                assert_eq!(out.status, 200, "{case}: {}", out.body);
+                assert_eq!(out.provider, "backup", "{case}");
+                assert!(!out.reason.is_empty(), "{case}");
+                let want = if expect == Expect::Model {
+                    format!("sub/{model}")
+                } else {
+                    "sub".to_owned()
+                };
+                let keys: Vec<_> = cooled.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, [want.as_str()], "{case}: cooled {cooled:?}");
+                assert_eq!(again.provider, "backup", "{case}");
+                assert_eq!(sub.hits.load(Ordering::SeqCst), 1, "{case}");
+                assert_eq!(backup_hits.load(Ordering::SeqCst), 2, "{case}");
+            }
+        }
+    }
+}
+
+/// The 36 rows PR #294's head failed in the blind loopback run: billing,
+/// organization and quota codes that must move; Gemini, nested, embedded,
+/// moderation and high-risk refusals that must stay; an explicit quota
+/// code beside context-length advice, a flat parameter error; and longer
+/// composite ids (`模型/other`, `模型.新版`) that are not the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_failed_rows_pass_over_loopback() {
+    assert_eq!(QA_PR294.iter().filter(|r| r.5).count(), 36);
+    run_qa_rows(QA_PR294.iter().filter(|r| r.5)).await;
+}
+
+/// The 108 control rows the same run passed keep passing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_control_rows_keep_passing_over_loopback_1() {
+    run_qa_rows(QA_PR294.iter().filter(|r| !r.5).take(36)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_control_rows_keep_passing_over_loopback_2() {
+    run_qa_rows(QA_PR294.iter().filter(|r| !r.5).skip(36).take(36)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn qa_pr294_control_rows_keep_passing_over_loopback_3() {
+    assert_eq!(QA_PR294.iter().filter(|r| !r.5).skip(72).count(), 36);
+    run_qa_rows(QA_PR294.iter().filter(|r| !r.5).skip(72)).await;
 }

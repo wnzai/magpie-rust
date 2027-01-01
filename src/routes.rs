@@ -230,8 +230,11 @@ pub async fn classify_for_failover_with_model(
     }
     // A validation message may mention an exceeded context budget. An
     // explicit parameter or context-window error takes precedence over
-    // allowance keywords at any request-error status.
+    // allowance keywords at any request-error status, but an explicit
+    // quota, budget or billing code outranks loose advice in its message
+    // ("Monthly quota exhausted. Reduce context length ...").
     if matches!(status, 400 | 409 | 422)
+        && !peeked.as_deref().is_some_and(structured_quota)
         && (peeked.as_deref().is_some_and(validation_error)
             || text.as_deref().is_some_and(context_overflow))
     {
@@ -300,19 +303,23 @@ pub fn plan_exhausted(text: &str) -> bool {
 }
 
 fn parameter_error(value: &Value) -> bool {
-    let error = &value["error"];
-    if error["type"] == "invalid_request_error"
-        && error["param"]
-            .as_str()
-            .is_some_and(|param| !param.trim().is_empty())
-    {
-        return true;
+    // The nested error object, or a flat error body that carries the same
+    // fields at its top level.
+    for scope in [&value["error"], value] {
+        if scope["type"] == "invalid_request_error"
+            && scope["param"]
+                .as_str()
+                .is_some_and(|param| !param.trim().is_empty())
+        {
+            return true;
+        }
     }
     [
         &value["error"]["code"],
         &value["error"]["type"],
         &value["detail"]["code"],
         &value["code"],
+        &value["type"],
     ]
     .iter()
     .any(|field| {
@@ -370,7 +377,7 @@ fn context_overflow(text: &str) -> bool {
 /// `content_policy_rejected`, OpenAI's `content_policy_violation` and
 /// `moderation_blocked`, Azure's `content_filter`, Gemini's block reasons,
 /// DashScope's `DataInspectionFailed`, InternLM's and StepFun's filters.
-const REFUSAL_CODES: [&str; 22] = [
+const REFUSAL_CODES: [&str; 25] = [
     "refusal",
     "safety_refusal",
     "safeguards",
@@ -391,26 +398,148 @@ const REFUSAL_CODES: [&str; 22] = [
     "BLOCKLIST",
     "SPII",
     "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
     "RECITATION",
+    "JAILBREAK",
     "responsible_ai_policy_violation",
+];
+
+/// Safety and content policy codes of the `<word>_policy` form (OpenAI's
+/// `cyber_policy`, `bio_policy`). Only these: `billing_policy`,
+/// `organization_policy`, `quota_policy`, `payment_policy` and
+/// `account_policy` speak of the account, not the request's content.
+const POLICY_CODES: [&str; 16] = [
+    "content_policy",
+    "cyber_policy",
+    "bio_policy",
+    "safety_policy",
+    "moderation_policy",
+    "usage_policy",
+    "acceptable_use_policy",
+    "harm_policy",
+    "violence_policy",
+    "sexual_policy",
+    "hate_policy",
+    "self_harm_policy",
+    "csam_policy",
+    "child_safety_policy",
+    "weapons_policy",
+    "chemical_policy",
 ];
 
 fn refusal_code(code: &str) -> bool {
     let code = code.trim();
-    if REFUSAL_CODES.contains(&code) || code.ends_with("SensitiveContentDetected") {
-        return true;
-    }
-    // OpenAI's `cyber_policy`, `bio_policy`: a single lowercase word and
-    // `_policy`, as yetone/magpie's `policyCode`.
-    code.strip_suffix("_policy")
-        .is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))
+    REFUSAL_CODES.contains(&code)
+        || code.ends_with("SensitiveContentDetected")
+        || POLICY_CODES.contains(&code)
+        || code.starts_with("content_policy")
 }
 
-/// Anthropic's safeguards/AUP refusal and content filtering, and OpenAI's
-/// "rejected by the safety system", read only from the error's own message.
+/// An explicit quota, budget or billing code: the account's allowance, never
+/// the request. A `context_*` code is the request's size however it is
+/// worded.
+fn quota_code(code: &str) -> bool {
+    let code = code.trim().to_ascii_lowercase();
+    !code.starts_with("context")
+        && (code.contains("quota")
+            || code.contains("budget")
+            || code.starts_with("billing")
+            || matches!(
+                code.as_str(),
+                "insufficient_balance"
+                    | "insufficient_credits"
+                    | "credit_balance_too_low"
+                    | "payment_required"
+                    | "usage_limit_reached"
+                    | "usage_not_included"
+                    | "resource_exhausted"
+            ))
+}
+
+/// An explicit quota, billing, payment, account or organization code. It
+/// rules on the member and outranks any safety word a message quotes or a
+/// secondary field carries.
+fn account_code(code: &str) -> bool {
+    let lower = code.trim().to_ascii_lowercase();
+    quota_code(&lower)
+        || ["account_", "organization_", "payment_", "insufficient_"]
+            .iter()
+            .any(|p| lower.starts_with(p))
+        || lower == "deactivated_workspace"
+}
+
+/// The structured code and type strings of one error value: its `error`
+/// object's, or a flat body's own.
+fn error_codes(value: &Value) -> impl Iterator<Item = &str> {
+    let error = match &value["error"] {
+        Value::Object(_) => &value["error"],
+        _ => value,
+    };
+    [
+        &error["code"],
+        &error["type"],
+        &error["status"],
+        &value["code"],
+        &value["type"],
+        &value["detail"]["code"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+}
+
+/// A bounded error body with an explicit quota, budget or billing code.
+fn structured_quota(body: &[u8]) -> bool {
+    error_values(body)
+        .iter()
+        .any(|v| error_codes(v).any(quota_code))
+}
+
+/// A message that speaks of an account, organization or key being turned
+/// off, restricted or unpaid. A bare mention ("Contact your organization
+/// administrator") is advice, not a ruling on the account.
+fn account_ruling(m: &str) -> bool {
+    static NOUN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b(?:account|organization|api[ _-]?key|workspace|subscription)s?\b|账号|账户|实名|认证",
+        )
+        .expect("static regex")
+    });
+    static STATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"disabled|suspend|deactivat|banned|terminated|on hold|inactive|not active",
+            r"|revoked|billing|payment|quota|credit|balance|disallow|not allowed",
+            r"|does not have access|no access|verif|实名|认证|封禁|停用|欠费",
+        ))
+        .expect("static regex")
+    });
+    account_disabled(m) || NOUN.is_match(m) && STATE.is_match(m)
+}
+
+/// OpenAI's `invalid_prompt` held to its usage policy rather than
+/// malformed (yetone/magpie `flaggedWords`).
+fn flagged_words(message: &str) -> bool {
+    let m = message.to_lowercase();
+    !account_ruling(&m) && (m.contains("flagged") || m.contains("usage polic"))
+}
+
+/// Anthropic's safeguards/AUP refusal and content filtering, OpenAI's
+/// "rejected by the safety system", the whole-message high-risk refusal and
+/// a vendor's content moderation turning the request away (yetone/magpie
+/// `moderationWords`), read only from the error's own message.
 fn refusal_message(message: &str) -> bool {
+    static MODERATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\bmoderation[ _-]?(?:blocked|rejected|refused|flagged)\b",
+            r"|\b(?:rejected|blocked|refused|flagged|filtered) (?:by|as a result of|due to) ",
+            r"(?:the |our )?(?:safety|moderation|content) (?:system|filters?|polic(?:y|ies))\b",
+            r"|\bmay contain (?:inappropriate content|sensitive information)\b",
+            r"|审核(?:未|不)通过|(?:涉嫌|包含|含有)(?:违规|敏感)内容",
+        ))
+        .expect("static regex")
+    });
     let m = message.trim().to_lowercase();
-    if m.contains("account") || m.contains("organization") || m.contains("api key") {
+    if account_ruling(&m) {
         return false;
     }
     m.contains("safeguards flagged this message")
@@ -420,54 +549,146 @@ fn refusal_message(message: &str) -> bool {
             .ends_with("output blocked by content filtering policy")
         || m.contains("rejected by the safety system")
         || m.contains("rejected as a result of our safety system")
+        || m.contains("rejected because it was considered high risk")
         || m.contains("content_policy_violation")
         || m.contains("content_policy_rejected")
+        || MODERATION.is_match(&m)
 }
 
-fn refusal_value(value: &Value, depth: u8) -> bool {
+/// Gemini's refusal in a reply or error body: `promptFeedback.blockReason`
+/// or a candidate's `finishReason` naming its safety filter.
+fn gemini_blocked(value: &Value) -> bool {
+    let check = |obj: &Value| {
+        obj["promptFeedback"]["blockReason"]
+            .as_str()
+            .is_some_and(refusal_code)
+            || obj["candidates"].as_array().is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .take(16)
+                    .any(|c| c["finishReason"].as_str().is_some_and(refusal_code))
+            })
+    };
+    check(value)
+        || value.get("response").is_some_and(check)
+        || value.get("error").is_some_and(check)
+}
+
+const MAX_REFUSAL_DEPTH: u8 = 4;
+
+/// Folds one more verdict in: an explicit account ruling wins outright.
+fn fold_verdict(verdict: &mut Option<bool>, next: Option<bool>) -> bool {
+    match next {
+        Some(false) => {
+            *verdict = Some(false);
+            true
+        }
+        Some(true) => {
+            *verdict = Some(true);
+            false
+        }
+        None => false,
+    }
+}
+
+/// The JSON objects a relay carries in an error message's text, each read
+/// from its own `{` to its own end, so words after it (`[trace 7]`) don't
+/// hide it.
+fn embedded_verdict(message: &str, depth: u8) -> Option<bool> {
+    let mut verdict = None;
+    let mut from = 0;
+    for _ in 0..8 {
+        let Some(at) = message.get(from..).and_then(|rest| rest.find('{')) else {
+            break;
+        };
+        let at = from + at;
+        let mut values = serde_json::Deserializer::from_str(&message[at..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(inner)) if inner.is_object() => {
+                if fold_verdict(&mut verdict, refusal_verdict(&inner, depth + 1)) {
+                    return verdict;
+                }
+                from = at + values.byte_offset().max(1);
+            }
+            _ => from = at + 1,
+        }
+    }
+    verdict
+}
+
+/// What one error value says: `Some(true)` the vendor's filter refused the
+/// request's content, `Some(false)` an explicit account, quota or billing
+/// code rules on the member instead, `None` neither.
+fn refusal_verdict(value: &Value, depth: u8) -> Option<bool> {
+    if depth > MAX_REFUSAL_DEPTH {
+        return None;
+    }
+    if let Value::Array(items) = value {
+        let mut verdict = None;
+        for item in items.iter().take(16) {
+            if fold_verdict(&mut verdict, refusal_verdict(item, depth + 1)) {
+                break;
+            }
+        }
+        return verdict;
+    }
+    if !value.is_object() {
+        return None;
+    }
     let error = match &value["error"] {
         Value::Object(_) => &value["error"],
         _ => value,
     };
-    let codes = [
-        &error["code"],
-        &error["type"],
-        &error["status"],
-        &value["code"],
-        &value["type"],
-        &value["detail"]["code"],
-    ];
-    if codes.iter().filter_map(|v| v.as_str()).any(refusal_code) {
-        return true;
+    let codes: Vec<&str> = error_codes(value).collect();
+    // An explicit quota, billing or account code rules first: a message
+    // quoting an earlier `content_policy_violation`, or a secondary
+    // `billing_policy` type, doesn't make it a content refusal.
+    if codes.iter().any(|c| account_code(c)) {
+        return Some(false);
     }
-    let Some(message) = error["message"]
+    if codes.iter().any(|c| refusal_code(c)) || gemini_blocked(value) {
+        return Some(true);
+    }
+    let mut verdict = None;
+    // A relay's error may nest the vendor's as its `cause`.
+    let flat = std::ptr::eq(error, value);
+    for cause in [&error["cause"], &value["cause"]]
+        .into_iter()
+        .take(if flat { 1 } else { 2 })
+    {
+        if fold_verdict(&mut verdict, refusal_verdict(cause, depth + 1)) {
+            return verdict;
+        }
+    }
+    let message = error["message"]
         .as_str()
         .or(value["message"].as_str())
         .or(value["error"].as_str())
-        .or(value["detail"].as_str())
-    else {
-        return false;
-    };
-    // A relay may carry the vendor's error object as its message's text.
-    if depth < 2
-        && let Some(inner) = message.find('{').and_then(|at| {
-            serde_json::from_str::<Value>(&message[at..])
-                .ok()
-                .filter(Value::is_object)
-        })
-        && refusal_value(&inner, depth + 1)
-    {
-        return true;
+        .or(value["detail"].as_str());
+    if let Some(message) = message {
+        // A relay may carry the vendor's error object as its message's text.
+        if fold_verdict(&mut verdict, embedded_verdict(message, depth)) {
+            return verdict;
+        }
+        if verdict.is_none()
+            && (codes.contains(&"invalid_prompt") && flagged_words(message)
+                || refusal_message(message))
+        {
+            verdict = Some(true);
+        }
     }
-    refusal_message(message)
+    verdict
 }
 
 /// The vendor's safety filter refused the request's content, read from a
-/// bounded error object's code, type or own message (yetone/magpie
-/// `policyRefusal`): not the account at fault, so no member fails over or
-/// rests for it, and the client gets the vendor's answer as is.
+/// bounded error object's code, type, nested cause, Gemini block reason or
+/// own message (yetone/magpie `policyRefusal`): not the account at fault,
+/// so no member fails over or rests for it, and the client gets the
+/// vendor's answer as is.
 pub fn content_refusal(body: &[u8]) -> bool {
-    error_values(body).iter().any(|v| refusal_value(v, 0))
+    error_values(body)
+        .iter()
+        .any(|v| refusal_verdict(v, 0) == Some(true))
 }
 
 /// Lowercased error words of a small JSON (or plain-text) error body.
@@ -627,10 +848,13 @@ pub fn model_scoped_limit(body: &[u8], model: &str) -> bool {
 }
 
 /// `name` appears in `text` as a whole model id: not as the prefix of a longer
-/// id (`gpt-4o` in `gpt-4o-mini`) and not as a suffix. A sentence-ending `.`
-/// or `:` still ends the id.
+/// id (`gpt-4o` in `gpt-4o-mini`, `模型` in `模型/other` or `模型.新版`) and not
+/// as a suffix. A sentence-ending `.` (before a space or the end), `。` or
+/// `:` still ends the id.
 fn names_model(text: &str, name: &str) -> bool {
     let id_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    // What may follow a `.` inside one id: a version or sub-id in any script.
+    let id_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
     let Some(first) = name.chars().next() else {
         return false;
     };
@@ -646,10 +870,16 @@ fn names_model(text: &str, name: &str) -> bool {
         if start > 0 && (id_byte(bytes[start - 1]) || bytes[start - 1] == b'/') {
             continue;
         }
-        if let Some(&b) = bytes.get(end)
-            && id_byte(b)
-            && !(b == b'.' && bytes.get(end + 1).is_none_or(|n| !id_byte(*n)))
-        {
+        // `end` is a char boundary: the match is a whole `name`.
+        let mut after = text[end..].chars();
+        let continues = match after.next() {
+            // A path segment of the same composite id, as on the left.
+            Some('/') => true,
+            Some('.') => after.next().is_some_and(id_char),
+            Some(c) => c.is_ascii() && id_byte(c as u8),
+            None => false,
+        };
+        if continues {
             continue;
         }
         return true;
@@ -892,20 +1122,458 @@ mod tests {
         body: &str,
         subscription: bool,
     ) -> (Option<&'static str>, Vec<u8>) {
+        let (reason, _, bytes) =
+            classified_as(status, content_type, body, subscription, "模型").await;
+        (reason, bytes)
+    }
+
+    async fn classified_as(
+        status: u16,
+        content_type: &str,
+        body: &str,
+        subscription: bool,
+        model: &str,
+    ) -> (Option<&'static str>, bool, Vec<u8>) {
         let response: Response = axum::http::Response::builder()
             .status(status)
             .header("content-type", content_type)
             .body(reqwest::Body::from(body.to_owned()))
             .unwrap()
             .into();
-        let (response, reason, _) = classify_for_failover_with_model(
+        let (response, reason, scoped) = classify_for_failover_with_model(
             response,
             subscription,
             std::time::Duration::from_secs(2),
-            Some("模型"),
+            Some(model),
         )
         .await;
-        (reason, response.bytes().await.unwrap().to_vec())
+        (reason, scoped, response.bytes().await.unwrap().to_vec())
+    }
+
+    /// What the gateway must do with a pre-output subscription error.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Want {
+        /// Fail over and cool the whole account.
+        Move,
+        /// Hand the vendor's answer back as is: no failover, no cooldown.
+        Stay,
+    }
+
+    /// Every case PR #294's blind loopback verification (qa-pr294.md)
+    /// failed, verbatim: status, requested model, body, expected routing.
+    const QA_PR294_FAILURES: [(u16, &str, &str, Want); 36] = [
+        // Account, quota and billing codes are not content refusals.
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"billing_policy","message":"Payment required for this account"}}"#,
+            Want::Move,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"organization_policy","message":"Organization disallows this API key"}}"#,
+            Want::Move,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"quota_policy","message":"Monthly quota exhausted"}}"#,
+            Want::Move,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"insufficient_quota","message":"Quota exhausted. Previous error: content_policy_violation"}}"#,
+            Want::Move,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"insufficient_quota","type":"billing_policy","message":"Quota exhausted"}}"#,
+            Want::Move,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"billing_policy","message":"Payment required for this account"}}"#,
+            Want::Move,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"organization_policy","message":"Organization disallows this API key"}}"#,
+            Want::Move,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"quota_policy","message":"Monthly quota exhausted"}}"#,
+            Want::Move,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"insufficient_quota","message":"Quota exhausted. Previous error: content_policy_violation"}}"#,
+            Want::Move,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"insufficient_quota","type":"billing_policy","message":"Quota exhausted"}}"#,
+            Want::Move,
+        ),
+        // Explicit content refusals in every shape stay with the member.
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"permission_error","message":"Opus safeguards flagged this message. Contact your organization administrator."}}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"permission_error","message":"The request was rejected because it was considered high risk"}}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"permission_error","message":"Image content moderation rejected (policy violation 1/15)"}}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"invalid_prompt","message":"Prompt flagged by usage policy"}}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"candidates":[{"finishReason":"SAFETY"}]}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"message":"upstream failed","cause":{"error":{"code":"content_policy_violation","message":""}}}}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"relay","message":"upstream: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"}}"#,
+            Want::Stay,
+        ),
+        (
+            403,
+            "x1",
+            r#"{"error":{"code":"relay","message":"upstream: {\"error\":{\"code\":\"content_filter\",\"message\":\"\"}} [trace 7]"}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"permission_error","message":"Opus safeguards flagged this message. Contact your organization administrator."}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"permission_error","message":"The request was rejected because it was considered high risk"}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"permission_error","message":"Image content moderation rejected (policy violation 1/15)"}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"invalid_prompt","message":"Prompt flagged by usage policy"}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"candidates":[{"finishReason":"SAFETY"}]}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"message":"upstream failed","cause":{"error":{"code":"content_policy_violation","message":""}}}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"relay","message":"upstream: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"}}"#,
+            Want::Stay,
+        ),
+        (
+            502,
+            "x1",
+            r#"{"error":{"code":"relay","message":"upstream: {\"error\":{\"code\":\"content_filter\",\"message\":\"\"}} [trace 7]"}}"#,
+            Want::Stay,
+        ),
+        // An explicit quota code outranks advice about context length; a
+        // flat parameter error is still the request's.
+        (
+            400,
+            "x1",
+            r#"{"error":{"code":"quota_exhausted","message":"Monthly quota exhausted. Reduce context length to lower future costs."}}"#,
+            Want::Move,
+        ),
+        (
+            400,
+            "x1",
+            r#"{"type":"invalid_request_error","param":"messages","message":"budget exceeded"}"#,
+            Want::Stay,
+        ),
+        (
+            409,
+            "x1",
+            r#"{"error":{"code":"quota_exhausted","message":"Monthly quota exhausted. Reduce context length to lower future costs."}}"#,
+            Want::Move,
+        ),
+        (
+            409,
+            "x1",
+            r#"{"type":"invalid_request_error","param":"messages","message":"budget exceeded"}"#,
+            Want::Stay,
+        ),
+        (
+            422,
+            "x1",
+            r#"{"error":{"code":"quota_exhausted","message":"Monthly quota exhausted. Reduce context length to lower future costs."}}"#,
+            Want::Move,
+        ),
+        (
+            422,
+            "x1",
+            r#"{"type":"invalid_request_error","param":"messages","message":"budget exceeded"}"#,
+            Want::Stay,
+        ),
+        // A longer composite id is not the requested model: the account rests.
+        (
+            422,
+            "模型",
+            r#"{"error":{"code":"quota_exhausted","message":"模型/other"}}"#,
+            Want::Move,
+        ),
+        (
+            422,
+            "模型",
+            r#"{"error":{"code":"quota_exhausted","message":"模型.新版"}}"#,
+            Want::Move,
+        ),
+    ];
+
+    #[tokio::test]
+    async fn qa_pr294_failures_are_classified_as_the_verification_expects() {
+        for (status, model, body, want) in QA_PR294_FAILURES {
+            let (reason, scoped, bytes) =
+                classified_as(status, "application/json", body, true, model).await;
+            match want {
+                Want::Move => {
+                    assert!(reason.is_some(), "{status} {body}: must fail over");
+                    assert!(!scoped, "{status} {body}: must rest the whole account");
+                }
+                Want::Stay => assert_eq!(reason, None, "{status} {body}: must stay"),
+            }
+            assert_eq!(bytes, body.as_bytes(), "{status} {body}: replayed");
+        }
+        // The quota rows rest the account for its quota, not a plain 4xx.
+        for (status, _, body, _) in QA_PR294_FAILURES
+            .iter()
+            .filter(|(s, _, b, w)| *w == Want::Move && *s != 502 && b.contains("quota"))
+        {
+            let (reason, _, _) = classified_as(*status, "application/json", body, true, "x1").await;
+            assert_eq!(reason, Some("quota_exhausted"), "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn policy_codes_are_a_safety_allowlist_and_account_codes_win() {
+        for code in [
+            "cyber_policy",
+            "bio_policy",
+            "safety_policy",
+            "moderation_policy",
+            "usage_policy",
+            "acceptable_use_policy",
+            "harm_policy",
+            "content_policy",
+            "content_policy_violation",
+            "content_policy_rejected",
+        ] {
+            let body = json!({"error":{"code":code,"message":""}}).to_string();
+            assert!(content_refusal(body.as_bytes()), "{code}");
+        }
+        for code in [
+            "billing_policy",
+            "organization_policy",
+            "quota_policy",
+            "payment_policy",
+            "account_policy",
+            "billing_policy_violation",
+            "usage_policy_quota",
+            "organization_policy_disabled",
+            "no_policy",
+            "insufficient_quota",
+            "quota_exhausted",
+            "budget_exceeded",
+            "account_disabled",
+        ] {
+            let body = json!({"error":{"code":code,"message":""}}).to_string();
+            assert!(!content_refusal(body.as_bytes()), "{code}");
+        }
+        // An explicit account code outranks a safety word anywhere else.
+        for body in [
+            json!({"error":{"code":"insufficient_quota","type":"content_filter"}}),
+            json!({"error":{"type":"billing_policy","message":"Opus safeguards flagged this message"}}),
+            json!({"error":{"code":"relay","message":"upstream: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Previous error: content_policy_violation\"}}"}}),
+            json!({"error":{"code":"quota_exhausted","cause":{"error":{"code":"content_filter"}}}}),
+        ] {
+            assert!(!content_refusal(body.to_string().as_bytes()), "{body}");
+        }
+    }
+
+    #[test]
+    fn gemini_causes_embedded_objects_and_moderation_words_are_refusals() {
+        for body in [
+            json!({"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}),
+            json!({"response":{"promptFeedback":{"blockReason":"JAILBREAK"}}}),
+            json!({"candidates":[{"finishReason":"STOP"},{"finishReason":"IMAGE_SAFETY"}]}),
+            json!({"candidates":[{"finishReason":"IMAGE_PROHIBITED_CONTENT"}]}),
+            json!([{"candidates":[{"finishReason":"SAFETY"}]}]),
+            json!({"error":{"message":"x","cause":{"cause":{"code":"content_filter"}}}}),
+            json!({"error":{"code":"relay","message":"a {bad} b {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}} tail"}}),
+            json!({"error":{"code":"relay","message":"first {\"error\":{\"code\":\"busy\"}} then {\"error\":{\"code\":\"content_filter\"}} [trace 9]"}}),
+            json!({"error":{"message":"Your request was rejected by the moderation system"}}),
+            json!({"error":{"message":"图片审核不通过"}}),
+            json!({"error":{"code":"invalid_prompt","message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy."}}),
+            json!({"error":{"message":"Claude safeguards flagged this message. Please contact your organization admin."}}),
+        ] {
+            assert!(content_refusal(body.to_string().as_bytes()), "{body}");
+        }
+        for body in [
+            json!({"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}}),
+            json!({"candidates":[{"finishReason":"STOP"},{"finishReason":"MAX_TOKENS"}]}),
+            json!({"error":{"code":"invalid_prompt","message":"Invalid prompt: missing field"}}),
+            json!({"error":{"code":"invalid_prompt","message":"Account suspended; prompt was flagged"}}),
+            json!({"error":{"message":"upstream failed","cause":{"error":{"code":"timeout"}}}}),
+            json!({"error":{"message":"Your account was suspended after content moderation rejected requests"}}),
+            json!({"error":{"message":"Opus safeguards flagged this message. This organization has been disabled."}}),
+            json!({"error":{"message":"upstream: {\"error\":{\"code\":\"busy\"}} [trace 7]"}}),
+            json!({"error":{"message":"unterminated {\"error\":{\"code\":\"content_filter\""}}),
+        ] {
+            assert!(!content_refusal(body.to_string().as_bytes()), "{body}");
+        }
+        // A deep or hostile message neither recurses without bound nor panics.
+        let deep = (0..64).fold(
+            json!({"code":"content_filter"}),
+            |inner, _| json!({"error":{"message":"x","cause":inner}}),
+        );
+        assert!(!content_refusal(deep.to_string().as_bytes()));
+        let braces = json!({"error":{"message":"{".repeat(40_000)}}).to_string();
+        assert!(!content_refusal(braces.as_bytes()));
+    }
+
+    #[test]
+    fn flat_parameter_errors_are_validation_errors_but_quota_codes_are_not() {
+        assert!(validation_error(
+            br#"{"type":"invalid_request_error","param":"messages","message":"budget exceeded"}"#
+        ));
+        assert!(validation_error(
+            br#"{"type":"context_length_exceeded","message":"context budget exceeded"}"#
+        ));
+        assert!(!validation_error(
+            br#"{"type":"invalid_request_error","param":"","message":"budget exceeded"}"#
+        ));
+        assert!(structured_quota(
+            br#"{"error":{"code":"quota_exhausted","message":"Reduce context length"}}"#
+        ));
+        assert!(structured_quota(
+            br#"{"error":{"type":"insufficient_quota","message":"x"}}"#
+        ));
+        for body in [
+            &br#"{"error":{"code":"context_length_exceeded","message":"context budget exceeded"}}"#
+                [..],
+            br#"{"error":{"code":"context_budget_exceeded"}}"#,
+            br#"{"error":{"code":"invalid_parameter","message":"budget exceeded"}}"#,
+            br#"{"type":"invalid_request_error","param":"messages","message":"budget exceeded"}"#,
+        ] {
+            assert!(!structured_quota(body), "{}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
+    fn names_model_reads_a_composite_id_past_slash_and_dotted_subids() {
+        // qa-pr294.md's direct function table, verbatim.
+        for (text, model, want) in [
+            ("", "", false),
+            ("模型", "", false),
+            ("", "模型", false),
+            ("x模型模型-mini", "模型", false),
+            ("x🍎🍎-mini", "🍎", false),
+            ("x模型-mini, 模型。", "模型", true),
+            ("x🍎-mini, 🍎。", "🍎", true),
+            ("xİ i\u{307}.", "İ", true),
+            ("xß ẞ:", "ß", true),
+            ("aaa", "aa", false),
+            ("x模模模:", "模模", true),
+            ("🍎-max", "🍎", false),
+            ("模型.新版", "模型", false),
+            ("模型/other", "模型", false),
+        ] {
+            let (text, model) = (text.to_lowercase(), model.to_lowercase());
+            assert_eq!(names_model(&text, &model), want, "{text:?} {model:?}");
+        }
+        for (text, want) in [
+            ("模型.v2", false),
+            ("模型.2", false),
+            ("模型.", true),
+            ("模型...", true),
+            ("模型. next", true),
+            ("模型.\n", true),
+            ("模型。", true),
+            ("模型：", true),
+            ("模型.。", true),
+            ("限流模型", true),
+            ("模型模型", true),
+            ("x模型 和 模型。", true),
+            ("前缀/模型", false),
+            ("模型/", false),
+            ("模型-mini", false),
+        ] {
+            assert_eq!(names_model(text, "模型"), want, "{text:?}");
+        }
+        assert!(names_model("gpt-4o.", "gpt-4o"));
+        assert!(!names_model("gpt-4o/mini", "gpt-4o"));
+        assert!(!names_model("gpt-4o.1", "gpt-4o"));
+        // Every char boundary of a mixed-script text is probed without panic.
+        let text = "x模型.新版 🍎/İ i\u{307}. ß.ẞ 模型";
+        for (at, _) in text.char_indices() {
+            let _ = names_model(&text[at..], "模型");
+            let _ = names_model(text, &text[at..]);
+        }
     }
 
     #[tokio::test]
