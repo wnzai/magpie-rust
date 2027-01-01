@@ -255,8 +255,11 @@ async fn only_safe_errors_switch_and_failed_attempts_are_charged_as_errors() {
         assert_eq!(single.text().await.unwrap(), body);
         let status = g.status().await;
         let pool = &status["usage_ledger"]["by_provider"]["pool"];
-        assert_eq!(pool["errors"], if code == 529 { 2 } else { 1 });
-        assert_eq!(pool["success"], if code == 529 { 0 } else { 1 });
+        assert_eq!(pool["errors"], 2);
+        assert_eq!(pool["success"], 0);
+        assert_eq!(pool["failovers"], 1);
+        assert_eq!(pool["failed_usage_unknown"], 2);
+        assert_eq!(pool["estimated_requests"], 0);
     }
 }
 
@@ -405,6 +408,11 @@ async fn sse_errors_after_output_never_replay_the_request() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.text().await.unwrap(), expected);
     assert_eq!(*g.hits.keys.lock().unwrap(), [A]);
+    let status = g.status().await;
+    let pool = &status["usage_ledger"]["by_provider"]["pool"];
+    assert_eq!(pool["errors"], 1);
+    assert_eq!(pool["failovers"], 0);
+    assert_eq!(pool["failed_usage_unknown"], 1);
 }
 
 #[tokio::test]
