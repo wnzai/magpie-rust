@@ -163,6 +163,7 @@ fn resumable(reason: &str) -> bool {
     !matches!(
         reason,
         "sse_event_too_large"
+            | "sse_buffer_budget_exceeded"
             | "upstream_decompression_budget_exceeded"
             | "responses_lifecycle_error"
             | "invalid_responses_sse"
@@ -811,6 +812,11 @@ fn prefill_text(text: &str) -> &str {
 mod tests {
     use super::*;
     use futures_util::pin_mut;
+
+    #[test]
+    fn buffer_pressure_must_not_restart_the_stream() {
+        assert!(!resumable("sse_buffer_budget_exceeded"));
+    }
 
     fn chunks(events: &[Value], name: bool) -> Vec<io::Result<Chunk>> {
         events

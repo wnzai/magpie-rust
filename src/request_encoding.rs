@@ -1,4 +1,5 @@
 //! Decode compressed JSON uploads before JSON validation, routing and accounting.
+use crate::decompress::Segments;
 use axum::{
     body::Bytes,
     http::{HeaderMap, header},
@@ -115,7 +116,8 @@ fn decompress(
     }
     if matches!(encoding, Encoding::Gzip) {
         // Read through EOF to validate the CRC and size of every member.
-        return read_bounded(flate2::bufread::MultiGzDecoder::new(input), limit, cancel);
+        let out = read_bounded(flate2::bufread::MultiGzDecoder::new(input), limit, cancel)?;
+        return Ok(out.flatten().into());
     }
     // HTTP zstd uses an 8 MiB maximum window (RFC 9659). Only accept one
     // complete standard frame so trailing garbage cannot be silently ignored.
@@ -132,15 +134,15 @@ fn decompress(
     if !decoder.finish().is_empty() {
         return Err(DecodeError::Invalid);
     }
-    Ok(out)
+    Ok(out.flatten().into())
 }
 
 fn read_bounded(
     mut decoder: impl Read,
     limit: usize,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Bytes, DecodeError> {
-    let mut out = Vec::new();
+) -> Result<Segments, DecodeError> {
+    let mut out = Segments::default();
     let mut chunk = [0; 16384];
     loop {
         if cancel.is_cancelled() {
@@ -153,9 +155,9 @@ fn read_bounded(
         if n > limit - out.len() {
             return Err(DecodeError::Limit);
         }
-        out.extend_from_slice(&chunk[..n]);
+        out.extend(&chunk[..n]);
     }
-    Ok(out.into())
+    Ok(out)
 }
 
 #[cfg(test)]

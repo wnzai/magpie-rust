@@ -10,6 +10,7 @@ use futures_util::{Stream, StreamExt, pin_mut};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
+use crate::decompress::{CHUNK, Segments};
 use crate::usage::{Chunk, RawGeminiUsage, RawUsage, RawUsageDetails, Tokens};
 
 // Bound the entire wire event, including field names and CR/LF delimiters.
@@ -25,14 +26,8 @@ static LARGE_EVENTS: LazyLock<Arc<tokio::sync::Semaphore>> =
 
 #[derive(Default)]
 struct PartialEvent {
-    bytes: Vec<u8>,
+    bytes: Segments,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
-}
-
-impl AsRef<[u8]> for PartialEvent {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
 }
 
 impl PartialEvent {
@@ -40,7 +35,7 @@ impl PartialEvent {
         // The scanner checks the wire limit before every append.
         let size = self.bytes.len() + input.len();
         if size > 1024 * 1024 && self.permit.as_ref().is_none_or(|p| p.num_permits() < size) {
-            let capacity = size.next_power_of_two();
+            let capacity = size.next_multiple_of(CHUNK);
             let held = self.permit.as_ref().map_or(0, |p| p.num_permits());
             let extra = LARGE_EVENTS
                 .clone()
@@ -54,18 +49,16 @@ impl PartialEvent {
                 Some(permit) => permit.merge(extra),
                 None => self.permit = Some(extra),
             }
-            self.bytes.reserve_exact(capacity - self.bytes.len());
         }
-        self.bytes.extend_from_slice(input);
+        self.bytes.extend(input);
         Ok(())
     }
 
     fn take(&mut self) -> Bytes {
         let event = std::mem::take(self);
-        if event.permit.is_some() {
-            Bytes::from_owner(event)
-        } else {
-            Bytes::from(event.bytes)
+        match event.permit {
+            Some(permit) => event.bytes.reserved(permit),
+            None => event.bytes.flatten().into(),
         }
     }
 }
@@ -568,17 +561,26 @@ pub fn validated(
                         }
                         Mode::Default => {
                             if !event.bytes.is_empty() {
-                                if std::str::from_utf8(&event.bytes).is_err() {
-                                    let reason = "invalid_sse_utf8";
-                                    report_error(reason);
-                                    Err(io::Error::other(reason))?;
-                                }
-                                if has_truncated_json_data(&event.bytes) {
+                                // Tolerate an undelimited final line only if it already
+                                // fits in one segment. Never flatten a large partial
+                                // event on EOF just to discover a truncated JSON value.
+                                if event.bytes.len() > CHUNK {
                                     let reason = "incomplete_sse_stream";
                                     report_error(reason);
                                     Err(io::Error::other(reason))?;
                                 }
-                                yield Chunk::from(event.take());
+                                let tail = event.take();
+                                if std::str::from_utf8(&tail).is_err() {
+                                    let reason = "invalid_sse_utf8";
+                                    report_error(reason);
+                                    Err(io::Error::other(reason))?;
+                                }
+                                if has_truncated_json_data(&tail) {
+                                    let reason = "incomplete_sse_stream";
+                                    report_error(reason);
+                                    Err(io::Error::other(reason))?;
+                                }
+                                yield Chunk::from(tail);
                             }
                         }
                     }
@@ -2298,6 +2300,38 @@ fn finish_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn default_mode_drops_large_undelimited_tail_on_eof() {
+        let chunks = futures_util::stream::iter([
+            Ok(Bytes::from_static(b"data: {")),
+            Ok(Bytes::from(vec![b' '; CHUNK])),
+        ]);
+        let events = validated(chunks, Mode::Default, |reason| {
+            assert_eq!(reason, "incomplete_sse_stream");
+        });
+        pin_mut!(events);
+        assert!(matches!(events.next().await, Some(Err(_))));
+        assert!(events.next().await.is_none());
+    }
+
+    #[test]
+    fn fragmented_event_charges_only_allocated_chunks() {
+        let mut event = PartialEvent::default();
+        let report = |reason| panic!("{reason}");
+        for _ in 0..16 {
+            event.append(&[1; CHUNK], &report).unwrap();
+        }
+        assert!(event.permit.is_none());
+        event.append(&[2], &report).unwrap();
+        assert_eq!(event.permit.as_ref().unwrap().num_permits(), 17 * CHUNK);
+        event.append(&[3; CHUNK], &report).unwrap();
+        assert_eq!(event.permit.as_ref().unwrap().num_permits(), 18 * CHUNK);
+        let bytes = event.take();
+        assert_eq!(bytes.len(), 17 * CHUNK + 1);
+        assert_eq!(bytes[16 * CHUNK], 2);
+        assert!(event.bytes.is_empty() && event.permit.is_none());
+    }
 
     #[test]
     fn strict_ignored_rejects_non_value_scalars_without_dom() {
