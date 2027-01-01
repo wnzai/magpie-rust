@@ -351,8 +351,12 @@ impl Direct {
                 Some((mode, usage))
             }
             Err((code, message)) => {
+                if candidate.path == "/v1/responses" {
+                    return Ok(crate::bridge::responses_reject(code, message));
+                }
                 return Ok((
                     StatusCode::BAD_REQUEST,
+                    [("x-should-retry", "false")],
                     axum::Json(json!({
                         "error":{"type":"invalid_request_error","code":code,"message":message}
                     })),

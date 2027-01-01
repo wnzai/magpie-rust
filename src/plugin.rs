@@ -726,11 +726,11 @@ pub(crate) fn is_workbuddy_queue(model: Option<&str>, body: &[u8]) -> bool {
 }
 
 pub(crate) fn filter_response(headers: &mut axum::http::HeaderMap) {
-    headers.retain(|name, _| {
+    headers.retain(|name, value| {
         matches!(
             name.as_str(),
             "content-type" | "content-length" | "content-encoding" | "retry-after"
-        )
+        ) || (name.as_str() == "x-should-retry" && value == "false")
     });
 }
 
@@ -750,6 +750,11 @@ pub(crate) fn selection<'a>(
     normalized.strip_prefix("plugin/")
 }
 
+pub(crate) enum PrepareError {
+    Rejected,
+    BridgeReject(crate::bridge::BridgeReject),
+}
+
 // Only the three native text-generation endpoints are supported. A missing or unsafe route fails closed,
 // even if another agent binding or a legacy default upstream is configured.
 #[allow(clippy::too_many_arguments)]
@@ -764,7 +769,7 @@ pub(crate) fn prepare(
     parsed_json: Option<&mut Value>,
     raw_idx: Option<&crate::RawObjectIndex>,
     caller: Option<&share::CallerKey>,
-) -> Option<PreparedCandidate> {
+) -> Result<PreparedCandidate, PrepareError> {
     if method != axum::http::Method::POST
         || !matches!(
             route,
@@ -776,27 +781,27 @@ pub(crate) fn prepare(
         || state.share_enabled(reg)
         || caller.is_some_and(|c| !c.allows_model(Some(&format!("plugin/{model}")), None))
     {
-        return None;
+        return Err(PrepareError::Rejected);
     }
     let (target, headers, protocol) = if let Some(saved) = reg.plugin_routes.get(model) {
-        let addr = origin(&saved.gateway).ok()?;
+        let addr = origin(&saved.gateway).map_err(|_| PrepareError::Rejected)?;
         if addr.port() == state.listen.port() {
-            return None;
+            return Err(PrepareError::Rejected);
         }
-        let key = bearer(saved.key_env.as_deref()).ok()?;
+        let key = bearer(saved.key_env.as_deref()).map_err(|_| PrepareError::Rejected)?;
         (
-            Url::parse(&saved.gateway).ok()?,
-            crate::openai_bridge_headers(&key, None)?,
+            Url::parse(&saved.gateway).map_err(|_| PrepareError::Rejected)?,
+            crate::openai_bridge_headers(&key, None).ok_or(PrepareError::Rejected)?,
             saved.protocol.as_deref(),
         )
     } else if plugin_host::direct::registered(model) {
         (
-            Url::parse("magpie-plugin://local").ok()?,
+            Url::parse("magpie-plugin://local").map_err(|_| PrepareError::Rejected)?,
             axum::http::HeaderMap::new(),
             None,
         )
     } else {
-        return None;
+        return Err(PrepareError::Rejected);
     };
     // The local session store has no caller namespace.
     let translated = translate(
@@ -806,7 +811,7 @@ pub(crate) fn prepare(
         reg.plugin_model_caps.get(model),
         caller.is_none().then_some(history),
     )
-    .ok()?;
+    .map_err(PrepareError::BridgeReject)?;
     let (path, mode, body, streaming, include_usage) = match translated {
         Some((path, mode, body, stream, usage)) => (path, Some(mode), body, stream, usage),
         None => (
@@ -818,12 +823,13 @@ pub(crate) fn prepare(
                 raw_idx,
                 model,
                 target.scheme() != "magpie-plugin" || route == "/v1/chat/completions",
-            )?,
+            )
+            .ok_or(PrepareError::Rejected)?,
             false,
             false,
         ),
     };
-    Some(PreparedCandidate {
+    Ok(PreparedCandidate {
         route_leaf: None,
         demoted: false,
         provider_name: "plugin".into(),
@@ -892,7 +898,10 @@ fn translate(
             )
         }
         ("/v1/responses", Some("chat")) => {
-            let converted = bridge::responses_chat::responses_to_chat_request(&value()?)?;
+            let converted = bridge::responses_chat::responses_to_chat_request_with_sessions(
+                &value()?,
+                sessions,
+            )?;
             let stream = converted["stream"] == true;
             (
                 "/v1/chat/completions",
