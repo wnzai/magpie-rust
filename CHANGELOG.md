@@ -5,6 +5,13 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.19] - 2027-01-02
+
+### Fixed
+
+- If `magpie-rust setup` detects none of Claude Code, Codex, OpenCode or Gemini CLI, the agent prompt now defaults to `none`. Pressing Enter no longer writes Claude Code settings on a machine without it. A detected client is still the default.
+- If a provider is configured but no client is connected, `magpie-rust status` now ends with the same bind command that `magpie-rust doctor` suggests. `status --json` is unchanged.
+
 ## [0.14.18] - 2027-01-02
 
 ### Fixed

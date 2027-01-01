@@ -1030,7 +1030,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   function footerBar(st) {
     const rss = st?.process?.rss_bytes;
-    const version = st?.version || app.setup?.appVersion || "0.14.18";
+    const version = st?.version || app.setup?.appVersion || "0.14.19";
     const text = Number.isFinite(Number(rss)) && Number(rss) > 0
       ? t("memFooter", { mb: Math.max(1, Math.round(Number(rss) / 1048576)), version })
       : t("memFooterNoMem", { version });
