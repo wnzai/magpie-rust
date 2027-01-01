@@ -218,53 +218,39 @@ pub async fn classify_for_failover_with_model(
         return (response, reason, false);
     }
     let (response, peeked) = peek_error_body(response, idle_timeout).await;
-    let text = peeked.as_deref().map(error_text);
+    // One reading of the whole bounded error tree decides, whichever layer
+    // (`error`, `detail`, `response`, `cause`, JSON inside a message) says
+    // what.
+    let signals = peeked.as_deref().map(body_signals).unwrap_or_default();
     // The vendor's account ruling is about the member, never the content.
-    if subscription && text.as_deref().is_some_and(account_disabled) {
+    if subscription && signals.disabled_words {
         return (response, Some("account_disabled"), false);
     }
     // The vendor's safety filter refused what the request says: every
     // member would be refused it alike, so nobody fails over or rests.
-    if peeked.as_deref().is_some_and(content_refusal) {
+    if signals.is_content_refusal() {
         return (response, None, false);
     }
-    let has_quota_code = peeked.as_deref().is_some_and(structured_quota);
-    let has_billing_code = peeked.as_deref().is_some_and(structured_billing);
-    // A validation message may mention an exceeded context or thinking budget.
-    // An explicit parameter error always stays with the client; loose
-    // context-window wording also stays unless an explicit structured quota
-    // code says the account's allowance ran out ("Reduce context length ...").
+    // A validation message may mention an exceeded context or thinking
+    // budget. An explicit parameter error, or context-window wording, stays
+    // with the client unless an explicit member failure (quota, billing,
+    // account, rate limit, outage) says otherwise at any layer.
     if matches!(status, 400 | 402 | 409 | 422)
-        && (peeked.as_deref().is_some_and(validation_error)
-            || (!has_quota_code && text.as_deref().is_some_and(context_overflow)))
+        && !signals.member()
+        && (signals.param_validation || signals.context_words)
     {
         return (response, None, false);
     }
-    let quota = has_quota_code
-        || text.as_deref().is_some_and(|text| {
-            (text.contains("budget") || text.contains("quota"))
-                && [
-                    "exhaust",
-                    "exceed",
-                    "insufficient",
-                    "depleted",
-                    "reached",
-                    "used up",
-                    "no remaining",
-                ]
-                .iter()
-                .any(|w| text.contains(w))
-        });
-    let payment_402 = status == 402
-        && (has_billing_code || (subscription && text.as_deref().is_some_and(billing_words)));
-    let result =
-        if quota || payment_402 || subscription && text.as_deref().is_some_and(plan_exhausted) {
-            Some("quota_exhausted")
-        } else if subscription && status == 403 {
-            Some("http_403")
-        } else {
-            None
-        };
+    let quota = signals.quota_exhausted || signals.quota_words;
+    let payment_402 =
+        status == 402 && (signals.billing_failure || (subscription && signals.billing_words));
+    let result = if quota || payment_402 || subscription && signals.plan_words {
+        Some("quota_exhausted")
+    } else if subscription && status == 403 {
+        Some("http_403")
+    } else {
+        None
+    };
     let model_scoped = result == Some("quota_exhausted")
         && model
             .is_some_and(|name| model_scoped_limit(peeked.as_deref().unwrap_or_default(), name));
@@ -323,51 +309,55 @@ fn billing_words(text: &str) -> bool {
     BILLING.is_match(text)
 }
 
-/// Unified view of one JSON error envelope across `error`, `detail`
-/// (object or string), `response` and top-level fields so validation,
-/// quota, account-ruling and refusal classifiers all read the exact same
-/// structure.
-struct ErrorFields<'a> {
+/// One object of a bounded error tree: its own code, status and type, a
+/// typed parameter, and its message, as every classifier reads them.
+struct ErrorNode<'a> {
+    value: &'a Value,
     codes: Vec<&'a str>,
     types: Vec<&'a str>,
     has_typed_param: bool,
     messages: Vec<&'a str>,
-    causes: Vec<&'a Value>,
 }
 
-impl<'a> ErrorFields<'a> {
+impl<'a> ErrorNode<'a> {
     fn all_codes(&self) -> impl Iterator<Item = &'a str> + '_ {
         self.codes.iter().chain(self.types.iter()).copied()
     }
 
-    fn visit_scope(&mut self, scope: &'a Value) {
-        let Some(obj) = scope.as_object() else {
-            return;
+    fn of(value: &'a Value) -> Self {
+        let mut node = ErrorNode {
+            value,
+            codes: Vec::new(),
+            types: Vec::new(),
+            has_typed_param: false,
+            messages: Vec::new(),
+        };
+        let Some(obj) = value.as_object() else {
+            return node;
         };
         for key in ["code", "status"] {
             if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                push_unique(&mut self.codes, s);
+                push_unique(&mut node.codes, s);
             }
         }
         if let Some(t) = obj.get("type").and_then(Value::as_str) {
-            push_unique(&mut self.types, t);
-            if t == "invalid_request_error"
+            push_unique(&mut node.types, t);
+            node.has_typed_param = t == "invalid_request_error"
                 && obj
                     .get("param")
                     .and_then(Value::as_str)
-                    .is_some_and(|p| !p.trim().is_empty())
-            {
-                self.has_typed_param = true;
-            }
+                    .is_some_and(|p| !p.trim().is_empty());
         }
         if let Some(m) = obj.get("message").and_then(Value::as_str) {
-            push_unique(&mut self.messages, m);
+            push_unique(&mut node.messages, m);
         }
-        if let Some(cause) = obj.get("cause")
-            && !cause.is_null()
-        {
-            self.causes.push(cause);
+        // A bare string under `error` or `detail` is that error's message.
+        for key in ["error", "detail"] {
+            if let Some(m) = obj.get(key).and_then(Value::as_str) {
+                push_unique(&mut node.messages, m);
+            }
         }
+        node
     }
 }
 
@@ -378,35 +368,77 @@ fn push_unique<'a>(out: &mut Vec<&'a str>, s: &'a str) {
     }
 }
 
-fn extract_error_fields(value: &Value) -> ErrorFields<'_> {
-    let mut out = ErrorFields {
-        codes: Vec::new(),
-        types: Vec::new(),
-        has_typed_param: false,
-        messages: Vec::new(),
-        causes: Vec::new(),
-    };
-    if let Some(obj) = value.as_object() {
-        for key in ["error", "detail"] {
-            match obj.get(key) {
-                Some(Value::Object(_)) => out.visit_scope(&value[key]),
-                Some(Value::String(s)) => push_unique(&mut out.messages, s),
-                _ => {}
+/// The keys an error nests another error under. Each is walked the same
+/// way at every level, so `detail.error`, `response.error`, `cause.detail.error`
+/// and `detail.cause.error` all read alike.
+const ERROR_CONTAINERS: [&str; 4] = ["error", "detail", "response", "cause"];
+
+/// How deep a bounded error tree is walked, counting each container key,
+/// array and JSON object embedded in a message as one level.
+const MAX_ERROR_DEPTH: u8 = 6;
+
+/// How many objects of one error tree are read at most, and how many items
+/// of one array or JSON objects of one message.
+const MAX_ERROR_NODES: usize = 64;
+const MAX_ERROR_FANOUT: usize = 16;
+
+/// Visits every object of a bounded error tree: the value, each error
+/// container under it, array items and JSON objects a message carries as
+/// text, within `MAX_ERROR_DEPTH`, `MAX_ERROR_NODES` and
+/// `MAX_ERROR_FANOUT`.
+fn walk_error_tree(value: &Value, visit: &mut impl FnMut(&ErrorNode<'_>)) {
+    fn go(value: &Value, depth: u8, budget: &mut usize, visit: &mut impl FnMut(&ErrorNode<'_>)) {
+        if depth > MAX_ERROR_DEPTH || *budget == 0 {
+            return;
+        }
+        if let Value::Array(items) = value {
+            for item in items.iter().take(MAX_ERROR_FANOUT) {
+                go(item, depth + 1, budget, visit);
+            }
+            return;
+        }
+        let Some(obj) = value.as_object() else {
+            return;
+        };
+        *budget -= 1;
+        let node = ErrorNode::of(value);
+        visit(&node);
+        for key in ERROR_CONTAINERS {
+            if let Some(child) = obj.get(key).filter(|v| v.is_object() || v.is_array()) {
+                go(child, depth + 1, budget, visit);
             }
         }
-        if let Some(resp) = obj.get("response").filter(|v| v.is_object()) {
-            if let Some(err) = resp.get("error") {
-                match err {
-                    Value::Object(_) => out.visit_scope(err),
-                    Value::String(s) => push_unique(&mut out.messages, s),
-                    _ => {}
-                }
+        for message in &node.messages {
+            for inner in embedded_objects(message) {
+                go(&inner, depth + 1, budget, visit);
             }
-            out.visit_scope(resp);
         }
-        out.visit_scope(value);
     }
-    out
+    let mut budget = MAX_ERROR_NODES;
+    go(value, 0, &mut budget, visit);
+}
+
+/// The JSON objects a relay carries in an error message's text, each read
+/// from its own `{` to its own end, so words after it (`[trace 7]`) don't
+/// hide it.
+fn embedded_objects(message: &str) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    for _ in 0..MAX_ERROR_FANOUT {
+        let Some(at) = message.get(from..).and_then(|rest| rest.find('{')) else {
+            break;
+        };
+        let at = from + at;
+        let mut values = serde_json::Deserializer::from_str(&message[at..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(inner)) if inner.is_object() => {
+                found.push(inner);
+                from = at + values.byte_offset().max(1);
+            }
+            _ => from = at + 1,
+        }
+    }
+    found
 }
 
 /// Service/infrastructure outage codes: never content refusals and never
@@ -489,19 +521,6 @@ fn param_constraint_message(text: &str) -> bool {
     CONSTRAINT.is_match(text)
 }
 
-fn parameter_error(value: &Value) -> bool {
-    let fields = extract_error_fields(value);
-    fields.has_typed_param
-        || fields
-            .all_codes()
-            .any(|c| is_param_error_code(&c.trim().to_ascii_lowercase()))
-        || (!fields.all_codes().any(quota_code)
-            && fields
-                .messages
-                .iter()
-                .any(|m| param_constraint_message(&m.to_lowercase())))
-}
-
 /// The JSON values of a bounded error body: the body itself, or each `data:`
 /// frame of an error event stream.
 fn error_values(body: &[u8]) -> Vec<Value> {
@@ -521,9 +540,10 @@ fn error_values(body: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-// Only inspect a completed, bounded probe. Do not consume the replay stream.
+/// An explicit parameter or request-size error anywhere in a bounded body.
+#[cfg(test)]
 fn validation_error(body: &[u8]) -> bool {
-    error_values(body).iter().any(parameter_error)
+    body_signals(body).param_validation
 }
 
 /// A request past the model's context window, said in words. Checked before
@@ -719,20 +739,11 @@ fn account_code(code: &str) -> bool {
         )
 }
 
-/// A bounded error body with an explicit quota/credit/balance exhaustion code.
+/// A bounded error body with an explicit quota/credit/balance exhaustion
+/// code at any layer.
+#[cfg(test)]
 fn structured_quota(body: &[u8]) -> bool {
-    error_values(body)
-        .iter()
-        .any(|v| extract_error_fields(v).all_codes().any(quota_code))
-}
-
-/// A bounded error body with an explicit billing/payment/subscription code.
-fn structured_billing(body: &[u8]) -> bool {
-    error_values(body).iter().any(|v| {
-        extract_error_fields(v)
-            .all_codes()
-            .any(billing_payment_code)
-    })
+    body_signals(body).quota_exhausted
 }
 
 /// Splits a message into sentences on sentence-ending punctuation without
@@ -929,8 +940,6 @@ fn gemini_blocked(value: &Value) -> bool {
         || value.get("detail").is_some_and(check)
 }
 
-const MAX_REFUSAL_DEPTH: u8 = 4;
-
 /// Generic relay wrapper codes: they say a relay carried an error, not what
 /// went wrong, so the wrapped error decides.
 fn wrapper_code(lower: &str) -> bool {
@@ -951,17 +960,6 @@ fn rate_limit_code(lower: &str) -> bool {
         || lower == "resource_exhausted"
 }
 
-/// A code that rules on the member rather than the request: account,
-/// organization, quota, credit, billing or payment, a rate limit, or an
-/// outage of the vendor's own service (`moderation_backend_failure`).
-fn member_code(code: &str) -> bool {
-    let lower = code.trim().to_ascii_lowercase();
-    !lower.is_empty()
-        && (account_code(&lower)
-            || rate_limit_code(&lower)
-            || (is_service_fault_code(&lower) && !wrapper_code(&lower)))
-}
-
 /// A sentence saying the vendor's own service failed, not that it refused
 /// the content ("Moderation backend unavailable", "service timed out").
 fn service_fault_sentences(sentences: &[String]) -> bool {
@@ -976,104 +974,138 @@ fn service_fault_sentences(sentences: &[String]) -> bool {
     sentences.iter().any(|s| FAULT.is_match(s))
 }
 
-/// What a whole bounded error tree says, gathered before any decision so
-/// that which layer wraps which never changes the verdict.
-#[derive(Default, Clone, Copy, Debug, PartialEq)]
-struct Signals {
-    /// The member is at fault or unavailable: account, organization,
-    /// quota, billing, rate limit or the vendor's service failing.
-    member: bool,
-    /// An explicit parameter or request-size error.
-    param: bool,
-    /// The vendor's safety filter refused the request's content.
-    refusal: bool,
-}
-
-/// Collects signals from a value and every layer under it: `error`,
-/// `detail`, `response`, `cause` and JSON objects a message carries as
-/// text, up to `MAX_REFUSAL_DEPTH` levels and 16 array items or 8
-/// embedded objects per level.
-fn collect_signals(value: &Value, depth: u8, out: &mut Signals) {
-    if depth > MAX_REFUSAL_DEPTH {
-        return;
-    }
-    if let Value::Array(items) = value {
-        for item in items.iter().take(16) {
-            collect_signals(item, depth + 1, out);
-        }
-        return;
-    }
-    if !value.is_object() {
-        return;
-    }
-    let fields = extract_error_fields(value);
-    let cleaned: Vec<Vec<String>> = fields
-        .messages
+/// Quota or budget said in words: "Monthly quota exhausted", "Budget has
+/// been exceeded". Weaker than an explicit code: a parameter error saying
+/// "thinking budget exceeded max_tokens" keeps its request at fault.
+fn quota_words(text: &str) -> bool {
+    (text.contains("budget") || text.contains("quota"))
+        && [
+            "exhaust",
+            "exceed",
+            "insufficient",
+            "depleted",
+            "reached",
+            "used up",
+            "no remaining",
+        ]
         .iter()
-        .map(|m| cleaned_sentences(m))
-        .collect();
-    if fields.all_codes().any(member_code)
-        || cleaned
-            .iter()
-            .any(|s| account_ruling_sentences(s) || service_fault_sentences(s))
-    {
-        out.member = true;
-    }
-    if fields.has_typed_param
-        || fields
-            .all_codes()
-            .any(|c| is_param_error_code(&c.trim().to_ascii_lowercase()))
-        || (!fields.all_codes().any(quota_code)
-            && fields
-                .messages
-                .iter()
-                .any(|m| param_constraint_message(&m.to_lowercase())))
-    {
-        out.param = true;
-    }
-    let has_invalid_prompt = fields.all_codes().any(|c| c == "invalid_prompt");
-    if fields.all_codes().any(refusal_code)
-        || gemini_blocked(value)
-        || cleaned
-            .iter()
-            .any(|s| (has_invalid_prompt && flagged_words(s)) || refusal_sentences(s))
-    {
-        out.refusal = true;
-    }
-    for cause in &fields.causes {
-        collect_signals(cause, depth + 1, out);
-    }
-    for message in &fields.messages {
-        collect_embedded(message, depth, out);
-    }
+        .any(|w| text.contains(w))
 }
 
-/// The JSON objects a relay carries in an error message's text, each read
-/// from its own `{` to its own end, so words after it (`[trace 7]`) don't
-/// hide it.
-fn collect_embedded(message: &str, depth: u8, out: &mut Signals) {
-    let mut from = 0;
-    for _ in 0..8 {
-        let Some(at) = message.get(from..).and_then(|rest| rest.find('{')) else {
-            break;
-        };
-        let at = from + at;
-        let mut values = serde_json::Deserializer::from_str(&message[at..]).into_iter::<Value>();
-        match values.next() {
-            Some(Ok(inner)) if inner.is_object() => {
-                collect_signals(&inner, depth + 1, out);
-                from = at + values.byte_offset().max(1);
+/// What a whole bounded error tree says, gathered before any decision so
+/// that which layer wraps which never changes the verdict. The first five
+/// fields are explicit member failures; they outrank an explicit parameter
+/// error, which outranks a content refusal. The `*_words` fields are
+/// looser wording the route classifier weighs after those.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ErrorSignals {
+    /// An account, organization, workspace or key ruling: its code
+    /// (`account_disabled`, `organization_policy_disabled`) or its words
+    /// ("your account was suspended").
+    pub account_disabled: bool,
+    /// An explicit rate-limit code (`rate_limit_exceeded`, `throttled`).
+    pub rate_limited: bool,
+    /// An explicit quota, credit or budget exhaustion code.
+    pub quota_exhausted: bool,
+    /// An explicit billing, payment or subscription code.
+    pub billing_failure: bool,
+    /// The vendor's own service failing (`moderation_backend_failure`,
+    /// "service temporarily unavailable").
+    pub service_outage: bool,
+    /// An explicit parameter or request-size error.
+    pub param_validation: bool,
+    /// The vendor's safety filter refused the request's content.
+    pub content_refusal: bool,
+    /// yetone/magpie's account-off wording (`account_disabled`).
+    pub disabled_words: bool,
+    /// Quota or budget exhaustion in words.
+    pub quota_words: bool,
+    /// A plan's usage limit in words (`plan_exhausted`).
+    pub plan_words: bool,
+    /// A 402's billing wording (`billing_words`).
+    pub billing_words: bool,
+    /// A request past the context window in words (`context_overflow`).
+    pub context_words: bool,
+}
+
+impl ErrorSignals {
+    /// An explicit member failure at any layer.
+    pub fn member(&self) -> bool {
+        self.account_disabled
+            || self.rate_limited
+            || self.quota_exhausted
+            || self.billing_failure
+            || self.service_outage
+            || self.disabled_words
+    }
+
+    /// The one priority order: member failure, then parameter error, then
+    /// content refusal.
+    pub fn is_content_refusal(&self) -> bool {
+        self.content_refusal && !self.member() && !self.param_validation
+    }
+
+    /// Wording signals read from an error's text, JSON or not.
+    fn read_words(&mut self, text: &str) {
+        self.disabled_words |= account_disabled(text);
+        self.quota_words |= quota_words(text);
+        self.plan_words |= plan_exhausted(text);
+        self.billing_words |= billing_words(text);
+        self.context_words |= context_overflow(text);
+    }
+
+    fn read_node(&mut self, node: &ErrorNode<'_>) {
+        let mut node_has_quota = false;
+        for code in node.all_codes() {
+            let lower = code.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                continue;
             }
-            _ => from = at + 1,
+            if quota_code(&lower) {
+                self.quota_exhausted = true;
+                node_has_quota = true;
+            } else if billing_payment_code(&lower) {
+                self.billing_failure = true;
+            } else if account_code(&lower) {
+                self.account_disabled = true;
+            }
+            self.rate_limited |= rate_limit_code(&lower);
+            self.service_outage |= is_service_fault_code(&lower) && !wrapper_code(&lower);
+            self.param_validation |= is_param_error_code(&lower);
+            self.content_refusal |= refusal_code(code);
         }
+        self.param_validation |= node.has_typed_param;
+        let has_invalid_prompt = node.all_codes().any(|c| c == "invalid_prompt");
+        for message in &node.messages {
+            let cleaned = cleaned_sentences(message);
+            self.account_disabled |= account_ruling_sentences(&cleaned);
+            self.service_outage |= service_fault_sentences(&cleaned);
+            self.content_refusal |=
+                refusal_sentences(&cleaned) || (has_invalid_prompt && flagged_words(&cleaned));
+            self.param_validation |=
+                !node_has_quota && param_constraint_message(&message.to_lowercase());
+        }
+        self.content_refusal |= gemini_blocked(node.value);
+        let text = node
+            .all_codes()
+            .chain(node.messages.iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        self.read_words(&text);
     }
 }
 
-/// Signals of a bounded error body: the body itself or each SSE error frame.
-fn body_signals(body: &[u8]) -> Signals {
-    let mut out = Signals::default();
+/// Signals of a bounded error body: every layer of its JSON, or of each
+/// SSE error frame, and for a body that is not one JSON value the wording
+/// of its raw text too.
+pub(crate) fn body_signals(body: &[u8]) -> ErrorSignals {
+    let mut out = ErrorSignals::default();
     for value in error_values(body) {
-        collect_signals(&value, 0, &mut out);
+        walk_error_tree(&value, &mut |node| out.read_node(node));
+    }
+    if serde_json::from_slice::<Value>(body).is_err() {
+        out.read_words(&String::from_utf8_lossy(body).to_lowercase());
     }
     out
 }
@@ -1082,29 +1114,29 @@ fn body_signals(body: &[u8]) -> Signals {
 /// `policyRefusal`): not the account at fault, so no member fails over or
 /// rests for it, and the client gets the vendor's answer as is.
 ///
-/// One priority order decides, whichever layer says what: a member signal
-/// (account, quota, billing, rate limit, service outage) first, then an
-/// explicit parameter error, and only then a content refusal.
+/// One priority order decides, whichever layer says what: an explicit
+/// member failure (account, rate limit, quota, billing, service outage)
+/// first, then an explicit parameter error, and only then a content refusal.
 pub fn content_refusal(body: &[u8]) -> bool {
-    let signals = body_signals(body);
-    signals.refusal && !signals.member && !signals.param
+    body_signals(body).is_content_refusal()
 }
 
-/// Lowercased error words of a small JSON (or plain-text) error body,
-/// extracted via the same unified envelope reader as structured classifiers.
+/// Lowercased error words of a small JSON (or plain-text) error body: the
+/// codes, types and messages of every layer the classifiers read.
 pub fn error_text(buf: &[u8]) -> String {
     serde_json::from_slice::<Value>(buf)
         .ok()
         .as_ref()
         .map(|v| {
-            let fields = extract_error_fields(v);
-            fields
-                .codes
-                .into_iter()
-                .chain(fields.types)
-                .chain(fields.messages)
-                .collect::<Vec<_>>()
-                .join(" ")
+            let mut words: Vec<String> = Vec::new();
+            walk_error_tree(v, &mut |node| {
+                for w in node.all_codes().chain(node.messages.iter().copied()) {
+                    if !words.iter().any(|seen| seen == w) {
+                        words.push(w.to_owned());
+                    }
+                }
+            });
+            words.join(" ")
         })
         .unwrap_or_else(|| String::from_utf8_lossy(buf).into_owned())
         .to_lowercase()
@@ -2477,9 +2509,136 @@ mod tests {
         assert!(cleaned_sentences("No credits were charged to your account.").is_empty());
         assert!(billing_words("payment required"));
         assert!(!billing_words("billing_address must be a string"));
-        assert!(member_code("moderation_backend_failure"));
+        assert!(body_signals(br#"{"error":{"code":"moderation_backend_failure"}}"#).member());
         assert!(!refusal_code("moderation_backend_failure"));
-        assert!(!member_code("upstream_error"));
+        assert!(!body_signals(br#"{"error":{"code":"upstream_error"}}"#).member());
         assert!(rate_limit_code("rate_limit_exceeded"));
+    }
+
+    /// Wraps `inner` under `path`, outermost key first: `["detail", "error"]`
+    /// gives `{"detail":{"error":inner}}`.
+    fn nest(path: &[&str], inner: Value) -> Value {
+        path.iter()
+            .rev()
+            .fold(inner, |acc, key| json!({ *key: acc }))
+    }
+
+    #[tokio::test]
+    async fn every_container_path_decides_alike() {
+        let paths: [&[&str]; 9] = [
+            &["error"],
+            &["detail"],
+            &["response", "error"],
+            &["detail", "error"],
+            &["error", "cause", "error"],
+            &["detail", "cause", "error"],
+            &["error", "cause", "detail", "error"],
+            &["response", "error", "cause", "error"],
+            &["error", "cause", "response", "error"],
+        ];
+        let refusal = json!({"code":"content_policy_violation","message":"Your request was rejected by the safety system."});
+        let disabled = json!({"code":"account_disabled","message":"Your account was suspended."});
+        let quota = json!({"code":"quota_exhausted","message":"Monthly quota exhausted."});
+        for path in paths {
+            let body = nest(path, refusal.clone()).to_string();
+            for status in [429, 502] {
+                let (reason, bytes) = classified(status, "application/json", &body, true).await;
+                assert_eq!(reason, None, "{status} {body}");
+                assert_eq!(bytes, body.as_bytes());
+            }
+            // The same refusal with an account ruling at this path under it.
+            let mut outer = refusal.clone();
+            outer["cause"] = nest(path, disabled.clone());
+            let body = json!({ "error": outer }).to_string();
+            assert!(body_signals(body.as_bytes()).account_disabled, "{body}");
+            assert!(!content_refusal(body.as_bytes()), "{body}");
+            for (status, want) in [(429, "http_429"), (502, "http_502")] {
+                let (reason, _) = classified(status, "application/json", &body, true).await;
+                assert_eq!(reason, Some(want), "{status} {body}");
+            }
+            // A quota code at this path moves at every request-error status.
+            let body = nest(path, quota.clone()).to_string();
+            assert!(structured_quota(body.as_bytes()), "{body}");
+            for status in [400, 402, 403, 409, 422] {
+                let (reason, _) = classified(status, "application/json", &body, true).await;
+                assert_eq!(reason, Some("quota_exhausted"), "{status} {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn which_layer_wraps_which_never_flips_the_verdict() {
+        let pairs: [(&str, &str, Option<&str>); 5] = [
+            (
+                "invalid_parameter",
+                "quota_exhausted",
+                Some("quota_exhausted"),
+            ),
+            ("upstream_error", "quota_exhausted", Some("quota_exhausted")),
+            ("invalid_parameter", "content_policy_violation", None),
+            // An account code is a member failure, but only a 403 carries
+            // a status reason for it here.
+            (
+                "content_policy_violation",
+                "account_disabled",
+                Some("http_403"),
+            ),
+            (
+                "insufficient_credits",
+                "invalid_parameter",
+                Some("quota_exhausted"),
+            ),
+        ];
+        for (a, b, want) in pairs {
+            for (outer, inner) in [(a, b), (b, a)] {
+                for path in [
+                    &["cause", "error"][..],
+                    &["detail", "error"],
+                    &["cause", "detail", "error"],
+                ] {
+                    let mut top = json!({"code": outer});
+                    let nested = nest(path, json!({"code": inner}));
+                    for (k, v) in nested.as_object().unwrap() {
+                        top[k] = v.clone();
+                    }
+                    let body = json!({ "error": top }).to_string();
+                    for status in [400, 402, 403, 409, 422] {
+                        let (reason, _) = classified(status, "application/json", &body, true).await;
+                        // A subscription 403 that names no member failure
+                        // keeps its status reason, as before.
+                        let want = match want {
+                            None | Some("http_403") if status == 403 => Some("http_403"),
+                            Some("http_403") => None,
+                            w => w,
+                        };
+                        assert_eq!(reason, want, "{status} {body}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn error_tree_walk_is_bounded() {
+        // Deeper than the walk: the innermost refusal is never read.
+        let mut deep = json!({"code":"content_policy_violation"});
+        for _ in 0..40 {
+            deep = json!({ "cause": deep });
+        }
+        assert!(!content_refusal(
+            json!({ "error": deep }).to_string().as_bytes()
+        ));
+        // Wide: at most MAX_ERROR_NODES objects are read.
+        let mut seen = 0;
+        let wide = json!({"error": (0..1000).map(|_| json!({"code":"x"})).collect::<Vec<_>>()});
+        walk_error_tree(&wide, &mut |_| seen += 1);
+        assert!(seen <= MAX_ERROR_NODES, "{seen}");
+        let mut seen = 0;
+        let mut fan = json!({"code":"x"});
+        for _ in 0..8 {
+            fan = json!({"error": fan.clone(), "detail": fan.clone(), "response": fan.clone(), "cause": fan});
+        }
+        walk_error_tree(&fan, &mut |_| seen += 1);
+        assert_eq!(seen, MAX_ERROR_NODES);
     }
 }
