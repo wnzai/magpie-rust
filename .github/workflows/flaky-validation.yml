@@ -1,0 +1,43 @@
+name: Release regression stress
+on:
+  push:
+    branches: [fix/release-flaky-refresh]
+    paths: [.github/workflows/flaky-validation.yml]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          D=$(mktemp -d "${TMPDIR:-/tmp}/orca-magpie-flaky-XXXX")
+          trap 'rm -rf "$D"' EXIT
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$D"
+          unset CODEX_HOME CLAUDE_CONFIG_DIR XDG_CONFIG_HOME OPENCODE_CONFIG GEMINI_CLI_HOME
+          cargo test --locked --test plugin_host --test antigravity_usage --test oauth_hybrid_failover --no-run
+          run_case() {
+            for ((i=0;i<$3;i++)); do
+              cargo test -q --locked --test "$1" "$2" -- --exact --test-threads=16 || return 1
+            done
+          }
+          pids=()
+          for i in {1..10}; do
+            run_case antigravity_usage fake_agy_large_output_and_inherited_stdout_are_bounded 20 &
+            pids+=("$!")
+          done
+          run_case plugin_host add_trust_terminal_requires_explicit_approval 200 &
+          pids+=("$!")
+          run_case oauth_hybrid_failover stampede_64_refresh_failure_modes_coalesce_failover_and_never_leak_secrets 200 &
+          pids+=("$!")
+          rc=0
+          for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+          exit "$rc"
