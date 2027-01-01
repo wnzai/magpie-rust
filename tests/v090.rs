@@ -266,24 +266,32 @@ async fn setup_wizard_interactive_stdin_creates_group_and_smoke_tests() {
         axum::serve(listener, mock_app).await.unwrap();
     });
 
+    // Pre-add a standby provider so interactive setup sees >= 2 providers and offers group mode.
+    run_ok(
+        home.path(),
+        &["provider", "add", "ollama", "--models", "qwen3-coder"],
+        &[],
+    );
+
     let _port_lock = PORT_ALLOC_LOCK.lock().await;
     let listen = free_loopback_addr();
     let listen_str = listen.to_string();
     let base_url = format!("http://{mock_addr}");
     // Interactive answers:
-    // 1. Provider -> 9 (custom)
+    // 1. Provider -> custom (13)
     // 2. Custom name -> my-local
     // 3. Protocol -> openai
     // 4. Base URL -> http://<mock_addr>
-    // 5. (loopback -> no key prompt)
+    // 5. API key -> sk-local-test-key (loopback relays still prompt for API key)
     // 6. Model -> deepseek-v4
     // 7. Routing mode -> 2 (group)
     // 8. Group name -> my-pool
     // 9. Strategy -> usage
     // 10. Backup targets -> (blank)
     // 11. Agents -> claude
-    let answers =
-        format!("9\nmy-local\nopenai\n{base_url}\ndeepseek-v4\n2\nmy-pool\nusage\n\nclaude\n");
+    let answers = format!(
+        "custom\nmy-local\nopenai\n{base_url}\nsk-local-test-key\ndeepseek-v4\n2\nmy-pool\nusage\n\nclaude\n"
+    );
     let mut child = Command::new(bin())
         .args(["setup", "--listen", &listen_str])
         .env("HOME", home.path())
@@ -387,8 +395,8 @@ fn setup_wizard_eof_midway_at_agent_prompt_leaves_no_config_written() {
     let listen = free_loopback_addr();
     let listen_str = listen.to_string();
 
-    // Answer steps 1-3 (provider=1 anthropic, default env key, default model, routing=1 direct),
-    // then close stdin before step 4 (agent selection).
+    // Answer steps 1-2 (provider=1 anthropic, default env key, default model; single provider
+    // skips routing mode), then close stdin before agent selection.
     let mut child = Command::new(bin())
         .args(["setup", "--listen", &listen_str])
         .env("HOME", home.path())
@@ -403,12 +411,7 @@ fn setup_wizard_eof_midway_at_agent_prompt_leaves_no_config_written() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn setup");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"1\n\n\n1\n")
-        .unwrap();
+    child.stdin.take().unwrap().write_all(b"1\n\n\n").unwrap();
     let out = child.wait_with_output().unwrap();
     let _ = run_cli(
         home.path(),

@@ -4,8 +4,11 @@ import { LOCALES, languageNames, initialLocale, saveLocale, translate } from "./
 import { createLiveFeed, createLiveState, renderLiveCard } from "./live.js";
 import { isValidPluginAlias, renderPluginsView, validatePluginSource } from "./plugins.js";
 import {
+  EYE_OFF_SVG,
+  EYE_OPEN_SVG,
   PROVIDER_PRESETS,
   computeProviderHealth,
+  normalizeBaseUrl,
   presetById,
   renderPoolCard,
   renderProviderRow,
@@ -189,9 +192,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     offlineProviders: null,
     editor: null,
     providerNotice: null,
+    providerTests: {},
     addProviderOpen: false,
     addPreset: "anthropic",
     addUseEnv: false,
+    addShowKey: false,
+    addApplyAgents: { claude: false, codex: false },
     addDraft: null,
     addSaving: false,
     addError: null,
@@ -219,6 +225,14 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     providerExpanded: false,
     agentCliOpen: false,
     wizardPreset: "anthropic",
+    wizardDraft: null,
+    wizardShowKey: false,
+    wizardAgents: { claude: true, codex: true },
+    wizardAgentsInitialized: false,
+    wizardSubmitting: false,
+    wizardTestStatus: null,
+    wizardCreatedName: null,
+    wizardPendingApply: null,
     wizardImportOpen: false,
     sseState: "idle",
     sseFeed: null,
@@ -432,9 +446,25 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   function wizard() {
     const s = app.setup ?? {};
-    const preset = presetById(app.wizardPreset) ?? PROVIDER_PRESETS[0];
-    const upstreamVal = s.upstream || preset.url;
-    const modelVal = s.model || preset.model;
+    const preset = presetById(app.wizardPreset);
+    const isCustom = !preset;
+    const draft = app.wizardDraft ?? {};
+    const upstreamVal = draft.upstream ?? (preset ? (s.upstream && app.wizardPreset === "anthropic" && !app.wizardPresetPicked ? s.upstream : preset.url) : "");
+    const modelVal = draft.model ?? (preset ? preset.model : "gpt-5.5");
+    const protoVal = draft.protocol ?? (preset ? preset.protocol : "openai");
+    const nameVal = draft.provider_name ?? (preset ? preset.id : "custom-relay");
+    const apiKeyVal = draft.api_key ?? "";
+    const listenVal = draft.listen ?? s.listen ?? "127.0.0.1:8787";
+    const showKey = Boolean(app.wizardShowKey);
+    const ts = app.wizardTestStatus;
+    const statusHtml = ts
+      ? ts.state === "testing"
+        ? `<div class="wizard-status" data-testid="wizard-test-status"><span class="tag">${escape(t("wizardTesting"))}</span></div>`
+        : ts.state === "ok"
+          ? `<div class="wizard-status" data-testid="wizard-test-status"><span class="tag ok">${escape(t("providerTestOk", { ms: ts.latency_ms ?? 0 }))}</span></div>`
+          : `<div class="wizard-status" data-testid="wizard-test-status" role="alert"><span class="tag warn">${escape(t(ts.error) || t("providerTestFailed"))}${ts.status ? ` · HTTP ${ts.status}` : ""}</span>${app.wizardPendingApply ? `<button type="button" class="small" data-action="wizard-force-enable">${escape(t("wizardEnableAnyway"))}</button>` : ""}</div>`
+      : "";
+
     return `
       ${stepBar(null)}
       <section class="card wizard" data-testid="wizard">
@@ -448,22 +478,52 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             <button type="button" class="preset-chip ${app.wizardPreset === p.id ? "on" : ""}" data-wizard-preset="${p.id}">
               <span class="preset-badge">${escape(p.abbr)}</span>
               <span>${escape(p.name)}</span>
-            </button>`).join("")}</div>
+            </button>`).join("")}
+            <button type="button" class="preset-chip ${isCustom ? "on" : ""}" data-wizard-preset="custom">
+              <span class="preset-badge">+</span>
+              <span>${escape(t("providerPresetCustomRelay"))}</span>
+            </button>
+          </div>
         </div>
         <form data-form="setup" autocomplete="off">
+          <div class="${isCustom ? "grid-form" : ""}">
+            <label>${t("upstreamUrl")}
+              <input name="upstream" type="url" required ${NO_AUTOFILL_ATTRS} placeholder="${isCustom ? "https://relay.example.com" : escape(preset.url)}" value="${escape(upstreamVal)}">
+              <span class="muted small">${escape(t("baseUrlAutoStripHint"))}</span>
+            </label>
+            ${isCustom ? `<label>${t("providerProtocol")}<select name="protocol">
+              ${["anthropic", "openai", "openai-responses"].map((v) => `<option value="${v}" ${v === protoVal ? "selected" : ""}>${v}</option>`).join("")}
+            </select></label>` : ""}
+          </div>
+          <label>${escape(t("providerApiKeyLabel"))}
+            <div class="input-eye-wrap">
+              <input type="${showKey ? "text" : "password"}" name="api_key" ${NO_AUTOFILL_ATTRS} placeholder="${escape(preset?.keyOptional ? t("wizardOllamaKeyOptional") : t("wizardApiKeyPlaceholder"))}" value="${escape(apiKeyVal)}">
+              <button type="button" class="eye-btn" data-action="toggle-wizard-key" aria-label="${escape(t(showKey ? "hideApiKey" : "showApiKey"))}" aria-pressed="${showKey}">${showKey ? EYE_OFF_SVG : EYE_OPEN_SVG}</button>
+            </div>
+          </label>
+          <div class="wizard-apply-row" data-testid="wizard-apply-agents">
+            <span class="small muted">${escape(t("wizardApplyTools"))}</span>
+            <label class="apply-check"><input type="checkbox" name="apply_claude" data-wizard-agent="claude" ${NO_AUTOFILL_ATTRS} ${app.wizardAgents.claude ? "checked" : ""}> <span>Claude Code</span></label>
+            <label class="apply-check"><input type="checkbox" name="apply_codex" data-wizard-agent="codex" ${NO_AUTOFILL_ATTRS} ${app.wizardAgents.codex ? "checked" : ""}> <span>Codex</span></label>
+          </div>
           <details class="wizard-advanced" data-drawer="wizard-advanced" ${app.wizardAdvOpen ? "open" : ""}>
-            <summary>${t("wizardAdvanced")} <span class="muted mono small">(${escape(preset.url)} · ${escape(s.listen ?? "127.0.0.1:8787")})</span></summary>
+            <summary>${t("wizardAdvanced")} <span class="muted mono small">(${escape(modelVal)} · ${escape(listenVal)})</span></summary>
             <div class="wizard-advanced-fields">
-              <label>${t("upstreamUrl")}<input name="upstream" type="url" required ${NO_AUTOFILL_ATTRS} placeholder="https://api.anthropic.com" value="${escape(upstreamVal)}"></label>
               <div class="grid-form">
+                <label>${escape(t("providerNameLabel"))}<input name="provider_name" ${NO_AUTOFILL_ATTRS} value="${escape(nameVal)}"></label>
+                ${!isCustom ? `<label>${escape(t("providerProtocol"))}<select name="protocol">
+                  ${["anthropic", "openai", "openai-responses"].map((v) => `<option value="${v}" ${v === protoVal ? "selected" : ""}>${v}</option>`).join("")}
+                </select></label>` : ""}
                 <label>${t("model")}<input name="model" required ${NO_AUTOFILL_ATTRS} value="${escape(modelVal)}"></label>
-                <label>${t("listenAddress")}<input name="listen" required ${NO_AUTOFILL_ATTRS} value="${escape(s.listen ?? "127.0.0.1:8787")}"></label>
+                <label>${t("listenAddress")}<input name="listen" required ${NO_AUTOFILL_ATTRS} value="${escape(listenVal)}"></label>
               </div>
             </div>
           </details>
-          <div style="display:flex;flex-wrap:wrap;gap:.55rem;align-items:center">
-            <button class="primary" type="submit">${t("saveAndContinue")}</button>
-            <button type="button" data-action="toggle-wizard-import">${t("wizardImportMagpie")}</button>
+          ${statusHtml}
+          <div class="wizard-actions">
+            <button class="primary" type="submit" data-testid="wizard-submit" ${app.wizardSubmitting ? "disabled" : ""}>${escape(app.wizardSubmitting ? t("wizardTesting") : t("wizardTestAndEnable"))}</button>
+            <button type="button" data-action="wizard-skip" ${app.wizardSubmitting ? "disabled" : ""}>${escape(t("wizardSkipAdvanced"))}</button>
+            <button type="button" class="ghost" data-action="toggle-wizard-import" ${app.wizardSubmitting ? "disabled" : ""}>${t("wizardImportMagpie")}</button>
           </div>
         </form>
         ${app.wizardImportOpen ? `<div class="wizard-import">
@@ -1313,6 +1373,18 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     if (addForm && app.addProviderOpen) {
       app.addDraft = Object.fromEntries(new FormData(addForm));
     }
+    const setupForm = root.querySelector('[data-form="setup"]');
+    if (setupForm && !app.setup?.configured) {
+      const fd = new FormData(setupForm);
+      app.wizardDraft = {
+        upstream: String(fd.get("upstream") ?? ""),
+        api_key: String(fd.get("api_key") ?? ""),
+        provider_name: String(fd.get("provider_name") ?? ""),
+        protocol: String(fd.get("protocol") ?? ""),
+        model: String(fd.get("model") ?? ""),
+        listen: String(fd.get("listen") ?? ""),
+      };
+    }
     const settingsForm = root.querySelector('[data-form="settings"]');
     if (settingsForm) {
       app.settingsDraft = Object.fromEntries(new FormData(settingsForm));
@@ -1743,6 +1815,9 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         if (JSON.stringify(models) !== JSON.stringify(data.models)) patch.models = models;
       } else if (key === "weight" || key === "priority") {
         if (Number(value) !== data[key]) patch[key] = Number(value);
+      } else if (key === "base_url") {
+        const normalized = normalizeBaseUrl(value);
+        if (normalized !== data[key]) patch[key] = normalized;
       } else if (value !== data[key]) patch[key] = value;
     }
     if (form.elements.enabled.checked !== data.enabled) patch.enabled = form.elements.enabled.checked;
@@ -1778,16 +1853,52 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     await refresh();
   }
 
+  async function testProvider(name, model = "") {
+    if (!name || app.providerTests[name]?.state === "testing") return;
+    app.providerTests[name] = { state: "testing" };
+    render();
+    try {
+      const req = { name, ...(model ? { model } : {}) };
+      const res = await bridge.invoke("provider_test", { request: req });
+      if (res?.ok) {
+        app.providerTests[name] = {
+          state: "ok",
+          status: res.status ?? 200,
+          latency_ms: res.latency_ms ?? 0,
+          model: res.model ?? model,
+        };
+      } else {
+        app.providerTests[name] = {
+          state: "err",
+          status: res?.status ?? 0,
+          latency_ms: res?.latency_ms ?? 0,
+          error: res?.error || "providerTestFailed",
+        };
+      }
+    } catch (err) {
+      app.providerTests[name] = {
+        state: "err",
+        status: 0,
+        latency_ms: 0,
+        error: String(err?.message ?? err) || "providerTestFailed",
+      };
+    }
+    render();
+  }
+
   async function createProvider(form) {
     if (app.addSaving) return;
     const fd = new FormData(form);
     const name = String(fd.get("name") ?? "").trim();
     const protocol = String(fd.get("protocol") ?? "").trim();
-    const base_url = String(fd.get("base_url") ?? "").trim();
+    const base_url = normalizeBaseUrl(String(fd.get("base_url") ?? "").trim());
     const api_key = String(fd.get("api_key") ?? "").trim();
     const api_key_env = String(fd.get("api_key_env") ?? "").trim();
     const modelsRaw = String(fd.get("models") ?? "").trim();
     const models = modelsRaw ? modelsRaw.split(",").map((m) => m.trim()).filter(Boolean) : [];
+    const applyAgents = [];
+    if (form.elements.apply_claude?.checked) applyAgents.push("claude");
+    if (form.elements.apply_codex?.checked) applyAgents.push("codex");
     const req = {
       action: "create",
       preset: app.addPreset,
@@ -1803,11 +1914,27 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     render();
     try {
       await bridge.invoke("provider_editor", { request: req });
+      const firstModel = models[0] || presetById(app.addPreset)?.model || "";
+      const bindTarget = firstModel ? `${name}/${firstModel}` : name;
+      const bound = [];
+      for (const agent of applyAgents) {
+        try {
+          await bridge.invoke("bind_agent", { agent, target: bindTarget });
+          bound.push(agent);
+        } catch {}
+      }
       app.addProviderOpen = false;
       app.addDraft = null;
+      app.addShowKey = false;
+      app.addApplyAgents = { claude: false, codex: false };
       app.addSaving = false;
       app.offlineProviders = null;
-      app.notice = { kind: "ok", text: t("providerCreatedToast", { name }) };
+      app.notice = {
+        kind: "ok",
+        text: bound.length
+          ? t("providerCreatedAndBoundToast", { name, tools: bound.join(", ") })
+          : t("providerCreatedToast", { name }),
+      };
       await refresh();
       return;
     } catch (err) {
@@ -1815,6 +1942,142 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     }
     app.addSaving = false;
     render();
+  }
+
+  async function finalizeWizardApply(pending, latencyMs = null) {
+    const { providerName, model, base_url, listen, applyAgents } = pending;
+    await bridge.invoke("save_setup", { setup: { upstream: base_url, model, listen } });
+    const target = model ? `${providerName}/${model}` : providerName;
+    const bound = [];
+    for (const agent of applyAgents) {
+      try {
+        await bridge.invoke("bind_agent", { agent, target });
+        bound.push(agent);
+      } catch {}
+    }
+    app.setup = await bridge.invoke("load_setup");
+    const gwState = await bridge.invoke("gateway_state");
+    if (!gwState?.running) {
+      app.gateway = await bridge.invoke("start_gateway");
+    }
+    app.wizardDraft = null;
+    app.wizardShowKey = false;
+    app.wizardTestStatus = null;
+    app.wizardCreatedName = null;
+    app.wizardPendingApply = null;
+    app.wizardSubmitting = false;
+    app.tab = "dashboard";
+    app.notice = {
+      kind: "ok",
+      text: latencyMs != null
+        ? t("wizardReadyTested", { name: providerName, ms: latencyMs })
+        : t("wizardReadySaved", { name: providerName }),
+    };
+    await refresh();
+  }
+
+  async function submitWizardSetup(form, { forceSkip = false } = {}) {
+    if (app.wizardSubmitting) return;
+    const fd = new FormData(form);
+    const preset = presetById(app.wizardPreset);
+    const rawUpstream = String(fd.get("upstream") ?? "").trim() || preset?.url || "";
+    const base_url = normalizeBaseUrl(rawUpstream);
+    const model = String(fd.get("model") ?? "").trim() || preset?.model || "gpt-5.5";
+    const listen = String(fd.get("listen") ?? "").trim() || app.setup?.listen || "127.0.0.1:8787";
+    const protocol = String(fd.get("protocol") ?? "").trim() || preset?.protocol || "openai";
+    const providerName = String(fd.get("provider_name") ?? "").trim() || preset?.id || "custom-relay";
+    const api_key = String(fd.get("api_key") ?? "").trim();
+    const applyAgents = [];
+    if (form.elements.apply_claude?.checked) applyAgents.push("claude");
+    if (form.elements.apply_codex?.checked) applyAgents.push("codex");
+
+    // Skip / pure subscription mode (or empty API key on non-Ollama preset)
+    if (forceSkip || (!api_key && !preset?.keyOptional)) {
+      try {
+        const result = await bridge.invoke("save_setup", {
+          setup: { upstream: base_url || "https://api.anthropic.com", model, listen },
+        });
+        app.setup = await bridge.invoke("load_setup");
+        app.wizardDraft = null;
+        app.wizardTestStatus = null;
+        app.wizardPendingApply = null;
+        app.tab = "dashboard";
+        app.manual = true;
+        app.notice = { kind: "ok", text: t("saved", { path: result.path }) };
+      } catch (err) {
+        app.notice = { kind: "error", text: err?.message ?? String(err) };
+      }
+      render();
+      return;
+    }
+
+    // One-step API key onboarding: create/update provider -> test connection -> bind tools -> start gateway
+    app.wizardSubmitting = true;
+    app.wizardTestStatus = { state: "testing" };
+    app.wizardPendingApply = null;
+    app.notice = null;
+    render();
+    try {
+      const createReq = {
+        action: "create",
+        preset: app.wizardPreset,
+        name: providerName,
+        protocol,
+        base_url,
+        ...(api_key ? { api_key } : {}),
+        ...(model ? { models: [model] } : {}),
+      };
+      try {
+        await bridge.invoke("provider_editor", { request: createReq });
+        app.wizardCreatedName = providerName;
+      } catch (createErr) {
+        const code = String(createErr?.message ?? createErr);
+        if (code === "providerExists" && app.wizardCreatedName === providerName) {
+          const cur = await bridge.invoke("provider_editor", { request: { action: "read", name: providerName } });
+          const patch = {
+            ...(base_url && base_url !== cur.base_url ? { base_url } : {}),
+            ...(protocol && protocol !== cur.protocol ? { protocol } : {}),
+            ...(api_key ? { api_key } : {}),
+            ...(model ? { models: [model] } : {}),
+          };
+          if (Object.keys(patch).length) {
+            await bridge.invoke("provider_editor", {
+              request: { action: "update", name: providerName, revision: cur.revision, patch },
+            });
+          }
+        } else {
+          throw createErr;
+        }
+      }
+
+      const pending = { providerName, model, base_url, listen, applyAgents };
+      const testRes = await bridge.invoke("provider_test", {
+        request: { name: providerName, ...(model ? { model } : {}) },
+      });
+      if (testRes?.ok) {
+        app.wizardTestStatus = { state: "ok", latency_ms: testRes.latency_ms ?? 0 };
+        await finalizeWizardApply(pending, testRes.latency_ms ?? 0);
+        return;
+      }
+      app.wizardTestStatus = {
+        state: "err",
+        status: testRes?.status ?? 0,
+        error: testRes?.error || "providerTestFailed",
+      };
+      app.wizardPendingApply = pending;
+      app.wizardSubmitting = false;
+      render();
+      return;
+    } catch (err) {
+      const code = String(err?.message ?? err);
+      app.wizardTestStatus = {
+        state: "err",
+        status: 0,
+        error: t(code) !== code ? code : "providerTestFailed",
+      };
+      app.wizardSubmitting = false;
+      render();
+    }
   }
 
   async function runImportMagpie(dryRun) {
@@ -1883,11 +2146,59 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       render();
     } else if (target.dataset.wizardPreset) {
       app.wizardPreset = target.dataset.wizardPreset;
+      app.wizardPresetPicked = true;
+      app.wizardTestStatus = null;
+      app.wizardPendingApply = null;
       const preset = presetById(app.wizardPreset);
+      const prevKey = app.wizardDraft?.api_key ?? "";
+      const prevListen = app.wizardDraft?.listen ?? app.setup?.listen ?? "127.0.0.1:8787";
+      app.wizardDraft = preset
+        ? {
+            upstream: preset.url,
+            api_key: prevKey,
+            provider_name: preset.id,
+            protocol: preset.protocol,
+            model: preset.model,
+            listen: prevListen,
+          }
+        : {
+            upstream: "",
+            api_key: prevKey,
+            provider_name: "custom-relay",
+            protocol: "openai",
+            model: "gpt-5.5",
+            listen: prevListen,
+          };
+      app.skipDraftCapture = true;
       if (preset && app.setup) {
         app.setup = { ...app.setup, upstream: preset.url, model: preset.model };
       }
       render();
+    } else if (target.dataset.action === "toggle-wizard-key") {
+      captureFormDrafts();
+      app.wizardShowKey = !app.wizardShowKey;
+      render();
+    } else if (target.dataset.action === "toggle-add-key") {
+      captureFormDrafts();
+      app.addShowKey = !app.addShowKey;
+      render();
+    } else if (target.dataset.action === "wizard-skip") {
+      const form = root.querySelector('[data-form="setup"]');
+      if (form) await submitWizardSetup(form, { forceSkip: true });
+    } else if (target.dataset.action === "wizard-force-enable") {
+      if (app.wizardPendingApply && !app.wizardSubmitting) {
+        app.wizardSubmitting = true;
+        render();
+        try {
+          await finalizeWizardApply(app.wizardPendingApply, null);
+        } catch (err) {
+          app.notice = { kind: "error", text: err?.message ?? String(err) };
+          app.wizardSubmitting = false;
+          render();
+        }
+      }
+    } else if (target.dataset.testProvider !== undefined) {
+      await testProvider(target.dataset.testProvider, target.dataset.testModel ?? "");
     } else if (target.dataset.action === "empty-add-provider") {
       app.tab = "providers";
       app.addProviderOpen = true;
@@ -2136,7 +2447,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     } else if (event.target.matches('[data-form="provider"] [name="base_url"]')) {
       captureFormDrafts();
       render();
-    } else if (event.target.closest('[data-form="settings"], [data-form="provider"], [data-form="provider-create"], [data-form="plugin-config"]')) {
+    } else if (event.target.closest('[data-form="settings"], [data-form="provider"], [data-form="provider-create"], [data-form="plugin-config"], [data-form="setup"]')) {
       captureFormDrafts();
     }
   });
@@ -2168,6 +2479,14 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       captureFormDrafts();
       app.addUseEnv = Boolean(event.target.checked);
       render();
+    } else if (event.target.dataset.wizardAgent) {
+      captureFormDrafts();
+      app.wizardAgents[event.target.dataset.wizardAgent] = Boolean(event.target.checked);
+      render();
+    } else if (event.target.dataset.addAgent) {
+      captureFormDrafts();
+      app.addApplyAgents[event.target.dataset.addAgent] = Boolean(event.target.checked);
+      render();
     } else if (event.target.dataset.action === "toggle-auto-update") {
       const enabled = Boolean(event.target.checked);
       try {
@@ -2176,7 +2495,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         app.notice = { kind: "error", text: err.message ?? err };
       }
       render();
-    } else if (event.target.closest('[data-form="settings"], [data-form="provider"], [data-form="provider-create"], [data-form="plugin-config"]')) {
+    } else if (event.target.closest('[data-form="settings"], [data-form="provider"], [data-form="provider-create"], [data-form="plugin-config"], [data-form="setup"]')) {
       captureFormDrafts();
     }
   });
@@ -2189,15 +2508,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     if (form.dataset.form === "plugin-check") return runPluginCheck(new FormData(form).get("source"));
     if (form.dataset.form === "plugin-trust") return runPluginTrust(form);
     if (form.dataset.form === "plugin-config") return runPluginConfigure(form);
+    if (form.dataset.form === "setup") return submitWizardSetup(form);
     const data = Object.fromEntries(new FormData(form));
     try {
-      if (form.dataset.form === "setup") {
-        const result = await bridge.invoke("save_setup", { setup: data });
-        app.setup = await bridge.invoke("load_setup");
-        app.tab = "dashboard";
-        app.manual = true;
-        app.notice = { kind: "ok", text: t("saved", { path: result.path }) };
-      } else {
+      {
         const settings = Object.fromEntries(SETTINGS.map(([k]) => [k, Number(data[k])]));
         const routes = Object.fromEntries(Object.entries(data).filter(([k]) => !(k in settings)));
         await bridge.invoke("save_settings", { settings, routes });

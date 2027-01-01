@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createBridge } from "../ui/src/bridge.js";
 import { bytes, ms, percent, relativeExpiry, uptime } from "../ui/src/format.js";
-import { initialLocale, messages, systemLocale, translate } from "../ui/src/i18n.js";
+import { LOCALES, initialLocale, messages, systemLocale, translate } from "../ui/src/i18n.js";
+import { PROVIDER_PRESETS, normalizeBaseUrl } from "../ui/src/providers.js";
 import { snippets } from "../ui/src/snippets.js";
 import { firstRunMock, runningMock } from "./mock-status.js";
 
@@ -2003,5 +2004,143 @@ describe("PR-2 Plugin Center, Providers presets, partial save UX, and 390px mobi
     expect(cliRailAfter.scrollLeft).toBe(160);
     expect(cliRailAfter.querySelector('[data-ext-guide-client="openwork"].on')).not.toBeNull();
     app.stop();
+  });
+
+  it("enforces <= 12 presets with 100% CLI URL parity and safe trailing /v1 stripping", () => {
+    expect(PROVIDER_PRESETS.length).toBeLessThanOrEqual(12);
+    expect(PROVIDER_PRESETS.length).toBe(12);
+    const byId = Object.fromEntries(PROVIDER_PRESETS.map((p) => [p.id, p]));
+    expect(byId.gemini.url).toBe("https://generativelanguage.googleapis.com/v1beta/openai");
+    expect(byId.glm.url).toBe("https://open.bigmodel.cn/api/paas/v4");
+    expect(byId.deepseek.model).toBe("deepseek-chat");
+    expect(byId.minimax.url).toBe("https://api.minimaxi.com");
+    expect(byId.qwen.url).toBe("https://dashscope.aliyuncs.com/compatible-mode");
+    expect(byId.siliconflow.url).toBe("https://api.siliconflow.cn");
+    expect(byId.volcengine.url).toBe("https://ark.cn-beijing.volces.com/api/v3");
+
+    expect(normalizeBaseUrl("https://relay.example.com/v1")).toBe("https://relay.example.com");
+    expect(normalizeBaseUrl("https://relay.example.com/v1/")).toBe("https://relay.example.com");
+    expect(normalizeBaseUrl("https://relay.example.com/openai/v1/")).toBe("https://relay.example.com/openai");
+    expect(normalizeBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai")).toBe("https://generativelanguage.googleapis.com/v1beta/openai");
+    expect(normalizeBaseUrl("https://open.bigmodel.cn/api/paas/v4")).toBe("https://open.bigmodel.cn/api/paas/v4");
+    expect(normalizeBaseUrl("https://ark.cn-beijing.volces.com/api/v3")).toBe("https://ark.cn-beijing.volces.com/api/v3");
+  });
+
+  it("completes 1-step API key onboarding in wizard: editable URL, eye toggle, auto-strip /v1, test, bind, and start", async () => {
+    const bridge = createBridge(firstRunMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(firstRunMock, ["zh-CN"], bridge);
+
+    // Base URL is visible & editable right in the wizard card (not hidden)
+    const urlInput = root.querySelector('[data-form="setup"] input[name="upstream"]');
+    expect(urlInput).not.toBeNull();
+    expect(urlInput.type).toBe("url");
+
+    // Pick DeepSeek preset, then edit URL to a relay with trailing /v1
+    root.querySelector('[data-wizard-preset="deepseek"]').click();
+    expect(root.querySelector('[data-form="setup"] input[name="upstream"]').value).toBe("https://api.deepseek.com");
+    root.querySelector('[data-form="setup"] input[name="upstream"]').value = "https://relay.example.com/v1/";
+
+    // API key field has anti-autofill attributes and working show/hide eye toggle
+    const keyInput = root.querySelector('[data-form="setup"] input[name="api_key"]');
+    expect(keyInput.type).toBe("password");
+    expect(keyInput.getAttribute("autocomplete")).toBe("off");
+    expect(keyInput.getAttribute("data-lpignore")).toBe("true");
+    expect(keyInput.getAttribute("data-1p-ignore")).toBe("true");
+    keyInput.value = "sk-one-step-wizard-key";
+    keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    root.querySelector('[data-action="toggle-wizard-key"]').click();
+    const revealed = root.querySelector('[data-form="setup"] input[name="api_key"]');
+    expect(revealed.type).toBe("text");
+    expect(revealed.value).toBe("sk-one-step-wizard-key");
+
+    // Claude Code and Codex checkboxes are checked by default
+    expect(root.querySelector('[data-wizard-agent="claude"]').checked).toBe(true);
+    expect(root.querySelector('[data-wizard-agent="codex"]').checked).toBe(true);
+
+    // Submit "测试并启用" -> create (normalized URL), test, bind claude + codex, start gateway
+    const form = root.querySelector('[data-form="setup"]');
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(root.querySelector('[data-testid="wizard"]')).toBeNull());
+
+    expect(invoke).toHaveBeenCalledWith("provider_editor", {
+      request: expect.objectContaining({
+        action: "create",
+        preset: "deepseek",
+        name: "deepseek",
+        base_url: "https://relay.example.com",
+        api_key: "sk-one-step-wizard-key",
+        models: ["deepseek-chat"],
+      }),
+    });
+    expect(invoke).toHaveBeenCalledWith("provider_test", {
+      request: { name: "deepseek", model: "deepseek-chat" },
+    });
+    expect(invoke).toHaveBeenCalledWith("bind_agent", { agent: "claude", target: "deepseek/deepseek-chat" });
+    expect(invoke).toHaveBeenCalledWith("bind_agent", { agent: "codex", target: "deepseek/deepseek-chat" });
+    expect(invoke).toHaveBeenCalledWith("start_gateway");
+    expect(root.querySelector(".notice.ok").textContent).toContain("218 ms");
+    app.stop();
+  });
+
+  it("keeps Base URL editable in Add Provider form, binds checked tools, and tests provider connections with redacted pills", async () => {
+    const mock = structuredClone(runningMock);
+    mock.providerTests = {
+      anthropic: { ok: true, status: 200, latency_ms: 310, provider: "anthropic", model: "claude-opus-5-5", verified_model: "claude-opus-5-5", error: null },
+      deepseek: { ok: false, status: 401, latency_ms: 95, provider: "deepseek", model: "deepseek-v4", verified_model: null, error: "providerTestAuthError" },
+    };
+    const bridge = createBridge(mock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(mock, ["zh-CN"], bridge);
+
+    root.querySelector('[data-tab="providers"]').click();
+    root.querySelector('[data-action="toggle-add-provider"]').click();
+    root.querySelector('[data-add-preset="qwen"]').click();
+
+    const addForm = root.querySelector('[data-form="provider-create"]');
+    const baseUrlInput = addForm.querySelector('input[name="base_url"]');
+    expect(baseUrlInput.type).toBe("url");
+    expect(baseUrlInput.value).toBe("https://dashscope.aliyuncs.com/compatible-mode");
+
+    // Edit preset URL to a relay ending in /v1 and check "Apply to Claude Code"
+    baseUrlInput.value = "https://qwen-relay.example.com/v1";
+    addForm.querySelector('input[name="api_key"]').value = "sk-qwen-relay-secret";
+    const claudeChk = addForm.querySelector('[data-add-agent="claude"]');
+    claudeChk.checked = true;
+    claudeChk.dispatchEvent(new Event("change", { bubbles: true }));
+
+    root.querySelector('[data-form="provider-create"]').dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(root.querySelector('[data-provider-name="qwen"]')).not.toBeNull());
+    expect(invoke).toHaveBeenCalledWith("provider_editor", {
+      request: expect.objectContaining({
+        action: "create",
+        name: "qwen",
+        base_url: "https://qwen-relay.example.com",
+      }),
+    });
+    expect(invoke).toHaveBeenCalledWith("bind_agent", { agent: "claude", target: "qwen/qwen-plus" });
+
+    // Click "测试连接" on anthropic (success) and deepseek (401 auth error)
+    root.querySelector('[data-test-provider="anthropic"]').click();
+    await vi.waitFor(() =>
+      expect(root.querySelector('[data-provider-name="anthropic"] [data-testid="provider-test-result"]').textContent).toContain("通 · 310 ms")
+    );
+    root.querySelector('[data-test-provider="deepseek"]').click();
+    await vi.waitFor(() =>
+      expect(root.querySelector('[data-provider-name="deepseek"] [data-testid="provider-test-result"]').textContent).toContain("密钥无效 · HTTP 401")
+    );
+    expect(root.textContent).not.toContain("sk-qwen-relay-secret");
+    app.stop();
+  });
+
+  it("maintains 100% i18n key parity across all 8 languages", () => {
+    const enKeys = Object.keys(messages.en);
+    expect(LOCALES).toHaveLength(8);
+    for (const loc of LOCALES) {
+      for (const key of enKeys) {
+        expect(messages[loc][key], `missing i18n key '${key}' in locale '${loc}'`).toBeTruthy();
+      }
+    }
   });
 });

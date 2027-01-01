@@ -15,87 +15,11 @@ use serde_json::{Value, json};
 use crate::{
     Command, background, clients,
     registry::{
-        self, AuthMode, Group, GroupStrategy, GroupTarget, Protocol, Provider, validate_agent,
-        validate_name,
+        self, AuthMode, Group, GroupStrategy, GroupTarget, PRESETS, PresetSpec, Protocol, Provider,
+        normalize_upstream_url, preset_spec, validate_agent, validate_name,
     },
-    setup, upstream_url,
+    setup,
 };
-
-struct PresetSpec {
-    name: &'static str,
-    label: &'static str,
-    protocol: Protocol,
-    base_url: &'static str,
-    default_model: &'static str,
-    default_env: Option<&'static str>,
-}
-
-const PRESETS: &[PresetSpec] = &[
-    PresetSpec {
-        name: "anthropic",
-        label: "Anthropic (Claude)",
-        protocol: Protocol::Anthropic,
-        base_url: "https://api.anthropic.com",
-        default_model: "claude-sonnet-4-6",
-        default_env: Some("ANTHROPIC_API_KEY"),
-    },
-    PresetSpec {
-        name: "openai",
-        label: "OpenAI (GPT)",
-        protocol: Protocol::Openai,
-        base_url: "https://api.openai.com",
-        default_model: "gpt-5.5",
-        default_env: Some("OPENAI_API_KEY"),
-    },
-    PresetSpec {
-        name: "deepseek",
-        label: "DeepSeek",
-        protocol: Protocol::Openai,
-        base_url: "https://api.deepseek.com",
-        default_model: "deepseek-v4",
-        default_env: Some("DEEPSEEK_API_KEY"),
-    },
-    PresetSpec {
-        name: "gemini",
-        label: "Google Gemini",
-        protocol: Protocol::Openai,
-        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        default_model: "gemini-2.5-pro",
-        default_env: Some("GEMINI_API_KEY"),
-    },
-    PresetSpec {
-        name: "openrouter",
-        label: "OpenRouter",
-        protocol: Protocol::Openai,
-        base_url: "https://openrouter.ai/api",
-        default_model: "anthropic/claude-sonnet-4-6",
-        default_env: Some("OPENROUTER_API_KEY"),
-    },
-    PresetSpec {
-        name: "kimi",
-        label: "Moonshot Kimi",
-        protocol: Protocol::Openai,
-        base_url: "https://api.moonshot.cn",
-        default_model: "kimi-k2.5",
-        default_env: Some("MOONSHOT_API_KEY"),
-    },
-    PresetSpec {
-        name: "glm",
-        label: "Zhipu GLM",
-        protocol: Protocol::Openai,
-        base_url: "https://open.bigmodel.cn/api/paas/v4",
-        default_model: "glm-5",
-        default_env: Some("ZHIPU_API_KEY"),
-    },
-    PresetSpec {
-        name: "ollama",
-        label: "Ollama (local, no API key)",
-        protocol: Protocol::Openai,
-        base_url: "http://127.0.0.1:11434",
-        default_model: "qwen3-coder",
-        default_env: None,
-    },
-];
 
 const KNOWN_KEY_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -105,6 +29,10 @@ const KNOWN_KEY_ENVS: &[&str] = &[
     "OPENROUTER_API_KEY",
     "MOONSHOT_API_KEY",
     "ZHIPU_API_KEY",
+    "MINIMAX_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "SILICONFLOW_API_KEY",
+    "ARK_API_KEY",
     "LUMINA_KEY",
 ];
 
@@ -113,14 +41,14 @@ pub struct SetupArgs {
     /// Non-interactive mode for scripts and CI (uses flags and sensible defaults).
     #[arg(long, short = 'y')]
     pub yes: bool,
-    /// Provider name (preset like anthropic, openai, deepseek, gemini, openrouter, kimi, glm, ollama; or custom).
+    /// Provider name (presets: anthropic, openai, deepseek, gemini, openrouter, kimi, glm, minimax, qwen, siliconflow, volcengine, ollama; or custom).
     #[arg(long)]
     pub provider: Option<String>,
     /// Upstream API protocol (defaults from preset, or openai for custom providers).
     #[arg(long, value_enum)]
     pub protocol: Option<Protocol>,
-    /// Upstream base URL without trailing /v1 (required for custom providers).
-    #[arg(long, value_parser = upstream_url)]
+    /// Upstream base URL (trailing /v1 is stripped automatically; required for custom providers).
+    #[arg(long, value_parser = normalize_upstream_url)]
     pub base_url: Option<Url>,
     /// Environment variable containing the provider API key (preferred over --api-key).
     #[arg(long)]
@@ -158,7 +86,7 @@ pub struct SetupArgs {
 }
 
 fn find_preset(name: &str) -> Option<&'static PresetSpec> {
-    PRESETS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+    preset_spec(name)
 }
 
 /// Detects which supported coding agents appear installed on this machine.
@@ -359,8 +287,13 @@ pub fn run_with_io(
             "custom provider '{provider_name}' requires --base-url <URL>. Run `magpie-rust setup --yes --provider {provider_name} --base-url https://...`."
         ));
     } else {
-        let raw = prompt_line(reader, out, "Base URL (without trailing /v1)", None)?;
-        let parsed = upstream_url(&raw).map_err(|e| {
+        let raw = prompt_line(
+            reader,
+            out,
+            "Base URL (trailing /v1 stripped automatically)",
+            None,
+        )?;
+        let parsed = normalize_upstream_url(&raw).map_err(|e| {
             format!("invalid base URL '{raw}': {e}. Re-run `magpie-rust setup` with an http:// or https:// base URL.")
         })?;
         parsed.as_str().trim_end_matches('/').to_owned()
@@ -390,9 +323,9 @@ pub fn run_with_io(
         }
     }
 
-    let is_local_noauth = provider_name.eq_ignore_ascii_case("ollama")
-        || base_url.starts_with("http://127.0.0.1")
-        || base_url.starts_with("http://localhost");
+    // Only Ollama is truly keyless by default. Local relays (OneAPI/NewAPI/LiteLLM on
+    // 127.0.0.1 / localhost) still require API keys and must never skip the key prompt.
+    let is_local_noauth = provider_name.eq_ignore_ascii_case("ollama");
 
     if api_key.is_none() && api_key_env.is_none() && !is_local_noauth {
         let detected_envs = detect_available_key_envs(preset.and_then(|p| p.default_env));
@@ -524,7 +457,7 @@ pub fn run_with_io(
             },
         );
         format!("group/{group_name}")
-    } else if args.yes {
+    } else if args.yes || reg.providers.len() <= 1 {
         primary_spec.clone()
     } else {
         writeln!(out, "\n3. Routing mode:").map_err(|e| e.to_string())?;
@@ -927,4 +860,144 @@ fn run_smoke_test(
             preview,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn default_args() -> SetupArgs {
+        SetupArgs {
+            yes: false,
+            provider: None,
+            protocol: None,
+            base_url: None,
+            api_key_env: None,
+            api_key: None,
+            model: None,
+            agent: Vec::new(),
+            group: None,
+            group_models: Vec::new(),
+            strategy: None,
+            listen: None,
+            no_wire: true,
+            no_up: true,
+            skip_test: true,
+        }
+    }
+
+    #[test]
+    fn loopback_custom_relay_prompts_for_api_key_and_single_provider_skips_group_prompt() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/magpie-rust/magpie-rust.env");
+        let prev_cfg = env::var_os("MAGPIE_RUST_CONFIG");
+        // SAFETY: serialized by ENV_LOCK across unit tests in this module.
+        unsafe { env::set_var("MAGPIE_RUST_CONFIG", &cfg) };
+
+        // 13 = custom (12 presets + 1).
+        // Answers: provider=13, name=local-oneapi, protocol=openai,
+        // base_url=http://127.0.0.1:8000/v1 (trailing /v1 stripped),
+        // api_key=sk-local-relay-secret-42, model=gpt-4o, agents=none.
+        // Notice NO routing group prompt is asked for a single provider!
+        let input = format!(
+            "{}\nlocal-oneapi\nopenai\nhttp://127.0.0.1:8000/v1\nsk-local-relay-secret-42\ngpt-4o\nnone\n",
+            PRESETS.len() + 1
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let res = run_with_io(
+            default_args(),
+            Some(home.path().to_path_buf()),
+            &mut reader,
+            &mut out,
+        );
+        let reg = registry::load();
+
+        match prev_cfg {
+            Some(v) => unsafe { env::set_var("MAGPIE_RUST_CONFIG", v) },
+            None => unsafe { env::remove_var("MAGPIE_RUST_CONFIG") },
+        }
+
+        let transcript = String::from_utf8(out).unwrap();
+        res.unwrap_or_else(|e| panic!("wizard failed: {e}\ntranscript:\n{transcript}"));
+        assert!(
+            transcript.contains("Configure API key for 'local-oneapi'"),
+            "127.0.0.1 relay must prompt for API key:\n{transcript}"
+        );
+        assert!(
+            !transcript.contains("Choose routing mode"),
+            "single provider must skip routing group prompt:\n{transcript}"
+        );
+        assert!(!transcript.contains("sk-local-relay-secret-42"));
+
+        let reg = reg.unwrap();
+        let prov = reg.providers.get("local-oneapi").unwrap();
+        assert_eq!(prov.base_url, "http://127.0.0.1:8000");
+        assert_eq!(prov.api_key.as_deref(), Some("sk-local-relay-secret-42"));
+        assert_eq!(prov.models, vec!["gpt-4o"]);
+        assert!(reg.groups.is_empty());
+    }
+
+    #[test]
+    fn ollama_skips_api_key_prompt_and_second_provider_offers_group_prompt() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config/magpie-rust/magpie-rust.env");
+        let prev_cfg = env::var_os("MAGPIE_RUST_CONFIG");
+        // SAFETY: serialized by ENV_LOCK across unit tests in this module.
+        unsafe { env::set_var("MAGPIE_RUST_CONFIG", &cfg) };
+
+        // Step 1: Configure Ollama interactively (no API key prompt, no group prompt).
+        let input_ollama = "ollama\n\nnone\n";
+        let mut reader = Cursor::new(input_ollama.as_bytes());
+        let mut out = Vec::new();
+        let res1 = run_with_io(
+            default_args(),
+            Some(home.path().to_path_buf()),
+            &mut reader,
+            &mut out,
+        );
+        let transcript1 = String::from_utf8(out).unwrap();
+        assert!(res1.is_ok(), "ollama setup failed: {res1:?}\n{transcript1}");
+        assert!(
+            !transcript1.contains("Configure API key"),
+            "ollama must skip API key prompt:\n{transcript1}"
+        );
+        assert!(
+            !transcript1.contains("Choose routing mode"),
+            "first provider must skip routing group prompt:\n{transcript1}"
+        );
+
+        // Step 2: Add a 2nd provider interactively (deepseek) -> routing group prompt IS offered!
+        let input_second = "deepseek\nsk-deepseek-second-99\n\n1\nnone\n";
+        let mut reader2 = Cursor::new(input_second.as_bytes());
+        let mut out2 = Vec::new();
+        let res2 = run_with_io(
+            default_args(),
+            Some(home.path().to_path_buf()),
+            &mut reader2,
+            &mut out2,
+        );
+        let transcript2 = String::from_utf8(out2).unwrap();
+        let reg = registry::load();
+
+        match prev_cfg {
+            Some(v) => unsafe { env::set_var("MAGPIE_RUST_CONFIG", v) },
+            None => unsafe { env::remove_var("MAGPIE_RUST_CONFIG") },
+        }
+
+        assert!(res2.is_ok(), "second setup failed: {res2:?}\n{transcript2}");
+        assert!(
+            transcript2.contains("Choose routing mode"),
+            "second provider should offer routing group prompt:\n{transcript2}"
+        );
+        let reg = reg.unwrap();
+        assert_eq!(reg.providers.len(), 2);
+        assert_eq!(reg.providers["deepseek"].models, vec!["deepseek-chat"]);
+    }
 }

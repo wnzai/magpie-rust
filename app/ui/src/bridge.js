@@ -5,6 +5,20 @@ function tauriInvoke() {
   return globalThis.__TAURI__?.core?.invoke;
 }
 
+function stripTrailingV1(raw) {
+  const trimmed = String(raw ?? "").trim();
+  const schemeIdx = trimmed.indexOf("://");
+  if (schemeIdx === -1) return trimmed;
+  const pathIdx = trimmed.indexOf("/", schemeIdx + 3);
+  if (pathIdx === -1) return trimmed;
+  const origin = trimmed.slice(0, pathIdx);
+  let path = trimmed.slice(pathIdx).replace(/\/+$/, "");
+  while (/\/v1$/i.test(path)) {
+    path = path.slice(0, -3).replace(/\/+$/, "");
+  }
+  return `${origin}${path}`;
+}
+
 export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
   const invoke = tauriInvoke();
   if (invoke) return { invoke: (cmd, args) => invoke(cmd, args), mock: false };
@@ -62,7 +76,7 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
         const created = {
           name,
           protocol: request.protocol || "openai",
-          base_url: request.base_url || "https://api.openai.com",
+          base_url: stripTrailingV1(request.base_url || "https://api.openai.com"),
           models: Array.isArray(request.models) ? request.models : [],
           priority: 100,
           weight: 1,
@@ -130,10 +144,29 @@ export function createBridge(mock = globalThis.__MAGPIE_RUST_MOCK__) {
       }
       if (request.revision !== String(p.revision ?? 0)) throw "providerStale";
       const { api_key, api_key_env, ...patch } = request.patch;
+      if (patch.base_url) patch.base_url = stripTrailingV1(patch.base_url);
       Object.assign(p, patch);
       if (api_key || api_key_env) p.api_key_configured = true;
       p.revision = (p.revision ?? 0) + 1;
       return { restart: Boolean(patch.base_url) };
+    },
+    provider_test: ({ request = {} } = {}) => {
+      const name = String(request.name ?? "").trim();
+      if (!name || name.startsWith("-") || name.includes("..") || "api_key" in request) {
+        throw "providerInvalid";
+      }
+      const override = state.providerTests?.[name];
+      if (override) return structuredClone(override);
+      const p = (state.status?.providers ?? []).find((item) => item.name === name);
+      if (!p || !p.enabled) {
+        return { ok: false, status: 0, latency_ms: 0, provider: name, model: request.model || "", verified_model: null, error: "providerTestDisabled" };
+      }
+      const hasKey = Boolean(p.api_key_configured || p.name === "ollama");
+      if (!hasKey) {
+        return { ok: false, status: 0, latency_ms: 0, provider: name, model: request.model || p.models?.[0] || "", verified_model: null, error: "providerTestMissingKey" };
+      }
+      const model = request.model || p.models?.[0] || "default";
+      return { ok: true, status: 200, latency_ms: 218, provider: name, model, verified_model: model, error: null };
     },
     gateway_quota: ({ window = "all", format = "json" } = {}) => {
       if (!state.running || !state.status) return null;

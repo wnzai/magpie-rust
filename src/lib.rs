@@ -6236,11 +6236,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         .client
                         .request(
                             parts.method.clone(),
-                            format!(
-                                "{}{}",
-                                cand_target.as_str().trim_end_matches('/'),
-                                prepared[idx].path
-                            ),
+                            registry::join_upstream_url(&cand_target, &prepared[idx].path),
                         )
                         .headers(cand_headers)
                         .body(cand_body)
@@ -7330,18 +7326,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
                 let mut headers = c.headers.clone();
                 headers.remove(header::CONTENT_LENGTH);
-                Url::parse(&format!(
-                    "{}{}",
-                    c.target.as_str().trim_end_matches('/'),
-                    c.path
-                ))
-                .ok()
-                .map(|url| resume::Target {
-                    label: c.provider_name.clone(),
-                    url,
-                    headers,
-                    body: c.body.clone(),
-                })
+                Url::parse(&registry::join_upstream_url(&c.target, &c.path))
+                    .ok()
+                    .map(|url| resume::Target {
+                        label: c.provider_name.clone(),
+                        url,
+                        headers,
+                        body: c.body.clone(),
+                    })
             };
             resume_targets.extend(resume_target(chosen));
             if let Some(next) = prepared[chosen_idx + 1..].iter().find(|c| {
@@ -7702,7 +7694,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 .client
                 .request(
                     parts.method.clone(),
-                    format!("{}{}", target.as_str().trim_end_matches('/'), req_path),
+                    registry::join_upstream_url(target, req_path),
                 )
                 .headers(req_headers.clone())
                 .body(req_body.clone())
@@ -8164,11 +8156,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if state.config.stream_resume
                         && active_mode.is_none()
                         && parts.method == Method::POST
-                        && let Ok(url) = Url::parse(&format!(
-                            "{}{}",
-                            target.as_str().trim_end_matches('/'),
-                            req_path
-                        ))
+                        && let Ok(url) = Url::parse(&registry::join_upstream_url(target, req_path))
                     {
                         let mut headers = req_headers.clone();
                         headers.remove(header::CONTENT_LENGTH);

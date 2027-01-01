@@ -1,16 +1,37 @@
-// Providers tab, 8-preset quick-add grid, original Magpie import, and single-provider
-// partial-save editor for Magpie-Rust Desktop.
+// Providers tab, 12-preset quick-add grid (+ Custom/Relay), original Magpie import,
+// single-provider partial-save editor, and connection testing for Magpie-Rust Desktop.
 
 export const PROVIDER_PRESETS = [
   { id: "anthropic", name: "Anthropic", abbr: "A", protocol: "anthropic", url: "https://api.anthropic.com", model: "claude-sonnet-4-6", envHint: "ANTHROPIC_API_KEY" },
-  { id: "openai", name: "OpenAI", abbr: "O", protocol: "openai-responses", url: "https://api.openai.com", model: "gpt-5.5", envHint: "OPENAI_API_KEY" },
-  { id: "gemini", name: "Gemini", abbr: "G", protocol: "openai", url: "https://generativelanguage.googleapis.com", model: "gemini-2.5-pro", envHint: "GEMINI_API_KEY" },
-  { id: "openrouter", name: "OpenRouter", abbr: "R", protocol: "openai", url: "https://openrouter.ai/api", model: "anthropic/claude-sonnet-4", envHint: "OPENROUTER_API_KEY" },
-  { id: "deepseek", name: "DeepSeek", abbr: "D", protocol: "openai", url: "https://api.deepseek.com", model: "deepseek-v4", envHint: "DEEPSEEK_API_KEY" },
+  { id: "openai", name: "OpenAI", abbr: "O", protocol: "openai", url: "https://api.openai.com", model: "gpt-5.5", envHint: "OPENAI_API_KEY" },
+  { id: "deepseek", name: "DeepSeek", abbr: "D", protocol: "openai", url: "https://api.deepseek.com", model: "deepseek-chat", envHint: "DEEPSEEK_API_KEY" },
+  { id: "gemini", name: "Gemini", abbr: "G", protocol: "openai", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro", envHint: "GEMINI_API_KEY" },
+  { id: "openrouter", name: "OpenRouter", abbr: "R", protocol: "openai", url: "https://openrouter.ai/api", model: "anthropic/claude-sonnet-4-6", envHint: "OPENROUTER_API_KEY" },
   { id: "kimi", name: "Kimi", abbr: "K", protocol: "openai", url: "https://api.moonshot.cn", model: "kimi-k2.5", envHint: "MOONSHOT_API_KEY" },
-  { id: "glm", name: "GLM", abbr: "Z", protocol: "openai", url: "https://open.bigmodel.cn/api/paas", model: "glm-4.7", envHint: "ZHIPU_API_KEY" },
+  { id: "glm", name: "GLM", abbr: "Z", protocol: "openai", url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-5", envHint: "ZHIPU_API_KEY" },
+  { id: "minimax", name: "MiniMax", abbr: "M", protocol: "openai", url: "https://api.minimaxi.com", model: "MiniMax-M1", envHint: "MINIMAX_API_KEY" },
+  { id: "qwen", name: "Qwen", abbr: "Q", protocol: "openai", url: "https://dashscope.aliyuncs.com/compatible-mode", model: "qwen-plus", envHint: "DASHSCOPE_API_KEY" },
+  { id: "siliconflow", name: "SiliconFlow", abbr: "S", protocol: "openai", url: "https://api.siliconflow.cn", model: "deepseek-ai/DeepSeek-V3", envHint: "SILICONFLOW_API_KEY" },
+  { id: "volcengine", name: "Volcengine", abbr: "V", protocol: "openai", url: "https://ark.cn-beijing.volces.com/api/v3", model: "doubao-1-5-pro-32k", envHint: "ARK_API_KEY" },
   { id: "ollama", name: "Ollama", abbr: "L", protocol: "openai", url: "http://127.0.0.1:11434", model: "qwen3-coder", envHint: "", keyOptional: true },
 ];
+
+export const EYE_OPEN_SVG = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 3C4.36 3 1.4 5.28.5 8c.9 2.72 3.86 5 7.5 5s6.6-2.28 7.5-5C14.6 5.28 11.64 3 8 3Zm0 8.2A3.2 3.2 0 1 1 8 4.8a3.2 3.2 0 0 1 0 6.4Zm0-5A1.8 1.8 0 1 0 8 9.8 1.8 1.8 0 0 0 8 6.2Z"/></svg>';
+export const EYE_OFF_SVG = '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M2.22 1.16 1.16 2.22l2.12 2.12A8.1 8.1 0 0 0 .5 8c.9 2.72 3.86 5 7.5 5 1.42 0 2.74-.35 3.88-.96l1.9 1.9 1.06-1.06L2.22 1.16ZM8 11.5c-2.67 0-4.96-1.5-5.86-3.5a6.6 6.6 0 0 1 2.21-2.55l1.16 1.16A3.2 3.2 0 0 0 9.39 10.5l1.07 1.07A6.7 6.7 0 0 1 8 11.5Zm0-7c2.67 0 4.96 1.5 5.86 3.5a6.6 6.6 0 0 1-1.55 2.04l1.07 1.07A8.1 8.1 0 0 0 15.5 8c-.9-2.72-3.86-5-7.5-5-.95 0-1.85.16-2.68.45l1.22 1.22c.46-.11.95-.17 1.46-.17Z"/></svg>';
+
+export function normalizeBaseUrl(raw) {
+  const trimmed = String(raw ?? "").trim();
+  const schemeIdx = trimmed.indexOf("://");
+  if (schemeIdx === -1) return trimmed;
+  const pathIdx = trimmed.indexOf("/", schemeIdx + 3);
+  if (pathIdx === -1) return trimmed;
+  const origin = trimmed.slice(0, pathIdx);
+  let path = trimmed.slice(pathIdx).replace(/\/+$/, "");
+  while (/\/v1$/i.test(path)) {
+    path = path.slice(0, -3).replace(/\/+$/, "");
+  }
+  return `${origin}${path}`;
+}
 
 export function presetById(id) {
   return PROVIDER_PRESETS.find((p) => p.id === id) ?? null;
@@ -60,8 +81,8 @@ export function renderProviderEditor(p, app, { t, escape, NO_AUTOFILL_ATTRS }) {
   const protocols = ["anthropic", "openai", "openai-responses"];
   const credential = p.uses_env ? "api_key_env" : "api_key";
   const draftUrl = app.editor?.draft?.base_url ?? p.base_url;
-  const urlChanged = Boolean(draftUrl && draftUrl.trim() !== String(p.base_url ?? "").trim());
-  const showOriginHint = editable && (p.fixed_origin ? urlChanged : urlChanged);
+  const urlChanged = Boolean(draftUrl && normalizeBaseUrl(draftUrl) !== String(p.base_url ?? "").trim());
+  const showOriginHint = editable && urlChanged;
   const originHintKey = p.fixed_origin ? "providerFixedOrigin" : "providerNewOrigin";
 
   return `<form class="provider-editor" data-form="provider" autocomplete="off">
@@ -92,7 +113,20 @@ export function renderProviderEditor(p, app, { t, escape, NO_AUTOFILL_ATTRS }) {
   </form>`;
 }
 
-export function renderProviderRow(name, summary, meta, app, helpers) {
+function renderTestResultPill(tr, { t, escape }) {
+  if (!tr) return "";
+  if (tr.state === "testing") {
+    return `<span class="tag" data-testid="provider-test-result">${escape(t("providerTesting"))}</span>`;
+  }
+  if (tr.state === "ok") {
+    return `<span class="tag ok" data-testid="provider-test-result">${escape(t("providerTestOk", { ms: tr.latency_ms ?? 0 }))}</span>`;
+  }
+  const errLabel = t(tr.error) || t("providerTestFailed");
+  const statusPart = tr.status ? ` · HTTP ${tr.status}` : "";
+  return `<span class="tag warn" data-testid="provider-test-result">${escape(errLabel + statusPart)}</span>`;
+}
+
+export function renderProviderRow(name, summary, meta, app, helpers, opts = {}) {
   const { t, escape } = helpers;
   const editing = app.editor?.name === name;
   const lockedByOther = Boolean(app.editor && !editing);
@@ -101,8 +135,17 @@ export function renderProviderRow(name, summary, meta, app, helpers) {
   const noticeText = notice
     ? (notice.text ?? t(notice.key, notice.vars))
     : "";
+  const tr = app.providerTests?.[name] ?? null;
+  const isTesting = tr?.state === "testing";
+  const showTestBtn = opts.canTest !== false;
+  const testModelAttr = opts.defaultModel ? ` data-test-model="${escape(opts.defaultModel)}"` : "";
+  const testBtn = showTestBtn
+    ? `<button type="button" class="small" data-test-provider="${escape(name)}"${testModelAttr} ${isTesting || app.editor ? "disabled" : ""}>${escape(isTesting ? t("providerTesting") : t("providerTestBtn"))}</button>`
+    : "";
+  const testPill = renderTestResultPill(tr, helpers);
+
   return `<div class="provider" data-testid="provider" data-provider-name="${escape(name)}">
-    <div class="provider-top">${summary}
+    <div class="provider-top">${summary}${testPill}${testBtn}
       <button type="button" class="small" data-edit-provider="${escape(name)}" ${app.editor ? "disabled" : ""}${lockTitle} aria-expanded="${editing}">${t("providerEdit")}</button>
     </div>
     ${meta}
@@ -135,6 +178,7 @@ export function renderPoolCard(app, st, helpers) {
     const cdSec = cdUntil ? Math.max(1, Math.ceil((cdUntil - now) / 1000)) : 0;
     const live = Boolean(p.enabled && (hasCurrentProv ? st.current_provider === p.name : fallbackName === p.name));
     const isPassthrough = p.auth === "passthrough";
+    const isOAuth = p.auth === "oauth";
     const configured = isPassthrough || Boolean(p.api_key_configured || p.oauth?.configured);
     const oa = oauthPresentation(p);
     const oauthBadge = oa
@@ -150,6 +194,7 @@ export function renderPoolCard(app, st, helpers) {
         ? `<span class="tag warn" data-testid="provider-missing-key">${t("keyMissing")}</span>`
         : `${cdBadge}${live ? `<span class="tag live" data-testid="provider-current">${t("current")}</span>` : ""}`;
     const modelCount = Array.isArray(p.models) ? p.models.length : 0;
+    const firstModel = modelCount > 0 ? p.models[0] : (presetById(p.name)?.model ?? "");
     const modelChip = modelCount > 0 ? `<span class="muted small">${escape(t("providerModelCount", { n: modelCount }))}</span>` : "";
     const totTok = u.total_tokens ?? ((u.input_tokens ?? 0) + (u.output_tokens ?? 0));
     const tokMeta = totTok > 0
@@ -160,6 +205,7 @@ export function renderPoolCard(app, st, helpers) {
       : tokMeta
         ? `<div class="provider-meta">${tokMeta}</div>`
         : "";
+    const canTest = Boolean(p.enabled && !isOAuth && !isPassthrough);
     return renderProviderRow(
       p.name,
       `<span class="dot ${health.dot}"></span>
@@ -169,6 +215,7 @@ export function renderPoolCard(app, st, helpers) {
       metaLine,
       app,
       helpers,
+      { canTest, defaultModel: firstModel },
     );
   }).join("");
 
@@ -227,7 +274,11 @@ export function renderAddProviderCard(app, { t, escape, NO_AUTOFILL_ATTRS }) {
   const protoVal = draft.protocol ?? (preset ? preset.protocol : "openai");
   const modelsVal = draft.models ?? (preset ? preset.model : "");
   const useEnv = Boolean(app.addUseEnv);
+  const showKey = Boolean(app.addShowKey);
   const keyRequired = !preset?.keyOptional;
+  const applyClaude = Boolean(app.addApplyAgents?.claude);
+  const applyCodex = Boolean(app.addApplyAgents?.codex);
+  const normalizedPreview = urlVal ? normalizeBaseUrl(urlVal) : "";
 
   return `<section class="card add-provider-card" data-testid="add-provider-card">
     <div class="card-head">
@@ -239,28 +290,41 @@ export function renderAddProviderCard(app, { t, escape, NO_AUTOFILL_ATTRS }) {
         <span class="preset-badge">${escape(p.abbr)}</span><span>${escape(p.name)}</span>
       </button>`).join("")}
       <button type="button" class="preset-chip ${isCustom ? "on" : ""}" data-add-preset="custom">
-        <span class="preset-badge">+</span><span>${escape(t("providerPresetCustom"))}</span>
+        <span class="preset-badge">+</span><span>${escape(t("providerPresetCustomRelay"))}</span>
       </button>
     </div>
     <form class="add-provider-form" data-form="provider-create" autocomplete="off">
-      ${preset ? `<div class="preset-autofill small muted mono" data-testid="preset-autofill">${escape(preset.protocol)} · ${escape(preset.url)}</div>` : ""}
+      ${preset ? `<div class="preset-autofill small muted mono" data-testid="preset-autofill">${escape(protoVal)} · ${escape(normalizedPreview || preset.url)}</div>` : ""}
       <div class="grid-form">
         <label>${escape(t("providerNameLabel"))}
-          <input name="name" required ${NO_AUTOFILL_ATTRS} value="${escape(nameVal)}" placeholder="deepseek">
+          <input name="name" required ${NO_AUTOFILL_ATTRS} value="${escape(nameVal)}" placeholder="${isCustom ? "my-relay" : "deepseek"}">
         </label>
         <label>${escape(useEnv ? t("providerEnv") : t("providerApiKeyLabel"))}
-          <input type="${useEnv ? "text" : "password"}" name="${useEnv ? "api_key_env" : "api_key"}" ${keyRequired ? "required" : ""} ${NO_AUTOFILL_ATTRS} value="${escape(useEnv ? (draft.api_key_env ?? "") : (draft.api_key ?? ""))}" placeholder="${escape(useEnv ? (preset?.envHint || "API_KEY_ENV") : (preset?.keyOptional ? t("optional") : "sk-..."))}">
+          ${useEnv
+            ? `<input type="text" name="api_key_env" ${keyRequired ? "required" : ""} ${NO_AUTOFILL_ATTRS} value="${escape(draft.api_key_env ?? "")}" placeholder="${escape(preset?.envHint || "API_KEY_ENV")}">`
+            : `<div class="input-eye-wrap">
+                <input type="${showKey ? "text" : "password"}" name="api_key" ${keyRequired ? "required" : ""} ${NO_AUTOFILL_ATTRS} value="${escape(draft.api_key ?? "")}" placeholder="${escape(preset?.keyOptional ? t("optional") : "sk-...")}">
+                <button type="button" class="eye-btn" data-action="toggle-add-key" aria-label="${escape(t(showKey ? "hideApiKey" : "showApiKey"))}" aria-pressed="${showKey}">${showKey ? EYE_OFF_SVG : EYE_OPEN_SVG}</button>
+              </div>`}
         </label>
       </div>
-      ${isCustom ? `<div class="grid-form">
-        <label>${escape(t("upstreamUrl"))}<input type="url" name="base_url" required ${NO_AUTOFILL_ATTRS} value="${escape(urlVal)}" placeholder="https://api.example.com"></label>
+      <div class="grid-form">
+        <label>${escape(t("upstreamUrl"))}
+          <input type="url" name="base_url" required ${NO_AUTOFILL_ATTRS} value="${escape(urlVal)}" placeholder="https://relay.example.com">
+          <span class="muted small">${escape(t("baseUrlAutoStripHint"))}</span>
+        </label>
         <label>${escape(t("providerProtocol"))}<select name="protocol">
           ${["anthropic", "openai", "openai-responses"].map((v) => `<option value="${v}" ${v === protoVal ? "selected" : ""}>${v}</option>`).join("")}
         </select></label>
-      </div>` : `<input type="hidden" name="base_url" ${NO_AUTOFILL_ATTRS} value="${escape(urlVal)}"><input type="hidden" name="protocol" ${NO_AUTOFILL_ATTRS} value="${escape(protoVal)}">`}
+      </div>
       <div class="grid-form">
         <label>${escape(t("providerModels"))}<input name="models" ${NO_AUTOFILL_ATTRS} value="${escape(modelsVal)}" placeholder="model-id"></label>
         <label class="toggle-inline"><input type="checkbox" data-action="toggle-add-env" ${NO_AUTOFILL_ATTRS} ${useEnv ? "checked" : ""}> ${escape(t("providerUseEnvToggle"))}</label>
+      </div>
+      <div class="wizard-apply-row" data-testid="add-apply-agents">
+        <span class="small muted">${escape(t("providerApplyAfterSave"))}</span>
+        <label class="apply-check"><input type="checkbox" name="apply_claude" data-add-agent="claude" ${NO_AUTOFILL_ATTRS} ${applyClaude ? "checked" : ""}> <span>Claude Code</span></label>
+        <label class="apply-check"><input type="checkbox" name="apply_codex" data-add-agent="codex" ${NO_AUTOFILL_ATTRS} ${applyCodex ? "checked" : ""}> <span>Codex</span></label>
       </div>
       ${app.addError ? `<div class="bad small" role="alert" data-testid="add-provider-error">${escape(t(app.addError) || app.addError)}</div>` : ""}
       <div class="provider-actions">

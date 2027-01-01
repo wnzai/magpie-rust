@@ -224,7 +224,7 @@ impl Patch {
             return Err(Error::Credentials);
         }
         if let Some(url) = url {
-            let target = upstream_url(&url).map_err(|_| Error::Invalid)?;
+            let target = normalize_upstream_url(&url).map_err(|_| Error::Invalid)?;
             let original = p.parsed_url().ok_or(Error::Destination)?;
             if target.origin() != original.origin()
                 && (fixed_origin(p)
@@ -476,21 +476,21 @@ fn create_provider_at(path: &Path, name: &str, spec: CreateSpec) -> Result<Value
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "custom");
     let preset_defaults = match preset_name {
-        Some(p) => Some(preset(p).ok_or(Error::Invalid)?),
-        None => preset(name),
+        Some(p) => Some(preset_spec(p).ok_or(Error::Invalid)?),
+        None => preset_spec(name),
     };
     let protocol = spec
         .protocol
-        .or_else(|| preset_defaults.map(|(p, _)| p))
+        .or_else(|| preset_defaults.map(|p| p.protocol))
         .unwrap_or(Protocol::Openai);
     let base_url = match nonblank(spec.base_url) {
-        Some(raw) => upstream_url(&raw)
+        Some(raw) => normalize_upstream_url(&raw)
             .map_err(|_| Error::Invalid)?
             .as_str()
             .trim_end_matches('/')
             .to_owned(),
         None => preset_defaults
-            .map(|(_, url)| url.to_owned())
+            .map(|p| p.base_url.to_owned())
             .ok_or(Error::Invalid)?,
     };
     let api_key = nonblank(spec.api_key);
@@ -529,6 +529,11 @@ fn create_provider_at(path: &Path, name: &str, spec: CreateSpec) -> Result<Value
             return Err(Error::Invalid);
         }
         models.push(trimmed.to_owned());
+    }
+    if models.is_empty()
+        && let Some(preset_info) = preset_defaults
+    {
+        models.push(preset_info.default_model.to_owned());
     }
 
     let dir = path.parent().unwrap_or(Path::new("."));

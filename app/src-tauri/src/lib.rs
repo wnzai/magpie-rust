@@ -181,6 +181,20 @@ async fn provider_editor(request: Value) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn provider_test(
+    gateway: tauri::State<'_, Gateway>,
+    request: Value,
+) -> Result<Value, String> {
+    let path = config_path().map_err(|_| "providerReadError".to_owned())?;
+    let online = gateway.state_with_config(&path).running;
+    tauri::async_runtime::spawn_blocking(move || {
+        gateway::provider_test(&gateway::magpie_binary(), &path, &request, online)
+    })
+    .await
+    .map_err(|_| "providerUnavailable".to_owned())?
+}
+
+#[tauri::command]
 async fn extensions(request: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = config_path().map_err(|_| "extConfigError".to_owned())?;
@@ -428,6 +442,7 @@ pub fn run() {
             wiring,
             bind_agent,
             provider_editor,
+            provider_test,
             extensions,
             save_settings,
             gateway_state,

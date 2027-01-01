@@ -26,21 +26,31 @@ const RESPONSE_BYTES: usize = 64 * 1024;
 mod online;
 pub(crate) use online::{PATH, handler};
 
+fn default_key_slot() -> u32 {
+    1
+}
+
 #[derive(ClapArgs, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Args {
     /// Exact provider ID (aliases and routing groups are not accepted).
     provider: String,
-    /// Exact model ID listed under this provider.
+    /// Model ID to test (defaults to the provider's first configured or preset model).
     #[arg(long)]
-    model: String,
-    /// One-based slot in the provider's saved, deduplicated key list.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[serde(default)]
+    model: Option<String>,
+    /// One-based slot in the provider's saved, deduplicated key list (default 1).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    #[serde(default = "default_key_slot")]
     key_slot: u32,
     /// Explicitly use the authenticated local gateway for this profile.
     #[arg(long)]
     #[serde(skip)]
     online: bool,
+    /// Emit machine-readable JSON output (always printed on stdout; accepted for CLI clarity).
+    #[arg(long)]
+    #[serde(skip)]
+    json: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -48,6 +58,8 @@ pub(crate) struct Args {
 struct Report {
     ok: bool,
     status: u16,
+    #[serde(default)]
+    latency_ms: u64,
     error: Option<String>,
     attempts: u8,
     connected: bool,
@@ -91,7 +103,25 @@ pub(crate) fn run(args: Args) -> Result<(), String> {
     Ok(())
 }
 
-async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'static str> {
+pub(super) fn missing_env_var_name(provider: &registry::Provider) -> Option<&str> {
+    provider
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            provider.api_key.as_deref().and_then(|raw| {
+                let trimmed = raw.trim();
+                trimmed
+                    .strip_prefix("env:")
+                    .or_else(|| trimmed.strip_prefix('$'))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+}
+
+async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, String> {
     let offline_config;
     let config = if let Some(state) = &gateway {
         &state.config
@@ -101,7 +131,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
                 command: Command::Serve(config),
                 ..
             }) => config,
-            _ => return Err("cannot load connection test limits"),
+            _ => return Err("cannot load connection test limits".into()),
         };
         &offline_config
     };
@@ -112,14 +142,13 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         .map_err(|_| "cannot load provider registry")?
         .map_err(|_| "cannot load provider registry")?;
     if config.require_key_local || registry.share.require_key_local {
-        return Err("connection test is unavailable when local caller keys are required");
+        return Err("connection test is unavailable when local caller keys are required".into());
     }
-    let provider = registry.authorize_probe(&args.provider, &args.model)?;
-    // An unresolved or changed env reference can shift runtime slots. Limit this
-    // command to providers whose entire slot order is defined by stored values.
-    if provider.auth != AuthMode::ApiKey
-        || provider.oauth.is_some()
-        || provider.api_key_env.is_some()
+    let (provider, model) = registry.authorize_probe(&args.provider, args.model.as_deref())?;
+    if provider.auth != AuthMode::ApiKey || provider.oauth.is_some() {
+        return Err("connection test requires unambiguous saved API key slots".into());
+    }
+    let has_env_ref = provider.api_key_env.is_some()
         || provider
             .api_key
             .iter()
@@ -127,19 +156,34 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
             .any(|key| {
                 let key = key.trim();
                 key.starts_with("env:") || key.starts_with('$')
-            })
-    {
-        return Err("connection test requires unambiguous saved API key slots");
+            });
+    // Multi-key pools containing env references can shift slot indices when an
+    // env var is unset or changes; a single unambiguous env key is safe to probe.
+    if has_env_ref && provider.configured_key_count() > 1 {
+        return Err("connection test requires unambiguous saved API key slots".into());
     }
     let keys = provider.resolve_api_keys();
     let total = keys.len();
     let slot = args.key_slot as usize;
-    let key = keys
-        .into_iter()
-        .nth(slot.checked_sub(1).ok_or("invalid API key slot")?)
-        .ok_or("requested API key slot is not configured")?;
+    let slot_idx = slot.checked_sub(1).ok_or("invalid API key slot")?;
+    let key = if total == 0
+        && provider.is_loopback()
+        && provider.configured_key_count() == 0
+        && slot == 1
+    {
+        None
+    } else if let Some(found) = keys.into_iter().nth(slot_idx) {
+        Some(found)
+    } else {
+        if slot == 1
+            && let Some(env_name) = missing_env_var_name(provider)
+        {
+            return Err(format!("environment variable {env_name} is not set"));
+        }
+        return Err("requested API key slot is not configured".into());
+    };
 
-    let (route, payload) = request(provider.protocol, &args.model);
+    let (route, payload) = request(provider.protocol, &model);
     let body = Bytes::from(payload.to_string());
     let mut payload = Some(payload);
     let sessions = sessions::SessionStore::open(sessions::SessionConfig::default());
@@ -160,7 +204,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
             .reject(route, &headers, &body, &mut payload, false, &sessions)
             .is_some()
     {
-        return Err("connection test input rejected by the request guard");
+        return Err("connection test input rejected by the request guard".into());
     }
     if let Some(agent) =
         provider_user_agent(provider, None).map_err(|_| "cannot prepare provider request")?
@@ -170,7 +214,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
     let slot_label = if total > 1 { Some((slot, total)) } else { None };
     let candidate = registry::Candidate {
         provider: provider.clone(),
-        model: args.model.clone(),
+        model: model.clone(),
         group: None,
     };
     let mut prepared = prepare_candidate_with_key(
@@ -183,7 +227,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         None,
         &candidate,
         &mut sessions.reader(),
-        Some(key),
+        key,
         slot_label,
         None,
     )
@@ -195,7 +239,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
     }
     let input_bytes = prepared.body.len() as u64;
     if input_bytes > config.max_request_bytes || input_bytes > config.max_task_input_bytes {
-        return Err("connection test exceeds the configured request size limit");
+        return Err("connection test exceeds the configured request size limit".into());
     }
     let timeout = Duration::from_secs(config.upstream_timeout_secs.min(30));
     let _profile;
@@ -225,7 +269,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         (client, Arc::new(ledger))
     };
     if !flush(&ledger).await {
-        return Err("cannot verify usage ledger persistence");
+        return Err("cannot verify usage ledger persistence".into());
     }
     if let Some(limit) = provider.quota_limit.filter(|limit| *limit > 0) {
         let (start, _) = provider
@@ -237,7 +281,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
             .saturating_add(ledger::estimate_tokens(input_bytes))
             .saturating_add(OUTPUT_LIMIT);
         if projected > limit {
-            return Err("connection test exceeds the configured provider budget");
+            return Err("connection test exceeds the configured provider budget".into());
         }
     }
 
@@ -249,7 +293,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
         caller: None,
         price: None,
         model: None,
-        request_model: Some(args.model),
+        request_model: Some(model),
         account: slot_label.map(|(slot, total)| format!("key{slot}/{total}")),
         route: route.into(),
         input_bytes,
@@ -263,10 +307,9 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
     };
     let start = Instant::now();
     let result = client
-        .post(format!(
-            "{}{}",
-            prepared.target.as_str().trim_end_matches('/'),
-            prepared.path
+        .post(registry::join_upstream_url(
+            &prepared.target,
+            &prepared.path,
         ))
         .headers(prepared.headers)
         .body(prepared.body)
@@ -317,13 +360,15 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
             "upstream_model_unconfirmed"
         }))
         .or(over_limit.then_some("upstream_output_limit_exceeded"));
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let latency_ms = elapsed_ms.round().clamp(0.0, u64::MAX as f64) as u64;
     let usage = ledger.record_reported_completion(
         &ctx,
         observation.status,
         error.is_some(),
         observation.bytes,
         tokens,
-        start.elapsed().as_secs_f64() * 1000.0,
+        elapsed_ms,
     );
     let persisted = flush(&ledger).await;
     let priced = usage_complete && usage.priced && ctx.price.is_some();
@@ -332,6 +377,7 @@ async fn probe(args: Args, gateway: Option<Arc<Gateway>>) -> Result<Report, &'st
     Ok(Report {
         ok: error.is_none() && persisted,
         status: observation.status,
+        latency_ms,
         error: error.map(str::to_owned),
         attempts: 1,
         connected: observation.connected,
