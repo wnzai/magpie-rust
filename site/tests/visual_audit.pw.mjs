@@ -55,6 +55,9 @@ const HEADER_VIEWPORTS = [
   { name: "600x900", width: 600, height: 900 },
   { name: "768x900", width: 768, height: 900 },
   { name: "1024x768", width: 1024, height: 768 },
+  { name: "1120x900", width: 1120, height: 900 },
+  { name: "1121x900", width: 1121, height: 900 },
+  { name: "1151x900", width: 1151, height: 900 },
   { name: "1440x900", width: 1440, height: 900 },
 ];
 // Warm beige / cream and coffee brown-black tokens that the visual rules forbid.
@@ -230,23 +233,70 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     r: top.r * top.a + bottom.r * (1 - top.a), g: top.g * top.a + bottom.g * (1 - top.a),
     b: top.b * top.a + bottom.b * (1 - top.a), a: 1,
   });
+  const applyGray = (c, amount) => {
+    if (!amount || amount <= 0) return c;
+    const g = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    return { r: c.r + (g - c.r) * amount, g: c.g + (g - c.g) * amount, b: c.b + (g - c.b) * amount, a: c.a };
+  };
+  const grayAmount = cs => {
+    const m = cs.filter && cs.filter.match(/grayscale\(([^)]+)\)/);
+    if (!m) return 0;
+    const raw = m[1].trim();
+    const v = raw.endsWith("%") ? parseFloat(raw) / 100 : parseFloat(raw);
+    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+  };
   const lum = c => {
     const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
     return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
   };
   const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
-  const bgOf = el => {
-    const stack = [];
+  // Composite foreground and background through every ancestor's background, opacity, and grayscale filter.
+  const effectiveColors = el => {
+    const chain = [];
     for (let n = el; n; n = n.parentElement) {
       const cs = getComputedStyle(n);
-      if (cs.backgroundImage && cs.backgroundImage !== "none" && !cs.backgroundImage.startsWith("url")) return null; // gradient: skip
-      const c = parse(cs.backgroundColor);
-      if (c && c.a > 0) { stack.push(c); if (c.a >= 1) break; }
+      if (cs.backgroundImage && cs.backgroundImage !== "none" && !cs.backgroundImage.startsWith("url")) return null;
+      chain.push({ cs, bg: parse(cs.backgroundColor), op: Math.max(0, Math.min(1, Number(cs.opacity))), gray: grayAmount(cs) });
+      if (n === document.body) break;
     }
-    let base = { r: 255, g: 255, b: 255, a: 1 };
+    chain.reverse();
     const rootBg = parse(getComputedStyle(document.body).backgroundColor);
-    if (!stack.length || stack[stack.length - 1].a < 1) base = rootBg && rootBg.a >= 1 ? rootBg : base;
-    return stack.reverse().reduce((acc, c) => blend(c, acc), base);
+    const pageBase = rootBg && rootBg.a >= 1 ? rootBg : { r: 255, g: 255, b: 255, a: 1 };
+    const fgRaw = parse(getComputedStyle(el).color);
+    if (!fgRaw || fgRaw.a === 0) return null;
+    // Compute backdrop behind each node, then fold inner fg/bg outward across any opacity/grayscale group.
+    const backdrops = [];
+    let cur = pageBase;
+    for (const step of chain) {
+      backdrops.push(cur);
+      if (step.bg && step.bg.a > 0) {
+        const effBg = applyGray(step.bg, step.gray);
+        cur = blend({ ...effBg, a: effBg.a * step.op }, cur);
+      }
+    }
+    let bg = cur;
+    let fg = blend(fgRaw, cur);
+    // Re-composite from the innermost opacity/filter ancestor outward onto its backdrop.
+    // First compute local un-dimmed surface inside each opacity/filter boundary, then blend outward.
+    let localBg = pageBase;
+    let groupStack = [];
+    for (let i = 0; i < chain.length; i++) {
+      const step = chain[i];
+      if (step.op < 1 || step.gray > 0) {
+        groupStack.push({ backdrop: localBg, op: step.op, gray: step.gray });
+      }
+      if (step.bg && step.bg.a > 0) localBg = blend(step.bg, localBg);
+    }
+    let compBg = localBg;
+    let compFg = blend(fgRaw, localBg);
+    while (groupStack.length) {
+      const g = groupStack.pop();
+      compBg = blend({ ...applyGray(compBg, g.gray), a: g.op }, g.backdrop);
+      compFg = blend({ ...applyGray(compFg, g.gray), a: g.op }, g.backdrop);
+    }
+    fg = compFg;
+    bg = compBg;
+    return { fg, bg };
   };
   const visible = el => {
     const r = el.getBoundingClientRect();
@@ -271,15 +321,14 @@ const IN_PAGE = ({ forbidden, tapCheck }) => {
     seen.add(el);
     if (!visible(el)) continue;
     const cs = getComputedStyle(el);
-    const fg = parse(cs.color);
-    const bg = bgOf(el);
-    if (!fg || !bg || fg.a === 0) continue;
+    const colors = effectiveColors(el);
+    if (!colors) continue;
     checked++;
-    const r = ratio(blend(fg, bg), bg);
+    const r = ratio(colors.fg, colors.bg);
     const need = 4.5;
     minimum = Math.min(minimum, r);
     if (r + 0.005 < need) {
-      contrast.push({ text: node.textContent.trim().slice(0, 48), ratio: Math.round(r * 100) / 100, need, sel: el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""), color: cs.color, bg: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})` });
+      contrast.push({ text: node.textContent.trim().slice(0, 48), ratio: Math.round(r * 100) / 100, need, sel: el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : ""), color: `rgb(${Math.round(colors.fg.r)}, ${Math.round(colors.fg.g)}, ${Math.round(colors.fg.b)})`, bg: `rgb(${Math.round(colors.bg.r)}, ${Math.round(colors.bg.g)}, ${Math.round(colors.bg.b)})` });
     }
   }
   // Elements that stick out of the viewport horizontally (the real cause of page overflow).
@@ -493,8 +542,8 @@ async function auditHeaderGeometry(browser, siteUrl) {
         if (!result.badge || result.badge.height > 24 || result.brandBadgeOverlap) extra.push("brand version badge wraps or overlaps");
         if (result.brandActionsOverlap) extra.push("brand and actions overlap");
         if (vp.width >= 1024 && result.navTopSpread > 8) extra.push(`navigation links split across rows (${Math.round(result.navTopSpread)}px)`);
-        if (vp.width >= 1152 && result.rows) extra.push("wide header wrapped");
-        if (vp.width >= 768 && vp.width <= 1024) {
+        if (vp.width >= 1121 && result.rows) extra.push("wide header wrapped");
+        if (vp.width >= 768 && vp.width <= 1120) {
           if (result.header && result.header.height > 125) extra.push(`mid header too tall ${Math.round(result.header.height)}px`);
           if (result.navTopSpread > 8) extra.push(`mid navigation split ${Math.round(result.navTopSpread)}px`);
         }
@@ -695,7 +744,7 @@ async function auditMalformed(browser, gw) {
         if (state.windows < 4) extra.push(`quota rows ${state.windows}/4`);
         if (state.budgets < 2) extra.push(`budget rows ${state.budgets}/2`);
         if (state.tasks < 2) extra.push(`task rows ${state.tasks}/2`);
-        if (state.kpis !== 4 || state.safety < 5) extra.push(`kpis ${state.kpis} safety ${state.safety}`);
+        if (state.kpis !== 4 || state.safety !== 5) extra.push(`kpis ${state.kpis} safety ${state.safety}`);
         if (state.traces < 1) extra.push("trace table empty");
         const badW = state.widths.filter(w => !/^(\d+(\.\d+)?)%$/.test(w) || parseFloat(w) > 100);
         if (badW.length) extra.push("bad meter widths " + badW.slice(0, 3).join(","));
@@ -709,86 +758,129 @@ async function auditMalformed(browser, gw) {
 }
 
 async function auditSiteInteractions(browser, siteUrl) {
-  for (const theme of THEMES) {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: theme, reducedMotion: "reduce" });
-    await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, route => route.abort());
-    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: siteUrl }).catch(() => {});
-    await context.addInitScript(t => { try { localStorage.setItem("magpie.theme", t); localStorage.setItem("magpie.stars.v1", JSON.stringify({ count: 1234, ts: Date.now() })); } catch {} }, theme);
-    const page = await context.newPage();
-    const errors = [];
-    page.on("pageerror", e => errors.push("pageerror: " + e.message));
-    page.on("console", m => { if (m.type() === "error" && !/net::ERR_FAILED|ERR_BLOCKED|Failed to load resource/.test(m.text())) errors.push("console: " + m.text()); });
-    await page.goto(`${siteUrl}/index.html?lang=en`, { waitUntil: "load" });
-    await page.waitForTimeout(100);
-    const extra = [];
+  for (const vp of [{ name: "1440x900", width: 1440, height: 900 }, { name: "1024x768", width: 1024, height: 768 }]) {
+    for (const theme of THEMES) {
+      const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme, reducedMotion: "reduce" });
+      await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, route => route.abort());
+      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: siteUrl }).catch(() => {});
+      await context.addInitScript(t => { try { localStorage.setItem("magpie.theme", t); localStorage.setItem("magpie.stars.v1", JSON.stringify({ count: 1234, ts: Date.now() })); } catch {} }, theme);
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", e => errors.push("pageerror: " + e.message));
+      page.on("console", m => { if (m.type() === "error" && !/net::ERR_FAILED|ERR_BLOCKED|Failed to load resource/.test(m.text())) errors.push("console: " + m.text()); });
+      await page.goto(`${siteUrl}/index.html?lang=en`, { waitUntil: "load" });
+      await page.waitForTimeout(100);
+      const extra = [];
 
-    // 1. Theme toggle flips data-theme, aria-pressed, and themed brand image
-    await page.click("#theme");
-    const flipped = await page.evaluate(() => ({
-      theme: document.documentElement.dataset.theme,
-      pressed: document.getElementById("theme")?.getAttribute("aria-pressed"),
-      mark: document.querySelector(".brand img")?.getAttribute("src"),
-    }));
-    const expectTheme = theme === "dark" ? "light" : "dark";
-    if (flipped.theme !== expectTheme || flipped.pressed !== String(expectTheme === "dark")) extra.push(`theme toggle failed (${JSON.stringify(flipped)})`);
-    if (flipped.mark !== (expectTheme === "dark" ? "mark-dark.svg" : "mark.svg")) extra.push(`themed mark mismatch (${flipped.mark})`);
-    await page.click("#theme");
+      // 1. Theme toggle flips data-theme, aria-pressed, and themed brand image
+      await page.click("#theme");
+      const flipped = await page.evaluate(() => ({
+        theme: document.documentElement.dataset.theme,
+        pressed: document.getElementById("theme")?.getAttribute("aria-pressed"),
+        mark: document.querySelector(".brand img")?.getAttribute("src"),
+      }));
+      const expectTheme = theme === "dark" ? "light" : "dark";
+      if (flipped.theme !== expectTheme || flipped.pressed !== String(expectTheme === "dark")) extra.push(`theme toggle failed (${JSON.stringify(flipped)})`);
+      if (flipped.mark !== (expectTheme === "dark" ? "mark-dark.svg" : "mark.svg")) extra.push(`themed mark mismatch (${flipped.mark})`);
+      await page.click("#theme");
 
-    // 2. Language switching across zh-CN, de, ja, back to en
-    for (const lang of ["zh-CN", "de", "ja", "en"]) {
-      await page.selectOption("#language", lang);
-      const docLang = await page.evaluate(() => document.documentElement.lang);
-      if (docLang !== lang) extra.push(`language switch to ${lang} failed (got ${docLang})`);
-    }
+      // 2. Language switching across zh-CN, de, ja, back to en
+      for (const lang of ["zh-CN", "de", "ja", "en"]) {
+        await page.selectOption("#language", lang);
+        const docLang = await page.evaluate(() => document.documentElement.lang);
+        if (docLang !== lang) extra.push(`language switch to ${lang} failed (got ${docLang})`);
+      }
 
-    // 3. Interactive console: 429 failover, 503 no-replay, pause breaker, and contrast while paused
-    await page.click("#c-sim429");
-    await page.waitForTimeout(60);
-    if ((await page.locator("#p-badge-0").textContent()) !== "429") extra.push("429 simulation did not mark primary 429");
-    await page.click("#c-sim503");
-    await page.waitForTimeout(60);
-    if ((await page.locator("#p-badge-0").textContent()) !== "503" || (await page.locator("#p-badge-1").textContent()) !== "0 REQ") extra.push("503 no-replay state mismatch");
-    await page.click("#c-pause");
-    await page.waitForTimeout(60);
-    if (!(await page.evaluate(() => document.getElementById("live-demo")?.classList.contains("is-paused")))) extra.push("pause toggle did not engage stage");
-    const pausedMetrics = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: null });
-    if (pausedMetrics.contrast.length) extra.push(`paused contrast fails: ${pausedMetrics.contrast.map(c => c.sel + ":" + c.ratio).slice(0, 3).join(",")}`);
-    await page.click("#c-reset");
-
-    // 4. Copy button feedback + aria-live status
-    if (await page.locator("#copy:visible").count()) {
-      await page.click("#copy");
+      // 3. Interactive console: 429 failover, 503 no-replay, 4-row loop log non-clipping, pause contrast
+      await page.click("#c-sim429");
       await page.waitForTimeout(60);
-      const liveText = await page.evaluate(() => document.getElementById("copy-live-status")?.textContent.trim() || "");
-      if (!liveText) extra.push("copy button did not update aria-live status");
+      if ((await page.locator("#p-badge-0").textContent()) !== "429") extra.push("429 simulation did not mark primary 429");
+      await page.click("#c-sim503");
+      await page.waitForTimeout(60);
+      if ((await page.locator("#p-badge-0").textContent()) !== "503" || (await page.locator("#p-badge-1").textContent()) !== "0 REQ") extra.push("503 no-replay state mismatch");
+
+      // 3b. Simulate loop x4 must render all 4 entries (400/400/400/200) without clipping the 4th row
+      await page.click("#c-reset");
+      await page.click("#c-loop");
+      await page.waitForTimeout(80);
+      const loopLog = await page.evaluate(() => {
+        const log = document.getElementById("c-log");
+        const box = log.getBoundingClientRect();
+        const codes = [...log.querySelectorAll(".code")].map(n => n.textContent.trim());
+        const lastBottom = log.lastElementChild ? log.lastElementChild.getBoundingClientRect().bottom : 0;
+        return {
+          codes,
+          clientHeight: log.clientHeight,
+          scrollHeight: log.scrollHeight,
+          overflowY: getComputedStyle(log).overflowY,
+          bottomClip: Math.round((lastBottom - box.bottom) * 100) / 100,
+        };
+      });
+      if (loopLog.codes.join(",") !== "400,400,400,200") extra.push(`loop log codes mismatch (${loopLog.codes.join(",")})`);
+      if (loopLog.scrollHeight > loopLog.clientHeight + 1 || loopLog.bottomClip > 0.5) extra.push(`loop log clipped (${loopLog.scrollHeight}>${loopLog.clientHeight}, bottom+${loopLog.bottomClip}px)`);
+      if (loopLog.overflowY === "hidden") extra.push("loop log overflow-y must not be hidden");
+
+      // 3c. Pause state: .win-dimmable readable/interactive text must stay >= 4.5:1 (with ancestor opacity/filter compositing)
+      await page.click("#c-pause");
+      await page.waitForTimeout(80);
+      if (!(await page.evaluate(() => document.getElementById("live-demo")?.classList.contains("is-paused")))) extra.push("pause toggle did not engage stage");
+      const pausedMetrics = await page.evaluate(IN_PAGE, { forbidden: FORBIDDEN_HEX, tapCheck: null });
+      const dimmableCheck = await page.evaluate(() => {
+        const dim = document.querySelector(".win-dimmable");
+        const cs = dim ? getComputedStyle(dim) : null;
+        const chip = document.querySelector(".pause-chip");
+        const chipCs = chip ? getComputedStyle(chip) : null;
+        const parse = c => {
+          const m = c && c.match(/rgba?\(([^)]+)\)/);
+          if (!m) return null;
+          const p = m[1].split(/[ ,/]+/).filter(Boolean).map(Number);
+          return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+        };
+        const lum = c => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
+        const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+        const chipRatio = chipCs ? ratio(parse(chipCs.color), parse(chipCs.backgroundColor)) : 0;
+        return { opacity: cs ? Number(cs.opacity) : 0, filter: cs ? cs.filter : "", chipRatio: Math.round(chipRatio * 100) / 100 };
+      });
+      if (dimmableCheck.opacity < 0.99) extra.push(`paused .win-dimmable dimmed via opacity=${dimmableCheck.opacity}`);
+      if (dimmableCheck.chipRatio < 4.5) extra.push(`pause-chip contrast ${dimmableCheck.chipRatio}<4.5`);
+      if (pausedMetrics.contrast.length) extra.push(`paused contrast fails: ${pausedMetrics.contrast.map(c => c.sel + ":" + c.ratio).slice(0, 3).join(",")}`);
+      await page.click("#c-reset");
+
+      // 4. Copy button feedback + aria-live status
+      if (await page.locator("#copy:visible").count()) {
+        await page.click("#copy");
+        await page.waitForTimeout(60);
+        const liveText = await page.evaluate(() => document.getElementById("copy-live-status")?.textContent.trim() || "");
+        if (!liveText) extra.push("copy button did not update aria-live status");
+      }
+
+      // 5. Keyboard navigation: WAI-ARIA tablist (ArrowLeft / Home / End) & Escape on open <details>
+      await page.locator("#tab-desktop").focus();
+      await page.keyboard.press("ArrowLeft");
+      const tabAfterArrow = await page.evaluate(() => ({
+        activeId: document.activeElement?.id,
+        phoneSel: document.getElementById("tab-phone")?.getAttribute("aria-selected"),
+        phoneTab: document.getElementById("tab-phone")?.tabIndex,
+        deskTab: document.getElementById("tab-desktop")?.tabIndex,
+      }));
+      if (tabAfterArrow.activeId !== "tab-phone" || tabAfterArrow.phoneSel !== "true" || tabAfterArrow.phoneTab !== 0 || tabAfterArrow.deskTab !== -1) {
+        extra.push(`tablist keyboard mismatch (${JSON.stringify(tabAfterArrow)})`);
+      }
+      await page.keyboard.press("End");
+      if ((await page.evaluate(() => document.activeElement?.id)) !== "tab-desktop") extra.push("tablist End key failed");
+
+      await page.locator("#mcp-more-actions summary").click();
+      await page.locator("#copy-mcp-status").focus();
+      await page.keyboard.press("Escape");
+      const escState = await page.evaluate(() => ({
+        open: document.getElementById("mcp-more-actions")?.open,
+        focusTag: document.activeElement?.tagName,
+      }));
+      if (escState.open !== false || escState.focusTag !== "SUMMARY") extra.push(`Escape details close failed (${JSON.stringify(escState)})`);
+
+      record({ target: "site", viewport: vp.name, theme, lang: "ux", ...pausedMetrics, errors, extra });
+      await context.close();
     }
-
-    // 5. Keyboard navigation: WAI-ARIA tablist (ArrowLeft / Home / End) & Escape on open <details>
-    await page.locator("#tab-desktop").focus();
-    await page.keyboard.press("ArrowLeft");
-    const tabAfterArrow = await page.evaluate(() => ({
-      activeId: document.activeElement?.id,
-      phoneSel: document.getElementById("tab-phone")?.getAttribute("aria-selected"),
-      phoneTab: document.getElementById("tab-phone")?.tabIndex,
-      deskTab: document.getElementById("tab-desktop")?.tabIndex,
-    }));
-    if (tabAfterArrow.activeId !== "tab-phone" || tabAfterArrow.phoneSel !== "true" || tabAfterArrow.phoneTab !== 0 || tabAfterArrow.deskTab !== -1) {
-      extra.push(`tablist keyboard mismatch (${JSON.stringify(tabAfterArrow)})`);
-    }
-    await page.keyboard.press("End");
-    if ((await page.evaluate(() => document.activeElement?.id)) !== "tab-desktop") extra.push("tablist End key failed");
-
-    await page.locator("#mcp-more-actions summary").click();
-    await page.locator("#copy-mcp-status").focus();
-    await page.keyboard.press("Escape");
-    const escState = await page.evaluate(() => ({
-      open: document.getElementById("mcp-more-actions")?.open,
-      focusTag: document.activeElement?.tagName,
-    }));
-    if (escState.open !== false || escState.focusTag !== "SUMMARY") extra.push(`Escape details close failed (${JSON.stringify(escState)})`);
-
-    record({ target: "site", viewport: "1440x900", theme, lang: "ux", overflow: 0, overflowOffenders: [], contrast: [], minimum: 21, contrastChecked: 0, paletteHits: [], taps: [], xss: false, injectedNodes: 0, errors, extra });
-    await context.close();
   }
 }
 
