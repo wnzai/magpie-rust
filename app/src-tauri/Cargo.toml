@@ -22,4 +22,4 @@ ureq = { version = "3", default-features = false, features = ["native-tls"] }
 tempfile = "3"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
