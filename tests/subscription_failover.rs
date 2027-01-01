@@ -180,6 +180,7 @@ enum Fault {
     BadRequest,
     TooLarge,
     WrappedError,
+    WrappedBody(&'static str, bool),
     ToolCut,
     Param422,
     Param422Stream,
@@ -223,7 +224,7 @@ impl Fault {
             Fault::ToolCut => "tool_cut",
             Fault::Param422 => "param_422",
             Fault::Param422Stream => "param_422_stream",
-            Fault::WrappedError => "wrapped_error",
+            Fault::WrappedError | Fault::WrappedBody(..) => "wrapped_error",
             Fault::PolicyRefusal403 => "policy_403",
             Fault::WrappedRefusal502 => "wrapped_refusal_502",
             Fault::AccountDisabled403 => "account_disabled_403",
@@ -353,6 +354,7 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
             | Fault::Param422Stream
             | Fault::ToolCut
             | Fault::WrappedError
+            | Fault::WrappedBody(..)
             | Fault::SlowHeaders
             | Fault::Budget422Stream
             | Fault::Bad422Stream
@@ -542,6 +544,10 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
                         "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"output_index\":0,\"delta\":\"{\"}\n\n"
                     };
                     (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], Body::from(fragment)).into_response()
+                }
+                Fault::WrappedBody(error, stream) => {
+                    let media = if stream { "text/event-stream" } else { "application/json" };
+                    ([(header::CONTENT_TYPE, media)], wrapped_body(&path, error, stream)).into_response()
                 }
                 Fault::WrappedError => {
                     let usage = if path.ends_with("/chat/completions") {
@@ -1442,6 +1448,20 @@ async fn failover_to_a_cross_protocol_api_key_member_is_translated() {
     report(&m, cases.len(), &failures);
 }
 
+fn wrapped_body(path: &str, error: &str, stream: bool) -> String {
+    let usage = if path.ends_with("/chat/completions") {
+        r#"{"prompt_tokens":7,"completion_tokens":3}"#
+    } else {
+        r#"{"input_tokens":7,"output_tokens":3}"#
+    };
+    let body = format!(r#"{{"type":"error", "error":{error}, "usage":{usage}}}"#);
+    if stream {
+        format!("event: error\r\ndata: {body}\r\n\r\n")
+    } else {
+        body
+    }
+}
+
 #[tokio::test]
 async fn wrapped_200_charges_each_member_once_before_and_after_failover() {
     for (route, protocol) in [
@@ -1522,6 +1542,54 @@ async fn wrapped_200_charges_each_member_once_before_and_after_failover() {
                 assert!(row.get("usage_unknown_reason").is_none());
                 assert_eq!(row["input_tokens"], input);
                 assert_eq!(row["output_tokens"], output);
+            }
+        }
+        // Finite streams let us verify every forwarded byte, including CRLF.
+        let mut attempts = 2;
+        for (model, error) in [
+            (
+                "group/pair",
+                r#"{"type":"invalid_request_error","message":"bad param"}"#,
+            ),
+            (
+                "group/pair",
+                r#"{"code":"invalid_value","message":"bad param"}"#,
+            ),
+            (
+                "primary/m",
+                r#"{"type":"overloaded_error","message":"busy"}"#,
+            ),
+        ] {
+            for (stream, request_stream) in [(false, false), (true, true), (false, true)] {
+                *primary.fault.lock().unwrap() = Fault::WrappedBody(error, stream);
+                let out = send(&gw, route, model, request_stream).await;
+                attempts += 1;
+                assert_eq!(out.status, 200, "{protocol} {error} {}", out.body);
+                assert_eq!(out.provider, "primary");
+                assert_eq!(out.reason, "");
+                assert_eq!(out.body, wrapped_body(route.path(), error, stream));
+                assert_eq!(primary.hits.load(Ordering::SeqCst), attempts);
+                assert_eq!(backup_hits.load(Ordering::SeqCst), 2);
+                client()
+                    .get(gw.url("/api/status?flush=true"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                let ledger =
+                    fs::read_to_string(home.path().join(".config/magpie-rust/usage.jsonl"))
+                        .unwrap();
+                assert_eq!(ledger.lines().count(), attempts + 2);
+                let row: Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+                assert_eq!(row["provider"], "primary");
+                assert_eq!(row["status"], 200);
+                assert_eq!(row["failed"], false);
+                assert_eq!(row["failover"], false);
+                assert_eq!(row["usage_reported"], true);
+                assert_eq!(row["usage_complete"], true);
+                assert_eq!(row["input_tokens"], 7);
+                assert_eq!(row["output_tokens"], 3);
             }
         }
     }

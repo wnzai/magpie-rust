@@ -4324,7 +4324,7 @@ fn failed_attempt_usage(mut response: reqwest::Response, path: &str) -> usage::T
 
 enum CheckedBody {
     Reply(Bytes, Value),
-    RequestError(Bytes, usage::Tokens),
+    PassthroughError(Bytes, usage::Tokens),
     Stream(reqwest::Response, decompress::Decoding),
     Failure(&'static str, usage::Tokens),
 }
@@ -4346,6 +4346,7 @@ async fn check_upstream_body(
     idle_timeout: Duration,
     path: &str,
     sse: bool,
+    has_backup: bool,
 ) -> CheckedBody {
     let mut tokens = usage::Tokens::from_headers(response.headers());
     if sse {
@@ -4360,8 +4361,8 @@ async fn check_upstream_body(
         };
     if inspect && let Some(status) = routes::wrapped_error_status(&parsed) {
         let body = usage::Tokens::from_failed_json(path, &bytes).unwrap_or_default();
-        return if status == StatusCode::BAD_REQUEST {
-            CheckedBody::RequestError(bytes, body)
+        return if !has_backup || status == StatusCode::BAD_REQUEST {
+            CheckedBody::PassthroughError(bytes, body)
         } else {
             tokens.update(body);
             CheckedBody::Failure("upstream_error_in_200", tokens)
@@ -4454,6 +4455,7 @@ fn observability_provider_key(
 enum UpstreamOutcome {
     Streaming(reqwest::Response, decompress::Decoding),
     BufferedJson {
+        wrapped_error: bool,
         status: StatusCode,
         headers: HeaderMap,
         bytes: Bytes,
@@ -7216,6 +7218,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Duration::from_secs(timeout_secs),
                             &cand_path,
                             resp_is_sse,
+                            next_meta.is_some(),
                         )
                         .await
                         {
@@ -7223,10 +7226,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 response = upstream;
                                 decoding = decoder;
                             }
-                            CheckedBody::RequestError(bytes, upstream_tokens) => {
+                            CheckedBody::PassthroughError(bytes, upstream_tokens) => {
                                 break (
                                     UpstreamOutcome::BufferedJson {
-                                        status: StatusCode::BAD_REQUEST,
+                                        wrapped_error: true,
+                                        status: resp_status,
                                         headers: resp_headers,
                                         bytes,
                                         completed_response: None,
@@ -7266,6 +7270,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         }
                                         break (
                                             UpstreamOutcome::BufferedJson {
+                                                wrapped_error: false,
                                                 status: resp_status,
                                                 headers: resp_headers,
                                                 bytes: translated,
@@ -7376,6 +7381,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 break (
                                     UpstreamOutcome::BufferedJson {
+                                        wrapped_error: false,
                                         status: resp_status,
                                         headers: resp_headers,
                                         bytes: raw_bytes,
@@ -7610,7 +7616,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         let (resp, chosen_idx, ctx) = chosen_response;
         let chosen = &prepared[chosen_idx];
         let succeeded = match &resp {
-            UpstreamOutcome::BufferedJson { status, .. } => status.is_success(),
+            UpstreamOutcome::BufferedJson {
+                status,
+                wrapped_error,
+                ..
+            } => status.is_success() && !wrapped_error,
             UpstreamOutcome::Streaming(response, _) => response.status().is_success(),
         };
         if !succeeded && chosen.credential.is_some() && chosen.oauth_cfg.is_none() {
@@ -8337,6 +8347,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Duration::from_secs(timeout_secs),
                             req_path,
                             resp_is_sse,
+                            next.is_some(),
                         )
                         .await
                         {
@@ -8344,10 +8355,11 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 response = upstream;
                                 decoding = decoder;
                             }
-                            CheckedBody::RequestError(bytes, upstream_tokens) => {
+                            CheckedBody::PassthroughError(bytes, upstream_tokens) => {
                                 break (
                                     UpstreamOutcome::BufferedJson {
-                                        status: StatusCode::BAD_REQUEST,
+                                        wrapped_error: true,
+                                        status: resp_status,
                                         headers: resp_headers,
                                         bytes,
                                         completed_response: None,
@@ -8381,6 +8393,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                             Some(target.origin().ascii_serialization());
                                         break (
                                             UpstreamOutcome::BufferedJson {
+                                                wrapped_error: false,
                                                 status: resp_status,
                                                 headers: resp_headers,
                                                 bytes: translated,
@@ -8465,6 +8478,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     Some(target.origin().ascii_serialization());
                                 break (
                                     UpstreamOutcome::BufferedJson {
+                                        wrapped_error: false,
                                         status: resp_status,
                                         headers: resp_headers,
                                         bytes: raw_bytes,
@@ -8737,13 +8751,15 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     });
     let (status, mut headers, body) = match upstream_outcome {
         UpstreamOutcome::BufferedJson {
+            wrapped_error,
             status,
             headers: resp_headers,
             bytes,
             mut completed_response,
             upstream_tokens,
         } => {
-            if status.is_success()
+            if !wrapped_error
+                && status.is_success()
                 && (requested_stream || active_streaming)
                 && (route == "/v1/responses"
                     || matches!(
