@@ -375,6 +375,12 @@ struct Config {
     /// Maximum stored Responses sessions / conversations kept in memory (LRU eviction).
     #[arg(long, env = "MAGPIE_RUST_SESSION_MAX_ENTRIES", default_value_t = 1_024, value_parser = clap::value_parser!(u32).range(1..=65_536))]
     session_max_entries: u32,
+    /// Maximum normalized input and output JSON bytes per locally stored turn.
+    #[arg(long, env = "MAGPIE_RUST_SESSION_MAX_ENTRY_BYTES", default_value_t = sessions::DEFAULT_ENTRY_BYTES)]
+    session_max_entry_bytes: usize,
+    /// Total in-memory history budget across responses and conversations.
+    #[arg(long, env = "MAGPIE_RUST_SESSION_MAX_BYTES", default_value_t = sessions::DEFAULT_TOTAL_BYTES)]
+    session_max_bytes: usize,
     /// Persist local Responses sessions to disk (`responses-sessions.json` in config dir).
     #[arg(long, env = "MAGPIE_RUST_PERSIST_SESSIONS", action = clap::ArgAction::SetTrue, value_parser = parse_bool_flag)]
     persist_sessions: bool,
@@ -1224,6 +1230,8 @@ async fn serve(
     let sessions = Arc::new(sessions::SessionStore::open(sessions::SessionConfig {
         ttl: Duration::from_secs(config.session_ttl_secs),
         max_entries: config.session_max_entries as usize,
+        max_entry_bytes: config.session_max_entry_bytes,
+        max_bytes: config.session_max_bytes,
         persist_path,
     }));
     let state = Arc::new(Gateway {

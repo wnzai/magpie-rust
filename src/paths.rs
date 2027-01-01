@@ -280,17 +280,26 @@ pub(crate) fn preflight_atomic_write(path: &Path) -> io::Result<ResolvedFile> {
 
 /// Stage the replacement beside the final target. Keep the caller's mode policy
 /// for ordinary files and preserve the target's permissions for linked files.
+#[allow(dead_code)]
 pub(crate) fn prepare_write(
     path: &Path,
     data: &[u8],
     mode: Option<u32>,
+) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
+    prepare_write_with(path, mode, |tmp| tmp.write_all(data))
+}
+
+fn prepare_write_with(
+    path: &Path,
+    mode: Option<u32>,
+    write: impl FnOnce(&mut tempfile::NamedTempFile) -> io::Result<()>,
 ) -> io::Result<(tempfile::NamedTempFile, PathBuf)> {
     let resolved = resolve_for_write(path)?;
     let target = resolved.write_path;
     let dir = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| strip_temp_path(&e))?;
-    tmp.write_all(data)?;
+    write(&mut tmp)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -315,7 +324,16 @@ pub(crate) fn write_atomic(
     new: bool,
     mode: Option<u32>,
 ) -> io::Result<()> {
-    let (tmp, target) = prepare_write(path, data, mode)?;
+    write_atomic_with(path, new, mode, |tmp| tmp.write_all(data))
+}
+
+pub(crate) fn write_atomic_with(
+    path: &Path,
+    new: bool,
+    mode: Option<u32>,
+    write: impl FnOnce(&mut tempfile::NamedTempFile) -> io::Result<()>,
+) -> io::Result<()> {
+    let (tmp, target) = prepare_write_with(path, mode, write)?;
     if new {
         return tmp
             .persist_noclobber(path)

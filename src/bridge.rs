@@ -4522,6 +4522,14 @@ pub fn responses_request_with_sessions_from_value(
                     "unsupported_stateful_responses",
                     "previous_response_id was not found or expired in the local gateway session store",
                 ),
+                HistoryError::TooLarge => (
+                    "session_history_too_large",
+                    "previous_response_id history exceeded the local session storage budget. Resend the conversation with reduced input",
+                ),
+                HistoryError::Evicted => (
+                    "session_history_evicted",
+                    "previous_response_id or an ancestor was evicted from local session storage. Resend the conversation",
+                ),
                 HistoryError::TooDeep => (
                     "previous_response_chain_too_deep",
                     "previous_response_id chain exceeds the local gateway limit of 64 ancestors",
