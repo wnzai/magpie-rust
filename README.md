@@ -278,6 +278,7 @@ magpie-rust key list && magpie-rust quota
 
 - **Default off:** Magpie-Rust stays bound to `127.0.0.1:8787` until you run `share on` (which prints your LAN URL).
 - **Caller keys & quotas:** `key add` prints the generated `mgp_...` key once and stores only its SHA-256 hash on disk. Incoming keys are verified with constant-time hash comparison and never logged. Missing or invalid keys from LAN return `401` (loopback `127.0.0.1` is exempt unless `--require-key-local` is set); exceeding a daily token or monthly USD cap returns `429` with `limit_name`, `reset_at`, and `Retry-After`. `magpie-rust quota` (and `--json`) adds a **By Caller** summary.
+- **Model restrictions** apply to proxy requests whenever the key has a nonempty `--models` list, including `*`. Only POST requests to supported inference and token-counting paths can pass. The gateway checks the model in the Gemini path or a single top-level JSON `model` field. Resource operations such as listing models, reading stored responses, or managing files return `403 caller_model_forbidden` even if the body names an allowed model.
 - **Status & mobile breaker auth:** When LAN sharing is enabled, `GET /api/status` also requires a valid caller key for non-loopback requests (and locally if `--require-key-local` is enabled) and never exposes key hashes or secrets. The phone kill-switch continues to use its dedicated LAN HTTPS pairing mechanism (`companion.py` on `:9443`, one-time QR/link → 24-hour `HttpOnly` session, zero provider keys on the phone).
 
 ### `pace` vs `usage` routing
@@ -642,6 +643,8 @@ Settings come from command-line flags first, then `MAGPIE_RUST_*` environment va
 | `--max-task-input-bytes` | `MAGPIE_RUST_MAX_TASK_INPUT_BYTES` | 8,388,608 (8 MiB total for requests sharing an `X-Magpie-Task-Id`) |
 | `--duplicate-window-ms` | `MAGPIE_RUST_DUPLICATE_WINDOW_MS` | 2,000 (0 disables) |
 | `--max-identical-requests` | `MAGPIE_RUST_MAX_IDENTICAL_REQUESTS` | 3 |
+| `--upstream-timeout-secs` | `MAGPIE_RUST_UPSTREAM_TIMEOUT_SECS` | 120 (1–3600), wait for upstream response headers |
+| `--stream-idle-secs` | `MAGPIE_RUST_STREAM_IDLE_SECS` | 300 (1–3600), maximum idle time between upstream stream events or chunks, including silent reasoning |
 | `--max-attempts` | `MAGPIE_RUST_MAX_ATTEMPTS` | 1 |
 | `--retries` | `MAGPIE_RUST_RETRIES` | 0 |
 | `--shared-idempotency` | `MAGPIE_RUST_SHARED_IDEMPOTENCY` | `false` |

@@ -320,6 +320,8 @@ async fn d03_upstream_body_idle_read_timeout_and_slow_steady_stream() {
             &format!("http://{addr}"),
             "--upstream-timeout-secs",
             "2",
+            "--stream-idle-secs",
+            "2",
             "--duplicate-window-ms",
             "0",
         ],

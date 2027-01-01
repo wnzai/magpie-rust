@@ -364,6 +364,9 @@ struct Config {
     /// Seconds to wait for upstream response headers before returning 504 Gateway Timeout.
     #[arg(long, env = "MAGPIE_RUST_UPSTREAM_TIMEOUT_SECS", default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3_600))]
     upstream_timeout_secs: u64,
+    /// Maximum idle time in seconds between upstream events or chunks (1–3600).
+    #[arg(long, env = "MAGPIE_RUST_STREAM_IDLE_SECS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=3_600))]
+    stream_idle_secs: u64,
     /// Independent API key used only when forwarding to an Anthropic upstream.
     #[arg(long, env = "MAGPIE_RUST_ANTHROPIC_API_KEY", hide_env_values = true)]
     anthropic_api_key: Option<String>,
@@ -1361,15 +1364,67 @@ fn public_path(path: &str) -> &str {
 }
 
 /// Strips optional `/agent/<name>` path prefix (e.g. `/agent/claude/v1/messages`).
-fn strip_agent_prefix(path: &str) -> (Option<&str>, &str) {
+fn split_agent_path(path: &str) -> (Option<&str>, &str) {
     if let Some(rest) = path.strip_prefix("/agent/")
-        && let Some((agent, tail)) = rest.split_once('/')
+        && let Some((agent, _)) = rest.split_once('/')
         && !agent.is_empty()
-        && (tail.starts_with("v1/") || gemini::parse_route(&rest[agent.len()..]).is_some())
     {
         return (Some(agent), &rest[agent.len()..]);
     }
     (None, path)
+}
+
+fn strip_agent_prefix(path: &str) -> (Option<&str>, &str) {
+    let (agent, route) = split_agent_path(path);
+    if agent.is_some() && (route.starts_with("/v1/") || gemini::parse_route(route).is_some()) {
+        (agent, route)
+    } else {
+        (None, path)
+    }
+}
+
+// Only inference operations have a model that can authorize the request.
+// Resource operations must never inherit permission from a JSON body.
+fn restricted_route_model<'a>(method: &Method, route: &'a str) -> Result<Option<&'a str>, ()> {
+    if *method != Method::POST {
+        return Err(());
+    }
+    if matches!(
+        route,
+        "/v1/messages"
+            | "/v1/messages/count_tokens"
+            | "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/complete"
+            | "/v1/responses"
+            | RESPONSES_COMPACT
+            | "/v1/embeddings"
+            | "/v1/images/generations"
+            | "/v1/audio/speech"
+            | "/v1/moderations"
+            | "/bridge/v1/messages"
+            | "/bridge/v1/chat/completions"
+            | "/bridge/v1/responses"
+    ) {
+        return Ok(None);
+    }
+    let (model, operation) = route
+        .strip_prefix("/v1beta/models/")
+        .and_then(|tail| tail.split_once(':'))
+        .ok_or(())?;
+    if !matches!(
+        operation,
+        "generateContent" | "streamGenerateContent" | "countTokens"
+    ) || model.is_empty()
+        || model == "."
+        || model.contains("..")
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(());
+    }
+    Ok(Some(model))
 }
 
 fn log(route: &str, status: StatusCode, estimate: u64, attempts: u32, reason: Option<&str>) {
@@ -3653,6 +3708,26 @@ fn models_list_response(
     Some(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
+fn caller_model_forbidden(route: &str, estimate: u64, caller: &share::CallerKey) -> Response {
+    log(
+        route,
+        StatusCode::FORBIDDEN,
+        estimate,
+        0,
+        Some("caller_model_forbidden"),
+    );
+    caller_auth_error(
+        StatusCode::FORBIDDEN,
+        "caller_model_forbidden",
+        format!(
+            "caller '{}' is not permitted to use this model (allowed: {}). Update with `magpie-rust key add {} --models ...`.",
+            caller.name,
+            caller.models.join(", "),
+            caller.name
+        ),
+    )
+}
+
 fn caller_auth_error(status: StatusCode, code: &'static str, msg: String) -> Response {
     let error_type = if status == StatusCode::UNAUTHORIZED {
         "authentication_error"
@@ -4379,6 +4454,19 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         strip_key_source = Some(src);
     }
 
+    let restricted = authenticated_caller
+        .as_ref()
+        .filter(|c| !c.models.is_empty());
+    let (path_agent, route, path_model) = if let Some(caller) = restricted {
+        let (agent, route) = split_agent_path(raw_route);
+        let Ok(model) = restricted_route_model(&parts.method, route) else {
+            return caller_model_forbidden(route, 0, caller);
+        };
+        (agent, route, model)
+    } else {
+        (path_agent, route, None)
+    };
+
     // Codex probes Responses over WebSocket before falling back to HTTP SSE.
     // Reject the unsupported upgrade before retries exhaust the duplicate budget.
     if parts.method == Method::GET
@@ -4477,10 +4565,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     if let Some(size) = declared.filter(|size| *size > limit) {
         return body_failure(route, limit_status, "request_bytes_exceeded", size, limit);
     }
-    let encoding = if json_upload {
+    let decode_upload = json_upload || restricted.is_some();
+    let encoding = if decode_upload {
         match request_encoding::encoding(&parts.headers) {
             Ok(value) => value,
             Err(_) => {
+                if let Some(caller) = restricted {
+                    return caller_model_forbidden(route, 0, caller);
+                }
                 return body_failure(
                     route,
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -4610,7 +4702,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             );
         }
     };
-    if json_upload {
+    if decode_upload {
         parts.headers.remove(header::CONTENT_ENCODING);
     }
     let body = if let Some(encoding) = encoding {
@@ -4628,6 +4720,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             Err(DecodeError::Busy) => return request_busy(route, "request_decoder_busy", limit),
             Err(_) => {
+                if let Some(caller) = restricted {
+                    return caller_model_forbidden(route, 0, caller);
+                }
                 let reason = match encoding {
                     request_encoding::Encoding::Gzip => "invalid_request_gzip",
                     request_encoding::Encoding::Zstd => "invalid_request_zstd",
@@ -4654,6 +4749,32 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
     }
     let busy = estimate >= BODY_ROOM_FREE && body_permit.is_none();
     let privacy_on = state.privacy_enabled(&reg_snap);
+    let gemini_route = gemini::parse_route(route);
+    let provider_route = json_upload || (parts.method == Method::POST && gemini_route.is_some());
+    // Require an unambiguous model before validation, duplicate admission, or
+    // agent rewrites. Only provider/plugin dispatch can authorize a resolved spec.
+    if let Some(caller) = restricted {
+        #[derive(serde::Deserialize)]
+        struct RequestedModel {
+            model: String,
+        }
+        let model = path_model.map(str::to_owned).or_else(|| {
+            // Struct deserialization rejects duplicate model fields, but also
+            // accepts positional arrays unless we require an object here.
+            if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+                return None;
+            }
+            serde_json::from_slice::<RequestedModel>(&body)
+                .ok()
+                .map(|v| v.model)
+        });
+        let Some(name) = model.as_deref().filter(|name| !name.trim().is_empty()) else {
+            return caller_model_forbidden(route, estimate, caller);
+        };
+        if !provider_route && !caller.allows_model(None, Some(name)) {
+            return caller_model_forbidden(route, estimate, caller);
+        }
+    }
     if route == "/v1/messages/count_tokens" {
         let response = count_tokens::respond(&parts.method, &body, authenticated_caller.as_ref());
         if busy && response.status().is_success() {
@@ -4985,10 +5106,10 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         _ => None,
     };
 
-    let gemini_route = gemini::parse_route(route);
     let request_model = gemini_route
         .as_ref()
         .map(|(m, _)| m.clone())
+        .or_else(|| path_model.map(str::to_owned))
         .or_else(|| raw_json_index.as_ref().and_then(|idx| idx.model.clone()))
         .or_else(|| {
             if let Some(v) = &parsed_json_body {
@@ -5075,23 +5196,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         if let Some(caller) = &authenticated_caller
             && !caller.allows_model(Some(&plugin_spec), None)
         {
-            log(
-                route,
-                StatusCode::FORBIDDEN,
-                estimate,
-                0,
-                Some("caller_model_forbidden"),
-            );
-            return caller_auth_error(
-                StatusCode::FORBIDDEN,
-                "caller_model_forbidden",
-                format!(
-                    "caller '{}' is not permitted to use this model (allowed: {}). Update with `magpie-rust key add {} --models ...`.",
-                    caller.name,
-                    caller.models.join(", "),
-                    caller.name
-                ),
-            );
+            return caller_model_forbidden(route, estimate, caller);
         }
         let candidate = plugin::prepare(
             &state,
@@ -5110,13 +5215,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             return failure(REJECTED, "plugin_route_rejected", 0, 0, "routes");
         };
         pool_dispatch = Some((vec![candidate], false, Vec::new(), None));
-    } else if explicit_mode.is_none()
-        && parts.method == Method::POST
-        && (matches!(
-            route,
-            "/v1/messages" | "/v1/chat/completions" | "/v1/responses" | RESPONSES_COMPACT
-        ) || gemini_route.is_some())
-    {
+    } else if provider_route {
         let reg = &reg_snap;
         let explicit_gateway_prefix = request_model.as_deref().is_some_and(|m| {
             m.starts_with("magpie-rust/")
@@ -5188,23 +5287,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         if let Some(caller) = &authenticated_caller
             && !caller.allows_model(target_spec.as_deref(), request_model.as_deref())
         {
-            log(
-                route,
-                StatusCode::FORBIDDEN,
-                estimate,
-                0,
-                Some("caller_model_forbidden"),
-            );
-            return caller_auth_error(
-                StatusCode::FORBIDDEN,
-                "caller_model_forbidden",
-                format!(
-                    "caller '{}' is not permitted to use this model (allowed: {}). Update with `magpie-rust key add {} --models ...`.",
-                    caller.name,
-                    caller.models.join(", "),
-                    caller.name
-                ),
-            );
+            return caller_model_forbidden(route, estimate, caller);
         }
 
         if target_spec.is_none() && !reg.imported_scopes.is_empty() {
@@ -6852,6 +6935,14 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             )),
         )
     } else {
+        // A provider route can fall through here (e.g. a legacy passthrough
+        // binding). Its resolved spec cannot authorize the raw forwarded model.
+        if provider_route
+            && let Some(caller) = restricted
+            && !caller.allows_model(None, request_model.as_deref())
+        {
+            return caller_model_forbidden(route, estimate, caller);
+        }
         // Only explicitly configured URLs can receive unrouted requests.
         let legacy_route = match explicit_mode {
             Some(bridge::Mode::MessagesToChat) => "/v1/chat/completions",
@@ -8158,7 +8249,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             let no_body = parts.method == Method::HEAD
                 || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED);
-            let idle_timeout = Duration::from_secs(state.config.upstream_timeout_secs);
+            let idle_timeout = Duration::from_secs(state.config.stream_idle_secs);
             if codex_sse_to_json && !no_body {
                 let collected = decoding
                     .read(upstream, MAX_JSON_BODY_BYTES, idle_timeout)
@@ -8545,7 +8636,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     let plan = (!resume_targets.is_empty()).then(|| resume::Plan {
                                         client: state.client.clone(),
                                         targets: std::mem::take(&mut resume_targets),
-                                        header_timeout: idle_timeout,
+                                        header_timeout: Duration::from_secs(
+                                            state.config.upstream_timeout_secs,
+                                        ),
                                         idle_timeout,
                                     });
                                     finish_sse!(resume::stream(events, proto, plan))
