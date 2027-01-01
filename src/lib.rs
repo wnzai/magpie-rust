@@ -732,7 +732,7 @@ struct Gateway {
     rate_limits: Arc<observability::RateLimitStore>,
     cooldowns: Arc<observability::CooldownStore>,
     slow: Arc<slow::Store>,
-    health: Vec<Arc<status::Health>>,
+    health: status::Health,
     history: Mutex<routes::History>,
     registry: Arc<registry::RegistryStore>,
     oauth: Arc<oauth::OAuthManager>,
@@ -1258,11 +1258,7 @@ async fn serve(
         middleware,
         guard,
         gate: config.control_dir.as_deref().map(gate::watch),
-        health: config
-            .targets(None)
-            .iter()
-            .map(|_| Arc::default())
-            .collect(),
+        health: Default::default(),
         privacy: Arc::new(privacy::PrivacyVault::with_literals(std::mem::take(
             &mut config.privacy_literals,
         ))),
@@ -1300,9 +1296,9 @@ async fn serve(
             "Magpie-Rust is listening on http://{address}. Point clients at http://{address}."
         ),
     }));
-    for (health, url) in state.health.iter().zip(state.config.targets(None)) {
-        tokio::spawn(Arc::clone(health).watch(url.clone(), state.upstream_proxy.clone()));
-    }
+    state
+        .health
+        .demand(&state, &state.registry.snapshot(), false);
     let renewal = if state.config.renew_idle.is_empty() {
         None
     } else {
@@ -6522,6 +6518,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
             let timeout_secs = state.config.upstream_timeout_secs;
             let direct = cand_target.scheme() == "magpie-plugin";
+            if !direct {
+                state.health.demand(&state, &reg_snap, false);
+            }
             let req = async {
                 if direct {
                     Ok(state
@@ -6547,6 +6546,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 }
             };
             let result = tokio::time::timeout(Duration::from_secs(timeout_secs), req).await;
+            if !direct && status::needs_recheck(&result) {
+                state.health.demand(&state, &reg_snap, true);
+            }
             let cand_mode = prepared[idx].mode;
             let cand_path = prepared[idx].path.clone();
             let sent = match result {
@@ -8090,8 +8092,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                 .body(req_body.clone())
                 .send();
             let timeout_secs = state.config.upstream_timeout_secs;
-            let sent = match tokio::time::timeout(Duration::from_secs(timeout_secs), request).await
-            {
+            state.health.demand(&state, &reg_snap, false);
+            let result = tokio::time::timeout(Duration::from_secs(timeout_secs), request).await;
+            if status::needs_recheck(&result) {
+                state.health.demand(&state, &reg_snap, true);
+            }
+            let sent = match result {
                 Ok(result) => {
                     log_attempt(
                         &target.origin().ascii_serialization(),

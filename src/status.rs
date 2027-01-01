@@ -708,21 +708,32 @@ impl Recent {
     }
 }
 
+// No timer owns the gateway. Startup, admitted traffic and authorized status
+// reads share one round. An idle gateway opens no sockets, even during an outage.
 #[derive(Default)]
-pub struct Health(Mutex<Option<Value>>);
+pub(crate) struct Health(Mutex<Option<Round>>);
 
-impl Health {
-    /// Probes the upstream with a TCP connect now and then every 10 s.
-    pub async fn watch(
-        self: Arc<Self>,
-        upstream: Url,
-        upstream_proxy: crate::upstream_proxy::UpstreamProxy,
-    ) {
-        let mut warned = false;
-        loop {
-            let probe = probe_with_proxy(&upstream, &upstream_proxy).await;
-            let reachable = probe["reachable"] == true;
-            if !reachable && !warned {
+struct Round {
+    registry: std::sync::Weak<crate::registry::Registry>,
+    primary: Option<String>,
+    probes: Vec<Probe>,
+}
+
+type Reading = tokio::sync::watch::Receiver<Option<(Instant, Value)>>;
+
+struct Probe {
+    url: Url,
+    reading: Reading,
+}
+
+impl Probe {
+    fn start(url: &Url, proxy: &crate::upstream_proxy::UpstreamProxy, warned: bool) -> Reading {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let proxy = proxy.clone();
+        let upstream = url.clone();
+        tokio::spawn(async move {
+            let probe = probe_with_proxy(&upstream, &proxy).await;
+            if probe["reachable"] == false && !warned {
                 crate::paths::write_stderr_line(json!({
                     "event": "upstream_unreachable",
                     "upstream": upstream.origin().ascii_serialization(),
@@ -733,18 +744,127 @@ impl Health {
                     ),
                 }));
             }
-            warned = !reachable;
-            *self.0.lock().expect("health poisoned") = Some(probe);
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            let _ = tx.send(Some((Instant::now(), probe)));
+        });
+        rx
+    }
+
+    fn refresh(
+        &mut self,
+        proxy: &crate::upstream_proxy::UpstreamProxy,
+        now: Instant,
+        failure: bool,
+    ) {
+        let reading = self.reading.borrow();
+        let Some((at, value)) = reading.as_ref() else {
+            return;
+        };
+        let warned = value["reachable"] == false;
+        let ttl = if failure || warned { 1 } else { 10 };
+        if now.duration_since(*at) >= Duration::from_secs(ttl) {
+            drop(reading);
+            self.reading = Self::start(&self.url, proxy, warned);
+        }
+    }
+}
+
+pub(crate) fn needs_recheck(
+    result: &Result<reqwest::Result<reqwest::Response>, tokio::time::error::Elapsed>,
+) -> bool {
+    match result {
+        Ok(Ok(response)) => {
+            response.status().is_server_error()
+                || response.status() == StatusCode::TOO_MANY_REQUESTS
+        }
+        _ => true,
+    }
+}
+
+impl Health {
+    pub(crate) fn demand(
+        &self,
+        state: &Gateway,
+        registry: &Arc<crate::registry::Registry>,
+        failure: bool,
+    ) {
+        // A concurrent reader or attempt is already servicing demand.
+        if let Ok(mut cache) = self.0.try_lock() {
+            Self::refresh(&mut cache, state, registry, failure);
         }
     }
 
-    fn json(&self) -> Value {
-        self.0
-            .lock()
-            .expect("health poisoned")
-            .clone()
-            .unwrap_or(json!({"reachable": null}))
+    fn refresh<'a>(
+        cache: &'a mut Option<Round>,
+        state: &Gateway,
+        registry: &Arc<crate::registry::Registry>,
+        failure: bool,
+    ) -> &'a Round {
+        let proxy = &state.upstream_proxy;
+        if let Some(round) = cache
+            && round.registry.as_ptr() != Arc::as_ptr(registry)
+        {
+            *cache = None;
+        }
+        let round = cache.get_or_insert_with(|| {
+            // Registry-only gateways may switch primary on a hot reload.
+            let config = &state.config;
+            let live = registry
+                .primary_provider()
+                .and_then(|p| crate::upstream_url(&p.base_url).ok());
+            let primary = config.upstream.as_ref().or(live.as_ref());
+            let probes = config
+                .targets_with_primary(None, primary)
+                .into_iter()
+                .map(|url| Probe {
+                    url: url.clone(),
+                    reading: Probe::start(url, proxy, false),
+                })
+                .collect();
+            Round {
+                registry: Arc::downgrade(registry),
+                primary: primary.map(|u| u.origin().ascii_serialization()),
+                probes,
+            }
+        });
+        let now = Instant::now();
+        for probe in &mut round.probes {
+            probe.refresh(proxy, now, failure);
+        }
+        round
+    }
+
+    async fn snapshot(
+        &self,
+        state: &Gateway,
+        registry: &Arc<crate::registry::Registry>,
+    ) -> (Option<String>, Vec<Value>) {
+        let (primary, probes) = {
+            let mut cache = self.0.lock().expect("health poisoned");
+            let round = Self::refresh(&mut cache, state, registry, false);
+            (
+                round.primary.clone(),
+                round
+                    .probes
+                    .iter()
+                    .map(|p| (p.url.origin().ascii_serialization(), p.reading.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Local process discovery uses a 500 ms HTTP deadline. A slow TCP
+        // connect continues in the background, never reporting an old success.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let mut values = Vec::new();
+        for (url, mut rx) in probes {
+            let _ = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)).await;
+            let mut value = rx
+                .borrow()
+                .as_ref()
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| json!({"reachable":null}));
+            value["url"] = json!(url);
+            values.push(value);
+        }
+        (primary, values)
     }
 }
 
@@ -1078,16 +1198,11 @@ pub async fn handler(
     );
     let budgets = configured_budgets_json(&registry, &state.usage_ledger, now);
     let extensions = extensions_status_json(&registry);
-    let upstreams: Vec<_> = state
-        .health
-        .iter()
-        .zip(config.targets(None))
-        .map(|(h, url)| {
-            let mut value = h.json();
-            value["url"] = json!(url.origin().ascii_serialization());
-            value
-        })
-        .collect();
+    let (primary, upstreams) = state.health.snapshot(&state, &registry).await;
+    let upstream = upstreams.first().cloned().map(|mut v| {
+        v.as_object_mut().unwrap().remove("url");
+        v
+    });
     let history = state.history.lock().unwrap().clone();
     let storage = state.usage_ledger.storage_json().await;
     let body = json!({
@@ -1104,7 +1219,7 @@ pub async fn handler(
         "uptime_s": state.started.elapsed().as_secs(),
         "config": {
             "listen": state.listen.to_string(),
-            "upstream": config.diagnostic_upstream().map(|url| url.origin().ascii_serialization()),
+            "upstream": primary,
             "upstream_proxy": state.upstream_proxy.redacted_display(),
             "max_request_bytes": config.max_request_bytes,
             "max_task_requests": config.max_task_requests,
@@ -1116,7 +1231,7 @@ pub async fn handler(
             "max_attempts": config.max_attempts,
             "retries": config.retries,
         },
-        "upstream": state.health.first().map(|health| health.json()),
+        "upstream": upstream,
         "latency": latency,
         "tasks": state.tasks.snapshot(config.max_task_requests.into(), config.max_task_input_bytes, privacy),
         "recent_requests": requests,

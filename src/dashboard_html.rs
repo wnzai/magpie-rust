@@ -337,6 +337,7 @@ footer{max-width:78rem;margin:0 auto;padding:.4rem 1.4rem 2rem;display:flex;flex
       <span class="small muted mono push" id="stream-state">SSE</span>
     </div>
     <div id="live-pulse-list"></div>
+    <div class="small muted" id="probe-state" hidden></div>
   </section>
 
   <section class="card" id="agent-routing-card" data-testid="agent-routing">
@@ -599,6 +600,11 @@ const labels={
   hit:["Hit rate","命中率","命中率","ヒット率"],
   burn:["429 / Burn rate","429 与速率","429 與速率","429・消費速度"],
   observed:["Observed","观察","觀察","観測"],
+  proxyTcp:["Proxy TCP","代理 TCP","代理 TCP","プロキシ TCP"],
+  upstreamTcp:["Upstream TCP","上游 TCP","上游 TCP","上流 TCP"],
+  tcpUp:["reachable","可连接","可連線","接続可"],
+  tcpDown:["unreachable","无法连接","無法連線","接続不可"],
+  lastCheck:["Last check","上次探测","上次探測","最終確認"],
   cooldown:["Cooling down","冷却中","冷卻中","待機中"],
   partialCooldown:["Partial cooldown","部分冷却","部分冷卻","一部待機中"],
   cooldown429:["Rate limit (429)","限流 (429)","限流 (429)","レート制限 (429)"],
@@ -1308,6 +1314,12 @@ function renderFlight(snapshot){
 }
 function renderStatusPanels(){
   const st=obj(statusData);
+  const probe=obj(st.upstream),line=$("probe-state");
+  line.hidden=typeof probe.reachable!=="boolean";
+  line.textContent=line.hidden?"":[
+    t(probe.via_proxy?"proxyTcp":"upstreamTcp")+" · "+t(probe.reachable?"tcpUp":"tcpDown"),
+    t("lastCheck")+" "+fmtTime(probe.checked_unix_ms)
+  ].join(" · ");
   renderFlight(st);
   if(Array.isArray(st.in_flight_requests))syncLiveSnapshot(st.in_flight_requests);
   renderLivePulse();

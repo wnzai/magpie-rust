@@ -235,7 +235,13 @@ fn count_failure_reports_both_routes_without_request_details() {
     assert!(!message.contains("private-marker"));
 }
 
-async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::Sender<()>) {
+async fn start_mock_proxy() -> (
+    SocketAddr,
+    Arc<Mutex<Vec<ProxyHit>>>,
+    oneshot::Sender<()>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (notice, probes) = tokio::sync::mpsc::unbounded_channel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits: Arc<Mutex<Vec<ProxyHit>>> = Arc::new(Mutex::new(Vec::new()));
@@ -249,12 +255,18 @@ async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break; };
                     let hits_conn = Arc::clone(&hits_bg);
+                    let notice = notice.clone();
                     tokio::spawn(async move {
                         let (read_half, mut write_half) = stream.into_split();
                         let mut reader = TokioBufReader::new(read_half);
                         let mut request_line = String::new();
-                        if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
-                            return;
+                        match reader.read_line(&mut request_line).await {
+                            Ok(0) => {
+                                let _ = notice.send(());
+                                return;
+                            }
+                            Err(_) => return,
+                            Ok(_) => {}
                         }
                         let request_line = request_line.trim_end_matches(['\r', '\n']).to_owned();
                         let mut has_basic_auth = false;
@@ -310,7 +322,7 @@ async fn start_mock_proxy() -> (SocketAddr, Arc<Mutex<Vec<ProxyHit>>>, oneshot::
         }
     });
 
-    (addr, hits, stop_tx)
+    (addr, hits, stop_tx, probes)
 }
 
 async fn start_mock_upstream() -> (SocketAddr, Arc<Mutex<usize>>, oneshot::Sender<()>) {
@@ -404,7 +416,7 @@ fn sample_anthropic_body(model: &str) -> Value {
 
 #[tokio::test]
 async fn upstream_proxy_routing_default_direct_env_and_loopback_bypass() {
-    let (proxy_addr, proxy_hits, _stop_proxy) = start_mock_proxy().await;
+    let (proxy_addr, proxy_hits, _stop_proxy, _) = start_mock_proxy().await;
     let (local_up_addr, local_hits, _stop_local) = start_mock_upstream().await;
     let client = http_client();
 
@@ -736,7 +748,7 @@ async fn unreachable_proxy_returns_502_json_without_leaking_credentials() {
 
 #[tokio::test]
 async fn up_persists_upstream_proxy_across_restart_and_doctor_hints_shell_proxy() {
-    let (proxy_addr, proxy_hits, _stop_proxy) = start_mock_proxy().await;
+    let (proxy_addr, proxy_hits, _stop_proxy, _) = start_mock_proxy().await;
     let (local_up_addr, _local_hits, _stop_local) = start_mock_upstream().await;
     let client = http_client();
 
@@ -1368,4 +1380,176 @@ async fn unreachable_proxy_skips_same_proxy_candidates_and_fails_over_to_direct_
         assert_eq!(quota["totals"]["requests"], 1, "{quota}");
         assert_eq!(quota["totals"]["errors"], 1, "{quota}");
     }
+}
+
+// A health probe connects and immediately closes without sending HTTP headers.
+// Count those sockets separately from actual forwarded requests.
+async fn expect_probe(listener: &TcpListener) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .expect("missing TCP probe");
+}
+
+async fn live_health(addr: &str) -> Value {
+    http_client()
+        .get(format!("http://{addr}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn idle_proxy_stays_quiet_and_traffic_wakes_one_probe() {
+    let home = tempfile::tempdir().unwrap();
+    let (proxy, hits, _stop, mut probes) = start_mock_proxy().await;
+    let url = format!("http://{proxy}");
+    let (_gateway, addr) = spawn_gateway(
+        home.path(),
+        &[],
+        &[
+            "--upstream",
+            "http://mock.upstream.invalid",
+            "--upstream-proxy",
+            &url,
+        ],
+    );
+    let deadline = Duration::from_secs(5);
+    assert_eq!(
+        tokio::time::timeout(deadline, probes.recv()).await.unwrap(),
+        Some(())
+    );
+    assert_eq!(live_health(&addr).await["upstream"]["reachable"], true);
+    // Observe the entire old polling interval. Fail immediately on a stray connection.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10500), probes.recv())
+            .await
+            .is_err()
+    );
+    let response = http_client()
+        .post(format!("http://{addr}/v1/messages"))
+        .header("x-api-key", "sk-test")
+        .header("anthropic-version", "2023-06-01")
+        .json(&sample_anthropic_body("test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_proxy_count(&hits, 1);
+    assert_eq!(
+        tokio::time::timeout(deadline, probes.recv()).await.unwrap(),
+        Some(())
+    );
+}
+
+#[tokio::test]
+async fn status_coalesces_proxy_recovery_and_preserves_cli_schema() {
+    let home = tempfile::tempdir().unwrap();
+    let port = free_closed_port();
+    let target = format!("127.0.0.1:{port}");
+    let url = format!("http://{target}");
+    let (_gateway, addr) = spawn_gateway(
+        home.path(),
+        &[],
+        &[
+            "--upstream",
+            "http://mock.upstream.invalid",
+            "--upstream-proxy",
+            &url,
+        ],
+    );
+    let failed = live_health(&addr).await;
+    assert_eq!(failed["upstream"]["reachable"], false);
+    assert!(failed["upstream"]["error"].is_string());
+    let proxy = TcpListener::bind(&target).await.unwrap();
+    // Poll the public API until the short failure cache expires, without relying
+    // on the precise scheduling of the child process.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            let reads = futures_util::future::join_all((0..4).map(|_| live_health(&addr))).await;
+            if reads.iter().all(|v| v["upstream"]["reachable"] == true) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("recovery on demand");
+    expect_probe(&proxy).await;
+    let out = clean_cmd(home.path())
+        .env("MAGPIE_RUST_LISTEN", &addr)
+        .args(["status", "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let health = &status["upstream"];
+    assert_eq!(health["reachable"], true);
+    assert_eq!(health["target"], target);
+    assert_eq!(health["via_proxy"], url);
+    assert!(health["connect_ms"].is_number());
+    assert!(health["checked_unix_ms"].is_u64());
+    assert_eq!(health.get("error"), Some(&Value::Null));
+    let mut listed = status["upstreams"][0].clone();
+    assert_eq!(
+        listed.as_object_mut().unwrap().remove("url"),
+        Some(json!("http://mock.upstream.invalid"))
+    );
+    assert_eq!(&listed, health);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), proxy.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn authorized_status_refreshes_a_hot_reloaded_primary() {
+    let home = tempfile::tempdir().unwrap();
+    let add = |name: &str| {
+        let output = clean_cmd(home.path())
+            .args([
+                "provider",
+                "add",
+                name,
+                "--protocol",
+                "anthropic",
+                "--base-url",
+                &format!("http://{name}.invalid"),
+                "--api-key",
+                "sk-test",
+                "--models",
+                "m",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    add("z-first");
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", proxy.local_addr().unwrap());
+    let (_gateway, addr) = spawn_gateway(home.path(), &[], &["--upstream-proxy", &url]);
+    expect_probe(&proxy).await;
+    assert_eq!(
+        live_health(&addr).await["config"]["upstream"],
+        "http://z-first.invalid"
+    );
+    add("a-new");
+    let next = live_health(&addr).await;
+    assert_eq!(next["config"]["upstream"], "http://a-new.invalid");
+    assert_eq!(next["upstreams"][0]["url"], next["config"]["upstream"]);
+    assert_eq!(next["upstream"]["via_proxy"], url);
+    expect_probe(&proxy).await;
 }
