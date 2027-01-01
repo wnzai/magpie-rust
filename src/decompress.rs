@@ -21,7 +21,8 @@ use tokio::{
 use tokio_util::io::{ReaderStream, StreamReader};
 
 const BLOCK: usize = 16 * 1024;
-const BUDGET: usize = 32 * 1024 * 1024 / BLOCK;
+// Buffer::finish briefly holds both segmented and contiguous copies.
+const BUDGET: usize = 2 * crate::MAX_JSON_BODY_BYTES / BLOCK;
 const DECODER_BUDGET: usize = 16 * 1024 * 1024 / BLOCK;
 static BUFFERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(BUDGET)));
 // Decoder state can grow before a single output byte is produced. Account for

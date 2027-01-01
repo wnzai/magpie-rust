@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     io,
+    sync::{Arc, LazyLock},
 };
 
 use axum::body::Bytes;
@@ -11,7 +12,63 @@ use serde_json::Value;
 
 use crate::usage::{Chunk, RawGeminiUsage, RawUsage, RawUsageDetails, Tokens};
 
-pub(crate) const MAX_EVENT_BYTES: usize = 1024 * 1024;
+// Bound the entire wire event, including field names and CR/LF delimiters.
+// This also bounds each line, even when split across arbitrary HTTP chunks.
+// Compressed streams have a separate cumulative budget in decompress.
+pub(crate) const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
+
+// Keep the common small-event path free of semaphore operations. Charge
+// larger fragmented events by capacity until their last downstream Bytes
+// reference drops. Never wait for permits while holding a partial event.
+static LARGE_EVENTS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4 * MAX_EVENT_BYTES)));
+
+#[derive(Default)]
+struct PartialEvent {
+    bytes: Vec<u8>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for PartialEvent {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl PartialEvent {
+    fn append(&mut self, input: &[u8], report: &impl Fn(&'static str)) -> io::Result<()> {
+        // The scanner checks the wire limit before every append.
+        let size = self.bytes.len() + input.len();
+        if size > 1024 * 1024 && self.permit.as_ref().is_none_or(|p| p.num_permits() < size) {
+            let capacity = size.next_power_of_two();
+            let held = self.permit.as_ref().map_or(0, |p| p.num_permits());
+            let extra = LARGE_EVENTS
+                .clone()
+                .try_acquire_many_owned((capacity - held) as u32)
+                .map_err(|_| {
+                    let reason = "sse_buffer_budget_exceeded";
+                    report(reason);
+                    io::Error::other(reason)
+                })?;
+            match &mut self.permit {
+                Some(permit) => permit.merge(extra),
+                None => self.permit = Some(extra),
+            }
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(())
+    }
+
+    fn take(&mut self) -> Bytes {
+        let event = std::mem::take(self);
+        if event.permit.is_some() {
+            Bytes::from_owner(event)
+        } else {
+            Bytes::from(event.bytes)
+        }
+    }
+}
 
 /// Zero-DOM JSON deserializer that retains serde_json::Value's strict scalar validation.
 /// Unlike serde::de::IgnoredAny, this forces strings and numbers through serde_json's
@@ -458,7 +515,7 @@ pub fn validated(
 ) -> impl Stream<Item = Result<Chunk, io::Error>> + Send {
     async_stream::try_stream! {
         pin_mut!(upstream);
-        let mut event = Vec::new();
+        let mut event = PartialEvent::default();
         let mut tools_seen = HashSet::new();
         let mut chat = ChatState::default();
         let mut messages = MessagesState::default();
@@ -476,7 +533,7 @@ pub fn validated(
                 }
                 None => {
                     if pending_cr && line_is_empty {
-                        let ev = Bytes::from(std::mem::take(&mut event));
+                        let ev = event.take();
                         yield finish_event(
                             ev,
                             mode,
@@ -489,39 +546,39 @@ pub fn validated(
                     }
                     match mode {
                         Mode::Responses => {
-                            if !event.is_empty() || !responses.terminated {
+                            if !event.bytes.is_empty() || !responses.terminated {
                                 let reason = "incomplete_responses_stream";
                                 report_error(reason);
                                 Err(io::Error::other(reason))?;
                             }
                         }
                         Mode::Messages => {
-                            if !event.is_empty() || !messages.terminated {
+                            if !event.bytes.is_empty() || !messages.terminated {
                                 let reason = "incomplete_messages_stream";
                                 report_error(reason);
                                 Err(io::Error::other(reason))?;
                             }
                         }
                         Mode::ChatCompletions => {
-                            if !event.is_empty() || !chat.terminated {
+                            if !event.bytes.is_empty() || !chat.terminated {
                                 let reason = "incomplete_chat_stream";
                                 report_error(reason);
                                 Err(io::Error::other(reason))?;
                             }
                         }
                         Mode::Default => {
-                            if !event.is_empty() {
-                                if std::str::from_utf8(&event).is_err() {
+                            if !event.bytes.is_empty() {
+                                if std::str::from_utf8(&event.bytes).is_err() {
                                     let reason = "invalid_sse_utf8";
                                     report_error(reason);
                                     Err(io::Error::other(reason))?;
                                 }
-                                if has_truncated_json_data(&event) {
+                                if has_truncated_json_data(&event.bytes) {
                                     let reason = "incomplete_sse_stream";
                                     report_error(reason);
                                     Err(io::Error::other(reason))?;
                                 }
-                                yield Chunk::from(Bytes::from(event));
+                                yield Chunk::from(event.take());
                             }
                         }
                     }
@@ -538,16 +595,16 @@ pub fn validated(
             if pending_cr {
                 pending_cr = false;
                 if bytes[0] == b'\n' {
-                    if event.len() + 1 > MAX_EVENT_BYTES {
+                    if event.bytes.len() + 1 > MAX_EVENT_BYTES {
                         let reason = "sse_event_too_large";
                         report_error(reason);
                         Err(io::Error::other(reason))?;
                     }
-                    event.push(b'\n');
+                    event.append(b"\n", &report_error)?;
                     pos = 1;
                     slice_start = 1;
                     if line_is_empty {
-                        let ev = Bytes::from(std::mem::take(&mut event));
+                        let ev = event.take();
                         yield finish_event(
                             ev,
                             mode,
@@ -561,7 +618,7 @@ pub fn validated(
                     line_is_empty = true;
                 } else {
                     if line_is_empty {
-                        let ev = Bytes::from(std::mem::take(&mut event));
+                        let ev = event.take();
                         yield finish_event(
                             ev,
                             mode,
@@ -580,18 +637,18 @@ pub fn validated(
                 let rel = rest.iter().position(|&b| b == b'\n' || b == b'\r');
                 match rel {
                     None => {
-                        let cur_len = if event.is_empty() {
+                        let cur_len = if event.bytes.is_empty() {
                             pos - slice_start
                         } else {
-                            event.len()
+                            event.bytes.len()
                         };
                         if cur_len + rest.len() > MAX_EVENT_BYTES {
                             let reason = "sse_event_too_large";
                             report_error(reason);
                             Err(io::Error::other(reason))?;
                         }
-                        if !event.is_empty() {
-                            event.extend_from_slice(rest);
+                        if !event.bytes.is_empty() {
+                            event.append(rest, &report_error)?;
                         }
                         line_is_empty = false;
                         pos = bytes.len();
@@ -599,18 +656,18 @@ pub fn validated(
                     Some(offset) => {
                         let delim = rest[offset];
                         let seg_len = offset + 1;
-                        let cur_len = if event.is_empty() {
+                        let cur_len = if event.bytes.is_empty() {
                             pos - slice_start
                         } else {
-                            event.len()
+                            event.bytes.len()
                         };
                         if cur_len + seg_len > MAX_EVENT_BYTES {
                             let reason = "sse_event_too_large";
                             report_error(reason);
                             Err(io::Error::other(reason))?;
                         }
-                        if !event.is_empty() {
-                            event.extend_from_slice(&rest[..seg_len]);
+                        if !event.bytes.is_empty() {
+                            event.append(&rest[..seg_len], &report_error)?;
                         }
                         if offset > 0 {
                             line_is_empty = false;
@@ -618,13 +675,13 @@ pub fn validated(
                         pos += seg_len;
                         if delim == b'\n' {
                             if line_is_empty {
-                                let ev = if event.is_empty() {
+                                let ev = if event.bytes.is_empty() {
                                     let s = chunk.slice(slice_start..pos);
                                     slice_start = pos;
                                     s
                                 } else {
                                     slice_start = pos;
-                                    Bytes::from(std::mem::take(&mut event))
+                                    event.take()
                                 };
                                 yield finish_event(
                                     ev,
@@ -639,29 +696,29 @@ pub fn validated(
                             line_is_empty = true;
                         } else if pos < bytes.len() {
                             if bytes[pos] == b'\n' {
-                                let cur_len = if event.is_empty() {
+                                let cur_len = if event.bytes.is_empty() {
                                     pos - slice_start
                                 } else {
-                                    event.len()
+                                    event.bytes.len()
                                 };
                                 if cur_len + 1 > MAX_EVENT_BYTES {
                                     let reason = "sse_event_too_large";
                                     report_error(reason);
                                     Err(io::Error::other(reason))?;
                                 }
-                                if !event.is_empty() {
-                                    event.push(b'\n');
+                                if !event.bytes.is_empty() {
+                                    event.append(b"\n", &report_error)?;
                                 }
                                 pos += 1;
                             }
                             if line_is_empty {
-                                let ev = if event.is_empty() {
+                                let ev = if event.bytes.is_empty() {
                                     let s = chunk.slice(slice_start..pos);
                                     slice_start = pos;
                                     s
                                 } else {
                                     slice_start = pos;
-                                    Bytes::from(std::mem::take(&mut event))
+                                    event.take()
                                 };
                                 yield finish_event(
                                     ev,
@@ -680,8 +737,8 @@ pub fn validated(
                     }
                 }
             }
-            if event.is_empty() && slice_start < bytes.len() {
-                event.extend_from_slice(&bytes[slice_start..]);
+            if event.bytes.is_empty() && slice_start < bytes.len() {
+                event.append(&bytes[slice_start..], &report_error)?;
             }
         }
     }
@@ -2531,28 +2588,57 @@ mod tests {
         assert!(err.is_none());
         assert_eq!(out_two, out_single);
 
-        // Exact MAX_EVENT_BYTES passes; MAX_EVENT_BYTES + 1 fails with sse_event_too_large.
-        let prefix = b"data: ";
-        let suffix = b"\n\n";
-        let max_body_len = MAX_EVENT_BYTES - prefix.len() - suffix.len();
-        let mut exact = Vec::with_capacity(MAX_EVENT_BYTES);
-        exact.extend_from_slice(prefix);
-        exact.resize(prefix.len() + max_body_len, b'x');
-        exact.extend_from_slice(suffix);
-        assert_eq!(exact.len(), MAX_EVENT_BYTES);
-        let (_, err) = run_chat(vec![
-            Ok(Bytes::from(exact)),
+        for size in [MAX_EVENT_BYTES - 1, MAX_EVENT_BYTES, MAX_EVENT_BYTES + 1] {
+            let mut event = Vec::with_capacity(size);
+            event.push(b':');
+            event.resize(size - 4, b'x');
+            event.extend_from_slice(b"\r\n\r\n");
+            let bytes = Bytes::from(event);
+            let (out, err) = run_chat(vec![
+                Ok(bytes.slice(..size - 3)),
+                Ok(bytes.slice(size - 3..size - 1)),
+                Ok(bytes.slice(size - 1..)),
+                Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+            ])
+            .await;
+            if size <= MAX_EVENT_BYTES {
+                assert_eq!(err, None);
+                assert!(out[0] == bytes);
+            } else {
+                assert_eq!(err, Some("sse_event_too_large"));
+                assert!(out.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn large_tool_deltas_and_multiline_data_survive_split_crlf() {
+        for size in [1_258_292, 4 << 20, 8 << 20] {
+            let args = serde_json::json!({"code":"x".repeat(size)}).to_string();
+            let delta = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"write","arguments":args}}]}}]});
+            let event = format!("data: {delta}\r\n\r\n");
+            let bytes = Bytes::from(event);
+            let mut chunks: Vec<_> = bytes[..bytes.len() - 3]
+                .chunks(8191)
+                .map(|c| Ok(Bytes::copy_from_slice(c)))
+                .collect();
+            chunks.push(Ok(Bytes::from_static(b"\n\r")));
+            chunks.push(Ok(Bytes::from_static(b"\ndata: [DONE]\n\n")));
+            let (out, err) = run_chat(chunks).await;
+            assert_eq!(err, None);
+            assert!(out[0] == bytes);
+        }
+        let pad = " ".repeat(700_000);
+        let event = Bytes::from(format!(
+            "data: {{\"choices\":{pad}\r\ndata: {pad}[]}}\r\n\r\n"
+        ));
+        let (out, err) = run_chat(vec![
+            Ok(event.clone()),
             Ok(Bytes::from_static(b"data: [DONE]\n\n")),
         ])
         .await;
-        assert!(err.is_none());
-
-        let mut too_big = Vec::with_capacity(MAX_EVENT_BYTES + 1);
-        too_big.extend_from_slice(prefix);
-        too_big.resize(prefix.len() + max_body_len + 1, b'x');
-        too_big.extend_from_slice(suffix);
-        let (_, err) = run_chat(vec![Ok(Bytes::from(too_big))]).await;
-        assert_eq!(err, Some("sse_event_too_large"));
+        assert_eq!(err, None);
+        assert!(out[0] == event);
     }
 
     #[tokio::test]

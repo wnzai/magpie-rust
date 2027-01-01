@@ -415,7 +415,7 @@ async fn default_limit_forwards_large_messages_and_reports_oversize() {
         .send()
         .await
         .unwrap();
-    assert_eq!(over.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = assert_rejection(
         over,
         json!({"reason":"request_bytes_exceeded","estimate":33554433,"limit":33554432}),
@@ -803,7 +803,7 @@ async fn rejections_tell_the_client_what_to_change_and_not_to_retry() {
         .send()
         .await
         .unwrap();
-    assert_eq!(too_big.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let body = assert_rejection(
         too_big,
         json!({"type": "invalid_request_error", "reason": "request_bytes_exceeded", "estimate": 27, "limit": 10}),
@@ -1042,7 +1042,7 @@ async fn status_reports_config_tasks_requests_and_upstream_without_secrets() {
         .send()
         .await
         .unwrap();
-    assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(blocked.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     // The upstream probe runs at startup; wait for its first result.
     let mut status = Value::Null;
@@ -1085,7 +1085,7 @@ async fn status_reports_config_tasks_requests_and_upstream_without_secrets() {
     assert!(requests[0]["duration_ms"].as_f64().unwrap() >= 0.0);
     assert_eq!(requests[1]["blocked"], true);
     assert_eq!(requests[1]["reason"], "request_bytes_exceeded");
-    assert_eq!(requests[1]["status"], 400);
+    assert_eq!(requests[1]["status"], 413);
     assert_eq!(status["latency"]["samples"], 1);
 
     let text = status.to_string();
@@ -2568,7 +2568,9 @@ async fn responses_bridge_maps_stateless_multi_tools_stream_and_rejects_stateful
 async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
-    let app = Router::new().fallback(|r: Request| async move {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    async fn respond(r: Request) -> Response {
         let path = r.uri().path().to_owned();
         if path == "/oa/v1/responses/resp_123" {
             return Json(json!({"id": "resp_123", "status": "completed"})).into_response();
@@ -2587,6 +2589,14 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
                     "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n"
                 );
                 sse(Body::from(body))
+            }
+            "partial_json" => {
+                let stream = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_half\",\"status\":\"in_progress\"}}\n\n"));
+                    sleep(Duration::from_millis(100)).await;
+                    yield Ok(Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":"));
+                };
+                sse(Body::from_stream(stream))
             }
             "truncated" => {
                 let body = concat!(
@@ -2625,6 +2635,10 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
             }
             _ => StatusCode::BAD_REQUEST.into_response(),
         }
+    }
+    let app = Router::new().fallback(move |r: Request| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        respond(r)
     });
     let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
     let mut gateway =
@@ -2659,11 +2673,13 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
 
     // Truncated, lifecycle-violating, malformed-tool, and disconnected streams all abort with complete=false.
     for (mode, expected_reason) in [
+        ("partial_json", "incomplete_responses_stream"),
         ("truncated", "incomplete_responses_stream"),
         ("unclosed_item", "responses_lifecycle_error"),
         ("bad_tool_args", "invalid_responses_sse"),
         ("disconnect", "upstream_body_error"),
     ] {
+        let before = calls.load(Ordering::SeqCst);
         let resp = client()
             .post(gateway.url("/v1/responses"))
             .bearer_auth("sk-oa")
@@ -2690,6 +2706,10 @@ async fn responses_passthrough_sse_validates_lifecycle_and_disconnect() {
             !body_str.contains("response.completed"),
             "{mode} must not emit response.completed"
         );
+        if mode == "partial_json" {
+            assert!(body_str.contains("response.created"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
         let mut saw_reason = false;
         let mut saw_incomplete = false;
         for _ in 0..8 {
@@ -3055,7 +3075,7 @@ async fn zstd_responses_enforce_both_limits_before_forwarding() {
     for request in [
         send(path).header(header::CONTENT_ENCODING, "identity"),
         http.post(gateway.url(path))
-            .header(header::CONTENT_ENCODING, "gzip"),
+            .header(header::CONTENT_ENCODING, "br"),
         http.post(gateway.url(path))
             .header(header::CONTENT_ENCODING, "zstd, identity"),
     ] {
@@ -3262,7 +3282,7 @@ async fn decoded_body_budget_spares_short_turns_and_recovers() {
     );
     assert_eq!(
         expect_upload(gateway.address, 32 * MIB + 1, "").await.0,
-        400
+        413
     );
     upstream.abort();
 }
@@ -3493,13 +3513,13 @@ async fn long_tool_history_waits_for_room_beside_short_turns_and_recovers() {
     assert_eq!(res.await.unwrap().unwrap().status(), 200);
     assert_eq!(
         expect_upload(gateway.address, 32 * MIB + 1, "").await.0,
-        400
+        413
     );
     let res = send(long_tool_history(32 * MIB + 1), true)
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 400);
+    assert_eq!(res.status(), 413);
     let error = &res.json::<Value>().await.unwrap()["error"];
     assert_eq!(error["reason"], "request_bytes_exceeded");
     let message = error["message"].as_str().unwrap();
@@ -3772,4 +3792,148 @@ async fn shutdown_ends_room_waits() {
         .expect("gateway exits after its waits end")
         .unwrap();
     assert!(exit.success(), "{exit:?}");
+}
+
+#[tokio::test]
+async fn json_upload_matrix_decodes_before_forwarding_and_rejects_bad_bodies_locally() {
+    const SIZE: usize = 10 * 1024 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut json =
+        json!({"model":"qa","input":[],"messages":[{"role":"user","content":""}],"max_tokens":8});
+    json["messages"][0]["content"] = Value::String("x".repeat(SIZE - json.to_string().len()));
+    let plain = Bytes::from(serde_json::to_vec(&json).unwrap());
+    assert_eq!(plain.len(), SIZE);
+    let expected = plain.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = Router::new().fallback(move |request: Request| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let expected = expected.clone();
+        async move {
+            assert!(!request.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(request.headers()[header::CONTENT_LENGTH], SIZE.to_string());
+            let bytes = to_bytes(request.into_body(), SIZE).await.unwrap();
+            assert!(bytes == expected);
+            Json(json!({"ok":true}))
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gateway = Gateway::start_with(
+        &url,
+        &[
+            "--max-request-bytes",
+            &SIZE.to_string(),
+            "--duplicate-window-ms",
+            "0",
+        ],
+    )
+    .await;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let gzip = |data: &[u8]| {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(data).unwrap();
+        Bytes::from(encoder.finish().unwrap())
+    };
+    let gz = gzip(&plain);
+    let zstd = Bytes::from(zstd::stream::encode_all(&plain[..], 1).unwrap());
+    let bomb = vec![b'a'; SIZE + 1];
+    let gz_bomb = gzip(&bomb);
+    let zstd_bomb = Bytes::from(zstd::stream::encode_all(&bomb[..], 1).unwrap());
+    for path in [
+        "/v1/messages",
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/responses/compact",
+    ] {
+        let post = |encoding: &str, body: Bytes| {
+            http.post(gateway.url(path))
+                .bearer_auth("synthetic")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, encoding)
+                .body(body)
+                .send()
+        };
+        let before = calls.load(Ordering::SeqCst);
+        for (encoding, wire, status) in [
+            ("gzip", gz.slice(..gz.len() - 1), 400),
+            ("zstd", zstd.slice(..zstd.len() - 1), 400),
+            ("gzip", gz_bomb.clone(), 413),
+            ("zstd", zstd_bomb.clone(), 413),
+            ("gzip, zstd", gz.clone(), 415),
+        ] {
+            let res = post(encoding, wire).await.unwrap();
+            assert_eq!(res.status(), status, "{path} {encoding}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        for (encoding, wire) in [
+            ("identity", &plain),
+            ("GZip", &gz),
+            ("X-GZIP", &gz),
+            ("zstd", &zstd),
+        ] {
+            let res = post(encoding, wire.clone()).await.unwrap();
+            assert_eq!(
+                res.status(),
+                200,
+                "{path} {encoding} {:?}",
+                res.text().await
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), before + 4);
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn large_bridge_json_preserves_all_text() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(|| async {
+        Json(json!({"id":"i","model":"m","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"x".repeat(5*1024*1024)}}]}))
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gateway = Gateway::start_with(&url, &["--openai-upstream", &url]).await;
+    let response = client()
+        .post(gateway.url("/bridge/v1/messages"))
+        .header("x-api-key", "test")
+        .json(&json!({"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let reply = response.json::<Value>().await.unwrap();
+    assert!(reply["content"][0]["text"].as_str().unwrap() == "x".repeat(5 * 1024 * 1024));
+    task.abort();
+}
+
+#[tokio::test]
+async fn large_chat_tool_event_reaches_the_client_intact() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let arguments = json!({"code":"x".repeat(8 << 20)}).to_string();
+    let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"write","arguments":arguments}}]}}]});
+    let expected = Bytes::from(format!("data: {delta}\r\n\r\n{SSE_FINISH}{SSE_DONE}"));
+    let wire = expected.clone();
+    let app = Router::new().fallback(move || {
+        let body = wire.clone();
+        async move { sse(Body::from(body)) }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gateway = Gateway::start_with(&url, &[]).await;
+    let response = client()
+        .post(gateway.url("/v1/chat/completions"))
+        .bearer_auth("mock")
+        .json(&json!({"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.bytes().await.unwrap() == expected);
+    task.abort();
 }

@@ -345,6 +345,22 @@ async fn rejects_before_routing_conversion_and_task_admission() {
         .unwrap();
     assert!(recent.contains("block_patterns"));
     assert!(!recent.contains("机密") && !recent.contains("555-1234"));
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    serde_json::to_writer(&mut gzip, &messages).unwrap();
+    let response = http
+        .post(gateway.url(CHAT))
+        .header(header::CONTENT_ENCODING, "gzip")
+        .body(gzip.finish().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "block_patterns"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
     for (path, raw, encoding) in [
         ("/v1beta/models/m:generateContent", "invalid", "identity"),
         ("/bridge/v1/messages", "[]", "identity"),
@@ -360,7 +376,11 @@ async fn rejects_before_routing_conversion_and_task_admission() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(
             response.json::<Value>().await.unwrap()["error"]["code"],
-            "guard_unscannable"
+            if encoding == "gzip" {
+                "invalid_request_gzip"
+            } else {
+                "guard_unscannable"
+            }
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
