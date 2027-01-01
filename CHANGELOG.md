@@ -5,6 +5,13 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.14.20] - 2027-01-02
+
+### Fixed
+
+- After a temporary OAuth refresh failure, automatic requests for the same provider and credentials share the error for one second. This prevents a second exchange while the gateway switches to a backup. Manual refresh and new credentials can still proceed immediately.
+- `quota --antigravity-usage` now reports `unsupported_schema` as soon as output exceeds 1 MiB, even if the producer stays alive. A descendant holding stdout open without crossing the limit still triggers the five-second timeout.
+
 ## [0.14.19] - 2027-01-02
 
 ### Fixed
