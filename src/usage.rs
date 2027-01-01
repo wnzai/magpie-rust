@@ -505,13 +505,12 @@ pub struct Report {
 //   the parsed value, counted without allocating the string.
 // - Strings and numbers go through serde_json's normal strict decoding.
 //
-// Two rare cases abort the scan at once and let the DOM path parse the
-// payload: serde_json's private RawValue marker key, which the DOM parser
-// treats specially, and `input` / `functionCall` objects wider than
-// `MAX_SER_KEYS`.
+// The only fallback is serde_json's private RawValue marker key, which the
+// DOM parser treats specially: seeing it aborts the scan at once and the DOM
+// path parses the payload, so no payload is parsed twice.
 // One runtime-dispatched visitor keeps the release binary small.
 
-use std::{borrow::Cow, cell::Cell};
+use std::{borrow::Cow, cell::Cell, collections::HashMap};
 
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
@@ -520,8 +519,9 @@ use crate::sse::Key;
 /// Map key serde_json's `Value` parser reinterprets (feature `raw_value`).
 const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
 
-/// Objects inside `input` / `functionCall` with more keys than this abort to the DOM path.
-const MAX_SER_KEYS: usize = 64;
+/// `input` / `functionCall` objects dedupe keys in a small Vec up to this many
+/// distinct keys, then move to a HashMap.
+const SER_VEC_KEYS: usize = 16;
 
 /// Where a JSON value sits, which decides which members are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -674,23 +674,42 @@ impl Node {
     }
 }
 
-/// Top-level members, each resolved last-wins.
+/// Top-level members, each resolved last-wins. `has` marks which `val`
+/// slots are present (bit per slot) so the struct stays small on the hot path.
 #[derive(Default)]
 struct TopAcc {
-    choices: Option<usize>,
+    /// 0 choices, 1 delta string, 2 delta object, 3 content, 4 output, 5 candidates.
+    val: [usize; 6],
+    has: u8,
     class: Class,
-    delta_str: Option<usize>,
-    delta_obj: Option<usize>,
-    content: Option<usize>,
     response: bool,
-    output: Option<usize>,
-    candidates: Option<usize>,
 }
 
+const CHOICES: usize = 0;
+const DELTA_STR: usize = 1;
+const DELTA_OBJ: usize = 2;
+const CONTENT: usize = 3;
+const OUTPUT: usize = 4;
+const CANDIDATES: usize = 5;
+
 impl TopAcc {
+    fn put(&mut self, i: usize, v: Option<usize>) {
+        match v {
+            Some(v) => {
+                self.val[i] = v;
+                self.has |= 1 << i;
+            }
+            None => self.has &= !(1 << i),
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<usize> {
+        (self.has & (1 << i) != 0).then_some(self.val[i])
+    }
+
     fn set(&mut self, slot: usize, n: Node) {
         match slot {
-            0 => self.choices = n.array_chars(),
+            0 => self.put(CHOICES, n.array_chars()),
             1 => {
                 self.class = if n.kind == Kind::Str {
                     n.class
@@ -699,32 +718,32 @@ impl TopAcc {
                 }
             }
             2 => {
-                self.delta_str = (n.kind == Kind::Str).then_some(n.str_len);
-                self.delta_obj = (n.kind == Kind::Object).then_some(n.chars);
+                self.put(DELTA_STR, (n.kind == Kind::Str).then_some(n.str_len));
+                self.put(DELTA_OBJ, (n.kind == Kind::Object).then_some(n.chars));
             }
-            3 => self.content = n.array_chars(),
+            3 => self.put(CONTENT, n.array_chars()),
             4 => self.response = n.kind == Kind::Str && n.response,
-            5 => self.output = n.array_chars(),
-            _ => self.candidates = n.array_chars(),
+            5 => self.put(OUTPUT, n.array_chars()),
+            _ => self.put(CANDIDATES, n.array_chars()),
         }
     }
 
     /// Same decision order as `content_chars_from_value`.
     fn result(&self) -> Option<usize> {
-        if self.choices.is_some() {
-            return self.choices;
+        if let Some(chars) = self.get(CHOICES) {
+            return Some(chars);
         }
         match self.class {
-            Class::BlockDelta => return Some(self.delta_obj.unwrap_or(0)),
+            Class::BlockDelta => return Some(self.get(DELTA_OBJ).unwrap_or(0)),
             Class::Meta | Class::ResponsesOther => return Some(0),
-            Class::ResponsesDelta => return Some(self.delta_str.unwrap_or(0)),
-            Class::Message if self.content.is_some() => return self.content,
+            Class::ResponsesDelta => return Some(self.get(DELTA_STR).unwrap_or(0)),
+            Class::Message if self.get(CONTENT).is_some() => return self.get(CONTENT),
             _ => {}
         }
         if self.response {
-            return Some(self.output.unwrap_or(0));
+            return Some(self.get(OUTPUT).unwrap_or(0));
         }
-        self.candidates
+        self.get(CANDIDATES)
     }
 }
 
@@ -901,29 +920,39 @@ impl<'de> Visitor<'de> for Seed<'_> {
 }
 
 impl Seed<'_> {
-    /// Compact serialized length of an object; repeated keys keep the last value.
+    /// Compact serialized length of an object; repeated keys keep the last value,
+    /// as `serde_json::Map` does, so the result equals `to_string(&Value).len()`.
     fn ser_map<'de, A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
-        let mut entries: Vec<(Cow<'de, str>, usize)> = Vec::new();
+        // Each entry stores `"key":value` bytes. `body` tracks their sum.
+        let mut small: Vec<(Cow<'de, str>, usize)> = Vec::new();
+        let mut large: Option<HashMap<Cow<'de, str>, usize>> = None;
+        let mut body = 0usize;
         while let Some(key) = map.next_key::<Key<'de>>()? {
             if key.as_ref() == RAW_VALUE_TOKEN {
-                return Err(self.abort());
-            }
-            // Repeated-key lookup is linear; wide objects are cheaper as a DOM.
-            if entries.len() >= MAX_SER_KEYS {
                 return Err(self.abort());
             }
             let value = map.next_value_seed(self.at(Ctx::Ser))?.ser;
             let len = ser_len(key.as_ref())
                 .saturating_add(1)
                 .saturating_add(value);
-            match entries.iter_mut().find(|(k, _)| *k == key.0) {
-                Some(entry) => entry.1 = len,
-                None => entries.push((key.0, len)),
-            }
+            let old = match &mut large {
+                Some(entries) => entries.insert(key.0, len),
+                None => match small.iter_mut().find(|(k, _)| *k == key.0) {
+                    Some(entry) => Some(std::mem::replace(&mut entry.1, len)),
+                    None => {
+                        small.push((key.0, len));
+                        if small.len() > SER_VEC_KEYS {
+                            large = Some(small.drain(..).collect());
+                        }
+                        None
+                    }
+                },
+            };
+            body = body.saturating_sub(old.unwrap_or(0)).saturating_add(len);
         }
-        let body = entries.iter().fold(0usize, |a, e| a.saturating_add(e.1));
+        let keys = large.as_ref().map_or(small.len(), HashMap::len);
         Ok(Node {
-            ser: body.saturating_add(2 + entries.len().saturating_sub(1)),
+            ser: body.saturating_add(2 + keys.saturating_sub(1)),
             ..Node::of(Kind::Object)
         })
     }
@@ -1773,7 +1802,50 @@ mod tests {
             r#"{{"type":"message","content":[{{"type":"text","text":"{}"}}]}}"#,
             "8 KiB text ".repeat(745)
         );
-        for payload in [wide.as_str(), big.as_str()] {
+        let mut wide_cases = vec![wide.clone(), big.clone()];
+        let keys = |n: usize, tag: &str| {
+            (0..n)
+                .map(|i| {
+                    format!(
+                        r#""{tag}{i}":{}"#,
+                        ["1", "\"v\"", "[1,{\"x\":2}]", "null", "-2.5e-3"][i % 5]
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for n in [15, 16, 17, 33, 64, 65, 100, 300] {
+            let k = keys(n, "k").join(",");
+            wide_cases.push(format!(
+                r#"{{"type":"message","content":[{{"input":{{{k}}}}}]}}"#
+            ));
+            // Repeat every key after the Vec-to-HashMap switch, and the first key at the end.
+            wide_cases.push(format!(
+                r#"{{"type":"message","content":[{{"input":{{{k},{k},"k0":"last"}}}}]}}"#
+            ));
+            wide_cases.push(format!(r#"{{"candidates":[{{"content":{{"parts":[{{"functionCall":{{{k},"k0":[true]}}}}]}}}}]}}"#));
+            // Escaped keys: "k\u0030" decodes to "k0" and must dedupe with it.
+            let esc = keys(n, "k\\u00e9\\\"").join(",");
+            wide_cases.push(format!(
+                r#"{{"type":"message","content":[{{"input":{{{esc},"k\u0030":1,"k0":22}}}}]}}"#
+            ));
+            // Nested wide objects.
+            wide_cases.push(format!(r#"{{"type":"message","content":[{{"input":{{"outer":{{{k}}},{k},"outer":{{{k},"z":0}}}}}}]}}"#));
+            // Invalid tails after a wide object must still be rejected.
+            wide_cases.push(format!(
+                r#"{{"type":"message","content":[{{"input":{{{k},"k0":1e999}}}}]}}"#
+            ));
+            wide_cases.push(format!(
+                r#"{{"type":"message","content":[{{"input":{{{k}}}}}]}} trailing"#
+            ));
+            wide_cases.push(format!(
+                r#"{{"type":"message","content":[{{"input":{{{k},"bad":"\ud800"}}}}]}}"#
+            ));
+            wide_cases.push(format!(
+                r#"{{"type":"message","content":[{{"input":{{{k},"k0":"#
+            ));
+            wide_cases.push(format!(r#"{{"type":"message","content":[{{"input":{{{k},"$serde_json::private::RawValue":"[1]"}}}}]}}"#));
+        }
+        for payload in wide_cases.iter().map(String::as_str) {
             let dom = serde_json::from_str::<serde_json::Value>(payload)
                 .map(|v| content_chars_from_value(&v))
                 .map_err(|_| ());
@@ -1972,6 +2044,16 @@ mod tests {
         }
 
         let big = "8 KiB message text ".repeat(432);
+        let wide_input = |n: usize, repeat_first: bool| {
+            let mut keys: Vec<String> = (0..n).map(|i| format!(r#""k{i}":{i}"#)).collect();
+            if repeat_first {
+                keys.push(r#""k0":"again""#.to_owned());
+            }
+            format!(
+                r#"{{"id":"msg_w","type":"message","role":"assistant","content":[{{"type":"tool_use","id":"t","name":"f","input":{{{}}}}}],"stop_reason":"tool_use"}}"#,
+                keys.join(",")
+            )
+        };
         let frames: Vec<(&str, String)> = vec![
             ("chat_content", r#"{"id":"chatcmpl-bench","object":"chat.completion.chunk","created":1,"model":"gpt-bench","choices":[{"index":0,"delta":{"content":"token chunk text "},"finish_reason":null}]}"#.into()),
             ("anthropic_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"token chunk text "}}"#.into()),
@@ -1979,6 +2061,11 @@ mod tests {
             ("message", r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-bench","content":[{"type":"text","text":"token chunk text "},{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"city":"Kyoto","days":3}}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":7}}"#.into()),
             ("message_8k", format!(r#"{{"id":"msg_2","type":"message","role":"assistant","model":"claude-bench","content":[{{"type":"text","text":"{big}"}}],"stop_reason":"end_turn","usage":{{"input_tokens":12,"output_tokens":7}}}}"#)),
             ("candidates", r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"token chunk text "},{"functionCall":{"name":"lookup","args":{"city":"Kyoto"}}}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":7},"modelVersion":"gemini-bench"}"#.into()),
+            ("input_64_keys", wide_input(64, false)),
+            ("input_65_keys", wide_input(65, false)),
+            ("input_64_then_k0", wide_input(64, true)),
+            ("input_100_keys", wide_input(100, false)),
+            ("function_call_100", format!(r#"{{"candidates":[{{"content":{{"parts":[{{"functionCall":{{"name":"f","args":{{{}}}}}}}]}}}}]}}"#, (0..100).map(|i| format!(r#""a\u00e9{i}":{{"n":{i}}}"#)).collect::<Vec<_>>().join(","))),
             ("duplicate_keys", r#"{"id":"chatcmpl-bench","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"first ","content":"token chunk text "},"finish_reason":null}],"choices":[{"index":0,"delta":{"content":"token chunk text "}}],"model":"gpt-bench"}"#.into()),
         ];
         const N: usize = 100_000;
