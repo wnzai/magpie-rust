@@ -195,10 +195,53 @@ async fn provider_test(
 }
 
 #[tauri::command]
-async fn extensions(request: Value) -> Result<Value, String> {
+async fn extensions(window: tauri::Window, request: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = config_path().map_err(|_| "extConfigError".to_owned())?;
-        extensions::handle(&gateway::magpie_binary(), &path, &request)
+        extensions::handle_with_auth(
+            &gateway::magpie_binary(),
+            &path,
+            &request,
+            |url, needs_code| {
+                use tauri::{Emitter, Listener};
+                if let Some(url) = url {
+                    // Direct executable invocation only. Never interpolate plugin URLs into a shell.
+                    #[cfg(target_os = "macos")]
+                    let mut opener = std::process::Command::new("/usr/bin/open");
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    let mut opener = std::process::Command::new("xdg-open");
+                    #[cfg(windows)]
+                    let mut opener = {
+                        let mut cmd = gateway::command(std::path::Path::new("rundll32.exe"));
+                        cmd.arg("url.dll,FileProtocolHandler");
+                        cmd
+                    };
+                    if !opener
+                        .arg(url.as_str())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                    {
+                        return Err("extActionFailed".into());
+                    }
+                }
+                if !needs_code {
+                    return Ok(None);
+                }
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                let listener = window.once("plugin-code", move |event| {
+                    let _ = send.send(serde_json::from_str::<String>(event.payload()).ok());
+                });
+                let answer = window
+                    .emit("plugin-code-required", ())
+                    .ok()
+                    .and_then(|_| receive.recv_timeout(Duration::from_secs(300)).ok())
+                    .flatten();
+                window.unlisten(listener);
+                Ok(answer)
+            },
+        )
     })
     .await
     .map_err(|_| "extActionFailed".to_owned())?

@@ -119,7 +119,7 @@ async fn anonymous_provider_uses_only_the_declared_loopback_api() {
     let methods = cli(home, &["host", "auth-methods", "--name", "fixture"]).await;
     assert_eq!(
         methods,
-        json!({"providers":[{"provider":"demo","methods":["api","oauth"]}]})
+        json!({"providers":[{"provider":"demo","methods":[{"index":0,"type":"api","label":"private","prompts":[]},{"index":1,"type":"oauth","label":"oauth","prompts":[]}]}]})
     );
     let mut host = command(home);
     host.args([
@@ -1867,4 +1867,141 @@ async fn concurrent_plugin_sessions_and_refresh_recovery() {
             .collect::<Vec<_>>()
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn auth_catalog_and_explicit_runtime_grants() {
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let source = home.join("catalog.mjs");
+    fs::write(&source,r#"
+      export default () => ({auth:{provider:"zen", import(){}, importFrom:"文😀".repeat(340),
+        methods:[{type:"api",label:"\x1b[31mZen\x1b[0m\n免费\u202e"+ "😀".repeat(300),
+          prompts:[{type:"password",key:"key",message:"中文提示".repeat(120)+"\x07",default:"private"}]},
+          {type:"oauth",label:process.env.MAGPIE_WORKBUDDY_DEVICE_TOKEN ?? "absent"}]}})
+    "#).unwrap();
+    let path = source.to_str().unwrap();
+    let inspect = cli(home, &["host", "inspect", path]).await;
+    cli(
+        home,
+        &[
+            "host",
+            "trust",
+            "--name",
+            "fixture",
+            path,
+            "--sha256",
+            inspect["sha256"].as_str().unwrap(),
+        ],
+    )
+    .await;
+    cli(home, &["host", "enable", "--name", "fixture"]).await;
+    let configure = ["host", "configure", "--name", "fixture"];
+    cli(
+        home,
+        &[
+            &configure[..],
+            &[
+                "--env-allow",
+                "WORKBUDDY_TURING_SHIM_DIR",
+                "--env-allow",
+                "MAGPIE_WORKBUDDY_DEVICE_TOKEN",
+                "--env-allow",
+                "MAGPIE_TRAE_TEST",
+                "--inherit-path",
+                "true",
+            ],
+        ]
+        .concat(),
+    )
+    .await;
+    let state = home.join(".config/magpie-rust/plugin-host.json");
+    let saved = fs::read(&state).unwrap();
+    let entries: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        entries["fixture"]["runtime"],
+        json!({"env_allow":["WORKBUDDY_TURING_SHIM_DIR","MAGPIE_WORKBUDDY_DEVICE_TOKEN","MAGPIE_TRAE_TEST"],"inherit_path":true})
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    for key in [
+        "MAGPIE_RUST_CONFIG",
+        "MAGPIE_PLUGIN_FOO",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "BUN_OPTIONS",
+        "NODE_OPTIONS",
+        "SSL_KEYLOGFILE",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ] {
+        let out = command(home)
+            .arg("plugin")
+            .args(configure)
+            .args(["--env-allow", key])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("runtime.env_allow"),
+            "{key}"
+        );
+        assert_eq!(fs::read(&state).unwrap(), saved);
+    }
+    for json_flag in [true, false] {
+        let mut cmd = command(home);
+        cmd.env("MAGPIE_WORKBUDDY_DEVICE_TOKEN", "present")
+            .arg("plugin");
+        if json_flag {
+            cmd.arg("--json");
+        }
+        let out = cmd
+            .args(["host", "auth-methods", "--name", "fixture"])
+            .output()
+            .await
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let provider = &doc["providers"][0];
+        assert_eq!(provider["importFrom"], "文😀".repeat(300));
+        let method = &provider["methods"][0];
+        let label = method["label"].as_str().unwrap();
+        assert_eq!(label.chars().count(), 256);
+        assert!(label.starts_with("Zen 免费") && !label.contains(['\x1b', '\u{202e}', '\n']));
+        assert_eq!(
+            method["prompts"],
+            json!([{"type":"password","key":"key","message":"中文提示".repeat(120)}])
+        );
+        assert_eq!(provider["methods"][1]["label"], "present");
+    }
+    cli(
+        home,
+        &[
+            &configure[..],
+            &[
+                "--unset-env-allow",
+                "MAGPIE_WORKBUDDY_DEVICE_TOKEN",
+                "--inherit-path",
+                "false",
+            ],
+        ]
+        .concat(),
+    )
+    .await;
+    let after: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    assert_eq!(
+        after["fixture"]["runtime"],
+        json!({"env_allow":["WORKBUDDY_TURING_SHIM_DIR","MAGPIE_TRAE_TEST"]})
+    );
 }

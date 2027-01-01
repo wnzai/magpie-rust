@@ -539,7 +539,7 @@ pub(super) async fn spawn_script(
     stream: bool,
 ) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
     let bun = bun().await?;
-    spawn_script_with_bun(bun, approval, program, input, stream, None)
+    spawn_script_with_bun(bun, approval, program, input, stream, None, None)
 }
 
 fn spawn_script_with_bun(
@@ -549,13 +549,22 @@ fn spawn_script_with_bun(
     input: Option<&str>,
     stream: bool,
     profile: Option<&std::path::Path>,
+    runtime: Option<&super::Runtime>,
 ) -> Result<(Worker, ChildStdin, Option<ChildStdout>)> {
     let Spawned {
         mut child,
         tree,
         temp,
         _lease: _,
-    } = spawn_process(bun, approval, program, input, stream, profile, None)?;
+    } = spawn_process(
+        bun,
+        approval,
+        program,
+        input,
+        stream,
+        profile,
+        runtime.map(Execution::Once),
+    )?;
     let stdin = child.stdin.take().ok_or(IO)?;
     let stdout = child.stdout.take();
     // Keep ownership of the process and snapshot even if the HTTP request
@@ -591,6 +600,11 @@ pub(super) struct Spawned {
     pub temp: tempfile::TempDir,
 }
 
+pub(super) enum Execution<'a> {
+    Once(&'a super::Runtime),
+    Supervised(&'a super::Runtime),
+}
+
 pub(super) fn spawn_process(
     bun: PathBuf,
     approval: &Approval,
@@ -598,9 +612,10 @@ pub(super) fn spawn_process(
     input: Option<&str>,
     stream: bool,
     profile: Option<&std::path::Path>,
-    runtime: Option<&super::Runtime>,
+    execution: Option<Execution<'_>>,
 ) -> Result<Spawned> {
-    let (temp, lease) = if runtime.is_some() {
+    let supervised = matches!(execution, Some(Execution::Supervised(_)));
+    let (temp, lease) = if supervised {
         let (temp, lease) = super::snapshots::create()?;
         (temp, Some(lease))
     } else {
@@ -626,8 +641,7 @@ pub(super) fn spawn_process(
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect();
-    if let Some(runtime) = runtime {
-        runtime.validate()?;
+    if supervised {
         #[cfg(unix)]
         // SAFETY: after fork only async-signal-safe dup2 calls are made.
         // Preserve the piped stdout as fd 3 and redirect fd 1 to null stderr
@@ -640,6 +654,9 @@ pub(super) fn spawn_process(
                 Ok(())
             });
         }
+    }
+    if let Some(Execution::Supervised(runtime) | Execution::Once(runtime)) = execution {
+        runtime.validate()?;
         for key in &runtime.env_allow {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
@@ -662,7 +679,7 @@ pub(super) fn spawn_process(
         .env("XDG_DATA_HOME", home)
         .current_dir(&root)
         .args(["run", "--no-install", "--no-env-file"]);
-    if runtime.is_some() {
+    if supervised {
         command.arg("--no-orphans");
     }
     command.arg(script).arg(package.join(entry));
@@ -713,6 +730,7 @@ pub(super) async fn invoke_script(
 
 pub(super) async fn start(
     approval: &Approval,
+    runtime: Option<&super::Runtime>,
     request: Value,
     deadline: Instant,
 ) -> Result<Worker> {
@@ -724,6 +742,7 @@ pub(super) async fn start(
         None,
         false,
         profile.as_deref(),
+        runtime,
     )?;
     send(&mut worker, &mut stdin, request, deadline).await?;
     Ok(worker)
@@ -746,12 +765,6 @@ pub(super) async fn send(
             })
         }
     }
-}
-
-pub(super) async fn invoke(approval: &Approval, request: Value, timeout: u64) -> Result<Value> {
-    let deadline = Instant::now() + Duration::from_secs(timeout);
-    let mut worker = start(approval, request, deadline).await?;
-    finish(&mut worker, deadline).await
 }
 
 pub(super) async fn finish(worker: &mut Worker, deadline: Instant) -> Result<Value> {
@@ -1218,6 +1231,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .unwrap();
         let request = json!({
@@ -1251,6 +1265,7 @@ mod tests {
             include_str!("worker.mjs"),
             None,
             false,
+            None,
             None,
         )
         .unwrap();

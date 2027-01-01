@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { validatePluginSource } from "../ui/src/plugins.js";
 import { createBridge } from "../ui/src/bridge.js";
 import { bytes, ms, percent, relativeExpiry, uptime } from "../ui/src/format.js";
 import { LOCALES, initialLocale, messages, systemLocale, translate } from "../ui/src/i18n.js";
@@ -1791,8 +1792,79 @@ describe("PR-2 Plugin Center, Providers presets, partial save UX, and 390px mobi
     expect(formatter.querySelector('[data-plugin-login="formatter"]')).toBeNull();
 
     calc.querySelector('[data-plugin-login="calc"]').click();
-    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "plugin_login", name: "calc", method: 0 } }));
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "plugin_auth_methods", name: "calc" } }));
+    const dialog = document.querySelector("dialog.plugin-auth");
+    expect(dialog.textContent).toContain("OAuth");
+    dialog.querySelector('[type="submit"]').click();
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "plugin_login", name: "calc", provider: "calc", method: 0, inputs: {} } }));
     expect(root.querySelector('[data-plugin="calc"] [data-testid="plugin-login-status"]').textContent).toContain("已登录");
+    app.stop();
+  });
+
+  it("accepts community aliases and GitHub refs without relaxing source checks", () => {
+    for (const source of ["workbuddy", "trae", "zen-free", "doubao-work", "github:a/b", "github:a/b#feature/ref", "npm:demo"]) {
+      expect(validatePluginSource(source).ok).toBe(true);
+    }
+    for (const source of ["github:a/b#../ref", "github:a/b#x#y", "github:a/b#", "github:user@a/b"]) {
+      expect(validatePluginSource(source).ok).toBe(false);
+    }
+  });
+
+  it("uses declared provider and index, escapes labels, and keeps secrets out of drafts", async () => {
+    const mock = structuredClone(runningMock);
+    const plugin = mock.extensions.plugin_host.plugins[0];
+    delete plugin.auth_methods;
+    plugin.providers = [{ provider: "zen", importable: true, importFrom: "Cookie <img>", methods: [
+      { index: 0, type: "oauth", label: "Login <script>", prompts: [] },
+      { index: 2, type: "api", label: "Zen 免费访问", prompts: [
+        { key: "key", type: "password", message: "Key" },
+        { key: "region", type: "select", message: "Region", options: [{ value: "sh", label: "Shanghai" }] },
+      ] },
+    ] }];
+    const bridge = createBridge(mock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(mock, ["en"], bridge);
+    root.querySelector('[data-tab="plugins"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-plugin-login="calc"]')).not.toBeNull());
+    for (const [i, payload] of [[1, { method: 2, inputs: { key: "private-key", region: "sh" } }], [2, { method: 0, import: "private-cookie" }]]) {
+      root.querySelector('[data-plugin-login="calc"]').click();
+      await vi.waitFor(() => expect(document.querySelector(".plugin-auth")).not.toBeNull());
+      const dialog = document.querySelector(".plugin-auth");
+      expect(dialog.textContent).toContain("Zen 免费访问");
+      dialog.querySelectorAll('[name="method"]')[i].click();
+      expect(dialog.querySelector("img, script")).toBeNull();
+      dialog.querySelector('[type="password"]').value = payload.import || payload.inputs.key;
+      dialog.querySelector('[type="submit"]').click();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "plugin_login", name: "calc", provider: "zen", ...payload } }));
+      expect(document.body.innerHTML + JSON.stringify(app.ext)).not.toMatch(/private-key|private-cookie/);
+    }
+    app.stop();
+  });
+
+  it("saves multiple provider keys, unsets them and clears MCP independently", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+    root.querySelector('[data-tab="plugins"]').click();
+    await vi.waitFor(() => expect(root.querySelector('[data-plugin-config-toggle="calc"]')).not.toBeNull());
+    root.querySelector('[data-plugin-config-toggle="calc"]').click();
+    const form = () => root.querySelector('[data-plugin-config-name="calc"]');
+    form().elements.provider.value = "zen";
+    form().elements.opt_key.value = "freeOnly";
+    form().elements.opt_value.value = "true";
+    form().querySelector("[data-plugin-more]").click();
+    form().elements.opt_key1.value = "limit";
+    form().elements.opt_value1.value = "5";
+    const save = async (selector, payload) => {
+      form().querySelector(selector).click();
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("extensions", { request: { action: "plugin_configure", name: "calc", ...payload } }));
+    };
+    await save('[type="submit"]', { provider: "zen", options: { freeOnly: true, limit: 5 } });
+    await save('[value="clear"]', { provider: "zen", options: {}, unset: ["freeOnly", "limit"] });
+    form().elements.scope.value = "mcp";
+    form().elements.scope.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(form().elements.provider).toBeUndefined();
+    await save('[value="clear"]', { options: {} });
     app.stop();
   });
 
@@ -1871,7 +1943,7 @@ describe("PR-2 Plugin Center, Providers presets, partial save UX, and 390px mobi
 
     const cfgCalls = invoke.mock.calls.filter(([, args]) => args?.request?.action === "plugin_configure");
     expect(cfgCalls).toHaveLength(1);
-    expect(cfgCalls[0][1]).toEqual({ request: { action: "plugin_configure", name: "calc", options: { precision: 4 } } });
+    expect(cfgCalls[0][1]).toEqual({ request: { action: "plugin_configure", name: "calc", provider: "calc", options: { precision: 4 } } });
     // Plugin B draft values must remain untouched
     expect(root.querySelector('[data-plugin-config-name="notes"] [name="opt_key"]').value).toBe("folder");
     expect(root.querySelector('[data-plugin-config-name="notes"] [name="opt_value"]').value).toBe("draft-notes");

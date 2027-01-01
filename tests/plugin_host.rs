@@ -1263,7 +1263,9 @@ fn add_trust_terminal_requires_explicit_approval() {
         master.write_all(input).unwrap();
         let out = interactive_add(home, &path)
             .stdin(slave.try_clone().unwrap())
-            .stderr(slave)
+            // Keep the slave open until the prompt is drained. Darwin discards
+            // unread PTY output when its final slave descriptor closes.
+            .stderr(slave.try_clone().unwrap())
             .output()
             .unwrap();
         let mut buf = [0; 4096];

@@ -68,7 +68,11 @@ def check_package(name):
     run("enable", *alias)
     passed(name, "enable")
     methods = run("auth-methods", *alias)["providers"]
-    assert any(p["provider"] == name and p["methods"][0] == "oauth" for p in methods)
+    first = next(p["methods"][0] for p in methods if p["provider"] == name)
+    if os.environ.get("MAGPIE_BASELINE") == "1":
+        assert first == "oauth"
+    else:
+        assert first["index"] == 0 and first["type"] == "oauth" and first["label"]
     passed(name, "auth-methods")
     if os.environ.get("MAGPIE_BASELINE") == "1":
         assert subprocess.run(cmd+["login","--help"],env=env,capture_output=True).returncode != 0
@@ -116,7 +120,7 @@ def check_package(name):
         if name == "workbuddy":
             def expire():
                 entry = json.loads(record.read_text())
-                entry["auth"]["expires"] = 1
+                entry["accounts"][name]["expires"] = 1
                 record.write_text(json.dumps(entry))
 
             expire()

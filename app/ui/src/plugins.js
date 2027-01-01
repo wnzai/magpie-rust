@@ -77,6 +77,11 @@ export function validatePluginSource(raw) {
   }
   if (s.includes("..")) return { ok: false, errorKey: "extInvalidSource" };
 
+  if (s.startsWith("github:")) {
+    const [repo, ref, ...extra] = s.slice(7).split("#");
+    if (extra.length || ref === "" || s.endsWith("/") || repo.split("/").length !== 2) return { ok: false, errorKey: "extInvalidSource" };
+    return validatePluginSource(`https://github.com/${repo}${ref ? "/tree/" + ref : ""}`);
+  }
   if (lower.startsWith("https://")) {
     if (!s.startsWith("https://github.com/")) return { ok: false, errorKey: "extInvalidSource" };
     const rest = s.slice("https://github.com/".length).replace(/\/+$/, "");
@@ -110,7 +115,7 @@ export function validatePluginSource(raw) {
     return { ok: true, kind: "local" };
   }
 
-  if (SAFE_NPM_SPEC_RE.test(s)) {
+  if (SAFE_NPM_SPEC_RE.test(s.replace(/^npm:/, ""))) {
     return { ok: true, kind: "package" };
   }
   return { ok: false, errorKey: "extInvalidSource" };
@@ -362,8 +367,8 @@ export function renderPluginsView(app, { t, escape, clientLabel, extErrorText, N
           const pkg = safePackage(p.package);
           const ver = safeVersion(p.version);
           const entry = safeEntry(p.entry);
-          const authMethods = Array.isArray(p.auth_methods) ? p.auth_methods.filter((m) => typeof m === "string" && m.trim()) : [];
-          const hasLogin = authMethods.length > 0 && status !== "changed" && status !== "unavailable";
+          // The offline snapshot never executes plugin hooks. Discover only on click.
+          const hasLogin = status === "enabled";
           const loginInfo = ext.loginStates?.[name];
           const loginBadge = loginInfo
             ? `<span class="tag ${loginInfo.logged_in ? "ok" : ""}" data-testid="plugin-login-status">${escape(t(loginInfo.logged_in ? "pluginLoggedIn" : "pluginLoggedOut"))}</span>`
@@ -381,15 +386,22 @@ export function renderPluginsView(app, { t, escape, clientLabel, extErrorText, N
               ? `<div class="ext-banner err" data-testid="plugin-source-unavailable">${escape(t("extPluginUnavailableHelp"))}</div>`
               : "";
           const cfgOpen = Boolean(ext.configOpen?.[name]);
-          const cfgDraft = ext.configDrafts?.[name] ?? { key: "", value: "" };
+          const draft = ext.configDrafts?.[name] ?? {};
           const cfgNotice = ext.configNotices?.[name];
           const cfgForm = cfgOpen ? `<form class="plugin-cfg-form" data-form="plugin-config" data-plugin-config-name="${escape(name)}" autocomplete="off">
             <div class="plugin-cfg-fields">
-              <label>${escape(t("pluginOptionKey"))}<input name="opt_key" ${NO_AUTOFILL_ATTRS} placeholder="timeout_ms" value="${escape(cfgDraft.key)}"></label>
-              <label>${escape(t("pluginOptionValue"))}<input name="opt_value" ${NO_AUTOFILL_ATTRS} placeholder="5000" value="${escape(cfgDraft.value)}"></label>
+              <label>${escape(t("pluginScope"))}<select name="scope"><option value="provider">${escape(t("pluginProvider"))}</option><option value="mcp" ${draft.mcp ? "selected" : ""}>MCP</option></select></label>
+              ${draft.mcp ? "" : `<label>${escape(t("providerNameLabel"))}<input name="provider" required ${NO_AUTOFILL_ATTRS} value="${escape(draft.provider ?? loginInfo?.provider ?? name)}"></label>
+                <span class="small muted">${escape(t("pluginNonSecret"))}</span>`}
+              ${(draft.rows ?? [{}]).map((row,i) => `<div class="plugin-cfg-fields" data-option>
+                <label>${escape(t("pluginOptionKey"))}<input name="opt_key${i || ""}" ${NO_AUTOFILL_ATTRS} placeholder="timeout_ms" value="${escape(row.key)}"></label>
+                <label>${escape(t("pluginOptionValue"))}<input name="opt_value${i || ""}" ${NO_AUTOFILL_ATTRS} placeholder="5000" value="${escape(row.value)}"></label>
+              </div>`).join("")}
             </div>
             <div class="plugin-cfg-actions">
+              <button type="button" data-plugin-more="${escape(name)}">+ ${escape(t("pluginOptionKey"))}</button>
               <button type="submit" ${busy ? "disabled" : ""}>${escape(t("pluginSaveConfig"))}</button>
+              <button type="submit" value="clear" ${busy ? "disabled" : ""}>${escape(t(draft.mcp ? "pluginClearMcp" : "pluginUnset"))}</button>
               <button type="button" class="ghost" data-plugin-config-toggle="${escape(name)}">${escape(t("extCancel"))}</button>
             </div>
           </form>` : "";
@@ -534,4 +546,82 @@ export function renderPluginsView(app, { t, escape, clientLabel, extErrorText, N
       <p class="small muted" style="margin:0 0 .55rem">${escape(t("extProbeNote"))}</p>
       ${mcpBody}
     </section>`;
+}
+
+// Keep credentials in the native dialog only. Dashboard refreshes replace the
+// app root and must never copy passwords or Cookies into drafts or HTML.
+export function choosePluginLogin(name, providers, { t, escape, NO_AUTOFILL_ATTRS }) {
+  const choices = providers.flatMap(({ provider, methods, importable, importFrom }) => [
+    ...methods.filter(m => ["api", "oauth"].includes(m.type)).map(m => ({ ...m, provider })),
+    ...(importable ? [{ provider, type: "import", label: t("pluginImport"), importFrom, index: 0 }] : []),
+  ]);
+  if (!choices.length) throw new Error("pluginNoMethods");
+  const dialog = document.createElement("dialog");
+  dialog.className = "plugin-auth";
+  dialog.setAttribute("aria-labelledby", "plugin-auth-title");
+  dialog.innerHTML = `<form autocomplete="off" data-form="plugin-login">
+    <h2 id="plugin-auth-title">${escape(t("pluginLogin"))} · ${escape(name)}</h2>
+    <fieldset><legend>${escape(t("pluginMethod"))}</legend>
+    ${choices.map((m, i) => `<label class="plugin-method">
+      <input type="radio" name="method" value="${i}" ${i ? "" : "checked"}>
+      <span>${escape(m.label || m.type)}<small>${escape(m.provider)} · ${escape(m.type)}</small></span></label>`).join("")}
+    </fieldset>
+    <div class="plugin-answers"></div>
+    <div class="plugin-cfg-actions"><button class="primary" type="submit">${escape(t("pluginLogin"))}</button>
+    <button type="button">${escape(t("extCancel"))}</button></div>
+  </form>`;
+  const form = dialog.querySelector("form");
+  const answers = form.querySelector(".plugin-answers");
+  const choice = () => choices[Number(form.elements.method.value)];
+  function fields() {
+    const m = choice();
+    if (m.type === "import") {
+      answers.innerHTML = `<p class="small muted">${escape(m.importFrom || "")}</p><label>${escape(t("pluginImport"))}<input required type="password" ${NO_AUTOFILL_ATTRS}></label>`;
+      return;
+    }
+    const prompts = [...m.prompts];
+    if (m.type === "api" && !m.keyless && !prompts.some(p => ["key", "apiKey"].includes(p.key))) {
+      prompts.push({ key: "key", type: "password", message: t("providerApiKeyLabel"), placeholder: m.placeholder });
+    }
+    answers.innerHTML = prompts.map(p => `<label>${escape(p.message || p.key)}
+      ${p.type === "select" ? `<select data-answer="${escape(p.key)}">${(p.options || []).map(o => `<option value="${escape(o.value)}">${escape(o.label)}</option>`).join("")}</select>`
+        : `<input type="password" data-answer="${escape(p.key)}" ${NO_AUTOFILL_ATTRS} placeholder="${escape(p.placeholder || "")}">`}</label>`).join("") +
+      (m.type === "oauth" ? `<p class="small muted">${escape(t("pluginBrowser"))}</p>` : "");
+  }
+  form.addEventListener("change", e => { if (e.target.name === "method") fields(); });
+  fields();
+  return new Promise(resolve => {
+    function finish(value) {
+      dialog.remove();
+      resolve(value);
+    }
+    dialog.addEventListener("cancel", () => finish(null));
+    form.querySelector('[type="button"]').onclick = () => finish(null);
+    form.onsubmit = e => {
+      e.preventDefault();
+      const { provider, index: method, type } = choice();
+      const inputs = Object.fromEntries([...answers.querySelectorAll("[data-answer]")].map(el => [el.dataset.answer, el.value]));
+      finish({ provider, method, ...(type === "import" ? { import: answers.querySelector("input").value } : { inputs }) });
+    };
+    document.body.append(dialog);
+    dialog.showModal?.();
+  });
+}
+
+export function requestPluginCode({ t, escape, NO_AUTOFILL_ATTRS }) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "plugin-auth";
+  dialog.innerHTML = `<form autocomplete="off"><label>${escape(t("pluginCode"))}<input type="password" required ${NO_AUTOFILL_ATTRS}></label>
+    <div class="plugin-cfg-actions"><button class="primary">${escape(t("pluginLogin"))}</button>
+    <button type="button">${escape(t("extCancel"))}</button></div></form>`;
+  const finish = code => {
+    dialog.remove();
+    globalThis.__TAURI__.event.emit("plugin-code", code);
+  };
+  dialog.querySelector("form").onsubmit = event => { event.preventDefault(); finish(dialog.querySelector("input").value); };
+  dialog.querySelector('[type="button"]').onclick = () => finish("");
+  dialog.oncancel = () => finish("");
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
 }

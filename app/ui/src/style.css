@@ -912,3 +912,32 @@ summary { cursor: pointer; margin-block: .65rem; font-weight: 560; }
     animation-name: none !important;
   }
 }
+
+.plugin-auth {
+  width: min(28rem, calc(100% - 1.5rem));
+  max-height: calc(100dvh - 2rem);
+  padding: clamp(.85rem, 4vw, 1.45rem);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.plugin-auth::backdrop { background: rgb(0 0 0 / .48); }
+.plugin-auth form, .plugin-auth fieldset, .plugin-answers {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: .68rem; min-width: 0;
+}
+.plugin-auth fieldset { border: none; margin: 0; padding: 0; gap: .4rem; }
+.plugin-auth legend { padding: 0; margin-block-end: .45rem; color: var(--text-2); font-size: .8rem; }
+.plugin-auth .plugin-method {
+  display: flex; align-items: center; gap: .65rem; padding: .65rem .8rem;
+  border: 1px solid var(--line-strong); border-radius: var(--radius-sm); cursor: pointer;
+}
+.plugin-method:has(:checked) { background: var(--surface); border-color: var(--text); }
+.plugin-method input { accent-color: var(--text); width: 1rem; height: 1rem; flex: none; margin: 0; }
+.plugin-method small { display: block; margin-top: .15rem; color: var(--text-2); }
+.plugin-auth p { margin: 0; }
+.plugin-auth .plugin-cfg-actions { margin-top: .5rem; justify-content: flex-end; }
+.plugin-auth :is(input,select), .plugin-cfg-form :is(input,select) { max-width: 100%; min-width: 0; }
+.plugin-cfg-form, .plugin-cfg-fields { grid-template-columns: minmax(0, 1fr); min-width: 0; overflow-wrap: anywhere; }
+.plugin-cfg-actions button { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }

@@ -41,6 +41,9 @@ pub(in crate::plugin) struct Login {
     /// Import a Cookie or session file using auth.import.
     #[arg(long)]
     import_file: Option<PathBuf>,
+    /// Stream private authorization events as JSON lines to a desktop client on stdout.
+    #[arg(long, hide = true)]
+    auth_events: bool,
 }
 
 fn path(name: &str, provider: &str) -> Result<PathBuf> {
@@ -573,6 +576,14 @@ pub(super) async fn login(args: Login) -> Result<Value> {
         inputs.insert(key.to_owned(), value.to_owned());
     }
     let import = args.import_file.as_deref().map(input_text).transpose()?;
+    if args.auth_events {
+        use std::io::Write;
+        if std::io::stdout().is_terminal() {
+            return Err(LOGIN);
+        }
+        println!("{}", json!({"inputs_read":true}));
+        std::io::stdout().flush().map_err(|_| LOGIN)?;
+    }
     let profile = tempfile::Builder::new()
         .prefix("oauth-")
         .tempdir_in(file.parent().ok_or(STORAGE)?)
@@ -599,7 +610,13 @@ pub(super) async fn login(args: Login) -> Result<Value> {
         "port":listener.local_addr().map_err(|_|STORAGE)?.port(),"token":token,
     });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
-    let mut child = worker::start(&registered.approval, request, deadline).await?;
+    let mut child = worker::start(
+        &registered.approval,
+        Some(&registered.runtime),
+        request,
+        deadline,
+    )
+    .await?;
     let prompt = async {
         let socket = tokio::select! {
             conn = listener.accept()=>conn.map_err(|_|LOGIN)?.0,
@@ -639,16 +656,27 @@ pub(super) async fn login(args: Login) -> Result<Value> {
                             )))
                         || !parsed.username().is_empty()
                         || parsed.password().is_some()
-                        || url.chars().any(char::is_control)
+                        || url.contains(['\\', '"'])
+                        || url.chars().any(|c| c.is_control() || c.is_whitespace())
                     {
                         return Err(LOGIN);
                     }
-                    if !std::io::stderr().is_terminal() {
-                        return Err("authorization link requires an interactive terminal");
+                    if !args.auth_events {
+                        if !std::io::stderr().is_terminal() {
+                            return Err("authorization link requires an interactive terminal");
+                        }
+                        eprintln!("Open this private authorization link: {url}");
                     }
-                    eprintln!("Open this private authorization link: {url}");
                 } else {
                     eprintln!("Complete sign-in in the plugin window.");
+                }
+                if args.auth_events {
+                    use std::io::Write;
+                    if std::io::stdout().is_terminal() {
+                        return Err(LOGIN);
+                    }
+                    println!("{}", json!({"authorization":url,"method":prompt["method"]}));
+                    std::io::stdout().flush().map_err(|_| LOGIN)?;
                 }
             }
             let mut code = String::new();

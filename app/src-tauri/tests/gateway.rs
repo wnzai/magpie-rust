@@ -1637,3 +1637,181 @@ fn desktop_provider_test_ipc_covers_success_failure_no_secret_leak_and_no_argv_l
         assert_eq!(req["base_url"], expected_url, "preset={preset_id}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn desktop_provider_options_private_login_and_import() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(binary) = binary() else {
+        return;
+    };
+    if std::env::var_os("MAGPIE_TEST_BUN").is_none() {
+        eprintln!("skipping: set MAGPIE_TEST_BUN and put bun on PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join(".config/magpie-rust/magpie-rust.env");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let source = dir.path().join("zen");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("package.json"),
+        r#"{"name":"zen-free","version":"1.0.0","main":"index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("index.mjs"),
+        r#"
+    export default ({magpie}) => {
+      const good=magpie.option("zen","freeOnly")===true && magpie.option("zen","limit")===5;
+      return {auth:{provider:"zen",methods:[{type:"api",label:good?"Zen 免费访问":"missing",
+        prompts:[{type:"password",key:"key",message:"API key"}],
+        authorize({key}){ if (!good || key!=="public") throw Error(); return {type:"success",key} }
+      },...["auto","code","invalid"].map(kind=>({type:"oauth",label:kind,authorize(){
+        return {method:kind==="code"?"code":"auto",url:kind==="invalid"?"http://bad.example/":"https://login.example/authorize?state=hidden",
+          callback(code){if(kind==="code"&&code!=="one-time")throw Error();return {type:"success",access:"fake-access"}}}
+      }}))],import([text]){if(text!=="cookie-private")throw Error();return {type:"success",key:text}}}}
+    }"#,
+    )
+    .unwrap();
+    let call = |request| extensions::handle(&binary, &config, &request).unwrap();
+    let report = std::process::Command::new(&binary)
+        .env_remove("MAGPIE_RUST_HOME")
+        .env("MAGPIE_RUST_CONFIG", &config)
+        .args(["plugin", "host", "inspect", "--json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    call(json!({"action":"plugin_trust","name":"zen-free","sha256":doc["sha256"],"path":source}));
+    call(json!({"action":"plugin_enable","name":"zen-free"}));
+    let configure = |options, unset| {
+        call(
+            json!({"action":"plugin_configure","name":"zen-free","provider":"zen","options":options,"unset":unset}),
+        )
+    };
+    configure(json!({"freeOnly":true,"limit":5}), json!([]));
+    let entry = || {
+        let state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(config.with_file_name("plugin-host.json")).unwrap(),
+        )
+        .unwrap();
+        state["zen-free"].clone()
+    };
+    assert_eq!(
+        entry()["provider_options"]["zen"],
+        json!({"freeOnly":true,"limit":5})
+    );
+    assert!(entry()["tool_options"].is_null());
+    let methods = call(json!({"action":"plugin_auth_methods","name":"zen-free"}));
+    assert_eq!(
+        methods["providers"][0]["methods"][0]["label"],
+        "Zen 免费访问"
+    );
+    let shim = dir.path().join("capture");
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+set -eu
+for arg in "$@"; do
+  case "$arg" in *public*|*cookie-private*|*wrong-secret*) exit 3;; esac
+  file=$arg
+done
+test "$(ls -ld "$file" | cut -c 1-10)" = "-rw-------"
+printf '%s' "$file" > "$0.path"
+exec '{}' "$@"
+"#,
+            binary.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (payload, ok) in [
+        (json!({"inputs":{"key":"public"}}), true),
+        (json!({"import":"cookie-private"}), true),
+        (json!({"inputs":{"key":"wrong-secret"}}), false),
+    ] {
+        let mut req =
+            json!({"action":"plugin_login","name":"zen-free","provider":"zen","method":0});
+        req.as_object_mut()
+            .unwrap()
+            .extend(payload.as_object().unwrap().clone());
+        let result = extensions::handle(&shim, &config, &req);
+        let file = std::fs::read_to_string(shim.with_extension("path")).unwrap();
+        assert!(!std::path::Path::new(&file).exists());
+        std::fs::remove_file(shim.with_extension("path")).unwrap();
+        if ok {
+            assert_eq!(result.unwrap()["logged_in"], true);
+            assert_eq!(
+                call(json!({"action":"plugin_status","name":"zen-free","provider":"zen"}))["logged_in"],
+                true
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    for method in 1..=3 {
+        let request = json!({"action":"plugin_login","name":"zen-free","provider":"zen","method":method,"inputs":{}});
+        let mut opened = false;
+        let result = extensions::handle_with_auth(&binary, &config, &request, |url, needs_code| {
+            opened = true;
+            assert_eq!(url.unwrap().host_str(), Some("login.example"));
+            assert_eq!(needs_code, method == 2);
+            Ok(needs_code.then(|| "one-time".to_owned()))
+        });
+        assert_eq!(opened, method != 3);
+        if method == 3 {
+            assert!(result.is_err());
+        } else {
+            let summary = result.unwrap();
+            assert_eq!(summary["logged_in"], true);
+            assert!(!summary.to_string().contains("hidden"));
+        }
+    }
+    configure(json!({}), json!(["limit"]));
+    assert_eq!(entry()["provider_options"]["zen"], json!({"freeOnly":true}));
+    call(json!({"action":"plugin_configure","name":"zen-free","options":{"tool":1}}));
+    configure(json!({}), json!(["freeOnly"]));
+    assert!(entry()["provider_options"].is_null());
+    assert_eq!(entry()["tool_options"], json!({"tool":1}));
+    call(json!({"action":"plugin_configure","name":"zen-free","options":{}}));
+    assert!(entry()["tool_options"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_remote_review_and_install_share_cli_and_pin_digest() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("magpie-rust.env");
+    let shim = dir.path().join("cli");
+    let digest = "a".repeat(64);
+    std::fs::write(&shim,format!(r#"#!/bin/sh
+echo "$*" >> "$0.log"
+case "$*" in
+ "plugin add --dry-run --json -- "*|"plugin add --json -- "*) echo '{{"source":{{"package":"demo","sha256":"{digest}"}},"compatibility":{{"status":"bun_entry"}}}}' ;;
+ "plugin host trust "*) echo '{{}}' ;;
+ *) exit 1 ;;
+esac"#)).unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for source in [
+        "zen-free",
+        "workbuddy",
+        "trae",
+        "doubao-work",
+        "github:owner/repo#ref",
+        "https://github.com/owner/repo",
+    ] {
+        let preview = extensions::plugin_check(&shim, &cfg, source).unwrap();
+        assert_eq!(preview["sha256"], digest);
+        extensions::plugin_trust(&shim, &cfg, "demo", &digest, Some(source)).unwrap();
+        let log = std::fs::read_to_string(shim.with_extension("log")).unwrap();
+        assert!(log.contains(&format!("plugin add --dry-run --json -- {source}\nplugin add --json -- {source}\nplugin host trust --json --name=demo --sha256={digest}")));
+    }
+    assert_eq!(
+        extensions::plugin_trust(&shim, &cfg, "demo", &"b".repeat(64), Some("zen-free"))
+            .unwrap_err(),
+        "extInvalidDigest"
+    );
+}

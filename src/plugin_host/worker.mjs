@@ -166,17 +166,45 @@ async function tools(hooks, request, directory) {
 }
 
 // Report declarations only. Labels, prompts and callback URLs are plugin-controlled.
+function displayText(value, limit = 256) {
+  if (typeof value !== "string") return ""
+  const clean = value.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/gu, "")
+    .replace(/[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/gu, " ").trim()
+  return Array.from(clean).slice(0, limit).join("")
+}
+
+function describePrompt(p) {
+  const prompt = { type: p.type, key: p.key, message: displayText(p.message, 600) }
+  if (p.placeholder) prompt.placeholder = displayText(p.placeholder)
+  if (p.type === "select" && Array.isArray(p.options)) {
+    prompt.options = p.options.slice(0, 128).flatMap(o => {
+      const value = o?.value ?? o
+      if (typeof value !== "string" || !value || value !== displayText(value)) return []
+      return [{ value, label: displayText(o.label) || value }]
+    })
+  }
+  return prompt
+}
+
 function authMethods(hooks) {
   const providers = []
   for (const { auth } of hooks) {
     if ((!Array.isArray(auth?.methods) && typeof auth?.import !== "function") || typeof auth.provider !== "string" ||
         !/^[a-zA-Z0-9_.+-]{1,128}$/.test(auth.provider)) continue
-    const methods = (auth.methods ?? []).slice(0, 32).map(method =>
-      ["api", "oauth"].includes(method?.type) ? method.type : "unknown")
+    const methods = (auth.methods ?? []).slice(0, 32).map((method, index) => {
+      const type = ["api", "oauth"].includes(method?.type) ? method.type : "unknown"
+      const prompts = Array.isArray(method?.prompts) ? method.prompts.slice(0, 64)
+        .filter(p => ["text", "select", "password"].includes(p?.type) &&
+          typeof p.key === "string" && p.key && p.key === displayText(p.key, 128))
+        .map(describePrompt) : []
+      return { index, type, label: displayText(method?.label) || type, prompts,
+        ...(method?.keyless === true ? { keyless: true } : {}),
+        ...(method?.placeholder ? { placeholder: displayText(method.placeholder) } : {}) }
+    })
     const item = { provider: auth.provider, methods }
     if (typeof auth.import === "function") {
       item.importable = true
-      if (typeof auth.importFrom === "string") item.importFrom = auth.importFrom.slice(0, 300)
+      if (typeof auth.importFrom === "string") item.importFrom = displayText(auth.importFrom, 600)
     }
     providers.push(item)
   }
@@ -248,7 +276,12 @@ async function login(hooks, request) {
   if (result?.type !== "success" || (result.provider && result.provider !== request.provider)) throw Error()
   if (request.updatedAuth && result.key == null && result.access == null) result = request.updatedAuth
   let saved
-  if (typeof result.access === "string" && result.access) {
+  // Desktop reference accounts (e.g. Kimi Work) use a local account ID
+  // and intentionally return an empty, non-expiring token pair.
+  const reference = result.access === "" && result.refresh === "" && result.expires === 0 &&
+    typeof result.accountId === "string" && result.accountId.trim() &&
+    typeof result.uid === "string" && result.uid.trim()
+  if ((typeof result.access === "string" && result.access) || reference) {
     saved = { ...result, type: "oauth", refresh: result.refresh ?? "" }
   } else {
     key = result.key ?? key

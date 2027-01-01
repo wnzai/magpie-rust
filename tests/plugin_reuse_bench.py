@@ -27,6 +27,19 @@ def children(pid):
     return list(ids[:n])
 
 
+def is_worker(pid):
+    # Bun resolution spawns a short-lived "bun --version" before each fresh
+    # worker. Only count the invocation that actually executes the plugin.
+    # Darwin CTL_KERN / KERN_PROCARGS2: argc, executable, padding, argv.
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    args = ctypes.create_string_buffer(65536)
+    size = ctypes.c_size_t(len(args))
+    if ctypes.CDLL(None).sysctl(mib, len(mib), args, ctypes.byref(size), None, 0):
+        return False
+    argv = args.raw[4:size.value].partition(b"\0")[2].lstrip(b"\0").split(b"\0", 2)
+    return len(argv) >= 2 and argv[1] == b"run"
+
+
 def usage(pid):
     # Darwin proc_taskinfo, flavor PROC_PIDTASKINFO. Resident size in bytes.
     info = (ctypes.c_uint64 * 12)()
@@ -78,6 +91,8 @@ async def measure(home, idle, gaps, label):
             pids, peak = set(), 0
             while not task.done():
                 for pid in children(host):
+                    if pid not in pids and not is_worker(pid):
+                        continue
                     pids.add(pid)
                     peak = max(peak, usage(pid)[0])
                 await asyncio.sleep(0.001)
