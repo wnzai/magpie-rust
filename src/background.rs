@@ -1660,16 +1660,65 @@ pub(crate) fn suggest_free_listen(addr: SocketAddr) -> Option<SocketAddr> {
         .find(|candidate| std::net::TcpListener::bind(candidate).is_ok())
 }
 
-/// The `magpie-rust up --listen …` suggestion, or a generic one when no
-/// nearby port is free.
-pub(crate) fn listen_suggestion(addr: SocketAddr) -> String {
-    match suggest_free_listen(addr) {
-        Some(free) => format!("try `magpie-rust up --listen {free}`"),
-        None => "choose another free port with `magpie-rust up --listen <host:port>`".to_owned(),
+/// The command whose `--listen` a port suggestion is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListenCommand {
+    /// A foreground `magpie-rust serve`.
+    Serve,
+    /// The managed `magpie-rust up`; `share` says LAN sharing is enabled, so
+    /// `up` accepts non-loopback addresses too.
+    Up { share: bool },
+}
+
+impl ListenCommand {
+    /// The command for a `serve` process: `up` when `up` started it.
+    pub(crate) fn for_serve() -> Self {
+        if env::var_os(LEASE).is_some() {
+            // `up` only launched this child because it accepted the address.
+            Self::Up { share: true }
+        } else {
+            Self::Serve
+        }
+    }
+
+    /// The subcommand that accepts `addr`: `up` never takes a non-loopback
+    /// address without LAN sharing, so suggest `serve` there.
+    fn name_for(self, addr: SocketAddr) -> &'static str {
+        match self {
+            Self::Up { share } if share || addr.ip().is_loopback() => "up",
+            _ => "serve",
+        }
     }
 }
 
-pub(crate) fn port_hint(addr: SocketAddr) -> String {
+/// Quotes a listen address for pasting into a POSIX shell, where the brackets
+/// of an IPv6 address are a glob (zsh fails with "no matches found"). cmd.exe
+/// does not strip single quotes, so Windows keeps the bare address.
+fn shell_listen(addr: &str) -> String {
+    if cfg!(windows) {
+        addr.to_owned()
+    } else {
+        format!("'{addr}'")
+    }
+}
+
+/// The `magpie-rust <up|serve> --listen …` suggestion, or a generic one when
+/// no nearby port is free.
+pub(crate) fn listen_suggestion(addr: SocketAddr, command: ListenCommand) -> String {
+    let name = command.name_for(addr);
+    match suggest_free_listen(addr) {
+        Some(free) => format!(
+            "try `magpie-rust {name} --listen {}`",
+            shell_listen(&free.to_string())
+        ),
+        None => format!(
+            "choose another free port with `magpie-rust {name} --listen {}`",
+            shell_listen("<host:port>")
+        ),
+    }
+}
+
+pub(crate) fn port_hint(addr: SocketAddr, command: ListenCommand) -> String {
     let port = addr.port();
     #[cfg(windows)]
     let inspect = format!("netstat -ano | findstr :{port}");
@@ -1677,7 +1726,7 @@ pub(crate) fn port_hint(addr: SocketAddr) -> String {
     let inspect = format!("lsof -nP -iTCP:{port} -sTCP:LISTEN");
     format!(
         "Check the listener with `{inspect}` or {}.",
-        listen_suggestion(addr)
+        listen_suggestion(addr, command)
     )
 }
 
@@ -1721,9 +1770,12 @@ pub(crate) async fn port_owner(addr: SocketAddr) -> &'static str {
     }
 }
 
-pub(crate) async fn port_conflict(addr: SocketAddr) -> String {
+pub(crate) async fn port_conflict(addr: SocketAddr, command: ListenCommand) -> String {
     let owner = port_owner(addr).await;
-    format!("{addr} is already in use by {owner} {}", port_hint(addr))
+    format!(
+        "{addr} is already in use by {owner} {}",
+        port_hint(addr, command)
+    )
 }
 
 fn normalize_probe_addr(addr: SocketAddr) -> SocketAddr {
@@ -2802,7 +2854,14 @@ pub fn run(
                     }
                     return Ok(());
                 }
-                return Err(rt.block_on(port_conflict(addr)).into());
+                return Err(rt
+                    .block_on(port_conflict(
+                        addr,
+                        ListenCommand::Up {
+                            share: share_enabled,
+                        },
+                    ))
+                    .into());
             }
             if let Some(info) = rt.block_on(managed_gateway_info(addr, effective_share)) {
                 println!("Already running http://{addr} PID {}", info.pid);
@@ -2820,7 +2879,12 @@ pub fn run(
             if probe_addr.ip().is_loopback()
                 && let Some((fg_pid, _)) = find_locked_live_endpoint_for_addr(&lease, probe_addr)
             {
-                let suggestion = listen_suggestion(addr);
+                let suggestion = listen_suggestion(
+                    addr,
+                    ListenCommand::Up {
+                        share: share_enabled,
+                    },
+                );
                 return Err(format!(
                     "{addr} is already in use by a foreground Magpie-Rust gateway (PID {fg_pid}, not managed by up/down). Stop it in its terminal, or {suggestion} for this home."
                 )
@@ -2963,7 +3027,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::{
-        LeaseCheck, PreDownFlush, check_lease_state, derive_lease_paths_from_config,
+        LeaseCheck, ListenCommand, PreDownFlush, check_lease_state, derive_lease_paths_from_config,
         evaluate_shutdown_result, extract_startup_error, format_startup_failure_detail,
         format_unverified_down_error, format_version_mismatch_warning, is_own_managed_status,
         is_recognized_gateway_status, is_version_mismatch, open_existing_running_lock, port_hint,
@@ -2987,6 +3051,27 @@ mod tests {
         panic!("no adjacent pair of free loopback ports");
     }
 
+    fn quoted(addr: SocketAddr) -> String {
+        if cfg!(windows) {
+            addr.to_string()
+        } else {
+            format!("'{addr}'")
+        }
+    }
+
+    #[test]
+    fn port_hint_names_a_command_that_accepts_the_address() {
+        let loopback: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        let all: SocketAddr = "0.0.0.0:8787".parse().unwrap();
+        let up = ListenCommand::Up { share: false };
+        let shared_up = ListenCommand::Up { share: true };
+        assert_eq!(up.name_for(loopback), "up");
+        assert_eq!(up.name_for(all), "serve");
+        assert_eq!(shared_up.name_for(all), "up");
+        assert_eq!(ListenCommand::Serve.name_for(loopback), "serve");
+        assert_eq!(ListenCommand::Serve.name_for(all), "serve");
+    }
+
     #[test]
     fn port_hint_skips_a_busy_next_port() {
         let (busy, busy_next) = bind_adjacent_pair();
@@ -2996,10 +3081,13 @@ mod tests {
         assert_eq!(free.ip(), addr.ip());
         assert!(free.port() > next.port(), "{free} must skip {next}");
         assert!(std::net::TcpListener::bind(free).is_ok());
-        let hint = port_hint(addr);
+        let hint = port_hint(addr, ListenCommand::Up { share: false });
         assert!(hint.contains("lsof") || hint.contains("netstat"), "{hint}");
-        assert!(!hint.contains(&format!("--listen {next}`")), "{hint}");
-        assert!(hint.contains(&format!("--listen {free}`")), "{hint}");
+        assert!(!hint.contains(&next.to_string()), "{hint}");
+        assert!(
+            hint.contains(&format!("magpie-rust up --listen {}`", quoted(free))),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -3012,7 +3100,11 @@ mod tests {
             let addr = v6.local_addr().unwrap();
             let free = suggest_free_listen(addr).expect("a nearby free port");
             assert!(free.is_ipv6(), "{free}");
-            assert!(port_hint(addr).contains(&format!("--listen {free}`")));
+            let hint = port_hint(addr, ListenCommand::Serve);
+            assert!(
+                hint.contains(&format!("magpie-rust serve --listen {}`", quoted(free))),
+                "{hint}"
+            );
         }
     }
 
@@ -3020,7 +3112,7 @@ mod tests {
     fn port_hint_gives_no_number_when_nothing_nearby_is_free() {
         let addr: SocketAddr = "127.0.0.1:65535".parse().unwrap();
         assert_eq!(suggest_free_listen(addr), None);
-        let hint = port_hint(addr);
+        let hint = port_hint(addr, ListenCommand::Up { share: false });
         assert!(hint.contains("lsof") || hint.contains("netstat"), "{hint}");
         assert!(hint.contains("choose another free port"), "{hint}");
         assert!(!hint.contains("127.0.0.1:"), "{hint}");
