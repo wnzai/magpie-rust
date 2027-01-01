@@ -180,7 +180,7 @@ impl OAuthConfig {
     // Only share rotations within the same OAuth client and refresh grant.
     // The digest changes on rotation. Waiters re-read under the old lease
     // and must acquire the new lease before exchanging the next generation.
-    fn refresh_owner(&self, name: &str) -> String {
+    pub(crate) fn refresh_owner(&self, name: &str) -> String {
         use sha2::{Digest, Sha256};
         let Some(token) = self
             .refresh_token
@@ -1690,43 +1690,39 @@ impl OAuthManager {
         &self,
         name: &str,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<fs::File>, String> {
+    ) -> Result<Option<(fs::File, String)>, String> {
         let Some(path) = self.registry_path.clone() else {
             return Ok(None);
         };
         const LOCK: &str =
             "Cannot coordinate subscription renewal. Check configuration directory permissions.";
         const BUSY: &str = "Subscription renewal is busy. Retry after the active refresh finishes.";
-        let owner = name.to_owned();
-        let error_path = path.clone();
-        let file = tokio::time::timeout_at(
-            deadline,
-            tokio::task::spawn_blocking(move || registry::open_renewal_lock(&path, &owner)),
-        )
-        .await
-        .map_err(|_| BUSY)?
-        .map_err(|_| LOCK)?
-        .map_err(|e| {
-            crate::paths::storage_full_message(&e, Some(&error_path))
-                .unwrap_or_else(|| LOCK.to_owned())
-        })?;
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(BUSY.into());
             }
-            match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => return Ok(Some(file)),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
-                {
-                    tokio::time::sleep_until(
-                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(25)),
-                    )
-                    .await;
-                }
-                Err(_) => return Err(LOCK.into()),
+            let name = name.to_owned();
+            let registry = path.clone();
+            let lease = tokio::time::timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || {
+                    registry::try_subscription_lease(&registry, &name)
+                }),
+            )
+            .await
+            .map_err(|_| BUSY)?
+            .map_err(|_| LOCK)?
+            .map_err(|e| {
+                crate::paths::storage_full_message(&e, Some(&path))
+                    .unwrap_or_else(|| LOCK.to_owned())
+            })?;
+            if lease.is_some() {
+                return Ok(lease);
             }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(25)),
+            )
+            .await;
         }
     }
 
@@ -1833,7 +1829,7 @@ impl OAuthManager {
                     let guard = InFlightGuard::new(&self.in_flight, owner.clone(), slot);
 
                     let coordinated = async {
-                        let lease = self.renewal_lock(&owner, deadline).await?;
+                        let lease = self.renewal_lock(provider_name, deadline).await?;
                         let latest = tokio::time::timeout_at(
                             deadline,
                             self.check_disk_before_refresh(provider_name, &current),
@@ -1876,6 +1872,15 @@ impl OAuthManager {
                         }
                     }
 
+                    // A concurrent import may have switched the disk grant between
+                    // opening the lease and the locked re-read. Read-only recovery
+                    // deliberately coordinates on the last *persisted* generation.
+                    if let Some((_, locked)) = &lease
+                        && aliases[provider_name].refresh_owner(provider_name) != *locked
+                    {
+                        continue;
+                    }
+
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let res = if remaining.is_zero() {
                         Err(format!(
@@ -1901,8 +1906,9 @@ impl OAuthManager {
                                 let snapshot = targets.clone();
                                 let result = tokio::task::spawn_blocking(move || {
                                     // Cancellation must not release the lease mid-commit.
-                                    let _lease = lease;
-                                    persist_refreshed_oauth_checked(&path, snapshot, &updated)
+                                    persist_refreshed_oauth_checked(
+                                        &path, snapshot, &updated, lease,
+                                    )
                                 })
                                 .await
                                 .map_err(|_| "Subscription persistence task failed".to_owned())
@@ -2407,25 +2413,34 @@ fn persist_refreshed_oauth_checked(
     registry_path: &Path,
     mut aliases: HashMap<String, OAuthConfig>,
     updated: &OAuthConfig,
+    lease: Option<(fs::File, String)>,
 ) -> Result<HashMap<String, OAuthConfig>, String> {
-    registry::update_at(registry_path, |reg| {
-        aliases.retain(|name, before| {
-            let Some(existing) = reg
-                .providers
-                .get_mut(name)
-                .filter(|p| p.auth == AuthMode::Oauth)
-                .and_then(|p| p.oauth.as_mut())
-            else {
-                return false;
-            };
-            if !CredentialSig::from_cfg(before).matches(existing) {
-                return false;
+    registry::update_at_after_save(
+        registry_path,
+        |reg| {
+            aliases.retain(|name, before| {
+                let Some(existing) = reg
+                    .providers
+                    .get_mut(name)
+                    .filter(|p| p.auth == AuthMode::Oauth)
+                    .and_then(|p| p.oauth.as_mut())
+                else {
+                    return false;
+                };
+                if !CredentialSig::from_cfg(before).matches(existing) {
+                    return false;
+                }
+                existing.apply_rotation(updated);
+                true
+            });
+            Ok((!aliases.is_empty(), aliases))
+        },
+        |reg| {
+            if let Some(lease) = lease {
+                registry::retire_subscription_lease(registry_path, lease, reg);
             }
-            existing.apply_rotation(updated);
-            true
-        });
-        Ok((!aliases.is_empty(), aliases))
-    })
+        },
+    )
 }
 
 // ---------- CLI `magpie-rust auth` Subcommands ----------
@@ -3616,7 +3631,13 @@ mod tests {
         let mut rotated = old;
         rotated.access_token = Some("winner".into());
         rotated.refresh_token = Some("next".into());
-        let saved = persist_refreshed_oauth_checked(&path, snapshot, &rotated).unwrap();
+        let lease = registry::try_subscription_lease(&path, "a")
+            .unwrap()
+            .unwrap();
+        let lock = registry::renewal_lock_path(&path, &lease.1);
+        let saved =
+            persist_refreshed_oauth_checked(&path, snapshot, &rotated, Some(lease)).unwrap();
+        assert!(lock.exists(), "the skipped alias still needs its lease");
         assert_eq!(saved.len(), 1);
         assert!(saved.contains_key("a"));
         let reg = registry::load_from_path(&path).unwrap();
@@ -3659,6 +3680,64 @@ mod tests {
             Some("next")
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rotating_grant_retires_sidecars_only_after_commit() {
+        use axum::{Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|Json(body): Json<Value>| async move {
+            let next = body["refresh_token"].as_str().unwrap().strip_prefix("rt-").unwrap().parse::<usize>().unwrap() + 1;
+            Json(json!({"access_token":format!("access-{next}"),"refresh_token":format!("rt-{next}"),"expires_in":3600}))
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("magpie.json");
+        let mut cfg = expired_grant(&url, "0");
+        save_grants(&path, &[("alias-a", &cfg), ("alias-b", &cfg)]);
+        let manager = OAuthManager::new(Some(path.clone()));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for n in 1..=41 {
+            let name = if n % 2 == 0 { "alias-a" } else { "alias-b" };
+            let stale = cfg;
+            cfg = manager
+                .refresh_provider_with_timeout(&client, name, &stale, None, true, REFRESH_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(cfg.refresh_token, Some(format!("rt-{n}")));
+            let disk = registry::load_from_path(&path).unwrap();
+            for alias in ["alias-a", "alias-b"] {
+                assert!(
+                    CredentialSig::from_cfg(&cfg)
+                        .matches(disk.providers[alias].oauth.as_ref().unwrap())
+                );
+            }
+            // A late gateway with a stale snapshot must not recreate the old sidecar.
+            let late = OAuthManager::new(Some(path.clone()));
+            let adopted = late
+                .refresh_provider_with_timeout(
+                    &client,
+                    name,
+                    &stale,
+                    stale.effective_access_token(),
+                    false,
+                    REFRESH_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            assert_eq!(adopted.refresh_token, cfg.refresh_token);
+            let current = registry::renewal_lock_path(&path, &cfg.refresh_owner(name));
+            for entry in fs::read_dir(tmp.path()).unwrap() {
+                let entry = entry.unwrap();
+                let file = entry.file_name();
+                let file = file.to_string_lossy();
+                if file.starts_with("oauth-") && file.ends_with(".lock") {
+                    assert_eq!(entry.path(), current, "retired lock survived round {n}");
+                }
+            }
+        }
         server.abort();
     }
 
@@ -3829,6 +3908,9 @@ mod tests {
         });
         fs::write(&reg_path, serde_json::to_vec_pretty(&initial_reg).unwrap()).unwrap();
 
+        let owner = disk_cfg.refresh_owner("ro-prov");
+        drop(registry::open_renewal_lock(&reg_path, &owner).unwrap());
+        let lock = registry::renewal_lock_path(&reg_path, &owner);
         let _restore = RestorePerms(vec![(cfg_dir.clone(), 0o700), (reg_path.clone(), 0o600)]);
         fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o444)).unwrap();
         fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o555)).unwrap();
@@ -3852,6 +3934,10 @@ mod tests {
             assert_eq!(
                 entry.config.refresh_token.as_deref(),
                 Some(format!("rt-mem-{i}").as_str())
+            );
+            assert!(
+                lock.exists(),
+                "failed persistence must keep the original lease"
             );
             assert_eq!(
                 entry.persisted_registry_sig.refresh_token.as_deref(),
@@ -3890,6 +3976,10 @@ mod tests {
         assert_eq!(
             entry7.persisted_registry_sig.refresh_token.as_deref(),
             Some("rt-mem-7")
+        );
+        assert!(
+            !lock.exists(),
+            "first successful commit retires the original lease"
         );
         let disk_after_7 = registry::load_from_path(&reg_path).unwrap();
         assert_eq!(
