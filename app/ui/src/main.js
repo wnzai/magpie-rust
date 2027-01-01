@@ -1,6 +1,7 @@
 import { createBridge } from "./bridge.js";
 import { buildQuotaCsv, bytes, clock, countdown, ms, percent, relativeExpiry, uptime, usd } from "./format.js";
 import { LOCALES, languageNames, initialLocale, saveLocale, translate } from "./i18n.js";
+import { createLiveFeed, createLiveState, renderLiveCard } from "./live.js";
 import { snippets } from "./snippets.js";
 
 const THEME_STORAGE_KEY = "magpie-rust.theme";
@@ -15,6 +16,17 @@ const MCP_CLIENT_LABELS = {
   cursor: "Cursor",
   openwork: "OpenWork",
 };
+const NO_AUTOFILL_ATTRS = 'autocomplete="off" data-1p-ignore="true" data-lpignore="true" spellcheck="false"';
+const PROVIDER_PRESETS = [
+  { id: "anthropic", name: "Anthropic", abbr: "A", url: "https://api.anthropic.com", model: "claude-sonnet-4-6" },
+  { id: "openai", name: "OpenAI", abbr: "O", url: "https://api.openai.com", model: "gpt-5.5" },
+  { id: "gemini", name: "Gemini", abbr: "G", url: "https://generativelanguage.googleapis.com", model: "gemini-2.5-pro" },
+  { id: "openrouter", name: "OpenRouter", abbr: "R", url: "https://openrouter.ai/api", model: "anthropic/claude-sonnet-4" },
+  { id: "deepseek", name: "DeepSeek", abbr: "D", url: "https://api.deepseek.com", model: "deepseek-v4" },
+  { id: "kimi", name: "Kimi", abbr: "K", url: "https://api.moonshot.cn", model: "kimi-k2.5" },
+  { id: "glm", name: "GLM", abbr: "Z", url: "https://open.bigmodel.cn/api/paas", model: "glm-4.7" },
+  { id: "ollama", name: "Ollama", abbr: "L", url: "http://127.0.0.1:11434", model: "qwen3-coder" },
+];
 const SAFE_EXT_ERROR_KEYS = new Set([
   "extCliUnavailable",
   "extConfigError",
@@ -107,13 +119,13 @@ function isDarkTheme(theme) {
 }
 
 const SETTINGS = [
-  ["max_request_bytes", "maxRequestBytes", 1048576],
-  ["max_task_requests", "maxTaskRequests", 32],
-  ["max_task_input_bytes", "maxTaskInputBytes", 8388608],
-  ["duplicate_window_ms", "duplicateWindowMs", 2000],
-  ["max_identical_requests", "maxIdenticalRequests", 3],
-  ["max_attempts", "maxAttempts", 1],
-  ["retries", "retries", 0],
+  ["max_request_bytes", "maxRequestBytes", 1048576, true],
+  ["max_task_requests", "maxTaskRequests", 32, false],
+  ["max_task_input_bytes", "maxTaskInputBytes", 8388608, true],
+  ["duplicate_window_ms", "duplicateWindowMs", 2000, false],
+  ["max_identical_requests", "maxIdenticalRequests", 3, false],
+  ["max_attempts", "maxAttempts", 1, false],
+  ["retries", "retries", 0, false],
 ];
 
 export function escapeHtml(text) {
@@ -122,8 +134,84 @@ export function escapeHtml(text) {
 
 const escape = escapeHtml;
 
+function isShieldFlag(flag) {
+  return ["loop_blocked", "budget_blocked", "duplicate_request", "task_requests_exceeded", "task_input_bytes_exceeded"].includes(flag);
+}
+
+export function mergeTasks(list = []) {
+  const map = new Map();
+  for (const task of list) {
+    if (!task || typeof task !== "object") continue;
+    const id = String(task.id ?? "");
+    const existing = map.get(id);
+    const reqUsed = Number(task.requests?.used ?? 0) || 0;
+    const reqLimit = Number(task.requests?.limit ?? 0) || 0;
+    const bytesUsed = Number(task.input_bytes?.used ?? 0) || 0;
+    const bytesLimit = Number(task.input_bytes?.limit ?? 0) || 0;
+    const inTok = Number(task.model_tokens?.input ?? 0) || 0;
+    const outTok = Number(task.model_tokens?.output ?? 0) || 0;
+    const totTok = task.total_tokens != null ? Number(task.total_tokens) : inTok + outTok;
+    const cacheRd = Number(task.cache_read_tokens ?? 0) || 0;
+    const costUsd = Number(task.cost_usd ?? 0) || 0;
+    if (!existing) {
+      map.set(id, {
+        ...task,
+        count: 1,
+        requests: {
+          used: reqUsed,
+          limit: reqLimit,
+          remaining: Math.max(0, reqLimit - reqUsed),
+        },
+        input_bytes: {
+          used: bytesUsed,
+          limit: bytesLimit,
+          remaining: Math.max(0, bytesLimit - bytesUsed),
+        },
+        model_tokens: { input: inTok, output: outTok, total: task.model_tokens?.total ?? null },
+        total_tokens: totTok,
+        cache_read_tokens: cacheRd,
+        cost_usd: costUsd,
+      });
+    } else {
+      existing.count += 1;
+      existing.requests.used += reqUsed;
+      existing.requests.limit = Math.max(existing.requests.limit, reqLimit);
+      existing.requests.remaining = Math.max(0, existing.requests.limit - existing.requests.used);
+      existing.input_bytes.used += bytesUsed;
+      existing.input_bytes.limit = Math.max(existing.input_bytes.limit, bytesLimit);
+      existing.input_bytes.remaining = Math.max(0, existing.input_bytes.limit - existing.input_bytes.used);
+      existing.model_tokens.input += inTok;
+      existing.model_tokens.output += outTok;
+      existing.total_tokens += totTok;
+      existing.cache_read_tokens += cacheRd;
+      existing.cost_usd += costUsd;
+    }
+  }
+  return [...map.values()];
+}
+
+export function formatAccountLabel(rawKey, knownProviders, t) {
+  const raw = String(rawKey ?? "");
+  const match = /^(.*?) \(([^()]*)\)$/.exec(raw);
+  const candidate = match ? match[1] : raw;
+  const isKnown = Boolean(candidate && knownProviders.has(candidate));
+  const provider = isKnown ? candidate : "";
+  const account = match ? match[2].trim() : "";
+  const keyFmt = /^key([1-9][0-9]*)\/([1-9][0-9]*)$/i.exec(account);
+  const shortFmt = /^K([1-9][0-9]*)$/.exec(account);
+  const trustedSlot = keyFmt && Number(keyFmt[1]) <= Number(keyFmt[2])
+    ? `${t("keySlot")} ${Number(keyFmt[1])}/${Number(keyFmt[2])}`
+    : shortFmt
+      ? `${t("keySlot")} ${Number(shortFmt[1])}`
+      : null;
+  if (!provider) return t("unslottedAccount");
+  if (!match) return `${provider} · ${t("defaultAccount")}`;
+  return `${provider} · ${trustedSlot ?? t("unslottedAccount")}`;
+}
+
 export function createApp(root, { bridge = createBridge(), storage = globalThis.localStorage, languages, pollMs = 1000, autoCheckUpdates = true } = {}) {
   const savedTheme = storage?.getItem?.(THEME_STORAGE_KEY);
+  const liveState = createLiveState();
   const app = {
     locale: initialLocale(storage, languages),
     theme: savedTheme === "light" || savedTheme === "dark" ? savedTheme : null,
@@ -145,6 +233,16 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     quotaDim: "provider",
     errorsOnly: false,
     traceFilter: "all",
+    traceSearch: "",
+    traceExpanded: false,
+    providerSearch: "",
+    providerExpanded: false,
+    agentCliOpen: false,
+    wizardPreset: "anthropic",
+    wizardImportOpen: false,
+    sseState: "idle",
+    sseFeed: null,
+    sseUrl: null,
     ext: {
       loaded: false,
       loading: false,
@@ -167,6 +265,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     skipDraftCapture: false,
     busy: false,
     timer: null,
+    pollIntervalMs: pollMs,
   };
   const t = (key, vars) => translate(app.locale, key, vars);
 
@@ -214,13 +313,68 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     return message;
   }
 
+  function resetPollTimer(interval) {
+    if (!pollMs) return;
+    if (app.pollIntervalMs === interval && app.timer) return;
+    app.pollIntervalMs = interval;
+    clearInterval(app.timer);
+    app.timer = setInterval(() => {
+      if (app.setup?.configured && app.tab !== "settings" && app.tab !== "extensions" && !app.busy && !app.manual && !app.editor) refresh();
+    }, interval);
+  }
+
+  function syncLiveFeed() {
+    if (bridge.mock || !app.gateway.running || !app.gateway.address || typeof globalThis.EventSource !== "function") {
+      if (app.sseFeed) {
+        app.sseFeed.close();
+        app.sseFeed = null;
+        app.sseUrl = null;
+        app.sseState = "idle";
+      }
+      return;
+    }
+    const url = `http://${app.gateway.address}/api/events?stream=true&live=1&limit=50`;
+    if (app.sseUrl === url && app.sseFeed) return;
+    if (app.sseFeed) app.sseFeed.close();
+    app.sseUrl = url;
+    app.sseFeed = createLiveFeed({
+      url,
+      onStart: (entry) => {
+        liveState.upsert(entry);
+        render(true);
+      },
+      onProgress: (entry) => {
+        liveState.upsert(entry);
+        render(true);
+      },
+      onEnd: (trace) => {
+        if (trace?.inflight_id != null) liveState.remove(trace.inflight_id);
+        if (app.status) {
+          const list = Array.isArray(app.status.recent_requests) ? [...app.status.recent_requests] : [];
+          const idx = list.findIndex((r) => r.seq === trace?.seq);
+          if (idx >= 0) list[idx] = trace;
+          else if (trace) {
+            list.push(trace);
+            if (list.length > 200) list.shift();
+          }
+          app.status.recent_requests = list;
+        }
+        render(true);
+      },
+      onStateChange: (state) => {
+        app.sseState = state;
+        if (pollMs) resetPollTimer(state === "connected" ? 5000 : pollMs);
+      },
+    });
+  }
+
   function header() {
     const g = app.gateway;
     const state = app.busy ? t("starting") : g.running ? t("running", { address: g.address }) : t("stopped");
     const dark = isDarkTheme(app.theme);
     const brandIcon = app.theme
-      ? `<img src="${dark ? "mark-dark.svg" : "mark.svg"}" alt="" width="26" height="26">`
-      : `<picture><source media="(prefers-color-scheme: dark)" srcset="mark-dark.svg"><img src="mark.svg" alt="" width="26" height="26"></picture>`;
+      ? `<img src="${dark ? "mark-dark.svg" : "mark.svg"}" alt="" width="24" height="24">`
+      : `<picture><source media="(prefers-color-scheme: dark)" srcset="mark-dark.svg"><img src="mark.svg" alt="" width="24" height="24"></picture>`;
     return `
       <header class="bar">
         <div class="brand">${brandIcon}<span>${t("appName")}</span></div>
@@ -232,8 +386,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         </nav>
         <div class="controls">
           <span class="pill ${g.running ? "ok" : "off"}" data-testid="gateway-state">${escape(state)}</span>
-          ${g.running && app.tab !== "extensions" ? `<button type="button" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
-          <button class="primary" data-action="toggle" ${app.busy || !app.setup?.configured ? "disabled" : ""}>${g.running ? t("stop") : t("start")}</button>
+          ${g.running && app.tab !== "extensions" ? `<button type="button" class="ghost" data-action="refresh" ${app.busy ? "disabled" : ""}>${t("refresh")}</button>` : ""}
+          <button type="button" data-action="toggle" ${app.busy || !app.setup?.configured ? "disabled" : ""}>${g.running ? t("stop") : t("start")}</button>
           <button type="button" class="theme-btn" data-action="theme" aria-label="${escape(t("themeToggle"))}" aria-pressed="${dark}"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 1.5v11a5.5 5.5 0 0 1 0-11Z"/></svg></button>
           <label class="lang">${t("language")}
             <select data-action="locale">${LOCALES.map((l) => `<option value="${l}" ${l === app.locale ? "selected" : ""}>${languageNames[l]}</option>`).join("")}</select>
@@ -242,24 +396,74 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       </header>`;
   }
 
+  function stepBar(st) {
+    const providers = st?.providers ?? [];
+    const readyProviders = providers.filter((p) => p.enabled && (p.api_key_configured || p.oauth?.configured));
+    const step1 = readyProviders.length > 0;
+    const routes = st?.agent_routes ?? {};
+    const boundCount = AGENTS.filter(([id]) => Boolean(routes[id])).length;
+    const step2 = boundCount > 0 && AGENTS.some(([id]) => Boolean(routes[id]) && (app.clients[id] !== false));
+    const totals = st?.usage_ledger?.totals ?? {};
+    const liveCount = liveState.list().length || Number(st?.in_flight ?? 0);
+    const step3 = (totals.client_requests ?? totals.requests ?? 0) > 0 || (st?.recent_requests?.length ?? 0) > 0 || liveCount > 0;
+    const allDone = step1 && step2 && step3;
+    const item = (idx, done, active, label, meta = "") => `
+      <span class="step-item ${done ? "done" : active ? "active" : ""}">
+        <span class="step-num">${done ? "✓" : idx}</span>
+        <span>${escape(label)}</span>
+        ${meta ? `<span class="muted mono small">${escape(meta)}</span>` : ""}
+      </span>`;
+    return `<section class="step-bar ${allDone ? "compact" : ""}" data-testid="step-bar">
+      ${item(1, step1, !step1, t("stepProviders"), step1 ? String(readyProviders.length) : "")}
+      <span class="step-arrow" aria-hidden="true">→</span>
+      ${item(2, step2, step1 && !step2, t("stepBind"), step2 ? `${boundCount}/${AGENTS.length}` : "")}
+      <span class="step-arrow" aria-hidden="true">→</span>
+      ${item(3, step3, step1 && step2 && !step3, t("stepChat"), liveCount > 0 ? t("stepActive", { n: liveCount }) : step3 ? t("stepReady") : "")}
+    </section>`;
+  }
+
   function wizard() {
     const s = app.setup ?? {};
+    const preset = PROVIDER_PRESETS.find((p) => p.id === app.wizardPreset) ?? PROVIDER_PRESETS[0];
+    const upstreamVal = s.upstream || preset.url;
+    const modelVal = s.model || preset.model;
     return `
+      ${stepBar(null)}
       <section class="card wizard" data-testid="wizard">
-        <h1>${t("wizardTitle")}</h1>
-        <p class="muted">${t("wizardIntro")}</p>
-        <form data-form="setup">
-          <label>${t("upstreamUrl")}<input name="upstream" type="url" required placeholder="https://api.anthropic.com" value="${escape(s.upstream ?? "")}"></label>
-          <label>${t("listenAddress")}<input name="listen" required value="${escape(s.listen ?? "127.0.0.1:8787")}"></label>
-          <label>${t("model")}<input name="model" required value="${escape(s.model ?? "gpt-5.5")}"></label>
-          <button class="primary" type="submit">${t("saveAndContinue")}</button>
+        <div>
+          <h1>${t("wizardTitle")}</h1>
+          <p class="muted">${t("wizardIntro")}</p>
+        </div>
+        <div>
+          <div class="small muted" style="margin-bottom:.45rem">${t("wizardPresets")}</div>
+          <div class="preset-grid">${PROVIDER_PRESETS.map((p) => `
+            <button type="button" class="preset-chip ${app.wizardPreset === p.id ? "on" : ""}" data-wizard-preset="${p.id}">
+              <span class="preset-badge">${escape(p.abbr)}</span>
+              <span>${escape(p.name)}</span>
+            </button>`).join("")}</div>
+        </div>
+        <form data-form="setup" autocomplete="off">
+          <label>${t("upstreamUrl")}<input name="upstream" type="url" required ${NO_AUTOFILL_ATTRS} placeholder="https://api.anthropic.com" value="${escape(upstreamVal)}"></label>
+          <div class="grid-form">
+            <label>${t("model")}<input name="model" required ${NO_AUTOFILL_ATTRS} value="${escape(modelVal)}"></label>
+            <label>${t("listenAddress")}<input name="listen" required ${NO_AUTOFILL_ATTRS} value="${escape(s.listen ?? "127.0.0.1:8787")}"></label>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:.55rem;align-items:center">
+            <button class="primary" type="submit">${t("saveAndContinue")}</button>
+            <button type="button" data-action="toggle-wizard-import">${t("wizardImportMagpie")}</button>
+          </div>
         </form>
+        ${app.wizardImportOpen ? `<div class="wizard-import">
+          <span class="small muted">${t("wizardImportHint")}</span>
+          <pre><code data-code="import-magpie">magpie-rust import-magpie --dry-run\nmagpie-rust import-magpie</code></pre>
+          <div><button type="button" data-copy="import-magpie">${t("copy")}</button></div>
+        </div>` : ""}
       </section>`;
   }
 
   function controls() {
     return `<section class="card controls-panel">
-      <div class="links">${AGENTS.map(([id,name]) => {
+      <div class="links">${AGENTS.map(([id, name]) => {
         const on = app.clients[id];
         return `<div><strong>${name}</strong><span class="${on ? "ok" : "muted"}">${t(on ? "connected" : "disconnected")}</span>
           <button data-wire="${on ? "disconnect" : "connect"}" data-client="${id}" ${app.busy ? "disabled" : ""}>${t(on ? "disconnect" : "connect")}</button></div>`;
@@ -287,10 +491,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
 
   function connect() {
     const s = app.setup;
+    const hasManagedKeys = (app.status?.providers ?? []).some((p) => p.api_key_configured || p.oauth?.configured);
     return `
       <section class="card" data-testid="connect">
         <h2>${t("connectTitle")}</h2>
         <p class="muted">${t("connectIntro")}</p>
+        ${hasManagedKeys ? `<p class="small muted">${t("connectIntroManaged")}</p>` : ""}
         ${controls()}
         <details ${app.manual ? "open" : ""}><summary>${t("manual")}</summary>
         <div class="snippets">
@@ -304,18 +510,146 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       </section>`;
   }
 
-  const AGENTS = [["claude", "Claude Code"], ["codex", "Codex"], ["opencode", "OpenCode"], ["gemini", "Gemini CLI"]];
+  const AGENTS = [
+    ["claude", "Claude Code", "anthropic"],
+    ["codex", "Codex", "openai-responses"],
+    ["opencode", "OpenCode", "openai"],
+    ["gemini", "Gemini CLI", "gemini"],
+  ];
   const num = (n) => (n == null ? "–" : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 
+  function providerHealth(st, p, now) {
+    if (!p || !p.enabled) return { dot: "", isWarn: false, isErr: false, cdSec: 0, r429: 0 };
+    const u = st.usage_ledger?.by_provider?.[p.name] ?? {};
+    const r429 = Number(u.status_429 ?? 0) || 0;
+    const succ = Number(u.success ?? 0) || 0;
+    const cdUntil = providerCooldownUntil(st, p.name, now);
+    const cdSec = cdUntil ? Math.max(1, Math.ceil((cdUntil - now) / 1000)) : 0;
+    const oa = oauthPresentation(p);
+    if (oa && (oa.statusMeta.dot === "err")) return { dot: "err", isWarn: false, isErr: true, cdSec, r429 };
+    const configured = Boolean(p.api_key_configured || p.oauth?.configured);
+    if (!configured) return { dot: "warn", isWarn: true, isErr: false, cdSec, r429 };
+    if (cdSec > 0 || r429 >= 3 || (r429 > 0 && succ === 0)) return { dot: "warn", isWarn: true, isErr: false, cdSec, r429 };
+    if (oa && oa.statusMeta.dot === "warn") return { dot: "warn", isWarn: true, isErr: false, cdSec, r429 };
+    return { dot: "on", isWarn: false, isErr: false, cdSec: 0, r429 };
+  }
+
+  function directTargets(st) {
+    const out = [];
+    for (const p of st.providers ?? []) {
+      if (!p.enabled) continue;
+      if (Array.isArray(p.models) && p.models.length) {
+        for (const m of p.models) out.push(`${p.name}/${m}`);
+      } else {
+        out.push(p.name);
+      }
+    }
+    return out;
+  }
+
+  function groupTargets(st) {
+    return (st.groups ?? []).map((g) => `group/${g.name}`);
+  }
+
   function agentsCard(st) {
+    const now = Date.now();
     const routes = st.agent_routes ?? {};
-    return `<section class="card" data-testid="agents"><div class="card-head"><h2>${t("agents")}</h2><span class="hint mono">${escape(t("agentsHint"))}</span></div>
-      <div class="agents">${AGENTS.map(([id, name]) => {
-        const route = routes[id];
-        const wired = app.clients[id];
-        return `<div class="agent" data-agent="${id}"><span class="dot ${wired ? "on" : ""}"></span><strong>${name}</strong>
-          <code class="route ${route ? "" : "none"}">${escape(route ?? t("notBound"))}</code></div>`;
-      }).join("")}</div></section>`;
+    const providers = st.providers ?? [];
+    const groups = st.groups ?? [];
+    const pMap = new Map(providers.map((p) => [p.name, p]));
+    const gMap = new Map(groups.map((g) => [g.name, g]));
+    const dTargets = directTargets(st);
+    const gTargets = groupTargets(st);
+    const recent = st.recent_requests ?? [];
+    const latestGroupHit = (gName) => {
+      for (let i = recent.length - 1; i >= 0; i -= 1) {
+        const r = recent[i];
+        if ((r.group === gName || r.request_model === `group/${gName}`) && r.provider && r.status < 400) {
+          return r.provider;
+        }
+      }
+      return st.current_provider || null;
+    };
+    const cliText = AGENTS.map(([id]) => `magpie-rust ${id} ${routes[id] || "<provider/model | group/name>"}`).join("\n");
+
+    return `<section class="card" data-testid="agents">
+      <div class="card-head">
+        <h2>${t("agents")}</h2>
+        <div class="cli-wrap">
+          <button type="button" data-action="toggle-agent-cli">⌘ CLI</button>
+          ${app.agentCliOpen ? `<div class="cli-pop" data-testid="agent-cli-pop">
+            <span class="small muted">${t("agentCliTitle")}</span>
+            <pre><code data-code="agents-cli">${escape(cliText)}</code></pre>
+            <div><button type="button" data-copy="agents-cli">${t("copy")}</button></div>
+          </div>` : ""}
+        </div>
+      </div>
+      <div class="agents-list">${AGENTS.map(([id, name, nativeProto]) => {
+        const route = routes[id] ?? "";
+        const isGroup = route.startsWith("group/");
+        const wired = Boolean(app.clients[id]);
+        const choices = isGroup ? gTargets : dTargets;
+        const selectOpts = choices.includes(route) || !route ? choices : [route, ...choices];
+        let detailHtml = "";
+        if (isGroup) {
+          const gName = route.slice(6);
+          const groupObj = gMap.get(gName);
+          const hit = latestGroupHit(gName);
+          if (groupObj) {
+            const hops = (groupObj.targets ?? []).map((x, i) => {
+              const pName = x.provider;
+              const p = pMap.get(pName);
+              const h = providerHealth(st, p, now);
+              const isCur = Boolean(hit && hit === pName && !h.isErr && !h.isWarn);
+              const cls = isCur ? "is-current" : h.isErr ? "is-err" : h.isWarn ? "is-warn" : "";
+              const badge = h.r429 > 0
+                ? `<span class="tag ${h.isErr ? "warn" : "amber"}">${h.r429}×429</span>`
+                : h.cdSec > 0
+                  ? `<span class="tag amber">${countdown(h.cdSec)}</span>`
+                  : "";
+              return `${i > 0 ? '<span class="hop-arrow">→</span>' : ""}<span class="hop ${cls}" data-hop-provider="${escape(pName)}"><span class="dot ${h.dot}"></span><span>${escape(pName)}</span>${badge}</span>`;
+            }).join("");
+            detailHtml = `<div class="hop-chain">${hops}</div>`;
+          } else {
+            detailHtml = `<span class="agent-hint">${t("groupHint")}</span>`;
+          }
+        } else if (route) {
+          const provName = route.split("/")[0];
+          const provObj = pMap.get(provName);
+          const cacheOk = Boolean(provObj && (
+            provObj.protocol === nativeProto ||
+            (id === "codex" && provObj.protocol === "openai") ||
+            (id === "opencode" && (provObj.protocol === "openai" || provObj.protocol === "anthropic"))
+          ));
+          detailHtml = `<span class="agent-hint">${cacheOk ? `<span class="tag ok">${t("cacheFriendly")}</span> ` : ""}${t("directHint")}</span>`;
+        } else {
+          detailHtml = "";
+        }
+
+        return `<div class="agent-row" data-agent="${id}">
+          <div class="agent-name">
+            <span class="dot ${wired ? "on" : ""}"></span>
+            <strong>${name}</strong>
+          </div>
+          <div class="seg" role="group" aria-label="${escape(name)} mode">
+            <button type="button" class="seg-btn ${route && !isGroup ? "on" : ""}" data-agent-mode="direct" data-agent-id="${id}" ${!dTargets.length || app.busy ? "disabled" : ""}>${t("modeDirect")}</button>
+            <button type="button" class="seg-btn ${isGroup ? "on" : ""}" data-agent-mode="group" data-agent-id="${id}" ${!gTargets.length || app.busy ? "disabled" : ""}>${t("modeGroup")}</button>
+          </div>
+          <div class="agent-route-col">
+            <div class="agent-route-top">
+              ${selectOpts.length ? `<select class="agent-select" data-agent-target="${id}" aria-label="${escape(name)} target">
+                ${!route ? `<option value="">${t("notBound")}</option>` : ""}
+                ${selectOpts.map((opt) => `<option value="${escape(opt)}" ${opt === route ? "selected" : ""}>${escape(opt)}</option>`).join("")}
+              </select>` : `<code class="muted">${escape(route || t("notBound"))}</code>`}
+            </div>
+            ${detailHtml}
+          </div>
+          <div class="agent-actions">
+            <button type="button" data-wire="${wired ? "disconnect" : "connect"}" data-client="${id}" ${app.busy ? "disabled" : ""}>${t(wired ? "disconnect" : "connect")}</button>
+          </div>
+        </div>`;
+      }).join("")}</div>
+    </section>`;
   }
 
   function oauthPresentation(p) {
@@ -348,28 +682,17 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         ? `<span class="tag amber" data-testid="oauth-health">${escape(rh.last_error_code ? t("oauthRefreshDegraded", { code: rh.last_error_code }) : t("oauthStatusRefreshRequired"))}</span>`
         : "";
     const metaParts = [];
-    if (importSource) {
-      metaParts.push(escape(t("oauthSource", { source: importSource })));
-    }
-    if (exp) {
-      metaParts.push(escape(exp.state === "future" ? t("oauthExpiresIn", { time: exp.label }) : t("oauthExpiredAgo", { time: exp.label })));
-    }
-    if (rh.state === "healthy") {
-      metaParts.push(escape(t("oauthRefreshHealthy")));
-    } else if (rh.state === "relogin_required") {
-      metaParts.push(escape(t("oauthRefreshRelogin")));
-    } else if (rh.state === "degraded" && rh.last_error_code) {
-      metaParts.push(escape(t("oauthRefreshDegraded", { code: rh.last_error_code })));
-    } else {
-      metaParts.push(escape(hasRefresh ? t("oauthAutoRefresh") : t("oauthManualReimport")));
-    }
+    if (importSource) metaParts.push(escape(t("oauthSource", { source: importSource })));
+    if (exp) metaParts.push(escape(exp.state === "future" ? t("oauthExpiresIn", { time: exp.label }) : t("oauthExpiredAgo", { time: exp.label })));
+    if (rh.state === "healthy") metaParts.push(escape(t("oauthRefreshHealthy")));
+    else if (rh.state === "relogin_required") metaParts.push(escape(t("oauthRefreshRelogin")));
+    else if (rh.state === "degraded" && rh.last_error_code) metaParts.push(escape(t("oauthRefreshDegraded", { code: rh.last_error_code })));
+    else metaParts.push(escape(hasRefresh ? t("oauthAutoRefresh") : t("oauthManualReimport")));
     let cmdHint = "";
     if (rh.state === "relogin_required") {
       cmdHint = `<code>${escape(`magpie-rust auth import ${provider ?? "codex"}`)}</code>`;
     } else if (rh.state === "degraded" || status === "expired" || status === "expiring_soon" || status === "refresh_required") {
-      const cmd = hasRefresh
-        ? `magpie-rust auth refresh ${p.name}`
-        : `magpie-rust auth import ${provider ?? "codex"}`;
+      const cmd = hasRefresh ? `magpie-rust auth refresh ${p.name}` : `magpie-rust auth import ${provider ?? "codex"}`;
       cmdHint = `<code>${escape(cmd)}</code>`;
     }
     return { status, provider, plan, hasRefresh, statusMeta: { ...statusMeta, dot: effectiveDot }, healthBadge, metaParts, cmdHint };
@@ -386,7 +709,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const until = Number(cd.until_unix_ms);
       if (!Number.isFinite(until) || until <= now) return "";
       const seconds = Math.ceil((until - now) / 1000);
-      return `<span class="tag warn cooldown" data-testid="cooldown">${t("cooldown")} · ${escape(cd.key || cd.provider)} · <time data-until="${until}">${countdown(seconds)}</time></span>`;
+      return `<span class="tag amber cooldown" data-testid="cooldown">${t("cooldown")} · ${escape(cd.key || cd.provider)} · <time data-until="${until}">${countdown(seconds)}</time></span>`;
     }).join("");
   }
 
@@ -423,19 +746,19 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const credential = p.uses_env ? "api_key_env" : "api_key";
     return `<form class="provider-editor" data-form="provider" autocomplete="off">
       <fieldset>
-        <label class="wide">${t("upstreamUrl")}<input name="base_url" value="${escape(p.base_url)}" ${editable ? "" : "disabled"}></label>
+        <label class="wide">${t("upstreamUrl")}<input name="base_url" ${NO_AUTOFILL_ATTRS} value="${escape(p.base_url)}" ${editable ? "" : "disabled"}></label>
         <label>${t("providerProtocol")}<select name="protocol" ${editable ? "" : "disabled"}>
           ${protocols.map(v => `<option ${v === p.protocol ? "selected" : ""}>${v}</option>`).join("")}
         </select></label>
         <label class="toggle-inline"><input type="checkbox" name="enabled" ${p.enabled ? "checked" : ""}> ${t("providerEnabled")}</label>
-        <label>${t("providerPriority")}<input type="number" name="priority" min="0" max="4294967295" value="${p.priority}"></label>
-        <label>${t("providerWeight")}<input type="number" name="weight" min="1" max="100" value="${p.weight}"></label>
-        <label class="wide">${t("providerModels")}<input name="models" value="${escape(p.models.join(", "))}"></label>
+        <label>${t("providerPriority")}<input type="number" name="priority" ${NO_AUTOFILL_ATTRS} min="0" max="4294967295" value="${p.priority}"></label>
+        <label>${t("providerWeight")}<input type="number" name="weight" ${NO_AUTOFILL_ATTRS} min="1" max="100" value="${p.weight}"></label>
+        <label class="wide">${t("providerModels")}<input name="models" ${NO_AUTOFILL_ATTRS} value="${escape(p.models.join(", "))}"></label>
         ${editable ? `<label class="wide">${t(p.uses_env ? "providerEnv" : "providerKey")}
-          <input type="${p.uses_env ? "text" : "password"}" name="${credential}" autocomplete="new-password" placeholder="${t("providerKeep")}"></label>
+          <input type="${p.uses_env ? "text" : "password"}" name="${credential}" ${p.uses_env ? NO_AUTOFILL_ATTRS : 'autocomplete="new-password"'} placeholder="${t("providerKeep")}"></label>
           <span class="wide muted small">${t(p.fixed_origin ? "providerFixedOrigin" : "providerNewOrigin")}</span>` : ""}
         <div class="wide provider-actions">
-          <button type="submit" class="primary">${t("providerSave")}</button>
+          <button type="submit" class="primary">${t("providerSaveSingle")}</button>
           <button type="button" data-action="cancel-provider">${t("providerCancel")}</button>
         </div>
       </fieldset>
@@ -474,14 +797,18 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       : [];
     const fallbackName = fallbackMatches.length === 1 ? fallbackMatches[0].name : null;
     const hasAnyOAuth = providers.some((p) => p.auth === "oauth");
-    const rows = providers.map((p) => {
+    const pq = app.providerSearch.trim().toLowerCase();
+    const filtered = providers.filter((p) => !pq || String(p.name ?? "").toLowerCase().includes(pq) || String(p.protocol ?? "").toLowerCase().includes(pq));
+    const shown = app.providerExpanded ? filtered : filtered.slice(0, 10);
+
+    const rows = shown.map((p) => {
       const u = used[p.name] ?? {};
+      const health = providerHealth(st, p, now);
       const cdUntil = p.enabled ? providerCooldownUntil(st, p.name, now) : null;
       const cdSec = cdUntil ? Math.max(1, Math.ceil((cdUntil - now) / 1000)) : 0;
       const live = Boolean(p.enabled && (hasCurrentProv ? st.current_provider === p.name : fallbackName === p.name));
       const configured = Boolean(p.api_key_configured || p.oauth?.configured);
       const oa = oauthPresentation(p);
-      const dotClass = !p.enabled ? "" : cdUntil ? "warn" : oa ? oa.statusMeta.dot : configured ? "on" : "";
       const oauthBadge = oa
         ? `<span class="tag">${escape(oa.provider ? `OAuth · ${oa.provider}` : "OAuth")}</span>${oa.plan ? `<span class="tag">${escape(oa.plan)}</span>` : ""}<span class="tag ${oa.statusMeta.cls}" data-testid="oauth-status">${escape(oa.statusMeta.label)}</span>${oa.healthBadge}`
         : "";
@@ -495,17 +822,22 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           : `${cdBadge}${live ? `<span class="tag live" data-testid="provider-current">${t("current")}</span>` : ""}`;
       const totTok = u.total_tokens ?? ((u.input_tokens ?? 0) + (u.output_tokens ?? 0));
       const tokMeta = totTok > 0
-        ? `<span>${escape(t("tokensTotal", { n: num(totTok) }))} (${escape(num(u.input_tokens ?? 0))}/${escape(num(u.output_tokens ?? 0))}${u.cache_read_tokens ? ` · rd ${escape(num(u.cache_read_tokens))}` : ""}) · ${escape(cost(u))}</span>`
+        ? `<span>${escape(t("tokensTotal", { n: num(totTok) }))} · ${escape(cost(u))}</span>`
         : "";
       const metaLine = oa
         ? `<div class="provider-meta" data-testid="oauth-meta"><span>${oa.metaParts.join(" · ")}</span>${tokMeta}${oa.cmdHint}</div>`
         : tokMeta
           ? `<div class="provider-meta">${tokMeta}</div>`
           : "";
-      return providerRow(p.name, `<span class="dot ${dotClass}"></span>
+      return providerRow(p.name, `<span class="dot ${health.dot}"></span>
           <strong class="mono">${escape(p.name)}</strong><span class="muted mono small">${escape(p.protocol)}</span>${oauthBadge}${state}
-          <span class="muted mono small push">${escape(num(u.requests ?? 0))} ${t("attempts")}${u.status_429 || u.status_503 ? ` · <b class="bad">${escape(u.status_429 ?? 0)}×429 ${escape(u.status_503 ?? 0)}×503</b>` : ""}</span>`, metaLine);
+          <span class="muted mono small push">${escape(num(u.requests ?? 0))} ${t("attempts")}${u.status_429 || u.status_503 ? ` · <b class="${(u.status_429 ?? 0) >= 3 ? "bad" : "amber"}">${escape(u.status_429 ?? 0)}×429 ${escape(u.status_503 ?? 0)}×503</b>` : ""}</span>`, metaLine);
     }).join("");
+
+    const moreBtn = filtered.length > 10
+      ? `<div class="list-more"><button type="button" data-action="toggle-providers-more">${app.providerExpanded ? t("collapse") : t("showAll", { n: filtered.length })}</button></div>`
+      : "";
+
     const groups = (st.groups ?? []).map((g) => {
       const hasOAuthTarget = g.targets.some((x) => providerMap.get(x.provider)?.auth === "oauth");
       const hasApiTarget = g.targets.some((x) => {
@@ -514,32 +846,43 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       });
       const isHybrid = hasOAuthTarget && hasApiTarget;
       return `<div class="group" data-testid="group"><div class="group-head"><code>group/${escape(g.name)}</code><span class="tag">${escape(g.strategy)}</span>${isHybrid ? `<span class="tag hybrid" data-testid="hybrid-badge">${escape(t("hybridFailover"))}</span>` : ""}</div>
-      <ol class="chain">${g.targets.map((x, i) => {
+      <ol class="chain">${g.targets.map((x) => {
         const prov = providerMap.get(x.provider);
+        const h = providerHealth(st, prov, now);
         const isSub = prov?.auth === "oauth";
         const isExpired = isSub && (prov?.oauth?.status === "expired" || prov?.oauth?.refresh_health?.state === "relogin_required");
-        const roleTag = isHybrid
-          ? `<span class="role ${isSub ? "sub" : "api"}">${escape(isSub ? t("roleSub") : t("roleApi"))}</span>`
-          : "";
-        return `<li class="${i === 0 ? "first" : ""}${isExpired ? " is-expired" : ""}"><code>${roleTag}${escape(x.spec)}</code></li>`;
+        const isCur = Boolean(st.current_provider && st.current_provider === x.provider && !h.isErr && !h.isWarn);
+        const roleTag = isHybrid ? `<span class="role ${isSub ? "sub" : "api"}">${escape(isSub ? t("roleSub") : t("roleApi"))}</span>` : "";
+        const liCls = isExpired ? "is-expired" : isCur ? "is-current" : h.isWarn ? "is-warn" : "";
+        return `<li class="${liCls}"><code><span class="dot ${h.dot}"></span>${roleTag}${escape(x.spec)}</code></li>`;
       }).join("")}</ol></div>`;
     }).join("");
+
     const events = (st.failovers ?? []).slice(-3).reverse().map((e) => {
       const from = e.provider_from || String(e.from ?? "").replace(/^https?:\/\//, "");
       const to = e.provider_to || String(e.to ?? "").replace(/^https?:\/\//, "");
       return `<li><span class="mono muted">${escape(clock(e.time_unix_ms))}</span> <code>${escape(e.reason)}</code> <span class="mono">${escape(from)} → ${escape(to)}${e.group ? ` [group/${escape(e.group)}]` : ""}</span></li>`;
     }).join("");
-    return `<section class="card" data-testid="routes"><div class="card-head"><h2>${t("providers")}</h2>${hasAnyOAuth ? `<span class="tag ok">${escape(t("oauthZeroPii"))}</span>` : ""}<span class="tag ${st.failover_count ? "live" : ""}">${t("failovers")} · ${escape(st.failover_count ?? 0)}</span></div>
+
+    return `<section class="card" data-testid="routes">
+      <div class="card-head">
+        <h2>${t("providers")}</h2>
+        ${hasAnyOAuth ? `<span class="tag ok">${escape(t("oauthZeroPii"))}</span>` : ""}
+        <span class="tag ${st.failover_count ? "live" : ""}">${t("failovers")} · ${escape(st.failover_count ?? 0)}</span>
+        ${providers.length > 5 ? `<input type="search" class="search-input push" data-provider-search ${NO_AUTOFILL_ATTRS} placeholder="${escape(t("searchFilter"))}" value="${escape(app.providerSearch)}">` : ""}
+      </div>
       <div class="cooldowns">${cooldownBadges(st)}</div>
       <div class="providers">${rows || servers(st.upstreams)}</div>
-      ${groups ? `<h3 class="sub">${t("groupsTitle")} <span class="muted">· ${t("groupsHint")}</span></h3><div class="groups">${groups}</div>` : ""}
-      ${events ? `<ul class="events">${events}</ul>` : ""}</section>`;
+      ${moreBtn}
+      ${groups ? `<h3 class="sub">${t("groupsTitle")}</h3><div class="groups">${groups}</div>` : ""}
+      ${events ? `<ul class="events">${events}</ul>` : ""}
+    </section>`;
   }
 
   function profilesCard(st) {
     const list = st.profiles ?? [];
     if (!list.length) return "";
-    return `<section class="card" data-testid="profiles"><div class="card-head"><h2>${t("profilesTitle")}</h2><code class="hint">magpie-rust use &lt;profile&gt;</code></div>
+    return `<section class="card" data-testid="profiles"><div class="card-head"><h2>${t("profilesTitle")}</h2></div>
       <div class="profiles">${list.map((p) => `<div class="profile ${p.active ? "on" : ""}"><div><strong class="mono">${escape(p.name)}</strong>${p.active ? `<span class="tag live">${t("active")}</span>` : ""}</div>
         <span class="muted mono small">${Object.entries(p.agent_routes).map(([a, r]) => `${escape(a)} → ${escape(r)}`).join(" · ")}</span></div>`).join("")}</div></section>`;
   }
@@ -580,26 +923,52 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const rate = burn.unpriced_requests && !burn.usd_per_hour
       ? t("unpriced")
       : usd(burn.usd_per_hour ?? 0) + "/h" + (burn.unpriced_requests ? " + " + t("unpriced") : "");
-    const dimKey = app.quotaDim === "model" ? "by_model" : app.quotaDim === "client" ? "by_client" : app.quotaDim === "auth" ? "by_auth" : "by_provider";
+
+    const dimKey = app.quotaDim === "model"
+      ? "by_model"
+      : app.quotaDim === "client"
+        ? "by_client"
+        : app.quotaDim === "account"
+          ? "by_account"
+          : app.quotaDim === "auth"
+            ? "by_auth"
+            : "by_provider";
     const dimMap = winObj?.[dimKey] ?? l[dimKey] ?? {};
     const by = Object.entries(dimMap).sort((a, b) => ((b[1].total_tokens ?? ((b[1].input_tokens ?? 0) + (b[1].output_tokens ?? 0))) - (a[1].total_tokens ?? ((a[1].input_tokens ?? 0) + (a[1].output_tokens ?? 0)))));
     const max = Math.max(1, ...by.map(([, b]) => b.total_tokens ?? ((b.input_tokens ?? 0) + (b.output_tokens ?? 0))));
     const winTabs = [["today", "windowToday"], ["7d", "window7d"], ["all", "windowAll"]]
       .map(([w, key]) => `<button class="seg-btn ${win === w ? "on" : ""}" data-quota-window="${w}">${t(key)}</button>`).join("");
+    const hasAccount = Boolean(Object.keys(winObj?.by_account ?? l.by_account ?? {}).length);
     const hasAuth = Boolean(Object.keys(winObj?.by_auth ?? l.by_auth ?? {}).length);
-    const dimChoices = [["provider", "dimProvider"], ["model", "dimModel"], ["client", "dimClient"], ...(hasAuth ? [["auth", "dimAuth"]] : [])];
+    const dimChoices = [
+      ["provider", "dimProvider"],
+      ["model", "dimModel"],
+      ["client", "dimClient"],
+      ...(hasAccount ? [["account", "dimAccount"]] : []),
+      ...(hasAuth ? [["auth", "dimAuth"]] : []),
+    ];
     const dimTabs = dimChoices
       .map(([d, key]) => `<button class="seg-btn ${app.quotaDim === d ? "on" : ""}" data-quota-dim="${d}">${t(key)}</button>`).join("");
-    const formatDimName = (name) => app.quotaDim === "auth"
-      ? (name === "subscription" ? t("authSub") : name === "api_key" ? t("authApiKey") : name === "passthrough" ? t("authPassthrough") : name)
-      : name;
+    const knownProviders = new Set([
+      ...(st.providers ?? []).map((p) => p.name),
+      ...Object.keys(l.by_provider ?? {}),
+    ]);
+    const formatDimName = (name) => {
+      if (app.quotaDim === "auth") {
+        return name === "subscription" ? t("authSub") : name === "api_key" ? t("authApiKey") : name === "passthrough" ? t("authPassthrough") : name;
+      }
+      if (app.quotaDim === "account") {
+        return formatAccountLabel(name, knownProviders, t);
+      }
+      return name;
+    };
+
     return `<section class="card" data-testid="quota">
       <div class="card-head">
         <h2>${t("quotaTitle")}</h2>
         <div class="seg" role="group">${winTabs}</div>
         <button class="small-btn" data-action="export-csv">${t("exportCsv")}</button>
       </div>
-      <p class="small muted">${t("costNote")}</p>
       <div class="kpis kpis-6">
         <div><span class="label">${t("spendUsd")}</span><strong>${escape(cost(tot))}</strong><span class="muted small">${count(requests, "clientRequests")} · ${count(attempts, "attempts")}</span></div>
         <div><span class="label">${t("tokensIn")}</span><strong>${escape(num(tot.input_tokens ?? 0))}</strong><span class="muted mono small">rd ${escape(num(cacheRead))} · wr ${escape(num(cacheWrite))}</span></div>
@@ -607,12 +976,14 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <div><span class="label">${t("cacheSaved")}</span><strong class="good">${escape(usd(savedUsd))}</strong><span class="muted mono small">${escape(t("cacheHit", { pct: Number(hitPct).toFixed(1) }))}</span></div>
         <div><span class="label">${t("burnRate")} · ${t("observed")} ${countdown(observed)}</span><strong>${showRate ? escape(rate) : "—"}</strong><span class="muted mono small">${showRate ? Number(burn.tokens_per_minute ?? 0).toFixed(0) + " tok/min" : "—"}</span></div>
       </div>
-      <div class="dim-bar"><div class="seg" role="group">${dimTabs}</div><code class="hint">magpie-rust quota --today --by-model --by-client</code></div>
+      <div class="dim-bar"><div class="seg" role="group">${dimTabs}</div></div>
       <div class="usage" data-testid="usage-breakdown">${by.length ? by.map(([name, b]) => {
         const sum = (b.input_tokens ?? 0) + (b.output_tokens ?? 0);
         const label = formatDimName(name);
-        return `<div class="usage-row"><span class="mono" title="${escape(label)}">${escape(label)}</span><div class="meter thin"><span class="${app.quotaDim === "auth" && name === "subscription" ? "" : "blue"}" style="width:${percent(sum, max)}%"></span></div><span class="mono muted small">${num(sum)} · ${escape(cost(b))}</span></div>`;
-      }).join("") : `<p class="muted small">${t("noRequests")}</p>`}</div></section>`;
+        return `<div class="usage-row"><span class="mono" title="${escape(label)}">${escape(label)}</span><div class="meter thin"><span class="${app.quotaDim === "auth" && name === "subscription" ? "ok" : ""}" style="width:${percent(sum, max)}%"></span></div><span class="mono muted small">${num(sum)} · ${escape(cost(b))}</span></div>`;
+      }).join("") : `<p class="muted small">${t("noRequests")}</p>`}</div>
+      <p class="small muted" style="margin:.55rem 0 0">${t("costNote")}</p>
+    </section>`;
   }
 
   function quotaWindowsCard(st) {
@@ -622,7 +993,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const rows = [
       ...uq.map((q) => {
         const p = Math.min(100, Math.round(q.used_percent ?? 0));
-        const cls = p >= 90 ? "full" : p >= 80 ? "warn" : "";
+        const cls = p >= 90 ? "full" : p >= 80 ? "warn" : "ok";
         return `<div class="budget" data-testid="quota-window">
           <div class="budget-head"><span class="mono" title="${escape(`${q.provider}/${q.group}`)}">${escape(q.provider)}/${escape(q.group)}</span>
             <span class="mono">${Number(q.used_percent ?? 0).toFixed(1)}%${q.remaining != null ? ` · ${q.remaining.toFixed(2)} ${escape(q.unit ?? "")}` : ""}</span></div>
@@ -630,7 +1001,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       }),
       ...rl.map((w) => {
         const p = Math.min(100, Math.round(w.used_percent ?? 0));
-        const cls = p >= 90 ? "full" : p >= 80 ? "warn" : "";
+        const cls = p >= 90 ? "full" : p >= 80 ? "warn" : "ok";
         const remPart = w.remaining != null && w.limit != null && w.unit !== "%"
           ? `${num(w.remaining)}/${num(w.limit)} · `
           : "";
@@ -644,9 +1015,8 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     return `<section class="card" data-testid="quota-windows"><div class="card-head"><h2>${t("quotaWindowsTitle")}</h2><span class="hint mono">80% / 90%</span></div><div class="tasks">${rows}</div></section>`;
   }
 
-  function dashboard() {
-    const st = app.status;
-    if (!app.gateway.running || !st) return `<section class="card empty" data-testid="not-running"><p>${t("gatewayNotRunning")}</p></section>${offlinePool()}${connect()}`;
+  function protectionCard(st) {
+    const cfg = st.config ?? {};
     const up = st.upstream ?? {};
     const upText = up.reachable === true ? t("reachable") : up.reachable === false ? t("unreachable") : t("unknown");
     const lat = st.latency ?? {};
@@ -658,48 +1028,147 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
           ? t("gateActive")
           : t("gateOpen");
     const gateCls = st.gate === "open" || st.gate === "paused" ? "bad" : st.gate === "active" ? "good" : "";
+    const budgetOn = Number(cfg.max_task_requests ?? 0) > 0;
+    const loopOn = Number(cfg.max_identical_requests ?? 0) > 0 && Number(cfg.duplicate_window_ms ?? 0) > 0;
+    const privOn = Boolean(st.privacy?.enabled);
+    return `<section class="card" data-testid="protection">
+      <div class="card-head">
+        <h2>${t("protectionTitle")}</h2>
+        <div class="guard-bar">
+          <span class="guard-pill"><span class="dot ${budgetOn ? "on" : ""}"></span>${t("protectionBudget")} <span class="muted small">${budgetOn ? `${t("protectionOn")} (${cfg.max_task_requests} / ${bytes(cfg.max_task_input_bytes)})` : t("protectionOff")}</span></span>
+          <span class="guard-pill"><span class="dot ${loopOn ? "on" : ""}"></span>${t("protectionLoop")} <span class="muted small">${loopOn ? `${t("protectionOn")} (≤${cfg.max_identical_requests} / ${Math.round((cfg.duplicate_window_ms ?? 0) / 1000)}s)` : t("protectionOff")}</span></span>
+          <span class="guard-pill"><span class="dot ${privOn ? "on" : ""}"></span>${t("protectionPrivacy")} <span class="muted small">${privOn ? t("protectionOn") : t("protectionOff")}</span></span>
+        </div>
+        <button type="button" class="small-btn" data-wire="doctor" ${app.busy ? "disabled" : ""}>${t("doctor")}</button>
+      </div>
+      <div class="diag-row">
+        <div class="diag-cell" data-testid="upstream">
+          <span class="label">${t("upstream")}</span>
+          <strong class="${up.reachable === false ? "bad" : up.reachable ? "good" : ""}">${upText}</strong>
+          <span class="muted mono small">${escape(st.current_upstream ?? cfg.upstream ?? "")}</span>
+          <span class="muted small">${escape(up.reachable ? t("connectTime", { ms: up.connect_ms }) : errorText(up.error ?? ""))}</span>
+        </div>
+        <div class="diag-cell" data-testid="latency">
+          <span class="label">${t("latency")}</span>
+          <strong>${escape(lat.samples ? t("latencyValue", { p50: ms(lat.p50_ms), p99: ms(lat.p99_ms) }) : "–")}</strong>
+          <span class="muted small">${escape(lat.samples ? `${lat.samples} ${t("requests")}` : t("noSamples"))}</span>
+        </div>
+        <div class="diag-cell" data-testid="gate">
+          <span class="label">${t("gate")}</span>
+          <strong class="${gateCls}">${gateText}</strong>
+          <span class="muted mono small">${t("uptime")} ${uptime(st.uptime_s)}</span>
+        </div>
+      </div>
+      ${diagnosis()}
+    </section>`;
+  }
+
+  function footerBar(st) {
+    const rss = st?.process?.rss_bytes;
+    const version = st?.version || app.setup?.appVersion || "0.14.15";
+    const text = Number.isFinite(Number(rss)) && Number(rss) > 0
+      ? t("memFooter", { mb: Math.max(1, Math.round(Number(rss) / 1048576)), version })
+      : t("memFooterNoMem", { version });
+    return `<footer class="app-footer" data-testid="mem-footer"><span class="mono">${escape(text)}</span></footer>`;
+  }
+
+  function dashboard() {
+    const st = app.status;
+    if (!app.gateway.running || !st) {
+      return `
+        <section class="card stopped-hero" data-testid="not-running">
+          <h1>${t("stopped")}</h1>
+          <p>${t("gatewayNotRunning")}</p>
+          <div class="stopped-actions">
+            <button type="button" class="primary" data-action="toggle" ${app.busy ? "disabled" : ""}>${t("start")}</button>
+            <button type="button" data-wire="doctor" ${app.busy ? "disabled" : ""}>${t("doctor")}</button>
+          </div>
+          ${diagnosis()}
+        </section>
+        ${offlinePool()}`;
+    }
+
+    const providers = st.providers ?? [];
+    if (!providers.length) {
+      return `
+        ${stepBar(st)}
+        <section class="card wizard" data-testid="empty-onboarding">
+          <div>
+            <h1>${t("emptyTitle")}</h1>
+            <p class="muted">${t("emptyIntro")}</p>
+          </div>
+          <div class="preset-grid">${PROVIDER_PRESETS.map((p) => `
+            <button type="button" class="preset-chip ${app.wizardPreset === p.id ? "on" : ""}" data-wizard-preset="${p.id}">
+              <span class="preset-badge">${escape(p.abbr)}</span>
+              <span>${escape(p.name)}</span>
+            </button>`).join("")}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:.55rem">
+            <button type="button" class="primary" data-tab="settings">${t("addProviderCta")}</button>
+            <button type="button" data-action="toggle-wizard-import">${t("wizardImportMagpie")}</button>
+          </div>
+          ${app.wizardImportOpen ? `<div class="wizard-import">
+            <span class="small muted">${t("wizardImportHint")}</span>
+            <pre><code data-code="import-magpie">magpie-rust import-magpie --dry-run\nmagpie-rust import-magpie</code></pre>
+            <div><button type="button" data-copy="import-magpie">${t("copy")}</button></div>
+          </div>` : ""}
+        </section>`;
+    }
+
     const gateBanner = st.gate === "open"
       ? `<div class="quota-alert critical" data-testid="gate-banner" role="alert"><span>${escape(t("gateBannerOpen"))}</span><span class="mono">HTTP 503 · OPEN</span></div>`
       : st.gate === "paused"
         ? `<div class="quota-alert warning" data-testid="gate-banner" role="alert"><span>${escape(t("gateBannerPaused"))}</span><span class="mono">HTTP 503 · PAUSED</span></div>`
         : "";
-    const tiles = `
-      <div class="tiles">
-        <div class="tile" data-testid="upstream"><span class="label">${t("upstream")}</span>
-          <strong class="${up.reachable === false ? "bad" : up.reachable ? "good" : ""}">${upText}</strong>
-          <span class="muted mono">${escape(st.current_upstream ?? st.config.upstream)}</span>
-          <span class="muted">${escape(up.reachable ? t("connectTime", { ms: up.connect_ms }) : errorText(up.error ?? ""))}</span></div>
-        <div class="tile" data-testid="latency"><span class="label">${t("latency")}</span>
-          <strong>${escape(lat.samples ? t("latencyValue", { p50: ms(lat.p50_ms), p99: ms(lat.p99_ms) }) : "–")}</strong>
-          <span class="muted">${escape(lat.samples ? `${lat.samples} ${t("requests")}` : t("noSamples"))}</span></div>
-        <div class="tile" data-testid="gate"><span class="label">${t("gate")}</span><strong class="${gateCls}">${gateText}</strong>
-          <span class="muted mono">${t("uptime")} ${uptime(st.uptime_s)}</span></div>
-        <div class="tile"><span class="label">${t("profilesTitle")}</span><strong class="mono">${escape(st.active_profile ?? "–")}</strong>
-          <span class="muted mono">magpie-rust${st.version ? ` ${escape(st.version)}` : ""} · ${escape(st.config.listen)}</span></div>
-      </div>`;
-    const tasks = st.tasks.length
-      ? st.tasks.map((task) => {
+
+    const lastReq = (st.recent_requests ?? []).length ? st.recent_requests[st.recent_requests.length - 1] : null;
+    const liveHtml = renderLiveCard(liveState.list(), {
+      t,
+      escape,
+      now: Date.now(),
+      lastRequest: lastReq,
+      listen: st.config?.listen ?? app.setup?.listen ?? "",
+      sseState: app.sseState,
+    });
+
+    const mergedTasks = mergeTasks(st.tasks ?? []);
+    const tasksHtml = mergedTasks.length
+      ? mergedTasks.map((task) => {
           const bar = (b, label, fmt) => {
             const p = percent(b.used, b.limit);
             return `<div class="budget"><div class="budget-head"><span>${label}</span><span class="mono">${fmt(b.used)} / ${fmt(b.limit)} · ${t("remaining", { n: fmt(b.remaining) })}</span></div>
-              <div class="meter" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><span class="${p >= 100 ? "full" : p >= 80 ? "warn" : ""}" style="width:${p}%"></span></div></div>`;
+              <div class="meter" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><span class="${p >= 100 ? "full" : p >= 80 ? "warn" : "ok"}" style="width:${p}%"></span></div></div>`;
           };
           const totTok = task.total_tokens ?? ((task.model_tokens?.input ?? 0) + (task.model_tokens?.output ?? 0));
           const tokLine = totTok > 0
             ? `<div class="budget-head"><span>${t("colTokens")}</span><span class="mono">${escape(num(task.model_tokens?.input ?? 0))}/${escape(num(task.model_tokens?.output ?? 0))}${task.cache_read_tokens ? ` · rd ${escape(num(task.cache_read_tokens))}` : ""} · ${escape(t("tokensTotal", { n: num(totTok) }))}${task.cost_usd ? ` · ${escape(usd(task.cost_usd))}` : ""}</span></div>`
             : "";
-          return `<article class="task" data-testid="task"><h3 class="mono">${escape(task.id)}</h3>
+          return `<article class="task" data-testid="task"><h3 class="mono">${escape(task.id)}${task.count > 1 ? `<span class="tag">×${task.count}</span>` : ""}</h3>
             ${bar(task.requests, t("requests"), (n) => String(n))}${bar(task.input_bytes, t("inputBytes"), bytes)}${tokLine}</article>`;
         }).join("")
       : `<p class="muted">${t("noTasks")}</p>`;
-    const recentList = (st.recent_requests ?? []).slice().reverse().filter((r) => {
+
+    const tq = app.traceSearch.trim().toLowerCase();
+    const recentFiltered = (st.recent_requests ?? []).slice().reverse().filter((r) => {
       const isErr = r.blocked || r.status >= 400 || (r.flags ?? []).includes("incomplete_stream");
-      if (app.errorsOnly || app.traceFilter === "errors") return isErr;
-      if (app.traceFilter === "failover") return (r.flags ?? []).includes("failover") || Boolean(r.failover_from);
-      if (app.traceFilter === "blocked") return Boolean(r.blocked);
+      if (app.errorsOnly || app.traceFilter === "errors") {
+        if (!isErr) return false;
+      } else if (app.traceFilter === "failover") {
+        if (!(r.flags ?? []).includes("failover") && !r.failover_from) return false;
+      } else if (app.traceFilter === "blocked") {
+        if (!r.blocked) return false;
+      }
+      if (tq) {
+        const hay = [r.client, r.agent, r.provider, r.routed_model, r.request_model, r.reason, r.status, ...(r.flags ?? [])].join(" ").toLowerCase();
+        if (!hay.includes(tq)) return false;
+      }
       return true;
     });
-    const rows = recentList.map((r) => {
+    const recentShown = app.traceExpanded ? recentFiltered : recentFiltered.slice(0, 10);
+    const traceMoreBtn = recentFiltered.length > 10
+      ? `<div class="list-more"><button type="button" data-action="toggle-traces-more">${app.traceExpanded ? t("collapse") : t("showAll", { n: recentFiltered.length })}</button></div>`
+      : "";
+
+    const rows = recentShown.map((r) => {
       const target = r.provider ? (r.routed_model ? `${r.provider}/${r.routed_model}` : r.provider) : r.path;
       const routeText = r.request_model && r.request_model !== r.routed_model && r.request_model !== target ? `${r.request_model} → ${target}` : target;
       const timing = r.ttfb_ms != null && Math.abs((r.duration_ms ?? 0) - r.ttfb_ms) >= 1
@@ -708,19 +1177,23 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const tokText = (r.input_tokens || r.output_tokens || r.cache_read_tokens)
         ? `${num(r.input_tokens ?? 0)}/${num(r.output_tokens ?? 0)}${r.cache_read_tokens ? ` (${num(r.cache_read_tokens)}c)` : ""}`
         : "–";
+      const isShield = Boolean(r.blocked) && (!r.reason || isShieldFlag(r.reason) || (r.flags ?? []).some(isShieldFlag));
+      const isErr = !isShield && (r.status >= 400 || (r.flags ?? []).includes("incomplete_stream"));
       const flags = (r.flags ?? []).map((f) => {
         const label = f === "failover" && r.failover_from
           ? `failover:${r.failover_from}${r.failover_reason ? `(${r.failover_reason})` : ""}`
           : f;
-        return `<span class="tag ${f.includes("blocked") || f === "incomplete_stream" ? "warn" : f === "failover" ? "amber" : "live"}">${escape(label)}</span>`;
+        const cls = isShieldFlag(f) ? "shield" : f === "incomplete_stream" ? "warn" : f === "failover" ? "amber" : "live";
+        return `<span class="tag ${cls}">${isShieldFlag(f) ? "🛡 " : ""}${escape(label)}</span>`;
       }).join(" ");
       const resultHtml = r.blocked
-        ? `<span class="reason">${escape(t("blocked", { reason: r.reason }))}</span>${flags ? ` ${flags}` : ""}`
+        ? `<span class="tag shield">🛡 ${escape(t("blocked", { reason: r.reason }))}</span>${flags ? ` ${flags}` : ""}`
         : r.status >= 400
-          ? `<span class="reason bad">${escape(r.reason || r.status)}</span> ${flags}`
+          ? `<span class="tag warn">${escape(r.reason || r.status)}</span> ${flags}`
           : (flags || `<span class="muted">${t("forwarded")}</span>`);
+      const rowCls = r.blocked ? "blocked" : isErr ? "is-err" : "";
       return `
-      <tr class="${r.blocked ? "blocked" : ""}" data-testid="request-row">
+      <tr class="${rowCls}" data-testid="request-row">
         <td class="mono">${escape(clock(r.time_unix_ms))}</td>
         <td>${escape(r.client ?? r.method)}</td>
         <td class="mono path" title="${escape(routeText)}">${escape(routeText)}</td>
@@ -730,16 +1203,30 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         <td class="mono">${escape(r.priced === false || r.cost_usd ? cost(r) : "–")}</td>
         <td>${resultHtml}</td></tr>`;
     }).join("");
-    return `${gateBanner}${alertsBanner(st)}${tiles}${agentsCard(st)}
-      <div class="split">${poolCard(st)}<div class="stack">${quotaCard(st)}${quotaWindowsCard(st)}${profilesCard(st)}</div></div>
+
+    return `
+      ${gateBanner}
+      ${alertsBanner(st)}
+      ${stepBar(st)}
+      ${liveHtml}
+      ${agentsCard(st)}
+      ${protectionCard(st)}
+      <div class="split">
+        ${poolCard(st)}
+        <div class="stack">${quotaCard(st)}${quotaWindowsCard(st)}${profilesCard(st)}</div>
+      </div>
       <div class="split wide-right">
-        <section class="card"><h2>${t("tasks")}</h2><div class="tasks">${tasks}</div></section>
-        <section class="card" data-testid="recent-requests"><div class="card-head"><h2>${t("recent")}</h2>
-          <div class="seg" role="group">${[["all", "filterAll"], ["errors", "filterErrors"], ["failover", "filterFailover"], ["blocked", "filterBlocked"]].map(([f, key]) => `<button type="button" class="seg-btn ${(app.errorsOnly ? "errors" : app.traceFilter) === f ? "on" : ""}" data-trace-filter="${f}">${t(key)}</button>`).join("")}</div>
-          <label class="toggle-inline small muted"><input type="checkbox" data-action="errors-only" ${app.errorsOnly ? "checked" : ""}> ${t("errorsOnly")}</label></div>
-        ${rows ? `<div class="scroll"><table><thead><tr><th>${t("colTime")} · ${t("localTime")}</th><th>${t("colClient")}</th><th>${t("colRoute")}</th><th>${t("colStatus")}</th><th>${t("colDuration")}</th><th>${t("colTokens")}</th><th>${t("colCost")}</th><th>${t("colResult")}</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="muted">${t("noRequests")}</p>`}
-        </section></div>
-      ${controls()}`;
+        <section class="card"><h2>${t("tasks")}</h2><div class="tasks">${tasksHtml}</div></section>
+        <section class="card" data-testid="recent-requests">
+          <div class="card-head">
+            <h2>${t("recent")}</h2>
+            <input type="search" class="search-input" data-trace-search ${NO_AUTOFILL_ATTRS} placeholder="${escape(t("searchFilter"))}" value="${escape(app.traceSearch)}">
+            <div class="seg" role="group">${[["all", "filterAll"], ["errors", "filterErrors"], ["failover", "filterFailover"], ["blocked", "filterBlocked"]].map(([f, key]) => `<button type="button" class="seg-btn ${(app.errorsOnly ? "errors" : app.traceFilter) === f ? "on" : ""}" data-trace-filter="${f}">${t(key)}</button>`).join("")}</div>
+            <label class="toggle-inline small muted"><input type="checkbox" data-action="errors-only" ${app.errorsOnly ? "checked" : ""}> ${t("errorsOnly")}</label>
+          </div>
+          ${rows ? `<div class="scroll"><table><thead><tr><th>${t("colTime")} · ${t("localTime")}</th><th>${t("colClient")}</th><th>${t("colRoute")}</th><th>${t("colStatus")}</th><th>${t("colDuration")}</th><th>${t("colTokens")}</th><th>${t("colCost")}</th><th>${t("colResult")}</th></tr></thead><tbody>${rows}</tbody></table></div>${traceMoreBtn}` : `<p class="muted">${t("noRequests")}</p>`}
+        </section>
+      </div>`;
   }
 
   function updateBanner() {
@@ -810,15 +1297,21 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     return `
       <section class="card" data-testid="settings">
         <h2>${t("settingsTitle")}</h2><p class="muted">${t("settingsIntro")}</p>
-        <form data-form="settings" class="grid-form">
+        <form data-form="settings" class="grid-form" autocomplete="off">
           <div class="route-fields">
-            <label>${t("upstreamUrl")}<input required type="url" name="upstream" value="${escape(app.setup.upstream)}"></label>
-            ${["anthropic", "openai"].map(id => `<label>${id === "openai" ? "OpenAI" : "Anthropic"} · ${t("optional")}<input type="url" name="${id}-upstream" value="${escape(app.setup.routes?.[id+"-upstream"])}"></label>`).join("")}
-            <label>${t("fallback")}<input name="fallback" value="${escape(app.setup.routes?.fallback)}"></label>
-            <span class="muted">${t("trust")}</span>
+            <label>${t("upstreamUrl")}<input required type="url" name="upstream" ${NO_AUTOFILL_ATTRS} value="${escape(app.setup.upstream)}"></label>
+            ${["anthropic", "openai"].map(id => `<label>${id === "openai" ? "OpenAI" : "Anthropic"} · ${t("optional")}<input type="url" name="${id}-upstream" ${NO_AUTOFILL_ATTRS} value="${escape(app.setup.routes?.[id + "-upstream"])}"></label>`).join("")}
+            <label>${t("fallback")}<input name="fallback" ${NO_AUTOFILL_ATTRS} value="${escape(app.setup.routes?.fallback)}"></label>
+            <span class="muted small">${t("trust")}</span>
           </div>
-          ${SETTINGS.map(([name, label, def]) => `<label>${t(label)}<input name="${name}" type="number" min="0" step="1" value="${escape(values[name] ?? def)}"></label>`).join("")}
-          <button class="primary" type="submit">${t("saveSettings")}</button>
+          ${SETTINGS.map(([name, label, def, isBytes]) => {
+            const val = values[name] ?? def;
+            const human = isBytes ? ` <span class="muted small mono">(${escape(t("humanUnitHint", { human: bytes(Number(val) || 0) }))})</span>` : "";
+            return `<label><span>${t(label)}${human}</span><input name="${name}" type="number" ${NO_AUTOFILL_ATTRS} min="0" step="1" value="${escape(val)}"></label>`;
+          }).join("")}
+          <div style="grid-column:1/-1;display:flex;gap:.55rem">
+            <button class="primary" type="submit">${t("saveSettings")}</button>
+          </div>
         </form>
         <div class="settings-actions">
           <button data-wire="doctor">${t("doctor")}</button>
@@ -846,14 +1339,9 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const visibleEntries = Object.entries(row.clients ?? {})
         .filter(([k, v]) => MCP_CLIENTS.includes(k) && Number.isFinite(Number(v)))
         .map(([k, v]) => `${clientLabel(k)}: ${Math.max(0, Math.floor(Number(v)))}`);
-      if (visibleEntries.length) {
-        parts.push(`<span class="mono muted">${escape(visibleEntries.join(" · "))}</span>`);
-      }
-      if (row.drift === true) {
-        parts.push(`<span class="tag amber" data-testid="ext-probe-drift">${escape(t("extProbeDrift"))}</span>`);
-      } else if (row.drift === false) {
-        parts.push(`<span class="tag ok">${escape(t("extProbePinnedOk"))}</span>`);
-      }
+      if (visibleEntries.length) parts.push(`<span class="mono muted">${escape(visibleEntries.join(" · "))}</span>`);
+      if (row.drift === true) parts.push(`<span class="tag amber" data-testid="ext-probe-drift">${escape(t("extProbeDrift"))}</span>`);
+      else if (row.drift === false) parts.push(`<span class="tag ok">${escape(t("extProbePinnedOk"))}</span>`);
     } else {
       if (typeof row.why === "string" && SAFE_PROBE_WHY.has(row.why)) {
         parts.push(`<span class="mono bad">${escape(t("extProbeReason", { why: row.why }))}</span>`);
@@ -910,18 +1398,10 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       mcpBody = `<div class="ext-banner" data-testid="ext-mcp-unsupported">${escape(t("extMcpUnsupported"))}</div>`;
     } else {
       const banners = [];
-      if (mcp?.error) {
-        banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(mcp.error))}</div>`);
-      }
-      if (ext.mcpActionError) {
-        banners.push(`<div class="ext-banner err" data-testid="ext-mcp-error" role="status">${escape(extErrorText(ext.mcpActionError))}</div>`);
-      }
-      if (mcp?.supported && !probeSupported) {
-        banners.push(`<div class="ext-banner" data-testid="ext-probe-unsupported">${escape(t("extProbeUnsupported"))}</div>`);
-      }
-      if (ext.probeError) {
-        banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(ext.probeError))}</div>`);
-      }
+      if (mcp?.error) banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(mcp.error))}</div>`);
+      if (ext.mcpActionError) banners.push(`<div class="ext-banner err" data-testid="ext-mcp-error" role="status">${escape(extErrorText(ext.mcpActionError))}</div>`);
+      if (mcp?.supported && !probeSupported) banners.push(`<div class="ext-banner" data-testid="ext-probe-unsupported">${escape(t("extProbeUnsupported"))}</div>`);
+      if (ext.probeError) banners.push(`<div class="ext-banner err" role="status">${escape(extErrorText(ext.probeError))}</div>`);
       const clientPills = [
         `<button type="button" class="seg-btn ${filterClient === "all" ? "on" : ""}" data-ext-client="all">${escape(t("extClientAll"))}</button>`,
         ...MCP_CLIENTS.map((c) => `<button type="button" class="seg-btn ${filterClient === c ? "on" : ""}" data-ext-client="${c}">${escape(clientLabel(c))}</button>`),
@@ -929,19 +1409,15 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       const toolbar = `<div class="ext-toolbar">
         <div class="seg" role="group" aria-label="${escape(t("extClientFilter"))}">${clientPills}</div>
         ${filterClient !== "all" ? `<span class="tag live" data-testid="ext-visible-count">${escape(t("extVisibleCount", { shown: visibleForFilter, total: servers.length, client: clientLabel(filterClient) }))}</span>` : ""}
-        <input type="search" class="ext-filter" data-ext-filter aria-label="${escape(t("extFilterPlaceholder"))}" placeholder="${escape(t("extFilterPlaceholder"))}" value="${escape(ext.query)}">
+        <input type="search" class="ext-filter" data-ext-filter ${NO_AUTOFILL_ATTRS} aria-label="${escape(t("extFilterPlaceholder"))}" placeholder="${escape(t("extFilterPlaceholder"))}" value="${escape(ext.query)}">
       </div>`;
       const rowsHtml = filteredServers.length
         ? `<div class="ext-list">${filteredServers.map((s) => {
             const name = String(s.name ?? "");
             const transport = s.transport === "http" ? "http" : "stdio";
             const enabled = Boolean(s.enabled);
-            const visibleList = Array.isArray(s.visible_clients)
-              ? s.visible_clients.filter((c) => MCP_CLIENTS.includes(c))
-              : [];
-            const scopeClients = Array.isArray(s.clients)
-              ? s.clients.filter((c) => MCP_CLIENTS.includes(c))
-              : [];
+            const visibleList = Array.isArray(s.visible_clients) ? s.visible_clients.filter((c) => MCP_CLIENTS.includes(c)) : [];
+            const scopeClients = Array.isArray(s.clients) ? s.clients.filter((c) => MCP_CLIENTS.includes(c)) : [];
             const visibleNow = filterClient === "all" ? enabled : visibleList.includes(filterClient);
             const scopeHtml = s.all_clients
               ? `<span class="tag">${escape(t("extScopeAll"))}</span>`
@@ -1162,8 +1638,6 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       </section>`;
   }
 
-  // Keep the provider list attached while telemetry changes around it. A
-  // full innerHTML replacement can invalidate a click between pointer events.
   function updateSiblings(current, incoming) {
     while (current.previousSibling) current.previousSibling.remove();
     while (current.nextSibling) current.nextSibling.remove();
@@ -1182,8 +1656,6 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     const replacements = [...next.querySelectorAll("[data-edit-provider]")];
     if (!buttons.length || buttons.length !== replacements.length ||
         !buttons.every((button, i) => button.isEqualNode(replacements[i]))) return false;
-    // Check the dashboard structure before moving any nodes. Starting or
-    // stopping the gateway changes the provider list's enclosing layout.
     for (let a = list, b = next; a !== root; a = a.parentNode, b = b.parentNode) {
       if (!b || a.className !== b.className || a.tagName !== b.tagName) return false;
     }
@@ -1222,9 +1694,15 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     if (!app.skipDraftCapture) captureFormDrafts();
     app.skipDraftCapture = false;
     const activeEl = globalThis.document?.activeElement;
-    const extFilterFocused = Boolean(activeEl?.matches?.("[data-ext-filter]"));
-    const extSelStart = extFilterFocused ? activeEl.selectionStart : null;
-    const extSelEnd = extFilterFocused ? activeEl.selectionEnd : null;
+    const focusSel = activeEl?.matches?.("[data-ext-filter]")
+      ? "[data-ext-filter]"
+      : activeEl?.matches?.("[data-trace-search]")
+        ? "[data-trace-search]"
+        : activeEl?.matches?.("[data-provider-search]")
+          ? "[data-provider-search]"
+          : null;
+    const selStart = focusSel ? activeEl.selectionStart : null;
+    const selEnd = focusSel ? activeEl.selectionEnd : null;
     document.documentElement.lang = app.locale;
     document.title = t("appName");
     const body = app.tab === "extensions"
@@ -1238,7 +1716,7 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
             : dashboard();
     const noticeKind = app.notice?.kind === "error" ? "error" : app.notice?.kind === "ok" ? "ok" : "";
     const notice = app.notice ? `<div class="notice ${noticeKind}" role="status">${escape(app.notice.kind === "error" ? t("errorPrefix", { message: errorText(app.notice.text) }) : app.notice.text)}</div>` : "";
-    const html = `${header()}<main>${updateBanner()}${notice}${body}</main>`;
+    const html = `${header()}<main>${updateBanner()}${notice}${body}</main>${footerBar(app.status)}`;
     if (refreshing && refreshDashboard(html)) return;
     root.innerHTML = html;
     const form = root.querySelector('[data-form="provider"]');
@@ -1261,12 +1739,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
         if (next && "value" in next) next.value = v;
       }
     }
-    if (extFilterFocused) {
-      const filterEl = root.querySelector("[data-ext-filter]");
-      if (filterEl) {
-        filterEl.focus();
-        if (extSelStart != null && extSelEnd != null) {
-          try { filterEl.setSelectionRange(extSelStart, extSelEnd); } catch {}
+    if (focusSel) {
+      const el = root.querySelector(focusSel);
+      if (el) {
+        el.focus();
+        if (selStart != null && selEnd != null) {
+          try { el.setSelectionRange(selStart, selEnd); } catch {}
         }
       }
     }
@@ -1278,7 +1756,6 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   }
 
   function expireLocalProbes() {
-    // A plugin can have several route aliases. The redacted list omits argv.
     for (const server of app.ext.data?.mcp?.servers ?? []) {
       if (server.transport === "stdio") expireProbe(server.name);
     }
@@ -1405,11 +1882,29 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     render(!manual && !app.editor);
   }
 
+  async function bindAgentRoute(agent, target) {
+    if (!agent || !target || app.busy) return;
+    app.busy = true;
+    app.notice = null;
+    render();
+    try {
+      await bridge.invoke("bind_agent", { agent, target });
+      if (app.status) {
+        app.status.agent_routes = { ...(app.status.agent_routes ?? {}), [agent]: target };
+      }
+      app.notice = { kind: "ok", text: t("bindSaved", { agent, target }) };
+    } catch (err) {
+      app.notice = { kind: "error", text: err?.message ?? String(err) };
+    }
+    app.busy = false;
+    render();
+  }
+
   async function refresh() {
     if (app.editor) return;
     try {
       if (app.setup?.configured && app.tab !== "settings") {
-        app.clients = (await bridge.invoke("wiring", {action:"clients",client:"all"})).clients;
+        app.clients = (await bridge.invoke("wiring", { action: "clients", client: "all" })).clients;
       }
       const gateway = await bridge.invoke("gateway_state");
       const status = gateway.running ? await bridge.invoke("gateway_status") : null;
@@ -1419,6 +1914,12 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.gateway = gateway;
       app.status = status;
       app.offlineProviders = names;
+      if (status?.in_flight_requests) {
+        liveState.syncSnapshot(status.in_flight_requests);
+      } else if (!gateway.running) {
+        liveState.clear();
+      }
+      syncLiveFeed();
       if (app.gateway.error) app.notice = { kind: "error", text: app.gateway.error };
     } catch (err) {
       if (app.editor) return;
@@ -1490,7 +1991,37 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
   root.addEventListener("click", async (event) => {
     const target = event.target.closest("button");
     if (!target) return;
-    if (target.dataset.editProvider !== undefined) {
+    if (target.dataset.wizardPreset) {
+      app.wizardPreset = target.dataset.wizardPreset;
+      const preset = PROVIDER_PRESETS.find((p) => p.id === app.wizardPreset);
+      if (preset && app.setup) {
+        app.setup = { ...app.setup, upstream: preset.url, model: preset.model };
+      }
+      render();
+    } else if (target.dataset.action === "toggle-wizard-import") {
+      app.wizardImportOpen = !app.wizardImportOpen;
+      render();
+    } else if (target.dataset.action === "toggle-agent-cli") {
+      app.agentCliOpen = !app.agentCliOpen;
+      render();
+    } else if (target.dataset.agentMode && target.dataset.agentId) {
+      const mode = target.dataset.agentMode;
+      const agent = target.dataset.agentId;
+      const st = app.status;
+      if (!st) return;
+      const candidates = mode === "group" ? groupTargets(st) : directTargets(st);
+      const current = st.agent_routes?.[agent] ?? "";
+      const alreadyInMode = mode === "group" ? current.startsWith("group/") : Boolean(current && !current.startsWith("group/"));
+      if (!alreadyInMode && candidates.length) {
+        await bindAgentRoute(agent, candidates[0]);
+      }
+    } else if (target.dataset.action === "toggle-providers-more") {
+      app.providerExpanded = !app.providerExpanded;
+      render();
+    } else if (target.dataset.action === "toggle-traces-more") {
+      app.traceExpanded = !app.traceExpanded;
+      render();
+    } else if (target.dataset.editProvider !== undefined) {
       if (!app.editor) await openProvider(target.dataset.editProvider);
     } else if (target.dataset.action === "cancel-provider") {
       app.editor = null;
@@ -1506,11 +2037,11 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       app.notice = null;
       target.disabled = true;
       try {
-        const result = await bridge.invoke("wiring", {action, client:target.dataset.client ?? "all", routes:draft});
+        const result = await bridge.invoke("wiring", { action, client: target.dataset.client ?? "all", routes: draft });
         Object.assign(app.clients, result.clients);
         if (action === "doctor") app.diagnostics = result;
       } catch (err) {
-        app.notice = {kind:"error", text:err.message ?? err};
+        app.notice = { kind: "error", text: err.message ?? err };
       }
       app.busy = false;
       render();
@@ -1648,19 +2179,31 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
     if (event.target.matches("[data-ext-filter]")) {
       app.ext.query = event.target.value;
       render();
+    } else if (event.target.matches("[data-trace-search]")) {
+      app.traceSearch = event.target.value;
+      render();
+    } else if (event.target.matches("[data-provider-search]")) {
+      app.providerSearch = event.target.value;
+      render();
     } else if (event.target.closest('[data-form="settings"], [data-form="provider"]')) {
       captureFormDrafts();
     }
   });
+
   root.addEventListener("toggle", event => {
     if (event.target.matches("details") && event.target.isConnected) app.manual = event.target.open;
   }, true);
+
   root.addEventListener("change", async (event) => {
     if (event.target.dataset.action === "locale") {
       app.locale = event.target.value;
       saveLocale(app.locale, storage);
       if (app.notice?.kind === "ok") app.notice = null;
       render();
+    } else if (event.target.dataset.agentTarget) {
+      const agent = event.target.dataset.agentTarget;
+      const target = event.target.value;
+      if (target) await bindAgentRoute(agent, target);
     } else if (event.target.dataset.action === "errors-only") {
       app.errorsOnly = Boolean(event.target.checked);
       app.traceFilter = app.errorsOnly ? "errors" : "all";
@@ -1716,17 +2259,21 @@ export function createApp(root, { bridge = createBridge(), storage = globalThis.
       await loadExtensions();
     }
     if (autoCheckUpdates) {
-      // Non-blocking background check using 24 h cache; never delays startup or gateway.
       void runUpdateCheck(false);
     }
-    app.cooldownTimer = setInterval(updateCooldowns, 1000);
-    if (pollMs) app.timer = setInterval(() => {
-      if (app.setup?.configured && app.tab !== "settings" && app.tab !== "extensions" && !app.busy && !app.manual && !app.editor) refresh();
-    }, pollMs);
+    app.cooldownTimer = setInterval(() => {
+      updateCooldowns();
+      if (liveState.list().length && app.tab === "dashboard" && !app.editor) render(true);
+    }, 1000);
+    if (pollMs) resetPollTimer(pollMs);
   };
   app.stop = () => {
     clearInterval(app.cooldownTimer);
     clearInterval(app.timer);
+    if (app.sseFeed) {
+      app.sseFeed.close();
+      app.sseFeed = null;
+    }
   };
   app.render = render;
   app.refresh = refresh;

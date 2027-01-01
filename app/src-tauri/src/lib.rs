@@ -211,6 +211,17 @@ async fn wiring(
 }
 
 #[tauri::command]
+async fn bind_agent(agent: String, target: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let binary = gateway::magpie_binary();
+        let path = config_path()?;
+        gateway::bind_agent(&binary, &path, None, &agent, &target)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn save_settings(
     settings: BTreeMap<String, u64>,
     routes: BTreeMap<String, String>,
@@ -415,6 +426,7 @@ pub fn run() {
             load_setup,
             save_setup,
             wiring,
+            bind_agent,
             provider_editor,
             extensions,
             save_settings,

@@ -328,6 +328,53 @@ pub struct Report {
     failed: bool,
 }
 
+fn estimate_chunk_tokens(chunk: &Chunk) -> u64 {
+    if let Some(parsed) = chunk.parsed.as_ref() {
+        let text = parsed
+            .get("delta")
+            .and_then(|d| {
+                d.as_str().or_else(|| {
+                    d.get("text")
+                        .and_then(Value::as_str)
+                        .or_else(|| d.get("thinking").and_then(Value::as_str))
+                        .or_else(|| d.get("partial_json").and_then(Value::as_str))
+                })
+            })
+            .or_else(|| {
+                parsed
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| {
+                        d.get("content")
+                            .and_then(Value::as_str)
+                            .or_else(|| d.get("reasoning_content").and_then(Value::as_str))
+                    })
+            })
+            .or_else(|| {
+                parsed
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(|c| c.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(Value::as_array)
+                    .and_then(|p| p.first())
+                    .and_then(|p| p.get("text"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(s) = text {
+            if !s.is_empty() {
+                return (s.len() as u64).div_ceil(4).max(1);
+            }
+            return 0;
+        }
+    }
+    let len = chunk.bytes.len() as u64;
+    if len == 0 { 0 } else { (len / 4).max(1) }
+}
+
 impl Report {
     pub fn new(
         route: &str,
@@ -391,9 +438,17 @@ impl Report {
     }
 
     pub fn observe(&mut self, chunk: &Chunk) {
-        self.output_bytes = self.output_bytes.saturating_add(chunk.bytes.len() as u64);
+        let chunk_bytes = chunk.bytes.len() as u64;
+        self.output_bytes = self.output_bytes.saturating_add(chunk_bytes);
         if self.status.is_success() {
             self.tokens.update(chunk.tokens);
+        }
+        if let Some(guard) = &self.in_flight
+            && chunk_bytes > 0
+        {
+            let est_delta = estimate_chunk_tokens(chunk);
+            let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+            guard.record_output(chunk_bytes, self.tokens.output(), est_delta, elapsed_ms);
         }
         if let Some(resp) = &chunk.completed_response {
             self.completed_response = Some(resp.clone());

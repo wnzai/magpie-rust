@@ -3,7 +3,45 @@
 const now = Date.UTC(2026, 11, 22, 9, 30, 0);
 
 export const mockStatus = {
-  version: "0.9.1",
+  version: "0.14.15",
+  process: { pid: 4201, rss_bytes: 32505856 },
+  in_flight: 2,
+  in_flight_breakdown: {
+    by_provider: { anthropic: 1, deepseek: 1 },
+    by_client: { "Claude Code": 1, OpenCode: 1 },
+  },
+  in_flight_requests: [
+    {
+      id: 101,
+      started_unix_ms: Date.now() - 4200,
+      client: "Claude Code",
+      agent: "claude",
+      provider: "anthropic",
+      request_model: "claude-opus-5-5",
+      routed_model: "claude-opus-5-5",
+      group: "opus-pool",
+      stream: true,
+      ttfb_ms: 410.0,
+      bytes_out: 18842,
+      output_tokens: 0,
+      est_output_tokens: 1204,
+    },
+    {
+      id: 102,
+      started_unix_ms: Date.now() - 2000,
+      client: "OpenCode",
+      agent: "opencode",
+      provider: "deepseek",
+      request_model: "deepseek-v4",
+      routed_model: "deepseek-v4",
+      group: null,
+      stream: true,
+      ttfb_ms: 280.0,
+      bytes_out: 6246,
+      output_tokens: 402,
+      est_output_tokens: 402,
+    },
+  ],
   upstreams: [
     { url: "https://api.anthropic.com/", reachable:true, connect_ms:24 },
     { url: "https://api.deepseek.com/", reachable:true, connect_ms:32 },
@@ -80,6 +118,11 @@ export const mockStatus = {
       "Claude Code": { requests: 120, input_tokens: 830000, output_tokens: 40200, cost_usd: 3.92 },
       "Codex": { requests: 52, input_tokens: 262000, output_tokens: 12100, cost_usd: 0.85 },
       "OpenCode": { requests: 12, input_tokens: 20000, output_tokens: 0, cost_usd: 0.05 },
+    },
+    by_account: {
+      anthropic: { requests: 96, input_tokens: 690000, output_tokens: 33100, cost_usd: 3.60 },
+      openai: { requests: 52, input_tokens: 262000, output_tokens: 12100, cost_usd: 1.05 },
+      deepseek: { requests: 36, input_tokens: 160000, output_tokens: 7100, cost_usd: 0.17 },
     },
     by_group: { "opus-pool": { requests: 120, success: 116, errors: 4, status_429: 5, status_503: 2, failovers: 7, input_tokens: 830000, output_tokens: 40200 } },
     by_agent: {

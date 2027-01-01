@@ -1494,3 +1494,104 @@ describe("extensions panel", () => {
     uApp.stop();
   });
 });
+
+describe("PR-1 v2 visual architecture, live pulse, direct/group routing, and bug fixes", () => {
+  it("renders compact 3-step bar when configured, live streaming pulse rows, and memory footer", async () => {
+    const { app, root } = await mount(runningMock, ["en"]);
+    const stepBar = root.querySelector('[data-testid="step-bar"]');
+    expect(stepBar).not.toBeNull();
+    expect(stepBar.classList.contains("compact")).toBe(true);
+
+    const liveRows = root.querySelectorAll('[data-testid="live-row"]');
+    expect(liveRows).toHaveLength(2);
+    expect(liveRows[0].querySelector('[data-testid="live-bytes"]').textContent).toContain("18.4 KB");
+    expect(liveRows[0].textContent).toContain("group/opus-pool");
+    expect(liveRows[1].textContent).toContain("Direct");
+
+    const footer = root.querySelector('[data-testid="mem-footer"]');
+    expect(footer).not.toBeNull();
+    expect(footer.textContent).toContain("Gateway memory 31 MB");
+    expect(footer.textContent).toContain("Zero ads");
+    app.stop();
+  });
+
+  it("switches an agent from direct to routing group via bind_agent and shows direct cache-friendly hints", async () => {
+    const bridge = createBridge(runningMock);
+    const invoke = vi.spyOn(bridge, "invoke");
+    const { app, root } = await mount(runningMock, ["en"], bridge);
+
+    const codexRow = root.querySelector('[data-agent="codex"]');
+    expect(codexRow.querySelector('[data-agent-mode="direct"]').classList.contains("on")).toBe(true);
+    expect(codexRow.textContent).toContain("Cache-safe");
+    expect(codexRow.textContent).toContain("Cache-friendly");
+
+    const claudeRow = root.querySelector('[data-agent="claude"]');
+    expect(claudeRow.querySelector('[data-agent-mode="group"]').classList.contains("on")).toBe(true);
+    expect(claudeRow.querySelector('[data-hop-provider="anthropic"] .dot').classList.contains("warn")).toBe(true);
+    expect(claudeRow.textContent).toContain("5×429");
+
+    // Switch OpenCode from direct to group mode, then choose group/cheap.
+    const openCodeRow = root.querySelector('[data-agent="opencode"]');
+    openCodeRow.querySelector('[data-agent-mode="group"]').click();
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("bind_agent", { agent: "opencode", target: "group/opus-pool" }));
+
+    const select = root.querySelector('[data-agent-target="opencode"]');
+    select.value = "group/cheap";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("bind_agent", { agent: "opencode", target: "group/cheap" }));
+    expect(bridge.state.status.agent_routes.opencode).toBe("group/cheap");
+    app.stop();
+  });
+
+  it("merges duplicate task IDs and attributes bare provider keys in by_account without repeating Unslotted account", async () => {
+    const mock = structuredClone(runningMock);
+    mock.status.tasks.push({
+      id: "refactor-42",
+      number: 4,
+      requests: { used: 3, limit: 32, remaining: 29 },
+      input_bytes: { used: 100000, limit: 8388608, remaining: 8288608 },
+      output_bytes: 5000,
+      model_tokens: { input: 10000, output: 1000, total: null },
+    });
+    const { app, root } = await mount(mock, ["en"]);
+
+    const tasks = [...root.querySelectorAll('[data-testid="task"]')];
+    const refactorTasks = tasks.filter((t) => t.textContent.includes("refactor-42"));
+    expect(refactorTasks).toHaveLength(1);
+    expect(refactorTasks[0].textContent).toContain("×2");
+
+    root.querySelector('[data-quota-dim="account"]').click();
+    const breakdown = root.querySelector('[data-testid="usage-breakdown"]').textContent;
+    expect(breakdown).toContain("anthropic · Default");
+    expect(breakdown).toContain("openai · Default");
+    expect(breakdown).toContain("deepseek · Default");
+    expect(breakdown).not.toContain("Unslotted account");
+    app.stop();
+  });
+
+  it("adds anti-password-manager attributes to non-password inputs and paginates long request lists", async () => {
+    const mock = structuredClone(runningMock);
+    const baseReq = mock.status.recent_requests[0];
+    mock.status.recent_requests = Array.from({ length: 15 }, (_, i) => ({ ...baseReq, seq: i + 1 }));
+    const { app, root } = await mount(mock, ["en"]);
+
+    expect(root.querySelectorAll('[data-testid="request-row"]')).toHaveLength(10);
+    const search = root.querySelector("[data-trace-search]");
+    expect(search.getAttribute("autocomplete")).toBe("off");
+    expect(search.getAttribute("data-1p-ignore")).toBe("true");
+    expect(search.getAttribute("data-lpignore")).toBe("true");
+
+    root.querySelector('[data-action="toggle-traces-more"]').click();
+    expect(root.querySelectorAll('[data-testid="request-row"]')).toHaveLength(15);
+    app.stop();
+  });
+
+  it("renders a single primary CTA button in empty zero-provider state", async () => {
+    const emptyMock = structuredClone(runningMock);
+    emptyMock.status.providers = [];
+    const { app, root } = await mount(emptyMock, ["en"]);
+    expect(root.querySelector('[data-testid="empty-onboarding"]')).not.toBeNull();
+    expect(root.querySelectorAll("button.primary")).toHaveLength(1);
+    app.stop();
+  });
+});
