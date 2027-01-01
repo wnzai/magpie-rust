@@ -235,6 +235,167 @@ impl ModelCaps {
     }
 }
 
+/// The five `output_config.effort` levels of a Claude that thinks adaptively.
+pub(crate) const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Opus 4.6 and Sonnet 4.6 think adaptively but have no `xhigh`, which
+/// arrived with Claude 4.7.
+const CLAUDE_46_EFFORTS: [&str; 4] = ["low", "medium", "high", "max"];
+/// The six reasoning levels mapped to `budget_tokens` for older Claude and
+/// unknown models on Anthropic Messages (Codex-only levels such as `ultra`
+/// and `persistent` have no Anthropic equivalent and are rejected).
+const ANTHROPIC_BUDGET_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// How a Claude model takes a reasoning level on Anthropic Messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeThinking {
+    /// `thinking: {type: "adaptive"}` with the level in
+    /// `output_config.effort`, one of these. Claude 4.6 and later refuse or
+    /// deprecate `budget_tokens`.
+    Adaptive(&'static [&'static str]),
+    /// `thinking: {type: "enabled", budget_tokens}`: Claude before 4.6.
+    Budget,
+}
+
+/// Family and version of a Claude model however a relay or provider names
+/// it: `claude-opus-5-5`, `lumina/claude-opus-5-5`, `opus-5.5`,
+/// `anthropic.claude-sonnet-4-6-v1:0`, `claude-sonnet-4-6@20260101`,
+/// `claude-opus-5-5-20260401`, or the older `claude-3-7-sonnet`. None for a
+/// name that is not read as a Claude.
+fn take_digits(s: &str) -> (&str, &str) {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    s.split_at(n)
+}
+
+fn is_version_boundary(rest: &str) -> bool {
+    match rest.as_bytes().first() {
+        None => true,
+        Some(b) => matches!(b, b'-' | b'@' | b':' | b'[' | b'_'),
+    }
+}
+
+fn strip_bedrock_prefix(segment: &str) -> (bool, &str) {
+    if let Some(rest) = segment.strip_prefix("anthropic.") {
+        return (true, rest);
+    }
+    for geo in ["us.", "eu.", "ap.", "apac.", "au.", "jp.", "ca.", "global."] {
+        if let Some(after_geo) = segment.strip_prefix(geo)
+            && let Some(rest) = after_geo.strip_prefix("anthropic.")
+        {
+            return (true, rest);
+        }
+    }
+    (false, segment)
+}
+
+fn parse_modern_version(s: &str) -> Option<(u32, u32)> {
+    let (maj_str, rest) = take_digits(s);
+    if maj_str.is_empty() || maj_str.len() > 2 {
+        return None;
+    }
+    let major: u32 = maj_str.parse().ok()?;
+    if rest.is_empty() {
+        return Some((major, 0));
+    }
+    match rest.as_bytes()[0] {
+        b'.' => {
+            let (min_str, after) = take_digits(&rest[1..]);
+            if min_str.is_empty() || min_str.len() > 2 || !is_version_boundary(after) {
+                return None;
+            }
+            let minor: u32 = min_str.parse().ok()?;
+            Some((major, minor))
+        }
+        b'-' => {
+            let after_dash = &rest[1..];
+            let (num, after_num) = take_digits(after_dash);
+            if num.is_empty() {
+                return (!after_dash.is_empty()).then_some((major, 0));
+            }
+            if !is_version_boundary(after_num) {
+                return None;
+            }
+            if num.len() <= 2 {
+                let minor: u32 = num.parse().ok()?;
+                Some((major, minor))
+            } else if num.len() == 8 {
+                Some((major, 0))
+            } else {
+                None
+            }
+        }
+        b'@' | b':' | b'[' | b'_' => Some((major, 0)),
+        _ => None,
+    }
+}
+
+fn parse_legacy_version(s: &str) -> Option<(u32, u32)> {
+    let (maj_str, rest) = take_digits(s);
+    if maj_str.len() != 1 {
+        return None;
+    }
+    let major: u32 = maj_str.parse().ok()?;
+    let (minor, after_ver) = match rest.as_bytes().first() {
+        Some(b'-' | b'.') => {
+            let after_sep = &rest[1..];
+            let (min_str, after_min) = take_digits(after_sep);
+            if min_str.len() == 1 && after_min.starts_with('-') {
+                (min_str.parse().ok()?, &after_min[1..])
+            } else if rest.as_bytes()[0] == b'-' && min_str.is_empty() {
+                (0, after_sep)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    for family in ["opus", "sonnet", "haiku"] {
+        if let Some(after_family) = after_ver.strip_prefix(family)
+            && is_version_boundary(after_family)
+        {
+            return Some((major, minor));
+        }
+    }
+    None
+}
+
+pub(crate) fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let lower = model.to_ascii_lowercase();
+    if lower.starts_with('/') || lower.contains("//") {
+        return None;
+    }
+    let segment = lower.rsplit('/').next()?;
+    let (has_bedrock, after_bedrock) = strip_bedrock_prefix(segment);
+    if let Some(rest) = after_bedrock.strip_prefix("claude-") {
+        for family in ["opus-", "sonnet-", "haiku-", "fable-", "mythos-"] {
+            if let Some(ver) = rest.strip_prefix(family) {
+                return parse_modern_version(ver);
+            }
+        }
+        return parse_legacy_version(rest);
+    }
+    if !has_bedrock {
+        for family in ["opus-", "sonnet-", "haiku-", "fable-", "mythos-"] {
+            if let Some(ver) = segment.strip_prefix(family) {
+                return parse_modern_version(ver);
+            }
+        }
+    }
+    None
+}
+
+/// How the Claude named by `model` takes reasoning, from Anthropic's model
+/// documentation; None when `model` is not read as a Claude, whose levels
+/// only its catalog can tell.
+pub(crate) fn claude_thinking(model: &str) -> Option<ClaudeThinking> {
+    Some(match claude_version(model)? {
+        (4, 6) => ClaudeThinking::Adaptive(&CLAUDE_46_EFFORTS),
+        (major, minor) if major > 4 || (major == 4 && minor > 6) => {
+            ClaudeThinking::Adaptive(&CLAUDE_EFFORTS)
+        }
+        _ => ClaudeThinking::Budget,
+    })
+}
+
 pub(crate) fn publish_efforts(row: &mut Value, levels: &[impl Serialize]) {
     row["reasoning"] = json!(true);
     row["reasoning_levels"] = json!(levels);
@@ -246,9 +407,201 @@ pub(crate) fn publish_efforts(row: &mut Value, levels: &[impl Serialize]) {
     );
 }
 
+fn publish_filtered_levels(row: &mut Value, supported: &[&str], declared: &[String]) {
+    let allowed: Vec<&str> = supported
+        .iter()
+        .copied()
+        .filter(|level| declared.iter().any(|d| d == level))
+        .collect();
+    if allowed.is_empty() {
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("reasoning_levels");
+            obj.remove("supported_reasoning_levels");
+            obj.insert("reasoning".into(), json!(false));
+        }
+    } else {
+        publish_efforts(row, &allowed);
+    }
+}
+
+/// Publishes `/v1/models` reasoning levels for a model on an Anthropic
+/// Messages provider while respecting explicit catalog declarations:
+///
+/// * `reasoning: false` is never overridden;
+/// * adaptive Claudes (4.6+) publish their supported table levels, narrowed by
+///   any explicit catalog `levels` list (filtering out Codex-only levels such
+///   as `ultra` and unmappable `minimal`);
+/// * budget and unknown models filter any explicit catalog `levels` list to
+///   `ANTHROPIC_BUDGET_EFFORTS` so unmappable levels such as `ultra` are never
+///   advertised.
+///
+/// When filtering an explicit catalog `levels` list leaves no supported
+/// levels, level arrays are omitted and `reasoning` is marked `false`.
+pub(crate) fn publish_anthropic_efforts(row: &mut Value, model: &str, caps: Option<&ModelCaps>) {
+    if caps.is_some_and(|c| c.reasoning == Some(false)) {
+        return;
+    }
+    match claude_thinking(model) {
+        Some(ClaudeThinking::Adaptive(levels)) => {
+            if let Some(declared) = caps.and_then(|c| c.levels.as_deref()) {
+                publish_filtered_levels(row, levels, declared);
+            } else {
+                publish_efforts(row, levels);
+            }
+        }
+        Some(ClaudeThinking::Budget) | None => {
+            if let Some(declared) = caps.and_then(|c| c.levels.as_deref()) {
+                publish_filtered_levels(row, &ANTHROPIC_BUDGET_EFFORTS, declared);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_thinking_reads_every_spelling_of_a_model_name() {
+        for (model, version) in [
+            ("claude-opus-5-5", (5, 5)),
+            ("claude-sonnet-4-7", (4, 7)),
+            ("lumina/claude-opus-5-5", (5, 5)),
+            ("opus-5.5", (5, 5)),
+            ("anthropic.claude-opus-4-7-v1:0", (4, 7)),
+            ("us.anthropic.claude-opus-4-7-v1:0", (4, 7)),
+            ("claude-sonnet-4-7-20261001", (4, 7)),
+            ("claude-opus-4-6", (4, 6)),
+            ("claude-sonnet-4-6@20260101", (4, 6)),
+            ("anthropic.claude-haiku-4-5-20251001-v1:0", (4, 5)),
+            ("claude-opus-5", (5, 0)),
+            ("claude-fable-5-2", (5, 2)),
+            ("claude-3-7-sonnet", (3, 7)),
+            ("claude-3-7-sonnet-latest", (3, 7)),
+            ("claude-sonnet-4-20260101", (4, 0)),
+            ("CLAUDE-SONNET-5-5", (5, 5)),
+        ] {
+            assert_eq!(claude_version(model), Some(version), "{model}");
+        }
+        for model in [
+            "gpt-6.1",
+            "deepseek-flash",
+            "glm-5.4",
+            "magnum-opus",
+            "magnum-opus-5-5",
+            "notclaude-4-7-sonnet",
+            "ant/notclaude-4-7-sonnet",
+            "ant/magnum-opus-5-5",
+            "notclaude-opus-5-5",
+            "my-claude-opus-5-5",
+            "foo_claude-opus-5-5",
+            "foo.claude-opus-5-5",
+            "foo.opus-5-5",
+            "anthropic.opus-5-5",
+            "notanthropic.claude-opus-4-7",
+            "/claude-opus-5-5",
+            "vendor//claude-opus-5-5",
+            "claude-3-7-sonnetish",
+            "opus-5.5x",
+            "claude-opus-5-5abc",
+            "claude-opus-4-7abc",
+            "opus-5x",
+            "claude-opus-5.5.1",
+            "claude-sonnet-4-20260101abc",
+            "claude-opus-4-123",
+        ] {
+            assert_eq!(claude_thinking(model), None, "{model}");
+        }
+        assert_eq!(
+            claude_thinking("claude-opus-4-6"),
+            Some(ClaudeThinking::Adaptive(&CLAUDE_46_EFFORTS))
+        );
+        assert_eq!(
+            claude_thinking("sub2/claude-opus-4-7"),
+            Some(ClaudeThinking::Adaptive(&CLAUDE_EFFORTS))
+        );
+        assert_eq!(
+            claude_thinking("claude-sonnet-4-5"),
+            Some(ClaudeThinking::Budget)
+        );
+        assert_eq!(
+            claude_thinking("claude-3-7-sonnet"),
+            Some(ClaudeThinking::Budget)
+        );
+        assert_eq!(
+            claude_thinking("claude-sonnet-4-20260101"),
+            Some(ClaudeThinking::Budget)
+        );
+    }
+
+    #[test]
+    fn adaptive_claude_publication_respects_explicit_catalog_caps() {
+        let mut denied_row = json!({"id": "ant/claude-opus-5-5"});
+        let denied = ModelCaps::from_row(&json!({"reasoning": false})).unwrap();
+        denied.publish(&mut denied_row);
+        publish_anthropic_efforts(&mut denied_row, "claude-opus-5-5", Some(&denied));
+        assert_eq!(denied_row["reasoning"], false);
+        assert!(denied_row.get("reasoning_levels").is_none());
+        assert!(denied_row.get("supported_reasoning_levels").is_none());
+
+        let mut narrowed_row = json!({"id": "ant/claude-opus-5-5"});
+        let narrowed: ModelCaps =
+            serde_json::from_value(json!({"levels": ["low", "high", "ultra"]})).unwrap();
+        narrowed.publish(&mut narrowed_row);
+        publish_anthropic_efforts(&mut narrowed_row, "claude-opus-5-5", Some(&narrowed));
+        assert_eq!(narrowed_row["reasoning_levels"], json!(["low", "high"]));
+
+        let mut codex_row = json!({"id": "ant/claude-opus-5-5"});
+        let codex: ModelCaps = serde_json::from_value(
+            json!({"levels": ["low", "medium", "high", "xhigh", "max", "ultra"]}),
+        )
+        .unwrap();
+        codex.publish(&mut codex_row);
+        publish_anthropic_efforts(&mut codex_row, "claude-opus-5-5", Some(&codex));
+        assert_eq!(codex_row["reasoning_levels"], json!(CLAUDE_EFFORTS));
+
+        for spec in [
+            json!({"levels": ["ultra"]}),
+            json!({"levels": ["minimal"]}),
+            json!({"levels": ["minimal"], "reasoning": true}),
+        ] {
+            let mut row = json!({"id": "ant/claude-opus-5-5"});
+            let caps: ModelCaps = serde_json::from_value(spec).unwrap();
+            caps.publish(&mut row);
+            publish_anthropic_efforts(&mut row, "claude-opus-5-5", Some(&caps));
+            assert_eq!(row["reasoning"], false);
+            assert!(row.get("reasoning_levels").is_none());
+            assert!(row.get("supported_reasoning_levels").is_none());
+        }
+
+        // Budget and unknown models on Anthropic filter out unmappable levels
+        // such as `ultra`, keeping valid budget levels intact and marking
+        // `reasoning: false` if nothing mappable remains.
+        let mut budget_row = json!({"id": "ant/claude-3-7-sonnet"});
+        let budget_caps: ModelCaps =
+            serde_json::from_value(json!({"levels": ["low", "high", "ultra"]})).unwrap();
+        budget_caps.publish(&mut budget_row);
+        publish_anthropic_efforts(&mut budget_row, "claude-3-7-sonnet", Some(&budget_caps));
+        assert_eq!(budget_row["reasoning"], true);
+        assert_eq!(budget_row["reasoning_levels"], json!(["low", "high"]));
+
+        let mut unknown_row = json!({"id": "ant/unknown-model"});
+        let unknown_caps: ModelCaps =
+            serde_json::from_value(json!({"levels": ["minimal", "ultra"]})).unwrap();
+        unknown_caps.publish(&mut unknown_row);
+        publish_anthropic_efforts(&mut unknown_row, "unknown-model", Some(&unknown_caps));
+        assert_eq!(unknown_row["reasoning"], true);
+        assert_eq!(unknown_row["reasoning_levels"], json!(["minimal"]));
+
+        let mut unmappable_row = json!({"id": "ant/unknown-model"});
+        let unmappable_caps: ModelCaps =
+            serde_json::from_value(json!({"levels": ["ultra", "persistent"]})).unwrap();
+        unmappable_caps.publish(&mut unmappable_row);
+        publish_anthropic_efforts(&mut unmappable_row, "unknown-model", Some(&unmappable_caps));
+        assert_eq!(unmappable_row["reasoning"], false);
+        assert!(unmappable_row.get("reasoning_levels").is_none());
+        assert!(unmappable_row.get("supported_reasoning_levels").is_none());
+    }
 
     #[test]
     fn reads_the_original_catalog_shape() {

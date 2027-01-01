@@ -2026,11 +2026,9 @@ async fn claude_code_and_codex_0179_cross_protocol_sse_failover_and_skip_diagnos
                 let body = axum::body::to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
                 let v: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(v["model"], "claude-opus-4-6");
-                assert_eq!(
-                    v["thinking"],
-                    json!({"type": "enabled", "budget_tokens": 4096})
-                );
-                assert!(v["max_tokens"].as_u64().unwrap() > 4096);
+                // Claude 4.6 thinks adaptively: the level goes as itself.
+                assert_eq!(v["thinking"], json!({"type": "adaptive"}));
+                assert_eq!(v["output_config"], json!({"effort": "medium"}));
                 assert!(v.get("include").is_none());
                 assert!(v.get("prompt_cache_key").is_none());
                 assert!(v.get("client_metadata").is_none());

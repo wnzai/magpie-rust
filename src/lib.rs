@@ -2205,7 +2205,54 @@ enum PrepError {
     MissingCredential(String),
     ResponsesReject(&'static str, &'static str),
     BridgeReject(&'static str, &'static str),
+    /// A reasoning effort the target model cannot take, with its name.
+    Effort {
+        model: String,
+        detail: &'static str,
+        responses: bool,
+    },
     Translate,
+}
+
+impl PrepError {
+    /// A bridge rejection, naming `model` when the effort is what failed.
+    fn bridge(model: &str, responses: bool) -> impl Fn(bridge::BridgeReject) -> Self + '_ {
+        move |(reason, detail)| {
+            if reason == bridge::UNSUPPORTED_EFFORT {
+                Self::Effort {
+                    model: model.to_owned(),
+                    detail,
+                    responses,
+                }
+            } else if responses {
+                Self::ResponsesReject(reason, detail)
+            } else {
+                Self::BridgeReject(reason, detail)
+            }
+        }
+    }
+}
+
+fn bridge_reject_response(reason: &'static str, detail: &str) -> Response {
+    let mut response = (
+        REJECTED,
+        [("x-should-retry", "false")],
+        Json(json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": reason,
+                "message": format!("Magpie-Rust: cross-protocol bridge rejected request: {detail}"),
+            }
+        })),
+    )
+        .into_response();
+    response.extensions_mut().insert(status::Rejected(reason));
+    response
+}
+
+fn effort_message(model: &str, detail: &str) -> String {
+    format!("reasoning effort is not supported by model {model:?}: {detail}")
 }
 
 impl PrepError {
@@ -2217,6 +2264,9 @@ impl PrepError {
             ),
             Self::MissingCredential(detail) => ("missing_provider_credential", detail.clone()),
             Self::ResponsesReject(r, d) | Self::BridgeReject(r, d) => (r, (*d).to_owned()),
+            Self::Effort { model, detail, .. } => {
+                (bridge::UNSUPPORTED_EFFORT, effort_message(model, detail))
+            }
             Self::Translate => (
                 "bridge_translation_failed",
                 "request could not be translated for target provider protocol".to_owned(),
@@ -2275,29 +2325,58 @@ fn apply_oauth_headers(
             if !headers.contains_key("anthropic-version") {
                 headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
             }
-            let merged_beta = match headers
-                .get("anthropic-beta")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(existing)
-                    if existing
-                        .split(',')
-                        .any(|part| part.trim() == oauth::CLAUDE_OAUTH_BETA_HEADER) =>
-                {
-                    existing.to_owned()
-                }
-                Some(existing) => format!("{existing},{}", oauth::CLAUDE_OAUTH_BETA_HEADER),
-                None => oauth::CLAUDE_OAUTH_BETA_HEADER.to_owned(),
-            };
-            if let Ok(val) = merged_beta.parse() {
-                headers.insert("anthropic-beta", val);
-            }
+            merge_anthropic_betas(headers, Some(oauth::CLAUDE_OAUTH_BETA_HEADER));
         }
         oauth::OAuthProviderKind::Gemini => {}
     }
     Ok(())
+}
+
+/// Folds every `anthropic-beta` header line into one comma-separated line:
+/// each value is split on commas and trimmed, empty entries and repeats
+/// (compared case-insensitively) are dropped, and the first spelling and
+/// order are kept. `required` is appended once when it is not already
+/// present. Running it again on its own output changes nothing, so a retry
+/// or failover that reapplies it never repeats a beta.
+fn merge_anthropic_betas(headers: &mut HeaderMap, required: Option<&str>) {
+    const NAME: &str = "anthropic-beta";
+    let mut betas: Vec<String> = Vec::new();
+    for value in headers.get_all(NAME) {
+        let Ok(text) = value.to_str() else {
+            // A value outside visible ASCII cannot be split safely: leave
+            // every line as the client sent it and only add what is missing.
+            if let Some(required) = required
+                && !headers.get_all(NAME).iter().any(|v| {
+                    v.to_str().is_ok_and(|t| {
+                        t.split(',')
+                            .any(|b| b.trim().eq_ignore_ascii_case(required))
+                    })
+                })
+                && let Ok(value) = HeaderValue::from_str(required)
+            {
+                headers.append(NAME, value);
+            }
+            return;
+        };
+        for beta in text.split(',').map(str::trim).filter(|b| !b.is_empty()) {
+            if !betas.iter().any(|seen| seen.eq_ignore_ascii_case(beta)) {
+                betas.push(beta.to_owned());
+            }
+        }
+    }
+    if let Some(required) = required
+        && !betas.iter().any(|seen| seen.eq_ignore_ascii_case(required))
+    {
+        betas.push(required.to_owned());
+    }
+    if betas.is_empty() {
+        headers.remove(NAME);
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(&betas.join(",")) {
+        headers.remove(NAME);
+        headers.insert(NAME, value);
+    }
 }
 
 fn clean_oauth_headers(idem: Option<&HeaderValue>) -> HeaderMap {
@@ -2431,6 +2510,134 @@ fn inspect_json_object(bytes: &[u8]) -> Result<RawObjectIndex, RawJsonError> {
         .map_err(RawJsonError::Invalid)?;
     de.end().map_err(RawJsonError::Invalid)?;
     Ok(idx)
+}
+
+/// Moves a `/v1/responses` body's top-level `reasoning_effort`, the Chat
+/// Completions spelling some clients send (yetone/magpie#12129), into
+/// `reasoning.effort`, where the Responses API reads it. Strict Responses
+/// upstreams refuse the top-level name as an unknown argument.
+///
+/// * With no `reasoning`, or one without an effort, the level goes into
+///   `reasoning.effort` and the other members of `reasoning` (Codex's
+///   `summary`) are kept.
+/// * A request that already names `reasoning.effort` keeps that one; the
+///   repeated top-level field is dropped.
+/// * An empty or null top-level value is dropped and nothing is moved.
+/// * Any other shape (a non-string level, a non-object `reasoning`,
+///   duplicate keys) goes as it came, for the upstream or bridge to judge.
+///
+/// Returns None when the body is to go as it came, which is always the case
+/// for a body without a top-level `reasoning_effort`: only the changed keys
+/// are spliced, every other byte is kept as the client sent it.
+fn normalize_responses_reasoning_effort(body: &[u8]) -> Option<Vec<u8>> {
+    // Cheap reject first: nearly no request names the field.
+    // A top-level JSON key can encode characters of `reasoning_effort` with
+    // `\uXXXX` escapes (e.g. `reasoning\u005feffort`), so only skip when
+    // neither the literal key nor `\u` appears in the raw bytes.
+    const KEY: &[u8] = b"reasoning_effort";
+    if !body.windows(KEY.len()).any(|w| w == KEY) && !body.windows(2).any(|w| w == b"\\u") {
+        return None;
+    }
+    let idx = inspect_json_object(body).ok()?;
+    if idx.has_dup {
+        return None;
+    }
+    let pos = idx
+        .entries
+        .iter()
+        .position(|(k, _)| k == "reasoning_effort")?;
+    let effort_range = idx.entries[pos].1.clone();
+    let effort: Value = serde_json::from_slice(&body[effort_range]).ok()?;
+    let effort = match &effort {
+        Value::Null => None,
+        Value::String(s) if s.trim().is_empty() => None,
+        Value::String(s) => Some(s.trim().to_owned()),
+        _ => return None,
+    };
+    let reasoning = idx
+        .entries
+        .iter()
+        .find(|(k, _)| k == "reasoning")
+        .map(|(_, r)| r.clone());
+    // What to write for `reasoning`: (range to replace, new bytes).
+    let mut reasoning_edit: Option<(Range<usize>, Vec<u8>)> = None;
+    let mut append_reasoning: Option<Vec<u8>> = None;
+    if let Some(level) = effort {
+        let effort_json = serde_json::to_string(&level).ok()?;
+        match reasoning {
+            None => {
+                append_reasoning =
+                    Some(format!(r#""reasoning":{{"effort":{effort_json}}}"#).into_bytes());
+            }
+            Some(range) => {
+                let raw = &body[range.clone()];
+                if raw == b"null" {
+                    reasoning_edit =
+                        Some((range, format!(r#"{{"effort":{effort_json}}}"#).into_bytes()));
+                } else {
+                    let inner = inspect_json_object(raw).ok()?;
+                    if inner.has_dup {
+                        return None;
+                    }
+                    match inner.entries.iter().find(|(k, _)| k == "effort") {
+                        // An explicit nested level wins.
+                        Some((_, r)) if &raw[r.clone()] != b"null" => {}
+                        Some((_, r)) => {
+                            let at = range.start + r.start..range.start + r.end;
+                            reasoning_edit = Some((at, effort_json.into_bytes()));
+                        }
+                        None => {
+                            let open = range.start + raw.iter().position(|b| *b == b'{')?;
+                            let sep = if inner.entries.is_empty() { "" } else { "," };
+                            reasoning_edit = Some((
+                                open + 1..open + 1,
+                                format!(r#""effort":{effort_json}{sep}"#).into_bytes(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The bytes of the `reasoning_effort` member with one separating comma.
+    let member = if pos > 0 {
+        idx.entries[pos - 1].1.end..idx.entries[pos].1.end
+    } else {
+        let open = body.iter().position(|b| *b == b'{')? + 1;
+        let end = idx.entries[pos].1.end;
+        let mut cut = end;
+        match body[end..].iter().position(|b| !b.is_ascii_whitespace()) {
+            Some(off) if body[end + off] == b',' => cut = end + off + 1,
+            _ => {}
+        }
+        open..cut
+    };
+    let mut edits: Vec<(Range<usize>, Vec<u8>)> = vec![(member, Vec::new())];
+    if let Some(edit) = reasoning_edit {
+        edits.push(edit);
+    }
+    if let Some(member) = append_reasoning {
+        let close = body.iter().rposition(|b| *b == b'}')?;
+        // After the removal there is at least one other member unless the
+        // field was the only one.
+        let sep = if idx.entries.len() > 1 { "," } else { "" };
+        let mut bytes = sep.as_bytes().to_vec();
+        bytes.extend_from_slice(&member);
+        edits.push((close..close, bytes));
+    }
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut out = Vec::with_capacity(body.len() + 32);
+    let mut at = 0;
+    for (range, bytes) in edits {
+        if range.start < at {
+            return None;
+        }
+        out.extend_from_slice(&body[at..range.start]);
+        out.extend_from_slice(&bytes);
+        at = range.end;
+    }
+    out.extend_from_slice(&body[at..]);
+    Some(out)
 }
 
 /// Rewrites `"model"` and/or injects `"stream_options": {"include_usage": true}`
@@ -2805,6 +3012,7 @@ fn build_api_key_headers(
     match (route, cand.provider.protocol) {
         ("/v1/messages", registry::Protocol::Anthropic) => {
             let mut h = client_headers.clone();
+            merge_anthropic_betas(&mut h, None);
             if cand.provider.auth != registry::AuthMode::Passthrough {
                 h.remove(header::COOKIE);
             }
@@ -2964,6 +3172,7 @@ fn prepare_candidate_with_key(
             )
             .ok_or(PrepError::Translate)?;
             let mut h = client_headers.clone();
+            merge_anthropic_betas(&mut h, None);
             if cand.provider.auth != registry::AuthMode::Passthrough {
                 h.remove(header::COOKIE);
             }
@@ -3259,8 +3468,10 @@ fn prepare_candidate_with_key(
                 ensure_chat_stream_usage,
             )
             .ok_or(PrepError::Translate)?;
-            let (translated, streaming, include_usage) = bridge::chat_request_from_value(&val)
-                .map_err(|(r, d)| PrepError::BridgeReject(r, d))?;
+            let target_caps = cand.provider.model_caps.get(&cand.model);
+            let (translated, streaming, include_usage) =
+                bridge::chat_request_from_value_with_caps(&val, target_caps)
+                    .map_err(PrepError::bridge(&cand.model, false))?;
             Ok(PreparedCandidate {
                 route_leaf: None,
                 demoted: false,
@@ -3297,9 +3508,10 @@ fn prepare_candidate_with_key(
                 ensure_chat_stream_usage,
             )
             .ok_or(PrepError::Translate)?;
+            let target_caps = cand.provider.model_caps.get(&cand.model);
             let (translated, streaming) =
-                bridge::responses_request_with_sessions_from_value(&val, Some(sessions))
-                    .map_err(|(r, d)| PrepError::ResponsesReject(r, d))?;
+                bridge::responses_request_with_sessions_and_caps(&val, Some(sessions), target_caps)
+                    .map_err(PrepError::bridge(&cand.model, true))?;
             Ok(PreparedCandidate {
                 route_leaf: None,
                 demoted: false,
@@ -3590,24 +3802,27 @@ fn model_catalog_with_plugins(
             "plugin" | "group" => prefix,
             _ => &entry.owned_by,
         };
-        if let Some(caps) = match provider {
+        let caps = match provider {
             "plugin" if reg.plugin_routes.contains_key(model) => reg.plugin_model_caps.get(model),
             "group" => None,
             _ => reg
                 .providers
                 .get(provider)
                 .and_then(|p| p.model_caps.get(model)),
-        } {
+        };
+        if let Some(caps) = caps {
             caps.publish(row);
         }
-        // Imported catalogs can advertise Codex-only levels on Claude.
-        if model == bridge::OPUS_55
-            && reg
-                .providers
-                .get(provider)
-                .is_some_and(|p| p.protocol == registry::Protocol::Anthropic)
+        // On Anthropic Messages, filter advertised levels to those the
+        // gateway can actually map (adaptive table levels for Claude 4.6+,
+        // budget levels for older/unknown models) while respecting explicit
+        // catalog denials and narrower level lists.
+        if reg
+            .providers
+            .get(provider)
+            .is_some_and(|p| p.protocol == registry::Protocol::Anthropic)
         {
-            model_caps::publish_efforts(row, &bridge::OPUS_55_EFFORTS);
+            model_caps::publish_anthropic_efforts(row, model, caps);
         }
     };
     if anthropic {
@@ -4943,6 +5158,28 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             }
         }
     }
+    let body = if parts.method == Method::POST
+        && route == "/v1/responses"
+        && parsed_json_body.as_ref().is_none_or(|v| {
+            v.as_object()
+                .is_some_and(|o| o.contains_key("reasoning_effort"))
+        }) {
+        match normalize_responses_reasoning_effort(&body) {
+            Some(normalized) => {
+                let normalized = Bytes::from(normalized);
+                if parsed_json_body.is_some() {
+                    parsed_json_body = serde_json::from_slice(&normalized).ok();
+                }
+                if raw_json_index.is_some() {
+                    raw_json_index = inspect_json_object(&normalized).ok();
+                }
+                normalized
+            }
+            None => body,
+        }
+    } else {
+        body
+    };
     if let Some(guard) = &state.guard
         && parts.method == Method::POST
         && let Some(rejection) = guard.reject(
@@ -5482,6 +5719,20 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             Some(PrepError::ResponsesReject(reason, detail)) => {
                                 log(route, REJECTED, estimate, 0, Some(reason));
                                 bridge::responses_reject(reason, detail)
+                            }
+                            Some(PrepError::Effort {
+                                model,
+                                detail,
+                                responses,
+                            }) => {
+                                let reason = bridge::UNSUPPORTED_EFFORT;
+                                log(route, REJECTED, estimate, 0, Some(reason));
+                                let message = effort_message(&model, detail);
+                                if responses {
+                                    bridge::responses_reject_message(reason, &message)
+                                } else {
+                                    bridge_reject_response(reason, &message)
+                                }
                             }
                             Some(PrepError::BridgeReject(reason, detail)) => {
                                 log(route, REJECTED, estimate, 0, Some(reason));
@@ -9279,5 +9530,197 @@ mod credential_regression_tests {
             assert!(!out[0].headers.contains_key("x-api-key"));
             assert!(!out[0].headers.contains_key(header::AUTHORIZATION));
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_p1_tests {
+    use super::*;
+
+    fn betas(headers: &HeaderMap) -> Vec<String> {
+        headers
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_beta_lines_merge_like_one_comma_separated_line() {
+        let mut two_lines = HeaderMap::new();
+        two_lines.append(
+            "anthropic-beta",
+            HeaderValue::from_static("context-1m-2025-08-07"),
+        );
+        two_lines.append(
+            "anthropic-beta",
+            HeaderValue::from_static(
+                "files-api-2025-04-14, fine-grained-tool-streaming-2025-05-14",
+            ),
+        );
+        let mut one_line = HeaderMap::new();
+        one_line.insert(
+            "anthropic-beta",
+            HeaderValue::from_static(
+                "context-1m-2025-08-07,files-api-2025-04-14,fine-grained-tool-streaming-2025-05-14",
+            ),
+        );
+        for headers in [&mut two_lines, &mut one_line] {
+            merge_anthropic_betas(headers, Some(oauth::CLAUDE_OAUTH_BETA_HEADER));
+        }
+        let want = vec![
+            "context-1m-2025-08-07,files-api-2025-04-14,fine-grained-tool-streaming-2025-05-14,oauth-2025-04-20"
+                .to_owned(),
+        ];
+        assert_eq!(betas(&two_lines), want);
+        assert_eq!(betas(&one_line), want);
+        // A retry or a fresh token reapplies it; nothing repeats.
+        for _ in 0..3 {
+            merge_anthropic_betas(&mut two_lines, Some(oauth::CLAUDE_OAUTH_BETA_HEADER));
+        }
+        assert_eq!(betas(&two_lines), want);
+    }
+
+    #[test]
+    fn anthropic_beta_repeats_blanks_and_case_are_folded_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.append("anthropic-beta", HeaderValue::from_static(" b ,, a"));
+        headers.append(
+            "anthropic-beta",
+            HeaderValue::from_static("A,OAUTH-2025-04-20, c"),
+        );
+        headers.append("anthropic-beta", HeaderValue::from_static(""));
+        merge_anthropic_betas(&mut headers, Some(oauth::CLAUDE_OAUTH_BETA_HEADER));
+        assert_eq!(betas(&headers), vec!["b,a,OAUTH-2025-04-20,c".to_owned()]);
+
+        let mut empty = HeaderMap::new();
+        empty.append("anthropic-beta", HeaderValue::from_static(" , "));
+        merge_anthropic_betas(&mut empty, None);
+        assert!(!empty.contains_key("anthropic-beta"));
+        merge_anthropic_betas(&mut empty, Some(oauth::CLAUDE_OAUTH_BETA_HEADER));
+        assert_eq!(betas(&empty), vec!["oauth-2025-04-20".to_owned()]);
+    }
+
+    #[test]
+    fn anthropic_beta_opaque_values_are_kept_and_oauth_added_once() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "anthropic-beta",
+            HeaderValue::from_bytes(b"caf\xe9").unwrap(),
+        );
+        headers.append(
+            "anthropic-beta",
+            HeaderValue::from_static("files-api-2025-04-14"),
+        );
+        merge_anthropic_betas(&mut headers, Some(oauth::CLAUDE_OAUTH_BETA_HEADER));
+        merge_anthropic_betas(&mut headers, Some(oauth::CLAUDE_OAUTH_BETA_HEADER));
+        let all: Vec<&[u8]> = headers
+            .get_all("anthropic-beta")
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect();
+        assert_eq!(
+            all,
+            vec![
+                &b"caf\xe9"[..],
+                b"files-api-2025-04-14",
+                b"oauth-2025-04-20"
+            ]
+        );
+    }
+
+    fn normalized(body: &str) -> Option<Value> {
+        normalize_responses_reasoning_effort(body.as_bytes())
+            .map(|out| serde_json::from_slice(&out).expect("normalized body is valid JSON"))
+    }
+
+    #[test]
+    fn responses_top_level_effort_moves_into_reasoning() {
+        assert_eq!(
+            normalized(r#"{"model":"m","input":"hi","reasoning_effort":"low"}"#).unwrap(),
+            json!({"model":"m","input":"hi","reasoning":{"effort":"low"}})
+        );
+        // First key, with whitespace; other reasoning members are kept.
+        assert_eq!(
+            normalized(
+                r#"{ "reasoning_effort" : "high" , "model":"m","reasoning":{"summary":"auto"}}"#
+            )
+            .unwrap(),
+            json!({"model":"m","reasoning":{"effort":"high","summary":"auto"}})
+        );
+        assert_eq!(
+            normalized(r#"{"model":"m","reasoning":{},"reasoning_effort":"xhigh"}"#).unwrap(),
+            json!({"model":"m","reasoning":{"effort":"xhigh"}})
+        );
+        assert_eq!(
+            normalized(r#"{"model":"m","reasoning":null,"reasoning_effort":"medium"}"#).unwrap(),
+            json!({"model":"m","reasoning":{"effort":"medium"}})
+        );
+        assert_eq!(
+            normalized(r#"{"model":"m","reasoning":{"effort":null,"summary":"auto"},"reasoning_effort":"max"}"#)
+                .unwrap(),
+            json!({"model":"m","reasoning":{"effort":"max","summary":"auto"}})
+        );
+        assert_eq!(
+            normalized(r#"{"reasoning_effort":"low"}"#).unwrap(),
+            json!({"reasoning":{"effort":"low"}})
+        );
+    }
+
+    #[test]
+    fn responses_nested_effort_wins_and_empty_top_level_is_dropped() {
+        assert_eq!(
+            normalized(r#"{"model":"m","reasoning":{"effort":"low","summary":"auto"},"reasoning_effort":"high"}"#)
+                .unwrap(),
+            json!({"model":"m","reasoning":{"effort":"low","summary":"auto"}})
+        );
+        for empty in [r#""""#, r#"" ""#, "null"] {
+            let body = format!(r#"{{"model":"m","reasoning_effort":{empty},"input":"x"}}"#);
+            assert_eq!(normalized(&body).unwrap(), json!({"model":"m","input":"x"}));
+        }
+    }
+
+    #[test]
+    fn responses_bodies_without_top_level_effort_keep_their_bytes() {
+        for body in [
+            r#"{"model":"m","input":"hi","reasoning":{"effort":"high"}}"#,
+            // The name inside a value or a nested object is not the field.
+            r#"{"model":"m","input":"say reasoning_effort","metadata":{"reasoning_effort":"x"}}"#,
+            // Unicode escapes in values without a top-level field still keep bytes untouched.
+            r#"{"model":"m","input":"\u4e2d\u6587","reasoning":{"effort":"high"}}"#,
+            // Shapes that are not ours to judge go as they came.
+            r#"{"model":"m","reasoning_effort":3}"#,
+            r#"{"model":"m","reasoning_effort":"low","reasoning":"odd"}"#,
+            r#"{"model":"m","reasoning_effort":"low","reasoning_effort":"high"}"#,
+            r#"{"model":"m","reasoning_effort":"low","reasoning\u005feffort":"high"}"#,
+            r#"not json reasoning_effort"#,
+        ] {
+            assert!(normalized(body).is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn responses_escaped_top_level_effort_normalizes_regardless_of_input() {
+        for input in ["hi", "reasoning_effort", r#"\u4e2d\u6587"#] {
+            let body =
+                format!(r#"{{"model":"m","reasoning\u005feffort":"high","input":"{input}"}}"#);
+            let want_input: Value = serde_json::from_str(&format!(r#""{input}""#)).unwrap();
+            assert_eq!(
+                normalized(&body).unwrap(),
+                json!({"model":"m","input":want_input,"reasoning":{"effort":"high"}}),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            normalized(
+                r#"{"model":"m","reason\u0069ng":{"summary":"auto"},"reasoning\u005feffort":"hi\u0067h","input":"hi"}"#
+            )
+            .unwrap(),
+            json!({"model":"m","reasoning":{"effort":"high","summary":"auto"},"input":"hi"})
+        );
+        assert_eq!(
+            normalized(r#"{"model":"m","reasoning\u005feffort":null,"input":"hi"}"#).unwrap(),
+            json!({"model":"m","input":"hi"})
+        );
     }
 }
