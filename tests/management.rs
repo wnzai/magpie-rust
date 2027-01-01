@@ -2107,7 +2107,14 @@ fn up_listen_flag_precedence_and_port_conflict_commands() {
     assert!(!up_conflict.status.success());
     let up_stderr = String::from_utf8_lossy(&up_conflict.stderr);
     assert!(
-        up_stderr.contains(&format!("magpie-rust up --listen {expected_alt}")),
+        up_stderr.contains(&format!(
+            "magpie-rust up --listen {}",
+            if cfg!(windows) {
+                expected_alt.clone()
+            } else {
+                format!("'{expected_alt}'")
+            }
+        )),
         "expected runnable `magpie-rust up --listen` hint in stderr, got:\n{up_stderr}"
     );
 
@@ -2118,7 +2125,14 @@ fn up_listen_flag_precedence_and_port_conflict_commands() {
     );
     let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
     assert!(
-        doc_stdout.contains(&format!("magpie-rust up --listen {expected_alt}")),
+        doc_stdout.contains(&format!(
+            "magpie-rust up --listen {}",
+            if cfg!(windows) {
+                expected_alt.clone()
+            } else {
+                format!("'{expected_alt}'")
+            }
+        )),
         "expected runnable `magpie-rust up --listen` hint in doctor, got:\n{doc_stdout}"
     );
 

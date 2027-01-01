@@ -2558,7 +2558,12 @@ pub(crate) fn report_with(
             report["fixes"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!(crate::background::port_hint(addr)));
+                .push(json!(crate::background::port_hint(
+                    addr,
+                    crate::background::ListenCommand::Up {
+                        share: share_enabled,
+                    },
+                )));
         }
         struct DoctorTarget {
             provider: Option<String>,
