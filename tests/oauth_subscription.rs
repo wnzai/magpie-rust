@@ -1228,6 +1228,96 @@ async fn independent_gateways_share_a_rotating_refresh_and_restart_cleanly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aliases_share_one_rotation_across_gateways() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let count = count.clone();
+        async move {
+            if req.uri().path() == "/oauth/token" {
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(req.into_body(), 65536).await.unwrap())
+                        .unwrap();
+                if n > 0 || body["refresh_token"] != "single-use" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_grant"})),
+                    )
+                        .into_response();
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                return Json(
+                    json!({"access_token":"fresh","refresh_token":"rotated","expires_in":3600}),
+                )
+                .into_response();
+            }
+            assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer fresh");
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                codex_sse_pong("ok"),
+            )
+                .into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let source = home.path().join("source.json");
+    let original = json!({"tokens":{"access_token":mock_jwt(now_unix_s()-60,"synthetic","plus"),"refresh_token":"single-use"}}).to_string();
+    fs::write(&source, &original).unwrap();
+    for name in ["alias-a", "alias-b"] {
+        let out = run_ok(
+            home.path(),
+            &[
+                "auth",
+                "import",
+                "codex",
+                "--name",
+                name,
+                "--from",
+                source.to_str().unwrap(),
+                "--base-url",
+                &format!("http://{addr}/backend-api/codex"),
+                "--token-url",
+                &format!("http://{addr}/oauth/token"),
+                "--json",
+            ],
+        );
+        assert!(out.contains("Native clients"));
+        assert!(!out.contains("single-use"));
+    }
+    let a = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let b = RunningGateway::start(home.path(), &["--duplicate-window-ms", "0"]).await;
+    let client = http_client();
+    let requests = (0..16).map(|i| {
+        let gw = if i % 4 < 2 { &a } else { &b };
+        let alias = if i % 2 == 0 { "alias-a" } else { "alias-b" };
+        client
+            .post(gw.url("/v1/responses"))
+            .json(&json!({"model":format!("{alias}/gpt-5.3-codex"),"input":format!("test-{i}")}))
+            .send()
+    });
+    for res in futures_util::future::join_all(requests).await {
+        let value: Value = res.unwrap().json().await.unwrap();
+        assert_eq!(value["output"][0]["content"][0]["text"], "ok", "{value}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let saved: Value = serde_json::from_slice(
+        &fs::read(home.path().join(".config/magpie-rust/magpie.json")).unwrap(),
+    )
+    .unwrap();
+    let oauth = &saved["providers"]["alias-a"]["oauth"];
+    assert_eq!(oauth, &saved["providers"]["alias-b"]["oauth"]);
+    assert_eq!(oauth["access_token"], "fresh");
+    assert_eq!(oauth["refresh_token"], "rotated");
+    assert!(oauth["expires_at_unix_s"].as_u64().unwrap() > now_unix_s());
+    assert_eq!(fs::read_to_string(source).unwrap(), original);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_renewal_is_opt_in_and_coalesces_with_manual_refresh() {
     let home = tempfile::tempdir().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));

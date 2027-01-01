@@ -1965,9 +1965,9 @@ impl Drop for RegistryLockGuard {
 
 // A separate advisory lock spans the network exchange. Never hold the
 // registry writer lock over HTTP: readers and other accounts must stay live.
-pub(crate) fn open_renewal_lock(path: &Path, provider: &str) -> io::Result<fs::File> {
+pub(crate) fn open_renewal_lock(path: &Path, owner: &str) -> io::Result<fs::File> {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(provider.as_bytes());
+    let digest = Sha256::digest(owner.as_bytes());
     let lock = path.with_file_name(format!("oauth-{digest:x}.lock"));
     reject_non_regular_lock_path(&lock)?;
     let mut opts = OpenOptions::new();
