@@ -105,7 +105,7 @@ fn is_storage_full_io_error(ioe: &io::Error) -> bool {
     }
     match ioe.raw_os_error() {
         #[cfg(unix)]
-        Some(28) => true,
+        Some(27 | 28) => true, // EFBIG or ENOSPC
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Some(122) => true,
         #[cfg(any(
@@ -437,7 +437,7 @@ fn explicit_home_beats_roaming_profile() {
 }
 
 #[test]
-fn storage_full_message_detects_enospc_and_edquot() {
+fn storage_full_message_detects_efbig_enospc_and_edquot() {
     #[cfg(all(
         unix,
         any(
@@ -449,7 +449,7 @@ fn storage_full_message_detects_enospc_and_edquot() {
             target_os = "dragonfly"
         )
     ))]
-    let codes = [28, 69].as_slice();
+    let codes = [27, 28, 69].as_slice();
     #[cfg(all(
         unix,
         not(any(
@@ -461,7 +461,7 @@ fn storage_full_message_detects_enospc_and_edquot() {
             target_os = "dragonfly"
         ))
     ))]
-    let codes = [28, 122].as_slice();
+    let codes = [27, 28, 122].as_slice();
     #[cfg(windows)]
     let codes = [112, 39].as_slice();
     for code in codes {
@@ -470,6 +470,7 @@ fn storage_full_message_detects_enospc_and_edquot() {
         assert!(msg.contains("disk full / no space left on device"));
         assert!(msg.contains("/tmp/magpie.json"));
         assert!(msg.contains("Free disk space"));
+        assert!(msg.contains("--home"));
     }
 }
 
@@ -498,7 +499,7 @@ fn storage_full_message_walks_nested_io_error_chain() {
             target_os = "dragonfly"
         )
     ))]
-    let codes = [28, 69].as_slice();
+    let codes = [27, 28, 69].as_slice();
     #[cfg(all(
         unix,
         not(any(
@@ -510,7 +511,7 @@ fn storage_full_message_walks_nested_io_error_chain() {
             target_os = "dragonfly"
         ))
     ))]
-    let codes = [28, 122].as_slice();
+    let codes = [27, 28, 122].as_slice();
     #[cfg(windows)]
     let codes = [112, 39].as_slice();
     for code in codes {

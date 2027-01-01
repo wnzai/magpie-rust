@@ -4322,9 +4322,11 @@ fn failed_attempt_usage(mut response: reqwest::Response, path: &str) -> usage::T
     }
 }
 
-enum ValidatedJson {
+enum CheckedBody {
     Reply(Bytes, Value),
-    RequestError(Bytes),
+    RequestError(Bytes, usage::Tokens),
+    Stream(reqwest::Response, decompress::Decoding),
+    Failure(&'static str, usage::Tokens),
 }
 
 async fn read_validated_json_body(
@@ -4338,22 +4340,102 @@ async fn read_validated_json_body(
     Ok((bytes, parsed))
 }
 
-async fn read_upstream_json(
+async fn check_upstream_body(
     response: reqwest::Response,
     decoding: decompress::Decoding,
     idle_timeout: Duration,
-) -> Result<ValidatedJson, &'static str> {
+    path: &str,
+    sse: bool,
+) -> CheckedBody {
+    let mut tokens = usage::Tokens::from_headers(response.headers());
+    if sse {
+        return check_first_sse(response, decoding, idle_timeout, path, tokens).await;
+    }
     let inspect = response.status() == StatusCode::OK;
     let (bytes, parsed) =
-        read_validated_json_body(response, decoding, MAX_JSON_BODY_BYTES, idle_timeout).await?;
+        match read_validated_json_body(response, decoding, MAX_JSON_BODY_BYTES, idle_timeout).await
+        {
+            Ok(body) => body,
+            Err(reason) => return CheckedBody::Failure(reason, tokens.incomplete()),
+        };
     if inspect && let Some(status) = routes::wrapped_error_status(&parsed) {
+        let body = usage::Tokens::from_failed_json(path, &bytes).unwrap_or_default();
         return if status == StatusCode::BAD_REQUEST {
-            Ok(ValidatedJson::RequestError(bytes))
+            CheckedBody::RequestError(bytes, body)
         } else {
-            Err("upstream_error_in_200")
+            tokens.update(body);
+            CheckedBody::Failure("upstream_error_in_200", tokens)
         };
     }
-    Ok(ValidatedJson::Reply(bytes, parsed))
+    CheckedBody::Reply(bytes, parsed)
+}
+
+// Only the first complete event can reject an attempt before downstream
+// headers commit. Replay every byte on ordinary output, timeout or truncation.
+async fn check_first_sse(
+    response: reqwest::Response,
+    decoding: decompress::Decoding,
+    idle_timeout: Duration,
+    path: &str,
+    mut tokens: usage::Tokens,
+) -> CheckedBody {
+    let mut rebuilt = axum::http::Response::builder()
+        .status(response.status())
+        .version(response.version());
+    *rebuilt.headers_mut().unwrap() = response.headers().clone();
+    let mut stream = Box::pin(decoding.stream(
+        response,
+        idle_timeout,
+        Some(decompress::MAX_SSE_DECOMPRESSED_BYTES),
+    ));
+    let deadline = tokio::time::Instant::now() + idle_timeout.min(Duration::from_secs(1));
+    let mut prefix = Vec::new();
+    let mut tail = None;
+    let mut line_empty = true;
+    let mut cr = false;
+    'probe: while prefix.len() < routes::MAX_ERROR_PEEK_BYTES {
+        let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(err))) => {
+                tail = Some(Err(err));
+                break;
+            }
+            _ => break,
+        };
+        for (i, &byte) in chunk.iter().enumerate() {
+            prefix.push(byte);
+            let newline = matches!(byte, b'\r' | b'\n');
+            if newline && line_empty && !(cr && byte == b'\n') {
+                if let Some(data) = bridge::extract_sse_data(&prefix)
+                    && let Ok(value) = serde_json::from_str::<Value>(&data)
+                    && routes::wrapped_error_status(&value) == Some(StatusCode::BAD_GATEWAY)
+                {
+                    if let Some(body) = usage::Tokens::from_failed_json(path, data.as_bytes()) {
+                        tokens.update(body);
+                    }
+                    return CheckedBody::Failure("upstream_error_in_200", tokens);
+                }
+                tail = Some(Ok(chunk.slice(i + 1..)));
+                break 'probe;
+            }
+            cr = byte == b'\r';
+            line_empty = newline;
+            if prefix.len() == routes::MAX_ERROR_PEEK_BYTES {
+                tail = Some(Ok(chunk.slice(i + 1..)));
+                break 'probe;
+            }
+        }
+    }
+    let chunks = futures_util::stream::iter([Ok(Bytes::from(prefix))])
+        .chain(futures_util::stream::iter(tail))
+        .chain(stream);
+    let mut response: reqwest::Response = rebuilt
+        .body(reqwest::Body::wrap_stream(chunks))
+        .unwrap()
+        .into();
+    // prepare already removed the content coding before the probe.
+    let identity = decompress::prepare(response.headers_mut(), false, true).expect("decoded SSE");
+    CheckedBody::Stream(response, identity)
 }
 
 fn observability_provider_key(
@@ -7112,7 +7194,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             &failover_diag_headers,
                         );
                     }
-                    let decoding = decoding.expect("failed decoding handled above");
+                    let mut decoding = decoding.expect("failed decoding handled above");
                     let should_validate_json = !resp_no_body
                         && !resp_is_sse
                         && !resp_codex_collect
@@ -7121,29 +7203,40 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             || (cand_mode.is_some()
                                 && resp_status == StatusCode::OK
                                 && !prepared[idx].streaming));
-                    if should_validate_json {
+                    if should_validate_json
+                        || (resp_is_sse
+                            && !resp_no_body
+                            && resp_status == StatusCode::OK
+                            && next_meta.is_some())
+                    {
                         let resp_headers = response.headers().clone();
-                        match read_upstream_json(
+                        match check_upstream_body(
                             response,
                             decoding,
                             Duration::from_secs(timeout_secs),
+                            &cand_path,
+                            resp_is_sse,
                         )
                         .await
                         {
-                            Ok(ValidatedJson::RequestError(bytes)) => {
+                            CheckedBody::Stream(upstream, decoder) => {
+                                response = upstream;
+                                decoding = decoder;
+                            }
+                            CheckedBody::RequestError(bytes, upstream_tokens) => {
                                 break (
                                     UpstreamOutcome::BufferedJson {
                                         status: StatusCode::BAD_REQUEST,
                                         headers: resp_headers,
                                         bytes,
                                         completed_response: None,
-                                        upstream_tokens: usage::Tokens::default(),
+                                        upstream_tokens,
                                     },
                                     idx,
                                     cand_ctx,
                                 );
                             }
-                            Ok(ValidatedJson::Reply(raw_bytes, parsed_val)) => {
+                            CheckedBody::Reply(raw_bytes, parsed_val) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = cand_mode {
                                     let invalid_field =
@@ -7293,7 +7386,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     cand_ctx,
                                 );
                             }
-                            Err(reason) => {
+                            CheckedBody::Failure(reason, tokens) => {
                                 if let Some((ref next_provider, next_key_slot, ref next_target)) =
                                     next_meta
                                     && (allow_5xx_replay || is_safe_unprocessed_failover(reason))
@@ -7309,11 +7402,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                         );
                                     }
                                     did_failover = true;
-                                    state.usage_ledger.record_failover_usage(
-                                        &cand_ctx,
-                                        502,
-                                        usage::Tokens::from_headers(&resp_headers).incomplete(),
-                                    );
+                                    state
+                                        .usage_ledger
+                                        .record_failover_usage(&cand_ctx, 502, tokens);
                                     let from_label = match cand_key_slot {
                                         Some((slot, total)) if next_is_same_provider_key => {
                                             format!("{cand_provider_name}#key{slot}/{total}")
@@ -7359,7 +7450,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 return record_upstream_body_failure(
                                     &state,
-                                    usage::Tokens::from_headers(&resp_headers).incomplete(),
+                                    tokens,
                                     &parts.method,
                                     route,
                                     estimate,
@@ -8206,7 +8297,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             &failover_diag_headers,
                         );
                     }
-                    let decoding = decoding.expect("failed decoding handled above");
+                    let mut decoding = decoding.expect("failed decoding handled above");
                     let should_validate_json = !resp_no_body
                         && !resp_is_sse
                         && resp_status.is_success()
@@ -8214,7 +8305,12 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             || (active_mode.is_some()
                                 && resp_status == StatusCode::OK
                                 && !active_streaming));
-                    if should_validate_json {
+                    if should_validate_json
+                        || (resp_is_sse
+                            && !resp_no_body
+                            && resp_status == StatusCode::OK
+                            && next.is_some())
+                    {
                         let resp_headers = response.headers().clone();
                         let origin = target.origin().ascii_serialization();
                         let legacy_ctx = || ledger::RecordContext {
@@ -8235,26 +8331,32 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                             ),
                             ttfb_ms: None,
                         };
-                        match read_upstream_json(
+                        match check_upstream_body(
                             response,
                             decoding,
                             Duration::from_secs(timeout_secs),
+                            req_path,
+                            resp_is_sse,
                         )
                         .await
                         {
-                            Ok(ValidatedJson::RequestError(bytes)) => {
+                            CheckedBody::Stream(upstream, decoder) => {
+                                response = upstream;
+                                decoding = decoder;
+                            }
+                            CheckedBody::RequestError(bytes, upstream_tokens) => {
                                 break (
                                     UpstreamOutcome::BufferedJson {
                                         status: StatusCode::BAD_REQUEST,
                                         headers: resp_headers,
                                         bytes,
                                         completed_response: None,
-                                        upstream_tokens: usage::Tokens::default(),
+                                        upstream_tokens,
                                     },
                                     origin,
                                 );
                             }
-                            Ok(ValidatedJson::Reply(raw_bytes, parsed_val)) => {
+                            CheckedBody::Reply(raw_bytes, parsed_val) => {
                                 let upstream_tokens = usage::Tokens::from_json(&parsed_val);
                                 if let Some(mode) = active_mode {
                                     let invalid_field =
@@ -8372,7 +8474,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     origin,
                                 );
                             }
-                            Err(reason) => {
+                            CheckedBody::Failure(reason, tokens) => {
                                 if let Some(next) =
                                     next.filter(|_| replay || is_safe_unprocessed_failover(reason))
                                 {
@@ -8382,7 +8484,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                     state.usage_ledger.record_failover_usage(
                                         &legacy_ctx(),
                                         502,
-                                        usage::Tokens::from_headers(&resp_headers).incomplete(),
+                                        tokens,
                                     );
                                     routes::History::change(&state.history, target, next, reason);
                                     match next_usable.unwrap().0 {
@@ -8405,7 +8507,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                                 }
                                 return record_upstream_body_failure(
                                     &state,
-                                    usage::Tokens::from_headers(&resp_headers).incomplete(),
+                                    tokens,
                                     &parts.method,
                                     route,
                                     estimate,
