@@ -13,9 +13,14 @@
 //!    - Direct Responses SSE passthrough (stateful lifecycle validator hot path)
 //!    - Cross-protocol SSE translation (Messages<->Chat, Responses<->Messages)
 //!    - Privacy-enabled SSE redaction + streaming restoration
+//!    - Mixed JSON + SSE (Run 28): half non-streaming Chat JSON, half streaming SSE
 //! 3. Concurrent `/api/status` polling during load, peak gateway RSS (MiB),
 //!    and exact usage-ledger accounting verification (`requests`, `input_tokens`,
 //!    `output_tokens`, `disk_synced`, `dropped_events`).
+//!
+//! `MAGPIE_BENCH_BIN=<path>` runs the harness against another binary.
+//! `MAGPIE_BENCH_SCALE=<n>` multiplies each scenario's request count (default 1)
+//! so A/B runs last long enough for stable percentiles.
 
 use std::{
     fs,
@@ -51,8 +56,14 @@ const INPUT_TOKENS_PER_REQ: u64 = 120;
 const OUTPUT_TOKENS_PER_REQ: u64 = 40;
 const DELTA_CHUNKS: usize = 50;
 
+/// `MAGPIE_BENCH_BIN` benchmarks another build (for example an `origin/main`
+/// baseline) with the same harness; the default is this crate's binary.
 fn magpie_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_magpie-rust")
+    static BIN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::env::var("MAGPIE_BENCH_BIN")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_magpie-rust").to_owned())
+    });
+    &BIN
 }
 
 fn clean_tokio_cmd(home: &Path) -> Command {
@@ -128,6 +139,7 @@ struct MockPayloads {
     chat_chunks: Vec<Bytes>,
     messages_chunks: Vec<Bytes>,
     responses_chunks: Vec<Bytes>,
+    chat_json: Bytes,
     chat_events_per_req: usize,
     messages_events_per_req: usize,
     responses_events_per_req: usize,
@@ -215,8 +227,14 @@ impl MockPayloads {
         let chat_events_per_req = chat_chunks.len();
         let messages_events_per_req = messages_chunks.len();
         let responses_events_per_req = responses_chunks.len();
+        let chat_json = Bytes::from(format!(
+            "{{\"id\":\"chatcmpl_bench\",\"object\":\"chat.completion\",\"created\":1735000000,\"model\":\"gpt-4o\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{INPUT_TOKENS_PER_REQ},\"completion_tokens\":{OUTPUT_TOKENS_PER_REQ},\"total_tokens\":{}}}}}",
+            "json payload text ".repeat(DELTA_CHUNKS),
+            INPUT_TOKENS_PER_REQ + OUTPUT_TOKENS_PER_REQ
+        ));
         Self {
             chat_chunks,
+            chat_json,
             messages_chunks,
             responses_chunks,
             chat_events_per_req,
@@ -268,6 +286,14 @@ async fn start_mock_upstream(payloads: Arc<MockPayloads>) -> SocketAddr {
                             "data: {{\"id\":\"chatcmpl_bench\",\"object\":\"chat.completion.chunk\",\"created\":1735000000,\"model\":\"gpt-4o\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{b} ok\"}},\"finish_reason\":null}}]}}\n\n"
                         ));
                         return sse_response(chunks);
+                    }
+                    if !body.windows(14).any(|w| w == b"\"stream\":true") {
+                        return (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            p.chat_json.clone(),
+                        )
+                            .into_response();
                     }
                     sse_response(p.chat_chunks.clone())
                 }
@@ -404,6 +430,7 @@ enum ScenarioKind {
     DirectResponses,
     BridgeMixed,
     PrivacyMixed,
+    JsonSseMixed,
 }
 
 impl ScenarioKind {
@@ -413,6 +440,7 @@ impl ScenarioKind {
             Self::DirectResponses => "direct_responses_sse",
             Self::BridgeMixed => "bridge_sse_mixed",
             Self::PrivacyMixed => "privacy_sse_mixed",
+            Self::JsonSseMixed => "json_sse_mixed",
         }
     }
 }
@@ -425,6 +453,7 @@ struct ScenarioStats {
     elapsed_s: f64,
     req_per_s: f64,
     chunks_per_s: f64,
+    mib_per_s: f64,
     ttfb_p50_ms: f64,
     ttfb_p95_ms: f64,
     ttfb_p99_ms: f64,
@@ -538,6 +567,42 @@ fn build_request(
                 })
                 .to_string(),
                 payloads.responses_events_per_req,
+                None,
+            ),
+        },
+        ScenarioKind::JsonSseMixed => match idx % 4 {
+            0 | 2 => (
+                "/v1/chat/completions",
+                json!({
+                    "model": "gpt-4o",
+                    "messages": [{"role": "user", "content": format!("bench json {idx}")}]
+                })
+                .to_string(),
+                1,
+                None,
+            ),
+            1 => (
+                "/v1/chat/completions",
+                json!({
+                    "model": "gpt-4o",
+                    "stream": true,
+                    "stream_options": { "include_usage": true },
+                    "messages": [{"role": "user", "content": format!("bench json-mix chat {idx}")}]
+                })
+                .to_string(),
+                payloads.chat_events_per_req,
+                None,
+            ),
+            _ => (
+                "/v1/messages",
+                json!({
+                    "model": "claude-sonnet-4-20250514",
+                    "max_tokens": 128,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": format!("bench json-mix msg {idx}")}]
+                })
+                .to_string(),
+                payloads.messages_events_per_req,
                 None,
             ),
         },
@@ -703,8 +768,10 @@ async fn run_scenario(
             let mut stream = resp.bytes_stream();
             let mut ttfb_ms: Option<f64> = None;
             let mut full_buf = Vec::with_capacity(4096);
+            let mut body_bytes = 0usize;
             while let Some(item) = stream.next().await {
                 let bytes = item.unwrap();
+                body_bytes += bytes.len();
                 if !bytes.is_empty() && ttfb_ms.is_none() {
                     ttfb_ms = Some(req_t0.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -717,18 +784,25 @@ async fn run_scenario(
                 let text = std::str::from_utf8(&full_buf).unwrap();
                 assert!(text.contains(secret), "privacy restore missing secret");
             }
-            (ttfb_ms.unwrap_or(total_ms), total_ms, chunks_count)
+            (
+                ttfb_ms.unwrap_or(total_ms),
+                total_ms,
+                chunks_count,
+                body_bytes,
+            )
         }));
     }
 
     let mut ttfbs = Vec::with_capacity(total_requests);
     let mut totals = Vec::with_capacity(total_requests);
     let mut total_chunks = 0usize;
+    let mut total_bytes = 0usize;
     for h in handles {
-        let (ttfb, total, chunks) = h.await.unwrap();
+        let (ttfb, total, chunks, bytes) = h.await.unwrap();
         ttfbs.push(ttfb);
         totals.push(total);
         total_chunks += chunks;
+        total_bytes += bytes;
     }
     let elapsed_s = t_start.elapsed().as_secs_f64();
 
@@ -795,6 +869,7 @@ async fn run_scenario(
         elapsed_s,
         req_per_s: total_requests as f64 / elapsed_s,
         chunks_per_s: total_chunks as f64 / elapsed_s,
+        mib_per_s: total_bytes as f64 / elapsed_s / (1024.0 * 1024.0),
         ttfb_p50_ms: percentile_ms(&ttfbs, 0.50),
         ttfb_p95_ms: percentile_ms(&ttfbs, 0.95),
         ttfb_p99_ms: percentile_ms(&ttfbs, 0.99),
@@ -867,36 +942,45 @@ async fn hotpath_release_benchmark() {
         (ScenarioKind::BridgeMixed, 100usize, 2400usize),
         (ScenarioKind::PrivacyMixed, 50usize, 1500usize),
         (ScenarioKind::PrivacyMixed, 100usize, 2400usize),
+        (ScenarioKind::JsonSseMixed, 50usize, 1500usize),
+        (ScenarioKind::JsonSseMixed, 100usize, 2400usize),
     ];
+    let scale: usize = std::env::var("MAGPIE_BENCH_SCALE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
 
     let mut results = Vec::with_capacity(plan.len());
     for (kind, conc, reqs) in plan {
-        let stats = run_scenario(kind, conc, reqs, upstream, Arc::clone(&payloads)).await;
+        let stats = run_scenario(kind, conc, reqs * scale, upstream, Arc::clone(&payloads)).await;
         results.push(stats);
     }
 
     println!(
-        "\n{:<22} {:>4} {:>5} {:>8} {:>10} {:>19} {:>19} {:>8} {:>13} {:>6}",
+        "\n{:<22} {:>4} {:>5} {:>8} {:>10} {:>7} {:>19} {:>19} {:>8} {:>13} {:>6}",
         "scenario",
         "conc",
         "reqs",
         "req/s",
         "chunks/s",
+        "MiB/s",
         "ttfb p50/p95/p99ms",
         "tot  p50/p95/p99ms",
         "rss MiB",
         "status p50/99",
         "ledger"
     );
-    println!("{}", "-".repeat(126));
+    println!("{}", "-".repeat(134));
     for r in &results {
         println!(
-            "{:<22} {:>4} {:>5} {:>8.1} {:>10.0} {:>5.2}/{:>5.2}/{:>6.2} {:>5.2}/{:>5.2}/{:>6.2} {:>8.2} {:>5.2}/{:>6.2} ({:>2}) {:>6}",
+            "{:<22} {:>4} {:>5} {:>8.1} {:>10.0} {:>7.2} {:>5.2}/{:>5.2}/{:>6.2} {:>5.2}/{:>5.2}/{:>6.2} {:>8.2} {:>5.2}/{:>6.2} ({:>2}) {:>6}",
             r.name,
             r.concurrency,
             r.requests,
             r.req_per_s,
             r.chunks_per_s,
+            r.mib_per_s,
             r.ttfb_p50_ms,
             r.ttfb_p95_ms,
             r.ttfb_p99_ms,
@@ -926,6 +1010,7 @@ async fn hotpath_release_benchmark() {
             "elapsed_s": (r.elapsed_s * 1000.0).round() / 1000.0,
             "req_per_s": (r.req_per_s * 10.0).round() / 10.0,
             "chunks_per_s": r.chunks_per_s.round(),
+            "mib_per_s": (r.mib_per_s * 100.0).round() / 100.0,
             "ttfb_p50_ms": (r.ttfb_p50_ms * 100.0).round() / 100.0,
             "ttfb_p95_ms": (r.ttfb_p95_ms * 100.0).round() / 100.0,
             "ttfb_p99_ms": (r.ttfb_p99_ms * 100.0).round() / 100.0,

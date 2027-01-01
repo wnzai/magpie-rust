@@ -490,6 +490,751 @@ pub struct Report {
     failed: bool,
 }
 
+// ---------- Zero-DOM content-delta scanner ----------
+//
+// `inspect_content_delta` runs for every streamed chunk. Building a
+// `serde_json::Value` for each `data:` payload allocated a map, a key string,
+// and a value string for every field only to read a few string lengths. This
+// scanner reads the same fields straight from the payload and gives up
+// (`Scan::Dom`) on any shape where it could disagree with
+// `content_chars_from_value`, so callers fall back to the DOM path.
+
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+
+use crate::sse::{Key, StrictIgnored};
+
+/// Result of scanning one JSON payload without building a DOM.
+#[derive(Debug, PartialEq, Eq)]
+enum Scan {
+    /// Same meaning as `content_chars_from_value` on the parsed value.
+    Chars(Option<usize>),
+    /// Valid JSON whose shape the scanner does not reproduce exactly.
+    Dom,
+}
+
+/// Any JSON value. Records the byte length of a string, consumes anything else
+/// with the same strict validation as `serde_json::Value`.
+struct StrLen(Option<usize>);
+
+impl<'de> de::Deserialize<'de> for StrLen {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrLen;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<StrLen, E> {
+                Ok(StrLen(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<StrLen, E> {
+                Ok(StrLen(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<StrLen, E> {
+                Ok(StrLen(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<StrLen, E> {
+                Ok(StrLen(None))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<StrLen, E> {
+                if v.is_finite() {
+                    Ok(StrLen(None))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, v: &str) -> Result<StrLen, E> {
+                Ok(StrLen(Some(v.len())))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<StrLen, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(StrLen(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StrLen, A::Error> {
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
+                Ok(StrLen(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Sums the string lengths of `fields` inside a JSON object. `None` means the
+/// value was not an object. `dup` is set when a summed key repeats, because
+/// `serde_json::Map` keeps only the last duplicate.
+#[derive(Clone, Copy)]
+struct FieldSum<'a> {
+    fields: &'a [&'a str],
+}
+
+#[derive(Default)]
+struct Summed {
+    object: bool,
+    chars: usize,
+    dup: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for FieldSum<'_> {
+    type Value = Summed;
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Summed, D::Error> {
+        struct V<'a>(&'a [&'a str]);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = Summed;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Summed, A::Error> {
+                let mut out = Summed {
+                    object: true,
+                    ..Summed::default()
+                };
+                let mut seen = 0u32;
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    match self.0.iter().position(|f| *f == key.as_ref()) {
+                        Some(i) => {
+                            out.dup |= seen & (1 << i) != 0;
+                            seen |= 1 << i;
+                            let len = map.next_value::<StrLen>()?.0.unwrap_or(0);
+                            out.chars = out.chars.saturating_add(len);
+                        }
+                        None => {
+                            map.next_value::<StrictIgnored>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Summed, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(Summed::default())
+            }
+            fn visit_unit<E>(self) -> Result<Summed, E> {
+                Ok(Summed::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Summed, E> {
+                Ok(Summed::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Summed, E> {
+                Ok(Summed::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Summed, E> {
+                Ok(Summed::default())
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Summed, E> {
+                if v.is_finite() {
+                    Ok(Summed::default())
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Summed, E> {
+                Ok(Summed::default())
+            }
+        }
+        deserializer.deserialize_any(V(self.fields))
+    }
+}
+
+const FUNCTION_FIELDS: &[&str] = &["name", "arguments"];
+const CHAT_DELTA_FIELDS: &[&str] = &["content", "reasoning_content", "reasoning", "refusal"];
+const BLOCK_DELTA_FIELDS: &[&str] = &["text", "thinking", "partial_json"];
+
+/// Object whose `function` member is summed over `name`/`arguments`.
+struct ToolCall(usize, bool);
+
+impl<'de> de::Deserialize<'de> for ToolCall {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Nested(s) = Nested::deserialize(deserializer, "function", FUNCTION_FIELDS)?;
+        Ok(ToolCall(s.chars, s.dup))
+    }
+}
+
+/// `{ <outer>: { fields... } }`, tolerating any other shape as zero.
+struct Nested(Summed);
+
+impl Nested {
+    fn deserialize<'de, D: de::Deserializer<'de>>(
+        deserializer: D,
+        outer: &'static str,
+        fields: &'static [&'static str],
+    ) -> Result<Self, D::Error> {
+        struct V {
+            outer: &'static str,
+            fields: &'static [&'static str],
+        }
+        impl<'de> Visitor<'de> for V {
+            type Value = Nested;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Nested, A::Error> {
+                let mut out = Summed::default();
+                let mut seen = false;
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    if key.as_ref() == self.outer {
+                        let s = map.next_value_seed(FieldSum {
+                            fields: self.fields,
+                        })?;
+                        out.dup |= seen || s.dup;
+                        seen = true;
+                        out.chars = if s.object { s.chars } else { 0 };
+                    } else {
+                        map.next_value::<StrictIgnored>()?;
+                    }
+                }
+                Ok(Nested(out))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Nested, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(Nested(Summed::default()))
+            }
+            fn visit_unit<E>(self) -> Result<Nested, E> {
+                Ok(Nested(Summed::default()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Nested, E> {
+                Ok(Nested(Summed::default()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Nested, E> {
+                Ok(Nested(Summed::default()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Nested, E> {
+                Ok(Nested(Summed::default()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Nested, E> {
+                if v.is_finite() {
+                    Ok(Nested(Summed::default()))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Nested, E> {
+                Ok(Nested(Summed::default()))
+            }
+        }
+        deserializer.deserialize_any(V { outer, fields })
+    }
+}
+
+/// Sums an array of elements; non-arrays count as zero.
+struct SumArray<T>(usize, bool, std::marker::PhantomData<T>);
+
+trait Summable {
+    fn parts(&self) -> (usize, bool);
+}
+
+impl Summable for ToolCall {
+    fn parts(&self) -> (usize, bool) {
+        (self.0, self.1)
+    }
+}
+
+impl<'de, T: de::Deserialize<'de> + Summable> de::Deserialize<'de> for SumArray<T> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: de::Deserialize<'de> + Summable> Visitor<'de> for V<T> {
+            type Value = SumArray<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let (mut chars, mut dom) = (0usize, false);
+                while let Some(item) = seq.next_element::<T>()? {
+                    let (c, d) = item.parts();
+                    chars = chars.saturating_add(c);
+                    dom |= d;
+                }
+                Ok(SumArray(chars, dom, std::marker::PhantomData))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
+                Ok(SumArray(0, false, std::marker::PhantomData))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(SumArray(0, false, std::marker::PhantomData))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(SumArray(0, false, std::marker::PhantomData))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(SumArray(0, false, std::marker::PhantomData))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(SumArray(0, false, std::marker::PhantomData))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v.is_finite() {
+                    Ok(SumArray(0, false, std::marker::PhantomData))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(SumArray(0, false, std::marker::PhantomData))
+            }
+        }
+        deserializer.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+/// A Chat `delta` (streaming) or `message` (non-streaming) object. `chars`
+/// covers the text fields and `tool_calls`; `function_call` is kept apart in
+/// `fc` because only the `delta` shape counts it.
+struct ChatDelta {
+    object: bool,
+    chars: usize,
+    fc: usize,
+    dom: bool,
+}
+
+impl<'de> de::Deserialize<'de> for ChatDelta {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ChatDelta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ChatDelta, A::Error> {
+                let mut out = ChatDelta {
+                    object: true,
+                    chars: 0,
+                    fc: 0,
+                    dom: false,
+                };
+                let mut seen = 0u32;
+                let mut mark = |bit: u32, dom: &mut bool| {
+                    *dom |= seen & bit != 0;
+                    seen |= bit;
+                };
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    let key = key.as_ref();
+                    if let Some(i) = CHAT_DELTA_FIELDS.iter().position(|f| *f == key) {
+                        mark(1 << i, &mut out.dom);
+                        let len = map.next_value::<StrLen>()?.0.unwrap_or(0);
+                        out.chars = out.chars.saturating_add(len);
+                    } else if key == "tool_calls" {
+                        mark(1 << 8, &mut out.dom);
+                        let s = map.next_value::<SumArray<ToolCall>>()?;
+                        out.chars = out.chars.saturating_add(s.0);
+                        out.dom |= s.1;
+                    } else if key == "function_call" {
+                        mark(1 << 9, &mut out.dom);
+                        let s = map.next_value_seed(FieldSum {
+                            fields: FUNCTION_FIELDS,
+                        })?;
+                        out.fc = s.chars;
+                        out.dom |= s.dup;
+                    } else {
+                        map.next_value::<StrictIgnored>()?;
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ChatDelta, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(ChatDelta::none())
+            }
+            fn visit_unit<E>(self) -> Result<ChatDelta, E> {
+                Ok(ChatDelta::none())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ChatDelta, E> {
+                Ok(ChatDelta::none())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ChatDelta, E> {
+                Ok(ChatDelta::none())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ChatDelta, E> {
+                Ok(ChatDelta::none())
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<ChatDelta, E> {
+                if v.is_finite() {
+                    Ok(ChatDelta::none())
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<ChatDelta, E> {
+                Ok(ChatDelta::none())
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl ChatDelta {
+    fn none() -> Self {
+        Self {
+            object: false,
+            chars: 0,
+            fc: 0,
+            dom: false,
+        }
+    }
+}
+
+/// One `choices[]` element. An object `delta` wins over `message`, as in
+/// `content_chars_from_value`; a repeated member defers to the DOM path.
+struct Choice(usize, bool);
+
+impl<'de> de::Deserialize<'de> for Choice {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Choice;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Choice, A::Error> {
+                let (mut delta, mut message) = (None::<ChatDelta>, None::<ChatDelta>);
+                let mut dup = false;
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    let slot = match key.as_ref() {
+                        "delta" => &mut delta,
+                        "message" => &mut message,
+                        _ => {
+                            map.next_value::<StrictIgnored>()?;
+                            continue;
+                        }
+                    };
+                    dup |= slot.is_some();
+                    *slot = Some(map.next_value::<ChatDelta>()?);
+                }
+                if dup {
+                    return Ok(Choice(0, true));
+                }
+                Ok(match (delta, message) {
+                    (Some(d), _) if d.object => Choice(d.chars.saturating_add(d.fc), d.dom),
+                    (_, Some(m)) if m.object => Choice(m.chars, m.dom),
+                    _ => Choice(0, false),
+                })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Choice, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(Choice(0, false))
+            }
+            fn visit_unit<E>(self) -> Result<Choice, E> {
+                Ok(Choice(0, false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Choice, E> {
+                Ok(Choice(0, false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Choice, E> {
+                Ok(Choice(0, false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Choice, E> {
+                Ok(Choice(0, false))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Choice, E> {
+                if v.is_finite() {
+                    Ok(Choice(0, false))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Choice, E> {
+                Ok(Choice(0, false))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Top-level `choices`: `Some` only when it is an array.
+struct Choices(Option<(usize, bool)>);
+
+impl<'de> de::Deserialize<'de> for Choices {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Choices;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Choices, A::Error> {
+                let (mut chars, mut dom) = (0usize, false);
+                while let Some(c) = seq.next_element::<Choice>()? {
+                    chars = chars.saturating_add(c.0);
+                    dom |= c.1;
+                }
+                Ok(Choices(Some((chars, dom))))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Choices, A::Error> {
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
+                Ok(Choices(None))
+            }
+            fn visit_unit<E>(self) -> Result<Choices, E> {
+                Ok(Choices(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Choices, E> {
+                Ok(Choices(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Choices, E> {
+                Ok(Choices(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Choices, E> {
+                Ok(Choices(None))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Choices, E> {
+                if v.is_finite() {
+                    Ok(Choices(None))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Choices, E> {
+                Ok(Choices(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Top-level `delta`: a string (Responses) or an object (Anthropic blocks).
+enum TopDelta {
+    Str(usize),
+    Obj(usize, bool),
+    Other,
+}
+
+impl<'de> de::Deserialize<'de> for TopDelta {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TopDelta;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<TopDelta, E> {
+                Ok(TopDelta::Str(v.len()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TopDelta, A::Error> {
+                let mut chars = 0usize;
+                let mut seen = 0u32;
+                let mut dup = false;
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    match BLOCK_DELTA_FIELDS.iter().position(|f| *f == key.as_ref()) {
+                        Some(i) => {
+                            dup |= seen & (1 << i) != 0;
+                            seen |= 1 << i;
+                            let len = map.next_value::<StrLen>()?.0.unwrap_or(0);
+                            chars = chars.saturating_add(len);
+                        }
+                        None => {
+                            map.next_value::<StrictIgnored>()?;
+                        }
+                    }
+                }
+                Ok(TopDelta::Obj(chars, dup))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TopDelta, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(TopDelta::Other)
+            }
+            fn visit_unit<E>(self) -> Result<TopDelta, E> {
+                Ok(TopDelta::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<TopDelta, E> {
+                Ok(TopDelta::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<TopDelta, E> {
+                Ok(TopDelta::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<TopDelta, E> {
+                Ok(TopDelta::Other)
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<TopDelta, E> {
+                if v.is_finite() {
+                    Ok(TopDelta::Other)
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Top-level `type`, borrowed when unescaped.
+struct TypeStr<'de>(Option<std::borrow::Cow<'de, str>>);
+
+impl<'de> de::Deserialize<'de> for TypeStr<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TypeStr<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<TypeStr<'de>, E> {
+                Ok(TypeStr(Some(std::borrow::Cow::Borrowed(v))))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<TypeStr<'de>, E> {
+                Ok(TypeStr(Some(std::borrow::Cow::Owned(v.to_owned()))))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TypeStr<'de>, A::Error> {
+                while map.next_entry::<StrictIgnored, StrictIgnored>()?.is_some() {}
+                Ok(TypeStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TypeStr<'de>, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(TypeStr(None))
+            }
+            fn visit_unit<E>(self) -> Result<TypeStr<'de>, E> {
+                Ok(TypeStr(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<TypeStr<'de>, E> {
+                Ok(TypeStr(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<TypeStr<'de>, E> {
+                Ok(TypeStr(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<TypeStr<'de>, E> {
+                Ok(TypeStr(None))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<TypeStr<'de>, E> {
+                if v.is_finite() {
+                    Ok(TypeStr(None))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl<'de> de::Deserialize<'de> for Scan {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Scan;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Scan, A::Error> {
+                let mut choices: Option<(usize, bool)> = None;
+                let mut kind: Option<std::borrow::Cow<'de, str>> = None;
+                let mut delta = TopDelta::Other;
+                let (mut seen_choices, mut seen_type, mut seen_delta) = (false, false, false);
+                let mut dup = false;
+                let mut other_shape = false;
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    match key.as_ref() {
+                        "choices" => {
+                            dup |= seen_choices;
+                            seen_choices = true;
+                            choices = map.next_value::<Choices>()?.0;
+                        }
+                        "type" => {
+                            dup |= seen_type;
+                            seen_type = true;
+                            kind = map.next_value::<TypeStr<'de>>()?.0;
+                        }
+                        "delta" => {
+                            dup |= seen_delta;
+                            seen_delta = true;
+                            delta = map.next_value::<TopDelta>()?;
+                        }
+                        "object" | "candidates" => {
+                            other_shape = true;
+                            map.next_value::<StrictIgnored>()?;
+                        }
+                        _ => {
+                            map.next_value::<StrictIgnored>()?;
+                        }
+                    }
+                }
+                if dup {
+                    return Ok(Scan::Dom);
+                }
+                if let Some((chars, dom)) = choices {
+                    return Ok(if dom {
+                        Scan::Dom
+                    } else {
+                        Scan::Chars(Some(chars))
+                    });
+                }
+                if let Some(ty) = kind.as_deref() {
+                    match ty {
+                        "content_block_delta" => {
+                            return Ok(match delta {
+                                TopDelta::Obj(_, true) => Scan::Dom,
+                                TopDelta::Obj(chars, false) => Scan::Chars(Some(chars)),
+                                _ => Scan::Chars(Some(0)),
+                            });
+                        }
+                        "message_start"
+                        | "content_block_start"
+                        | "content_block_stop"
+                        | "message_delta"
+                        | "message_stop"
+                        | "ping" => {
+                            return Ok(Scan::Chars(Some(0)));
+                        }
+                        "response.output_text.delta"
+                        | "response.reasoning_summary_text.delta"
+                        | "response.reasoning_text.delta"
+                        | "response.function_call_arguments.delta"
+                        | "response.refusal.delta" => {
+                            return Ok(Scan::Chars(Some(match delta {
+                                TopDelta::Str(n) => n,
+                                _ => 0,
+                            })));
+                        }
+                        t if t.starts_with("response.") => return Ok(Scan::Chars(Some(0))),
+                        "message" => return Ok(Scan::Dom),
+                        _ => {}
+                    }
+                }
+                Ok(if other_shape {
+                    Scan::Dom
+                } else {
+                    Scan::Chars(None)
+                })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Scan, A::Error> {
+                while seq.next_element::<StrictIgnored>()?.is_some() {}
+                Ok(Scan::Chars(None))
+            }
+            fn visit_unit<E>(self) -> Result<Scan, E> {
+                Ok(Scan::Chars(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Scan, E> {
+                Ok(Scan::Chars(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Scan, E> {
+                Ok(Scan::Chars(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Scan, E> {
+                Ok(Scan::Chars(None))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Scan, E> {
+                if v.is_finite() {
+                    Ok(Scan::Chars(None))
+                } else {
+                    Err(E::custom("non-finite JSON number"))
+                }
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Scan, E> {
+                Ok(Scan::Chars(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// `Err(())` when the payload is not valid JSON (the DOM parse would fail);
+/// otherwise exactly `content_chars_from_value(&serde_json::from_str(payload)?)`.
+fn payload_content_chars(payload: &str) -> Result<Option<usize>, ()> {
+    match serde_json::from_str::<Scan>(payload) {
+        Ok(Scan::Chars(chars)) => Ok(chars),
+        Ok(Scan::Dom) => serde_json::from_str::<Value>(payload)
+            .map(|v| content_chars_from_value(&v))
+            .map_err(|_| ()),
+        Err(_) => Err(()),
+    }
+}
+
 /// Extracts real content delta character count from a parsed LLM response/SSE JSON object.
 /// Returns `Some(chars)` when the JSON matches a known LLM protocol shape (`Some(0)` for
 /// metadata-only frames such as OpenAI `delta: {"role":"assistant"}`, Anthropic
@@ -689,8 +1434,8 @@ pub(crate) fn inspect_content_delta(chunk: &Chunk) -> (bool, u64) {
                 if payload.is_empty() || payload == "[DONE]" {
                     continue;
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                    if let Some(chars) = content_chars_from_value(&val) {
+                if let Ok(chars) = payload_content_chars(payload) {
+                    if let Some(chars) = chars {
                         total_chars = total_chars.saturating_add(chars);
                     } else {
                         saw_unrecognized_data = true;
@@ -707,8 +1452,7 @@ pub(crate) fn inspect_content_delta(chunk: &Chunk) -> (bool, u64) {
         }
         // Direct non-streaming JSON body
         if trimmed.starts_with('{')
-            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
-            && let Some(chars) = content_chars_from_value(&val)
+            && let Ok(Some(chars)) = payload_content_chars(trimmed)
         {
             return if chars > 0 {
                 (true, (chars as u64).div_ceil(4).max(1))
@@ -1182,6 +1926,114 @@ mod tests {
         assert_eq!(gem.input(), Some(500));
         assert_eq!(gem.output(), Some(60));
         assert_eq!(gem.cache_read(), Some(400));
+    }
+
+    #[test]
+    fn zero_dom_content_scan_matches_dom_path_on_every_shape() {
+        use super::{content_chars_from_value, payload_content_chars};
+        let cases = [
+            r#"{"choices":[{"index":0,"delta":{"content":"Hello world!"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#,
+            r#"{"choices":[]}"#,
+            r#"{"choices":{"a":1}}"#,
+            r#"{"choices":[1,"x",null,{"delta":"str"}]}"#,
+            r#"{"choices":[{"delta":{"content":null,"reasoning":5}}]}"#,
+            r#"{"choices":[{"delta":{"content":"a","reasoning_content":"bb","reasoning":"ccc","refusal":"dddd"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"p\":1}"}},{"function":"x"},7]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":{"function":{"name":"n"}}}}]}"#,
+            r#"{"choices":[{"delta":{"function_call":{"name":"f","arguments":"xy"}}}]}"#,
+            r#"{"choices":[{"delta":{"function_call":"nope"}}]}"#,
+            r#"{"choices":[{"message":{"content":"full"}}]}"#,
+            r#"{"id":"j","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Grüße","reasoning_content":"r","tool_calls":[{"function":{"name":"f","arguments":"{}"}}],"function_call":{"name":"ignored"}},"finish_reason":"stop"}],"usage":{"prompt_tokens":3}}"#,
+            r#"{"choices":[{"message":"text","delta":null}]}"#,
+            r#"{"choices":[{"message":{"content":"m"},"delta":{"content":"dd"}}]}"#,
+            r#"{"choices":[{"delta":[],"message":{"content":"m"}}]}"#,
+            r#"{"choices":[{"message":{"content":"a"},"message":{"content":"bb"}}]}"#,
+            r#"{"choices":[{"message":{"content":"a","content":"bb"}}]}"#,
+            r#"{"choices":[{"delta":1,"message":{"content":"full"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"a"},"delta":{"content":"bbbb"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"a","content":"bbbb"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"a","name":"bbb"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"a"},"function":{"name":"bbb"}}]}}]}"#,
+            r#"{"choices":[],"choices":[{"delta":{"content":"late"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"café 😀"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"escaped keys"}}]}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Answer"}}"#,
+            r#"{"type":"content_block_delta","delta":{"thinking":"Plan","partial_json":"{}"}}"#,
+            r#"{"type":"content_block_delta","delta":"string"}"#,
+            r#"{"type":"content_block_delta"}"#,
+            r#"{"type":"content_block_delta","delta":{"text":"a","text":"bb"}}"#,
+            r#"{"type":"content_block_delta","delta":{"text":"a"},"delta":{"text":"bb"}}"#,
+            r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1}}}"#,
+            r#"{"type":"ping"}"#,
+            r#"{"type":"response.output_text.delta","delta":"Streamed"}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":{"x":1}}"#,
+            r#"{"type":"response.created","response":{"id":"r"}}"#,
+            r#"{"type":"response.completed","response":{"output":[]}}"#,
+            r#"{"type":"message","content":[{"type":"text","text":"hi"},{"type":"tool_use","input":{"a":1}}]}"#,
+            r#"{"type":"message","content":"not array","object":"response","output":[]}"#,
+            r#"{"type":"error","error":{"message":"x"}}"#,
+            r#"{"type":7,"choices":[{"delta":{"content":"x"}}]}"#,
+            r#"{"type":"ping","type":"content_block_delta","delta":{"text":"abc"}}"#,
+            r#"{"object":"response","output":[{"content":[{"text":"abc"}],"arguments":"de"}]}"#,
+            r#"{"object":"chat.completion.chunk","id":"x"}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"gem"},{"functionCall":{"name":"f"}}]}}]}"#,
+            r#"{"unknown":true}"#,
+            r#"{}"#,
+            r#"[1,2]"#,
+            r#""bare""#,
+            r#"42"#,
+            r#"{"choices":[{"delta":{"content":"x"}}],"extra":[1.5,-2,true,null,{"k":"v"}]}"#,
+            // Invalid JSON that both paths must reject.
+            r#"{"choices":[{"delta":{"content":"truncated"#,
+            r#"{"choices":[{"delta":{"content":"\ud800"}}]}"#,
+            r#"{"choices":[],"n":1e999}"#,
+            r#"{"choices":[]} trailing"#,
+            r#"{"choices":[{"delta":{"content":"a"}}],}"#,
+        ];
+        for payload in cases {
+            let dom = serde_json::from_str::<serde_json::Value>(payload)
+                .map(|v| content_chars_from_value(&v))
+                .map_err(|_| ());
+            assert_eq!(payload_content_chars(payload), dom, "payload: {payload}");
+        }
+    }
+
+    /// Release micro-benchmark of the per-chunk content scan versus the DOM parse it replaced:
+    /// `cargo test --release --lib usage::tests::content_scan_microbench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn content_scan_microbench() {
+        use super::{content_chars_from_value, payload_content_chars};
+        use std::time::Instant;
+        let frames = [
+            r#"{"id":"chatcmpl-bench","object":"chat.completion.chunk","created":1,"model":"gpt-bench","choices":[{"index":0,"delta":{"content":"token chunk text "},"finish_reason":null}]}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"token chunk text "}}"#,
+            r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"token chunk text ","sequence_number":7}"#,
+        ];
+        const N: usize = 300_000;
+        for frame in frames {
+            let mut sink = 0usize;
+            let t = Instant::now();
+            for _ in 0..N {
+                let v: serde_json::Value =
+                    serde_json::from_str(std::hint::black_box(frame)).unwrap();
+                sink += content_chars_from_value(&v).unwrap();
+            }
+            let dom = t.elapsed().as_nanos() as f64 / N as f64;
+            let t = Instant::now();
+            for _ in 0..N {
+                sink += payload_content_chars(std::hint::black_box(frame))
+                    .unwrap()
+                    .unwrap();
+            }
+            let scan = t.elapsed().as_nanos() as f64 / N as f64;
+            println!(
+                "CONTENT_SCAN bytes={} dom_ns={dom:.1} scan_ns={scan:.1} speedup={:.2}x sink={sink}",
+                frame.len(),
+                dom / scan
+            );
+        }
     }
 
     #[test]
