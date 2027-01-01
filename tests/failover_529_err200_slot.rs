@@ -395,8 +395,8 @@ async fn slow_chunks_have_a_deadline_and_replay_the_suffix() {
 }
 
 #[tokio::test]
-async fn sse_error_events_are_not_json_envelopes() {
-    let data = format!("event: error\ndata: {OVER}\n\n");
+async fn sse_errors_after_output_never_replay_the_request() {
+    let data = format!("data: {{\"type\":\"ping\"}}\n\nevent: error\ndata: {OVER}\n\n");
     let expected = data.clone();
     let g = Gateway::start(
         &[A],

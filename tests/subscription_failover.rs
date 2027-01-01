@@ -179,7 +179,7 @@ enum Fault {
     NotFound,
     BadRequest,
     TooLarge,
-    StreamError,
+    WrappedError,
     ToolCut,
     Param422,
     Param422Stream,
@@ -223,7 +223,7 @@ impl Fault {
             Fault::ToolCut => "tool_cut",
             Fault::Param422 => "param_422",
             Fault::Param422Stream => "param_422_stream",
-            Fault::StreamError => "stream_error",
+            Fault::WrappedError => "wrapped_error",
             Fault::PolicyRefusal403 => "policy_403",
             Fault::WrappedRefusal502 => "wrapped_refusal_502",
             Fault::AccountDisabled403 => "account_disabled_403",
@@ -352,7 +352,7 @@ fn fault_response(kind: Kind, fault: Fault) -> Response {
             | Fault::Param422
             | Fault::Param422Stream
             | Fault::ToolCut
-            | Fault::StreamError
+            | Fault::WrappedError
             | Fault::SlowHeaders
             | Fault::Budget422Stream
             | Fault::Bad422Stream
@@ -543,12 +543,25 @@ async fn spawn_subscription(kind: Kind) -> MockUpstream {
                     };
                     (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], Body::from(fragment)).into_response()
                 }
-                Fault::StreamError => (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    Body::from("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"),
-                )
-                    .into_response(),
+                Fault::WrappedError => {
+                    let usage = if path.ends_with("/chat/completions") {
+                        json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10})
+                    } else {
+                        json!({"input_tokens":7,"output_tokens":3})
+                    };
+                    let error = json!({"type":"error","error":{"type":"overloaded_error","message":"busy","code":"mock200"},"usage":usage});
+                    if body["stream"] == true {
+                        let frames = async_stream::stream! {
+                            yield Ok::<_, std::io::Error>("event: error\r\ndata: ".to_owned());
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            yield Ok(format!("{error}\r\n\r\n"));
+                            std::future::pending::<()>().await;
+                        };
+                        ([(header::CONTENT_TYPE,"text/event-stream")],Body::from_stream(frames)).into_response()
+                    } else {
+                        Json(error).into_response()
+                    }
+                }
                 Fault::Budget422Stream => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     [(header::CONTENT_TYPE, "text/event-stream")],
@@ -1060,7 +1073,7 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
             (Fault::Bad422, false, ""),
             (Fault::Budget422Stream, true, "quota_exhausted"),
             (Fault::Bad422Stream, false, ""),
-            (Fault::StreamError, false, ""),
+            (Fault::WrappedError, true, "upstream_error_in_200"),
         ] {
             let home = tempfile::tempdir().unwrap();
             let kind = if protocol == "anthropic" {
@@ -1112,7 +1125,7 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
                 Fault::Param422Stream
                     | Fault::Budget422Stream
                     | Fault::Bad422Stream
-                    | Fault::StreamError
+                    | Fault::WrappedError
                     | Fault::ToolCut
             );
             let first = send(&gw, route, "group/quota-422", stream).await;
@@ -1139,7 +1152,7 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
                 assert_eq!(first.status, 200);
                 assert_eq!(first.provider, "primary-key");
             }
-            if !matches!(fault, Fault::StreamError | Fault::ToolCut) {
+            if !matches!(fault, Fault::ToolCut) {
                 assert_eq!(first.status, if expect_backup { 200 } else { 422 });
             }
             if expect_backup {
@@ -1154,7 +1167,7 @@ async fn budget_422_cools_member_but_validation_422_does_not() {
             let cooled = cooldown_keys(&gw).await;
             assert_eq!(
                 cooled.iter().any(|(key, reason)| {
-                    key.starts_with("primary-key") && reason == "quota_exhausted"
+                    key.starts_with("primary-key") && (!expect_backup || reason == expect_reason)
                 }),
                 expect_backup,
                 "fault={fault:?} cooldown state mismatch"
@@ -1427,6 +1440,91 @@ async fn failover_to_a_cross_protocol_api_key_member_is_translated() {
     }
     *m.subs[Kind::Claude.name()].fault.lock().unwrap() = Fault::Ok;
     report(&m, cases.len(), &failures);
+}
+
+#[tokio::test]
+async fn wrapped_200_charges_each_member_once_before_and_after_failover() {
+    for (route, protocol) in [
+        (Route::Chat, "openai"),
+        (Route::Messages, "anthropic"),
+        (Route::Responses, "openai-responses"),
+    ] {
+        let primary = spawn_subscription(Kind::Claude).await;
+        *primary.fault.lock().unwrap() = Fault::WrappedError;
+        let (backup, backup_hits) = spawn_backup().await;
+        let home = tempfile::tempdir().unwrap();
+        for (name, addr) in [("primary", primary.addr), ("backup", backup)] {
+            run_ok(
+                home.path(),
+                &[
+                    "provider",
+                    "add",
+                    name,
+                    "--protocol",
+                    protocol,
+                    "--base-url",
+                    &format!("http://{addr}"),
+                    "--api-key",
+                    "synthetic",
+                    "--models",
+                    "m",
+                ],
+            );
+        }
+        run_ok(
+            home.path(),
+            &[
+                "group",
+                "add",
+                "pair",
+                "models=primary/m,backup/m",
+                "routing=failover",
+            ],
+        );
+        let gw = Gateway::start(home.path(), &[]).await;
+        for (n, stream) in [(1, false), (2, true)] {
+            let mut request = route.body("group/pair", stream);
+            let prompt = json!(format!("{protocol}-{n}"));
+            match route {
+                Route::Responses => request["input"] = prompt,
+                _ => request["messages"][0]["content"] = prompt,
+            }
+            let out = send_body(&gw, route, request).await;
+            assert_eq!(out.status, 200);
+            assert_eq!(out.reason, "upstream_error_in_200");
+            assert!(out.body.contains("backup-ok"));
+            assert_eq!(primary.hits.load(Ordering::SeqCst), n);
+            assert_eq!(backup_hits.load(Ordering::SeqCst), n);
+            client()
+                .get(gw.url("/api/status?flush=true"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let rows: Vec<Value> =
+                fs::read_to_string(home.path().join(".config/magpie-rust/usage.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .map(|row| serde_json::from_str(row).unwrap())
+                    .collect();
+            assert_eq!(rows.len(), 2 * n);
+            for (row, provider, status, input, output) in [
+                (&rows[2 * n - 2], "primary", 502, 7, 3),
+                (&rows[2 * n - 1], "backup", 200, 3, 1),
+            ] {
+                assert_eq!(row["provider"], provider);
+                assert_eq!(row["status"], status);
+                assert_eq!(row["failed"], status == 502);
+                assert_eq!(row["failover"], status == 502);
+                assert_eq!(row["usage_reported"], true);
+                assert_eq!(row["usage_complete"], true);
+                assert!(row.get("usage_unknown_reason").is_none());
+                assert_eq!(row["input_tokens"], input);
+                assert_eq!(row["output_tokens"], output);
+            }
+        }
+    }
 }
 
 /// The owner's Claude group: an Anthropic API-key member first, an OpenAI

@@ -61,15 +61,20 @@ pub(crate) fn storage_full_message(
 ) -> Option<String> {
     let mut current = Some(err);
     while let Some(source) = current {
-        let is_full = source
+        if let Some(ioe) = source
             .downcast_ref::<io::Error>()
-            .is_some_and(is_storage_full_io_error);
-        if is_full {
+            .filter(|e| is_storage_full_io_error(e))
+        {
+            let problem = if ioe.kind() == io::ErrorKind::FileTooLarge {
+                "file too large / file size limit reached"
+            } else {
+                "disk full / no space left on device"
+            };
             let location = path
                 .map(|p| format!(" at {}", p.display()))
                 .unwrap_or_default();
             return Some(format!(
-                "disk full / no space left on device{location}. Free disk space or select a home on another volume with MAGPIE_RUST_HOME or --home."
+                "{problem}{location}. Free disk space or select a home on another volume with MAGPIE_RUST_HOME or --home."
             ));
         }
         current = source.source();
@@ -100,12 +105,15 @@ pub(crate) fn display_io_error(err: &io::Error, path: &Path) -> String {
 }
 
 fn is_storage_full_io_error(ioe: &io::Error) -> bool {
-    if ioe.kind() == io::ErrorKind::StorageFull {
+    if matches!(
+        ioe.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::FileTooLarge
+    ) {
         return true;
     }
     match ioe.raw_os_error() {
         #[cfg(unix)]
-        Some(27 | 28) => true, // EFBIG or ENOSPC
+        Some(28) => true,
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Some(122) => true,
         #[cfg(any(
@@ -467,7 +475,11 @@ fn storage_full_message_detects_efbig_enospc_and_edquot() {
     for code in codes {
         let err = io::Error::from_raw_os_error(*code);
         let msg = storage_full_message(&err, Some(Path::new("/tmp/magpie.json"))).unwrap();
-        assert!(msg.contains("disk full / no space left on device"));
+        if *code == 27 {
+            assert!(msg.contains("file size limit"));
+        } else {
+            assert!(msg.contains("disk full / no space left on device"));
+        }
         assert!(msg.contains("/tmp/magpie.json"));
         assert!(msg.contains("Free disk space"));
         assert!(msg.contains("--home"));
