@@ -121,7 +121,7 @@ Claude Code、Codex、OpenCode、Gemini CLI で API キー、ローカルモデ�
 
 </details>
 
-アップグレード・台帳検証・ダウングレード手順は [v0.14.20 リリースノート](docs/releases/v0.14.20.md) を参照してください。
+アップグレード・台帳検証・ダウングレード手順は [v0.14.21 リリースノート](docs/releases/v0.14.21.md) を参照してください。
 
 更新後に古いゲートウェイが稼働中なら、status、doctor、up がバージョンの不一致を通知します。`magpie-rust down && magpie-rust up` で再起動してください。Homebrew 7 ではインストール前に `brew trust wnzai/tap` を実行します。
 
@@ -266,7 +266,7 @@ magpie-rust serve --anthropic-upstream http://127.0.0.1:8081 --openai-upstream h
 
 接続失敗、429、明示的なクォータ枯渇（402/422）で切り替えることがあります。POST の 5xx やタイムアウトで処理結果が不明な場合は --shared-idempotency と共通の Idempotency-Key を使うか、--failover-on-5xx を明示的に指定します。再送には費用がかかる場合があります。
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.20 リリースノート](docs/releases/v0.14.20.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.21 リリースノート](docs/releases/v0.14.21.md)
 
 
 - **利用上限** — 本文のバイト数をリクエストごとに、合計バイト数と回数を X-Magpie-Task-Id ごとに制限します。HTTP 400 の error.message に変更すべき引数を示し、reason、estimate、limit を返します。
@@ -575,7 +575,7 @@ Claude Code・Codex・OpenCode は `429` を上流のレート制限と見なし
 
 | ドキュメント | 内容 |
 | --- | --- |
-| [リリースノート（`v0.14.20`）](docs/releases/v0.14.20.md) | ネイティブ MCP ルーター/Hub/オンデマンド/pin/probe、`mcp-client` と OpenWork、デスクトップ Extensions、任意 Bun ホスト、台帳確認とアップグレード/復元手順 |
+| [リリースノート（`v0.14.21`）](docs/releases/v0.14.21.md) | ネイティブ MCP ルーター/Hub/オンデマンド/pin/probe、`mcp-client` と OpenWork、デスクトップ Extensions、任意 Bun ホスト、台帳確認とアップグレード/復元手順 |
 | [変更履歴（CHANGELOG）](CHANGELOG.md) | バージョンごとの変更一覧 |
 | [移行・検証ガイド](docs/migration.md) | 実行モード、機能比較（`v0.14.11` vs `yetone/magpie v0.1.7847`）、ローカルテスト、復元手順、CLI サイズ検証 |
 | [MCP ルーティングと Hub](docs/mcp.md) | stdio ルーター、クライアント別ポリシー、`--probe`、`pin`、[ループバック Hub](docs/mcp-hub.md)、[オンデマンド発見](docs/mcp-on-demand.md) |

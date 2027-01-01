@@ -3,7 +3,7 @@
 const now = Date.UTC(2026, 11, 22, 9, 30, 0);
 
 export const mockStatus = {
-  version: "0.14.20",
+  version: "0.14.21",
   process: { pid: 4201, rss_bytes: 32505856 },
   in_flight: 2,
   in_flight_breakdown: {

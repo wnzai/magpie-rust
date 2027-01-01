@@ -5,7 +5,9 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
-## [0.14.20] - 2027-01-02
+## [0.14.21] - 2027-01-02
+
+v0.14.20 was never published because CI did not produce a complete release. All its changes are included in v0.14.21.
 
 ### Fixed
 
