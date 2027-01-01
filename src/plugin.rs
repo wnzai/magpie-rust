@@ -4,6 +4,7 @@ mod plugin_host;
 use crate::{Gateway, PreparedCandidate, registry, share};
 use axum::body::Bytes;
 use clap::{Args, FromArgMatches, Subcommand};
+pub(crate) use plugin_host::direct::{Direct, available, direct_id};
 pub(crate) use plugin_host::{agent, check_mcp_plugin, gateway};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -769,7 +770,7 @@ pub(crate) fn prepare(
             route,
             "/v1/chat/completions" | "/v1/responses" | "/v1/messages"
         )
-        || !qualified(model)
+        || (!qualified(model) && !direct_id(model))
         || reg.providers.contains_key("plugin")
         || !state.listen.ip().is_loopback()
         || state.share_enabled(reg)
@@ -777,18 +778,32 @@ pub(crate) fn prepare(
     {
         return None;
     }
-    let saved = reg.plugin_routes.get(model)?;
-    let addr = origin(&saved.gateway).ok()?;
-    if addr.port() == state.listen.port() {
+    let (target, headers, protocol) = if let Some(saved) = reg.plugin_routes.get(model) {
+        let addr = origin(&saved.gateway).ok()?;
+        if addr.port() == state.listen.port() {
+            return None;
+        }
+        let key = bearer(saved.key_env.as_deref()).ok()?;
+        (
+            Url::parse(&saved.gateway).ok()?,
+            crate::openai_bridge_headers(&key, None)?,
+            saved.protocol.as_deref(),
+        )
+    } else if plugin_host::direct::registered(model) {
+        (
+            Url::parse("magpie-plugin://local").ok()?,
+            axum::http::HeaderMap::new(),
+            None,
+        )
+    } else {
         return None;
-    }
-    let key = bearer(saved.key_env.as_deref()).ok()?;
+    };
     use crate::bridge::{self, Mode};
     // A bare catalog ID is not evidence of a particular wire protocol.
     // Only translate explicit pairs and keep the host's dedicated Bearer key.
     let value = || crate::prepare_value_with_model(body, parsed_json.as_deref(), model, false);
     let caps = reg.plugin_model_caps.get(model);
-    let (path, mode, body, streaming, include_usage) = match (route, saved.protocol.as_deref()) {
+    let (path, mode, body, streaming, include_usage) = match (route, protocol) {
         ("/v1/messages", Some("chat")) => {
             let (translated, stream) = bridge::request_from_value_with_caps(value()?, caps).ok()?;
             (
@@ -861,11 +876,11 @@ pub(crate) fn prepare(
         key_slot: None,
         oauth_cfg: None,
         codex_collect_sse: false,
-        target: Url::parse(&saved.gateway).ok()?,
+        target,
         path: path.to_owned(),
         mode,
         body,
-        headers: crate::openai_bridge_headers(&key, None)?,
+        headers,
         streaming,
         include_usage,
     })

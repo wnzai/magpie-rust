@@ -1,6 +1,7 @@
 pub(crate) mod agent;
 pub(super) mod bun;
 mod bun_setup;
+pub(super) mod direct;
 mod events;
 pub(crate) mod gateway;
 pub(super) mod install;
@@ -168,7 +169,9 @@ pub(super) enum Command {
     Skills(skills::Command),
     /// List sign-in method types from an enabled plugin without starting login.
     AuthMethods(Named),
-    /// Start an OAuth sign-in with a trusted plugin.
+    /// List configured accounts without revealing credentials.
+    Accounts(Named),
+    /// Sign in with OAuth, an API key or an imported session.
     Login(oauth::Login),
     /// Show only local sign-in presence and expiry.
     Status(oauth::Account),
@@ -346,6 +349,46 @@ fn load(path: &Path) -> Result<Registry> {
     Ok(entries)
 }
 
+// Repair legacy lock modes through the verified descriptor only. Never
+// chmod a symlink, hard link, or a file belonging to another user.
+fn private_lock(path: &Path) -> std::io::Result<fs::File> {
+    let invalid = || std::io::Error::other("unsafe plugin lock");
+    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return Err(invalid());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let named = path.symlink_metadata()?;
+        // SAFETY: geteuid only reads the process's effective user ID.
+        if !named.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || (named.dev(), named.ino()) != (meta.dev(), meta.ino())
+        {
+            return Err(invalid());
+        }
+        if meta.mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
 fn edit(path: &Path, command: Command) -> Result<Value> {
     edit_registry(path, command, false)
 }
@@ -357,15 +400,7 @@ fn edit_registry(path: &Path, command: Command, enable_on_trust: bool) -> Result
     }
     fs::create_dir_all(path.parent().ok_or(BAD_STATE)?).map_err(|_| BAD_STATE)?;
     let lock = path.with_extension("lock");
-    if lock.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
-        return Err(BAD_STATE);
-    }
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock)
-        .map_err(|_| BAD_STATE)?;
+    let file = private_lock(&lock).map_err(|_| BAD_STATE)?;
     fs2::FileExt::lock_exclusive(&file).map_err(|_| BAD_STATE)?;
     let before = load(path)?;
     let mut entries = before.clone();
@@ -652,6 +687,7 @@ pub(super) async fn run(command: Command) -> Result<Value> {
             mcp::serve(&plugin.name, timeout, reuse_idle_ms).await?;
             Ok(Value::Null)
         }
+        Command::Accounts(plugin) => oauth::accounts(plugin).await,
         Command::Login(options) => oauth::login(options).await,
         Command::Status(account) => oauth::status(account, false),
         Command::Logout(account) => oauth::status(account, true),

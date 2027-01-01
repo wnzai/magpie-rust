@@ -76,13 +76,19 @@ enum Slot {
 
 impl PluginSupervisor {
     pub(super) fn invalidate(&self, name: &str) {
-        if let Some(WorkerSlot { state: slot, .. }) = self.slots.lock().unwrap().remove(name) {
+        let mut slots = self.slots.lock().unwrap();
+        slots.retain(|key, worker| {
+            if key.split('/').next() != Some(name) {
+                return true;
+            }
+            let slot = &worker.state;
             // Existing calls keep their Arc until their response drains.
             let previous = std::mem::replace(&mut *slot.lock().unwrap(), Slot::Invalidated);
             if let Slot::Starting(_, task) = previous {
                 task.abort();
             }
-        }
+            false
+        });
     }
 
     fn slot(
@@ -137,10 +143,11 @@ impl PluginSupervisor {
     ) -> Result<Call> {
         let config = SupervisorConfig::from(&registration.runtime);
         let profile = super::oauth::profile(params)?;
-        let digest = crate::share::hash_key(
-            &serde_json::to_string(&registration.provider_options).map_err(|_| FAILED)?,
-        );
-        let slot = self.slot(name, &config, digest);
+        let digest =
+            crate::share::hash_key(&serde_json::to_string(registration).map_err(|_| FAILED)?);
+        let account = params["account"].as_str().unwrap_or("default").to_owned();
+        let key = format!("{name}/{}", params["account"].as_str().unwrap_or(""));
+        let slot = self.slot(&key, &config, digest);
         let mut waiting = {
             let mut state = slot.lock().unwrap();
             match &*state {
@@ -160,7 +167,7 @@ impl PluginSupervisor {
                     // Startup belongs to the slot, not the first HTTP client.
                     let task = tokio::spawn(async move {
                         let limit = config.start_timeout;
-                        let start = Instance::start(&name, registration, profile, config);
+                        let start = Instance::start(&name, registration, profile, config, account);
                         let result = timeout(limit, start)
                             .await
                             .unwrap_or(Err("Bun plugin timed out"));
@@ -228,6 +235,7 @@ impl Instance {
         registration: Registration,
         oauth_profile: Option<PathBuf>,
         config: SupervisorConfig,
+        account: String,
     ) -> Result<Arc<Self>> {
         let home = match &oauth_profile {
             Some(dir) => dir.clone(),
@@ -270,7 +278,7 @@ impl Instance {
         ));
         let mut init = instance.call(
             "init",
-            &json!({"nonce":nonce,"oauth":oauth,"providerOptions":registration.provider_options}),
+            &json!({"nonce":nonce,"account":account,"oauth":oauth,"providerOptions":registration.provider_options}),
         )?;
         if init.receive().await? != true {
             return Err(FAILED);

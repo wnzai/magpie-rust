@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs"
-import { load } from "./provider.mjs"
+import { authClient, load } from "./provider.mjs"
 import { createConnection } from "node:net"
 import { once } from "node:events"
 import { createInterface } from "node:readline"
@@ -169,32 +169,95 @@ async function tools(hooks, request, directory) {
 function authMethods(hooks) {
   const providers = []
   for (const { auth } of hooks) {
-    if (!Array.isArray(auth?.methods) || typeof auth.provider !== "string" ||
-        !/^[a-zA-Z0-9_-]{1,128}$/.test(auth.provider)) continue
-    const methods = auth.methods.slice(0, 32).map(method =>
+    if ((!Array.isArray(auth?.methods) && typeof auth?.import !== "function") || typeof auth.provider !== "string" ||
+        !/^[a-zA-Z0-9_.+-]{1,128}$/.test(auth.provider)) continue
+    const methods = (auth.methods ?? []).slice(0, 32).map(method =>
       ["api", "oauth"].includes(method?.type) ? method.type : "unknown")
-    providers.push({ provider: auth.provider, methods })
+    const item = { provider: auth.provider, methods }
+    if (typeof auth.import === "function") {
+      item.importable = true
+      if (typeof auth.importFrom === "string") item.importFrom = auth.importFrom.slice(0, 300)
+    }
+    providers.push(item)
   }
   return { providers }
 }
 
+function applies(prompt, inputs) {
+  const { when, condition } = prompt
+  if (typeof when === "function") {
+    if (!when(inputs)) return false
+  } else if (when) {
+    // Accept a single field comparison without evaluating plugin text.
+    const match = typeof when === "string" && /^([\w.-]+)\s*(==|!=)\s*["']?([\w.-]+)["']?$/.exec(when)
+    const { key, op = "eq", value } = match ? { key: match[1], op: match[2], value: match[3] } : when
+    if (typeof key !== "string") throw Error()
+    if (!Object.hasOwn(inputs, key)) return false
+    if (!["eq", "neq", "ne", "==", "!="].includes(op)) throw Error()
+    if ((inputs[key] === value) !== ["eq", "=="].includes(op)) return false
+  }
+  return typeof condition !== "function" || condition(inputs)
+}
+
 async function login(hooks, request) {
-  const method = hooks.findLast(h => h?.auth?.provider === request.provider)?.auth.methods[request.login]
-  if (method?.type !== "oauth") throw Error("expected OAuth")
+  const auth = hooks.findLast(h => h?.auth?.provider === request.provider)?.auth
   const signal = AbortSignal.timeout(300000)
-  const flow = await method.authorize(method.prompts?.length ? {} : undefined, { signal })
-  if (!["auto", "code"].includes(flow.method) || typeof flow.callback !== "function") throw Error("unsupported login")
   const socket = createConnection({ host: "127.0.0.1", port: request.port })
   await once(socket, "connect")
-  const lines = createInterface({ input: socket, crlfDelay: Infinity })
-  socket.write(request.token + " " + JSON.stringify({ method: flow.method, url: flow.url ?? "" }) + "\n")
-  const line = await lines[Symbol.asyncIterator]().next()
+  const lines = createInterface({ input: socket, crlfDelay: Infinity })[Symbol.asyncIterator]()
+  async function ask(prompt) {
+    socket.write(request.token + " " + JSON.stringify(prompt) + "\n")
+    return JSON.parse((await lines.next()).value)
+  }
+  const inputs = Object.create(null)
+  const metadata = Object.create(null)
+  async function answer(p) {
+    if (!["select", "password", "text"].includes(p.type) || typeof p.key !== "string") throw Error()
+    const options = p.type === "select" ? p.options.map(o => o.value ?? o) : undefined
+    const v = Object.hasOwn(request.inputs, p.key) ? request.inputs[p.key]
+      : await ask({ type: p.type, key: p.key, message: p.message, placeholder: p.placeholder, options })
+    if (typeof v !== "string" || (options && !options.includes(v)) || await p.validate?.(v)) throw Error()
+    if (options) metadata[p.key] = v
+    return v
+  }
+  let result, key
+  if (request.importText != null) {
+    const got = await auth.import([request.importText], { signal })
+    if (Array.isArray(got) && got.length !== 1) throw Error()
+    result = Array.isArray(got) ? got[0] : got
+  } else {
+    const method = auth.methods[request.login]
+    for (const p of method.prompts ?? []) {
+      if (applies(p, inputs)) inputs[p.key] = await answer(p)
+    }
+    if (method.type === "api") {
+      key = inputs.key ?? request.inputs.key ?? request.inputs.apiKey
+      if (method.authorize) result = await method.authorize(inputs, { signal })
+      else result = { type: "success" }
+      if (result?.type === "success" && result.key == null && result.access == null && key == null && !method.keyless) {
+        key = await answer({ type: "password", key: "key", message: "API key", placeholder: method.placeholder })
+      }
+    } else if (method.type === "oauth") {
+      const flow = await method.authorize(method.prompts?.length ? inputs : undefined, { signal })
+      if (!["auto", "code"].includes(flow.method) || typeof flow.callback !== "function") throw Error()
+      const code = flow.method === "code" && request.inputs.code != null ? request.inputs.code
+        : await ask({ method: flow.method, url: flow.url ?? "" })
+      result = await flow.callback(flow.method === "code" ? code : undefined, { signal })
+    }
+  }
+  if (result?.type !== "success" || (result.provider && result.provider !== request.provider)) throw Error()
+  if (request.updatedAuth && result.key == null && result.access == null) result = request.updatedAuth
+  let saved
+  if (typeof result.access === "string" && result.access) {
+    saved = { ...result, type: "oauth", refresh: result.refresh ?? "" }
+  } else {
+    key = result.key ?? key
+    if (typeof key !== "string" || !key) throw Error()
+    saved = { ...result, type: "api", key, metadata: { ...metadata, ...result.metadata } }
+  }
+  await ask({ done: true })
   socket.destroy()
-  const code = JSON.parse(line.value)
-  const result = await flow.callback(flow.method === "code" ? code : undefined, { signal })
-  if (result?.type !== "success" || typeof result.access !== "string" ||
-      (result.refresh != null && typeof result.refresh !== "string")) throw Error("login failed")
-  return { auth: { ...result, type: "oauth", refresh: result.refresh ?? "" } }
+  return { auth: saved }
 }
 
 const [entry, outputPath] = process.argv.slice(2)
@@ -216,14 +279,8 @@ async function reuse(hooks, request, directory) {
 try {
   const request = JSON.parse(readFileSync(0, "utf8"))
   const directory = process.cwd()
-  const client = request.session ? { auth: { async set({ path, body }) {
-    if (path?.id !== request.provider || body?.type !== "oauth" || typeof body.access !== "string") {
-      throw Error("invalid auth update")
-    }
-    request.session.auth = structuredClone(body)
-    request.updatedAuth = request.session.auth
-  } } } : undefined
-  const hooks = await load(entry, directory, request.toolOptions, client, request.providerOptions)
+  const client = request.session || request.login !== undefined ? authClient(() => request) : undefined
+  const hooks = await load(entry, directory, request.toolOptions, client, request.providerOptions, () => request.account ?? "default")
   const output = request.reuse ? await reuse(hooks, request, directory)
     : request.login !== undefined ? await login(hooks, request)
     : request.authMethods ? authMethods(hooks)

@@ -16,26 +16,11 @@ fn root() -> Result<PathBuf> {
     Ok(super::state_path()?.with_file_name("plugin-runtime-snapshots"))
 }
 
-fn lock_file(path: &Path) -> std::io::Result<File> {
-    let mut options = File::options();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    options.open(path)
-}
-
 // Serialize publication (mkdir -> lease) with scans across all serve processes.
 // The gate never spans plugin loading or execution.
 fn sweep(dir: &Path) -> Result<File> {
     super::private_dir(dir)?;
-    let gate = lock_file(&dir.join(".gate")).map_err(|_| IO)?;
+    let gate = super::private_lock(&dir.join(".gate")).map_err(|_| IO)?;
     fs2::FileExt::lock_exclusive(&gate).map_err(|_| IO)?;
     for entry in fs::read_dir(dir).map_err(|_| IO)?.flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir())
@@ -52,7 +37,7 @@ fn sweep(dir: &Path) -> Result<File> {
         let path = entry.path();
         // An interrupted mkdir may not have reached lease creation. Under
         // the gate we can safely create the missing marker and claim it.
-        let Ok(lease) = lock_file(&path.join(".owner")) else {
+        let Ok(lease) = super::private_lock(&path.join(".owner")) else {
             continue;
         };
         if fs2::FileExt::try_lock_exclusive(&lease).is_ok() {
@@ -85,7 +70,7 @@ fn create_in(dir: &Path) -> Result<(TempDir, File)> {
         .rand_bytes(RANDOM)
         .tempdir_in(dir)
         .map_err(|_| IO)?;
-    let lease = lock_file(&temp.path().join(".owner")).map_err(|_| IO)?;
+    let lease = super::private_lock(&temp.path().join(".owner")).map_err(|_| IO)?;
     fs2::FileExt::lock_exclusive(&lease).map_err(|_| IO)?;
     Ok((temp, lease))
 }

@@ -1192,6 +1192,18 @@ pub struct RegistryStore {
 
 const MAX_GROUP_DEPTH: usize = 16;
 
+// A planner-only leaf. It has no network address or credentials, and is
+// never persisted or considered for the default upstream.
+fn group_provider<'a>(reg: &'a Registry, target: &GroupTarget) -> Option<&'a Provider> {
+    static PLUGIN: std::sync::LazyLock<Provider> = std::sync::LazyLock::new(|| {
+        serde_json::from_value(json!({"name":"plugin","protocol":"openai","base_url":""}))
+            .expect("plugin planning provider")
+    });
+    reg.providers.get(&target.provider).or_else(|| {
+        (target.provider == "plugin" && crate::plugin::direct_id(&target.model)).then_some(&*PLUGIN)
+    })
+}
+
 fn expand_nested_targets<'a>(
     reg: &'a Registry,
     targets: impl IntoIterator<Item = &'a GroupTarget>,
@@ -1215,11 +1227,7 @@ fn expand_nested_targets<'a>(
             stack.pop();
         } else if !reg.permits_imported(&target.provider, &target.model) {
             return Err("imported_model_denied");
-        } else if reg
-            .providers
-            .get(&target.provider)
-            .is_some_and(|p| p.enabled)
-        {
+        } else if group_provider(reg, target).is_some_and(|p| p.enabled) {
             out.push(target);
         }
     }
@@ -1498,8 +1506,7 @@ impl RegistryStore {
             return Err("empty_route_group");
         }
         let leaf = |target: &GroupTarget| {
-            reg.providers
-                .get(&target.provider)
+            group_provider(reg, target)
                 .filter(|p| p.enabled && reg.permits_imported(&target.provider, &target.model))
                 .map(|provider| {
                     RouteNode::Leaf(Box::new(Candidate {
@@ -1582,7 +1589,7 @@ impl RegistryStore {
                 let now = crate::share::now_unix_ms();
                 let mut ranked = Vec::with_capacity(enabled_targets.len());
                 for target in enabled_targets {
-                    let provider = &reg.providers[&target.provider];
+                    let provider = group_provider(reg, target).ok_or("unknown_provider")?;
                     let account = provider.auth == AuthMode::Oauth;
                     let by_share = group.strategy == GroupStrategy::ReserveCeiling || account;
                     let share = usage
@@ -3300,7 +3307,7 @@ pub fn run_group(cmd: GroupCmd) -> Result<(), String> {
                     if target.provider == "group" && target.model == args.name {
                         return Err("group cannot contain itself (route_group_cycle)".into());
                     }
-                    if !nested_group && !reg.providers.contains_key(&target.provider) {
+                    if !nested_group && group_provider(reg, &target).is_none() {
                         return Err(format!(
                             "provider '{}' referenced by '{}' is not configured. Add it first with `magpie-rust provider add {} ...`",
                             target.provider, raw, target.provider

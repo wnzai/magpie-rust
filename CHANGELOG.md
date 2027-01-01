@@ -5,6 +5,15 @@ All notable changes to Magpie-Rust are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Route enabled [local provider plugins](docs/plugin-provider-host.md) through the main gateway and groups with optional `@provider#slot` selection. Login supports conditional prompts, API keys and session file imports. On an upstream 401 the host can rotate the rejected OAuth token and retry once.
+
+### Changed
+
+- Reading a legacy plugin credential migrates it atomically into version 2 under `accounts[provider]`, retaining the approved digest, profile, plugin fields and Unix 0600 permissions. Older releases cannot read version 2. Before downgrading, restore a private pre-upgrade backup or sign in again on the older release.
+- Caller session and agent headers remain available to plugin hooks and only reach the upstream when explicitly set by the plugin. Non-string header values are ignored.
+
 ## [0.14.15] - 2027-01-01
 
 ### Fixed

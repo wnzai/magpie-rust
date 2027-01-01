@@ -1,15 +1,46 @@
 # Local Bun provider host
 
-The provider adapter serves one explicitly approved plugin and one provider ID as a foreground daemon. It requires the [local plugin host](plugin-host.md) and separately installed Bun. Bun runs with your OS privileges. Only use reviewed code with trusted local callers.
+The main gateway runs trusted, enabled providers on demand with the [local plugin host](plugin-host.md) and a separately installed Bun. Bun runs with your OS privileges. Review the entire package and its dependencies first. A local catalog request can load enabled factories to discover providers, including packages that also expose MCP tools.
 
 ## Connect a Chat, Responses or Messages provider
 
-Inspect the local source, review its code and dependencies, and approve its digest. Run the daemon with a loopback address. The plugin must declare the provider demo and the model echo for this example.
+Use the same configuration root for the gateway and all plugin commands. Replace the path and digest below with your reviewed values.
 
 ~~~sh
 magpie-rust plugin host inspect /absolute/path/to/provider --json
 magpie-rust plugin host trust --name sample /absolute/path/to/provider --sha256 REVIEWED_DIGEST
 magpie-rust plugin host enable --name sample
+# Sign in first if the provider requires it.
+magpie-rust serve --listen 127.0.0.1:3431
+~~~
+
+On the local gateway with sharing disabled, `GET /v1/models` lists `plugin/sample/demo/echo` for model `echo` of provider `demo`. Use this ID in a request to the model's native endpoint. Chat and Messages accept `messages`, Responses accepts `input`, and all three support `stream: true`. The supervisor reuses each active account's worker and retires idle workers. Disable the plugin to block new requests. Explicitly registered bridge routes take precedence over a direct ID with the same name.
+
+## Sign in and choose an account
+
+~~~sh
+magpie-rust plugin host auth-methods --name sample --json
+magpie-rust plugin host login --name sample --provider demo --method 0
+magpie-rust plugin host login --name sample --provider demo --method 1 --account 'demo#2' \
+  --input region=cn --input-file /private/answers.json
+magpie-rust plugin host login --name sample --provider demo --account 'demo#3' \
+  --import-file /private/cookie.txt
+magpie-rust plugin host accounts --name sample --json
+magpie-rust group add rotation --strategy round-robin \
+  --models 'plugin/sample/demo/echo@demo,plugin/sample/demo/echo@demo#2'
+~~~
+
+Method indices start at zero. OAuth and API methods can ask for text, passwords and selections in order, including questions conditional on earlier answers. Terminal passwords and callback codes are hidden. For automation, use a private JSON object of string answers such as `{"city":"sh","secret":"REPLACE_LOCALLY"}`. Use `key` for an ordinary API key and `code` for a code callback. Repeated `--input name=value` overrides file answers. Arguments can appear in shell history and process listings. Keep secrets in files with mode 0600. An import passes the file text to the plugin's `auth.import` hook as a one-element array. Use one sign-in per file. Multiple returned accounts are rejected to avoid writing outside the selected slot.
+
+The default sign-in slot is the provider ID. A request without a suffix uses the first saved slot, preferring the provider ID. Append `@demo#2` to select that slot explicitly. Missing explicit accounts require login. Use `--account 'demo#2'` with `status` or `logout` to inspect or remove only that account. The accounts list shows slot names, types, configuration state and expiry. Never use a secret as a slot name.
+
+The first read migrates the old single credential to version 2 at the same path, keeping the original profile, approval digest and plugin fields. Each slot has its own private profile. Unix credential files use mode 0600. Back up the file and profile privately before upgrading if you need to downgrade. Older versions need the original format or a fresh login. Catalog discovery and inference coordinate renewal across processes using a private lock in each login profile. After a 401 the refresh hook sees the rejected access token as expired in memory. The host saves a successful renewal before retrying once. A temporary refresh failure returns 502 and leaves the stored credentials intact. A second refusal or a permanent expiry requires sign-in.
+
+## Optional standalone bridge
+
+For a dedicated listener, use the same inspect, trust and enable steps and then run the foreground daemon.
+
+~~~sh
 magpie-rust plugin host serve --name sample --provider demo --listen 127.0.0.1:3430
 ~~~
 
@@ -44,7 +75,7 @@ magpie-rust plugin host configure --name sample --unset-provider-option demo.lim
 
 The last dot separates provider ID and option key. Values parse as JSON when possible. Use `'demo.label="true"'` to store a literal string. Assignments preserve other settings. Removals run last. `--clear` resets only MCP tool settings. Provider settings live in the approved plugin's private registry entry (0600 on Unix). Updating or rolling back the plugin clears them. Keep secrets out of command arguments and shell history. The plugin can read and disclose its own options.
 
-Factories receive `magpie.option(provider, key)` (missing keys return `undefined`) and `magpie.options(provider)` (a read-only copy). `account()` returns `"default"`. The proxy comes from explicitly allowed proxy environment variables. The reporting methods are no-ops and card actions are disabled. The next request after an option change loads a fresh worker. Active streams can finish on the previous worker.
+Factories receive `magpie.option(provider, key)` (missing keys return `undefined`) and `magpie.options(provider)` (a read-only copy). `account()` returns the selected provider slot during login and authenticated calls, or `"default"` for anonymous calls. The proxy comes from explicitly allowed proxy environment variables. The reporting methods are no-ops and card actions are disabled. The next request after an option change loads a fresh worker. Active streams can finish on the previous worker.
 
 ## Supported hooks
 
@@ -54,13 +85,13 @@ The catalog accepts @ai-sdk/anthropic, @ai-sdk/openai-compatible, @ai-sdk/openai
 
 The adapter runs config and provider.models with the selected provider's configuration. A model's ID can override its catalog key in the upstream request. A declared API base such as http://127.0.0.1:9000/v1 receives the protocol endpoint under that base. A base that already ends in /chat/completions or /responses is used as-is for the matching protocol and rejected for the other protocol. With an explicitly supplied API key the adapter calls auth.loader with getAuth returning an API account. The loader can supply baseURL, headers, apiKey and fetch. Anonymous use skips the loader. Built-in fetch refuses redirects. A plugin's custom fetch controls its own network behavior.
 
-For Chat, Responses and Messages the host applies SDK defaults, loader headers, allowed caller headers and then `chat.headers(input, output)` in that order. Names are case-insensitive. Allowed caller headers are `x-magpie-session-id`, `x-magpie-caller-agent`, `x-magpie-caller-name`, `x-magpie-caller-via`, `x-request-id`, `anthropic-beta` and `openai-beta`. They can reach the upstream. Hooks receive session, caller, model and provider context and may write `output.headers` or return headers. The host ignores invalid framing and routing headers and discards a failed hook's output.
+For Chat, Responses and Messages the host applies SDK defaults, loader headers, allowed caller headers and then `chat.headers(input, output)` in that order. Names are case-insensitive. Allowed caller headers are `x-magpie-session-id`, `x-magpie-caller-agent`, `x-magpie-caller-name`, `x-magpie-caller-via`, `x-request-id`, `anthropic-beta` and `openai-beta`. The four `x-magpie-*` fields are hook inputs only unless the loader or hook explicitly supplies them. The remaining three may reach the upstream. Non-string hook values are ignored. Hooks receive session, caller, model and provider context and may write `output.headers` or return headers. The host ignores invalid framing and routing headers and discards a failed hook's output.
 
 Each request rechecks approval. Bun starts lazily and the supervisor retires idle workers. Check `protocols` in `plugin discover` or `magpie_protocol` in `GET /v1/models` before sending a request. Use `POST /v1/chat/completions` with `messages` for `chat`, or `POST /v1/responses` with `input` for `responses`. The same paths work via the main gateway with a registered `plugin/demo/model` ID. The daemon returns JSON with a Chat choices array or a Responses object, or streams text/event-stream over a flow-controlled pipe. It suppresses worker diagnostics and upstream error bodies. Input and JSON replies are bounded at 4 MiB. The default timeout of 60 seconds includes the stream and can be set with --timeout. Existing calls may finish after a registration is disabled.
 
 Timeouts and disconnects cancel the individual request. MCP waits for cleanup before reporting timeout. The supervisor sweeps the Unix process group or closes a Windows job on worker exit. Processes outside that group or job can survive. This does not restrict filesystem or network access.
 
-The supported subset excludes interactive plugin prompts, multi-account selection, provider migration, usage, check-ins, model catalog downloads and SDK protocol conversion. Gateway middleware and magpie.hooks require their own request and response lifecycle. Plugins that depend on those APIs or an authenticated desktop application need another integration.
+The supported subset excludes provider migration, usage, check-ins, model catalog downloads and SDK protocol conversion. Gateway middleware and magpie.hooks require their own request and response lifecycle. Plugins that depend on those APIs or an authenticated desktop application need another integration.
 
 ## Verification
 
@@ -99,7 +130,7 @@ The [original package checks](magpie-parity.md) used the public v0.14.13 macOS a
 
 After reviewing and enabling a plugin, choose a zero-based OAuth index from its methods. Use an interactive terminal for the private sign-in link. Only open a link you recognize. For code callbacks, pipe a single line from a private input source into login. The host accepts auto and code callbacks for five minutes. The plugin handles the browser or its own desktop window.
 
-审查并启用插件后，从零开始选择 OAuth 方法编号。授权链接只显示在交互终端，请确认地址后再打开。授权码模式需从受保护的标准输入传入一行，避免回显。自动回调及授权码的等待时间为五分钟。
+审查并启用插件后，从零开始选择 OAuth 方法编号。授权链接只显示在交互终端，请确认地址后再打开。授权码可在终端隐式输入，或从受保护的标准输入传入一行。自动回调及授权码的等待时间为五分钟。
 
 Run `plugin host login` first (method 0 by default). Then `plugin host serve --oauth` reads the saved session for the same approved plugin and provider. Set a separate local gateway key with `--gateway-key-env`. The `--oauth` and `--api-key-env` flags are mutually exclusive.
 

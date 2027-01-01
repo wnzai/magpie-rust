@@ -711,6 +711,7 @@ async fn wait_for_body_room<'a>(
 }
 
 struct Gateway {
+    plugins: plugin::Direct,
     body_room: tokio::sync::Semaphore,
     body_room_waiters: tokio::sync::Semaphore,
     decoders: request_encoding::Decoders,
@@ -945,7 +946,7 @@ pub fn run_cli(bin_name: &'static str) -> ExitCode {
                 Err(err) => return fatal(bin_name, &err),
             }
         }
-        if config.registry_probe.is_none() && reg.plugin_routes.is_empty() {
+        if config.registry_probe.is_none() && reg.plugin_routes.is_empty() && !plugin::available() {
             let place = setup::config_path().map_or_else(
                 || "a config file".to_owned(),
                 |path| path.display().to_string(),
@@ -1175,7 +1176,10 @@ async fn serve(
             .ok_or("Idle renewal needs a writable registry")?;
         paths::preflight_atomic_write(path).map_err(|err| paths::display_io_error(&err, path))?;
     }
-    if config.diagnostic_upstream().is_none() && initial.plugin_routes.is_empty() {
+    if config.diagnostic_upstream().is_none()
+        && initial.plugin_routes.is_empty()
+        && !plugin::available()
+    {
         return Err("no upstream configured. Run magpie-rust setup or add a provider.".into());
     }
     let oauth = Arc::new(oauth::OAuthManager::new(registry_path));
@@ -1239,6 +1243,7 @@ async fn serve(
         persist_path,
     }));
     let state = Arc::new(Gateway {
+        plugins: plugin::Direct::default(),
         body_room: tokio::sync::Semaphore::new(body_room_bytes(config.max_request_bytes) as usize),
         body_room_waiters: tokio::sync::Semaphore::new(BODY_ROOM_MAX_WAITERS),
         decoders: request_encoding::Decoders::new(config.max_request_bytes as usize),
@@ -3390,6 +3395,16 @@ pub(crate) fn model_catalog(
     anthropic: bool,
     limit: Option<usize>,
 ) -> Value {
+    model_catalog_with_plugins(reg, agent, anthropic, limit, &[])
+}
+
+fn model_catalog_with_plugins(
+    reg: &registry::Registry,
+    agent: Option<&str>,
+    anthropic: bool,
+    limit: Option<usize>,
+    direct: &[String],
+) -> Value {
     struct ModelEntry {
         id: String,
         display_name: String,
@@ -3425,13 +3440,18 @@ pub(crate) fn model_catalog(
         }
     }
 
-    for model in plugin::models(reg) {
+    for model in plugin::models(reg).chain(direct) {
         let id = format!("plugin/{model}");
         if seen.insert(id.clone()) {
             entries.push(ModelEntry {
                 id,
                 display_name: model.clone(),
-                description: "Original Magpie gateway".into(),
+                description: if reg.plugin_routes.contains_key(model) {
+                    "Original Magpie gateway"
+                } else {
+                    "Local provider plugin"
+                }
+                .into(),
                 owned_by: "plugin".into(),
             });
         }
@@ -3637,12 +3657,14 @@ pub(crate) fn model_catalog(
 }
 
 fn models_list_response(
+    direct: &[String],
     reg: &registry::Registry,
     explicit_agent: Option<&str>,
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Option<Response> {
-    if reg.providers.is_empty()
+    if direct.is_empty()
+        && reg.providers.is_empty()
         && reg.groups.is_empty()
         && reg.plugin_routes.is_empty()
         && reg.model_pickers.is_empty()
@@ -3704,7 +3726,7 @@ fn models_list_response(
             None
         }
     });
-    let body = model_catalog(reg, agent, is_anthropic, limit);
+    let body = model_catalog_with_plugins(reg, agent, is_anthropic, limit, direct);
     Some(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
 }
 
@@ -4492,17 +4514,28 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let explicit_agent = header_agent.or_else(|| path_agent.map(str::to_owned));
-    if parts.method == Method::GET
-        && route == "/v1/models"
-        && let Some(resp) = models_list_response(
+    if parts.method == Method::GET && route == "/v1/models" {
+        let direct = if !share_active
+            && state.listen.ip().is_loopback()
+            && !reg_snap.providers.contains_key("plugin")
+        {
+            state.plugins.models().await
+        } else {
+            Ok(Vec::new())
+        };
+        if let Some(resp) = models_list_response(
+            direct.as_deref().unwrap_or_default(),
             &reg_snap,
             explicit_agent.as_deref(),
             &parts.headers,
             parts.uri.query(),
-        )
-    {
-        log(route, StatusCode::OK, 0, 0, None);
-        return resp;
+        ) {
+            log(route, StatusCode::OK, 0, 0, None);
+            return resp;
+        }
+        if let Err(response) = direct {
+            return response;
+        }
     }
     let raw_path = parts
         .uri
@@ -5375,6 +5408,29 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     let mut first_err: Option<PrepError> = None;
                     for leaf in cursor.order(&state.registry) {
                         let cand = &cursor.leaves()[leaf];
+                        if cand.provider.name == "plugin"
+                            && !reg_snap.providers.contains_key("plugin")
+                        {
+                            if let Some(mut candidate) = plugin::prepare(
+                                &state,
+                                &mut history,
+                                &reg_snap,
+                                &cand.model,
+                                &parts.method,
+                                route,
+                                &body,
+                                parsed_json_body.as_mut(),
+                                raw_json_index.as_ref(),
+                                authenticated_caller.as_ref(),
+                            ) {
+                                candidate.route_leaf = Some(leaf);
+                                candidate.group_name = cand.group.clone();
+                                prepared.push(candidate);
+                            } else {
+                                skipped_targets.push("plugin:plugin_route_rejected".to_owned());
+                            }
+                            continue;
+                        }
                         let result = prepare_candidates_for_target(
                             route,
                             path,
@@ -5514,7 +5570,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         // Each candidate cools down either as a whole account or, after a
         // model-scoped 429, only for its model; both keys are checked.
         let cooldown_keys = |c: &PreparedCandidate| {
-            let is_plugin = c.provider_name == "plugin" && !reg_snap.plugin_routes.is_empty();
+            let is_plugin =
+                c.provider_name == "plugin" && !reg_snap.providers.contains_key("plugin");
             let obs_provider =
                 observability_provider_key(&c.provider_name, &c.model, &c.target, is_plugin);
             (
@@ -5846,20 +5903,31 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     None,
                 );
             }
-            let req = state
-                .client
-                .request(
-                    parts.method.clone(),
-                    format!(
-                        "{}{}",
-                        cand_target.as_str().trim_end_matches('/'),
-                        cand_path
-                    ),
-                )
-                .headers(cand_headers)
-                .body(cand_body)
-                .send();
             let timeout_secs = state.config.upstream_timeout_secs;
+            let direct = cand_target.scheme() == "magpie-plugin";
+            let req = async {
+                if direct {
+                    Ok(state
+                        .plugins
+                        .send(&cand_model, &cand_path, &headers, cand_body, timeout_secs)
+                        .await)
+                } else {
+                    state
+                        .client
+                        .request(
+                            parts.method.clone(),
+                            format!(
+                                "{}{}",
+                                cand_target.as_str().trim_end_matches('/'),
+                                cand_path
+                            ),
+                        )
+                        .headers(cand_headers)
+                        .body(cand_body)
+                        .send()
+                        .await
+                }
+            };
             let sent = match tokio::time::timeout(Duration::from_secs(timeout_secs), req).await {
                 Ok(result) => {
                     log_attempt(
@@ -5989,8 +6057,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
             };
             match sent {
                 Ok(mut response) => {
-                    let is_plugin_route =
-                        cand_provider_name == "plugin" && !reg_snap.plugin_routes.is_empty();
+                    let is_plugin_route = cand_provider_name == "plugin"
+                        && !reg_snap.providers.contains_key("plugin");
                     if is_plugin_route {
                         if response.status().is_redirection() {
                             return record_upstream_body_failure(
@@ -6243,7 +6311,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         if status_code == 422 {
                             routes::classify_for_failover_with_model(
                                 response,
-                                next_is_same_provider_key || subscription_failover,
+                                next_is_same_provider_key || subscription_failover || direct,
                                 Duration::from_secs(timeout_secs),
                                 Some(&cand_model),
                             )
@@ -6251,7 +6319,7 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                         } else {
                             let (response, reason) = routes::classify_for_failover(
                                 response,
-                                next_is_same_provider_key || subscription_failover,
+                                next_is_same_provider_key || subscription_failover || direct,
                                 Duration::from_secs(timeout_secs),
                             )
                             .await;
@@ -6329,7 +6397,8 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     if let (Some((next_provider, next_key_slot, next_target)), Some(reason)) =
                         (&next_meta, reason)
                     {
-                        let can_failover = if subscription_failover
+                        let can_failover = if (direct && matches!(reason, "http_401" | "http_404"))
+                            || subscription_failover
                             || (next_is_same_provider_key
                                 && matches!(
                                     reason,
@@ -6907,6 +6976,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
         }
         if state.config.stream_resume && chosen.mode.is_none() && !chosen.codex_collect_sse {
             let resume_target = |c: &PreparedCandidate| {
+                if c.target.scheme() == "magpie-plugin" {
+                    return None;
+                }
                 let mut headers = c.headers.clone();
                 headers.remove(header::CONTENT_LENGTH);
                 Url::parse(&format!(
