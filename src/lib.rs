@@ -6283,6 +6283,9 @@ async fn proxy(State(state): State<Arc<Gateway>>, request: Request) -> Response 
                     .clamp(1, state.cooldowns.retry_after_cap_secs);
                 // No upstream was contacted. Keep the local rejection in request
                 // history without attributing a completion or a 429 to a provider.
+                // A client that waits out Retry-After and resends the same body
+                // must see the cooldown again, not `duplicate_request`.
+                state.release_duplicate(duplicate_key);
                 if let Some(t) = ticket {
                     state.tasks.record_output(t, 0, usage::Tokens::default());
                 }

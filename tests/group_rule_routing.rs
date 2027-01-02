@@ -1155,3 +1155,106 @@ async fn chat_classifier_keeps_base_path_and_reads_chat_replies() {
         "the Chat label must route to the rule target"
     );
 }
+
+/// Requests the gateway turns away itself because every member is cooling
+/// down never reached an upstream, so they must not use up the duplicate
+/// budget: a client that resends the same body keeps seeing the cooldown
+/// and its Retry-After, not `duplicate_request`.
+#[tokio::test]
+async fn cooldown_rejections_do_not_count_as_duplicates() {
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let up = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                // Count model calls only; the gateway's health probe is not one.
+                let n = if buf[..read].starts_with(b"POST /v1/messages") {
+                    counter.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    0
+                };
+                let body = format!(
+                    r#"{{"type":"error","error":{{"type":"rate_limit_error","message":"slow down {n}"}}}}"#
+                );
+                let reply = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: 30\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let dir = home.path().join(".config/magpie-rust");
+    fs::create_dir_all(&dir).unwrap();
+    let config = serde_json::json!({"schema_version":1,
+        "providers":{"a":{"name":"a","protocol":"anthropic","base_url":format!("http://{up}"),"api_key":"synthetic-a","models":["m"]}},
+        "groups":{"g":{"name":"g","strategy":"failover","targets":[{"provider":"a","model":"m"}]}},
+        "agent_routes":{}});
+    fs::write(
+        dir.join("magpie.json"),
+        serde_json::to_vec_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let mut child = clean(home.path())
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .args([
+            "--duplicate-window-ms",
+            "60000",
+            "--max-identical-requests",
+            "2",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    {
+        use std::io::BufRead;
+        std::io::BufReader::new(child.stderr.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+    }
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let addr = v["address"].as_str().unwrap().to_owned();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let body = serde_json::json!({"model":"group/g","max_tokens":8,"messages":[{"role":"user","content":"same body rid:d1"}]});
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let r = client
+            .post(format!("http://{addr}/v1/messages"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        let code = v["error"]["code"]
+            .as_str()
+            .or_else(|| v["error"]["type"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        seen.push((status, code));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the first reached upstream: {seen:?}"
+    );
+    assert_eq!(seen[0], (429, "rate_limit_error".to_owned()));
+    for (i, got) in seen.iter().enumerate().skip(1) {
+        assert_eq!(
+            *got,
+            (429, "all_accounts_in_cooldown".to_owned()),
+            "request {i}: {seen:?}"
+        );
+    }
+}
