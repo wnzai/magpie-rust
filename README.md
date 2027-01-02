@@ -123,7 +123,7 @@ Connect six MCP clients without Bun. Install Bun separately to run reviewed tool
 
 </details>
 
-See the [v0.14.22 release notes](docs/releases/v0.14.22.md) for backups, usage checks and rollback.
+See the [v0.14.23 release notes](docs/releases/v0.14.23.md) for backups, usage checks and rollback.
 
 After an upgrade, status, doctor and up warn if an older gateway is still running. Restart it with `magpie-rust down && magpie-rust up`. Homebrew 7 uses `brew trust wnzai/tap` before installation.
 
@@ -399,7 +399,7 @@ magpie-rust serve \
   --shared-idempotency
 ```
 
-`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.22 release notes](docs/releases/v0.14.22.md)
+`GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md) · [v0.14.23 release notes](docs/releases/v0.14.23.md)
 
 
 - **Local only by default.** It binds to `127.0.0.1:8787`, runs as a single binary, and needs no GUI. It never starts a model.
@@ -746,7 +746,7 @@ Claude Code, Codex, and OpenCode treat `429` as a transient upstream rate limit 
 
 | Document | What it covers |
 | --- | --- |
-| [Release notes (`v0.14.22`)](docs/releases/v0.14.22.md) | Native MCP router/Hub/on-demand/pin/probe, `mcp-client` + OpenWork, Desktop Extensions, optional local Bun host, ledger checks, and upgrade/rollback steps |
+| [Release notes (`v0.14.23`)](docs/releases/v0.14.23.md) | Native MCP router/Hub/on-demand/pin/probe, `mcp-client` + OpenWork, Desktop Extensions, optional local Bun host, ledger checks, and upgrade/rollback steps |
 | [Changelog](CHANGELOG.md) | Full version-by-version history |
 | [Migration guide](docs/migration.md) | Runtime modes, scope comparison (`v0.14.11` vs `yetone/magpie v0.1.7847`), local tests, rollback steps, and CLI size check |
 | [MCP routing & Hub](docs/mcp.md) | Stdio router, per-client policy, `--probe`, `pin`, [loopback Hub](docs/mcp-hub.md), and [`--on-demand`](docs/mcp-on-demand.md) |
