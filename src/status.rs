@@ -1291,6 +1291,7 @@ pub async fn handler(
         "rate_limits": rate_limits,
         "cooldowns": cooldowns,
         "slow_members": state.slow.snapshot(),
+        "classifier_failures": state.classifier_failures.snapshot(),
         "alerts": alerts,
         "budgets": budgets,
         "extensions": extensions,
