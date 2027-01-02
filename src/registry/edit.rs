@@ -463,13 +463,15 @@ pub fn run(mut args: UpdateArgs) -> std::result::Result<(), String> {
         args.model_catalog.as_deref().map(catalog).transpose()?
     };
     let path = registry_path().ok_or("Cannot find the registry directory.")?;
-    let restart = update(&path, &args.name, None, args.patch).map_err(|e| e.message())?;
+    let primary_changed = update(&path, &args.name, None, args.patch).map_err(|e| e.message())?;
     println!(
         "Updated provider '{}'. Named routes reload on the next request.",
         args.name
     );
-    if restart {
-        println!("Restart the gateway to refresh the startup upstream health probe.");
+    if primary_changed {
+        println!(
+            "Registry-only gateways refresh the primary health probe on the next request or status check."
+        );
     }
     Ok(())
 }

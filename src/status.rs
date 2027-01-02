@@ -719,20 +719,32 @@ struct Round {
     probes: Vec<Probe>,
 }
 
-type Reading = tokio::sync::watch::Receiver<Option<(Instant, Value)>>;
+// A pending refresh still owns the last completed sample. Only a target
+// with no history is unknown when the management request deadline expires.
+struct Reading {
+    last: Option<(Instant, Value)>,
+    pending: bool,
+}
 
 struct Probe {
     url: Url,
-    reading: Reading,
+    reading: tokio::sync::watch::Receiver<Reading>,
 }
 
 impl Probe {
-    fn start(url: &Url, proxy: &crate::upstream_proxy::UpstreamProxy, warned: bool) -> Reading {
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        let proxy = proxy.clone();
+    fn start(
+        url: &Url,
+        last: Option<(Instant, Value)>,
+        connect: impl Future<Output = Value> + Send + 'static,
+    ) -> Self {
+        let warned = last.as_ref().is_some_and(|(_, v)| v["reachable"] == false);
+        let (tx, reading) = tokio::sync::watch::channel(Reading {
+            last,
+            pending: true,
+        });
         let upstream = url.clone();
         tokio::spawn(async move {
-            let probe = probe_with_proxy(&upstream, &proxy).await;
+            let probe = connect.await;
             if probe["reachable"] == false && !warned {
                 crate::paths::write_stderr_line(json!({
                     "event": "upstream_unreachable",
@@ -744,28 +756,62 @@ impl Probe {
                     ),
                 }));
             }
-            let _ = tx.send(Some((Instant::now(), probe)));
+            let _ = tx.send(Reading {
+                last: Some((Instant::now(), probe)),
+                pending: false,
+            });
         });
-        rx
-    }
-
-    fn refresh(
-        &mut self,
-        proxy: &crate::upstream_proxy::UpstreamProxy,
-        now: Instant,
-        failure: bool,
-    ) {
-        let reading = self.reading.borrow();
-        let Some((at, value)) = reading.as_ref() else {
-            return;
-        };
-        let warned = value["reachable"] == false;
-        let ttl = if failure || warned { 1 } else { 10 };
-        if now.duration_since(*at) >= Duration::from_secs(ttl) {
-            drop(reading);
-            self.reading = Self::start(&self.url, proxy, warned);
+        Self {
+            url: url.clone(),
+            reading,
         }
     }
+
+    fn refresh<F: Future<Output = Value> + Send + 'static>(
+        &mut self,
+        now: Instant,
+        failure: bool,
+        connect: impl FnOnce(&Url) -> F,
+    ) {
+        let reading = self.reading.borrow();
+        if reading.pending {
+            return;
+        }
+        let Some((at, value)) = reading.last.as_ref() else {
+            return;
+        };
+        let ttl = if failure || value["reachable"] == false {
+            1
+        } else {
+            10
+        };
+        if now.duration_since(*at) >= Duration::from_secs(ttl) {
+            let last = reading.last.clone();
+            drop(reading);
+            *self = Self::start(&self.url, last, connect(&self.url));
+        }
+    }
+
+    async fn sample(
+        mut rx: tokio::sync::watch::Receiver<Reading>,
+        deadline: tokio::time::Instant,
+    ) -> Value {
+        let _ = tokio::time::timeout_at(deadline, rx.wait_for(|r| !r.pending)).await;
+        rx.borrow()
+            .last
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| json!({"reachable":null}))
+    }
+}
+
+fn connect_probe(
+    url: &Url,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+) -> impl Future<Output = Value> + use<> {
+    let upstream = url.clone();
+    let proxy = proxy.clone();
+    async move { probe_with_proxy(&upstream, &proxy).await }
 }
 
 pub(crate) fn needs_recheck(
@@ -787,10 +833,10 @@ impl Health {
         registry: &Arc<crate::registry::Registry>,
         failure: bool,
     ) {
-        // A concurrent reader or attempt is already servicing demand.
-        if let Ok(mut cache) = self.0.try_lock() {
-            Self::refresh(&mut cache, state, registry, failure);
-        }
+        // A concurrent ordinary read may have used the longer success TTL.
+        // Serialize the decision, never the network I/O, so failure demand survives.
+        let mut cache = self.0.lock().expect("health poisoned");
+        Self::refresh(&mut cache, state, registry, failure);
     }
 
     fn refresh<'a>(
@@ -800,11 +846,7 @@ impl Health {
         failure: bool,
     ) -> &'a Round {
         let proxy = &state.upstream_proxy;
-        if let Some(round) = cache
-            && round.registry.as_ptr() != Arc::as_ptr(registry)
-        {
-            *cache = None;
-        }
+        let previous = cache.take_if(|round| round.registry.as_ptr() != Arc::as_ptr(registry));
         let round = cache.get_or_insert_with(|| {
             // Registry-only gateways may switch primary on a hot reload.
             let config = &state.config;
@@ -815,9 +857,13 @@ impl Health {
             let probes = config
                 .targets_with_primary(None, primary)
                 .into_iter()
-                .map(|url| Probe {
-                    url: url.clone(),
-                    reading: Probe::start(url, proxy, false),
+                .map(|url| {
+                    // Never transfer a sample to a different destination.
+                    let last = previous
+                        .as_ref()
+                        .and_then(|r| r.probes.iter().find(|p| p.url == *url))
+                        .and_then(|p| p.reading.borrow().last.clone());
+                    Probe::start(url, last, connect_probe(url, proxy))
                 })
                 .collect();
             Round {
@@ -828,7 +874,7 @@ impl Health {
         });
         let now = Instant::now();
         for probe in &mut round.probes {
-            probe.refresh(proxy, now, failure);
+            probe.refresh(now, failure, |url| connect_probe(url, proxy));
         }
         round
     }
@@ -851,16 +897,11 @@ impl Health {
             )
         };
         // Local process discovery uses a 500 ms HTTP deadline. A slow TCP
-        // connect continues in the background, never reporting an old success.
+        // connect continues in the background with the last sample timestamp intact.
         let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
         let mut values = Vec::new();
-        for (url, mut rx) in probes {
-            let _ = tokio::time::timeout_at(deadline, rx.wait_for(Option::is_some)).await;
-            let mut value = rx
-                .borrow()
-                .as_ref()
-                .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| json!({"reachable":null}));
+        for (url, rx) in probes {
+            let mut value = Probe::sample(rx, deadline).await;
             value["url"] = json!(url);
             values.push(value);
         }
@@ -2038,6 +2079,45 @@ pub fn run_tail(args: TailArgs) -> Result<(), String> {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, header};
+
+    #[tokio::test]
+    async fn slow_refresh_preserves_failure_until_recovery() {
+        let url = Url::parse("http://mock.invalid").unwrap();
+        let failure = json!({"reachable":false,"checked_unix_ms":42,"target":"mock.invalid:80","error":"timeout"});
+        let (first, cold) = tokio::sync::oneshot::channel();
+        let mut probe = Probe::start(&url, None, async move { cold.await.unwrap() });
+        let deadline = || tokio::time::Instant::now() + Duration::from_millis(150);
+        let settled = || tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(
+            Probe::sample(probe.reading.clone(), deadline()).await,
+            json!({"reachable":null})
+        );
+        first.send(failure.clone()).unwrap();
+        assert_eq!(
+            Probe::sample(probe.reading.clone(), settled()).await,
+            failure
+        );
+        let at = probe.reading.borrow().last.as_ref().unwrap().0;
+        // Hold the replacement connection past two management deadlines.
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        probe.refresh(at + Duration::from_secs(1), false, |_| async move {
+            blocked.await.unwrap()
+        });
+        assert!(probe.reading.borrow().pending);
+        for _ in 0..2 {
+            assert_eq!(
+                Probe::sample(probe.reading.clone(), deadline()).await,
+                failure
+            );
+            assert!(probe.reading.borrow().pending);
+        }
+        let recovered = json!({"reachable":true,"checked_unix_ms":99});
+        release.send(recovered.clone()).unwrap();
+        assert_eq!(
+            Probe::sample(probe.reading.clone(), settled()).await,
+            recovered
+        );
+    }
 
     #[test]
     fn only_loopback_host_names_pass() {
