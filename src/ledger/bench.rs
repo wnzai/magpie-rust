@@ -181,3 +181,61 @@ fn ledger_budget_hotpath_bench() {
         println!("rows={rows} peak_rss_kib={}", peak_rss_kib());
     }
 }
+
+#[cfg(unix)]
+fn rss_kib() -> i64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn cold_budget_bench() {
+    use std::io::Write;
+    let high = std::env::var_os("MAGPIE_LEDGER_HIGH_CARDINALITY").is_some();
+    let dir = tempfile::tempdir().unwrap();
+    let mut file =
+        std::io::BufWriter::new(fs::File::create(dir.path().join("usage.jsonl")).unwrap());
+    let ms = now_ms();
+    for i in 0..50_000 {
+        let caller = if high && i % 2 == 1 {
+            format!("guest{i}")
+        } else {
+            "bob".into()
+        };
+        writeln!(file, r#"{{"time_unix_ms":{ms},"provider":"p","caller":"{caller}","model":"m-{caller}","agent":"claude","route":"/v1/messages","status":200,"failed":false,"failover":false,"input_bytes":1,"output_bytes":1,"input_tokens":1,"output_tokens":1,"estimated_input_tokens":0,"estimated_output_tokens":0,"cost_usd":0.1}}"#).unwrap();
+    }
+    file.flush().unwrap();
+    let ledger = UsageLedger::open(Some(dir.path().to_path_buf()));
+    assert_eq!(ledger.snapshot().totals.requests, 50_000);
+    let read = || {
+        assert_eq!(
+            ledger.caller_window_usage("bob", 0).0,
+            if high { 50_000 } else { 100_000 }
+        )
+    };
+    let before = rss_kib();
+    let cold = time_ms(read);
+    let after = rss_kib();
+    let second = time_ms(read);
+    let warm = rss_kib();
+    let hot = time_ms(|| {
+        for _ in 0..100 {
+            read()
+        }
+    }) / 100.0;
+    println!(
+        "high={high} cold_ms={cold:.5} rss_before={before} rss_after={after} delta={} second_ms={second:.5} warm_delta={} hot_ms={hot:.5}",
+        after - before,
+        warm - before
+    );
+}

@@ -11,7 +11,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -1061,7 +1061,10 @@ type UsageBatch = Arc<WindowBatch>;
 #[derive(Clone, Default)]
 struct WindowBatch {
     events: Vec<Arc<LedgerEvent>>,
-    summary: std::sync::OnceLock<BatchSummary>,
+    min_ms: u128,
+    summary: OnceLock<BatchSummary>,
+    budget_seen: OnceLock<()>,
+    budget: OnceLock<BudgetSummary>,
 }
 
 #[derive(Clone)]
@@ -1071,11 +1074,19 @@ struct BatchSummary {
     window: WindowBucketsOwned,
     /// Burn-rate parts with both cutoffs at zero, so every event counts.
     burn: BurnRateWindow,
-    callers: BTreeMap<String, CallerUsage>,
 }
 
 #[derive(Clone, Default)]
-struct CallerUsage {
+struct BudgetSummary {
+    // Populate only requested keys. Once full, other keys use the plain scan.
+    // Keep slots out of the batch until a repeated budget query needs them.
+    slots: Box<[OnceLock<BudgetEntry>; 16]>,
+}
+
+#[derive(Clone)]
+struct BudgetEntry {
+    caller: bool,
+    name: Arc<str>,
     tokens: u64,
     // Preserve event order: summing batch subtotals can change the result of
     // the exact >= comparison at a monthly USD limit.
@@ -1092,34 +1103,62 @@ impl WindowBatch {
             let mut burn = BurnRateWindow::new(0);
             burn.since = 0;
             burn.day_start = 0;
-            let mut callers = BTreeMap::<String, CallerUsage>::new();
-            let (mut min_ms, mut max_ms) = (u128::MAX, 0);
+            let mut max_ms = 0;
             for ev in &self.events {
-                min_ms = min_ms.min(ev.time_unix_ms);
                 max_ms = max_ms.max(ev.time_unix_ms);
                 window.apply(ev);
                 burn.record(ev);
-                if let Some(caller) = ev.caller.as_deref() {
-                    let usage = match callers.get_mut(caller) {
-                        Some(usage) => usage,
-                        None => callers.entry(caller.to_owned()).or_default(),
-                    };
-                    usage.tokens = usage
-                        .tokens
-                        .saturating_add(ev.input_tokens.saturating_add(ev.output_tokens));
-                    if ev.cost_usd != 0.0 {
-                        usage.costs.push(ev.cost_usd);
-                    }
-                }
             }
             BatchSummary {
-                min_ms,
+                min_ms: self.min_ms,
                 max_ms,
                 window,
                 burn,
-                callers,
             }
         }))
+    }
+}
+
+impl BudgetSummary {
+    fn lookup(
+        &self,
+        events: &[Arc<LedgerEvent>],
+        name: &str,
+        caller: bool,
+        shared_name: &mut Option<Arc<str>>,
+    ) -> Option<&BudgetEntry> {
+        for slot in self.slots.iter() {
+            // Racing readers can initialize the slot with a different key.
+            // Always check the published value before using it.
+            let entry = slot.get_or_init(|| {
+                let mut entry = BudgetEntry {
+                    caller,
+                    name: Arc::clone(shared_name.get_or_insert_with(|| Arc::from(name))),
+                    tokens: 0,
+                    costs: Vec::new(),
+                };
+                for ev in events {
+                    let key = if caller {
+                        ev.caller.as_deref()
+                    } else {
+                        Some(ev.provider.as_str())
+                    };
+                    if key == Some(name) {
+                        entry.tokens = entry
+                            .tokens
+                            .saturating_add(ev.input_tokens.saturating_add(ev.output_tokens));
+                        if caller && ev.cost_usd != 0.0 {
+                            entry.costs.push(ev.cost_usd);
+                        }
+                    }
+                }
+                entry
+            });
+            if entry.caller == caller && entry.name.as_ref() == name {
+                return Some(entry);
+            }
+        }
+        None
     }
 }
 
@@ -1182,58 +1221,73 @@ impl WindowHistory {
         if let Some(tail) = batches.last_mut()
             && tail.events.len() < WINDOW_BATCH_SIZE
         {
-            Arc::make_mut(tail).events.push(event);
+            let tail = Arc::make_mut(tail);
+            tail.min_ms = tail.min_ms.min(event.time_unix_ms);
+            tail.events.push(event);
         } else {
             let mut events = Vec::with_capacity(WINDOW_BATCH_SIZE);
             events.push(event);
             batches.push(Arc::new(WindowBatch {
+                min_ms: events[0].time_unix_ms,
                 events,
-                summary: std::sync::OnceLock::new(),
+                ..Default::default()
             }));
         }
     }
 
-    /// Budget checks run on every admitted request while holding the ledger
-    /// mutex, so whole batches past the cutoff use their cached totals.
-    /// `by_provider` omits empty names, so an empty provider scans every event.
-    fn budget_since(&self, since: u128, name: &str, caller: bool) -> (u64, f64) {
+    // The snapshot is the read's linearization point. A concurrent push uses
+    // Arc::make_mut for a shared tail, and reset replaces the entire history.
+    fn budget_batches(&self, since: u128) -> Vec<UsageBatch> {
+        let mut batches = Vec::new();
+        for (_, day) in self.days.range((since / DAY_MS)..) {
+            batches.extend_from_slice(day);
+        }
+        batches
+    }
+
+    fn budget_since(batches: &[UsageBatch], since: u128, name: &str, caller: bool) -> (u64, f64) {
         let mut total = (0u64, 0.0f64);
-        self.fold_since(
-            since,
-            |_| caller || !name.is_empty(),
-            |part| match part {
-                WindowPart::Batch(s) if caller => {
-                    if let Some(usage) = s.callers.get(name) {
-                        total.0 = total.0.saturating_add(usage.tokens);
-                        for cost in &usage.costs {
-                            total.1 += cost;
-                        }
+        // Share long keys across batches and allocate only on a cache miss.
+        let mut shared_name = None;
+        for batch in batches {
+            // One-off reads use the original scan. Only a repeat whole-batch
+            // lookup pays for the bounded index, never for status or burn rate.
+            if batch.events.len() == WINDOW_BATCH_SIZE
+                && batch.min_ms >= since
+                && (caller || !name.is_empty())
+                && (batch.budget_seen.get().is_some() || batch.budget_seen.set(()).is_err())
+                && let Some(entry) = batch.budget.get_or_init(BudgetSummary::default).lookup(
+                    &batch.events,
+                    name,
+                    caller,
+                    &mut shared_name,
+                )
+            {
+                total.0 = total.0.saturating_add(entry.tokens);
+                for cost in &entry.costs {
+                    total.1 += cost;
+                }
+                continue;
+            }
+            for ev in &batch.events {
+                if ev.time_unix_ms < since {
+                    continue;
+                }
+                let key = if caller {
+                    ev.caller.as_deref()
+                } else {
+                    Some(ev.provider.as_str())
+                };
+                if key == Some(name) {
+                    total.0 = total
+                        .0
+                        .saturating_add(ev.input_tokens.saturating_add(ev.output_tokens));
+                    if caller {
+                        total.1 += ev.cost_usd;
                     }
                 }
-                WindowPart::Batch(s) => {
-                    if let Some(b) = s.window.by_provider.get(name) {
-                        total.0 = total
-                            .0
-                            .saturating_add(b.input_tokens.saturating_add(b.output_tokens));
-                    }
-                }
-                WindowPart::Event(ev) => {
-                    let key = if caller {
-                        ev.caller.as_deref()
-                    } else {
-                        Some(ev.provider.as_str())
-                    };
-                    if key == Some(name) {
-                        total.0 = total
-                            .0
-                            .saturating_add(ev.input_tokens.saturating_add(ev.output_tokens));
-                        if caller {
-                            total.1 += ev.cost_usd;
-                        }
-                    }
-                }
-            },
-        );
+            }
+        }
         total
     }
 
@@ -2451,19 +2505,20 @@ impl UsageLedger {
 
     /// Returns total tokens consumed by `provider` since `window_start_ms` (used by `pace` routing).
     pub fn provider_window_usage(&self, provider: &str, window_start_ms: u128) -> u64 {
-        let state = self.lock_synced(false);
-        state
+        let batches = self
+            .lock_synced(false)
             .window_events
-            .budget_since(window_start_ms, provider, false)
-            .0
+            .budget_batches(window_start_ms);
+        WindowHistory::budget_since(&batches, window_start_ms, provider, false).0
     }
 
     /// Returns `(total_tokens, total_cost_usd)` consumed by `caller` since `window_start_ms`.
     pub fn caller_window_usage(&self, caller: &str, window_start_ms: u128) -> (u64, f64) {
-        let state = self.lock_synced(false);
-        state
+        let batches = self
+            .lock_synced(false)
             .window_events
-            .budget_since(window_start_ms, caller, true)
+            .budget_batches(window_start_ms);
+        WindowHistory::budget_since(&batches, window_start_ms, caller, true)
     }
 
     fn record_event(&self, ev: LedgerEvent) {
@@ -5468,6 +5523,144 @@ mod tests {
         assert_eq!(again, fast_windows);
     }
 
+    #[test]
+    fn budget_snapshot_does_not_block_writes_during_index_build() {
+        let ledger = UsageLedger::open(None);
+        let ctx = test_ctx("p", None, "claude", Some("bob"), Some("m"), None);
+        for _ in 0..=WINDOW_BATCH_SIZE {
+            ledger.record_completion(&ctx, 200, false, 1, Some(1), Some(1));
+        }
+        let batch = ledger
+            .lock_synced(false)
+            .window_events
+            .budget_batches(0)
+            .remove(0);
+        let expected = 2 * (WINDOW_BATCH_SIZE as u64 + 1);
+        assert_eq!(ledger.caller_window_usage("bob", 0).0, expected);
+        assert!(batch.budget.get().is_none());
+        std::thread::scope(|scope| {
+            let mut reader = None;
+            batch.budget.get_or_init(|| {
+                // Hold the initializer open until the real query has pinned
+                // this batch. It cannot return until we publish the index.
+                let refs = Arc::strong_count(&batch);
+                reader = Some(scope.spawn(|| ledger.caller_window_usage("bob", 0)));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Arc::strong_count(&batch) == refs {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                let writer = &ledger;
+                let context = &ctx;
+                scope.spawn(move || {
+                    writer.record_completion(context, 200, false, 1, Some(2), Some(1));
+                    tx.send(()).unwrap();
+                });
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("writer blocked behind budget reader");
+                BudgetSummary::default()
+            });
+            assert_eq!(reader.unwrap().join().unwrap().0, expected);
+        });
+        assert_eq!(ledger.caller_window_usage("bob", 0).0, expected + 3);
+        assert!(batch.summary.get().is_none());
+    }
+
+    #[test]
+    fn budget_differential_across_days_and_saturated_indexes() {
+        let long = "名".repeat(1700);
+        let names = ["", "bob", "中文", long.as_str(), "missing", "guest29"];
+        let mut comparisons = 0;
+        for saturated in [false, true] {
+            let mut history = WindowHistory::default();
+            let now = 20 * DAY_MS;
+            for i in 0..2051usize {
+                let guest = format!("guest{}", i % 31);
+                let key = if i % 2 == 0 {
+                    names[(i / 2) % 4]
+                } else {
+                    &guest
+                };
+                let caller = (i % 13 != 0).then_some(key);
+                let tokens = if saturated {
+                    [0, u64::MAX, 1 << 63, 1][i % 4]
+                } else {
+                    i as u64
+                };
+                let ev: LedgerEvent = serde_json::from_value(json!({
+                    "time_unix_ms":now - (i % 3) as u128 * DAY_MS + (i * 7919 % 541) as u128,
+                    "provider":key,"caller":caller,"agent":"claude","route":"/v1/messages",
+                    "status":200,"failed":false,"failover":false,"input_bytes":1,"output_bytes":1,
+                    "input_tokens":tokens,"output_tokens":i % 7,"estimated_input_tokens":0,
+                    "estimated_output_tokens":0,"cost_usd":([0.0,-0.0,0.1,1e-18,1e9,-1e9,-0.3,1e-300,1.25][i % 9])
+                })).unwrap();
+                history.push(Arc::new(ev), now);
+            }
+            let mut cuts = std::collections::BTreeSet::from([0, u128::MAX]);
+            let batches = history.budget_batches(0);
+            for batch in &batches {
+                let max = batch.events.iter().map(|e| e.time_unix_ms).max().unwrap();
+                for t in [batch.min_ms, max] {
+                    cuts.extend(t - 2..=t + 2);
+                }
+                for _ in 0..2 {
+                    WindowHistory::budget_since(
+                        std::slice::from_ref(batch),
+                        batch.min_ms + 1,
+                        "bob",
+                        true,
+                    );
+                    WindowHistory::budget_since(std::slice::from_ref(batch), 0, "", false);
+                }
+                assert!(batch.budget_seen.get().is_none());
+                assert!(batch.budget.get().is_none());
+            }
+            // Fill a subset of the indexes to exercise overflow scans as well.
+            for batch in batches.iter().step_by(2) {
+                for i in 0..18 {
+                    WindowHistory::budget_since(
+                        std::slice::from_ref(batch),
+                        0,
+                        &format!("guest{i}"),
+                        true,
+                    );
+                }
+            }
+            for since in cuts {
+                let snapshot = history.budget_batches(since);
+                for name in names {
+                    let mut expected = (0u64, 0u64, 0.0f64);
+                    for ev in history.since(since) {
+                        let n = ev.input_tokens.saturating_add(ev.output_tokens);
+                        if ev.provider == name {
+                            expected.0 = expected.0.saturating_add(n);
+                        }
+                        if ev.caller.as_deref() == Some(name) {
+                            expected.1 = expected.1.saturating_add(n);
+                            expected.2 += ev.cost_usd;
+                        }
+                    }
+                    let p = WindowHistory::budget_since(&snapshot, since, name, false);
+                    let c = WindowHistory::budget_since(&snapshot, since, name, true);
+                    assert_eq!(
+                        (p.0, c.0, c.1.to_bits()),
+                        (expected.0, expected.1, expected.2.to_bits())
+                    );
+                    comparisons += 1;
+                }
+            }
+            assert!(batches.iter().all(|b| b.summary.get().is_none()));
+            assert!(
+                batches
+                    .iter()
+                    .all(|b| b.budget.get().is_some() == (b.events.len() == WINDOW_BATCH_SIZE))
+            );
+        }
+        assert!(comparisons >= 830, "{comparisons}");
+        println!("{comparisons} budget comparisons");
+    }
+
     /// Cached per-batch budget totals must match a plain event scan for any
     /// cutoff, including cutoffs inside a batch and out-of-order timestamps.
     #[test]
@@ -5520,7 +5713,12 @@ mod tests {
                     .fold(0u64, |n, e| {
                         n.saturating_add(e.input_tokens.saturating_add(e.output_tokens))
                     });
-                let got = history.budget_since(since, provider, false);
+                let got = WindowHistory::budget_since(
+                    &history.budget_batches(since),
+                    since,
+                    provider,
+                    false,
+                );
                 assert_eq!(got.0, plain);
             }
             for caller in ["ann", "bob", "", "missing"] {
@@ -5531,7 +5729,12 @@ mod tests {
                 let tokens: u64 = hits.iter().fold(0u64, |n, e| {
                     n.saturating_add(e.input_tokens.saturating_add(e.output_tokens))
                 });
-                let (got_tokens, got_cost) = history.budget_since(since, caller, true);
+                let (got_tokens, got_cost) = WindowHistory::budget_since(
+                    &history.budget_batches(since),
+                    since,
+                    caller,
+                    true,
+                );
                 assert_eq!(got_tokens, tokens, "caller={caller} since={since}");
                 assert_eq!(
                     got_cost,
