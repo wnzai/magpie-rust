@@ -428,6 +428,66 @@ async fn default_limit_forwards_large_messages_and_reports_oversize() {
     );
 }
 
+// README "Budget guardrails" and the troubleshooting table cite this test:
+// an oversized JSON POST body is 413 on the provider routes, 400 elsewhere.
+#[tokio::test]
+async fn oversized_provider_json_post_is_413_and_never_reaches_upstream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::NO_CONTENT }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let gateway = Gateway::start_with(&upstream, &["--max-request-bytes", "1024"]).await;
+    let client = client();
+    let payload =
+        json!({"model":"m","messages":[{"role":"user","content":"x".repeat(2100)}]}).to_string();
+    let size = payload.len() as u64;
+    assert!(size > 1024);
+    for path in [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/responses/compact",
+    ] {
+        let response = client
+            .post(gateway.url(path))
+            .bearer_auth("sk-mock")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        let body = assert_rejection(
+            response,
+            json!({"code": "request_bytes_exceeded", "estimate": size, "limit": 1024, "unit": "bytes"}),
+        )
+        .await;
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("over the per-request limit of 1024"),
+            "{message}"
+        );
+    }
+    let other = client
+        .post(gateway.url("/v1/embeddings"))
+        .bearer_auth("sk-mock")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+    assert_rejection(other, json!({"code": "request_bytes_exceeded"})).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
 #[tokio::test]
 async fn blocks_sized_and_chunked_bodies_over_budget() {
     let gateway = Gateway::start(&["--max-request-bytes", "2"]).await;

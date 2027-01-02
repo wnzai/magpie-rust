@@ -269,7 +269,7 @@ Un fallo de conexión, 429 o agotamiento explícito de cuota (402/422) puede act
 `GET /api/status` → `upstreams`, `current_upstream`, `failover_count`, `failovers` · [CLI / Desktop](docs/architecture.md)
 
 
-- **Límites de uso** — Limita los bytes del cuerpo por solicitud y el total de bytes y solicitudes por X-Magpie-Task-Id. La respuesta HTTP 400 indica en error.message qué opción ajustar e incluye reason, estimate y limit.
+- **Límites de uso** — Limita los bytes del cuerpo por solicitud y el total de bytes y solicitudes por X-Magpie-Task-Id. La respuesta HTTP 400 (413 si el cuerpo de un POST de Messages, Chat Completions o Responses es demasiado grande) indica en error.message qué opción ajustar e incluye reason, estimate y limit.
 - **Bloqueo de duplicados** — Si se supera el límite del intervalo, se bloquean antes del envío las solicitudes con el mismo método, ruta, consulta, credenciales, tarea y cuerpo (duplicate_request).
 - **JSON / SSE** — JSON y SSE conservan el orden de los bytes. Si tool_calls termina sin datos incrementales de herramientas o se corta la conexión, el flujo termina con un error. No se reintenta un flujo iniciado.
 
@@ -456,7 +456,7 @@ Tanto el cliente como `Host` deben ser de bucle local. En caso contrario devuelv
 
 ## Solución de problemas
 
-Se usa 400 porque los clientes interpretan 429 como limitación de frecuencia y reintentan u ocultan el motivo. `x-should-retry: false` · HTTP 400 / 502
+Se usa 400 porque los clientes interpretan 429 como limitación de frecuencia y reintentan u ocultan el motivo. `x-should-retry: false` · HTTP 400 / 413 / 502
 
 | stderr / HTTP | Causa y solución |
 | --- | --- |
@@ -464,7 +464,7 @@ Se usa 400 porque los clientes interpretan 429 como limitación de frecuencia y 
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | Puerto ocupado. Detén el otro proceso o cambia el puerto y la URL del cliente. `--listen 127.0.0.1:<port>` |
 | `drop the trailing /v1: clients already send /v1/... paths` | Quita el sufijo `/v1`. `--upstream` |
 | `upstream_unreachable` · stderr → `502 Magpie-Rust: could not connect to the upstream ...` | Inicia el servidor o corrige su URL. Para reintentar `--upstream` · `--retries 2 --max-attempts 3` |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Resume la conversación o eleva el límite (primer turno de Claude Code ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
+| `413 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | Otras rutas devuelven 400. Resume la conversación o eleva el límite (primer turno de Claude Code ≈ 90 KB). `--max-request-bytes` ≤ 64 MiB |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | Cuota agotada. Usa un ID nuevo o aumenta los límites. `X-Magpie-Task-Id` · `--max-task-requests` / `--max-task-input-bytes` |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | Cuatro envíos idénticos en 2 s. Revisa el bucle de reintentos, aumenta el límite o desactiva la detección. `--max-identical-requests` / `--duplicate-window-ms 0` |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | Corrige el valor y evita repetir la cabecera. `X-Magpie-Task-Id` · 1–64 · `A-Za-z0-9._-` |
@@ -512,6 +512,7 @@ Un fallo de conexión, 429 o agotamiento explícito de cuota (402/422) puede act
 - Se analiza hasta 1 MiB de JSON sin comprimir para medir el uso. Cada evento SSE admite hasta 1 MiB. El SSE comprimido devuelve unsupported_sse_encoding.
 - HTTP → `x-magpie-estimate-bytes`, `x-magpie-limit-bytes` · `X-Magpie-Task-Id` → `x-magpie-task-requests`, `x-magpie-task-input-bytes`
 - HTTP 400 → `request_bytes_exceeded`, `task_requests_exceeded`, `task_input_bytes_exceeded`, `duplicate_request`, `duplicate_tracker_capacity`
+- HTTP 413 → `request_bytes_exceeded` en POST de Messages, Chat Completions y Responses
 - [简体中文](README.zh-CN.md)
 
 ## Pruebas

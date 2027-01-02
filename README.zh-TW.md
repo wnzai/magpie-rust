@@ -477,7 +477,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 
 ## 行為說明
 
-- **單請求預算**：按請求本文位元組計量。正常轉發的回應帶 `x-magpie-estimate-bytes` 和 `x-magpie-limit-bytes`。超限返回 400 和 `x-should-retry: false`，錯誤 JSON 含可讀的 `error.message`（說明該調哪個參數）以及 `reason`、`estimate`、`limit` 和 `unit`。返回 400 而不是 429，是因為 Claude Code、Codex 和 OpenCode 會把 429 當作上游限流反覆重試或隱藏原因。沒有 Content-Length 時，拒絕回應裡的位元組估算是已知下界。
+- **單請求預算**：按請求本文位元組計量。正常轉發的回應帶 `x-magpie-estimate-bytes` 和 `x-magpie-limit-bytes`。超限返回 400 和 `x-should-retry: false`（Messages、Chat Completions、Responses 的 POST 請求本文超限時返回 413），錯誤 JSON 含可讀的 `error.message`（說明該調哪個參數）以及 `reason`、`estimate`、`limit` 和 `unit`。返回 400 而不是 429，是因為 Claude Code、Codex 和 OpenCode 會把 429 當作上游限流反覆重試或隱藏原因。沒有 Content-Length 時，拒絕回應裡的位元組估算是已知下界。
 - **任務預算**：同一任務的併發請求共用累計請求次數和請求本文位元組額度。額度在連線上游前扣除，連線失敗後不退回。被預算或重複檢測拒絕的請求不計入額度。超限時 `reason` 為 `task_requests_exceeded` 或 `task_input_bytes_exceeded`。
 - **重複阻斷**：摘要由方法、路徑與查詢字串、用戶端認證資訊（`Authorization` 和 `x-api-key`）、任務身份和原始請求本文組成。視窗從首次收到該摘要時起算，達到 `--max-identical-requests` 後返回 400（`duplicate_request`）。最多跟蹤 4096 個活躍摘要，容量用盡時返回 `duplicate_tracker_capacity`。
 - **重試**：只有上游連線失敗會重試，次數同時受 `--max-attempts` 和 `1 + --retries` 約束，耗盡後返回帶計數的 502。最终最後上游的 HTTP 錯誤碼和回應體原樣轉發。
@@ -502,7 +502,7 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 | `magpie-rust: 127.0.0.1:8787 is already in use, probably by another magpie-rust ...` | 連接埠被佔用。停止其他程序，或使用 `--listen 127.0.0.1:<port>` 並更新用戶端地址。 |
 | `drop the trailing /v1: clients already send /v1/... paths` | 刪除上游地址末尾的 `/v1`。 |
 | stderr `upstream_unreachable` at start; client shows `502 Magpie-Rust: could not connect to the upstream ...` | 啟動上游或修正 `--upstream`，需要重試時使用 `--retries 2 --max-attempts 3`。 |
-| `400 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | 壓縮會話或調高 `--max-request-bytes`（最高 64 MiB）。Claude Code 首輪就約 90 KB。 |
+| `413 Magpie-Rust: request body is N bytes, over the per-request limit of 33554432 ...` | 其他路由返回 400。壓縮會話或調高 `--max-request-bytes`（最高 64 MiB）。Claude Code 首輪就約 90 KB。 |
 | `400 Magpie-Rust: this task already used its 32 requests ...` / `... over its limit of ...` | 更換 `X-Magpie-Task-Id`，或調高 `--max-task-requests` / `--max-task-input-bytes`。 |
 | `400 Magpie-Rust: identical request #4 inside the duplicate window ...` | 2 秒內提交了 4 次相同請求。檢查重試迴圈，調高 `--max-identical-requests` 或用 `--duplicate-window-ms 0` 關閉檢測。 |
 | `400 Magpie-Rust: X-Magpie-Task-Id must be sent once, as 1-64 characters ...` | 檢查任務識別碼是否合法，確保請求頭只傳送一次。 |
