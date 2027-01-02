@@ -4389,7 +4389,7 @@ async fn check_upstream_body(
         return check_first_sse(response, decoding, idle_timeout, path, tokens).await;
     }
     let inspect = response.status() == StatusCode::OK;
-    let (bytes, parsed) =
+    let (mut bytes, mut parsed) =
         match read_validated_json_body(response, decoding, MAX_JSON_BODY_BYTES, idle_timeout).await
         {
             Ok(body) => body,
@@ -4403,6 +4403,11 @@ async fn check_upstream_body(
             tokens.update(body);
             CheckedBody::Failure("upstream_error_in_200", tokens)
         };
+    }
+    if path.split('?').next() == Some("/v1/messages")
+        && usage::number_message_usage(&mut parsed, false)
+    {
+        bytes = serde_json::to_vec(&parsed).expect("JSON value").into();
     }
     CheckedBody::Reply(bytes, parsed)
 }
@@ -4430,6 +4435,8 @@ async fn check_first_sse(
     let mut tail = None;
     let mut line_empty = true;
     let mut cr = false;
+    let mut first_line_complete = false;
+    let mut eof = false;
     'probe: while prefix.len() < routes::MAX_ERROR_PEEK_BYTES {
         let chunk = match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => chunk,
@@ -4437,11 +4444,22 @@ async fn check_first_sse(
                 tail = Some(Err(err));
                 break;
             }
-            _ => break,
+            Ok(None) => {
+                eof = true;
+                break;
+            }
+            Err(_) => break,
         };
         for (i, &byte) in chunk.iter().enumerate() {
             prefix.push(byte);
             let newline = matches!(byte, b'\r' | b'\n');
+            if newline && !first_line_complete {
+                first_line_complete = true;
+                if matches!(prefix.trim_ascii_start().first(), Some(b'{' | b'[')) {
+                    tail = Some(Ok(chunk.slice(i + 1..)));
+                    break 'probe;
+                }
+            }
             if newline && line_empty && !(cr && byte == b'\n') {
                 if let Some(data) = bridge::extract_sse_data(&prefix)
                     && let Ok(value) = serde_json::from_str::<Value>(&data)
@@ -4462,6 +4480,18 @@ async fn check_first_sse(
                 break 'probe;
             }
         }
+    }
+    // A bare error is complete at its line ending or a clean EOF. A timeout
+    // or a full peek buffer alone never makes a partial line replayable.
+    if (eof || first_line_complete)
+        && let Some((value, StatusCode::BAD_GATEWAY)) = sse::bare_error(&prefix)
+    {
+        if let Some(body) =
+            usage::Tokens::from_failed_json(path, &serde_json::to_vec(&value).expect("JSON value"))
+        {
+            tokens.update(body);
+        }
+        return CheckedBody::Failure("upstream_error_in_200", tokens);
     }
     let chunks = futures_util::stream::iter([Ok(Bytes::from(prefix))])
         .chain(futures_util::stream::iter(tail))

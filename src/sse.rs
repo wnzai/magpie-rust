@@ -501,12 +501,109 @@ impl ResponsesState {
     }
 }
 
+// A few providers end SSE with a standalone JSON error, sometimes without
+// even a final newline. Never promote ordinary JSON or text from a data field.
+pub(crate) fn bare_error(line: &[u8]) -> Option<(Value, axum::http::StatusCode)> {
+    let line = line.trim_ascii();
+    if !matches!(line.first(), Some(b'{' | b'['))
+        || line.len() > crate::routes::MAX_ERROR_PEEK_BYTES
+    {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(line).ok()?;
+    if let Value::Array(items) = &mut value {
+        if items.len() != 1 {
+            return None;
+        }
+        value = items.pop()?;
+    }
+    let status = crate::routes::wrapped_error_status(&value)?;
+    Some((value, status))
+}
+
+fn error_frame(mut value: Value, separate: bool) -> Bytes {
+    // Messages and Responses require a typed terminal event.
+    value["type"] = Value::from("error");
+    let mut frame = if separate {
+        b"\n\nevent: error\ndata: ".to_vec()
+    } else {
+        b"event: error\ndata: ".to_vec()
+    };
+    serde_json::to_writer(&mut frame, &value).expect("JSON value");
+    frame.extend_from_slice(b"\n\n");
+    frame.into()
+}
+
+// Forward ordinary lines immediately, even an unfinished first chunk. Only
+// hold a possible JSON line and give up at the same bound as the first probe.
+fn bare_errors(
+    upstream: impl Stream<Item = io::Result<Bytes>> + Send,
+) -> impl Stream<Item = io::Result<Bytes>> + Send {
+    async_stream::try_stream! {
+        pin_mut!(upstream);
+        let mut held = Vec::new();
+        let mut mid_line = false;
+        let mut separate = false;
+        let mut cr = false;
+        while let Some(chunk) = upstream.next().await {
+            let chunk = chunk?;
+            let mut start = 0;
+            let mut pos = 0;
+            for part in chunk.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+                let from = pos;
+                pos += part.len();
+                let crlf = cr && part == b"\n";
+                cr = part.last() == Some(&b'\r');
+                if crlf {
+                    continue;
+                }
+                let end = matches!(part.last(), Some(b'\r' | b'\n'));
+                let candidate = !mid_line && (!held.is_empty() || match part.trim_ascii_start().first() {
+                    Some(b'{' | b'[') => true,
+                    None => !end,
+                    _ => false,
+                });
+                if candidate && held.len() + part.len() <= crate::routes::MAX_ERROR_PEEK_BYTES {
+                    if start < from {
+                        yield chunk.slice(start..from);
+                    }
+                    held.extend_from_slice(part);
+                    start = pos;
+                    if end {
+                        if let Some((value, _)) = bare_error(&held) {
+                            yield error_frame(value, separate);
+                            return;
+                        }
+                        yield Bytes::from(std::mem::take(&mut held));
+                        separate = true;
+                    }
+                } else {
+                    if !held.is_empty() {
+                        yield Bytes::from(std::mem::take(&mut held));
+                    }
+                    separate = mid_line || part.len() > usize::from(end);
+                    mid_line = !end;
+                }
+            }
+            if start < chunk.len() {
+                yield chunk.slice(start..);
+            }
+        }
+        if let Some((value, _)) = bare_error(&held) {
+            yield error_frame(value, separate);
+        } else if !held.is_empty() {
+            yield Bytes::from(held);
+        }
+    }
+}
+
 pub fn validated(
     upstream: impl Stream<Item = Result<Bytes, io::Error>> + Send,
     mode: Mode,
     report_error: impl Fn(&'static str) + Send,
 ) -> impl Stream<Item = Result<Chunk, io::Error>> + Send {
     async_stream::try_stream! {
+        let upstream = bare_errors(upstream);
         pin_mut!(upstream);
         let mut event = PartialEvent::default();
         let mut tools_seen = HashSet::new();
@@ -2148,6 +2245,57 @@ fn single_data_line(fields: &[u8]) -> Option<&[u8]> {
     Some(value.strip_prefix(b" ").unwrap_or(value))
 }
 
+// Keep comments, event names, IDs and line endings when replacing data.
+// Only null-bearing usage events take the JSON rewrite path.
+fn numbered_message(event: &[u8], data: &[u8]) -> Option<Chunk> {
+    let text = std::str::from_utf8(data).ok()?;
+    if !text.contains("null") || !text.contains(r#""usage""#) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    let changed = match value["type"].as_str()? {
+        "message_start" => crate::usage::number_message_usage(value.get_mut("message")?, false),
+        "message_delta" => crate::usage::number_message_usage(&mut value, true),
+        _ => false,
+    };
+    if !changed {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(event.len());
+    let mut written = false;
+    let mut rest = event;
+    while !rest.is_empty() {
+        let end = rest
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(rest.len());
+        let next = (end
+            + if rest[end..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            })
+        .min(rest.len());
+        if rest.starts_with(b"data:") {
+            if !written {
+                bytes.extend_from_slice(b"data: ");
+                serde_json::to_writer(&mut bytes, &value).ok()?;
+                bytes.extend_from_slice(&rest[end..next]);
+                written = true;
+            }
+        } else {
+            bytes.extend_from_slice(&rest[..next]);
+        }
+        rest = &rest[next..];
+    }
+    Some(Chunk {
+        bytes: bytes.into(),
+        tokens: Tokens::from_json(&value),
+        completed_response: None,
+        parsed: None,
+    })
+}
+
 fn finish_event(
     event: Bytes,
     mode: Mode,
@@ -2268,6 +2416,9 @@ fn finish_event(
         if data.is_empty() {
             return Ok(event.into());
         }
+        if let Some(chunk) = numbered_message(fields, data) {
+            return Ok(chunk);
+        }
         let Ok(scan) = serde_json::from_slice::<MessagesChunkScan>(data) else {
             return Ok(event.into());
         };
@@ -2335,6 +2486,90 @@ fn finish_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bare_errors_are_terminal_across_protocols_and_chunk_boundaries() {
+        for mode in [Mode::Messages, Mode::Responses, Mode::ChatCompletions] {
+            for end in ["", "\n", "\r\n", "\r"] {
+                let wire = format!(
+                    ": hello\r\n\r\n  [{{\"error\":{{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}}}]{end}"
+                );
+                let input = wire
+                    .as_bytes()
+                    .chunks(1)
+                    .map(|b| Ok(Bytes::copy_from_slice(b)));
+                let events = validated(futures_util::stream::iter(input), mode, |_| {})
+                    .collect::<Vec<_>>()
+                    .await;
+                assert_eq!(events.len(), 2);
+                let event = events[1].as_ref().unwrap();
+                assert_eq!(event.parsed.as_ref().unwrap()["error"]["code"], 400);
+                assert!(event.bytes.starts_with(b"event: error\ndata: "));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_lines_do_not_wait_for_more_data_or_turn_into_errors() {
+        use futures_util::FutureExt;
+        let first = Bytes::from_static(b"data: {");
+        let input =
+            futures_util::stream::iter([Ok(first.clone())]).chain(futures_util::stream::pending());
+        let stream = bare_errors(input);
+        pin_mut!(stream);
+        assert_eq!(
+            stream.next().now_or_never().unwrap().unwrap().unwrap(),
+            first
+        );
+        for wire in [
+            "data: {\"error\":\"standard\"}\n\n".to_owned(),
+            "{\"choices\":[],\"error\":\"metadata\"}\n\n".to_owned(),
+            "{\"error\":null}\n\n".to_owned(),
+            format!(
+                "{{\"error\":\"{}\"}}\n",
+                "x".repeat(crate::routes::MAX_ERROR_PEEK_BYTES)
+            ),
+        ] {
+            let input = wire
+                .as_bytes()
+                .chunks(5)
+                .map(|b| Ok(Bytes::copy_from_slice(b)));
+            let out = bare_errors(futures_util::stream::iter(input))
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(
+                out.into_iter().flat_map(Result::unwrap).collect::<Vec<_>>(),
+                wire.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn null_delta_preserves_previous_counts_and_sse_fields() {
+        let wire = concat!(
+            "event: message_start\rdata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"cache_read_input_tokens\":3}}}\r\r",
+            "id: 17\revent: message_delta\rdata: {\"type\":\"message_delta\",\rdata: \"usage\":{\"cache_read_input_tokens\":null,\"output_tokens\":null}}\r\r",
+            "event: message_stop\rdata: {\"type\":\"message_stop\"}\r\r"
+        );
+        let chunks = wire
+            .as_bytes()
+            .chunks(3)
+            .map(|b| Ok(Bytes::copy_from_slice(b)));
+        let events = validated(futures_util::stream::iter(chunks), Mode::Messages, |_| {})
+            .collect::<Vec<_>>()
+            .await;
+        let mut t = Tokens::default();
+        for c in &events {
+            t.update(c.as_ref().unwrap().tokens);
+        }
+        assert_eq!(
+            (t.input(), t.cache_read(), t.output()),
+            (Some(7), Some(3), Some(0))
+        );
+        let bytes = &events[1].as_ref().unwrap().bytes;
+        assert!(bytes.starts_with(b"id: 17\revent: message_delta\rdata: "));
+        assert!(bytes.ends_with(b"\r\r"));
+    }
 
     #[tokio::test]
     async fn messages_merge_cache_ttls_across_fragmented_crlf() {

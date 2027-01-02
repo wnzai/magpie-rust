@@ -49,6 +49,31 @@ pub(crate) struct RawUsage {
     pub input_tokens_details: Option<RawUsageDetails>,
 }
 
+/// Anthropic initial counts are numbers. A null delta does not replace a
+/// previous count, except for output_tokens which is required on every delta.
+pub(crate) fn number_message_usage(message: &mut Value, delta: bool) -> bool {
+    let Some(usage) = message.get_mut("usage").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ] {
+        if usage.get(key).is_some_and(Value::is_null) {
+            changed = true;
+            if delta && key != "output_tokens" {
+                usage.remove(key);
+            } else {
+                usage.insert(key.to_owned(), Value::from(0));
+            }
+        }
+    }
+    changed
+}
+
 impl RawUsage {
     pub(crate) fn into_tokens(self) -> Tokens {
         let base_input = self.input_tokens.or(self.prompt_tokens);
